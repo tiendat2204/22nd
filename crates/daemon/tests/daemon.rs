@@ -283,7 +283,6 @@ impl Client {
         }
     }
 
-    #[allow(dead_code)] // used from Task A3 on
     /// Everything that arrives within `d`.
     fn drain(&mut self, d: Duration) -> Vec<DaemonMsg> {
         let deadline = Instant::now() + d;
@@ -570,4 +569,104 @@ fn ids_are_never_reused() {
     });
     let second = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
     assert!(second > first, "{second} > {first}");
+}
+
+// ---------------------------------------------------------------------------------------
+// A3: attach and screen push
+
+#[test]
+fn attach_sends_full_screen_then_diffs() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    c.wait_for("first screen", |m| {
+        matches!(m, DaemonMsg::Screen { session, .. } if *session == id).then_some(())
+    });
+    assert!(c.updates[0].1.full, "first update must be full");
+    assert_eq!(c.updates[0].1.rows.len(), SIZE.rows as usize);
+    c.input(id, "hello\r");
+    c.wait_screen(id, "hello echoed and printed", |s| {
+        row_text(s, 0) == "hello" && row_text(s, 1) == "hello"
+    });
+    assert!(c.updates.len() >= 2);
+    for (_, u) in &c.updates[1..] {
+        assert!(!u.full, "later updates are diffs");
+        assert!(u.rows.len() <= 2, "diff carried {} rows", u.rows.len());
+    }
+}
+
+#[test]
+fn two_clients_see_same_session() {
+    let d = Daemon::start();
+    let mut a = d.client();
+    let mut b = d.client();
+    let id = a.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    a.attach(id);
+    b.attach(id);
+    a.input(id, "abc\r");
+    a.wait_screen(id, "abc in a", |s| row_text(s, 1) == "abc");
+    b.wait_screen(id, "abc in b", |s| row_text(s, 1) == "abc");
+    let start = Instant::now();
+    while a.screen(id) != b.screen(id) {
+        assert!(start.elapsed() < TIMEOUT, "mirrors never converged");
+        a.recv(Duration::from_millis(20));
+        b.recv(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn detach_stops_updates() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(
+        sh("i=0; while :; do i=$((i+1)); echo tick $i; sleep 0.05; done"),
+        SIZE,
+    );
+    c.attach(id);
+    c.wait_screen(id, "ticks", |s| screen_text(s).contains("tick 3"));
+    c.send(ClientMsg::Detach { session: id });
+    // Frames written before the daemon handled Detach may still be in flight; the reply to a
+    // later List is written after it, so nothing for this session may follow that reply.
+    let _ = c.list();
+    let late: Vec<DaemonMsg> = c
+        .drain(Duration::from_millis(500))
+        .into_iter()
+        .filter(|m| matches!(m, DaemonMsg::Screen { .. }))
+        .collect();
+    assert!(late.is_empty(), "{} screen frames after Detach", late.len());
+    // The session kept running.
+    c.attach(id);
+    let full = c.wait_for("screen after re-attach", |m| match m {
+        DaemonMsg::Screen { update, .. } => Some(update.full),
+        _ => None,
+    });
+    assert!(full, "re-attach starts with a full screen");
+}
+
+#[test]
+fn stalled_client_does_not_block_session() {
+    let d = Daemon::start();
+    let mut y = d.client();
+    let id = y.spawn(sh("read x; yes | head -200000; echo done"), SIZE);
+    y.attach(id);
+    // X attaches and never reads a byte.
+    let mut x = raw_hello(&d.paths(), PROTOCOL_VERSION);
+    write_frame(&mut x, &ClientMsg::Attach { session: id }).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    y.input(id, "\r");
+    y.wait_for("child exit", |m| match m {
+        DaemonMsg::Info { info } if info.id == id && info.exit.is_some() => Some(()),
+        _ => None,
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "child took {:?} to exit",
+        start.elapsed()
+    );
+    y.wait_screen(id, "done after the flood", |s| {
+        screen_text(s).lines().any(|l| l == "done")
+    });
+    drop(x);
 }
