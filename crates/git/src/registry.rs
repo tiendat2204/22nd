@@ -25,6 +25,9 @@ struct File {
 pub struct Registry {
     path: PathBuf,
     repos: Vec<Repo>,
+    /// Set when the file existed but could not be read; `save` then refuses so
+    /// the real file is never overwritten with an empty registry.
+    read_error: Option<String>,
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {
@@ -48,9 +51,16 @@ impl Registry {
         let mut reg = Registry {
             path: path.to_owned(),
             repos: Vec::new(),
+            read_error: None,
         };
-        let Ok(bytes) = fs::read(path) else {
-            return reg;
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    reg.read_error = Some(format!("{}: {e}", path.display()));
+                }
+                return reg;
+            }
         };
         match serde_json::from_slice::<File>(&bytes) {
             Ok(f) => {
@@ -79,6 +89,11 @@ impl Registry {
 
     /// Temp file in the same directory, then rename.
     pub fn save(&self) -> io::Result<()> {
+        if let Some(e) = &self.read_error {
+            return Err(io::Error::other(format!(
+                "registry unreadable, not overwriting: {e}"
+            )));
+        }
         let f = File {
             version: 1,
             repos: self

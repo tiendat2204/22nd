@@ -123,3 +123,55 @@ fn branches_lists_local_and_remote() {
     let b = worktree::branches(&repo).unwrap();
     assert_eq!(b, vec!["loc", "main", "r"]);
 }
+
+#[test]
+fn existing_branch_matches_exact_remote_ref() {
+    let t = tmp();
+    let repo = repo_with_remote(t.path());
+    sh(&repo, &["branch", "feat/x"]);
+    sh(&repo, &["push", "-q", "origin", "feat/x"]);
+    sh(&repo, &["branch", "-D", "feat/x"]);
+    sh(&repo, &["fetch", "-q"]);
+    // `x` is not a branch anywhere; only `feat/x` is.
+    assert!(matches!(
+        worktree::create(&repo, &BranchSource::Existing { name: "x".into() }),
+        Err(WorkspaceError::Git { .. })
+    ));
+    let w = worktree::create(
+        &repo,
+        &BranchSource::Existing {
+            name: "feat/x".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(w.branch.as_deref(), Some("feat/x"));
+}
+
+#[test]
+fn create_rejects_option_like_names() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let bad = |s: BranchSource| {
+        assert!(matches!(
+            worktree::create(&repo, &s),
+            Err(WorkspaceError::Git { .. })
+        ));
+    };
+    bad(BranchSource::New {
+        name: "-x".into(),
+        base: None,
+    });
+    bad(BranchSource::New {
+        name: "".into(),
+        base: None,
+    });
+    bad(BranchSource::New {
+        name: "ok".into(),
+        base: Some("--orphan".into()),
+    });
+    bad(BranchSource::Existing {
+        name: "--detach".into(),
+    });
+    assert_eq!(worktree::list(&repo).unwrap().len(), 1);
+}

@@ -100,3 +100,36 @@ fn delete_locked_worktree() {
     assert!(!w.exists());
     assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
 }
+
+#[test]
+fn preview_counts_detached_commits() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = t.path().join("det");
+    sh(
+        &repo,
+        &["worktree", "add", "-q", "--detach", w.to_str().unwrap()],
+    );
+    commit_file(&w, "d1", "1");
+    commit_file(&w, "d2", "2");
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!(p.branch, None);
+    assert_eq!(p.unpushed_commits, 2);
+}
+
+#[test]
+fn delete_does_not_prune_other_worktrees() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let a = child(&repo, "a");
+    let b = child(&repo, "b");
+    let moved = t.path().join("b-moved");
+    fs::rename(&b, &moved).unwrap();
+    worktree::delete(&repo, &a).unwrap();
+    fs::rename(&moved, &b).unwrap();
+    let l = worktree::list(&repo).unwrap();
+    assert!(l.iter().any(|w| w.path == b), "{l:?}");
+    assert!(!l.iter().any(|w| w.prunable));
+}

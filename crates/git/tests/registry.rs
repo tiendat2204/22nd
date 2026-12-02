@@ -143,3 +143,22 @@ fn corrupt_registry_is_backed_up() {
         "{not json"
     );
 }
+
+#[test]
+fn unreadable_registry_is_not_overwritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tmp();
+    let file = t.path().join("repos.json");
+    fs::write(&file, r#"{"version":1,"repos":[]}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut reg = Registry::load(&file);
+    let notes = t.path().join("n");
+    fs::create_dir_all(&notes).unwrap();
+    reg.add(&notes).unwrap();
+    assert!(reg.save().is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        r#"{"version":1,"repos":[]}"#
+    );
+}

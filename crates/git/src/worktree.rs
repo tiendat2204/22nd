@@ -131,15 +131,22 @@ fn local_exists(repo: &Path, name: &str) -> bool {
 }
 
 fn remote_ref(repo: &Path, name: &str) -> Result<Option<String>, WorkspaceError> {
-    let suffix = format!("/{name}");
-    for r in refs(repo, "refs/remotes")? {
-        if let Some(rest) = r.strip_prefix("refs/remotes/") {
-            if rest.ends_with(&suffix) && rest.len() > suffix.len() {
-                return Ok(Some(rest.to_owned()));
-            }
+    let remotes = cmd::run(repo, &["remote"])?;
+    let all = refs(repo, "refs/remotes")?;
+    for remote in remotes.lines() {
+        let full = format!("refs/remotes/{remote}/{name}");
+        if all.contains(&full) {
+            return Ok(Some(format!("{remote}/{name}")));
         }
     }
     Ok(None)
+}
+
+fn invalid(command: &str, what: &str, v: &str) -> WorkspaceError {
+    WorkspaceError::Git {
+        command: command.to_owned(),
+        stderr: format!("invalid {what} {v:?}: must not be empty or start with '-'"),
+    }
 }
 
 pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceError> {
@@ -147,6 +154,14 @@ pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceE
         BranchSource::New { name, base } => (name, base.as_deref()),
         BranchSource::Existing { name } => (name, None),
     };
+    if name.is_empty() || name.starts_with('-') {
+        return Err(invalid("git worktree add", "branch name", name));
+    }
+    if let Some(b) = base {
+        if b.is_empty() || b.starts_with('-') {
+            return Err(invalid("git worktree add", "base", b));
+        }
+    }
     let path = child_path(repo, name);
     let p = path.to_string_lossy().into_owned();
     match source {
@@ -177,28 +192,23 @@ pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceE
         .ok_or(WorkspaceError::NotFound(canon))
 }
 
+fn count(wt: &Path, rest: &[&str]) -> Result<u32, WorkspaceError> {
+    let mut args = vec!["rev-list", "--count"];
+    args.extend_from_slice(rest);
+    Ok(cmd::run(wt, &args)?.trim().parse().unwrap_or(0))
+}
+
 /// What deleting `wt` would lose: uncommitted files and commits only on its branch.
 pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
     let st = status(wt)?;
     let unpushed_commits = match &st.branch {
-        None => 0,
+        // Detached: commits reachable only from HEAD are lost on delete.
+        None => count(wt, &["HEAD", "--not", "--branches", "--remotes"])?,
         Some(b) => {
             let full = format!("refs/heads/{b}");
             // With --branches the pattern is relative to refs/heads/.
             let exclude = format!("--exclude={b}");
-            let out = cmd::run(
-                wt,
-                &[
-                    "rev-list",
-                    "--count",
-                    &full,
-                    "--not",
-                    &exclude,
-                    "--branches",
-                    "--remotes",
-                ],
-            )?;
-            out.trim().parse().unwrap_or(0)
+            count(wt, &[&full, "--not", &exclude, "--branches", "--remotes"])?
         }
     };
     Ok(DeletePreview {
@@ -220,15 +230,20 @@ pub fn delete(repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
         return Err(WorkspaceError::MainWorktree(wt.to_owned()));
     }
     let p = entry.path.to_string_lossy().into_owned();
-    if let Err(e) = cmd::run(repo, &["worktree", "remove", "--force", "--force", &p]) {
-        if entry.path.exists() {
-            return Err(e);
+    match cmd::run(repo, &["worktree", "remove", "--force", "--force", &p]) {
+        // Normal path: git removed its own admin dir; no repo-wide prune.
+        Ok(_) if !entry.path.exists() => {}
+        // Fallback: leftovers or a directory that was already gone.
+        res => {
+            if res.is_err() && entry.path.exists() {
+                return res.map(|_| ());
+            }
+            if entry.path.exists() {
+                std::fs::remove_dir_all(&entry.path)?;
+            }
+            cmd::run(repo, &["worktree", "prune"])?;
         }
     }
-    if entry.path.exists() {
-        std::fs::remove_dir_all(&entry.path)?;
-    }
-    cmd::run(repo, &["worktree", "prune"])?;
     if let Some(b) = &entry.branch {
         cmd::run(repo, &["branch", "-D", b])?;
     }
