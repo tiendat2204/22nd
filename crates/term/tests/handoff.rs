@@ -192,3 +192,84 @@ fn adopted_resize_reaches_child() {
     s.write(b"\r").expect("write");
     wait_for(&s, |scr| screen_text(scr).contains("30 100"), TIMEOUT);
 }
+
+#[test]
+fn adopt_restores_screen_and_cursor() {
+    let c = start(
+        "printf 'one\\r\\ntwo \\033[31mred\\033[0m \\033[1mbold\\033[0m 中\\r\\n\\033[2;5H'; \
+         echo $$ > F; read x",
+    );
+    let before = wait_for(
+        &c.session,
+        |scr| screen_text(scr).contains("中") && scr.cursor == (4, 1),
+        TIMEOUT,
+    );
+    let s = handoff(c.session);
+    assert_eq!(s.screen(), before);
+}
+
+#[test]
+fn adopt_restores_alt_and_primary() {
+    let c = start(
+        "printf base; printf '\\033[?1049h\\033[HALT\\033[?1h\\033[?2004h'; echo $$ > F; \
+         read x; printf '\\033[?1049l'; sleep 5",
+    );
+    wait_for(
+        &c.session,
+        |scr| scr.alt_screen && scr.bracketed_paste && row_text(scr, 0).starts_with("ALT"),
+        TIMEOUT,
+    );
+    let s = handoff(c.session);
+    let scr = s.screen();
+    assert!(scr.alt_screen && scr.app_cursor && scr.bracketed_paste);
+    assert!(
+        row_text(&scr, 0).starts_with("ALT"),
+        "{}",
+        screen_text(&scr)
+    );
+    s.write(b"\r").expect("write");
+    wait_for(
+        &s,
+        |scr| !scr.alt_screen && row_text(scr, 0).starts_with("base"),
+        TIMEOUT,
+    );
+}
+
+#[test]
+fn adopt_restores_scrollback() {
+    let c = start("seq 1 200; echo $$ > F; read x");
+    wait_for(&c.session, |scr| screen_text(scr).contains("200"), TIMEOUT);
+    let s = handoff(c.session);
+    s.scroll(1000);
+    let scr = s.screen();
+    assert_eq!(row_text(&scr, 0).trim_end(), "1", "{}", screen_text(&scr));
+}
+
+#[test]
+fn adopt_restores_title() {
+    let c = start("printf '\\033]2;Tiếng Việt; title\\007'; echo $$ > F; read x");
+    let start_t = Instant::now();
+    while c.session.title().is_none() {
+        assert!(start_t.elapsed() < TIMEOUT, "title never set");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let s = handoff(c.session);
+    assert_eq!(s.title().as_deref(), Some("Tiếng Việt; title"));
+}
+
+#[test]
+fn state_rejects_unknown_version() {
+    let (rx, _tx) = std::io::pipe().expect("pipe");
+    let frozen = twenty2nd_term::Frozen {
+        master: rx.into(),
+        // No such process; adopt must fail before it would ever look at it.
+        pid: 99_999_999,
+        state: postcard::to_stdvec(&99u32).expect("encode"),
+        exit: None,
+    };
+    let err = Session::adopt(frozen).err().expect("adopt must fail");
+    assert!(
+        format!("{err:#}").contains("state version"),
+        "unexpected error: {err:#}"
+    );
+}

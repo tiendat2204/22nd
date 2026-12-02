@@ -18,6 +18,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 
 use crate::screen::{self, Screen, Size};
+use crate::state;
 
 /// What to run inside the PTY.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,7 +510,10 @@ impl Session {
             let _ = t.writer.join();
         }
         let exit = self.exited();
-        let state = Vec::new();
+        let title = self.title();
+        // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
+        // blank screen rather than lose (and kill) the child.
+        let state = state::export(&mut lock(&self.term), title.as_deref()).unwrap_or_default();
         self.disarmed = true;
         if let Some(child) = lock(&self.child).take() {
             // Dropping portable-pty's child would not signal it either, but it must not be
@@ -526,17 +530,21 @@ impl Session {
 
     /// Take over a session frozen by [`Session::freeze`] (possibly in another process). The
     /// adopted session is not the child's parent, so its exit code is reported as unknown.
+    /// An empty `state` starts a blank terminal of the PTY's current size.
     pub fn adopt(frozen: Frozen) -> anyhow::Result<Session> {
         let Frozen {
             master,
             pid,
-            state: _,
+            state,
             exit,
         } = frozen;
-        set_nonblocking(master.as_fd()).context("pty master non-blocking")?;
-        let size = normalize(get_winsize(master.as_fd()).unwrap_or(Size { cols: 80, rows: 24 }));
-        let parts =
-            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
+        let parts = if state.is_empty() {
+            let size = get_winsize(master.as_fd()).unwrap_or(Size { cols: 80, rows: 24 });
+            let size = normalize(size);
+            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?
+        } else {
+            Parts::new(|proxy| state::import(&state, proxy))?
+        };
         let mut session = Session::start(master, parts, None, Some(pid), exit)?;
         session.adopted = true;
         Ok(session)
