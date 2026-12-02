@@ -54,13 +54,19 @@ fn write_atomic(target: &Path, data: &[u8], mode: u32) -> Result<(), AccountErro
     res.map_err(Into::into)
 }
 
+/// Id reserved for the owner's own login; never a real account.
+const RESERVED_ID: &str = "system";
+
 pub fn load_registry(layout: &Layout) -> Registry {
     let path = layout.registry_file();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Registry::default();
     };
     match serde_json::from_str::<Registry>(&text) {
-        Ok(r) if r.version == 1 => r,
+        Ok(mut r) if r.version == 1 => {
+            r.accounts.retain(|a| a.id.as_str() != RESERVED_ID);
+            r
+        }
         _ => {
             let _ = std::fs::rename(&path, layout.accounts_dir().join("accounts.json.bad"));
             Registry::default()
@@ -124,7 +130,8 @@ pub fn read_selection(layout: &Layout, tool: Tool) -> Selection {
         return Selection::System;
     };
     match AccountId::parse(text.trim()) {
-        Ok(id) => Selection::Account(id),
+        Ok(id) if id.as_str() != RESERVED_ID => Selection::Account(id),
+        Ok(_) => Selection::System,
         Err(_) => Selection::System,
     }
 }
@@ -133,7 +140,66 @@ pub fn write_selection(layout: &Layout, tool: Tool, sel: &Selection) -> Result<(
     mkdir_private(&layout.accounts_dir())?;
     let content = match sel {
         Selection::System => String::new(),
+        Selection::Account(id) if id.as_str() == RESERVED_ID => {
+            return Err(AccountError::InvalidId(id.to_string()));
+        }
         Selection::Account(id) => format!("{id}\n"),
     };
     write_atomic(&layout.selected_file(tool), content.as_bytes(), 0o600)
+}
+
+pub fn create_account_dir(
+    layout: &Layout,
+    tool: Tool,
+    id: &AccountId,
+) -> Result<PathBuf, AccountError> {
+    mkdir_private(&layout.tool_dir(tool))?;
+    let dir = layout.account_dir(tool, id);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(AccountError::Io("exists".into()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn is_real_dir(p: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::symlink_metadata(p)?.file_type().is_dir())
+}
+
+/// Unlink files and symlinks, recurse into real directories. Never follows a link.
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if std::fs::symlink_metadata(&path)?.file_type().is_dir() {
+            remove_tree(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+pub fn remove_account_dir(layout: &Layout, tool: Tool, id: &AccountId) -> Result<(), AccountError> {
+    let path = layout.account_dir(tool, id);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.file_type().is_dir() => return Err(AccountError::UnsafePath(path)),
+        Ok(_) => {}
+    }
+    let tool_dir = layout.tool_dir(tool);
+    // The tool dir and accounts dir must themselves be real directories, not links.
+    if !is_real_dir(&tool_dir)? || !is_real_dir(&layout.accounts_dir())? {
+        return Err(AccountError::UnsafePath(path));
+    }
+    let parent = path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or_else(|| AccountError::UnsafePath(path.clone()))?;
+    if parent != std::fs::canonicalize(&tool_dir)? {
+        return Err(AccountError::UnsafePath(path));
+    }
+    remove_tree(&path).map_err(Into::into)
 }
