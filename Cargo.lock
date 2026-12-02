@@ -3570,6 +3570,7 @@ dependencies = [
  "twenty2nd-git",
  "twenty2nd-proto",
  "twenty2nd-term",
+ "twenty2nd-ui",
  "unicode-normalization",
 ]
 
@@ -3639,6 +3640,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "twenty2nd-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]
