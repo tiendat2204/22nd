@@ -64,7 +64,8 @@ if [ -z "$real" ]; then
   echo "22nd: {name} not found on PATH" >&2
   exit 127
 fi
-if [ -z "$id" ]; then
+# Empty or `system`: the owner's own login, binary run unchanged.
+if [ -z "$id" ] || [ "$id" = system ]; then
   exec "$real" "$@"
 fi
 case $id in
@@ -74,6 +75,10 @@ case $id in
     ;;
 esac
 dir=$root/accounts/{name}/$id
+if [ -L "$dir" ]; then
+  printf "22nd: {name} account dir for '%s' is a symlink; refusing to use it\n" "$id" >&2
+  exit 1
+fi
 if [ ! -d "$dir" ]; then
   printf "22nd: selected {name} account '%s' no longer exists; choose another in 22nd\n" "$id" >&2
   exit 1

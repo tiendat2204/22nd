@@ -338,3 +338,48 @@ fn install_is_idempotent() {
         shim_script(&env.layout.root, Tool::Claude)
     );
 }
+
+#[test]
+fn system_selection_runs_real_binary() {
+    // Track P writes `system` for the owner's own login: same as an empty selection.
+    let env = setup();
+    env.select(Tool::Claude, "system");
+    let mut cmd = env.cmd(Tool::Claude, &["a b"]);
+    cmd.env("ANTHROPIC_API_KEY", "x");
+    let (code, out, err) = run(cmd);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(line(&out, "TOOL"), "claude");
+    assert_eq!(line(&out, "CFG"), "none");
+    assert_eq!(line(&out, "ARGS"), "a b");
+    // Unchanged: auth overrides are left alone in system mode.
+    assert_eq!(line(&out, "APIKEY"), "set");
+
+    env.select(Tool::Codex, "system");
+    let (code, out, err) = run(env.cmd(Tool::Codex, &[]));
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(line(&out, "CODEXHOME"), "none");
+
+    // The one-shot override `system` beats a selected account.
+    env.select(Tool::Claude, "work");
+    env.make_account(Tool::Claude, "work");
+    let mut cmd = env.cmd(Tool::Claude, &[]);
+    cmd.env("TWENTY2ND_CLAUDE_ACCOUNT", "system");
+    let (code, out, err) = run(cmd);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(line(&out, "CFG"), "none");
+}
+
+#[test]
+fn symlinked_account_dir_is_refused() {
+    let env = setup();
+    let elsewhere = env.tmp.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(env.layout.tool_dir(Tool::Claude)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, env.layout.tool_dir(Tool::Claude).join("work")).unwrap();
+    env.select(Tool::Claude, "work");
+    let (code, out, err) = run(env.cmd(Tool::Claude, &[]));
+    assert_eq!(code, 1, "stdout: {out}");
+    assert!(err.contains("'work'"), "stderr: {err}");
+    assert!(err.contains("symlink"), "stderr: {err}");
+    assert!(!out.contains("TOOL="), "real binary must not run: {out}");
+}
