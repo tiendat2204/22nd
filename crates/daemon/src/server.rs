@@ -1,1 +1,159 @@
-//! Socket server lifecycle. Owned by Track A.
+//! Daemon lifecycle: lock, socket, accept loop, ticker and idle exit.
+
+use std::fmt;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context};
+use twenty2nd_agent::ProbeFactory;
+use twenty2nd_proto::paths::{Paths, MAX_SOCKET_PATH};
+
+use crate::conn;
+use crate::lockfile;
+
+/// How often exits, titles and agent status are polled, and idleness is checked.
+pub const TICK: Duration = Duration::from_millis(250);
+
+pub struct ServerConfig {
+    pub paths: Paths,
+    /// Exit after this long with no sessions and no clients.
+    pub idle_exit: Duration,
+    /// Build id reported in `Welcome`.
+    pub build: String,
+    pub probe_factory: ProbeFactory,
+}
+
+/// One line to stderr (`daemon.log`). Callers pass only ids, basenames and exit codes: never
+/// input bytes, env values or argv.
+pub fn log(args: fmt::Arguments<'_>) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!("{secs} 22nd-daemon[{}]: {args}", std::process::id());
+}
+
+/// Counts live client connections; decrements on drop (also on panic).
+struct ClientGuard(Arc<AtomicUsize>);
+
+impl ClientGuard {
+    fn new(count: &Arc<AtomicUsize>) -> ClientGuard {
+        count.fetch_add(1, Ordering::SeqCst);
+        ClientGuard(Arc::clone(count))
+    }
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn same_user(stream: &UnixStream) -> bool {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: plain syscall writing into two locals.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    // SAFETY: plain syscall.
+    rc == 0 && uid == unsafe { libc::geteuid() }
+}
+
+/// Serve until idle. Returns `Ok(())` at once when another daemon holds the lock.
+pub fn run(config: ServerConfig) -> anyhow::Result<()> {
+    let ServerConfig {
+        paths,
+        idle_exit,
+        build,
+        probe_factory: _,
+    } = config;
+
+    paths
+        .ensure()
+        .with_context(|| format!("create {}", paths.root.display()))?;
+    let Some(lock) = lockfile::try_lock(&paths.lock())
+        .with_context(|| format!("lock {}", paths.lock().display()))?
+    else {
+        return Ok(());
+    };
+
+    let socket = paths.socket();
+    let len = socket.as_os_str().len();
+    if len > MAX_SOCKET_PATH {
+        bail!(
+            "socket path too long ({len} bytes, max {MAX_SOCKET_PATH}): {}",
+            socket.display()
+        );
+    }
+    // We hold the lock, so any socket file left behind belongs to a dead daemon.
+    match std::fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", socket.display())),
+    }
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", socket.display()))?;
+    log(format_args!("listening"));
+
+    let clients = Arc::new(AtomicUsize::new(0));
+    std::thread::Builder::new()
+        .name("22nd-accept".into())
+        .spawn({
+            let clients = Arc::clone(&clients);
+            move || accept_loop(listener, clients, build)
+        })
+        .context("spawn accept thread")?;
+
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        std::thread::sleep(TICK);
+        let idle = clients.load(Ordering::SeqCst) == 0;
+        if !idle {
+            idle_since = None;
+            continue;
+        }
+        let since = *idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= idle_exit {
+            break;
+        }
+    }
+
+    log(format_args!("idle, exiting"));
+    let _ = std::fs::remove_file(&socket);
+    drop(lock);
+    Ok(())
+}
+
+fn accept_loop(listener: UnixListener, clients: Arc<AtomicUsize>, build: String) {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                log(format_args!("accept: {e}"));
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if !same_user(&stream) {
+            log(format_args!("rejected a peer with another uid"));
+            continue;
+        }
+        let guard = ClientGuard::new(&clients);
+        let build = build.clone();
+        let spawned = std::thread::Builder::new()
+            .name("22nd-conn".into())
+            .spawn(move || {
+                let _guard = guard;
+                conn::serve(stream, &build);
+            });
+        if let Err(e) = spawned {
+            log(format_args!("spawn connection thread: {e}"));
+        }
+    }
+}
