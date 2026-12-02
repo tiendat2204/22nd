@@ -1,6 +1,6 @@
 //! Every session the daemon owns, and the events clients mirror them by.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -75,6 +75,63 @@ impl Entry {
     }
 }
 
+/// What a coalesced subscriber has queued but not yet taken.
+#[derive(Default)]
+struct Queued {
+    dirty: HashSet<SessionId>,
+    info: HashMap<SessionId, SessionInfo>,
+}
+
+/// The consumer side of [`Registry::subscribe_coalesced`]: at most one `Dirty` and one `Info`
+/// per session sit in the channel at a time, so a client that stops reading costs memory
+/// bounded by the number of sessions, not by output.
+#[derive(Clone, Default)]
+pub struct Coalescer(Arc<Mutex<Queued>>);
+
+impl Coalescer {
+    /// Call on receiving `Dirty(id)`, before reading the screen: later output queues a new one.
+    pub fn take_dirty(&self, id: SessionId) {
+        lock(&self.0).dirty.remove(&id);
+    }
+
+    /// Call on receiving `Info(_)` for `id`: the latest info (the event's payload may be older);
+    /// `None` when the session was removed meanwhile.
+    pub fn take_info(&self, id: SessionId) -> Option<SessionInfo> {
+        lock(&self.0).info.remove(&id)
+    }
+}
+
+enum Subscriber {
+    /// Every event.
+    Plain(Sender<RegistryEvent>),
+    Coalesced(Sender<RegistryEvent>, Coalescer),
+}
+
+impl Subscriber {
+    /// `false` once the receiver is gone.
+    fn deliver(&self, event: &RegistryEvent) -> bool {
+        match self {
+            Subscriber::Plain(tx) => tx.send(event.clone()).is_ok(),
+            Subscriber::Coalesced(tx, c) => {
+                let send = {
+                    let mut q = lock(&c.0);
+                    match event {
+                        RegistryEvent::Dirty(id) => q.dirty.insert(*id),
+                        RegistryEvent::Info(info) => q.info.insert(info.id, info.clone()).is_none(),
+                        RegistryEvent::Removed(id) => {
+                            q.dirty.remove(id);
+                            q.info.remove(id);
+                            true
+                        }
+                    }
+                };
+                // A failed send means the receiver is gone; a skipped one is still alive.
+                !send || tx.send(event.clone()).is_ok()
+            }
+        }
+    }
+}
+
 struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
@@ -84,7 +141,7 @@ struct Inner {
 pub struct Registry {
     me: Weak<Registry>,
     inner: Mutex<Inner>,
-    subscribers: Mutex<Vec<Sender<RegistryEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
     probe_factory: ProbeFactory,
 }
 
@@ -125,11 +182,20 @@ impl Registry {
 
     /// Receive every event from now on; dropped once the receiver is gone.
     pub fn subscribe(&self, tx: Sender<RegistryEvent>) {
-        lock(&self.subscribers).push(tx);
+        lock(&self.subscribers).push(Subscriber::Plain(tx));
+    }
+
+    /// Like [`subscribe`](Self::subscribe), but a `Dirty` or `Info` for a session is not sent
+    /// again until the consumer took the previous one through the returned [`Coalescer`].
+    /// `Removed` is always sent. Client connections use this.
+    pub fn subscribe_coalesced(&self, tx: Sender<RegistryEvent>) -> Coalescer {
+        let c = Coalescer::default();
+        lock(&self.subscribers).push(Subscriber::Coalesced(tx, c.clone()));
+        c
     }
 
     fn broadcast(&self, event: RegistryEvent) {
-        lock(&self.subscribers).retain(|tx| tx.send(event.clone()).is_ok());
+        lock(&self.subscribers).retain(|s| s.deliver(&event));
     }
 
     fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
@@ -278,5 +344,56 @@ impl Registry {
                 self.broadcast(RegistryEvent::Info(info));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use twenty2nd_agent::null_probe_factory;
+    use twenty2nd_term::CommandSpec;
+
+    fn sh(script: &str) -> SpawnSpec {
+        SpawnSpec {
+            command: CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            tag: "/w".into(),
+        }
+    }
+
+    /// Review finding I2: a client that never reads must not make its event queue grow with
+    /// output; at most one `Dirty` and one `Info` per session wait for it.
+    #[test]
+    fn stalled_client_memory_is_bounded() {
+        let registry = Registry::new(1, null_probe_factory());
+        let (tx, rx) = mpsc::channel();
+        let _queue = registry.subscribe_coalesced(tx);
+        let size = Size { cols: 80, rows: 24 };
+        let a = registry.spawn(sh("yes | head -50000"), size).unwrap();
+        let b = registry.spawn(sh("yes no | head -50000"), size).unwrap();
+        let start = Instant::now();
+        while registry.list().iter().any(|i| i.exit.is_none()) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "children never exited"
+            );
+            registry.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        registry.tick();
+        let queued: Vec<RegistryEvent> = rx.try_iter().collect();
+        assert!(
+            queued.len() <= 2 * 2,
+            "{} events queued for a stalled client",
+            queued.len()
+        );
+        registry.kill(a).unwrap();
+        registry.kill(b).unwrap();
     }
 }

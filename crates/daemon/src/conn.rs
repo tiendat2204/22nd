@@ -18,12 +18,13 @@ use twenty2nd_proto::frame::{encode_frame, read_frame, write_frame, FrameError, 
 use twenty2nd_proto::{diff, ClientMsg, DaemonMsg, SessionId, PROTOCOL_VERSION};
 use twenty2nd_term::Screen;
 
-use crate::registry::{Registry, RegistryEvent};
+use crate::registry::{Coalescer, Registry, RegistryEvent};
 
 /// A peer must send `Hello` this soon after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A client that accepts no bytes for this long is disconnected (it reconnects when it wakes).
-/// This also bounds how many events can queue up for a stalled client.
+/// (Memory for a stalled client is bounded separately: its event queue is coalesced per
+/// session, see `Registry::subscribe_coalesced`.)
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// At most one screen frame per session per this interval.
 const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
@@ -125,13 +126,13 @@ pub fn serve(mut stream: UnixStream, registry: Arc<Registry>, build: &str) {
         closed: AtomicBool::new(false),
     });
     let (tx, rx) = mpsc::channel();
-    registry.subscribe(tx.clone());
+    let queue = registry.subscribe_coalesced(tx.clone());
     let writer = std::thread::Builder::new()
         .name("22nd-conn-writer".into())
         .spawn({
             let shared = Arc::clone(&shared);
             let registry = Arc::clone(&registry);
-            move || write_loop(&shared, &registry, rx)
+            move || write_loop(&shared, &registry, &queue, rx)
         });
     if writer.is_err() {
         return;
@@ -326,7 +327,12 @@ impl Writer<'_> {
     }
 }
 
-fn write_loop(shared: &Shared, registry: &Registry, rx: Receiver<RegistryEvent>) {
+fn write_loop(
+    shared: &Shared,
+    registry: &Registry,
+    queue: &Coalescer,
+    rx: Receiver<RegistryEvent>,
+) {
     let mut w = Writer {
         shared,
         registry,
@@ -355,9 +361,14 @@ fn write_loop(shared: &Shared, registry: &Registry, rx: Receiver<RegistryEvent>)
         for e in events {
             match e {
                 RegistryEvent::Dirty(id) => {
+                    queue.take_dirty(id);
                     w.pending.insert(id);
                 }
-                RegistryEvent::Info(info) => notices.push(DaemonMsg::Info { info }),
+                RegistryEvent::Info(info) => {
+                    if let Some(info) = queue.take_info(info.id) {
+                        notices.push(DaemonMsg::Info { info });
+                    }
+                }
                 RegistryEvent::Removed(id) => {
                     w.forget(id);
                     notices.push(DaemonMsg::Removed { session: id });
