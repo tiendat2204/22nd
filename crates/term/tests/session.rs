@@ -156,8 +156,8 @@ fn flood_does_not_block() {
 fn write_does_not_block_when_child_not_reading() {
     // In canonical mode macOS discards input past the line limit instead of blocking, so put
     // the tty in raw mode first; then the input queue fills and a direct write would block.
-    let s = spawn("stty raw -echo; echo ready; sleep 5");
-    wait_for(&s, |scr| row_text(scr, 0).starts_with("ready"), TIMEOUT);
+    let s = spawn("stty raw -echo; printf READY; sleep 5");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("READY"), TIMEOUT);
     let data = vec![b'x'; 1024 * 1024];
     let t = Instant::now();
     s.write(&data).expect("write");
