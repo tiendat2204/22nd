@@ -192,28 +192,40 @@ struct Input {
     quit: bool,
 }
 
-fn translate(events: &[Event], screen: &Screen, hovered: bool, cell_h: f32) -> Input {
-    // A string the IME commits must reach the PTY once. On macOS winit suppresses the key
-    // event for IME-handled keys, but if an integration also reports it as `Text` in the
-    // same frame, that `Text` copy is dropped here (whichever order they arrive in).
-    let mut commits: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Ime(ImeEvent::Commit(t)) if !t.is_empty() => Some(t.as_str()),
-            _ => None,
-        })
-        .collect();
-
-    let mut input = Input::default();
-    for event in events {
-        match event {
-            Event::Text(text) => {
-                if let Some(i) = commits.iter().position(|c| c == text) {
-                    commits.swap_remove(i);
-                    continue;
-                }
-                input.bytes.extend(encode_text(text));
+/// Marks `Event::Text`s that only repeat an IME commit.
+///
+/// A string the IME commits must reach the PTY once. On macOS winit suppresses the key event
+/// for IME-handled keys, but an integration could also report the commit as `Text`. Such a
+/// copy sits right next to its `Commit`, so only a `Text` immediately after (or else before)
+/// a non-empty `Commit` with the same string counts, and each `Commit` cancels at most one.
+/// Any other matching `Text` was a separate keystroke and is kept.
+fn ime_duplicate_texts(events: &[Event]) -> Vec<bool> {
+    let mut duplicate = vec![false; events.len()];
+    for (i, event) in events.iter().enumerate() {
+        let Event::Ime(ImeEvent::Commit(commit)) = event else {
+            continue;
+        };
+        if commit.is_empty() {
+            continue;
+        }
+        let neighbours = [i.checked_add(1), i.checked_sub(1)];
+        for j in neighbours.into_iter().flatten() {
+            if matches!(events.get(j), Some(Event::Text(t)) if t == commit) && !duplicate[j] {
+                duplicate[j] = true;
+                break;
             }
+        }
+    }
+    duplicate
+}
+
+fn translate(events: &[Event], screen: &Screen, hovered: bool, cell_h: f32) -> Input {
+    let duplicate = ime_duplicate_texts(events);
+    let mut input = Input::default();
+    for (i, event) in events.iter().enumerate() {
+        match event {
+            Event::Text(_) if duplicate[i] => {}
+            Event::Text(text) => input.bytes.extend(encode_text(text)),
             Event::Ime(ImeEvent::Commit(text)) => {
                 input.preedit = Some(String::new());
                 input.bytes.extend(encode_text(text));
@@ -553,6 +565,13 @@ mod tests {
         assert_eq!(bytes(std::slice::from_ref(&commit)), "ệ".as_bytes());
         assert_eq!(bytes(&[commit.clone(), text.clone()]), "ệ".as_bytes());
         assert_eq!(bytes(&[text, commit]), "ệ".as_bytes());
+    }
+
+    #[test]
+    fn ime_dedupe_only_adjacent() {
+        let commit = Event::Ime(ImeEvent::Commit("a".into()));
+        let events = [commit, Event::Text("b".into()), Event::Text("a".into())];
+        assert_eq!(bytes(&events), b"aba");
     }
 
     #[test]
