@@ -1,0 +1,13 @@
+[package]
+name = "twenty2nd-term"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_term"
+
+[dependencies]
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+anyhow = "1"
