@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>22nd — UI 2 terminal native</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #09090b; --fg: #fafafa; --dim: #a1a1aa; --faint: #71717a; --surf: #27272a;
+    --rule: #27272a; --sel: #141416;
+    --run: #4ade80; --wait: #facc15; --orange: #d97757;
+    --hatch: repeating-linear-gradient(135deg, #1f1f22 0 1px, transparent 0 50%) 0 0 / 10px 10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1440px; height: 900px; overflow: hidden; background: var(--bg); color: var(--fg);
+    font: 400 12.5px/20px "IBM Plex Mono", monospace; -webkit-font-smoothing: antialiased; }
+  .doto { font-family: "Doto", monospace; font-weight: 900; }
+  .dim { color: var(--dim); } .faint { color: var(--faint); } .run { color: var(--run); } .wait { color: var(--wait); }
+  .win { display: grid; grid-template-columns: 300px 1fr; grid-template-rows: 36px 1fr 24px; height: 900px; }
+
+  .title { border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); display: flex; align-items: center; padding: 0 14px; }
+  .lights { display: flex; gap: 8px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .title .doto { margin-left: auto; font-size: 18px; line-height: 1; }
+  .tabs { display: flex; border-bottom: 1px solid var(--rule); white-space: pre; }
+  .tab { display: flex; align-items: center; padding: 0 14px; color: var(--dim); border-right: 1px solid var(--rule); }
+  .tab.on { background: var(--fg); color: var(--bg); font-weight: 600; }
+  .tabs .fill { flex: 1; background: var(--hatch); }
+  .tabs .hint { display: flex; align-items: center; padding: 0 14px; color: var(--faint); border-left: 1px solid var(--rule); }
+
+  .side { border-right: 1px solid var(--rule); display: flex; flex-direction: column; min-height: 0; }
+  .tree { padding: 10px 0 8px; }
+  .tree > div { padding: 0 14px; display: flex; white-space: pre; }
+  .tree .g { color: #52525b; }
+  .tree .gg { color: #3f3f46; }
+  .tree .n { flex: 1; overflow: hidden; }
+  .tree .m { color: var(--faint); width: 30px; text-align: right; }
+  .tree .s { width: 22px; text-align: right; }
+  .tree .sel { background: var(--fg); color: var(--bg); }
+  .tree .sel .g, .tree .sel .gg, .tree .sel .m { color: #52525b; }
+  .tree .repo { font-weight: 600; }
+  .hatch { flex: 1; background: var(--hatch); border-top: 1px solid var(--rule); position: relative; }
+  .legend { border-top: 1px solid var(--rule); padding: 8px 14px; white-space: pre; color: var(--faint); font-size: 11.5px; line-height: 18px; }
+
+  .main { display: grid; grid-template-rows: 1fr 300px; min-height: 0; }
+  .pane { display: flex; flex-direction: column; min-height: 0; }
+  .pane + .pane { border-top: 1px solid var(--rule); }
+  .phead { height: 30px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--rule); white-space: pre; }
+  .phead .r { margin-left: auto; color: var(--faint); }
+  .body { flex: 1; display: grid; grid-template-columns: 1fr 230px; min-height: 0; }
+  .term { padding: 10px 16px; white-space: pre; overflow: hidden; font-size: 12.5px; line-height: 19px; }
+  .gutter { border-left: 1px solid var(--rule); background: var(--hatch); }
+  .u { background: #18181b; display: block; margin: 0 -16px; padding: 0 16px; }
+  .add { background: rgba(74,222,128,.10); display: block; margin: 0 -16px; padding: 0 16px; }
+  .ln { color: var(--faint); }
+  .rule { color: var(--surf); }
+  .cur { background: var(--fg); color: var(--bg); }
+
+  /* side gutter "spec" for the claude pane */
+  .info { border-left: 1px solid var(--rule); display: flex; flex-direction: column; }
+  .info .kv { white-space: pre; padding: 10px 14px; line-height: 19px; color: var(--dim); }
+  .info .kv b { color: var(--faint); font-weight: 400; }
+  .info .hatch { border-top: 1px solid var(--rule); }
+
+  .status { grid-column: 1 / 3; display: flex; align-items: center; white-space: pre; font-size: 12px; border-top: 1px solid var(--rule); }
+  .status .sess { background: var(--fg); color: var(--bg); padding: 0 12px; height: 100%; display: flex; align-items: center; font-weight: 600; }
+  .status > span { padding: 0 12px; }
+  .status .r { margin-left: auto; color: var(--dim); }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="title">
+    <div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <span class="doto">22nd</span>
+  </div>
+
+  <div class="tabs">
+    <div class="tab on"> 1:claude* </div>
+    <div class="tab"> 2:cargo </div>
+    <div class="tab"> 3:zsh </div>
+    <div class="fill"></div>
+    <div class="hint">⌘T new  ⌘D split  ⌘K run</div>
+  </div>
+
+  <aside class="side">
+    <div class="tree">
+<div><span class="n"><span class="run">➜</span> <span class="dim">~/code</span></span></div><div><span class="n repo"><span class="g">├─ </span>api-server</span></div><div><span class="n dim"><span class="g">│  ├─ </span>main</span><span class="m"></span><span class="s faint">○</span></div><div class="sel"><span class="n"><span class="g">│  ├─ </span>feat/rate-limit</span><span class="m">+3</span><span class="s" style="color:#15803d">●</span></div><div><span class="n dim"><span class="g">│  └─ </span>fix/pool-timeout</span><span class="m">+1</span><span class="s wait">●</span></div><div><span class="n repo"><span class="g">├─ </span>web-app</span></div><div><span class="n dim"><span class="g">│  ├─ </span>main</span><span class="m"></span><span class="s faint">○</span></div><div><span class="n dim"><span class="g">│  ├─ </span>feat/onboarding-v2</span><span class="m">+7</span><span class="s run">●</span></div><div><span class="n dim"><span class="g">│  └─ </span>chore/deps-bump</span><span class="m">+2</span><span class="s wait">●</span></div><div><span class="n repo"><span class="g">├─ </span>mobile</span></div><div><span class="n dim"><span class="g">│  ├─ </span>main</span><span class="m"></span><span class="s faint">○</span></div><div><span class="n dim"><span class="g">│  └─ </span>fix/push-tokens</span><span class="m">+2</span><span class="s faint">○</span></div><div><span class="n repo"><span class="g">├─ </span>infra</span></div><div><span class="n dim"><span class="g">│  ├─ </span>main</span><span class="m"></span><span class="s faint">○</span></div><div><span class="n dim"><span class="g">│  └─ </span>tf/eu-west-2</span><span class="m">+1</span><span class="s wait">●</span></div><div><span class="n repo"><span class="g">└─ </span>22nd</span></div><div><span class="n dim"><span class="g">   └─ </span>main</span><span class="m">+12</span><span class="s run">●</span></div><div>&nbsp;</div><div><span class="n"><span class="faint">➜</span> <span class="cur"> </span></span></div>
+    </div>
+    <div class="hatch"></div>
+    <div class="legend"><span class="run">●</span> running 3   <span class="wait">●</span> waiting 3   ○ idle 6
+5 repos · 12 worktrees · 28 dirty</div>
+  </aside>
+
+  <main class="main">
+    <section class="pane">
+      <div class="phead"><span><span class="run">➜</span> <span class="dim">api-server</span> <span class="faint">git:(</span>feat/rate-limit<span class="faint">)</span> <span class="wait">✗</span> claude</span><span class="r">[1] running 00:12:41</span></div>
+      <div class="body">
+<div class="term"><span class="u"><span class="faint">&gt;</span> add per-ip rate limiting to POST /v1/sessions, 10 req/s burst 20</span>
+⏺ I'll add a token-bucket layer in front of the sessions router. Checking how
+  middleware is wired first.
+
+<span class="run">⏺</span> <b>Read</b>(src/http/router.rs)
+  <span class="faint">⎿  Read 142 lines</span>
+
+<span class="run">⏺</span> <b>Update</b>(src/http/middleware/rate_limit.rs)
+  <span class="faint">⎿  Updated rate_limit.rs with 48 additions</span>
+<span class="add"><span class="ln">     12 </span>+ pub struct RateLimit {</span><span class="add"><span class="ln">     13 </span>+     buckets: DashMap&lt;IpAddr, Bucket&gt;,</span><span class="add"><span class="ln">     14 </span>+     rate: u32, burst: u32,</span><span class="add"><span class="ln">     15 </span>+ }</span>
+<span class="run">⏺</span> <b>Bash</b>(cargo test -p api rate_limit)
+  <span class="faint">⎿  test result: ok. 4 passed; 0 failed</span>
+
+<span style="color:var(--orange)">✶ Wiring…</span> <span class="faint">(esc to interrupt · 41s · ↓ 1.8k tokens)</span>
+
+<span class="rule">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="dim">&gt;</span> <span class="cur"> </span><span class="faint">Try "add a test for the 429 path"</span>
+<span class="rule">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span class="faint">  ⏵⏵ accept edits on (shift+tab to cycle)</span></div>
+        <div class="info">
+<div class="kv"><b>agent  </b> claude
+<b>state  </b> <span class="run">running</span>
+<b>pid    </b> 48213
+<b>uptime </b> 00:12:41
+<b>tokens </b> 1.8k ↓
+<b>diff   </b> +48 −0
+<b>files  </b> 3 changed
+<b>ahead  </b> 2</div>
+          <div class="hatch"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="phead"><span><span class="run">➜</span> <span class="dim">api-server</span> <span class="faint">git:(</span>feat/rate-limit<span class="faint">)</span> <span class="wait">✗</span> cargo run --bin api</span><span class="r">[2] :8080 00:09:02</span></div>
+      <div class="body">
+<div class="term"><span class="faint">09:43:30.551</span>  <span class="run">INFO</span> api: reload: rate_limit.rs changed
+<span class="run">   Compiling</span> api v0.4.1 (~/code/api-server/crates/api)
+<span class="run">    Finished</span> `dev` profile [unoptimized] target(s) in 2.17s
+<span class="faint">09:43:33.020</span>  <span class="run">INFO</span> api: listening on 127.0.0.1:8080
+<span class="faint">09:43:40.418</span>  <span class="run">INFO</span> http: POST /v1/sessions   201 10.3ms
+<span class="faint">09:43:40.421</span>  <span class="run">INFO</span> http: POST /v1/sessions   201  9.9ms
+<span class="faint">09:43:40.424</span>  <span class="wait">WARN</span> rate_limit: bucket empty key=ip:127.0.0.1 retry_after=850ms
+<span class="faint">09:43:40.424</span>  <span class="run">INFO</span> http: POST /v1/sessions   429  0.2ms
+<span class="faint">09:43:40.425</span>  <span class="run">INFO</span> http: POST /v1/sessions   429  0.1ms
+<span class="faint">09:43:41.290</span>  <span class="run">INFO</span> http: POST /v1/sessions   201 11.4ms
+<span class="faint">09:44:02.007</span>  <span class="run">INFO</span> http: GET  /v1/health     200  0.3ms
+<span class="cur"> </span></div>
+        <div class="gutter"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="status">
+    <span class="sess">[22nd]</span>
+    <span>api-server:feat/rate-limit</span>
+    <span class="faint">1:claude*  2:cargo  3:zsh</span>
+    <span class="r"><span class="run">●</span> 3 run  <span class="wait">●</span> 3 wait  <span class="faint">○</span> 6 idle  <span class="faint">│</span>  pty 14  <span class="faint">│</span>  09:44</span>
+  </footer>
+</div>
+</body>
+</html>
