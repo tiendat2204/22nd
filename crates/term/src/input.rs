@@ -41,6 +41,9 @@ pub fn encode_key(key: Key, mods: Mods, app_cursor: bool) -> Vec<u8> {
             let mut buf = [0u8; 4];
             c.encode_utf8(&mut buf).as_bytes().to_vec()
         }
+        // Shift+Enter is sent like Alt+Enter (ESC CR), which line editors such as Claude Code
+        // read as "insert a newline" instead of "submit".
+        Key::Enter if mods.shift => b"\x1b\r".to_vec(),
         Key::Enter => b"\r".to_vec(),
         Key::Backspace => b"\x7f".to_vec(),
         Key::Tab if mods.shift => b"\x1b[Z".to_vec(),
@@ -123,6 +126,17 @@ mod tests {
     #[test]
     fn enter_is_cr() {
         assert_eq!(encode_key(Key::Enter, NONE, false), b"\r");
+    }
+
+    #[test]
+    fn shift_enter_is_esc_cr() {
+        let shift = Mods {
+            shift: true,
+            ..NONE
+        };
+        let alt = Mods { alt: true, ..NONE };
+        assert_eq!(encode_key(Key::Enter, shift, false), b"\x1b\r");
+        assert_eq!(encode_key(Key::Enter, alt, false), b"\x1b\r");
     }
 
     #[test]

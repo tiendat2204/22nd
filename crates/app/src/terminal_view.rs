@@ -602,6 +602,12 @@ mod tests {
     }
 
     #[test]
+    fn shift_enter_is_esc_cr() {
+        assert_eq!(bytes(&[key(egui::Key::Enter, Modifiers::SHIFT)]), b"\x1b\r");
+        assert_eq!(bytes(&[key(egui::Key::Enter, Modifiers::NONE)]), b"\r");
+    }
+
+    #[test]
     fn cmd_keys_are_not_typed_and_cmd_q_quits() {
         let cmd = Modifiers {
             mac_cmd: true,
