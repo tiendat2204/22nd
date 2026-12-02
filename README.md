@@ -6,7 +6,7 @@ Inspired by Orca (stablyai/orca, MIT).
 
 ## Status
 
-M0: terminal spike.
+M0: terminal spike — awaiting owner check (see docs/m0-report.md).
 
 ## Build
 

@@ -55,6 +55,11 @@ impl TerminalView {
         })
     }
 
+    /// Exit code of the child once it has ended.
+    pub fn exited(&self) -> Option<i32> {
+        self.session.exited()
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let id = ui.scope_id().with("terminal");

@@ -16,7 +16,21 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.terminal.ui(ui);
+        if let Some(code) = self.terminal.exited() {
+            let rect = ui.max_rect();
+            ui.painter_at(rect).text(
+                rect.left_bottom() + egui::vec2(12.0, -12.0),
+                egui::Align2::LEFT_BOTTOM,
+                exit_message(code),
+                egui::FontId::monospace(14.0),
+                theme::DIM,
+            );
+        }
     }
+}
+
+fn exit_message(code: i32) -> String {
+    format!("process exited (code {code})")
 }
 
 fn main() -> eframe::Result {
@@ -31,8 +45,21 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install_fonts(&cc.egui_ctx);
-            let terminal = TerminalView::spawn(&cc.egui_ctx, CommandSpec::login_shell())?;
+            let mut cmd = CommandSpec::login_shell();
+            cmd.cwd = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let terminal = TerminalView::spawn(&cc.egui_ctx, cmd)?;
             Ok(Box::new(App { terminal }))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_message;
+
+    #[test]
+    fn exit_message_includes_code() {
+        assert_eq!(exit_message(0), "process exited (code 0)");
+        assert_eq!(exit_message(130), "process exited (code 130)");
+    }
 }
