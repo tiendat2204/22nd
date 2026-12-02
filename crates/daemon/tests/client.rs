@@ -252,3 +252,40 @@ fn reconnects_to_new_daemon() {
     let _ = new.kill();
     let _ = new.wait();
 }
+
+#[test]
+fn client_survives_daemon_idle_exit() {
+    let (_dir, paths) = temp_home();
+    // A daemon that exits after 1 s without clients or sessions.
+    let mut first = Command::new(exe())
+        .env("TWENTY2ND_HOME", &paths.root)
+        .env("TWENTY2ND_IDLE_EXIT_SECS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    wait_until("socket", TIMEOUT, || paths.socket().exists());
+    // Its socket is gone: it is shutting down and may still hold the lock, so a daemon
+    // launched now can find the lock taken and exit.
+    wait_until("idle shutdown", TIMEOUT, || !paths.socket().exists());
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch after idle exit");
+    let _guard = DaemonPid(client.daemon_pid());
+    assert_ne!(client.daemon_pid(), first.id());
+    assert_eq!(first.wait().unwrap().code(), Some(0));
+    assert!(client.sessions().is_ok());
+
+    // The daemon vanishes under a connected client (as after an idle exit): the client
+    // launches a new one instead of giving up.
+    let old = client.daemon_pid();
+    // SAFETY: plain syscall on the daemon this client launched.
+    unsafe { libc::kill(old as i32, libc::SIGKILL) };
+    let _ = std::fs::remove_file(paths.socket());
+    wait_until("relaunched daemon", Duration::from_secs(8), || {
+        client.connection() == ConnectionState::Connected
+            && client.daemon_pid() != old
+            && client.daemon_pid() != 0
+    });
+    let _guard2 = DaemonPid(client.daemon_pid());
+    assert!(client.sessions().is_ok());
+}
