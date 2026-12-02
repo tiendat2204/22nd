@@ -123,7 +123,13 @@ impl AccountsHome {
             let _ = remove_account_dir(&self.layout, tool, &id);
             return Err(e);
         }
-        self.select_locked(tool, &Selection::Account(id))?;
+        if let Err(e) = self.select_locked(tool, &Selection::Account(id.clone())) {
+            // Roll back so a retry gets the same id and nothing is left half-made.
+            reg.accounts.retain(|a| !(a.tool == tool && a.id == id));
+            let _ = save_registry(&self.layout, &reg);
+            let _ = remove_account_dir(&self.layout, tool, &id);
+            return Err(e);
+        }
         Ok(account)
     }
 
@@ -185,13 +191,19 @@ impl AccountsHome {
         )
         .is_ok();
         let _g = self.guard();
+        let mut reg = load_registry(&self.layout);
+        // Re-check under the lock: a concurrent remove may have won while we signed out.
+        if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
+            return Err(AccountError::NotFound(id.clone()));
+        }
+        // Delete the private dir (credentials) first; on failure keep the registry
+        // entry so the owner can retry. A dir that is already gone counts as removed.
+        remove_account_dir(&self.layout, tool, id)?;
         if read_selection(&self.layout, tool) == Selection::Account(id.clone()) {
             write_selection(&self.layout, tool, &Selection::System)?;
         }
-        let mut reg = load_registry(&self.layout);
         reg.accounts.retain(|a| !(a.tool == tool && &a.id == id));
         save_registry(&self.layout, &reg)?;
-        remove_account_dir(&self.layout, tool, id)?;
         Ok(RemoveOutcome { signed_out })
     }
 

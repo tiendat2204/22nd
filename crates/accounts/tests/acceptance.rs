@@ -130,11 +130,16 @@ fn running_agent_keeps_its_account() {
     e.pick(Tool::Claude, "a");
     let a = e.cfg(Tool::Claude, "a");
     e.session.write(b"claude slow\r").unwrap();
-    assert!(wait_for(&e.session, &format!("CFG={a}"), WAIT));
+    assert!(
+        wait_for(&e.session, &format!("CFG={a}"), WAIT),
+        "screen:\n{}",
+        screen_text(&e.session)
+    );
     e.pick(Tool::Claude, "b");
     assert!(
         wait_for(&e.session, &format!("CFG2={a}"), WAIT),
         "screen:\n{}",
         screen_text(&e.session)
     );
+    e.run("claude", &format!("CFG={}", e.cfg(Tool::Claude, "b")));
 }

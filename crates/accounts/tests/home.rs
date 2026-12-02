@@ -235,3 +235,44 @@ fn status_via_shim() {
         }
     );
 }
+
+#[test]
+fn add_rolls_back_when_linking_fails() {
+    let e = setup();
+    let h = e.home();
+    fs::write(&e.shared.claude_json, "not json").unwrap();
+    let r = h.add(Tool::Claude, "Work", 1);
+    assert!(r.is_err());
+    assert!(h.accounts(Tool::Claude).is_empty());
+    assert!(fs::symlink_metadata(h.layout().tool_dir(Tool::Claude).join("work")).is_err());
+    assert_eq!(h.selection(Tool::Claude), Selection::System);
+    fs::write(&e.shared.claude_json, "{}").unwrap();
+    assert_eq!(h.add(Tool::Claude, "Work", 2).unwrap().id, id("work"));
+}
+
+#[test]
+fn remove_twice_second_time_not_found() {
+    let e = setup();
+    let h = e.home();
+    e.fake("claude", "exit 0");
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    h.remove(Tool::Claude, &a.id, &e.path()).unwrap();
+    let r = h.remove(Tool::Claude, &a.id, &e.path());
+    assert!(matches!(r, Err(AccountError::NotFound(_))));
+}
+
+#[test]
+fn remove_keeps_registry_entry_when_dir_delete_fails() {
+    let e = setup();
+    let h = e.home();
+    e.fake("claude", "exit 0");
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    let dir = h.layout().account_dir(Tool::Claude, &a.id);
+    let other = e.tmp.join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    assert!(h.remove(Tool::Claude, &a.id, &e.path()).is_err());
+    assert_eq!(h.accounts(Tool::Claude).len(), 1);
+    assert!(other.exists());
+}
