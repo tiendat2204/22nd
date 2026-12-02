@@ -1,4 +1,6 @@
 #[allow(dead_code, reason = "wired into the workspace view in D5")]
+mod layout;
+#[allow(dead_code, reason = "wired into the workspace view in D5")]
 mod panes;
 mod selection;
 mod terminal_view;
