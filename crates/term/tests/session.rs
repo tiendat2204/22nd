@@ -1,0 +1,153 @@
+use std::time::{Duration, Instant};
+
+use twenty2nd_term::{palette, CommandSpec, Rgb, Screen, Session, Size};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+fn sh(script: &str) -> CommandSpec {
+    CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+    }
+}
+
+fn spawn(script: &str) -> Session {
+    Session::spawn(sh(script), Size { cols: 80, rows: 24 }).expect("spawn")
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .filter(|c| !c.wide_spacer)
+        .map(|c| c.ch)
+        .collect()
+}
+
+fn screen_text(scr: &Screen) -> String {
+    (0..scr.size.rows as usize)
+        .map(|r| row_text(scr, r))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Polls `screen()` until `pred` holds or `timeout` elapses; panics with the last screen on timeout.
+fn wait_for(s: &Session, pred: impl Fn(&Screen) -> bool, timeout: Duration) -> Screen {
+    let start = Instant::now();
+    loop {
+        let scr = s.screen();
+        if pred(&scr) {
+            return scr;
+        }
+        if start.elapsed() > timeout {
+            panic!("timed out; screen was:\n{}", screen_text(&scr));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn echo_appears() {
+    let s = spawn("printf hello");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("hello"), TIMEOUT);
+}
+
+#[test]
+fn sgr_red_foreground() {
+    let s = spawn("printf '\\033[31mR'");
+    let scr = wait_for(&s, |scr| scr.cells[0].ch == 'R', TIMEOUT);
+    let cell = &scr.cells[0];
+    assert_ne!(cell.fg, palette::DEFAULT_FG);
+    assert_eq!(cell.fg, palette::ANSI[1]);
+    assert_eq!(palette::DEFAULT_FG, Rgb(0xfa, 0xfa, 0xfa));
+    assert_eq!(palette::DEFAULT_BG, Rgb(0x09, 0x09, 0x0b));
+}
+
+#[test]
+fn vietnamese_utf8() {
+    let s = spawn("printf 'Tiếng Việt'");
+    wait_for(
+        &s,
+        |scr| row_text(scr, 0).starts_with("Tiếng Việt"),
+        TIMEOUT,
+    );
+}
+
+#[test]
+fn wide_char_takes_two_cells() {
+    let s = spawn("printf '中a'");
+    let scr = wait_for(&s, |scr| scr.cells[2].ch == 'a', TIMEOUT);
+    assert_eq!(scr.cells[0].ch, '中');
+    assert!(scr.cells[0].wide);
+    assert!(scr.cells[1].wide_spacer);
+    assert_eq!(scr.cells[2].ch, 'a');
+}
+
+#[test]
+fn alt_screen_round_trip() {
+    let s = spawn("printf 'base\\033[?1049hALT'; sleep 1; printf '\\033[?1049l'; sleep 5");
+    // `?1049h` saves the cursor but does not home it (xterm semantics), so `ALT` is printed
+    // after the 4 columns `base` occupied: row 0 reads "    ALT".
+    wait_for(
+        &s,
+        |scr| scr.alt_screen && row_text(scr, 0).trim_start().starts_with("ALT"),
+        TIMEOUT,
+    );
+    wait_for(
+        &s,
+        |scr| !scr.alt_screen && row_text(scr, 0).starts_with("base"),
+        TIMEOUT,
+    );
+}
+
+#[test]
+fn app_cursor_flag() {
+    let s = spawn("printf '\\033[?1h'");
+    wait_for(&s, |scr| scr.app_cursor, TIMEOUT);
+}
+
+#[test]
+fn resize_changes_size() {
+    // Controller ruling R2: no login shell; the child reads its size after the resize.
+    let s = spawn("sleep 1; stty size; sleep 5");
+    s.resize(Size {
+        cols: 100,
+        rows: 30,
+    })
+    .expect("resize");
+    let scr = s.screen();
+    assert_eq!(
+        scr.size,
+        Size {
+            cols: 100,
+            rows: 30
+        }
+    );
+    assert_eq!(scr.cells.len(), 100 * 30);
+    wait_for(&s, |scr| screen_text(scr).contains("30 100"), TIMEOUT);
+}
+
+#[test]
+fn exit_is_reported() {
+    let s = spawn("exit 3");
+    let start = Instant::now();
+    while s.exited().is_none() {
+        assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.exited(), Some(3));
+}
+
+#[test]
+fn flood_does_not_block() {
+    let s = spawn("yes | head -200000");
+    for _ in 0..50 {
+        let t = Instant::now();
+        let _ = s.screen();
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(50), "screen() took {took:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
