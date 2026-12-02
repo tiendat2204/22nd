@@ -15,6 +15,7 @@ use twenty2nd_proto::paths::{Paths, MAX_SOCKET_PATH};
 
 use crate::conn;
 use crate::lockfile;
+use crate::registry::Registry;
 
 /// How often exits, titles and agent status are polled, and idleness is checked.
 pub const TICK: Duration = Duration::from_millis(250);
@@ -69,7 +70,7 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
         paths,
         idle_exit,
         build,
-        probe_factory: _,
+        probe_factory,
     } = config;
 
     paths
@@ -101,19 +102,23 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
         .with_context(|| format!("chmod {}", socket.display()))?;
     log(format_args!("listening"));
 
+    let registry = Registry::new(1, probe_factory);
     let clients = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("22nd-accept".into())
         .spawn({
             let clients = Arc::clone(&clients);
-            move || accept_loop(listener, clients, build)
+            let registry = Arc::clone(&registry);
+            move || accept_loop(listener, registry, clients, build)
         })
         .context("spawn accept thread")?;
 
+    // This thread is the ticker: exit, title and agent-status polling, and idle exit.
     let mut idle_since: Option<Instant> = None;
     loop {
         std::thread::sleep(TICK);
-        let idle = clients.load(Ordering::SeqCst) == 0;
+        registry.tick();
+        let idle = clients.load(Ordering::SeqCst) == 0 && registry.is_empty();
         if !idle {
             idle_since = None;
             continue;
@@ -130,7 +135,12 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn accept_loop(listener: UnixListener, clients: Arc<AtomicUsize>, build: String) {
+fn accept_loop(
+    listener: UnixListener,
+    registry: Arc<Registry>,
+    clients: Arc<AtomicUsize>,
+    build: String,
+) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -146,11 +156,12 @@ fn accept_loop(listener: UnixListener, clients: Arc<AtomicUsize>, build: String)
         }
         let guard = ClientGuard::new(&clients);
         let build = build.clone();
+        let registry = Arc::clone(&registry);
         let spawned = std::thread::Builder::new()
             .name("22nd-conn".into())
             .spawn(move || {
                 let _guard = guard;
-                conn::serve(stream, &build);
+                conn::serve(stream, registry, &build);
             });
         if let Err(e) = spawned {
             log(format_args!("spawn connection thread: {e}"));
