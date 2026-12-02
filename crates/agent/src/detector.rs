@@ -35,6 +35,7 @@ impl Detector {
             self.agent = kind;
             self.last_output = None;
             self.attention = false;
+            self.spinner_title = false;
         }
     }
 
@@ -207,5 +208,15 @@ mod tests {
         let s = d.status(t0 + ms(10));
         assert_eq!(s.state, AgentState::Waiting);
         assert!(!s.attention);
+    }
+
+    #[test]
+    fn new_agent_clears_stale_spinner_title() {
+        let t0 = Instant::now();
+        let mut d = Detector::new();
+        d.set_agent(C, t0);
+        d.event(&TermEvent::Title("\u{280B} x".into()), t0);
+        d.set_agent(Some(AgentKind::Codex), t0);
+        assert_eq!(d.status(t0 + ms(10_000)).state, AgentState::Waiting);
     }
 }

@@ -36,6 +36,8 @@ fn fake_claude_running_then_waiting() {
     )
     .unwrap();
 
+    // Kills the child's process group on every exit path, including a failed assert.
+    let kill_guard = KillGroup(session.pid());
     let tracker: Arc<Mutex<AgentTracker>> = Arc::new(Mutex::new(AgentTracker::new()));
     {
         let t = tracker.clone();
@@ -78,13 +80,21 @@ fn fake_claude_running_then_waiting() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    if let Some(pid) = session.pid() {
-        // SAFETY: signalling the child we spawned (its own process group).
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
+    drop(kill_guard);
     drop(session);
     assert!(
         waiting,
         "expected waiting+attention within 5s, last {last:?}"
     );
+}
+
+struct KillGroup(Option<i32>);
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: signalling the process group of the child this test spawned.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
 }

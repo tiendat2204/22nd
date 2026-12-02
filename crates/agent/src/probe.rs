@@ -149,10 +149,13 @@ pub fn classify(info: &ProcInfo) -> Option<AgentKind> {
     }
 }
 
-/// A pgid whose leader was not an agent is looked at again for this long: right after a
-/// spawn or fork the leader may not have exec'd yet and still shows the parent's image.
-const RECHECK_WINDOW: Duration = Duration::from_secs(3);
-const RECHECK_EVERY: Duration = Duration::from_millis(250);
+/// Right after a pgid appears its leader may not have exec'd yet and still shows the
+/// parent's image, so a non-agent result is re-read often for this long.
+const SETTLE_WINDOW: Duration = Duration::from_secs(3);
+const SETTLE_EVERY: Duration = Duration::from_millis(250);
+/// Afterwards a non-agent pgid is still re-read this often: a shell can `exec claude`
+/// and keep the same pid and pgid.
+const SLOW_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 struct Cached {
@@ -162,41 +165,64 @@ struct Cached {
     last: Instant,
 }
 
-/// Classifies the foreground process group leader, re-reading process info only when the
-/// foreground pgid changes (plus a short re-check of non-agent results, see
-/// [`RECHECK_WINDOW`]).
-#[derive(Debug, Default)]
+type Lookup = Box<dyn FnMut(i32) -> Option<ProcInfo> + Send>;
+
+/// Classifies the foreground process group leader. An agent result is kept while the pgid
+/// is unchanged; a non-agent result is re-read periodically (see [`SETTLE_WINDOW`],
+/// [`SLOW_EVERY`]).
 pub struct AgentProbe {
     cached: Option<Cached>,
-    #[cfg(test)]
-    pub(crate) lookups: usize,
+    lookup: Lookup,
+}
+
+impl std::fmt::Debug for AgentProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentProbe")
+            .field("cached", &self.cached)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AgentProbe {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgentProbe {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_lookup(Box::new(process_info))
+    }
+
+    pub(crate) fn with_lookup(lookup: Lookup) -> Self {
+        Self {
+            cached: None,
+            lookup,
+        }
     }
 
     pub fn probe(&mut self, fg_pgid: Option<i32>) -> Option<AgentKind> {
-        let now = Instant::now();
+        self.probe_at(fg_pgid, Instant::now())
+    }
+
+    pub fn probe_at(&mut self, fg_pgid: Option<i32>, now: Instant) -> Option<AgentKind> {
         let mut first = now;
         if let Some(c) = self.cached {
             if c.pgid == fg_pgid {
-                let settling = c.kind.is_none()
-                    && now.saturating_duration_since(c.first) < RECHECK_WINDOW
-                    && now.saturating_duration_since(c.last) >= RECHECK_EVERY;
-                if !settling {
+                let age = now.saturating_duration_since(c.first);
+                let every = if age < SETTLE_WINDOW {
+                    SETTLE_EVERY
+                } else {
+                    SLOW_EVERY
+                };
+                if c.kind.is_some() || now.saturating_duration_since(c.last) < every {
                     return c.kind;
                 }
                 first = c.first;
             }
         }
-        #[cfg(test)]
-        {
-            self.lookups += 1;
-        }
         let kind = fg_pgid
-            .and_then(process_info)
+            .and_then(&mut self.lookup)
             .and_then(|info| classify(&info));
         self.cached = Some(Cached {
             pgid: fg_pgid,
@@ -210,6 +236,9 @@ impl AgentProbe {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn info(exe: &str, argv: &[&str]) -> ProcInfo {
@@ -264,14 +293,57 @@ mod tests {
         }
     }
 
+    type Image = Arc<Mutex<(&'static str, &'static str)>>;
+
+    /// Probe whose "process" image (exe, argv0) can change, plus a lookup counter.
+    fn fake(image: &Image) -> (AgentProbe, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (img, c) = (image.clone(), count.clone());
+        let probe = AgentProbe::with_lookup(Box::new(move |pid| {
+            c.fetch_add(1, Ordering::SeqCst);
+            let (exe, a0) = *img.lock().unwrap();
+            Some(ProcInfo {
+                pid,
+                exe: exe.into(),
+                argv: vec![a0.into()],
+            })
+        }));
+        (probe, count)
+    }
+
     #[test]
     fn probe_caches_by_pgid() {
-        let mut p = AgentProbe::new();
-        let me = std::process::id() as i32;
-        assert_eq!(p.probe(Some(me)), None);
-        assert_eq!(p.probe(Some(me)), None);
-        assert_eq!(p.lookups, 1);
-        p.probe(None);
-        assert_eq!(p.lookups, 2);
+        let image: Image = Arc::new(Mutex::new(("/bin/zsh", "-zsh")));
+        let (mut p, n) = fake(&image);
+        let t0 = Instant::now();
+        assert_eq!(p.probe_at(Some(7), t0), None);
+        assert_eq!(p.probe_at(Some(7), t0 + Duration::from_millis(100)), None);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        p.probe_at(Some(8), t0 + Duration::from_millis(150));
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        // An agent result is cached for as long as the pgid stays.
+        *image.lock().unwrap() = ("/bin/claude", "claude");
+        assert_eq!(
+            p.probe_at(Some(9), t0 + Duration::from_secs(1)),
+            Some(AgentKind::Claude)
+        );
+        let before = n.load(Ordering::SeqCst);
+        assert_eq!(
+            p.probe_at(Some(9), t0 + Duration::from_secs(60)),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(n.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn exec_into_agent_is_detected() {
+        let image: Image = Arc::new(Mutex::new(("/bin/zsh", "-zsh")));
+        let (mut p, _) = fake(&image);
+        let t0 = Instant::now();
+        assert_eq!(p.probe_at(Some(7), t0), None);
+        // Long after the settle window the shell execs claude: same pid and pgid.
+        *image.lock().unwrap() = ("/Users/x/.local/bin/claude", "claude");
+        let t1 = t0 + Duration::from_secs(60);
+        assert_eq!(p.probe_at(Some(7), t1), Some(AgentKind::Claude));
     }
 }
