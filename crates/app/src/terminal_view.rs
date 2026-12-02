@@ -325,14 +325,23 @@ fn color(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
 
-/// Foreground and background after applying `inverse`.
+/// Foreground and background after applying `inverse`, then `dim` (foreground two thirds of
+/// the way from the background to its colour) and `hidden` (foreground drawn as background).
 fn cell_colors(cell: &Cell) -> (Color32, Color32) {
-    let (fg, bg) = (color(cell.fg), color(cell.bg));
-    if cell.inverse {
-        (bg, fg)
+    let (fg, bg) = if cell.inverse {
+        (cell.bg, cell.fg)
     } else {
-        (fg, bg)
-    }
+        (cell.fg, cell.bg)
+    };
+    let fg = if cell.hidden {
+        bg
+    } else if cell.dim {
+        let mix = |f: u8, b: u8| ((2 * f as u16 + b as u16 + 1) / 3) as u8;
+        Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+    } else {
+        fg
+    };
+    (color(fg), color(bg))
 }
 
 /// ASCII cells in the same style are drawn as one string; Plex Mono gives them all one advance.
@@ -645,20 +654,60 @@ mod tests {
         assert_eq!(translate(&[wheel], &s, false, 16.0).wheel_lines, 0.0);
     }
 
-    #[test]
-    fn nfd_cluster_composes() {
-        let cell = Cell {
-            ch: 'e',
-            zerowidth: vec!['\u{302}', '\u{301}'],
-            fg: Rgb(0, 0, 0),
-            bg: Rgb(0, 0, 0),
+    fn plain(ch: char) -> Cell {
+        Cell {
+            ch,
+            zerowidth: Vec::new(),
+            fg: Rgb(0xfa, 0xfa, 0xfa),
+            bg: Rgb(0x09, 0x09, 0x0b),
             bold: false,
             italic: false,
             underline: false,
             inverse: false,
+            dim: false,
+            hidden: false,
             wide: false,
             wide_spacer: false,
+        }
+    }
+
+    #[test]
+    fn nfd_cluster_composes() {
+        let cell = Cell {
+            zerowidth: vec!['\u{302}', '\u{301}'],
+            ..plain('e')
         };
         assert_eq!(cluster(&cell), "ế");
+    }
+
+    #[test]
+    fn dim_blends_foreground_toward_background() {
+        let cell = Cell {
+            dim: true,
+            ..plain('d')
+        };
+        assert_eq!(cell_colors(&cell), (Color32::from_rgb(170, 170, 170), BG));
+        assert_eq!(cell_colors(&plain('d')), (FG, BG));
+    }
+
+    #[test]
+    fn dim_applies_to_inverse_foreground() {
+        let cell = Cell {
+            dim: true,
+            inverse: true,
+            ..plain('d')
+        };
+        // Inverse puts the light colour behind and the dark one in front; dim moves the
+        // dark foreground a third of the way toward it.
+        assert_eq!(cell_colors(&cell), (Color32::from_rgb(89, 89, 91), FG));
+    }
+
+    #[test]
+    fn hidden_draws_foreground_as_background() {
+        let cell = Cell {
+            hidden: true,
+            ..plain('h')
+        };
+        assert_eq!(cell_colors(&cell), (BG, BG));
     }
 }

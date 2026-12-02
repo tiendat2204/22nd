@@ -201,3 +201,20 @@ fn combining_marks_kept() {
     assert_eq!(scr.cells[2].ch, 'e');
     assert_eq!(scr.cells[2].zerowidth, vec!['\u{302}', '\u{301}']);
 }
+
+#[test]
+fn dim_flag() {
+    let s = spawn("printf '\\033[2mD\\033[0mN'");
+    let scr = wait_for(&s, |scr| scr.cells[1].ch == 'N', TIMEOUT);
+    assert_eq!(scr.cells[0].ch, 'D');
+    assert!(scr.cells[0].dim);
+    assert!(!scr.cells[1].dim);
+}
+
+#[test]
+fn hidden_flag() {
+    let s = spawn("printf '\\033[8mH\\033[0mN'");
+    let scr = wait_for(&s, |scr| scr.cells[1].ch == 'N', TIMEOUT);
+    assert!(scr.cells[0].hidden);
+    assert!(!scr.cells[1].hidden);
+}

@@ -20,7 +20,8 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 
 /// One character cell with resolved colours.
 ///
-/// `fg`/`bg` are reported as the program set them; `inverse` is left for the renderer to apply.
+/// `fg`/`bg` are reported as the program set them; `inverse`, `dim` and `hidden` are left for
+/// the renderer to apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
@@ -32,6 +33,10 @@ pub struct Cell {
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
+    /// SGR 2 (faint): the renderer draws the foreground dimmer.
+    pub dim: bool,
+    /// SGR 8 (conceal): the renderer draws no visible glyph.
+    pub hidden: bool,
     /// First half of a double-width character.
     pub wide: bool,
     /// Second half of a double-width character; renderers skip its glyph.
@@ -161,6 +166,8 @@ pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
                 italic: f.contains(Flags::ITALIC),
                 underline: f.intersects(Flags::ALL_UNDERLINES),
                 inverse: f.contains(Flags::INVERSE),
+                dim: f.contains(Flags::DIM),
+                hidden: f.contains(Flags::HIDDEN),
                 wide: f.contains(Flags::WIDE_CHAR),
                 wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
             });
