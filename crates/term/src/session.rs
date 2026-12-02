@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::screen::{self, Screen, Size};
 
 /// What to run inside the PTY.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is redacted so it is safe to log: program basename, argument count and env keys
+/// only (argv and env values may hold credentials).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -41,6 +44,22 @@ const FOREIGN_TERMINAL_VARS: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
 ];
+
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let program = std::path::Path::new(&self.program)
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("CommandSpec")
+            .field("program", &program)
+            .field("args", &self.args.len())
+            .field("env_keys", &env_keys)
+            .field("env_remove", &self.env_remove)
+            .finish_non_exhaustive()
+    }
+}
 
 impl CommandSpec {
     /// The user's login shell (`$SHELL -l`, falling back to `/bin/zsh`).

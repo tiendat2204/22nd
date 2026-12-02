@@ -71,6 +71,7 @@ fn update() -> ScreenUpdate {
         display_offset: 12,
         full: false,
         rows: vec![(5, vec![cell('a'), cell('b')])],
+        wrapped: (0..24).map(|r| r == 5).collect(),
     }
 }
 
@@ -291,4 +292,115 @@ fn build_id_changes_with_mtime() {
     let b = build_id(&exe).expect("id");
     assert_ne!(a, b);
     assert!(build_id(&dir.path().join("missing")).is_err());
+}
+
+/// Postcard encodes enum variants by index and struct fields by position: these bytes must
+/// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
+#[test]
+fn wire_layout_is_pinned() {
+    assert_eq!(
+        payload(&ClientMsg::Hello {
+            protocol: 1,
+            build: "b".into()
+        }),
+        vec![0, 1, 1, b'b']
+    );
+    assert_eq!(
+        payload(&ClientMsg::Takeover {
+            handoff_version: 1,
+            build: "b".into()
+        }),
+        vec![1, 1, 1, b'b']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Welcome {
+            protocol: 1,
+            build: "b".into(),
+            pid: 300
+        }),
+        vec![0, 1, 1, b'b', 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Error {
+            req: None,
+            message: "x".into()
+        }),
+        vec![6, 0, 1, b'x']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Error {
+            req: Some(2),
+            message: "x".into()
+        }),
+        vec![6, 1, 2, 1, b'x']
+    );
+    assert_eq!(
+        payload(&HandoffMsg::Refused { reason: "x".into() }),
+        vec![4, 1, b'x']
+    );
+}
+
+fn payload<T: serde::Serialize>(msg: &T) -> Vec<u8> {
+    encode_frame(msg).unwrap()[4..].to_vec()
+}
+
+#[test]
+fn trailing_bytes_rejected() {
+    let mut payload = encode_frame(&ClientMsg::List { req: 1 }).unwrap()[4..].to_vec();
+    payload.push(0);
+    assert!(matches!(
+        decode_payload::<ClientMsg>(&payload),
+        Err(FrameError::Decode(_))
+    ));
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    assert!(matches!(
+        read_frame::<ClientMsg>(&mut frame.as_slice(), MAX_FRAME),
+        Err(FrameError::Decode(_))
+    ));
+}
+
+#[test]
+fn debug_never_shows_input_bytes() {
+    let msg = ClientMsg::Input {
+        session: 3,
+        bytes: b"hunter2-secret".to_vec(),
+    };
+    let s = format!("{msg:?} {msg:#?}");
+    assert!(!s.contains("hunter2"), "{s}");
+    assert!(!s.contains("104"), "byte values leaked: {s}"); // 'h' as a number
+    assert!(s.contains("14"), "length missing: {s}");
+    assert!(s.contains("Input"), "{s}");
+}
+
+#[test]
+fn debug_never_shows_env_values_or_args() {
+    let command = CommandSpec {
+        program: "/opt/bin/claude".into(),
+        args: vec!["--api-key".into(), "sk-ARGSECRET".into()],
+        cwd: None,
+        env: vec![("ANTHROPIC_API_KEY".into(), "sk-ENVSECRET".into())],
+        env_remove: vec!["CLAUDECODE".into()],
+    };
+    let spec = SpawnSpec {
+        command: command.clone(),
+        tag: "/w".into(),
+    };
+    let msg = ClientMsg::Spawn {
+        req: 1,
+        spec: spec.clone(),
+        size: size(),
+    };
+    for s in [
+        format!("{command:?}"),
+        format!("{spec:?}"),
+        format!("{msg:?}"),
+        format!("{msg:#?}"),
+    ] {
+        assert!(!s.contains("SECRET"), "{s}");
+        assert!(!s.contains("--api-key"), "{s}");
+        assert!(!s.contains("/opt/bin"), "{s}");
+        assert!(s.contains("claude"), "{s}");
+        assert!(s.contains("ANTHROPIC_API_KEY"), "{s}");
+    }
 }

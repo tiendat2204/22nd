@@ -623,6 +623,7 @@ mod tests {
         Screen {
             size: Size { cols: 80, rows: 24 },
             cells: Vec::new(),
+            wrapped: Vec::new(),
             cursor: (0, 0),
             cursor_visible: true,
             app_cursor: false,

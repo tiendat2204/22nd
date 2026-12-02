@@ -50,6 +50,9 @@ pub struct Screen {
     pub size: Size,
     /// `size.rows * size.cols` cells, row-major.
     pub cells: Vec<Cell>,
+    /// One entry per row: true when the row was soft-wrapped, i.e. its line continues on the
+    /// next row (alacritty `WRAPLINE` on the row's last cell). Copy joins such rows.
+    pub wrapped: Vec<bool>,
     /// Cursor position as `(col, row)` in viewport coordinates.
     pub cursor: (u16, u16),
     /// False when the program hid the cursor or it is scrolled out of view.
@@ -153,8 +156,10 @@ pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
     let colors = term.colors();
 
     let mut cells = Vec::with_capacity(cols * rows);
+    let mut wrapped = Vec::with_capacity(rows);
     for row in 0..rows {
         let line = &grid[Line(row as i32 - offset as i32)];
+        wrapped.push(line[Column(cols - 1)].flags.contains(Flags::WRAPLINE));
         for col in 0..cols {
             let c = &line[Column(col)];
             let f = c.flags;
@@ -185,6 +190,7 @@ pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
             rows: rows as u16,
         },
         cells,
+        wrapped,
         cursor: (
             point.column.0 as u16,
             cursor_row.clamp(0, rows as i32 - 1) as u16,

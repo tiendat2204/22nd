@@ -11,6 +11,8 @@ pub const MAX_FRAME: u32 = 16 << 20;
 /// Largest frame accepted during a takeover (serialized grids with scrollback).
 pub const MAX_HANDOFF_FRAME: u32 = 512 << 20;
 
+/// Any `FrameError` leaves the stream at an unknown position: callers must close the
+/// connection, never try to read the next frame.
 #[derive(Debug)]
 pub enum FrameError {
     Io(io::Error),
@@ -58,9 +60,18 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     Ok(buf)
 }
 
-/// Decode a payload (without the length prefix).
+/// Decode a payload (without the length prefix). Bytes left over after the message are a
+/// `Decode` error: a frame holds exactly one message.
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
-    postcard::from_bytes(payload).map_err(|e| FrameError::Decode(e.to_string()))
+    let (msg, rest) =
+        postcard::take_from_bytes(payload).map_err(|e| FrameError::Decode(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(FrameError::Decode(format!(
+            "{} trailing bytes after message",
+            rest.len()
+        )));
+    }
+    Ok(msg)
 }
 
 /// Write one frame and flush.

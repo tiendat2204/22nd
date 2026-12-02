@@ -132,6 +132,7 @@ mod tests {
                 rows: rows.len() as u16,
             },
             cells,
+            wrapped: vec![false; rows.len()],
             cursor: (0, 0),
             cursor_visible: true,
             app_cursor: false,

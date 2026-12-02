@@ -1,4 +1,27 @@
 //! Messages exchanged over the daemon socket.
+//!
+//! # Wire compatibility
+//!
+//! Postcard encodes enum variants by index and struct fields by position, with no names. So:
+//! - `ClientMsg::Hello` and `ClientMsg::Takeover` must stay variants 0 and 1 with their current
+//!   fields: they are the first frame any daemon reads, from clients of any version.
+//! - `DaemonMsg::Welcome` (index 0) and `DaemonMsg::Error` (index 6) keep their index and
+//!   layout: an old daemon answers a newer client with one of them.
+//! - Any other change to `ClientMsg`/`DaemonMsg` (new variant in the middle, reordered or
+//!   retyped field) bumps `PROTOCOL_VERSION`; append new variants at the end.
+//! - Any change to a type reachable from `HandoffMsg` (`SessionInfo`, `Size`, `Exit`,
+//!   `AgentStatus`, `AgentKind`, `AgentState`, …) or to the frozen state bytes bumps
+//!   `HANDOFF_VERSION`.
+//!
+//! `wire_layout_is_pinned` in `tests/proto.rs` holds the golden bytes.
+//!
+//! # Debug output
+//!
+//! `Debug` never shows input bytes, argv, env values or handoff state: `{msg:?}` is safe to
+//! log. `ClientMsg::Input` and `HandoffMsg::Session` print only byte counts; `SpawnSpec`
+//! delegates to `CommandSpec`'s redacting `Debug`.
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use twenty2nd_term::{CommandSpec, Exit, Size};
@@ -13,8 +36,8 @@ pub const HANDOFF_VERSION: u32 = 1;
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
 
-/// What to spawn and where it belongs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSpec {
     pub command: CommandSpec,
     /// Canonical worktree path the session belongs to.
@@ -54,15 +77,16 @@ pub struct SessionInfo {
     pub status: AgentStatus,
 }
 
-/// App (or a takeover daemon) → daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// App (or a takeover daemon) → daemon. Variant order is wire format (see module docs).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// First frame of a client connection.
+    /// First frame of a client connection. Must stay variant 0, fields unchanged.
     Hello {
         protocol: u32,
         build: String,
     },
-    /// First frame of a takeover connection from a newer daemon (Track B2).
+    /// First frame of a takeover connection from a newer daemon (Track B2). Must stay
+    /// variant 1, fields unchanged.
     Takeover {
         handoff_version: u32,
         build: String,
@@ -100,9 +124,10 @@ pub enum ClientMsg {
     },
 }
 
-/// Daemon → app.
+/// Daemon → app. Variant order is wire format (see module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonMsg {
+    /// Must stay variant 0, fields unchanged.
     Welcome {
         protocol: u32,
         build: String,
@@ -127,14 +152,16 @@ pub enum DaemonMsg {
     Removed {
         session: SessionId,
     },
+    /// Must stay variant 6, fields unchanged.
     Error {
         req: Option<u32>,
         message: String,
     },
 }
 
-/// Old daemon ↔ new daemon, after `ClientMsg::Takeover`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Old daemon ↔ new daemon, after `ClientMsg::Takeover`. Any layout change here or in a type
+/// it contains bumps `HANDOFF_VERSION`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandoffMsg {
     Begin {
         handoff_version: u32,
@@ -156,4 +183,103 @@ pub enum HandoffMsg {
     Refused {
         reason: String,
     },
+}
+
+impl fmt::Debug for SpawnSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnSpec")
+            .field("command", &self.command)
+            .field("tag", &self.tag)
+            .finish()
+    }
+}
+
+/// Prints `N bytes` instead of the bytes.
+struct ByteCount(usize);
+
+impl fmt::Debug for ByteCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0)
+    }
+}
+
+impl fmt::Debug for ClientMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientMsg::Hello { protocol, build } => f
+                .debug_struct("Hello")
+                .field("protocol", protocol)
+                .field("build", build)
+                .finish(),
+            ClientMsg::Takeover {
+                handoff_version,
+                build,
+            } => f
+                .debug_struct("Takeover")
+                .field("handoff_version", handoff_version)
+                .field("build", build)
+                .finish(),
+            ClientMsg::Spawn { req, spec, size } => f
+                .debug_struct("Spawn")
+                .field("req", req)
+                .field("spec", spec)
+                .field("size", size)
+                .finish(),
+            ClientMsg::List { req } => f.debug_struct("List").field("req", req).finish(),
+            ClientMsg::Attach { session } => {
+                f.debug_struct("Attach").field("session", session).finish()
+            }
+            ClientMsg::Detach { session } => {
+                f.debug_struct("Detach").field("session", session).finish()
+            }
+            ClientMsg::Input { session, bytes } => f
+                .debug_struct("Input")
+                .field("session", session)
+                .field("bytes", &ByteCount(bytes.len()))
+                .finish(),
+            ClientMsg::Resize { session, size } => f
+                .debug_struct("Resize")
+                .field("session", session)
+                .field("size", size)
+                .finish(),
+            ClientMsg::Scroll { session, lines } => f
+                .debug_struct("Scroll")
+                .field("session", session)
+                .field("lines", lines)
+                .finish(),
+            ClientMsg::Kill { session } => {
+                f.debug_struct("Kill").field("session", session).finish()
+            }
+        }
+    }
+}
+
+impl fmt::Debug for HandoffMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HandoffMsg::Begin {
+                handoff_version,
+                old_pid,
+                next_id,
+                count,
+            } => f
+                .debug_struct("Begin")
+                .field("handoff_version", handoff_version)
+                .field("old_pid", old_pid)
+                .field("next_id", next_id)
+                .field("count", count)
+                .finish(),
+            HandoffMsg::Session { info, pid, state } => f
+                .debug_struct("Session")
+                .field("info", info)
+                .field("pid", pid)
+                .field("state", &ByteCount(state.len()))
+                .finish(),
+            HandoffMsg::End => f.write_str("End"),
+            HandoffMsg::Adopted { ids } => f.debug_struct("Adopted").field("ids", ids).finish(),
+            HandoffMsg::Refused { reason } => {
+                f.debug_struct("Refused").field("reason", reason).finish()
+            }
+        }
+    }
 }
