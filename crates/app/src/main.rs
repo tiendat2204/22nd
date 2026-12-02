@@ -1,14 +1,22 @@
+#[cfg(test)]
+#[allow(dead_code, reason = "parts used by the dialog tests in D6")]
+mod fake_backend;
 #[allow(dead_code, reason = "wired into the workspace view in D5")]
 mod layout;
 #[allow(dead_code, reason = "wired into the workspace view in D5")]
 mod panes;
 mod selection;
+#[allow(dead_code, reason = "wired into the workspace view in D5")]
 mod terminal_view;
 mod theme;
 
+use std::sync::Arc;
+
 use eframe::egui;
 use terminal_view::TerminalView;
-use twenty2nd_term::CommandSpec;
+use twenty2nd_client::{Backend, InProcessBackend};
+use twenty2nd_proto::SpawnSpec;
+use twenty2nd_term::{CommandSpec, Size};
 
 struct App {
     terminal: TerminalView,
@@ -20,17 +28,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.terminal.ui(ui);
-        if let Some(exit) = self.terminal.exited() {
-            let rect = ui.max_rect();
-            ui.painter_at(rect).text(
-                rect.left_bottom() + egui::vec2(12.0, -12.0),
-                egui::Align2::LEFT_BOTTOM,
-                exit_message(exit.code),
-                egui::FontId::monospace(14.0),
-                theme::DIM,
-            );
-        }
+        let rect = ui.max_rect();
+        self.terminal.ui(ui, rect, true);
     }
 }
 
@@ -39,13 +38,6 @@ fn shell_cwd(home: Option<std::ffi::OsString>) -> std::path::PathBuf {
     match home {
         Some(h) if !h.is_empty() => h.into(),
         _ => "/".into(),
-    }
-}
-
-fn exit_message(code: Option<i32>) -> String {
-    match code {
-        Some(code) => format!("process exited (code {code})"),
-        None => "process exited".to_owned(),
     }
 }
 
@@ -61,9 +53,18 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install_fonts(&cc.egui_ctx);
-            let mut cmd = CommandSpec::login_shell();
-            cmd.cwd = Some(shell_cwd(std::env::var_os("HOME")));
-            let terminal = TerminalView::spawn(&cc.egui_ctx, cmd)?;
+            let mut command = CommandSpec::login_shell();
+            command.cwd = Some(shell_cwd(std::env::var_os("HOME")));
+            let backend: Arc<dyn Backend> = Arc::new(InProcessBackend::new());
+            let repaint = cc.egui_ctx.clone();
+            backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
+            let tag = command
+                .cwd
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let id = backend.spawn(SpawnSpec { command, tag }, Size { cols: 80, rows: 24 })?;
+            let terminal = TerminalView::new(backend, id);
             Ok(Box::new(App { terminal }))
         }),
     )
@@ -71,14 +72,7 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_message, shell_cwd};
-
-    #[test]
-    fn exit_message_includes_code() {
-        assert_eq!(exit_message(Some(0)), "process exited (code 0)");
-        assert_eq!(exit_message(Some(130)), "process exited (code 130)");
-        assert_eq!(exit_message(None), "process exited");
-    }
+    use super::shell_cwd;
 
     #[test]
     fn shell_cwd_uses_home_or_root() {

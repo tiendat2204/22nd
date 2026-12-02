@@ -1,23 +1,24 @@
-//! egui widget that draws a `Session` and forwards keyboard, IME, paste and wheel input to it.
+//! egui widget that draws a session from a `Backend` and forwards keyboard, IME, paste and wheel input to it.
 
 use eframe::egui::output::IMEOutput;
 use eframe::egui::{
     self, Align2, Color32, Event, EventFilter, FontFamily, FontId, IMEPurpose, ImeEvent, Modifiers,
     MouseWheelUnit, Pos2, Rect, Sense, Stroke, ViewportCommand,
 };
-use twenty2nd_term::{
-    encode_key, encode_paste, encode_text, Cell, CommandSpec, Key, Mods, Rgb, Screen, Session, Size,
-};
+use std::sync::Arc;
+
+use twenty2nd_client::Backend;
+use twenty2nd_proto::SessionId;
+use twenty2nd_term::{encode_key, encode_paste, encode_text, Cell, Key, Mods, Rgb, Screen, Size};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::selection::{row_span, selection_text, Point, Selection};
-use crate::theme::{BG, FG, MONO_BOLD, SURFACE};
+use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
 
 const FONT_SIZE: f32 = 14.0;
-/// Inset between the window edge and the grid, in points.
-const PADDING: f32 = 8.0;
-/// Size the PTY starts with; the first frame resizes it to the window.
-const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
+/// Inset between the pane edge and the grid, in points.
+const PADDING_X: f32 = 14.0;
+const PADDING_Y: f32 = 8.0;
 
 /// Grid that fits in `available` points with cells of `cell` points (floored, at least 2x1).
 pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
@@ -46,8 +47,10 @@ fn cell_at(pos: Pos2, origin: Pos2, cell: egui::Vec2, size: Size) -> Point {
 }
 
 pub struct TerminalView {
-    session: Session,
-    last_size: Size,
+    backend: Arc<dyn Backend>,
+    id: SessionId,
+    /// Grid size last sent to the backend.
+    last_size: Option<Size>,
     /// Uncommitted IME composition, drawn at the cursor; never sent to the PTY.
     preedit: String,
     /// Fractional wheel lines not yet applied to the scrollback.
@@ -56,43 +59,51 @@ pub struct TerminalView {
     selection: Option<Selection>,
 }
 
+/// Text shown once the session's process has ended.
+pub fn exit_message(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("process exited (code {code})"),
+        None => "process exited".to_owned(),
+    }
+}
+
 impl TerminalView {
-    /// Spawn `cmd` on a new PTY and repaint `ctx` whenever it produces output.
-    pub fn spawn(ctx: &egui::Context, cmd: CommandSpec) -> anyhow::Result<Self> {
-        let session = Session::spawn(cmd, INITIAL_SIZE)?;
-        let repaint = ctx.clone();
-        session.set_wakeup(Box::new(move || repaint.request_repaint()));
-        Ok(Self {
-            session,
-            last_size: INITIAL_SIZE,
+    /// View of session `id`, rendered from `backend.screen(id)` each frame.
+    pub fn new(backend: Arc<dyn Backend>, id: SessionId) -> Self {
+        Self {
+            backend,
+            id,
+            last_size: None,
             preedit: String::new(),
             scroll_acc: 0.0,
             selection: None,
-        })
+        }
     }
 
-    /// How the child ended, once it has.
-    pub fn exited(&self) -> Option<twenty2nd_term::Exit> {
-        self.session.exited()
+    pub fn session(&self) -> SessionId {
+        self.id
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let id = ui.scope_id().with("terminal");
+    /// Draw the session into `rect`. Only a `focused` view takes the keyboard and IME; any
+    /// view reports clicks so the caller can focus it.
+    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
+        let id = egui::Id::unique(("22nd-terminal", self.id));
         let response = ui.interact(rect, id, Sense::click_and_drag());
-        // The terminal owns the keyboard: Tab, arrows and Escape go to the PTY, not focus moves.
-        response.request_focus();
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                id,
-                EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            )
-        });
+        if focused {
+            // The terminal owns the keyboard: Tab, arrows and Escape go to the PTY, not focus moves.
+            response.request_focus();
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
 
         let font = FontId::monospace(FONT_SIZE);
         let bold = FontId::new(FONT_SIZE, FontFamily::Name(MONO_BOLD.into()));
@@ -100,23 +111,37 @@ impl TerminalView {
             .ctx()
             .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
 
-        let inner = rect.shrink(PADDING);
+        let inner = rect.shrink2(egui::vec2(PADDING_X, PADDING_Y));
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         let origin = Pos2::new(snap(inner.min.x), snap(inner.min.y));
         let size = grid_size(inner.size(), cell);
-        if size != self.last_size {
-            if let Err(e) = self.session.resize(size) {
+        if self.last_size != Some(size) {
+            if let Err(e) = self.backend.resize(self.id, size) {
                 eprintln!("22nd: terminal resize failed: {e:#}");
             }
-            self.last_size = size;
+            self.last_size = Some(size);
             self.selection = None;
         }
 
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, BG);
+        let Some(mut screen) = self.backend.screen(self.id) else {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "connecting…",
+                font,
+                FAINT,
+            );
+            return response;
+        };
+
         self.track_selection(ui, &response, origin, cell, size);
-        let mut screen = self.session.screen();
-        if self.handle_input(ui, &screen, response.hovered(), cell.y) {
-            screen = self.session.screen();
+        if self.handle_input(ui, &screen, focused, response.hovered(), cell.y) {
+            if let Some(s) = self.backend.screen(self.id) {
+                screen = s;
+            }
         }
 
         let cursor_rect = Rect::from_min_size(
@@ -127,17 +152,17 @@ impl TerminalView {
                 ),
             cell,
         );
-        ui.ctx().output_mut(|o| {
-            o.ime = Some(IMEOutput {
-                purpose: IMEPurpose::Terminal,
-                rect: inner,
-                cursor_rect,
-                should_interrupt_composition: false,
-            })
-        });
+        if focused {
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(IMEOutput {
+                    purpose: IMEPurpose::Terminal,
+                    rect: inner,
+                    cursor_rect,
+                    should_interrupt_composition: false,
+                })
+            });
+        }
 
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
         let window_focused = ui.input(|i| i.focused);
         let cursor = (screen.cursor_visible && self.preedit.is_empty()).then_some(screen.cursor);
         let renderer = Renderer {
@@ -151,8 +176,8 @@ impl TerminalView {
         if let Some(selection) = self.selection {
             renderer.selection(&screen, selection);
         }
-        // Focused: filled block with the glyph in BG. Unfocused window: hollow block.
-        let block = cursor.filter(|_| window_focused);
+        // Focused pane in a focused window: filled block with the glyph in BG. Otherwise hollow.
+        let block = cursor.filter(|_| window_focused && focused);
         if cursor.is_some() {
             let (col, row) = screen.cursor;
             let idx = row as usize * screen.size.cols as usize + col as usize;
@@ -163,7 +188,7 @@ impl TerminalView {
             if block.is_some() {
                 painter.rect_filled(rect, 0.0, FG);
             } else {
-                let stroke = Stroke::new(1.0, FG);
+                let stroke = Stroke::new(1.0, if focused { FG } else { FAINT });
                 painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
             }
         }
@@ -171,6 +196,16 @@ impl TerminalView {
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
         }
+        if let Some(exit) = self.backend.info(self.id).and_then(|i| i.exit) {
+            painter.text(
+                rect.left_bottom() + egui::vec2(PADDING_X, -PADDING_Y),
+                Align2::LEFT_BOTTOM,
+                exit_message(exit.code),
+                FontId::monospace(FONT_SIZE),
+                DIM,
+            );
+        }
+        response
     }
 
     /// Press-drag-release selects cells; a click without a drag clears the selection.
@@ -201,9 +236,23 @@ impl TerminalView {
         }
     }
 
-    /// Forward this frame's input to the PTY. Returns true when the viewport scrolled.
-    fn handle_input(&mut self, ui: &egui::Ui, screen: &Screen, hovered: bool, cell_h: f32) -> bool {
-        let input = ui.input(|i| translate(&i.events, screen, hovered, cell_h));
+    /// Forward this frame's input to the backend: everything when `focused`, otherwise only the
+    /// wheel over a hovered view. Returns true when the viewport scrolled.
+    fn handle_input(
+        &mut self,
+        ui: &egui::Ui,
+        screen: &Screen,
+        focused: bool,
+        hovered: bool,
+        cell_h: f32,
+    ) -> bool {
+        let mut input = ui.input(|i| translate(&i.events, screen, hovered, cell_h));
+        if !focused {
+            input = Input {
+                wheel_lines: input.wheel_lines,
+                ..Input::default()
+            };
+        }
         if input.quit {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
@@ -223,7 +272,7 @@ impl TerminalView {
         self.scroll_acc += input.wheel_lines;
         let whole = self.scroll_acc.trunc();
         if whole != 0.0 {
-            self.session.scroll(whole as i32);
+            let _ = self.backend.scroll(self.id, whole as i32);
             self.scroll_acc -= whole;
             scrolled = true;
         }
@@ -232,11 +281,13 @@ impl TerminalView {
             self.selection = None;
             // Typing while scrolled back jumps to the live output, like other terminals.
             if screen.display_offset > 0 {
-                self.session.scroll(-(screen.display_offset as i32));
+                let _ = self
+                    .backend
+                    .scroll(self.id, -(screen.display_offset as i32));
                 scrolled = true;
             }
-            // Fails only once the child has gone; nothing useful to do with the bytes then.
-            let _ = self.session.write(&input.bytes);
+            // Fails only once the session has gone; nothing useful to do with the bytes then.
+            let _ = self.backend.write(self.id, &input.bytes);
         }
         scrolled
     }
@@ -419,6 +470,101 @@ pub(crate) fn cluster(cell: &Cell) -> String {
         .collect()
 }
 
+/// One thing to paint on a row.
+#[derive(Debug, Clone, PartialEq)]
+enum Glyph {
+    /// ASCII cells of one style drawn as one string (trailing spaces trimmed).
+    Run {
+        col: usize,
+        text: String,
+        style: RunStyle,
+    },
+    /// A non-ASCII, combining or wide cell, positioned on its own.
+    Cell {
+        col: usize,
+        text: String,
+        wide: bool,
+        style: RunStyle,
+    },
+    Underline {
+        col: usize,
+        cells: usize,
+        fg: Color32,
+    },
+}
+
+/// What to paint for one row. The cell at `cursor_col` sits under a block cursor and is drawn
+/// in `BG`. Concealed (`hidden`) cells paint nothing at all, so a selection or cursor behind
+/// them cannot reveal their text.
+fn row_glyphs(cells: &[Cell], cursor_col: Option<usize>) -> Vec<Glyph> {
+    let mut out = Vec::new();
+    let mut run: Option<(usize, RunStyle, String)> = None;
+    let flush = |run: &mut Option<(usize, RunStyle, String)>, out: &mut Vec<Glyph>| {
+        if let Some((col, style, text)) = run.take() {
+            let text = text.trim_end();
+            if !text.is_empty() {
+                out.push(Glyph::Run {
+                    col,
+                    text: text.to_owned(),
+                    style,
+                });
+            }
+        }
+    };
+    for (col, cell) in cells.iter().enumerate() {
+        if cell.wide_spacer {
+            flush(&mut run, &mut out);
+            continue;
+        }
+        let (mut fg, _) = cell_colors(cell);
+        if cursor_col == Some(col) {
+            fg = BG;
+        }
+        let style = RunStyle {
+            fg,
+            bold: cell.bold,
+        };
+        let blank = cell.hidden || cell.ch == ' ';
+        if cell.underline && !cell.hidden {
+            out.push(Glyph::Underline {
+                col,
+                cells: if cell.wide { 2 } else { 1 },
+                fg,
+            });
+        }
+        if blank && !cell.wide {
+            // A space looks the same in any style, so it never splits a run.
+            if let Some((_, _, text)) = &mut run {
+                text.push(' ');
+            }
+            continue;
+        }
+        if cell.hidden {
+            // Wide concealed cell: nothing to draw, but it ends any run.
+            flush(&mut run, &mut out);
+            continue;
+        }
+        if is_simple(cell) {
+            if run.as_ref().is_some_and(|(_, s, _)| *s != style) {
+                flush(&mut run, &mut out);
+            }
+            run.get_or_insert_with(|| (col, style, String::new()))
+                .2
+                .push(cell.ch);
+            continue;
+        }
+        flush(&mut run, &mut out);
+        out.push(Glyph::Cell {
+            col,
+            text: cluster(cell),
+            wide: cell.wide,
+            style,
+        });
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 struct Renderer<'a> {
     painter: &'a egui::Painter,
     origin: Pos2,
@@ -427,7 +573,7 @@ struct Renderer<'a> {
     bold: FontId,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct RunStyle {
     fg: Color32,
     bold: bool,
@@ -481,58 +627,36 @@ impl Renderer<'_> {
 
     /// Glyphs and underlines. The cell under a block `cursor` is drawn in `BG`.
     fn glyphs(&self, screen: &Screen, cursor: Option<(u16, u16)>) {
-        let mut text = String::new();
         for (row, cells) in self.rows(screen) {
-            let mut run: Option<(usize, RunStyle)> = None;
-            for (col, cell) in cells.iter().enumerate() {
-                let (mut fg, _) = cell_colors(cell);
-                if cursor == Some((col as u16, row as u16)) {
-                    fg = BG;
-                }
-                let style = RunStyle {
-                    fg,
-                    bold: cell.bold,
-                };
-                if cell.underline && !cell.wide_spacer {
-                    let width = if cell.wide { 2.0 } else { 1.0 } * self.cell.x;
-                    let p = self.pos(col, row);
-                    self.painter.hline(
-                        p.x..=p.x + width,
-                        p.y + self.cell.y - 1.0,
-                        Stroke::new(1.0, fg),
-                    );
-                }
-
-                if cell.wide_spacer {
-                    if let Some((start, s)) = run.take() {
-                        self.draw_run(&mut text, start, row, s);
+            let cursor_col = cursor
+                .filter(|&(_, r)| r as usize == row)
+                .map(|(c, _)| c as usize);
+            for glyph in row_glyphs(cells, cursor_col) {
+                match glyph {
+                    Glyph::Underline { col, cells, fg } => {
+                        let p = self.pos(col, row);
+                        self.painter.hline(
+                            p.x..=p.x + cells as f32 * self.cell.x,
+                            p.y + self.cell.y - 1.0,
+                            Stroke::new(1.0, fg),
+                        );
                     }
-                    continue;
-                }
-                if is_simple(cell) {
-                    // A space looks the same in any style, so it never splits a run.
-                    let fits = cell.ch == ' ' || run.is_some_and(|(_, s)| s == style);
-                    if run.is_some() && !fits {
-                        if let Some((start, s)) = run.take() {
-                            self.draw_run(&mut text, start, row, s);
-                        }
+                    Glyph::Run { col, text, style } => {
+                        self.painter.text(
+                            self.pos(col, row),
+                            Align2::LEFT_TOP,
+                            text,
+                            self.font(style.bold),
+                            style.fg,
+                        );
                     }
-                    if run.is_none() {
-                        if cell.ch == ' ' {
-                            continue;
-                        }
-                        run = Some((col, style));
-                    }
-                    text.push(cell.ch);
-                    continue;
+                    Glyph::Cell {
+                        col,
+                        text,
+                        wide,
+                        style,
+                    } => self.draw_cell(&text, wide, col, row, style),
                 }
-                if let Some((start, s)) = run.take() {
-                    self.draw_run(&mut text, start, row, s);
-                }
-                self.draw_cell(cell, col, row, style);
-            }
-            if let Some((start, style)) = run.take() {
-                self.draw_run(&mut text, start, row, style);
             }
         }
     }
@@ -545,28 +669,14 @@ impl Renderer<'_> {
         }
     }
 
-    fn draw_run(&self, text: &mut String, col: usize, row: usize, style: RunStyle) {
-        let trimmed = text.trim_end();
-        if !trimmed.is_empty() {
-            self.painter.text(
-                self.pos(col, row),
-                Align2::LEFT_TOP,
-                trimmed,
-                self.font(style.bold),
-                style.fg,
-            );
-        }
-        text.clear();
-    }
-
     /// A non-ASCII, combining or wide cell, positioned on its own so a fallback font's
     /// advance cannot shift the rest of the row. Wide glyphs are centred over two cells.
-    fn draw_cell(&self, cell: &Cell, col: usize, row: usize, style: RunStyle) {
+    fn draw_cell(&self, text: &str, wide: bool, col: usize, row: usize, style: RunStyle) {
         let galley = self
             .painter
-            .layout_no_wrap(cluster(cell), self.font(style.bold), style.fg);
+            .layout_no_wrap(text.to_owned(), self.font(style.bold), style.fg);
         let mut pos = self.pos(col, row);
-        if cell.wide {
+        if wide {
             pos.x += ((2.0 * self.cell.x - galley.size().x) / 2.0).max(0.0);
         }
         self.painter.galley(pos, galley, style.fg);
@@ -588,6 +698,13 @@ impl Renderer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_message_includes_code() {
+        assert_eq!(exit_message(Some(0)), "process exited (code 0)");
+        assert_eq!(exit_message(Some(130)), "process exited (code 130)");
+        assert_eq!(exit_message(None), "process exited");
+    }
 
     #[test]
     fn grid_size_exact_fit() {
@@ -796,6 +913,161 @@ mod tests {
         // Inverse puts the light colour behind and the dark one in front; dim moves the
         // dark foreground a third of the way toward it.
         assert_eq!(cell_colors(&cell), (Color32::from_rgb(89, 89, 91), FG));
+    }
+
+    mod on_backend {
+        use std::sync::Arc;
+
+        use super::super::TerminalView;
+        use crate::fake_backend::{blank_screen, Call, FakeBackend};
+        use eframe::egui::{self, Event, Rect};
+        use twenty2nd_term::Size;
+
+        fn rect(w: f32, h: f32) -> Rect {
+            Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))
+        }
+
+        fn frame(
+            ctx: &egui::Context,
+            view: &mut TerminalView,
+            area: Rect,
+            focused: bool,
+            events: Vec<Event>,
+        ) {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, area, focused);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn setup() -> (Arc<FakeBackend>, TerminalView) {
+            let backend = Arc::new(FakeBackend::default());
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, blank_screen(Size { cols: 80, rows: 24 }));
+            let view = TerminalView::new(backend.clone(), 7);
+            (backend, view)
+        }
+
+        fn writes(b: &FakeBackend) -> Vec<Call> {
+            b.calls()
+                .into_iter()
+                .filter(|c| matches!(c, Call::Write(..)))
+                .collect()
+        }
+
+        #[test]
+        fn focused_view_writes_keys_to_backend() {
+            let (backend, mut view) = setup();
+            assert_eq!(view.session(), 7);
+            let ctx = egui::Context::default();
+            frame(
+                &ctx,
+                &mut view,
+                rect(800.0, 600.0),
+                true,
+                vec![Event::Text("a".into())],
+            );
+            assert_eq!(writes(&backend), vec![Call::Write(7, b"a".to_vec())]);
+        }
+
+        #[test]
+        fn unfocused_view_sends_nothing() {
+            let (backend, mut view) = setup();
+            let ctx = egui::Context::default();
+            let events = vec![Event::Text("a".into()), Event::Paste("x".into())];
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, events);
+            assert!(writes(&backend).is_empty());
+        }
+
+        #[test]
+        fn resize_sent_once_per_change() {
+            let (backend, mut view) = setup();
+            let ctx = egui::Context::default();
+            let resizes = |b: &FakeBackend| {
+                b.calls()
+                    .into_iter()
+                    .filter(|c| matches!(c, Call::Resize(..)))
+                    .count()
+            };
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            assert_eq!(resizes(&backend), 1);
+            frame(&ctx, &mut view, rect(400.0, 600.0), true, vec![]);
+            frame(&ctx, &mut view, rect(400.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 2);
+        }
+
+        #[test]
+        fn missing_screen_draws_placeholder() {
+            let backend = Arc::new(FakeBackend::default());
+            let mut view = TerminalView::new(backend.clone(), 9);
+            let ctx = egui::Context::default();
+            frame(
+                &ctx,
+                &mut view,
+                rect(800.0, 600.0),
+                true,
+                vec![Event::Text("a".into())],
+            );
+            assert!(writes(&backend).is_empty());
+        }
+    }
+
+    fn texts(glyphs: &[Glyph]) -> Vec<String> {
+        glyphs
+            .iter()
+            .filter_map(|g| match g {
+                Glyph::Run { text, .. } | Glyph::Cell { text, .. } => Some(text.clone()),
+                Glyph::Underline { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn row_glyphs_groups_runs_and_isolates_wide_cells() {
+        let mut row: Vec<Cell> = "ab cd".chars().map(plain).collect();
+        row.push(Cell {
+            wide: true,
+            ..plain('中')
+        });
+        row.push(Cell {
+            wide_spacer: true,
+            ..plain(' ')
+        });
+        assert_eq!(texts(&row_glyphs(&row, None)), vec!["ab cd", "中"]);
+    }
+
+    #[test]
+    fn hidden_cells_paint_nothing_even_under_cursor_or_inverse() {
+        let secret = |ch| Cell {
+            hidden: true,
+            underline: true,
+            ..plain(ch)
+        };
+        let mut row = vec![plain('a'), secret('p'), secret('w'), plain('b')];
+        row[2].inverse = true;
+        // Selection only paints the background, so the glyph list is what decides visibility;
+        // the cursor sits on a concealed cell.
+        for cursor in [None, Some(1), Some(2)] {
+            let glyphs = row_glyphs(&row, cursor);
+            assert!(!glyphs.iter().any(|g| matches!(g, Glyph::Underline { .. })));
+            let all: String = texts(&glyphs).concat();
+            assert!(!all.contains('p') && !all.contains('w'), "{all:?}");
+            assert!(all.contains('a') && all.contains('b'));
+        }
+        let wide = Cell {
+            wide: true,
+            hidden: true,
+            ..plain('中')
+        };
+        assert!(row_glyphs(&[wide], Some(0)).is_empty());
     }
 
     #[test]

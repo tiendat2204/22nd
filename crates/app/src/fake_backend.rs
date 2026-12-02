@@ -1,0 +1,154 @@
+//! Test-only `Backend` that records every call and serves canned screens.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use twenty2nd_client::{Backend, ConnectionState, Wakeup};
+use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_term::{Screen, Size};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Spawn(String),
+    Attach(SessionId),
+    Detach(SessionId),
+    Write(SessionId, Vec<u8>),
+    Resize(SessionId, Size),
+    Scroll(SessionId, i32),
+    Kill(SessionId),
+    /// A call recorded by another fake sharing the log (e.g. a recording `Workspace`).
+    Other(String),
+}
+
+pub type CallLog = Arc<Mutex<Vec<Call>>>;
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+pub struct FakeBackend {
+    pub log: CallLog,
+    pub screens: Mutex<BTreeMap<SessionId, Screen>>,
+    pub infos: Mutex<BTreeMap<SessionId, SessionInfo>>,
+    next: Mutex<SessionId>,
+}
+
+impl FakeBackend {
+    pub fn with_log(log: CallLog) -> Self {
+        FakeBackend {
+            log,
+            ..FakeBackend::default()
+        }
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        lock(&self.log).clone()
+    }
+
+    pub fn add_session(&self, info: SessionInfo) {
+        lock(&self.infos).insert(info.id, info);
+    }
+
+    fn record(&self, call: Call) {
+        lock(&self.log).push(call);
+    }
+}
+
+/// A blank screen of `size` with the cursor at the origin.
+pub fn blank_screen(size: Size) -> Screen {
+    let cell = twenty2nd_term::Cell {
+        ch: ' ',
+        zerowidth: Vec::new(),
+        fg: twenty2nd_term::Rgb(0xfa, 0xfa, 0xfa),
+        bg: twenty2nd_term::Rgb(0x09, 0x09, 0x0b),
+        bold: false,
+        italic: false,
+        underline: false,
+        inverse: false,
+        dim: false,
+        hidden: false,
+        wide: false,
+        wide_spacer: false,
+    };
+    Screen {
+        size,
+        cells: vec![cell; size.cols as usize * size.rows as usize],
+        wrapped: vec![false; size.rows as usize],
+        cursor: (0, 0),
+        cursor_visible: true,
+        app_cursor: false,
+        alt_screen: false,
+        bracketed_paste: false,
+        display_offset: 0,
+    }
+}
+
+impl Backend for FakeBackend {
+    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        let id = {
+            let mut next = lock(&self.next);
+            *next += 1;
+            *next
+        };
+        self.record(Call::Spawn(spec.tag.clone()));
+        self.add_session(SessionInfo {
+            id,
+            tag: spec.tag,
+            title: None,
+            size,
+            exit: None,
+            status: Default::default(),
+        });
+        Ok(id)
+    }
+
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        Ok(lock(&self.infos).values().cloned().collect())
+    }
+
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.record(Call::Attach(id));
+        Ok(())
+    }
+
+    fn detach(&self, id: SessionId) {
+        self.record(Call::Detach(id));
+    }
+
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.record(Call::Write(id, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.record(Call::Resize(id, size));
+        Ok(())
+    }
+
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.record(Call::Scroll(id, lines));
+        Ok(())
+    }
+
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.record(Call::Kill(id));
+        lock(&self.infos).remove(&id);
+        lock(&self.screens).remove(&id);
+        Ok(())
+    }
+
+    fn screen(&self, id: SessionId) -> Option<Screen> {
+        lock(&self.screens).get(&id).cloned()
+    }
+
+    fn info(&self, id: SessionId) -> Option<SessionInfo> {
+        lock(&self.infos).get(&id).cloned()
+    }
+
+    fn connection(&self) -> ConnectionState {
+        ConnectionState::Connected
+    }
+
+    fn set_wakeup(&self, _f: Wakeup) {}
+}
