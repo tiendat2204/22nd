@@ -98,7 +98,7 @@ pub fn encode_text(text: &str) -> Vec<u8> {
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let text: String = text
         .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .filter(|&c| !(c < ' ' || c == '\x7f') || matches!(c, '\t' | '\n' | '\r'))
         .collect();
     if bracketed {
         let mut out = b"\x1b[200~".to_vec();
