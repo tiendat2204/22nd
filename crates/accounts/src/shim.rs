@@ -74,6 +74,12 @@ case $id in
     exit 1
     ;;
 esac
+for p in "$root/accounts" "$root/accounts/{name}"; do
+  if [ -L "$p" ]; then
+    echo "22nd: $p is a symlink; refusing to use {name} accounts" >&2
+    exit 1
+  fi
+done
 dir=$root/accounts/{name}/$id
 if [ -L "$dir" ]; then
   printf "22nd: {name} account dir for '%s' is a symlink; refusing to use it\n" "$id" >&2

@@ -79,6 +79,7 @@ impl AccountsHome {
     }
 
     fn sync_one(&self, tool: Tool, id: &AccountId) -> Result<SyncReport, AccountError> {
+        validate_account_path(&self.layout, tool, id)?;
         let dir = self.layout.account_dir(tool, id);
         let report = sync_links(tool, self.shared.dir(tool), &dir)?;
         if tool == Tool::Claude {
@@ -179,9 +180,15 @@ impl AccountsHome {
         id: &AccountId,
         path_env: &OsStr,
     ) -> Result<RemoveOutcome, AccountError> {
-        if !self.accounts(tool).iter().any(|a| &a.id == id) {
+        // Hold the lock through sign-out and deletion so a concurrent add cannot reuse
+        // this id in between; sign-out has its own timeout, which bounds the hold.
+        let _g = self.guard();
+        let mut reg = load_registry(&self.layout);
+        if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
+        // Never run the tool's logout through a path that could lead into another profile.
+        validate_account_path(&self.layout, tool, id)?;
         let signed_out = sign_out(
             &self.layout.shim(tool),
             tool,
@@ -190,12 +197,6 @@ impl AccountsHome {
             SIGN_OUT_TIMEOUT,
         )
         .is_ok();
-        let _g = self.guard();
-        let mut reg = load_registry(&self.layout);
-        // Re-check under the lock: a concurrent remove may have won while we signed out.
-        if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
-            return Err(AccountError::NotFound(id.clone()));
-        }
         // Delete the private dir (credentials) first; on failure keep the registry
         // entry so the owner can retry. A dir that is already gone counts as removed.
         remove_account_dir(&self.layout, tool, id)?;
@@ -266,5 +267,21 @@ impl AccountsHome {
         let mut parts = vec![bin.clone()];
         parts.extend(std::env::split_paths(user_path).filter(|p| p != &bin));
         std::env::join_paths(parts).unwrap_or_else(|_| bin.into_os_string())
+    }
+}
+
+/// `accounts/` and `accounts/<tool>/` must be real directories and the account dir, when
+/// present, a real directory: never a symlink into another profile tree.
+fn validate_account_path(layout: &Layout, tool: Tool, id: &AccountId) -> Result<(), AccountError> {
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    let dir = layout.account_dir(tool, id);
+    if !real_dir(&layout.accounts_dir()) || !real_dir(&layout.tool_dir(tool)) {
+        return Err(AccountError::UnsafePath(dir));
+    }
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(AccountError::UnsafePath(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }

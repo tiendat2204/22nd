@@ -276,3 +276,80 @@ fn remove_keeps_registry_entry_when_dir_delete_fails() {
     assert_eq!(h.accounts(Tool::Claude).len(), 1);
     assert!(other.exists());
 }
+
+fn symlink_tool_dir_to_copy(h: &AccountsHome, e: &Env, tool: Tool, acct: &AccountId) -> PathBuf {
+    let other = e.tmp.join("other-profile");
+    fs::create_dir_all(other.join(acct.as_str())).unwrap();
+    let tdir = h.layout().tool_dir(tool);
+    fs::remove_dir_all(&tdir).unwrap();
+    std::os::unix::fs::symlink(&other, &tdir).unwrap();
+    other
+}
+
+#[test]
+fn slow_remove_cannot_delete_readded_account() {
+    let e = setup();
+    let h = e.home();
+    e.fake("claude", "sleep 1");
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    let path = e.path();
+    let added = std::thread::scope(|s| {
+        let t = s.spawn(|| h.remove(Tool::Claude, &a.id, &path));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let added = h.add(Tool::Claude, "Work", 2);
+        t.join().unwrap().unwrap();
+        added
+    });
+    let added = added.unwrap();
+    assert_eq!(added.id, id("work"));
+    assert_eq!(h.accounts(Tool::Claude), vec![added.clone()]);
+    assert!(h.layout().account_dir(Tool::Claude, &added.id).is_dir());
+}
+
+#[test]
+fn remove_refuses_symlinked_tool_dir_before_logout() {
+    let e = setup();
+    let h = e.home();
+    let marker = e.tmp.join("logout-ran");
+    e.fake("claude", &format!("touch '{}'", marker.display()));
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    let other = symlink_tool_dir_to_copy(&h, &e, Tool::Claude, &a.id);
+    assert!(h.remove(Tool::Claude, &a.id, &e.path()).is_err());
+    assert!(!marker.exists());
+    assert!(other.join("work").exists());
+}
+
+#[test]
+fn shim_refuses_symlinked_accounts_parent() {
+    let e = setup();
+    let h = e.home();
+    let marker = e.tmp.join("tool-ran");
+    e.fake("claude", &format!("touch '{}'", marker.display()));
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    symlink_tool_dir_to_copy(&h, &e, Tool::Claude, &a.id);
+    let st = std::process::Command::new(h.layout().shim(Tool::Claude))
+        .env("PATH", e.path())
+        .env("TWENTY2ND_CLAUDE_ACCOUNT", a.id.as_str())
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(1));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn mcp_sync_never_writes_through_symlinked_account_dir() {
+    let e = setup();
+    let h = e.home();
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    fs::remove_dir_all(&e.shared.claude).unwrap();
+    let dir = h.layout().account_dir(Tool::Claude, &a.id);
+    let other = e.tmp.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    assert!(h
+        .select(Tool::Claude, &Selection::Account(a.id.clone()))
+        .is_err());
+    assert!(h.sync_all().iter().all(|(_, _, r)| r.is_err()));
+    assert!(!other.join(".claude.json").exists());
+}
