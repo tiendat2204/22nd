@@ -109,6 +109,12 @@ fn app_cursor_flag() {
 }
 
 #[test]
+fn bracketed_paste_flag() {
+    let s = spawn("printf '\\033[?2004h'");
+    wait_for(&s, |scr| scr.bracketed_paste, TIMEOUT);
+}
+
+#[test]
 fn resize_changes_size() {
     // Controller ruling R2: no login shell; the child reads its size after the resize.
     let s = spawn("sleep 1; stty size; sleep 5");

@@ -1,7 +1,9 @@
 //! Terminal core for 22nd: PTY session and screen snapshot.
 
+mod input;
 mod screen;
 mod session;
 
+pub use input::{encode_key, encode_paste, encode_text, Key, Mods};
 pub use screen::{palette, Cell, Rgb, Screen, Size};
 pub use session::{CommandSpec, Session};

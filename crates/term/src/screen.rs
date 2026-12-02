@@ -51,6 +51,8 @@ pub struct Screen {
     /// DECCKM: arrow keys must be sent in application mode (`ESC O A`).
     pub app_cursor: bool,
     pub alt_screen: bool,
+    /// DECSET 2004: pastes must be wrapped in bracketed-paste markers.
+    pub bracketed_paste: bool,
     /// Lines scrolled back into history; 0 means following the live output.
     pub display_offset: usize,
 }
@@ -182,6 +184,7 @@ pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
         cursor_visible: in_view && mode.contains(TermMode::SHOW_CURSOR),
         app_cursor: mode.contains(TermMode::APP_CURSOR),
         alt_screen: mode.contains(TermMode::ALT_SCREEN),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
         display_offset: offset,
     }
 }
