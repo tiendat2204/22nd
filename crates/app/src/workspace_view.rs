@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense, Stroke};
 use twenty2nd_client::{
-    Backend, ConnectionState, Repo, RepoKind, Workspace, Worktree, WorktreeStatus,
+    Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
+    WorkspaceError, Worktree, WorktreeStatus,
 };
 use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{CommandSpec, Size};
 
+use crate::dialogs;
 use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::layout::{self, LayoutFile};
@@ -139,6 +141,57 @@ pub fn common_parent<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<PathBu
     common.filter(|c| !c.as_os_str().is_empty())
 }
 
+type WsResult<T> = Result<T, WorkspaceError>;
+
+/// The modal dialog on screen, if any. Workspace calls run on the job thread.
+enum Dialog {
+    AddRepo {
+        /// Focus the field on the first frame.
+        fresh: bool,
+        input: String,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<Repo>>>,
+    },
+    NewWorktree {
+        fresh: bool,
+        repo: PathBuf,
+        repo_name: String,
+        existing: bool,
+        name: String,
+        base: String,
+        filter: String,
+        branches: Option<WsResult<Vec<String>>>,
+        loading: Option<JobHandle<WsResult<Vec<String>>>>,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<Worktree>>>,
+    },
+    Delete {
+        repo: PathBuf,
+        worktree: PathBuf,
+        terminals: usize,
+        preview: Option<WsResult<DeletePreview>>,
+        loading: Option<JobHandle<WsResult<DeletePreview>>>,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<()>>>,
+    },
+    Close {
+        /// `None` closes the focused pane, `Some(i)` the tab at `i`.
+        tab: Option<usize>,
+        agents: usize,
+    },
+}
+
+/// What a dialog asks the view to do after drawing it.
+enum DialogOutcome {
+    Keep,
+    Cancel,
+    /// Repo added or worktree created: refresh, then select this path.
+    Created(PathBuf),
+    DeleteConfirmed,
+    Deleted,
+    CloseConfirmed(Option<usize>),
+}
+
 pub struct WorkspaceView {
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
@@ -161,6 +214,11 @@ pub struct WorkspaceView {
     home: Option<PathBuf>,
     /// The first worktree selection after the snapshot loads also opens its shell.
     started: bool,
+    dialog: Option<Dialog>,
+    /// Select this worktree once the next snapshot arrives (after create or add).
+    pending_select: Option<PathBuf>,
+    /// Unregistering a repo, then refreshing.
+    removing: Option<JobHandle<WsResult<()>>>,
 }
 
 impl WorkspaceView {
@@ -197,6 +255,9 @@ impl WorkspaceView {
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
             started: false,
+            dialog: None,
+            pending_select: None,
+            removing: None,
         };
         view.start_refresh();
         view
@@ -238,8 +299,10 @@ impl WorkspaceView {
             self.initial_selection();
         }
 
-        for command in take_commands(ui) {
-            self.run(command);
+        if self.dialog.is_none() {
+            for command in take_commands(ui) {
+                self.run(command);
+            }
         }
 
         let full = ui.max_rect();
@@ -262,6 +325,7 @@ impl WorkspaceView {
         self.tab_bar(ui, bar);
         self.panes(ui, panes);
         self.status_line(ui, status, &model);
+        self.dialog_ui(&ctx);
         self.maybe_save(now, &ctx);
     }
 
@@ -281,6 +345,24 @@ impl WorkspaceView {
             if let Some(snapshot) = h.try_take() {
                 self.snapshot = snapshot;
                 self.refreshing = None;
+                if let Some(path) = self.pending_select.take() {
+                    self.select(&path);
+                }
+                let gone = self.layout.selected.as_ref().is_some_and(|s| {
+                    self.snapshot.find(s).is_none() && !self.layout.worktrees.contains_key(s)
+                });
+                if self.started && (self.layout.selected.is_none() || gone) {
+                    self.initial_selection();
+                }
+            }
+        }
+        if let Some(h) = &mut self.removing {
+            if let Some(result) = h.try_take() {
+                self.removing = None;
+                if let Err(e) = result {
+                    self.message = Some(e.to_string());
+                }
+                self.start_refresh();
             }
         }
     }
@@ -472,6 +554,51 @@ impl WorkspaceView {
         self.infos.remove(&id);
     }
 
+    fn agents_in(&self, sessions: impl Iterator<Item = SessionId>) -> usize {
+        sessions
+            .filter_map(|id| self.infos.get(&id))
+            .filter(|i| dialogs::close_needs_confirm(std::slice::from_ref(&i.status)))
+            .count()
+    }
+
+    /// Close the focused pane, asking first when an agent runs in it.
+    fn request_close_pane(&mut self) {
+        let Some(tab) = self.active_tab_mut().map(|t| t.clone()) else {
+            return;
+        };
+        let agents = self.agents_in(tab.focused_session().into_iter());
+        if agents > 0 {
+            self.dialog = Some(Dialog::Close { tab: None, agents });
+        } else {
+            self.close_pane();
+        }
+    }
+
+    /// Close tab `index` (default: active), asking first when agents run in it.
+    fn request_close_tab(&mut self, index: Option<usize>) {
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        else {
+            return;
+        };
+        let i = index.unwrap_or(wt.active);
+        let Some(tab) = wt.tabs.get(i) else {
+            return;
+        };
+        let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
+        if agents > 0 {
+            self.dialog = Some(Dialog::Close {
+                tab: Some(i),
+                agents,
+            });
+        } else {
+            self.close_tab(Some(i));
+        }
+    }
+
     fn close_pane(&mut self) {
         let Some(sel) = self.layout.selected.clone() else {
             return;
@@ -546,8 +673,8 @@ impl WorkspaceView {
     fn run(&mut self, command: Command) {
         match command {
             Command::NewTab => self.new_tab(),
-            Command::CloseTab => self.close_tab(None),
-            Command::ClosePane => self.close_pane(),
+            Command::CloseTab => self.request_close_tab(None),
+            Command::ClosePane => self.request_close_pane(),
             Command::SplitRight => self.split(Dir::Right),
             Command::SplitDown => self.split(Dir::Down),
             Command::FocusNextPane | Command::FocusPrevPane => {
@@ -572,8 +699,25 @@ impl WorkspaceView {
             }
             Command::NextWorktree => self.step_worktree(1),
             Command::PrevWorktree => self.step_worktree(-1),
-            // Dialogs arrive with the next task.
-            Command::AddRepo | Command::NewWorktree => {}
+            Command::AddRepo => self.open_add_repo(),
+            Command::NewWorktree => {
+                let repo = self
+                    .layout
+                    .selected
+                    .as_ref()
+                    .and_then(|s| self.snapshot.find(s))
+                    .map(|(r, _)| r.repo.clone())
+                    .or_else(|| {
+                        self.snapshot
+                            .repos
+                            .iter()
+                            .find(|r| r.repo.kind == RepoKind::Git)
+                            .map(|r| r.repo.clone())
+                    });
+                if let Some(repo) = repo.filter(|r| r.kind == RepoKind::Git) {
+                    self.open_new_worktree(&repo.root);
+                }
+            }
         }
     }
 
@@ -588,10 +732,13 @@ impl WorkspaceView {
                 }
                 self.mark_changed();
             }
-            SidebarAction::NewWorktree(_)
-            | SidebarAction::DeleteWorktree { .. }
-            | SidebarAction::RemoveRepo(_)
-            | SidebarAction::AddRepo => {}
+            SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
+            SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
+            SidebarAction::RemoveRepo(root) => {
+                let ws = Arc::clone(&self.ws);
+                self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
+            }
+            SidebarAction::AddRepo => self.open_add_repo(),
         }
     }
 
@@ -702,7 +849,7 @@ impl WorkspaceView {
         };
         match tabs::show(ui, rect, &names, active, &marks) {
             Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
-            Some(TabAction::Close(i)) => self.close_tab(Some(i)),
+            Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
             Some(TabAction::New) => self.new_tab(),
             None => {}
         }
@@ -757,7 +904,7 @@ impl WorkspaceView {
                 .views
                 .entry(session)
                 .or_insert_with(|| TerminalView::new(backend, session));
-            let resp = view.ui(ui, term_rect, focused);
+            let resp = view.ui(ui, term_rect, focused && self.dialog.is_none());
             if !focused && (resp.clicked() || resp.drag_started()) {
                 focus_to = Some(pane);
             }
@@ -1072,6 +1219,442 @@ impl WorkspaceView {
     }
 }
 
+impl WorkspaceView {
+    fn open_add_repo(&mut self) {
+        self.dialog = Some(Dialog::AddRepo {
+            fresh: true,
+            input: String::new(),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn open_new_worktree(&mut self, root: &Path) {
+        let Some(r) = self.snapshot.repos.iter().find(|r| r.repo.root == root) else {
+            return;
+        };
+        let ws = Arc::clone(&self.ws);
+        let repo = root.to_owned();
+        let loading = self.jobs.spawn(move || ws.branches(&repo));
+        self.dialog = Some(Dialog::NewWorktree {
+            fresh: true,
+            repo: root.to_owned(),
+            repo_name: r.repo.name.clone(),
+            existing: false,
+            name: String::new(),
+            base: String::new(),
+            filter: String::new(),
+            branches: None,
+            loading: Some(loading),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn open_delete(&mut self, repo: &Path, worktree: &Path) {
+        let ws = Arc::clone(&self.ws);
+        let wt = worktree.to_owned();
+        let loading = self.jobs.spawn(move || ws.delete_preview(&wt));
+        let terminals = dialogs::worktree_sessions(&*self.backend, &self.layout, worktree).len();
+        self.dialog = Some(Dialog::Delete {
+            repo: repo.to_owned(),
+            worktree: worktree.to_owned(),
+            terminals,
+            preview: None,
+            loading: Some(loading),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let home = self.home.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let frame = egui::Frame::NONE
+            .fill(BG)
+            .stroke(Stroke::new(1.0, SURFACE))
+            .inner_margin(egui::Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::unique("22nd-dialog"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(160))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                match &mut dialog {
+                    Dialog::AddRepo {
+                        fresh,
+                        input,
+                        error,
+                        busy,
+                    } => {
+                        let out = add_repo_ui(
+                            ui,
+                            (&self.jobs, &self.ws),
+                            &home,
+                            *fresh,
+                            input,
+                            error,
+                            busy,
+                        );
+                        *fresh = false;
+                        out
+                    }
+                    Dialog::NewWorktree {
+                        fresh,
+                        repo,
+                        repo_name,
+                        existing,
+                        name,
+                        base,
+                        filter,
+                        branches,
+                        loading,
+                        error,
+                        busy,
+                    } => {
+                        if let Some(r) = loading.as_mut().and_then(|h| h.try_take()) {
+                            *branches = Some(r);
+                            *loading = None;
+                        }
+                        let first = std::mem::take(fresh);
+                        new_worktree_ui(
+                            ui,
+                            &self.jobs,
+                            &self.ws,
+                            NewWorktreeFields {
+                                fresh: first,
+                                repo,
+                                repo_name,
+                                existing,
+                                name,
+                                base,
+                                filter,
+                                branches,
+                                error,
+                                busy,
+                            },
+                        )
+                    }
+                    Dialog::Delete {
+                        terminals,
+                        preview,
+                        loading,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        if let Some(r) = loading.as_mut().and_then(|h| h.try_take()) {
+                            *preview = Some(r);
+                            *loading = None;
+                        }
+                        delete_ui(ui, *terminals, preview, error, busy)
+                    }
+                    Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
+                }
+            });
+        let busy = match &dialog {
+            Dialog::AddRepo { busy, .. } => busy.is_some(),
+            Dialog::NewWorktree { busy, .. } => busy.is_some(),
+            Dialog::Delete { busy, .. } => busy.is_some(),
+            Dialog::Close { .. } => false,
+        };
+        let wants_close =
+            matches!(modal.inner, DialogOutcome::Keep) && !busy && modal.should_close();
+        let mut outcome = modal.inner;
+        if wants_close {
+            outcome = DialogOutcome::Cancel;
+        }
+        match outcome {
+            DialogOutcome::Keep => self.dialog = Some(dialog),
+            DialogOutcome::Cancel => {}
+            DialogOutcome::Created(path) => {
+                self.pending_select = Some(path);
+                self.start_refresh();
+            }
+            DialogOutcome::DeleteConfirmed => {
+                if let Dialog::Delete {
+                    repo,
+                    worktree,
+                    busy,
+                    ..
+                } = &mut dialog
+                {
+                    // Sessions die first (they may hold files open in the worktree).
+                    for id in dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
+                        self.attached.remove(&id);
+                        self.views.remove(&id);
+                        self.infos.remove(&id);
+                    }
+                    self.mark_changed();
+                    let ws = Arc::clone(&self.ws);
+                    let (repo, wt) = (repo.clone(), worktree.clone());
+                    *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
+                }
+                self.dialog = Some(dialog);
+            }
+            DialogOutcome::Deleted => {
+                self.start_refresh();
+            }
+            DialogOutcome::CloseConfirmed(None) => self.close_pane(),
+            DialogOutcome::CloseConfirmed(Some(i)) => self.close_tab(Some(i)),
+        }
+    }
+}
+
+fn dialog_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).font(bold(16.0)).color(FG));
+}
+
+fn error_line(ui: &mut egui::Ui, error: &Option<String>) {
+    if let Some(e) = error {
+        ui.label(egui::RichText::new(e).color(YELLOW));
+    }
+}
+
+/// Cancel (also Esc) on the left, the action on the right. Returns (cancel, act).
+fn buttons(ui: &mut egui::Ui, act: &str, enabled: bool) -> (bool, bool) {
+    let mut out = (false, false);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        out.0 = ui.button("Cancel").clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            out.1 = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(egui::RichText::new(act).color(FG)),
+                )
+                .clicked();
+        });
+    });
+    out
+}
+
+fn add_repo_ui(
+    ui: &mut egui::Ui,
+    (jobs, ws): (&Jobs, &Arc<dyn Workspace>),
+    home: &Path,
+    fresh: bool,
+    input: &mut String,
+    error: &mut Option<String>,
+    busy: &mut Option<JobHandle<WsResult<Repo>>>,
+) -> DialogOutcome {
+    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+        *busy = None;
+        match r {
+            Ok(repo) => return DialogOutcome::Created(repo.root),
+            Err(e) => *error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "Add repo");
+    ui.label(egui::RichText::new("Path to a git repository or folder").color(DIM));
+    let edit = ui.add(
+        egui::TextEdit::singleline(input)
+            .hint_text("~/code/project")
+            .desired_width(f32::INFINITY)
+            .font(mono(UI)),
+    );
+    if fresh {
+        edit.request_focus();
+    }
+    error_line(ui, error);
+    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let (cancel, act) = buttons(ui, "Add", busy.is_none() && !input.trim().is_empty());
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if (act || enter) && busy.is_none() && !input.trim().is_empty() {
+        let path = dialogs::expand_tilde(input, home);
+        let ws = Arc::clone(ws);
+        *error = None;
+        *busy = Some(jobs.spawn(move || ws.add_repo(&path)));
+    }
+    DialogOutcome::Keep
+}
+
+struct NewWorktreeFields<'a> {
+    fresh: bool,
+    repo: &'a PathBuf,
+    repo_name: &'a str,
+    existing: &'a mut bool,
+    name: &'a mut String,
+    base: &'a mut String,
+    filter: &'a mut String,
+    branches: &'a Option<WsResult<Vec<String>>>,
+    error: &'a mut Option<String>,
+    busy: &'a mut Option<JobHandle<WsResult<Worktree>>>,
+}
+
+fn new_worktree_ui(
+    ui: &mut egui::Ui,
+    jobs: &Jobs,
+    ws: &Arc<dyn Workspace>,
+    f: NewWorktreeFields<'_>,
+) -> DialogOutcome {
+    if let Some(r) = f.busy.as_mut().and_then(|h| h.try_take()) {
+        *f.busy = None;
+        match r {
+            Ok(wt) => return DialogOutcome::Created(wt.path),
+            Err(e) => *f.error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "New worktree");
+    ui.label(egui::RichText::new(format!("in {}", f.repo_name)).color(DIM));
+    ui.horizontal(|ui| {
+        ui.selectable_value(f.existing, false, "New branch");
+        ui.selectable_value(f.existing, true, "Existing branch");
+    });
+    let mut enter = false;
+    if !*f.existing {
+        let edit = ui.add(
+            egui::TextEdit::singleline(f.name)
+                .hint_text("branch name")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+        if f.fresh {
+            edit.request_focus();
+        }
+        enter |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add(
+            egui::TextEdit::singleline(f.base)
+                .hint_text("base (empty = HEAD)")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+    } else {
+        ui.add(
+            egui::TextEdit::singleline(f.filter)
+                .hint_text("filter branches")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+        match f.branches {
+            None => {
+                ui.label(egui::RichText::new("loading branches…").color(FAINT));
+            }
+            Some(Err(e)) => {
+                ui.label(egui::RichText::new(e.to_string()).color(YELLOW));
+            }
+            Some(Ok(list)) => {
+                let needle = f.filter.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for b in list.iter().filter(|b| b.to_lowercase().contains(&needle)) {
+                            let selected = *f.name == *b;
+                            if ui.selectable_label(selected, b).clicked() {
+                                *f.name = b.clone();
+                            }
+                        }
+                    });
+            }
+        }
+    }
+    let valid = dialogs::validate_branch_name(f.name);
+    if let (Err(why), false) = (valid, f.name.is_empty()) {
+        ui.label(egui::RichText::new(why).color(YELLOW));
+    }
+    error_line(ui, f.error);
+    let ready = f.busy.is_none() && valid.is_ok();
+    let (cancel, act) = buttons(ui, "Create", ready);
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if (act || enter) && ready {
+        let source = if *f.existing {
+            BranchSource::Existing {
+                name: f.name.clone(),
+            }
+        } else {
+            let base = f.base.trim();
+            BranchSource::New {
+                name: f.name.clone(),
+                base: (!base.is_empty()).then(|| base.to_owned()),
+            }
+        };
+        let ws = Arc::clone(ws);
+        let repo = f.repo.clone();
+        *f.error = None;
+        *f.busy = Some(jobs.spawn(move || ws.create_worktree(&repo, &source)));
+    }
+    DialogOutcome::Keep
+}
+
+fn delete_ui(
+    ui: &mut egui::Ui,
+    terminals: usize,
+    preview: &Option<WsResult<DeletePreview>>,
+    error: &mut Option<String>,
+    busy: &mut Option<JobHandle<WsResult<()>>>,
+) -> DialogOutcome {
+    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+        *busy = None;
+        match r {
+            Ok(()) => return DialogOutcome::Deleted,
+            Err(e) => *error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "Delete worktree");
+    let ready = match preview {
+        None => {
+            ui.label(egui::RichText::new("checking…").color(FAINT));
+            false
+        }
+        Some(Err(e)) => {
+            ui.label(egui::RichText::new(e.to_string()).color(YELLOW));
+            false
+        }
+        Some(Ok(p)) => {
+            for (i, line) in dialogs::delete_message(p, terminals).iter().enumerate() {
+                let lost = line.contains("will be lost") || line.contains("will be closed");
+                let color = if i == 0 {
+                    FG
+                } else if lost {
+                    YELLOW
+                } else {
+                    DIM
+                };
+                ui.label(egui::RichText::new(line).color(color));
+            }
+            true
+        }
+    };
+    error_line(ui, error);
+    if busy.is_some() {
+        ui.label(egui::RichText::new("deleting…").color(FAINT));
+    }
+    let (cancel, act) = buttons(ui, "Delete", ready && busy.is_none() && error.is_none());
+    if cancel && busy.is_none() {
+        return DialogOutcome::Cancel;
+    }
+    if act {
+        return DialogOutcome::DeleteConfirmed;
+    }
+    DialogOutcome::Keep
+}
+
+fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutcome {
+    dialog_title(
+        ui,
+        if tab.is_some() {
+            "Close tab"
+        } else {
+            "Close pane"
+        },
+    );
+    ui.label(egui::RichText::new(dialogs::close_message(agents)).color(YELLOW));
+    let (cancel, act) = buttons(ui, "Close", true);
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if act || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        return DialogOutcome::CloseConfirmed(tab);
+    }
+    DialogOutcome::Keep
+}
+
 impl Drop for WorkspaceView {
     fn drop(&mut self) {
         if self.changed_at.is_some() {
@@ -1288,6 +1871,47 @@ mod tests {
         assert!(calls.contains(&Call::Detach(1)) && calls.contains(&Call::Detach(2)));
         assert!(calls.contains(&Call::Spawn("/r/app-x".into())));
         assert!(calls.contains(&Call::Attach(3)));
+    }
+
+    #[test]
+    fn created_worktree_is_selected_with_a_shell() {
+        let mut h = Harness::new();
+        let wt = h
+            .view
+            .ws
+            .create_worktree(
+                Path::new("/r/app"),
+                &BranchSource::New {
+                    name: "feat/y".into(),
+                    base: None,
+                },
+            )
+            .unwrap();
+        h.view.pending_select = Some(wt.path.clone());
+        h.view.start_refresh();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.view.layout.selected.as_ref() != Some(&wt.path) && Instant::now() < deadline {
+            h.frame(vec![]);
+        }
+        assert_eq!(h.view.layout.selected.as_ref(), Some(&wt.path));
+        assert!(h.backend.calls().contains(&Call::Spawn(tag_of(&wt.path))));
+        assert_eq!(h.tab().leaves().len(), 1);
+    }
+
+    #[test]
+    fn dialog_blocks_shortcuts_and_typing() {
+        let mut h = Harness::new();
+        h.view.open_add_repo();
+        h.frame(vec![]);
+        h.cmd(egui::Key::T, false);
+        h.frame(vec![Event::Text("z".into())]);
+        let sel = h.view.layout.selected.clone().unwrap();
+        assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 1);
+        assert!(!h
+            .backend
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Write(..))));
     }
 
     #[test]

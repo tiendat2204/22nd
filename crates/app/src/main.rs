@@ -1,3 +1,4 @@
+mod dialogs;
 mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
