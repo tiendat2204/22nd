@@ -1,0 +1,26 @@
+[package]
+name = "twenty2nd-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_daemon"
+
+[[bin]]
+name = "22nd-daemon"
+path = "src/main.rs"
+
+[dependencies]
+twenty2nd-term = { path = "../term" }
+twenty2nd-proto = { path = "../proto" }
+twenty2nd-agent = { path = "../agent" }
+anyhow = "1"
+libc = "0.2"
+
+[dev-dependencies]
+twenty2nd-client = { path = "../client" }
+tempfile = "3.27"
+
+[lints]
+workspace = true

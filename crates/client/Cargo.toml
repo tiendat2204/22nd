@@ -1,0 +1,18 @@
+[package]
+name = "twenty2nd-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_client"
+
+[dependencies]
+twenty2nd-term = { path = "../term" }
+twenty2nd-proto = { path = "../proto" }
+twenty2nd-agent = { path = "../agent" }
+anyhow = "1"
+libc = "0.2"
+
+[lints]
+workspace = true

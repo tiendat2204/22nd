@@ -3562,8 +3562,59 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui_system_font_provider",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-agent",
+ "twenty2nd-client",
+ "twenty2nd-git",
+ "twenty2nd-proto",
  "twenty2nd-term",
  "unicode-normalization",
+]
+
+[[package]]
+name = "twenty2nd-agent"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "twenty2nd-proto",
+ "twenty2nd-term",
+]
+
+[[package]]
+name = "twenty2nd-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "twenty2nd-agent",
+ "twenty2nd-proto",
+ "twenty2nd-term",
+]
+
+[[package]]
+name = "twenty2nd-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
+ "twenty2nd-agent",
+ "twenty2nd-client",
+ "twenty2nd-proto",
+ "twenty2nd-term",
+]
+
+[[package]]
+name = "twenty2nd-git"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-client",
 ]
 
 [[package]]

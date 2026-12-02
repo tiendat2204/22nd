@@ -1,0 +1,14 @@
+//! What the 22nd app codes against: the `Backend` that owns terminal sessions (in-process or
+//! the daemon) and the `Workspace` of repos and worktrees (in-memory fake or git).
+
+pub mod backend;
+pub mod daemon;
+pub mod in_process;
+pub mod workspace;
+
+pub use backend::{Backend, ConnectionState, Wakeup};
+pub use in_process::InProcessBackend;
+pub use workspace::{
+    BranchSource, DeletePreview, MemoryWorkspace, Repo, RepoKind, Workspace, WorkspaceError,
+    Worktree, WorktreeStatus,
+};

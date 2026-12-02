@@ -10,9 +10,19 @@ path = "src/main.rs"
 
 [dependencies]
 twenty2nd-term = { path = "../term" }
+twenty2nd-proto = { path = "../proto" }
+twenty2nd-client = { path = "../client" }
+twenty2nd-git = { path = "../git" }
+twenty2nd-agent = { path = "../agent" }
 eframe = "0.38"
 anyhow = "1"
 unicode-normalization = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [dev-dependencies]
 egui_system_font_provider = "0.38"
+tempfile = "3.27"
+
+[lints]
+workspace = true
