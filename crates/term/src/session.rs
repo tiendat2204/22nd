@@ -159,10 +159,14 @@ impl EventListener for EventProxy {
 }
 
 /// Smallest grid we run: 2 columns so a wide character always has room for its spacer.
+/// Also caps the grid at `state::MAX_COLS` columns and `state::MAX_CELLS` cells (dropping rows,
+/// never below 1), so the PTY and the `Term` always get the same, bounded size.
 fn normalize(s: Size) -> Size {
+    let cols = s.cols.clamp(2, state::MAX_COLS as u16);
+    let max_rows = (state::MAX_CELLS / cols as usize).max(1);
     Size {
-        cols: s.cols.max(2),
-        rows: s.rows.max(1),
+        cols,
+        rows: (s.rows as usize).clamp(1, max_rows) as u16,
     }
 }
 

@@ -273,3 +273,49 @@ fn state_rejects_unknown_version() {
         "unexpected error: {err:#}"
     );
 }
+
+#[test]
+fn huge_resize_is_capped() {
+    use twenty2nd_term::state::{MAX_CELLS, MAX_COLS};
+    assert_eq!(MAX_CELLS, 500_000);
+    assert_eq!(MAX_COLS, 1000);
+    let dir = tmp();
+    let s = spawn("sleep 5", dir.path());
+    s.resize(Size {
+        cols: 1001,
+        rows: 500,
+    })
+    .expect("resize");
+    let size = s.screen().size;
+    assert!(
+        size.cols as usize * size.rows as usize <= MAX_CELLS,
+        "{size:?}"
+    );
+    assert_eq!(size.cols, 1000);
+    s.resize(Size {
+        cols: 999,
+        rows: u16::MAX,
+    })
+    .expect("resize");
+    let size = s.screen().size;
+    assert_eq!(
+        size,
+        Size {
+            cols: 999,
+            rows: (MAX_CELLS / 999) as u16
+        }
+    );
+    let big = Session::spawn(
+        sh("sleep 5", dir.path()),
+        Size {
+            cols: u16::MAX,
+            rows: u16::MAX,
+        },
+    )
+    .expect("spawn");
+    let size = big.screen().size;
+    assert!(
+        size.cols as usize * size.rows as usize <= MAX_CELLS,
+        "{size:?}"
+    );
+}

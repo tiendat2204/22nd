@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::Dims;
 
+/// Largest grid a session runs, in cells. Mirrors `twenty2nd_proto::MAX_CELLS` (term does not
+/// depend on proto); the two must stay equal.
+pub const MAX_CELLS: usize = 500_000;
+
+/// Widest grid a session runs, in columns.
+pub const MAX_COLS: usize = 1000;
+
 /// Version of the payload; `import` rejects any other.
 pub const STATE_VERSION: u32 = 1;
 
@@ -148,7 +155,7 @@ pub(crate) fn import<T: EventListener>(
     }
     let p: Payload = postcard::from_bytes(bytes).context("decode terminal state")?;
     let (cols, rows) = (p.cols as usize, p.rows as usize);
-    if cols < 2 || rows < 1 {
+    if cols < 2 || rows < 1 || cols > MAX_COLS || cols * rows > MAX_CELLS {
         bail!("terminal state: invalid size {cols}x{rows}");
     }
     check_grid(&p.primary, cols, rows, "primary")?;
