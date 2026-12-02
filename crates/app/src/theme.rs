@@ -9,7 +9,6 @@ pub const FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
 pub const DIM: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
 #[allow(dead_code, reason = "palette for later UI")]
 pub const FAINT: Color32 = Color32::from_rgb(0x71, 0x71, 0x7a);
-#[allow(dead_code, reason = "palette for later UI")]
 pub const SURFACE: Color32 = Color32::from_rgb(0x27, 0x27, 0x2a);
 
 /// Font family name for IBM Plex Mono Bold (regular Plex Mono is `FontFamily::Monospace`).

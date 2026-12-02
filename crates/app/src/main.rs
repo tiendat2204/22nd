@@ -1,3 +1,4 @@
+mod selection;
 mod terminal_view;
 mod theme;
 

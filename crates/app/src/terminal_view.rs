@@ -10,7 +10,8 @@ use twenty2nd_term::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-use crate::theme::{BG, FG, MONO_BOLD};
+use crate::selection::{row_span, selection_text, Point, Selection};
+use crate::theme::{BG, FG, MONO_BOLD, SURFACE};
 
 const FONT_SIZE: f32 = 14.0;
 /// Inset between the window edge and the grid, in points.
@@ -32,6 +33,18 @@ pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
     }
 }
 
+/// The viewport cell under `pos`, clamped to the grid.
+fn cell_at(pos: Pos2, origin: Pos2, cell: egui::Vec2, size: Size) -> Point {
+    let axis = |p: f32, o: f32, c: f32, n: u16| -> u16 {
+        let i = if c > 0.0 { ((p - o) / c).floor() } else { 0.0 };
+        i.clamp(0.0, n.saturating_sub(1) as f32) as u16
+    };
+    (
+        axis(pos.x, origin.x, cell.x, size.cols),
+        axis(pos.y, origin.y, cell.y, size.rows),
+    )
+}
+
 pub struct TerminalView {
     session: Session,
     last_size: Size,
@@ -39,6 +52,8 @@ pub struct TerminalView {
     preedit: String,
     /// Fractional wheel lines not yet applied to the scrollback.
     scroll_acc: f32,
+    /// Mouse selection in viewport cells; cleared by typing, a click or a resize.
+    selection: Option<Selection>,
 }
 
 impl TerminalView {
@@ -52,6 +67,7 @@ impl TerminalView {
             last_size: INITIAL_SIZE,
             preedit: String::new(),
             scroll_acc: 0.0,
+            selection: None,
         })
     }
 
@@ -63,7 +79,7 @@ impl TerminalView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let id = ui.scope_id().with("terminal");
-        let response = ui.interact(rect, id, Sense::click());
+        let response = ui.interact(rect, id, Sense::click_and_drag());
         // The terminal owns the keyboard: Tab, arrows and Escape go to the PTY, not focus moves.
         response.request_focus();
         ui.memory_mut(|m| {
@@ -94,8 +110,10 @@ impl TerminalView {
                 eprintln!("22nd: terminal resize failed: {e:#}");
             }
             self.last_size = size;
+            self.selection = None;
         }
 
+        self.track_selection(ui, &response, origin, cell, size);
         let mut screen = self.session.screen();
         if self.handle_input(ui, &screen, response.hovered(), cell.y) {
             screen = self.session.screen();
@@ -130,6 +148,9 @@ impl TerminalView {
             bold,
         };
         renderer.backgrounds(&screen);
+        if let Some(selection) = self.selection {
+            renderer.selection(&screen, selection);
+        }
         // Focused: filled block with the glyph in BG. Unfocused window: hollow block.
         let block = cursor.filter(|_| window_focused);
         if cursor.is_some() {
@@ -152,6 +173,34 @@ impl TerminalView {
         }
     }
 
+    /// Press-drag-release selects cells; a click without a drag clears the selection.
+    fn track_selection(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        origin: Pos2,
+        cell: egui::Vec2,
+        size: Size,
+    ) {
+        let at = |pos: Pos2| cell_at(pos, origin, cell, size);
+        if response.drag_started() {
+            if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
+                self.selection = Some(Selection {
+                    anchor: at(pos),
+                    head: at(pos),
+                });
+            }
+        }
+        if response.dragged() {
+            if let (Some(sel), Some(pos)) = (&mut self.selection, response.interact_pointer_pos()) {
+                sel.head = at(pos);
+            }
+        }
+        if response.clicked() {
+            self.selection = None;
+        }
+    }
+
     /// Forward this frame's input to the PTY. Returns true when the viewport scrolled.
     fn handle_input(&mut self, ui: &egui::Ui, screen: &Screen, hovered: bool, cell_h: f32) -> bool {
         let input = ui.input(|i| translate(&i.events, screen, hovered, cell_h));
@@ -160,6 +209,14 @@ impl TerminalView {
         }
         if let Some(preedit) = input.preedit {
             self.preedit = preedit;
+        }
+        if input.copy {
+            if let Some(sel) = self.selection {
+                let text = selection_text(screen, sel.anchor, sel.head);
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                }
+            }
         }
 
         let mut scrolled = false;
@@ -172,6 +229,7 @@ impl TerminalView {
         }
 
         if !input.bytes.is_empty() {
+            self.selection = None;
             // Typing while scrolled back jumps to the live output, like other terminals.
             if screen.display_offset > 0 {
                 self.session.scroll(-(screen.display_offset as i32));
@@ -195,6 +253,8 @@ struct Input {
     wheel_lines: f32,
     /// Cmd+Q was pressed.
     quit: bool,
+    /// Cmd+C was pressed: copy the selection.
+    copy: bool,
 }
 
 /// Marks `Event::Text`s that only repeat an IME commit.
@@ -236,6 +296,7 @@ fn translate(events: &[Event], screen: &Screen, hovered: bool, cell_h: f32) -> I
                 input.bytes.extend(encode_text(text));
             }
             Event::Ime(ImeEvent::Preedit { text, .. }) => input.preedit = Some(text.clone()),
+            Event::Copy => input.copy = true,
             Event::Paste(text) => input
                 .bytes
                 .extend(encode_paste(text, screen.bracketed_paste)),
@@ -351,7 +412,7 @@ fn is_simple(cell: &Cell) -> bool {
 
 /// The cell's base character plus combining marks, composed to NFC so that e.g. NFD
 /// "e\u{302}\u{301}" uses the font's precomposed "ế" instead of stacking marks.
-fn cluster(cell: &Cell) -> String {
+pub(crate) fn cluster(cell: &Cell) -> String {
     std::iter::once(cell.ch)
         .chain(cell.zerowidth.iter().copied())
         .nfc()
@@ -401,6 +462,19 @@ impl Renderer<'_> {
                         .rect_filled(Rect::from_min_max(min, max), 0.0, run_bg);
                 }
                 run = bg.map(|bg| (col, bg));
+            }
+        }
+    }
+
+    /// Square highlight behind the selected cells, drawn over the cell backgrounds.
+    fn selection(&self, screen: &Screen, selection: Selection) {
+        let (start, end) = selection.ordered();
+        for row in start.1..=end.1.min(screen.size.rows.saturating_sub(1)) {
+            if let Some(span) = row_span(start, end, row, screen.size.cols) {
+                let min = self.pos(span.start as usize, row as usize);
+                let max = self.pos(span.end as usize, row as usize) + egui::vec2(0.0, self.cell.y);
+                self.painter
+                    .rect_filled(Rect::from_min_max(min, max), 0.0, SURFACE);
             }
         }
     }
@@ -627,6 +701,27 @@ mod tests {
         assert!(input.bytes.is_empty() && !input.quit);
         let input = translate(&[key(egui::Key::Q, cmd)], &screen(), true, 16.0);
         assert!(input.bytes.is_empty() && input.quit);
+    }
+
+    #[test]
+    fn copy_event_requests_copy_and_types_nothing() {
+        let input = translate(&[Event::Copy], &screen(), true, 16.0);
+        assert!(input.copy && input.bytes.is_empty());
+        assert!(!translate(&[Event::Text("c".into())], &screen(), true, 16.0).copy);
+    }
+
+    #[test]
+    fn cell_at_clamps_to_grid() {
+        let origin = Pos2::new(10.0, 20.0);
+        let cell = egui::vec2(8.0, 16.0);
+        let size = Size { cols: 80, rows: 24 };
+        assert_eq!(cell_at(Pos2::new(10.0, 20.0), origin, cell, size), (0, 0));
+        assert_eq!(cell_at(Pos2::new(27.9, 52.0), origin, cell, size), (2, 2));
+        assert_eq!(cell_at(Pos2::new(0.0, 0.0), origin, cell, size), (0, 0));
+        assert_eq!(
+            cell_at(Pos2::new(5000.0, 5000.0), origin, cell, size),
+            (79, 23)
+        );
     }
 
     #[test]
