@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use twenty2nd_client::workspace::{BranchSource, WorkspaceError, Worktree};
+use twenty2nd_client::workspace::{BranchSource, DeletePreview, WorkspaceError, Worktree};
 
 use crate::cmd;
+use crate::status::status;
 
 pub fn list(repo: &Path) -> Result<Vec<Worktree>, WorkspaceError> {
     let out = cmd::run(repo, &["worktree", "list", "--porcelain", "-z"])?;
@@ -174,6 +175,64 @@ pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceE
         .into_iter()
         .find(|w| w.path == canon)
         .ok_or(WorkspaceError::NotFound(canon))
+}
+
+/// What deleting `wt` would lose: uncommitted files and commits only on its branch.
+pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
+    let st = status(wt)?;
+    let unpushed_commits = match &st.branch {
+        None => 0,
+        Some(b) => {
+            let full = format!("refs/heads/{b}");
+            // With --branches the pattern is relative to refs/heads/.
+            let exclude = format!("--exclude={b}");
+            let out = cmd::run(
+                wt,
+                &[
+                    "rev-list",
+                    "--count",
+                    &full,
+                    "--not",
+                    &exclude,
+                    "--branches",
+                    "--remotes",
+                ],
+            )?;
+            out.trim().parse().unwrap_or(0)
+        }
+    };
+    Ok(DeletePreview {
+        path: wt.to_owned(),
+        branch: st.branch,
+        dirty_files: st.dirty_files,
+        unpushed_commits,
+    })
+}
+
+/// Remove the worktree (even dirty or locked) and then its branch.
+pub fn delete(repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+    let canon = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
+    let entry = list(repo)?
+        .into_iter()
+        .find(|w| w.path == canon || w.path == wt)
+        .ok_or_else(|| WorkspaceError::NotFound(wt.to_owned()))?;
+    if entry.is_main {
+        return Err(WorkspaceError::MainWorktree(wt.to_owned()));
+    }
+    let p = entry.path.to_string_lossy().into_owned();
+    if let Err(e) = cmd::run(repo, &["worktree", "remove", "--force", "--force", &p]) {
+        if entry.path.exists() {
+            return Err(e);
+        }
+    }
+    if entry.path.exists() {
+        std::fs::remove_dir_all(&entry.path)?;
+    }
+    cmd::run(repo, &["worktree", "prune"])?;
+    if let Some(b) = &entry.branch {
+        cmd::run(repo, &["branch", "-D", b])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

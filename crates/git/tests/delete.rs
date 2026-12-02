@@ -1,0 +1,102 @@
+mod common;
+use common::*;
+use std::fs;
+use twenty2nd_client::workspace::{BranchSource, WorkspaceError};
+use twenty2nd_git::worktree;
+
+fn child(repo: &std::path::Path, name: &str) -> std::path::PathBuf {
+    worktree::create(
+        repo,
+        &BranchSource::New {
+            name: name.into(),
+            base: None,
+        },
+    )
+    .unwrap()
+    .path
+}
+
+#[test]
+fn delete_preview_counts_dirty() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    fs::write(w.join("a.txt"), "m").unwrap();
+    fs::write(w.join("b.txt"), "m").unwrap();
+    fs::write(w.join("new.txt"), "n").unwrap();
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!(p.dirty_files, 3);
+    assert_eq!(p.branch.as_deref(), Some("x"));
+    assert_eq!(p.unpushed_commits, 0);
+}
+
+#[test]
+fn delete_preview_counts_unpushed() {
+    let t = tmp();
+    let repo = repo_with_remote(t.path());
+    let w = child(&repo, "x");
+    commit_file(&w, "c1", "1");
+    commit_file(&w, "c2", "2");
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!(p.unpushed_commits, 2);
+    assert_eq!(p.dirty_files, 0);
+}
+
+#[test]
+fn delete_dirty_worktree_removes_dir_and_branch() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    fs::write(w.join("a.txt"), "dirty").unwrap();
+    fs::write(w.join("untracked"), "u").unwrap();
+    commit_file(&w, "c", "1");
+    fs::write(w.join("a.txt"), "dirty2").unwrap();
+    worktree::delete(&repo, &w).unwrap();
+    assert!(!w.exists());
+    assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
+    assert_eq!(worktree::list(&repo).unwrap().len(), 1);
+}
+
+#[test]
+fn delete_main_worktree_is_refused() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let main = canon(&repo);
+    assert!(matches!(
+        worktree::delete(&repo, &main),
+        Err(WorkspaceError::MainWorktree(_))
+    ));
+    assert!(repo.exists());
+}
+
+#[test]
+fn delete_detached_worktree_skips_branch() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = t.path().join("det");
+    sh(
+        &repo,
+        &["worktree", "add", "-q", "--detach", w.to_str().unwrap()],
+    );
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!((p.branch, p.unpushed_commits), (None, 0));
+    worktree::delete(&repo, &w).unwrap();
+    assert!(!w.exists());
+    assert!(sh(&repo, &["branch", "--list", "main"]).contains("main"));
+}
+
+#[test]
+fn delete_locked_worktree() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    sh(&repo, &["worktree", "lock", w.to_str().unwrap()]);
+    worktree::delete(&repo, &w).unwrap();
+    assert!(!w.exists());
+    assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
+}
