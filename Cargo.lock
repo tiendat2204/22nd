@@ -3455,6 +3455,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "eframe",
+ "egui_system_font_provider",
  "twenty2nd-term",
  "unicode-normalization",
 ]

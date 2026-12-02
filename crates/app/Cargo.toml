@@ -13,3 +13,6 @@ twenty2nd-term = { path = "../term" }
 eframe = "0.38"
 anyhow = "1"
 unicode-normalization = "0.1"
+
+[dev-dependencies]
+egui_system_font_provider = "0.38"
