@@ -7,5 +7,5 @@ pub mod frame;
 pub mod msg;
 pub mod paths;
 
-pub use diff::{apply, diff, DiffError, ScreenUpdate};
+pub use diff::{apply, diff, DiffError, ScreenUpdate, MAX_CELLS};
 pub use msg::*;
