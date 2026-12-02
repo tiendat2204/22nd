@@ -558,6 +558,74 @@ fn kill_terminates_process_group() {
     }
 }
 
+/// Poll a pid file written by a session's child; panics after `TIMEOUT`.
+fn read_pid_file(file: &std::path::Path) -> i32 {
+    let start = Instant::now();
+    loop {
+        if let Some(pid) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(start.elapsed() < TIMEOUT, "pid never written");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_gone_within(pid: i32, within: Duration, what: &str) {
+    let start = Instant::now();
+    while pid_alive(pid) {
+        if start.elapsed() > within {
+            // Do not leave it behind: we started it.
+            // SAFETY: plain syscall on a process this test spawned.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("{what} survived Kill");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn kill_reaches_hup_ignoring_foreground_job() {
+    // With job control the inner shell runs as the PTY's foreground job in its own process
+    // group, ignores SIGHUP and execs `sleep`; the outer shell (the leader) dies from SIGHUP.
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("fg.pid");
+    let script = format!(
+        "set -m; /bin/sh -c 'trap \"\" HUP; echo $$ > \"{}\"; exec sleep 300'",
+        file.display()
+    );
+    let id = c.spawn(sh(&script), SIZE);
+    let pid = read_pid_file(&file);
+    // Let the inner shell's exec happen.
+    std::thread::sleep(Duration::from_millis(200));
+    c.send(ClientMsg::Kill { session: id });
+    assert_gone_within(pid, Duration::from_secs(3), "HUP-ignoring foreground job");
+}
+
+#[test]
+fn kill_after_leader_exit_reaches_leftover_group() {
+    // The leader exits on its own while a HUP-ignoring background job lives on in its group.
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("bg.pid");
+    let script = format!(
+        "trap '' HUP; sleep 300 & echo $! > '{}'; exit 0",
+        file.display()
+    );
+    let id = c.spawn(sh(&script), SIZE);
+    let pid = read_pid_file(&file);
+    c.wait_for("leader exit", |m| match m {
+        DaemonMsg::Info { info } if info.id == id && info.exit.is_some() => Some(()),
+        _ => None,
+    });
+    assert!(pid_alive(pid));
+    c.send(ClientMsg::Kill { session: id });
+    assert_gone_within(pid, Duration::from_secs(3), "leftover background job");
+}
+
 #[test]
 fn ids_are_never_reused() {
     let d = Daemon::start();

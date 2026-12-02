@@ -236,13 +236,11 @@ impl Registry {
         std::thread::Builder::new()
             .name("22nd-kill".into())
             .spawn(move || {
-                if entry.session.exited().is_none() {
-                    if let Some(pid) = entry.session.pid() {
-                        let fg = entry.session.foreground_pgid();
-                        kill::terminate_while(pid, fg, KILL_GRACE, || {
-                            entry.session.exited().is_none()
-                        });
-                    }
+                // Also when the leader has already exited: jobs it left in its group or in the
+                // PTY's foreground group may still run in the worktree.
+                if let Some(pid) = entry.session.pid() {
+                    let fg = entry.session.foreground_pgid();
+                    kill::terminate_while(pid, fg, KILL_GRACE, || entry.session.exited().is_none());
                 }
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
