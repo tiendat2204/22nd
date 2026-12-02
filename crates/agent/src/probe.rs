@@ -1,6 +1,7 @@
 //! Foreground process probe and agent classification. Owned by Track E.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use twenty2nd_proto::AgentKind;
 
@@ -148,11 +149,25 @@ pub fn classify(info: &ProcInfo) -> Option<AgentKind> {
     }
 }
 
+/// A pgid whose leader was not an agent is looked at again for this long: right after a
+/// spawn or fork the leader may not have exec'd yet and still shows the parent's image.
+const RECHECK_WINDOW: Duration = Duration::from_secs(3);
+const RECHECK_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy)]
+struct Cached {
+    pgid: Option<i32>,
+    kind: Option<AgentKind>,
+    first: Instant,
+    last: Instant,
+}
+
 /// Classifies the foreground process group leader, re-reading process info only when the
-/// foreground pgid changes.
+/// foreground pgid changes (plus a short re-check of non-agent results, see
+/// [`RECHECK_WINDOW`]).
 #[derive(Debug, Default)]
 pub struct AgentProbe {
-    cached: Option<(Option<i32>, Option<AgentKind>)>,
+    cached: Option<Cached>,
     #[cfg(test)]
     pub(crate) lookups: usize,
 }
@@ -163,9 +178,17 @@ impl AgentProbe {
     }
 
     pub fn probe(&mut self, fg_pgid: Option<i32>) -> Option<AgentKind> {
-        if let Some((pgid, kind)) = self.cached {
-            if pgid == fg_pgid {
-                return kind;
+        let now = Instant::now();
+        let mut first = now;
+        if let Some(c) = self.cached {
+            if c.pgid == fg_pgid {
+                let settling = c.kind.is_none()
+                    && now.saturating_duration_since(c.first) < RECHECK_WINDOW
+                    && now.saturating_duration_since(c.last) >= RECHECK_EVERY;
+                if !settling {
+                    return c.kind;
+                }
+                first = c.first;
             }
         }
         #[cfg(test)]
@@ -175,7 +198,12 @@ impl AgentProbe {
         let kind = fg_pgid
             .and_then(process_info)
             .and_then(|info| classify(&info));
-        self.cached = Some((fg_pgid, kind));
+        self.cached = Some(Cached {
+            pgid: fg_pgid,
+            kind,
+            first,
+            last: now,
+        });
         kind
     }
 }
