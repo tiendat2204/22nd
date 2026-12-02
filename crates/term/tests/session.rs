@@ -151,3 +151,47 @@ fn flood_does_not_block() {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+#[test]
+fn write_does_not_block_when_child_not_reading() {
+    // In canonical mode macOS discards input past the line limit instead of blocking, so put
+    // the tty in raw mode first; then the input queue fills and a direct write would block.
+    let s = spawn("stty raw -echo; echo ready; sleep 5");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("ready"), TIMEOUT);
+    let data = vec![b'x'; 1024 * 1024];
+    let t = Instant::now();
+    s.write(&data).expect("write");
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(50), "write() took {took:?}");
+}
+
+#[test]
+fn sync_update_times_out() {
+    let s = spawn("printf '\\033[?2026hSYNC'; sleep 3");
+    wait_for(
+        &s,
+        |scr| row_text(scr, 0).starts_with("SYNC"),
+        Duration::from_secs(1),
+    );
+}
+
+#[test]
+fn sync_update_flushed_at_exit() {
+    let s = spawn("printf '\\033[?2026hEND'");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("END"), TIMEOUT);
+}
+
+#[test]
+fn one_column_is_clamped() {
+    let s = Session::spawn(sh("printf '中'"), Size { cols: 1, rows: 1 }).expect("spawn");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.screen().size.cols, 2);
+}
+
+#[test]
+fn combining_marks_kept() {
+    let s = spawn("printf 'Tie\\314\\202\\314\\201ng'");
+    let scr = wait_for(&s, |scr| row_text(scr, 0).starts_with("Tieng"), TIMEOUT);
+    assert_eq!(scr.cells[2].ch, 'e');
+    assert_eq!(scr.cells[2].zerowidth, vec!['\u{302}', '\u{301}']);
+}

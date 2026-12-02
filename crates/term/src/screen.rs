@@ -21,9 +21,11 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 /// One character cell with resolved colours.
 ///
 /// `fg`/`bg` are reported as the program set them; `inverse` is left for the renderer to apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
+    /// Combining / zero-width characters drawn on top of `ch` (e.g. NFD diacritics); usually empty.
+    pub zerowidth: Vec<char>,
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
@@ -150,6 +152,7 @@ pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
             let f = c.flags;
             cells.push(Cell {
                 ch: c.c,
+                zerowidth: c.zerowidth().map(<[char]>::to_vec).unwrap_or_default(),
                 fg: resolve(c.fg, colors),
                 bg: resolve(c.bg, colors),
                 bold: f.contains(Flags::BOLD),
