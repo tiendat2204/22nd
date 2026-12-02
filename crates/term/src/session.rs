@@ -1,18 +1,20 @@
 //! A child process on a PTY, parsed into an alacritty `Term`.
 
-use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 
 use crate::screen::{self, Screen, Size};
@@ -92,8 +94,21 @@ pub struct Frozen {
 type Wakeup = Box<dyn Fn() + Send + Sync>;
 type EventHook = Box<dyn Fn(TermEvent) + Send + Sync>;
 
-/// Raw PTY chunks buffered between the blocking reader and the parser.
+/// Raw PTY chunks buffered between the reader and the parser.
 const READ_QUEUE_CHUNKS: usize = 4;
+
+/// How long `freeze` lets the writer finish queued input before cutting it off.
+const WRITER_DRAIN: Duration = Duration::from_millis(500);
+
+/// Grace period between SIGHUP and SIGKILL when an adopted session is dropped.
+const ADOPTED_KILL_GRACE: Duration = Duration::from_millis(200);
+
+/// Commands for the writer thread.
+enum WriterMsg {
+    Bytes(Vec<u8>),
+    /// Finish: everything queued before this has been written.
+    Stop,
+}
 
 /// Forwards bytes the terminal wants written back to the PTY (e.g. device-attribute replies)
 /// to the writer thread. Sending never blocks, so it is safe under the `Term` lock.
@@ -101,8 +116,8 @@ const READ_QUEUE_CHUNKS: usize = 4;
 /// Bell and title changes are recorded and passed to the event hook; the hook runs under the
 /// `Term` lock and must not block.
 #[derive(Clone)]
-struct EventProxy {
-    input: Sender<Vec<u8>>,
+pub(crate) struct EventProxy {
+    input: Sender<WriterMsg>,
     title: Arc<Mutex<Option<String>>>,
     hook: Arc<Mutex<Option<EventHook>>>,
 }
@@ -138,7 +153,7 @@ impl EventListener for EventProxy {
             }
             _ => return,
         };
-        let _ = self.input.send(reply.into_bytes());
+        let _ = self.input.send(WriterMsg::Bytes(reply.into_bytes()));
     }
 }
 
@@ -151,9 +166,9 @@ fn normalize(s: Size) -> Size {
 }
 
 /// Grid dimensions for `Term`; built only from a normalized `Size`.
-struct Dims {
-    cols: usize,
-    rows: usize,
+pub(crate) struct Dims {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
 }
 
 impl Dimensions for Dims {
@@ -177,42 +192,245 @@ impl From<Size> for Dims {
     }
 }
 
-fn pty_size(s: Size) -> PtySize {
-    PtySize {
-        rows: s.rows,
-        cols: s.cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
 /// Lock ignoring poisoning: a panicked reader must not take the UI down with it.
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
+fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> anyhow::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(f)
-        .with_context(|| format!("spawn {name} thread"))?;
+        .with_context(|| format!("spawn {name} thread"))
+}
+
+/// A pipe used to wake a thread blocked in `poll(2)`. Once signalled it stays readable.
+struct StopPipe {
+    rx: OwnedFd,
+    tx: OwnedFd,
+}
+
+impl StopPipe {
+    fn new() -> io::Result<StopPipe> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` succeeded, so both descriptors are open and owned by nobody else.
+        let (rx, tx) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&rx, &tx] {
+            set_cloexec(fd.as_fd())?;
+            set_nonblocking(fd.as_fd())?;
+        }
+        Ok(StopPipe { rx, tx })
+    }
+
+    fn signal(&self) {
+        // SAFETY: writes one byte from a valid buffer to an fd we own. A full pipe (EAGAIN)
+        // already means "signalled".
+        unsafe {
+            libc::write(self.tx.as_raw_fd(), [1u8].as_ptr().cast(), 1);
+        }
+    }
+}
+
+fn set_cloexec(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: fcntl on a valid descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
+}
+
+/// Sets `O_NONBLOCK` on the open file description. For the PTY master this is shared with
+/// every dup (and with the adopting process); all our PTY I/O is poll-driven, so that is fine.
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: fcntl on a valid descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn set_winsize(fd: BorrowedFd<'_>, size: Size) -> io::Result<()> {
+    let ws = libc::winsize {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads a `winsize` from a valid pointer.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn get_winsize(fd: BorrowedFd<'_>) -> io::Result<Size> {
+    // SAFETY: `winsize` is plain data; TIOCGWINSZ fills it through a valid pointer.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Size {
+        cols: ws.ws_col,
+        rows: ws.ws_row,
+    })
+}
+
+/// Outcome of waiting for a PTY fd.
+enum Ready {
+    /// The fd is ready (or hung up / errored: the next read or write says which).
+    Fd(libc::c_short),
+    /// The stop pipe was signalled.
+    Stop,
+}
+
+/// `poll(2)` on `fd` for `events` and on the stop pipe; the stop pipe wins ties.
+fn wait_ready(fd: BorrowedFd<'_>, events: libc::c_short, stop: &StopPipe) -> io::Result<Ready> {
+    let mut fds = [
+        libc::pollfd {
+            fd: stop.rx.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` is a valid array of two pollfd structs.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if fds[0].revents != 0 {
+            return Ok(Ready::Stop);
+        }
+        if fds[1].revents != 0 {
+            return Ok(Ready::Fd(fds[1].revents));
+        }
+    }
+}
+
+fn read_fd(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: reads into a valid, writable buffer of `buf.len()` bytes.
+    let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn write_fd(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: writes from a valid buffer of `buf.len()` bytes.
+    let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// True while `pid` exists (a zombie counts as existing).
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 performs only the existence and permission check.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// The I/O threads of a running session and the pipes that stop them.
+struct Threads {
+    reader: JoinHandle<()>,
+    parser: JoinHandle<()>,
+    writer: JoinHandle<()>,
+    read_stop: Arc<StopPipe>,
+    write_stop: Arc<StopPipe>,
+}
+
+impl Threads {
+    /// Ask every thread to end without waiting for it.
+    fn signal(&self, input: &Sender<WriterMsg>) {
+        self.read_stop.signal();
+        let _ = input.send(WriterMsg::Stop);
+        self.write_stop.signal();
+    }
 }
 
 /// A running child process attached to a terminal emulator.
 ///
-/// Threads: `22nd-pty-reader` does blocking PTY reads, `22nd-pty-parser` feeds them into the
-/// `Term` (and times out synchronized updates), `22nd-pty-writer` owns all PTY writes.
+/// Threads: `22nd-pty-reader` polls the PTY master (and a stop pipe) and reads it,
+/// `22nd-pty-parser` feeds the output into the `Term` (and times out synchronized updates),
+/// `22nd-pty-writer` owns all PTY writes. All three use their own `dup` of the master.
+///
+/// A session is either spawned (its child is ours: exit codes are known) or adopted from a
+/// [`Frozen`] one handed over by another process (the child is not ours: exit code unknown).
 pub struct Session {
     term: Arc<Mutex<Term<EventProxy>>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    input: Sender<Vec<u8>>,
+    master: OwnedFd,
+    input: Sender<WriterMsg>,
+    /// Spawned sessions only.
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     pid: Option<i32>,
+    adopted: bool,
     exit: Mutex<Option<Exit>>,
+    /// Set by the reader when the master reports EOF or an error (all slave ends closed).
+    hung_up: Arc<AtomicBool>,
+    threads: Option<Threads>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     title: Arc<Mutex<Option<String>>>,
     hook: Arc<Mutex<Option<EventHook>>>,
+    /// Set by `freeze`: `Drop` must neither stop the child nor touch the threads.
+    disarmed: bool,
+}
+
+/// Everything a session needs besides its PTY master and child.
+struct Parts {
+    term: Arc<Mutex<Term<EventProxy>>>,
+    input: Sender<WriterMsg>,
+    input_rx: Receiver<WriterMsg>,
+    title: Arc<Mutex<Option<String>>>,
+    hook: Arc<Mutex<Option<EventHook>>>,
+}
+
+impl Parts {
+    /// Builds the terminal through `make_term`, which receives the event proxy.
+    fn new(
+        make_term: impl FnOnce(EventProxy) -> anyhow::Result<(Term<EventProxy>, Option<String>)>,
+    ) -> anyhow::Result<Parts> {
+        let (input, input_rx) = mpsc::channel::<WriterMsg>();
+        let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let hook: Arc<Mutex<Option<EventHook>>> = Arc::new(Mutex::new(None));
+        let (term, restored_title) = make_term(EventProxy {
+            input: input.clone(),
+            title: Arc::clone(&title),
+            hook: Arc::clone(&hook),
+        })?;
+        *lock(&title) = restored_title;
+        Ok(Parts {
+            term: Arc::new(Mutex::new(term)),
+            input,
+            input_rx,
+            title,
+            hook,
+        })
+    }
 }
 
 impl Session {
@@ -220,7 +438,12 @@ impl Session {
     pub fn spawn(cmd: CommandSpec, size: Size) -> anyhow::Result<Session> {
         let size = normalize(size);
         let pair = native_pty_system()
-            .openpty(pty_size(size))
+            .openpty(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .context("open pty")?;
 
         let mut builder = CommandBuilder::new(&cmd.program);
@@ -243,50 +466,135 @@ impl Session {
             builder.env(k, v);
         }
 
+        // Our own copy of the master, taken before spawning so a failure leaves no child.
+        let raw = pair.master.as_raw_fd().context("pty master has no fd")?;
+        // SAFETY: `raw` belongs to `pair.master`, which outlives this borrow.
+        let master = unsafe { BorrowedFd::borrow_raw(raw) }
+            .try_clone_to_owned()
+            .context("dup pty master")?;
+
         let child = pair
             .slave
             .spawn_command(builder)
             .with_context(|| format!("spawn {}", cmd.program))?;
         let pid = child.process_id().map(|p| p as i32);
-        // Close our copy of the slave so reads see EOF once the child side is gone.
+        // Close our copy of the slave so reads see EOF once the child side is gone, and
+        // portable-pty's master: all I/O goes through `master`.
         drop(pair.slave);
+        drop(pair.master);
 
-        let reader = pair.master.try_clone_reader().context("clone pty reader")?;
-        let writer = pair.master.take_writer().context("take pty writer")?;
+        let parts =
+            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
+        Session::start(master, parts, Some(child), pid, None)
+    }
 
-        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
-        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let hook: Arc<Mutex<Option<EventHook>>> = Arc::new(Mutex::new(None));
-        let term = Arc::new(Mutex::new(Term::new(
-            Config::default(),
-            &Dims::from(size),
-            EventProxy {
-                input: input.clone(),
-                title: Arc::clone(&title),
-                hook: Arc::clone(&hook),
-            },
-        )));
+    /// Stop the I/O threads and hand the PTY over: returns a `dup` of the master, the child's
+    /// pid and the terminal state. The child is never signalled; bytes it writes from now on
+    /// wait in the kernel for the adopter. Input still queued after a short drain is dropped.
+    pub fn freeze(mut self) -> anyhow::Result<Frozen> {
+        let pid = self.pid.context("session has no child pid")?;
+        let master = self.master.try_clone().context("dup pty master")?;
+        if let Some(t) = self.threads.take() {
+            // Reader first, then the parser drains what was read; replies it generates still
+            // reach the writer, which then finishes the queue.
+            t.read_stop.signal();
+            let _ = t.reader.join();
+            let _ = t.parser.join();
+            let _ = self.input.send(WriterMsg::Stop);
+            let deadline = Instant::now() + WRITER_DRAIN;
+            while !t.writer.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            t.write_stop.signal();
+            let _ = t.writer.join();
+        }
+        let exit = self.exited();
+        let state = Vec::new();
+        self.disarmed = true;
+        if let Some(child) = lock(&self.child).take() {
+            // Dropping portable-pty's child would not signal it either, but it must not be
+            // waited on or killed by anything here: the adopter owns it now.
+            std::mem::forget(child);
+        }
+        Ok(Frozen {
+            master,
+            pid,
+            state,
+            exit,
+        })
+    }
+
+    /// Take over a session frozen by [`Session::freeze`] (possibly in another process). The
+    /// adopted session is not the child's parent, so its exit code is reported as unknown.
+    pub fn adopt(frozen: Frozen) -> anyhow::Result<Session> {
+        let Frozen {
+            master,
+            pid,
+            state: _,
+            exit,
+        } = frozen;
+        set_nonblocking(master.as_fd()).context("pty master non-blocking")?;
+        let size = normalize(get_winsize(master.as_fd()).unwrap_or(Size { cols: 80, rows: 24 }));
+        let parts =
+            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
+        let mut session = Session::start(master, parts, None, Some(pid), exit)?;
+        session.adopted = true;
+        Ok(session)
+    }
+
+    fn start(
+        master: OwnedFd,
+        parts: Parts,
+        child: Option<Box<dyn Child + Send + Sync>>,
+        pid: Option<i32>,
+        exit: Option<Exit>,
+    ) -> anyhow::Result<Session> {
+        set_cloexec(master.as_fd()).context("pty master cloexec")?;
+        set_nonblocking(master.as_fd()).context("pty master non-blocking")?;
+        let read_fd = master.try_clone().context("dup pty master")?;
+        let write_fd = master.try_clone().context("dup pty master")?;
+        let read_stop = Arc::new(StopPipe::new().context("stop pipe")?);
+        let write_stop = Arc::new(StopPipe::new().context("stop pipe")?);
+        let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
 
-        spawn_thread("22nd-pty-writer", move || write_loop(writer, input_rx))?;
-        spawn_thread("22nd-pty-reader", move || read_loop(reader, chunk_tx))?;
-        spawn_thread("22nd-pty-parser", {
-            let term = Arc::clone(&term);
+        let writer = spawn_thread("22nd-pty-writer", {
+            let stop = Arc::clone(&write_stop);
+            let input_rx = parts.input_rx;
+            move || write_loop(write_fd, &stop, input_rx)
+        })?;
+        let reader = spawn_thread("22nd-pty-reader", {
+            let stop = Arc::clone(&read_stop);
+            let hung_up = Arc::clone(&hung_up);
+            move || read_loop(read_fd, &stop, chunk_tx, &hung_up)
+        })?;
+        let parser = spawn_thread("22nd-pty-parser", {
+            let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
             move || parse_loop(chunk_rx, term, wakeup)
         })?;
 
         Ok(Session {
-            term,
-            master: Mutex::new(pair.master),
-            input,
-            child: Mutex::new(Some(child)),
+            term: parts.term,
+            master,
+            input: parts.input,
+            child: Mutex::new(child),
             pid,
-            exit: Mutex::new(None),
+            adopted: false,
+            exit: Mutex::new(exit),
+            hung_up,
+            threads: Some(Threads {
+                reader,
+                parser,
+                writer,
+                read_stop,
+                write_stop,
+            }),
             wakeup,
-            title,
-            hook,
+            title: parts.title,
+            hook: parts.hook,
+            disarmed: false,
         })
     }
 
@@ -294,7 +602,7 @@ impl Session {
     /// only once the PTY can no longer be written.
     pub fn write(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.input
-            .send(bytes.to_vec())
+            .send(WriterMsg::Bytes(bytes.to_vec()))
             .map_err(|_| anyhow::anyhow!("pty writer closed"))
     }
 
@@ -303,9 +611,7 @@ impl Session {
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
         lock(&self.term).resize(Dims::from(size));
-        lock(&self.master)
-            .resize(pty_size(size))
-            .context("resize pty")?;
+        set_winsize(self.master.as_fd(), size).context("resize pty")?;
         Ok(())
     }
 
@@ -319,7 +625,8 @@ impl Session {
         lock(&self.term).scroll_display(Scroll::Delta(lines));
     }
 
-    /// How the child ended, once it has exited.
+    /// How the child ended, once it has exited. For an adopted session the code is `None`:
+    /// it is reported once the PTY hangs up or the pid is gone.
     pub fn exited(&self) -> Option<Exit> {
         let mut exit = lock(&self.exit);
         if exit.is_none() {
@@ -328,6 +635,11 @@ impl Session {
                     *exit = Some(Exit {
                         code: Some(status.exit_code() as i32),
                     });
+                }
+            } else if self.adopted {
+                let gone = self.pid.is_none_or(|pid| !process_exists(pid));
+                if gone || self.hung_up.load(Ordering::Acquire) {
+                    *exit = Some(Exit { code: None });
                 }
             }
         }
@@ -341,7 +653,9 @@ impl Session {
 
     /// Process group currently in the PTY's foreground (`tcgetpgrp` on the master).
     pub fn foreground_pgid(&self) -> Option<i32> {
-        lock(&self.master).process_group_leader()
+        // SAFETY: tcgetpgrp on a valid descriptor.
+        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        (pgid > 0).then_some(pgid)
     }
 
     /// Latest title set by the program (OSC 0/2); `None` until set or after a reset.
@@ -364,6 +678,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(t) = self.threads.take() {
+            t.signal(&self.input);
+        }
         if self.exited().is_some() {
             return;
         }
@@ -374,38 +694,85 @@ impl Drop for Session {
                 let _ = child.kill();
                 let _ = child.wait();
             });
+        } else if let Some(pid) = self.pid.filter(|_| self.adopted) {
+            // Not our child: no exit status to reap, so the same escalation by pid only.
+            let _ = spawn_thread("22nd-pty-reaper", move || {
+                // SAFETY: plain kill(2) on the adopted session's child.
+                unsafe { libc::kill(pid, libc::SIGHUP) };
+                let deadline = Instant::now() + ADOPTED_KILL_GRACE;
+                while Instant::now() < deadline {
+                    if !process_exists(pid) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: as above.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            });
         }
     }
 }
 
-/// Sole owner of PTY writes; preserves the order bytes were queued in. Exits when every sender
-/// is gone or the PTY stops accepting writes.
-fn write_loop(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
-    for bytes in input {
-        if writer
-            .write_all(&bytes)
-            .and_then(|()| writer.flush())
-            .is_err()
-        {
-            break;
+/// Sole owner of PTY writes; preserves the order bytes were queued in. Ends on `Stop`, when
+/// every sender is gone, on the stop pipe, or once the PTY stops accepting writes.
+fn write_loop(fd: OwnedFd, stop: &StopPipe, input: Receiver<WriterMsg>) {
+    for msg in input {
+        let bytes = match msg {
+            WriterMsg::Bytes(b) => b,
+            WriterMsg::Stop => return,
+        };
+        let mut off = 0;
+        while off < bytes.len() {
+            match write_fd(fd.as_fd(), &bytes[off..]) {
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match wait_ready(fd.as_fd(), libc::POLLOUT, stop) {
+                        Ok(Ready::Fd(_)) => {}
+                        Ok(Ready::Stop) | Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            }
         }
     }
 }
 
-/// Blocking PTY reads, handed to the parser; ends on EOF or error.
-fn read_loop(mut reader: Box<dyn Read + Send>, chunks: mpsc::SyncSender<Vec<u8>>) {
+/// Polled PTY reads, handed to the parser; ends on EOF, error, or the stop pipe (checked
+/// before every read, so a stopped reader leaves unread output in the kernel).
+fn read_loop(
+    fd: OwnedFd,
+    stop: &StopPipe,
+    chunks: mpsc::SyncSender<Vec<u8>>,
+    hung_up: &AtomicBool,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = match reader.read(&mut buf) {
+        let revents = match wait_ready(fd.as_fd(), libc::POLLIN, stop) {
+            Ok(Ready::Fd(r)) => r,
+            Ok(Ready::Stop) => return,
+            Err(_) => break,
+        };
+        if revents & libc::POLLNVAL != 0 {
+            break;
+        }
+        let n = match read_fd(fd.as_fd(), &mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
         };
         if chunks.send(buf[..n].to_vec()).is_err() {
-            break;
+            return;
         }
     }
+    hung_up.store(true, Ordering::Release);
 }
 
 fn parse_loop(

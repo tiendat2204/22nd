@@ -1,0 +1,194 @@
+//! Freeze a live session and adopt it again, as a daemon upgrade does (in one process here).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use twenty2nd_term::{CommandSpec, Exit, Screen, Session, Size};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("22nd-handoff-")
+        .tempdir_in("/tmp")
+        .expect("tempdir")
+}
+
+fn sh(script: &str, cwd: &Path) -> CommandSpec {
+    CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: Some(cwd.to_path_buf()),
+        env: Vec::new(),
+        env_remove: Vec::new(),
+    }
+}
+
+fn spawn(script: &str, cwd: &Path) -> Session {
+    Session::spawn(sh(script, cwd), Size { cols: 80, rows: 24 }).expect("spawn")
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .filter(|c| !c.wide_spacer)
+        .map(|c| c.ch)
+        .collect()
+}
+
+fn screen_text(scr: &Screen) -> String {
+    (0..scr.size.rows as usize)
+        .map(|r| row_text(scr, r))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn wait_for(s: &Session, pred: impl Fn(&Screen) -> bool, timeout: Duration) -> Screen {
+    let start = Instant::now();
+    loop {
+        let scr = s.screen();
+        if pred(&scr) {
+            return scr;
+        }
+        if start.elapsed() > timeout {
+            panic!("timed out; screen was:\n{}", screen_text(&scr));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for the child to write its pid (`echo $$ > F`) and returns it.
+fn wait_pid(path: &Path) -> i32 {
+    let start = Instant::now();
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if s.ends_with('\n') {
+                return s.trim().parse().expect("pid");
+            }
+        }
+        assert!(start.elapsed() < TIMEOUT, "child never wrote its pid");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Kills the child's process group and reaps it. A frozen child is forgotten by its session,
+/// and this test process is still its parent, so nothing else would reap it.
+struct Reap(i32);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        // SAFETY: the child is a session leader we spawned, so `-pid` is its own group.
+        unsafe {
+            libc::kill(-self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+struct Child {
+    dir: tempfile::TempDir,
+    session: Session,
+    pid: i32,
+    _reap: Reap,
+}
+
+/// Spawns `script` in a temp dir; the script must start with `echo $$ > F;`.
+fn start(script: &str) -> Child {
+    let dir = tmp();
+    let session = spawn(script, dir.path());
+    let pid = wait_pid(&dir.path().join("F"));
+    assert_eq!(session.pid(), Some(pid));
+    Child {
+        dir,
+        session,
+        pid,
+        _reap: Reap(pid),
+    }
+}
+
+fn file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    dir.path().join(name)
+}
+
+fn handoff(s: Session) -> Session {
+    let frozen = s.freeze().expect("freeze");
+    Session::adopt(frozen).expect("adopt")
+}
+
+#[test]
+fn freeze_adopt_keeps_child_alive() {
+    let c = start("echo $$ > F; read x; printf \"got:$x\"; sleep 5");
+    let frozen = c.session.freeze().expect("freeze");
+    assert_eq!(frozen.pid, c.pid);
+    assert!(alive(c.pid), "child died on freeze");
+    let s = Session::adopt(frozen).expect("adopt");
+    assert!(alive(c.pid), "child died on adopt");
+    s.write(b"yo\r").expect("write");
+    wait_for(&s, |scr| screen_text(scr).contains("got:yo"), TIMEOUT);
+    assert!(alive(c.pid), "child died after adopt");
+}
+
+#[test]
+fn freeze_does_not_signal_child() {
+    let c = start("trap 'echo HUP > G' HUP TERM; echo $$ > F; while :; do sleep 0.05; done");
+    let s = handoff(c.session);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        !file(&c.dir, "G").exists(),
+        "child was signalled during handoff"
+    );
+    assert!(alive(c.pid));
+    assert!(s.exited().is_none());
+}
+
+#[test]
+fn bytes_written_while_frozen_arrive() {
+    let c = start(
+        "echo $$ > F; while [ ! -e T ]; do sleep 0.02; done; sleep 0.2; printf late; sleep 5",
+    );
+    let frozen = c.session.freeze().expect("freeze");
+    std::fs::write(file(&c.dir, "T"), b"").expect("touch T");
+    std::thread::sleep(Duration::from_millis(500));
+    let s = Session::adopt(frozen).expect("adopt");
+    wait_for(&s, |scr| screen_text(scr).contains("late"), TIMEOUT);
+}
+
+#[test]
+fn adopted_exit_has_unknown_code() {
+    let c = start("echo $$ > F; read x; exit 7");
+    let s = handoff(c.session);
+    assert_eq!(s.exited(), None);
+    s.write(b"\r").expect("write");
+    let start = Instant::now();
+    while s.exited().is_none() {
+        assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.exited(), Some(Exit { code: None }));
+}
+
+#[test]
+fn adopted_resize_reaches_child() {
+    let c = start("echo $$ > F; read x; stty size; sleep 5");
+    let s = handoff(c.session);
+    s.resize(Size {
+        cols: 100,
+        rows: 30,
+    })
+    .expect("resize");
+    assert_eq!(
+        s.screen().size,
+        Size {
+            cols: 100,
+            rows: 30
+        }
+    );
+    s.write(b"\r").expect("write");
+    wait_for(&s, |scr| screen_text(scr).contains("30 100"), TIMEOUT);
+}
