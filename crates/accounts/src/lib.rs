@@ -14,5 +14,6 @@ pub mod status;
 pub mod store;
 pub mod zsh;
 
+pub use home::{AccountsHome, RemoveOutcome, ShellEnv};
 pub use layout::{Layout, SharedDirs};
 pub use model::*;
