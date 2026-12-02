@@ -73,3 +73,48 @@ fi
 grep -q "$TMP/nope.icns" "$TMP/err" || fail missing_icon_fails "path not named"
 pass missing_icon_fails
 
+# --- B2 ---
+SAPP="$(run --out "$TMP/signed" | tail -n1)"
+codesign --verify --strict "$SAPP" 2>/dev/null || fail codesign_verifies "bundle"
+codesign --verify --strict "$SAPP/Contents/MacOS/22nd-daemon" 2>/dev/null || fail codesign_verifies "daemon"
+b="$(codesign -dv "$SAPP" 2>&1)"; d="$(codesign -dv "$SAPP/Contents/MacOS/22nd-daemon" 2>&1)"
+echo "$b" | grep -q 'Signature=adhoc' || fail codesign_verifies "bundle not adhoc"
+echo "$d" | grep -q 'Signature=adhoc' || fail codesign_verifies "daemon not adhoc"
+echo "$b" | grep -q 'Identifier=io.github.tiendat2204.22nd$' || fail codesign_verifies "bundle id"
+echo "$d" | grep -q 'Identifier=io.github.tiendat2204.22nd.daemon$' || fail codesign_verifies "daemon id"
+codesign --verify --deep --strict "$SAPP" 2>/dev/null || fail codesign_verifies "deep strict"
+pass codesign_verifies
+
+[ ! -e "$APP/Contents/_CodeSignature" ] || fail no_sign_flag_skips_signing "bundle sealed"
+pass no_sign_flag_skips_signing
+
+APPS="$TMP/apps"; mkdir -p "$APPS"
+iout="$(run --out "$TMP/inst-out" --install --install-dir "$APPS")"
+echo "$iout" | grep -q "^installed $APPS/22nd.app$" || fail install_into_dir "no 'installed' line: $iout"
+codesign --verify --strict "$APPS/22nd.app" 2>/dev/null || fail install_into_dir "not valid"
+[ -z "$(ls -A "$APPS" | grep -v '^22nd.app$' || true)" ] || fail install_into_dir "temp left"
+pass install_into_dir
+
+FAPPS="$TMP/foreign"; mkdir -p "$FAPPS/22nd.app/Contents"
+plutil -create xml1 "$FAPPS/22nd.app/Contents/Info.plist"
+plutil -insert CFBundleIdentifier -string com.example.other "$FAPPS/22nd.app/Contents/Info.plist"
+before="$(plutil -p "$FAPPS/22nd.app/Contents/Info.plist")"
+if run --out "$TMP/f-out" --install --install-dir "$FAPPS" >/dev/null 2>"$TMP/err"; then
+  fail install_refuses_foreign_bundle "exit 0"
+fi
+grep -q "refusing to replace $FAPPS/22nd.app: not a 22nd bundle" "$TMP/err" || fail install_refuses_foreign_bundle "message"
+[ "$(plutil -p "$FAPPS/22nd.app/Contents/Info.plist")" = "$before" ] || fail install_refuses_foreign_bundle "touched"
+[ ! -e "$FAPPS/22nd.app/Contents/MacOS" ] || fail install_refuses_foreign_bundle "touched"
+pass install_refuses_foreign_bundle
+
+echo marker > "$APPS/22nd.app/Contents/old-marker"
+run --out "$TMP/inst-out" --install --install-dir "$APPS" >/dev/null
+[ ! -e "$APPS/22nd.app/Contents/old-marker" ] || fail install_replaces_own_bundle "old remains"
+[ -x "$APPS/22nd.app/Contents/MacOS/22nd" ] || fail install_replaces_own_bundle "new missing"
+pass install_replaces_own_bundle
+
+# default (no --install) writes nothing outside --out
+EMPTY="$TMP/noinstall"; mkdir -p "$EMPTY"
+run --out "$TMP/n-out" --no-sign --install-dir "$EMPTY" >/dev/null
+[ -z "$(ls -A "$EMPTY")" ] || fail no_install_without_flag "wrote to install dir"
+pass no_install_without_flag

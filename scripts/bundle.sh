@@ -86,9 +86,9 @@ ins NSHumanReadableCopyright string "MIT License"
 
 if [ "$SIGN" -eq 1 ]; then
   xattr -cr "$TMP"
-  codesign --force --sign - --identifier "$BUNDLE_ID.daemon" "$C/MacOS/22nd-daemon"
-  codesign --force --sign - --identifier "$BUNDLE_ID" "$TMP"
-  codesign --verify --strict --verbose=2 "$TMP"
+  codesign --force --sign - --identifier "$BUNDLE_ID.daemon" "$C/MacOS/22nd-daemon" >/dev/null 2>&1
+  codesign --force --sign - --identifier "$BUNDLE_ID" "$TMP" >/dev/null 2>&1
+  codesign --verify --strict --verbose=2 "$TMP" 2>&1 >/dev/null || die "signature verification failed"
 fi
 
 rm -rf "$OUT/22nd.app"
