@@ -29,6 +29,14 @@ impl eframe::App for App {
     }
 }
 
+/// Start directory for the shell: `$HOME`, or `/` when it is unset or empty.
+fn shell_cwd(home: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    match home {
+        Some(h) if !h.is_empty() => h.into(),
+        _ => "/".into(),
+    }
+}
+
 fn exit_message(code: i32) -> String {
     format!("process exited (code {code})")
 }
@@ -46,7 +54,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme::install_fonts(&cc.egui_ctx);
             let mut cmd = CommandSpec::login_shell();
-            cmd.cwd = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            cmd.cwd = Some(shell_cwd(std::env::var_os("HOME")));
             let terminal = TerminalView::spawn(&cc.egui_ctx, cmd)?;
             Ok(Box::new(App { terminal }))
         }),
@@ -55,11 +63,21 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::exit_message;
+    use super::{exit_message, shell_cwd};
 
     #[test]
     fn exit_message_includes_code() {
         assert_eq!(exit_message(0), "process exited (code 0)");
         assert_eq!(exit_message(130), "process exited (code 130)");
+    }
+
+    #[test]
+    fn shell_cwd_uses_home_or_root() {
+        assert_eq!(
+            shell_cwd(Some("/Users/x".into())),
+            std::path::PathBuf::from("/Users/x")
+        );
+        assert_eq!(shell_cwd(None), std::path::PathBuf::from("/"));
+        assert_eq!(shell_cwd(Some("".into())), std::path::PathBuf::from("/"));
     }
 }
