@@ -12,3 +12,4 @@ path = "src/main.rs"
 twenty2nd-term = { path = "../term" }
 eframe = "0.38"
 anyhow = "1"
+unicode-normalization = "0.1"

@@ -1,16 +1,21 @@
+mod terminal_view;
+mod theme;
+
 use eframe::egui;
+use terminal_view::TerminalView;
+use twenty2nd_term::CommandSpec;
 
-const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0x09, 0x09, 0x0b);
-
-struct App;
+struct App {
+    terminal: TerminalView,
+}
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BACKGROUND.to_normalized_gamma_f32()
+        theme::BG.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.painter().rect_filled(ui.max_rect(), 0.0, BACKGROUND);
+        self.terminal.ui(ui);
     }
 }
 
@@ -21,5 +26,13 @@ fn main() -> eframe::Result {
             .with_inner_size([1100.0, 700.0]),
         ..Default::default()
     };
-    eframe::run_native("22nd", options, Box::new(|_cc| Ok(Box::new(App))))
+    eframe::run_native(
+        "22nd",
+        options,
+        Box::new(|cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            let terminal = TerminalView::spawn(&cc.egui_ctx, CommandSpec::login_shell())?;
+            Ok(Box::new(App { terminal }))
+        }),
+    )
 }
