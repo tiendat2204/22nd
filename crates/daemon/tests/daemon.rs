@@ -571,6 +571,31 @@ fn ids_are_never_reused() {
     assert!(second > first, "{second} > {first}");
 }
 
+#[test]
+fn grid_size_is_clamped_to_what_clients_accept() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let huge = Size {
+        cols: 5000,
+        rows: 5000,
+    };
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), huge);
+    let max = Size {
+        cols: 1000,
+        rows: 500,
+    };
+    assert_eq!(c.list()[0].size, max);
+    c.attach(id);
+    c.wait_screen(id, "clamped full screen", |s| s.size == max);
+    c.send(ClientMsg::Resize {
+        session: id,
+        size: Size { cols: 0, rows: 0 },
+    });
+    let min = Size { cols: 2, rows: 1 };
+    c.wait_screen(id, "clamped minimum screen", |s| s.size == min);
+    assert_eq!(c.list()[0].size, min);
+}
+
 // ---------------------------------------------------------------------------------------
 // A3: attach and screen push
 

@@ -88,6 +88,20 @@ pub struct Registry {
     probe_factory: ProbeFactory,
 }
 
+/// Largest grid the daemon runs; `MAX_COLS * MAX_ROWS` equals `MAX_CELLS`, so clients never
+/// refuse a screen we send.
+pub const MAX_COLS: u16 = 1000;
+pub const MAX_ROWS: u16 = 500;
+const _: () = assert!(MAX_COLS as usize * MAX_ROWS as usize <= twenty2nd_proto::MAX_CELLS);
+
+/// Clamp a requested size to what the term crate runs (at least 2x1) and clients accept.
+pub fn clamp_size(size: Size) -> Size {
+    Size {
+        cols: size.cols.clamp(2, MAX_COLS),
+        rows: size.rows.clamp(1, MAX_ROWS),
+    }
+}
+
 fn basename(program: &str) -> String {
     Path::new(program)
         .file_name()
@@ -146,6 +160,7 @@ impl Registry {
             inner.next_id += 1;
             id
         };
+        let size = clamp_size(size);
         let program = basename(&spec.command.program);
         let session = Session::spawn(spec.command, size)?;
         let probe: Probe = Arc::new(Mutex::new((self.probe_factory)()));
@@ -198,6 +213,7 @@ impl Registry {
 
     pub fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
         let e = self.entry(id)?;
+        let size = clamp_size(size);
         e.session.resize(size)?;
         *lock(&e.size) = size;
         self.broadcast(RegistryEvent::Dirty(id));
