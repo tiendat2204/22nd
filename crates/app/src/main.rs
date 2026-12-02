@@ -7,6 +7,8 @@ mod layout;
 mod panes;
 mod selection;
 #[allow(dead_code, reason = "wired into the workspace view in D5")]
+mod shortcuts;
+#[allow(dead_code, reason = "wired into the workspace view in D5")]
 mod terminal_view;
 mod theme;
 
