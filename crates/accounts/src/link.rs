@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::model::{AccountError, Tool};
 
@@ -152,6 +152,60 @@ pub fn sync_links(
         }
     }
     Ok(report)
+}
+
+/// Replace the account's diverged entry `name` by a link to `shared/name`,
+/// keeping the account's copy as `<name>.22nd-<now_unix>.bak` (returned).
+///
+/// `name` must be one path component present in `shared`. The caller passes
+/// names from `SyncReport::diverged`, which never contains a private entry.
+pub fn relink(
+    shared: &Path,
+    account_dir: &Path,
+    name: &str,
+    now_unix: u64,
+) -> Result<PathBuf, AccountError> {
+    if !is_single_component(name) {
+        return Err(AccountError::UnsafePath(PathBuf::from(name)));
+    }
+    let target = shared.join(name);
+    if !is_real_dir(shared) || fs::symlink_metadata(&target).is_err() {
+        return Err(AccountError::Io(format!(
+            "{name} is not in the shared config dir"
+        )));
+    }
+    ensure_account_dir(account_dir)?;
+    let entry = account_dir.join(name);
+    let meta = match fs::symlink_metadata(&entry) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(AccountError::Io(format!(
+                "{name} is not in the account dir, nothing to re-link"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() && fs::read_link(&entry)? == target {
+        return Err(AccountError::Io(format!("{name} is already linked")));
+    }
+    let backup = account_dir.join(format!("{name}.22nd-{now_unix}.bak"));
+    if fs::symlink_metadata(&backup).is_ok() {
+        return Err(AccountError::Io(format!(
+            "backup {} already exists",
+            backup.display()
+        )));
+    }
+    fs::rename(&entry, &backup)?;
+    if let Err(e) = symlink(&target, &entry) {
+        // Put the account's copy back rather than leave the name empty.
+        let _ = fs::rename(&backup, &entry);
+        return Err(e.into());
+    }
+    Ok(backup)
+}
+
+fn is_single_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
 /// A directory (following symlinks: `~/.claude` itself may be a link).

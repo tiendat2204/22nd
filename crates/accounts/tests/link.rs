@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
-use twenty2nd_accounts::link::{is_private, sync_links, SyncReport};
+use twenty2nd_accounts::link::{is_private, relink, sync_links, SyncReport};
 use twenty2nd_accounts::Tool;
 
 /// Temp tree: `<tmp>/shared` (fake `~/.claude`) and `<tmp>/account` (account dir).
@@ -336,4 +336,77 @@ fn shared_tree_is_never_modified() {
     // Writing through the account dir never happens in sync; only the tree shape
     // and contents of shared matter here.
     assert_eq!(snapshot(&f.shared), before);
+}
+
+#[test]
+fn relink_backs_up_then_links() {
+    let f = fixture();
+    sync_links(Tool::Claude, &f.shared, &f.account).unwrap();
+    fs::remove_file(f.account.join("settings.json")).unwrap();
+    fs::write(f.account.join("settings.json"), "local").unwrap();
+    let shared_before = snapshot(&f.shared);
+
+    let backup = relink(&f.shared, &f.account, "settings.json", 100).unwrap();
+    assert_eq!(backup, f.account.join("settings.json.22nd-100.bak"));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "local");
+    let link = f.account.join("settings.json");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        f.shared.join("settings.json")
+    );
+    assert_eq!(snapshot(&f.shared), shared_before);
+
+    // The next sync sees it as unchanged; the backup is not linked or pruned.
+    let report = sync_links(Tool::Claude, &f.shared, &f.account).unwrap();
+    assert_eq!(report.unchanged, 5);
+    assert!(report.diverged.is_empty());
+    assert!(backup.exists());
+
+    // A real dir is backed up whole.
+    fs::remove_file(f.account.join("skills")).unwrap();
+    fs::create_dir(f.account.join("skills")).unwrap();
+    fs::write(f.account.join("skills/mine.md"), "mine").unwrap();
+    let backup = relink(&f.shared, &f.account, "skills", 101).unwrap();
+    assert_eq!(fs::read_to_string(backup.join("mine.md")).unwrap(), "mine");
+    assert_eq!(snapshot(&f.shared), shared_before);
+}
+
+#[test]
+fn relink_never_overwrites_an_existing_backup() {
+    let f = fixture();
+    fs::write(f.account.join("settings.json"), "local").unwrap();
+    fs::write(f.account.join("settings.json.22nd-100.bak"), "older").unwrap();
+    assert!(relink(&f.shared, &f.account, "settings.json", 100).is_err());
+    assert_eq!(
+        fs::read_to_string(f.account.join("settings.json")).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        fs::read_to_string(f.account.join("settings.json.22nd-100.bak")).unwrap(),
+        "older"
+    );
+}
+
+#[test]
+fn relink_rejects_path_names() {
+    let f = fixture();
+    fs::write(f.account.join("settings.json"), "local").unwrap();
+    for bad in ["../x", "a/b", "", ".", "..", "/etc/passwd"] {
+        assert!(
+            relink(&f.shared, &f.account, bad, 100).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+    // Not present in shared.
+    fs::write(f.account.join("mine.md"), "x").unwrap();
+    assert!(relink(&f.shared, &f.account, "mine.md", 100).is_err());
+    assert_eq!(fs::read_to_string(f.account.join("mine.md")).unwrap(), "x");
+    // Already linked.
+    sync_links(Tool::Claude, &f.shared, &f.account).unwrap();
+    assert!(relink(&f.shared, &f.account, "CLAUDE.md", 100).is_err());
+    assert!(!f.account.join("CLAUDE.md.22nd-100.bak").exists());
 }
