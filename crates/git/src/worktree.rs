@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use twenty2nd_client::workspace::{WorkspaceError, Worktree};
+use twenty2nd_client::workspace::{BranchSource, WorkspaceError, Worktree};
 
 use crate::cmd;
 
@@ -54,6 +54,126 @@ pub fn parse_list(out: &str) -> Vec<Worktree> {
         first.is_main = true;
     }
     list
+}
+
+fn sanitize(branch: &str) -> String {
+    branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// `<repo parent>/<repo name>-<sanitized branch>`, with `-2`, `-3`, ... when taken.
+pub fn child_path(repo_root: &Path, branch: &str) -> PathBuf {
+    let parent = repo_root.parent().unwrap_or(repo_root);
+    let name = repo_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_owned());
+    let base = format!("{name}-{}", sanitize(branch));
+    let mut path = parent.join(&base);
+    let mut n = 2;
+    while path.symlink_metadata().is_ok() {
+        path = parent.join(format!("{base}-{n}"));
+        n += 1;
+    }
+    path
+}
+
+fn refs(repo: &Path, namespace: &str) -> Result<Vec<String>, WorkspaceError> {
+    let out = cmd::run(repo, &["for-each-ref", "--format=%(refname)", namespace])?;
+    Ok(out.lines().map(str::to_owned).collect())
+}
+
+/// Local branches plus remote-only ones (reported by short name), sorted, unique.
+pub fn branches(repo: &Path) -> Result<Vec<String>, WorkspaceError> {
+    let mut names: Vec<String> = refs(repo, "refs/heads")?
+        .iter()
+        .filter_map(|r| r.strip_prefix("refs/heads/").map(str::to_owned))
+        .collect();
+    for r in refs(repo, "refs/remotes")? {
+        let Some(rest) = r.strip_prefix("refs/remotes/") else {
+            continue;
+        };
+        let Some((_, name)) = rest.split_once('/') else {
+            continue;
+        };
+        if name == "HEAD" {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn local_exists(repo: &Path, name: &str) -> bool {
+    cmd::git(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ],
+    )
+    .status()
+    .map(|s| s.success())
+    .unwrap_or(false)
+}
+
+fn remote_ref(repo: &Path, name: &str) -> Result<Option<String>, WorkspaceError> {
+    let suffix = format!("/{name}");
+    for r in refs(repo, "refs/remotes")? {
+        if let Some(rest) = r.strip_prefix("refs/remotes/") {
+            if rest.ends_with(&suffix) && rest.len() > suffix.len() {
+                return Ok(Some(rest.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceError> {
+    let (name, base) = match source {
+        BranchSource::New { name, base } => (name, base.as_deref()),
+        BranchSource::Existing { name } => (name, None),
+    };
+    let path = child_path(repo, name);
+    let p = path.to_string_lossy().into_owned();
+    match source {
+        BranchSource::New { .. } => {
+            cmd::run(
+                repo,
+                &["worktree", "add", "-b", name, &p, base.unwrap_or("HEAD")],
+            )?;
+        }
+        BranchSource::Existing { .. } => {
+            if local_exists(repo, name) {
+                cmd::run(repo, &["worktree", "add", &p, name])?;
+            } else if let Some(remote) = remote_ref(repo, name)? {
+                cmd::run(
+                    repo,
+                    &["worktree", "add", "--track", "-b", name, &p, &remote],
+                )?;
+            } else {
+                // Let git produce its own error message.
+                cmd::run(repo, &["worktree", "add", &p, name])?;
+            }
+        }
+    }
+    let canon = std::fs::canonicalize(&path).unwrap_or(path);
+    list(repo)?
+        .into_iter()
+        .find(|w| w.path == canon)
+        .ok_or(WorkspaceError::NotFound(canon))
 }
 
 #[cfg(test)]
