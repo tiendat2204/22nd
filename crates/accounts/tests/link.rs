@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use twenty2nd_accounts::link::{is_private, relink, sync_links, SyncReport};
-use twenty2nd_accounts::Tool;
+use twenty2nd_accounts::{AccountError, Tool};
 
 /// Temp tree: `<tmp>/shared` (fake `~/.claude`) and `<tmp>/account` (account dir).
 struct Fixture {
@@ -346,7 +346,7 @@ fn relink_backs_up_then_links() {
     fs::write(f.account.join("settings.json"), "local").unwrap();
     let shared_before = snapshot(&f.shared);
 
-    let backup = relink(&f.shared, &f.account, "settings.json", 100).unwrap();
+    let backup = relink(Tool::Claude, &f.shared, &f.account, "settings.json", 100).unwrap();
     assert_eq!(backup, f.account.join("settings.json.22nd-100.bak"));
     assert_eq!(fs::read_to_string(&backup).unwrap(), "local");
     let link = f.account.join("settings.json");
@@ -370,7 +370,7 @@ fn relink_backs_up_then_links() {
     fs::remove_file(f.account.join("skills")).unwrap();
     fs::create_dir(f.account.join("skills")).unwrap();
     fs::write(f.account.join("skills/mine.md"), "mine").unwrap();
-    let backup = relink(&f.shared, &f.account, "skills", 101).unwrap();
+    let backup = relink(Tool::Claude, &f.shared, &f.account, "skills", 101).unwrap();
     assert_eq!(fs::read_to_string(backup.join("mine.md")).unwrap(), "mine");
     assert_eq!(snapshot(&f.shared), shared_before);
 }
@@ -380,7 +380,7 @@ fn relink_never_overwrites_an_existing_backup() {
     let f = fixture();
     fs::write(f.account.join("settings.json"), "local").unwrap();
     fs::write(f.account.join("settings.json.22nd-100.bak"), "older").unwrap();
-    assert!(relink(&f.shared, &f.account, "settings.json", 100).is_err());
+    assert!(relink(Tool::Claude, &f.shared, &f.account, "settings.json", 100).is_err());
     assert_eq!(
         fs::read_to_string(f.account.join("settings.json")).unwrap(),
         "local"
@@ -397,16 +397,44 @@ fn relink_rejects_path_names() {
     fs::write(f.account.join("settings.json"), "local").unwrap();
     for bad in ["../x", "a/b", "", ".", "..", "/etc/passwd"] {
         assert!(
-            relink(&f.shared, &f.account, bad, 100).is_err(),
+            relink(Tool::Claude, &f.shared, &f.account, bad, 100).is_err(),
             "{bad:?} must be refused"
         );
     }
     // Not present in shared.
     fs::write(f.account.join("mine.md"), "x").unwrap();
-    assert!(relink(&f.shared, &f.account, "mine.md", 100).is_err());
+    assert!(relink(Tool::Claude, &f.shared, &f.account, "mine.md", 100).is_err());
     assert_eq!(fs::read_to_string(f.account.join("mine.md")).unwrap(), "x");
     // Already linked.
     sync_links(Tool::Claude, &f.shared, &f.account).unwrap();
-    assert!(relink(&f.shared, &f.account, "CLAUDE.md", 100).is_err());
+    assert!(relink(Tool::Claude, &f.shared, &f.account, "CLAUDE.md", 100).is_err());
     assert!(!f.account.join("CLAUDE.md.22nd-100.bak").exists());
+}
+
+#[test]
+fn relink_refuses_private_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("shared");
+    let account = tmp.path().join("account");
+    fs::create_dir(&shared).unwrap();
+    fs::create_dir(&account).unwrap();
+    let cases = [
+        (Tool::Codex, "auth.json"),
+        (Tool::Claude, ".claude.json"),
+        (Tool::Claude, ".credentials.json"),
+    ];
+    for (tool, name) in cases {
+        // Present on both sides: only the private list stops the re-link.
+        fs::write(shared.join(name), "owner").unwrap();
+        fs::write(account.join(name), "account").unwrap();
+        match relink(tool, &shared, &account, name, 100) {
+            Err(AccountError::UnsafePath(p)) => assert_eq!(p, PathBuf::from(name)),
+            other => panic!("{tool:?} {name}: expected UnsafePath, got {other:?}"),
+        }
+        let meta = fs::symlink_metadata(account.join(name)).unwrap();
+        assert!(meta.is_file(), "{name} must stay a regular file");
+        assert_eq!(fs::read_to_string(account.join(name)).unwrap(), "account");
+        assert!(!account.join(format!("{name}.22nd-100.bak")).exists());
+        assert_eq!(fs::read_to_string(shared.join(name)).unwrap(), "owner");
+    }
 }

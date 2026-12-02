@@ -157,15 +157,20 @@ pub fn sync_links(
 /// Replace the account's diverged entry `name` by a link to `shared/name`,
 /// keeping the account's copy as `<name>.22nd-<now_unix>.bak` (returned).
 ///
-/// `name` must be one path component present in `shared`. The caller passes
-/// names from `SyncReport::diverged`, which never contains a private entry.
+/// `name` must be one path component present in `shared` and not private for
+/// `tool` (`is_private`); otherwise `UnsafePath(name)` and nothing changes.
+/// Callers normally pass names from `SyncReport::diverged`.
 pub fn relink(
+    tool: Tool,
     shared: &Path,
     account_dir: &Path,
     name: &str,
     now_unix: u64,
 ) -> Result<PathBuf, AccountError> {
-    if !is_single_component(name) {
+    // A private entry (credentials, `.claude.json`, ...) must never be swapped
+    // for a link to the owner's copy: that would sign the account in as the
+    // owner.
+    if !is_single_component(name) || is_private(tool, name) {
         return Err(AccountError::UnsafePath(PathBuf::from(name)));
     }
     let target = shared.join(name);
