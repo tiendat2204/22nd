@@ -80,6 +80,7 @@ impl TerminalView {
         }
     }
 
+    #[allow(dead_code, reason = "contract API; the integration track uses it")]
     pub fn session(&self) -> SessionId {
         self.id
     }

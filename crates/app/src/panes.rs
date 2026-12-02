@@ -272,6 +272,22 @@ impl Tab {
         out
     }
 
+    /// The area the split at `path` divides, or `None` when `path` does not lead to a split.
+    pub fn split_area(&self, path: &[bool], area: Rect) -> Option<Rect> {
+        let mut node = &self.root;
+        let mut area = area;
+        for &side in path {
+            match node {
+                Node::Split { dir, ratio, a, b } => {
+                    let (ra, rb, _) = split_rect(area, *dir, *ratio);
+                    (node, area) = if side { (&**b, rb) } else { (&**a, ra) };
+                }
+                Node::Leaf { .. } => return None,
+            }
+        }
+        matches!(node, Node::Split { .. }).then_some(area)
+    }
+
     /// Set the ratio of the split at `path`, clamped to 0.1..=0.9.
     pub fn set_ratio(&mut self, path: &[bool], ratio: f32) {
         let mut node = &mut self.root;
@@ -434,6 +450,15 @@ mod tests {
         t.focus_prev();
         t.focus_prev();
         assert_eq!(t.focused, PaneId(3));
+    }
+
+    #[test]
+    fn split_area_follows_path() {
+        let t = three();
+        assert_eq!(t.split_area(&[], area()), Some(area()));
+        let right = t.rects(area())[1].1.union(t.rects(area())[2].1);
+        assert_eq!(t.split_area(&[true], area()), Some(right));
+        assert_eq!(t.split_area(&[false], area()), None);
     }
 
     #[test]

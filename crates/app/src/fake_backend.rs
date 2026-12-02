@@ -92,6 +92,7 @@ impl Backend for FakeBackend {
             *next
         };
         self.record(Call::Spawn(spec.tag.clone()));
+        lock(&self.screens).insert(id, blank_screen(size));
         self.add_session(SessionInfo {
             id,
             tag: spec.tag,
