@@ -23,7 +23,22 @@ pub struct CommandSpec {
     pub cwd: Option<PathBuf>,
     /// Extra variables set on top of the inherited environment.
     pub env: Vec<(String, String)>,
+    /// Inherited variables to drop before `env` is applied.
+    pub env_remove: Vec<String>,
 }
+
+/// Variables that identify the terminal 22nd was launched from (or a Claude Code session
+/// around it); left in place they would make programs think they run there.
+const FOREIGN_TERMINAL_VARS: &[&str] = &[
+    "TERM_PROGRAM_VERSION",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "ITERM_SESSION_ID",
+    "ITERM_PROFILE",
+    "TERM_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+];
 
 impl CommandSpec {
     /// The user's login shell (`$SHELL -l`, falling back to `/bin/zsh`).
@@ -37,6 +52,10 @@ impl CommandSpec {
             args: vec!["-l".to_owned()],
             cwd: None,
             env: Vec::new(),
+            env_remove: FOREIGN_TERMINAL_VARS
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
         }
     }
 }
@@ -154,7 +173,11 @@ impl Session {
         if let Some(cwd) = &cmd.cwd {
             builder.cwd(cwd);
         }
+        for k in &cmd.env_remove {
+            builder.env_remove(k);
+        }
         builder.env("TERM", "xterm-256color");
+        builder.env("TERM_PROGRAM", "22nd");
         builder.env("COLORTERM", "truecolor");
         let lang = std::env::var("LANG")
             .ok()

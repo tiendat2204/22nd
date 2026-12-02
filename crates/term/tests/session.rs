@@ -10,6 +10,7 @@ fn sh(script: &str) -> CommandSpec {
         args: vec!["-c".into(), script.into()],
         cwd: None,
         env: Vec::new(),
+        env_remove: Vec::new(),
     }
 }
 
@@ -217,4 +218,58 @@ fn hidden_flag() {
     let scr = wait_for(&s, |scr| scr.cells[1].ch == 'N', TIMEOUT);
     assert!(scr.cells[0].hidden);
     assert!(!scr.cells[1].hidden);
+}
+
+#[test]
+fn term_program_is_22nd() {
+    let s = spawn("printf \"[$TERM_PROGRAM]\"");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("[22nd]"), TIMEOUT);
+}
+
+#[test]
+fn env_remove_unsets_inherited_vars() {
+    assert!(
+        std::env::var_os("HOME").is_some(),
+        "test needs HOME inherited"
+    );
+    let mut cmd = sh("printf '[%s]' \"${HOME-unset}\"");
+    cmd.env_remove = vec!["HOME".into()];
+    let s = Session::spawn(cmd, Size { cols: 80, rows: 24 }).expect("spawn");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("[unset]"), TIMEOUT);
+}
+
+#[test]
+fn login_shell_drops_other_terminals_identity() {
+    let spec = CommandSpec::login_shell();
+    for var in [
+        "TERM_PROGRAM_VERSION",
+        "LC_TERMINAL",
+        "ITERM_SESSION_ID",
+        "CLAUDECODE",
+    ] {
+        assert!(
+            spec.env_remove.iter().any(|v| v == var),
+            "{var} not removed"
+        );
+    }
+}
+
+#[test]
+fn write_reaches_child() {
+    // Echo off, so `abc` on the next row is cat's output, not the tty echoing our input.
+    let s = spawn("stty -echo; printf 'READY\\n'; cat");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("READY"), TIMEOUT);
+    s.write(b"abc\r").expect("write");
+    wait_for(&s, |scr| row_text(scr, 1).starts_with("abc"), TIMEOUT);
+}
+
+#[test]
+fn cursor_position_reply() {
+    // Raw mode so the 6-byte reply `ESC [ 1 ; 1 R` reaches `dd` unbuffered and unechoed; the
+    // ESC is shown as `E` so the reply is visible on screen.
+    let s = spawn(
+        "stty raw -echo; printf '\\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); \
+         printf '\\r\\n[%s]' \"$r\" | tr '\\033' E; sleep 5",
+    );
+    wait_for(&s, |scr| row_text(scr, 1).starts_with("[E[1;1R]"), TIMEOUT);
 }
