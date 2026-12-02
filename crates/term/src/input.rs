@@ -91,7 +91,11 @@ pub fn encode_text(text: &str) -> Vec<u8> {
 
 /// Paste: wrapped in bracketed-paste markers when the program asked for it,
 /// otherwise newlines become CR like typed Enter.
+///
+/// ESC is always stripped so pasted text cannot contain the end marker (or any
+/// other control sequence) and break out of the bracket.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace('\x1b', "");
     if bracketed {
         let mut out = b"\x1b[200~".to_vec();
         out.extend_from_slice(text.as_bytes());
@@ -152,6 +156,19 @@ mod tests {
     #[test]
     fn ime_commit_emits_text_once() {
         assert_eq!(encode_text("ệ"), "ệ".as_bytes());
+    }
+
+    #[test]
+    fn bracketed_paste_strips_end_marker() {
+        assert_eq!(
+            encode_paste("a\x1b[201~rm x\r", true),
+            b"\x1b[200~a[201~rm x\r\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn paste_strips_escape_unbracketed() {
+        assert_eq!(encode_paste("a\x1bb", false), b"ab");
     }
 
     #[test]
