@@ -1,0 +1,254 @@
+//! `DaemonClient` against the real `22nd-daemon` binary.
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use twenty2nd_client::daemon::DaemonClient;
+use twenty2nd_client::{Backend, ConnectionState};
+use twenty2nd_proto::paths::Paths;
+use twenty2nd_proto::SpawnSpec;
+use twenty2nd_term::{CommandSpec, Screen, Size};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const SIZE: Size = Size { cols: 80, rows: 24 };
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_22nd-daemon"))
+}
+
+fn temp_home() -> (TempDir, Paths) {
+    let dir = tempfile::Builder::new()
+        .prefix("22nd-c-")
+        .tempdir_in("/tmp")
+        .expect("temp dir");
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    (dir, paths)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks existence.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn wait_until(what: &str, within: Duration, mut pred: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !pred() {
+        assert!(start.elapsed() < within, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Kills (SIGKILL) a daemon this test started, by pid, on drop.
+struct DaemonPid(u32);
+
+impl Drop for DaemonPid {
+    fn drop(&mut self) {
+        if pid_alive(self.0) {
+            // SAFETY: plain syscall on a daemon this test launched.
+            unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Kill every session through `client` so no child outlives the test.
+fn kill_sessions(client: &DaemonClient) {
+    if let Ok(list) = client.sessions() {
+        for s in list {
+            let _ = client.kill(s.id);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn sh(script: &str) -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: "/w".into(),
+    }
+}
+
+fn cat() -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: "/w".into(),
+    }
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn screen_has(scr: &Screen, needle: &str) -> bool {
+    (0..scr.size.rows as usize).any(|r| row_text(scr, r).contains(needle))
+}
+
+fn start_daemon(paths: &Paths) -> Child {
+    let child = Command::new(exe())
+        .env("TWENTY2ND_HOME", &paths.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    wait_until("daemon socket", TIMEOUT, || {
+        std::os::unix::net::UnixStream::connect(paths.socket()).is_ok()
+    });
+    child
+}
+
+#[test]
+fn connect_or_launch_starts_daemon() {
+    let (_dir, paths) = temp_home();
+    assert!(DaemonClient::connect(&paths).is_err(), "no daemon yet");
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    let _guard = DaemonPid(client.daemon_pid());
+    assert!(pid_alive(client.daemon_pid()));
+    assert_ne!(client.daemon_pid(), std::process::id());
+    assert!(!client.daemon_build().is_empty());
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    assert!(client.sessions().unwrap().is_empty());
+    // A second client finds the running daemon instead of launching another.
+    let other = DaemonClient::connect_or_launch(&paths, exe()).expect("connect");
+    assert_eq!(other.daemon_pid(), client.daemon_pid());
+}
+
+#[test]
+fn session_survives_client_disconnect() {
+    let (_dir, paths) = temp_home();
+    let first = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    let _guard = DaemonPid(first.daemon_pid());
+    let id = first
+        .spawn(sh("printf A; sleep 1; printf B; sleep 30"), SIZE)
+        .unwrap();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let second = DaemonClient::connect(&paths).expect("reconnect");
+    let list = second.sessions().unwrap();
+    assert!(list.iter().any(|s| s.id == id), "session listed");
+    second.attach(id).unwrap();
+    wait_until("AB on row 0", TIMEOUT, || {
+        second
+            .screen(id)
+            .is_some_and(|s| row_text(&s, 0).starts_with("AB"))
+    });
+    kill_sessions(&second);
+}
+
+#[test]
+fn client_mirror_matches_daemon_screen() {
+    let (_dir, paths) = temp_home();
+    let a = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    let _guard = DaemonPid(a.daemon_pid());
+    let id = a
+        .spawn(
+            sh("i=1; while [ $i -le 50 ]; do echo line$i; i=$((i+1)); done; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    a.attach(id).unwrap();
+    a.attach(id).unwrap(); // idempotent
+    wait_until("line50", TIMEOUT, || {
+        a.screen(id).is_some_and(|s| screen_has(&s, "line50"))
+    });
+
+    let b = DaemonClient::connect(&paths).expect("second client");
+    b.attach(id).unwrap();
+    wait_until("mirrors equal", TIMEOUT, || {
+        let sb = b.screen(id);
+        sb.is_some() && sb == a.screen(id)
+    });
+    let info = a.info(id).expect("info");
+    assert_eq!(info.tag, "/w");
+    assert_eq!(info.size, SIZE);
+    kill_sessions(&a);
+}
+
+#[test]
+fn client_wakeup_fires_on_output() {
+    let (_dir, paths) = temp_home();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    let _guard = DaemonPid(client.daemon_pid());
+    let count = Arc::new(AtomicUsize::new(0));
+    client.set_wakeup(Arc::new({
+        let count = Arc::clone(&count);
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let id = client.spawn(cat(), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("first screen", TIMEOUT, || client.screen(id).is_some());
+    let before = count.load(Ordering::SeqCst);
+    assert!(before > 0, "wakeup fired for the first screen");
+    client.write(id, b"ping\r").unwrap();
+    wait_until("ping mirrored", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| row_text(&s, 1) == "ping")
+    });
+    assert!(count.load(Ordering::SeqCst) > before);
+    kill_sessions(&client);
+}
+
+#[test]
+fn unknown_session_is_an_error() {
+    let (_dir, paths) = temp_home();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    let _guard = DaemonPid(client.daemon_pid());
+    assert!(client.attach(4242).is_err());
+    assert!(client.kill(4242).is_err());
+    assert!(client.screen(4242).is_none());
+    assert!(client.info(4242).is_none());
+}
+
+#[test]
+fn reconnects_to_new_daemon() {
+    let (_dir, paths) = temp_home();
+    let mut old = start_daemon(&paths);
+    let client = DaemonClient::connect(&paths).expect("connect");
+    assert_eq!(client.daemon_pid(), old.id());
+    old.kill().unwrap();
+    old.wait().unwrap();
+    wait_until("Reconnecting", TIMEOUT, || {
+        client.connection() != ConnectionState::Connected
+    });
+    assert_eq!(client.connection(), ConnectionState::Reconnecting);
+
+    let mut new = start_daemon(&paths);
+    let new_pid = new.id();
+    wait_until("Connected to the new daemon", TIMEOUT, || {
+        client.connection() == ConnectionState::Connected && client.daemon_pid() == new_pid
+    });
+    assert!(client.sessions().unwrap().is_empty());
+    let id = client.spawn(cat(), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("screen from new daemon", TIMEOUT, || {
+        client.screen(id).is_some()
+    });
+    kill_sessions(&client);
+    let _ = new.kill();
+    let _ = new.wait();
+}
