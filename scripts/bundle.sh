@@ -86,9 +86,11 @@ ins NSHumanReadableCopyright string "MIT License"
 
 if [ "$SIGN" -eq 1 ]; then
   xattr -cr "$TMP"
-  codesign --force --sign - --identifier "$BUNDLE_ID.daemon" "$C/MacOS/22nd-daemon" >/dev/null 2>&1
-  codesign --force --sign - --identifier "$BUNDLE_ID" "$TMP" >/dev/null 2>&1
-  codesign --verify --strict --verbose=2 "$TMP" 2>&1 >/dev/null || die "signature verification failed"
+  codesign --force --sign - --identifier "$BUNDLE_ID.daemon" "$C/MacOS/22nd-daemon" >/dev/null 2>&1 \
+    || die "codesign failed for $C/MacOS/22nd-daemon"
+  codesign --force --sign - --identifier "$BUNDLE_ID" "$TMP" >/dev/null 2>&1 \
+    || die "codesign failed for $TMP"
+  codesign --verify --strict --verbose=2 "$TMP" >/dev/null 2>&1 || die "signature verification failed"
 fi
 
 rm -rf "$OUT/22nd.app"
@@ -106,6 +108,9 @@ if [ "$INSTALL" -eq 1 ]; then
   rm -rf "$DEST"
   mv "$INSTALL_TMP" "$DEST"
   INSTALL_TMP=""
+  if [ "$SIGN" -eq 1 ]; then
+    codesign --verify --strict "$DEST" >/dev/null 2>&1 || die "installed copy failed signature check: $DEST"
+  fi
   echo "installed $DEST"
   if pgrep -x 22nd >/dev/null 2>&1; then
     echo "quit and reopen 22nd to switch to the new build (sessions are kept)"

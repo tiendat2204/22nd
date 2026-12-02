@@ -118,3 +118,17 @@ EMPTY="$TMP/noinstall"; mkdir -p "$EMPTY"
 run --out "$TMP/n-out" --no-sign --install-dir "$EMPTY" >/dev/null
 [ -z "$(ls -A "$EMPTY")" ] || fail no_install_without_flag "wrote to install dir"
 pass no_install_without_flag
+
+# --- fix round 1 ---
+for mode in "" "--no-sign"; do
+  o="$("$BUNDLE" --bin-dir "$BIN" --icon "$ICON" --out "$TMP/one-line" $mode 2>/dev/null)"
+  [ "$o" = "$TMP/one-line/22nd.app" ] || fail stdout_is_only_bundle_path "mode '$mode': $o"
+done
+pass stdout_is_only_bundle_path
+
+mkdir -p "$TMP/nobin"; cp /bin/echo "$TMP/nobin/22nd"
+if "$BUNDLE" --bin-dir "$TMP/nobin" --icon "$ICON" --out "$TMP/o3" --no-sign >/dev/null 2>"$TMP/err"; then
+  fail missing_binary_fails "exit 0"
+fi
+grep -q "$TMP/nobin/22nd-daemon" "$TMP/err" || fail missing_binary_fails "path not named"
+pass missing_binary_fails
