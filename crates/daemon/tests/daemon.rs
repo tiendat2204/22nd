@@ -1,5 +1,6 @@
 //! End-to-end tests of the `22nd-daemon` binary over its Unix socket (raw frames).
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -10,7 +11,10 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
-use twenty2nd_proto::{ClientMsg, DaemonMsg, PROTOCOL_VERSION};
+use twenty2nd_proto::{
+    apply, ClientMsg, DaemonMsg, ScreenUpdate, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION,
+};
+use twenty2nd_term::{CommandSpec, Exit, Screen, Size};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -128,6 +132,10 @@ struct Client {
     stream: UnixStream,
     rx: Receiver<DaemonMsg>,
     next_req: u32,
+    /// Screens rebuilt from every `Screen` frame received so far.
+    mirrors: HashMap<SessionId, Option<Screen>>,
+    /// Every `Screen` update received, in order.
+    updates: Vec<(SessionId, ScreenUpdate)>,
 }
 
 impl Client {
@@ -154,6 +162,8 @@ impl Client {
             stream,
             rx,
             next_req: 1,
+            mirrors: HashMap::new(),
+            updates: Vec::new(),
         };
         match c.recv(TIMEOUT) {
             Some(DaemonMsg::Welcome { .. }) => Ok(c),
@@ -170,10 +180,19 @@ impl Client {
     }
 
     fn recv(&mut self, timeout: Duration) -> Option<DaemonMsg> {
-        self.rx.recv_timeout(timeout).ok()
+        let msg = self.rx.recv_timeout(timeout).ok()?;
+        self.absorb(&msg);
+        Some(msg)
     }
 
-    #[allow(dead_code)] // used from Task A2 on
+    fn absorb(&mut self, msg: &DaemonMsg) {
+        if let DaemonMsg::Screen { session, update } = msg {
+            self.updates.push((*session, update.clone()));
+            let slot = self.mirrors.entry(*session).or_default();
+            apply(slot, update.clone()).expect("apply screen update");
+        }
+    }
+
     /// Next message for which `f` returns `Some`; other messages go to `skip`.
     fn wait_for<T>(&mut self, what: &str, mut f: impl FnMut(&DaemonMsg) -> Option<T>) -> T {
         let deadline = Instant::now() + TIMEOUT;
@@ -181,6 +200,7 @@ impl Client {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
                 Ok(msg) => {
+                    self.absorb(&msg);
                     if let Some(t) = f(&msg) {
                         return t;
                     }
@@ -202,6 +222,7 @@ impl Client {
             .rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
+            self.absorb(&msg);
             if let DaemonMsg::Sessions { req: r, sessions } = msg {
                 if r == req {
                     return Some(sessions);
@@ -210,6 +231,115 @@ impl Client {
         }
         None
     }
+
+    fn req(&mut self) -> u32 {
+        let r = self.next_req;
+        self.next_req += 1;
+        r
+    }
+
+    fn spawn(&mut self, spec: SpawnSpec, size: Size) -> SessionId {
+        let req = self.req();
+        self.send(ClientMsg::Spawn { req, spec, size });
+        self.wait_for("Spawned", |m| match m {
+            DaemonMsg::Spawned { req: r, session } if *r == req => Some(*session),
+            DaemonMsg::Error {
+                req: Some(r),
+                message,
+            } if *r == req => panic!("spawn failed: {message}"),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self) -> Vec<SessionInfo> {
+        self.try_list().expect("list")
+    }
+
+    fn attach(&mut self, id: SessionId) {
+        self.send(ClientMsg::Attach { session: id });
+    }
+
+    fn input(&mut self, id: SessionId, text: &str) {
+        self.send(ClientMsg::Input {
+            session: id,
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+
+    fn screen(&self, id: SessionId) -> Option<&Screen> {
+        self.mirrors.get(&id).and_then(Option::as_ref)
+    }
+
+    /// Pump frames until the mirror of `id` satisfies `pred`.
+    fn wait_screen(&mut self, id: SessionId, what: &str, pred: impl Fn(&Screen) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.screen(id).is_some_and(&pred) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let text = self.screen(id).map(screen_text).unwrap_or_default();
+                panic!("timed out waiting for {what}; screen:\n{text}");
+            }
+            self.recv(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    #[allow(dead_code)] // used from Task A3 on
+    /// Everything that arrives within `d`.
+    fn drain(&mut self, d: Duration) -> Vec<DaemonMsg> {
+        let deadline = Instant::now() + d;
+        let mut out = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return out;
+            }
+            if let Some(m) = self.recv(left) {
+                out.push(m);
+            }
+        }
+    }
+}
+
+const SIZE: Size = Size { cols: 80, rows: 24 };
+
+fn spec(program: &str, args: &[&str], tag: &str) -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: tag.into(),
+    }
+}
+
+fn sh(script: &str) -> SpawnSpec {
+    spec("/bin/sh", &["-c", script], "/w")
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .filter(|c| !c.wide_spacer)
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn screen_text(scr: &Screen) -> String {
+    (0..scr.size.rows as usize)
+        .map(|r| row_text(scr, r))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks existence.
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -327,4 +457,117 @@ fn idle_daemon_exits() {
         let _ = child.wait();
     }
     assert_eq!(status.map(|s| s.code()), Some(Some(0)));
+}
+
+// ---------------------------------------------------------------------------------------
+// A2: registry and kill
+
+#[test]
+fn spawn_list_kill() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w/tiếng việt"), SIZE);
+    let list = c.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+    assert_eq!(list[0].tag, "/w/tiếng việt");
+    assert_eq!(list[0].size, SIZE);
+    c.send(ClientMsg::Kill { session: id });
+    c.wait_for("Removed", |m| {
+        matches!(m, DaemonMsg::Removed { session } if *session == id).then_some(())
+    });
+    assert!(c.list().is_empty());
+}
+
+#[test]
+fn input_reaches_child() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.input(id, "hi\r");
+    c.attach(id);
+    c.wait_screen(id, "hi echoed and printed", |s| {
+        row_text(s, 0) == "hi" && row_text(s, 1) == "hi"
+    });
+}
+
+#[test]
+fn resize_reaches_child() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/sh", &[], "/w"), SIZE);
+    let big = Size {
+        cols: 100,
+        rows: 30,
+    };
+    c.send(ClientMsg::Resize {
+        session: id,
+        size: big,
+    });
+    c.input(id, "stty size\r");
+    c.attach(id);
+    c.wait_screen(id, "stty size output", |s| {
+        s.size == big && screen_text(s).lines().any(|l| l.trim() == "30 100")
+    });
+    let info = c.list().into_iter().find(|i| i.id == id).unwrap();
+    assert_eq!(info.size, big);
+}
+
+#[test]
+fn exit_is_reported() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(sh("exit 7"), SIZE);
+    c.wait_for("exit Info", |m| match m {
+        DaemonMsg::Info { info } if info.id == id && info.exit.is_some() => {
+            assert_eq!(info.exit, Some(Exit { code: Some(7) }));
+            Some(())
+        }
+        _ => None,
+    });
+    // An exited session stays listed until it is killed.
+    assert_eq!(c.list()[0].exit, Some(Exit { code: Some(7) }));
+}
+
+#[test]
+fn kill_terminates_process_group() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("bg.pid");
+    let script = format!("sleep 300 & echo $! > '{}'; wait", file.display());
+    let id = c.spawn(sh(&script), SIZE);
+    let start = Instant::now();
+    let pid: i32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < TIMEOUT, "background pid never written");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(pid_alive(pid));
+    c.send(ClientMsg::Kill { session: id });
+    let start = Instant::now();
+    while pid_alive(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "background sleep survived Kill"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let first = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.send(ClientMsg::Kill { session: first });
+    c.wait_for("Removed", |m| {
+        matches!(m, DaemonMsg::Removed { session } if *session == first).then_some(())
+    });
+    let second = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    assert!(second > first, "{second} > {first}");
 }

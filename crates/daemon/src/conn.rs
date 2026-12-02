@@ -1,13 +1,38 @@
-//! One client connection: handshake, then a reader (the connection thread).
+//! One client connection: handshake, then a reader (the connection thread) and a writer thread.
+//!
+//! The reader applies requests to the registry and answers them. The writer owns the screens
+//! last sent to this client and turns coalesced registry events into `Info`/`Removed` frames and
+//! row diffs. A client that stops reading blocks only its own writer (and, for replies, its own
+//! reader); the registry never waits on a client.
 
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use twenty2nd_proto::frame::{read_frame, write_frame, FrameError, MAX_FRAME};
-use twenty2nd_proto::{ClientMsg, DaemonMsg, PROTOCOL_VERSION};
+use twenty2nd_proto::frame::{encode_frame, read_frame, write_frame, FrameError, MAX_FRAME};
+use twenty2nd_proto::{diff, ClientMsg, DaemonMsg, SessionId, PROTOCOL_VERSION};
+use twenty2nd_term::Screen;
+
+use crate::registry::{Registry, RegistryEvent};
 
 /// A peer must send `Hello` this soon after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that accepts no bytes for this long is disconnected (it reconnects when it wakes).
+/// This also bounds how many events can queue up for a stalled client.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// At most one screen frame per session per this interval.
+const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
+/// How often an idle writer checks whether its connection has closed.
+const CLOSE_POLL: Duration = Duration::from_millis(500);
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn reject(stream: &mut UnixStream, message: String) {
     let _ = write_frame(stream, &DaemonMsg::Error { req: None, message });
@@ -48,10 +73,299 @@ fn handshake(stream: &mut UnixStream, build: &str) -> Result<bool, FrameError> {
     Ok(true)
 }
 
+/// The write side of the socket and which sessions this client mirrors. One lock, so a
+/// `Detach` processed by the reader is never followed by a screen frame for that session.
+struct Out {
+    stream: UnixStream,
+    /// Attached session → attach generation (bumped on every `Attach`, which forces a full
+    /// screen).
+    attached: HashMap<SessionId, u64>,
+    next_gen: u64,
+}
+
+struct Shared {
+    out: Mutex<Out>,
+    closed: AtomicBool,
+}
+
+impl Shared {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = lock(&self.out).stream.shutdown(Shutdown::Both);
+    }
+
+    /// Write one frame; on failure the connection is closed.
+    fn send(&self, msg: &DaemonMsg) -> bool {
+        let Ok(frame) = encode_frame(msg) else {
+            return true;
+        };
+        let ok = lock(&self.out).stream.write_all(&frame).is_ok();
+        if !ok {
+            self.close();
+        }
+        ok
+    }
+}
+
 /// Serve one connection until the peer goes away.
-pub fn serve(mut stream: UnixStream, build: &str) {
+pub fn serve(mut stream: UnixStream, registry: Arc<Registry>, build: &str) {
     if !matches!(handshake(&mut stream, build), Ok(true)) {
         return;
     }
-    while read_frame::<ClientMsg>(&mut stream, MAX_FRAME).is_ok() {}
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let Ok(mut reader) = stream.try_clone() else {
+        return;
+    };
+    let shared = Arc::new(Shared {
+        out: Mutex::new(Out {
+            stream,
+            attached: HashMap::new(),
+            next_gen: 0,
+        }),
+        closed: AtomicBool::new(false),
+    });
+    let (tx, rx) = mpsc::channel();
+    registry.subscribe(tx.clone());
+    let writer = std::thread::Builder::new()
+        .name("22nd-conn-writer".into())
+        .spawn({
+            let shared = Arc::clone(&shared);
+            let registry = Arc::clone(&registry);
+            move || write_loop(&shared, &registry, rx)
+        });
+    if writer.is_err() {
+        return;
+    }
+
+    while !shared.closed.load(Ordering::SeqCst) {
+        let Ok(msg) = read_frame::<ClientMsg>(&mut reader, MAX_FRAME) else {
+            break;
+        };
+        if !handle(msg, &shared, &registry, &tx) {
+            break;
+        }
+    }
+    shared.close();
+}
+
+/// Apply one request. `false` once the connection is unusable.
+fn handle(
+    msg: ClientMsg,
+    shared: &Shared,
+    registry: &Registry,
+    tx: &Sender<RegistryEvent>,
+) -> bool {
+    let error = |req: Option<u32>, e: anyhow::Error| DaemonMsg::Error {
+        req,
+        message: format!("{e:#}"),
+    };
+    let reply = match msg {
+        ClientMsg::Hello { .. } | ClientMsg::Takeover { .. } => Some(DaemonMsg::Error {
+            req: None,
+            message: "already connected".into(),
+        }),
+        ClientMsg::Spawn { req, spec, size } => Some(match registry.spawn(spec, size) {
+            Ok(session) => DaemonMsg::Spawned { req, session },
+            Err(e) => error(Some(req), e),
+        }),
+        ClientMsg::List { req } => Some(DaemonMsg::Sessions {
+            req,
+            sessions: registry.list(),
+        }),
+        ClientMsg::Attach { session } => {
+            if registry.contains(session) {
+                let mut out = lock(&shared.out);
+                out.next_gen += 1;
+                let gen = out.next_gen;
+                out.attached.insert(session, gen);
+                drop(out);
+                let _ = tx.send(RegistryEvent::Dirty(session));
+                None
+            } else {
+                Some(DaemonMsg::Error {
+                    req: None,
+                    message: format!("no such session: {session}"),
+                })
+            }
+        }
+        ClientMsg::Detach { session } => {
+            lock(&shared.out).attached.remove(&session);
+            // Lets the writer drop its copy of the screen.
+            let _ = tx.send(RegistryEvent::Dirty(session));
+            None
+        }
+        ClientMsg::Input { session, bytes } => registry
+            .write(session, &bytes)
+            .err()
+            .map(|e| error(None, e)),
+        ClientMsg::Resize { session, size } => {
+            registry.resize(session, size).err().map(|e| error(None, e))
+        }
+        ClientMsg::Scroll { session, lines } => registry
+            .scroll(session, lines)
+            .err()
+            .map(|e| error(None, e)),
+        ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
+    };
+    match reply {
+        Some(msg) => shared.send(&msg),
+        None => true,
+    }
+}
+
+/// Per-client writer state.
+struct Writer<'a> {
+    shared: &'a Shared,
+    registry: &'a Registry,
+    /// Screen last sent per session, with the attach generation it was sent under.
+    last_sent: HashMap<SessionId, (u64, Screen)>,
+    last_time: HashMap<SessionId, Instant>,
+    pending: BTreeSet<SessionId>,
+}
+
+impl Writer<'_> {
+    /// When the next pending session may be sent.
+    fn next_due(&self) -> Option<Instant> {
+        self.pending
+            .iter()
+            .map(|id| {
+                self.last_time
+                    .get(id)
+                    .map_or_else(Instant::now, |t| *t + MIN_SCREEN_INTERVAL)
+            })
+            .min()
+    }
+
+    fn forget(&mut self, id: SessionId) {
+        self.last_sent.remove(&id);
+        self.last_time.remove(&id);
+        self.pending.remove(&id);
+    }
+
+    /// Send `notices` (Info/Removed), then due screen diffs. `false` once the socket failed.
+    fn flush(&mut self, notices: Vec<DaemonMsg>) -> bool {
+        if !notices.is_empty() {
+            let mut frames = Vec::new();
+            for n in &notices {
+                if let Ok(f) = encode_frame(n) {
+                    frames.extend_from_slice(&f);
+                }
+            }
+            let mut out = lock(&self.shared.out);
+            for n in &notices {
+                if let DaemonMsg::Removed { session } = n {
+                    out.attached.remove(session);
+                }
+            }
+            if out.stream.write_all(&frames).is_err() {
+                drop(out);
+                self.shared.close();
+                return false;
+            }
+        }
+        let now = Instant::now();
+        let due: Vec<SessionId> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.last_time
+                    .get(id)
+                    .is_none_or(|t| now.duration_since(*t) >= MIN_SCREEN_INTERVAL)
+            })
+            .collect();
+        for id in due {
+            self.pending.remove(&id);
+            if !self.send_screen(id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_screen(&mut self, id: SessionId) -> bool {
+        let Some(gen) = lock(&self.shared.out).attached.get(&id).copied() else {
+            self.forget(id);
+            return true;
+        };
+        let Some(screen) = self.registry.screen(id) else {
+            self.forget(id);
+            return true;
+        };
+        let base = self
+            .last_sent
+            .get(&id)
+            .filter(|(g, _)| *g == gen)
+            .map(|(_, s)| s);
+        if base == Some(&screen) {
+            return true;
+        }
+        let update = diff(base, &screen);
+        let Ok(frame) = encode_frame(&DaemonMsg::Screen {
+            session: id,
+            update,
+        }) else {
+            return true;
+        };
+        let mut out = lock(&self.shared.out);
+        if out.attached.get(&id) != Some(&gen) {
+            // Detached or re-attached meanwhile: recompute against the new state.
+            drop(out);
+            self.pending.insert(id);
+            return true;
+        }
+        if out.stream.write_all(&frame).is_err() {
+            drop(out);
+            self.shared.close();
+            return false;
+        }
+        drop(out);
+        self.last_sent.insert(id, (gen, screen));
+        self.last_time.insert(id, Instant::now());
+        true
+    }
+}
+
+fn write_loop(shared: &Shared, registry: &Registry, rx: Receiver<RegistryEvent>) {
+    let mut w = Writer {
+        shared,
+        registry,
+        last_sent: HashMap::new(),
+        last_time: HashMap::new(),
+        pending: BTreeSet::new(),
+    };
+    loop {
+        if shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let timeout = w
+            .next_due()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .unwrap_or(CLOSE_POLL)
+            .min(CLOSE_POLL);
+        let mut events = Vec::new();
+        match rx.recv_timeout(timeout) {
+            Ok(e) => events.push(e),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        // Coalesce everything already queued.
+        events.extend(rx.try_iter());
+        let mut notices = Vec::new();
+        for e in events {
+            match e {
+                RegistryEvent::Dirty(id) => {
+                    w.pending.insert(id);
+                }
+                RegistryEvent::Info(info) => notices.push(DaemonMsg::Info { info }),
+                RegistryEvent::Removed(id) => {
+                    w.forget(id);
+                    notices.push(DaemonMsg::Removed { session: id });
+                }
+            }
+        }
+        if !w.flush(notices) {
+            return;
+        }
+    }
 }
