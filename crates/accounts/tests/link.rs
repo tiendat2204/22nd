@@ -438,3 +438,31 @@ fn relink_refuses_private_names() {
         assert_eq!(fs::read_to_string(shared.join(name)).unwrap(), "owner");
     }
 }
+
+#[test]
+fn private_names_match_case_insensitively() {
+    use twenty2nd_accounts::link::{is_private, relink, sync_links};
+    for (tool, name) in [
+        (Tool::Codex, "Auth.json"),
+        (Tool::Codex, "AUTH.JSON"),
+        (Tool::Codex, "Logs.SQLITE"),
+        (Tool::Codex, ".Codex-Global-State.json.bak"),
+        (Tool::Claude, ".Credentials.json"),
+        (Tool::Claude, ".CLAUDE.json"),
+        (Tool::Claude, "Policy-Limits.json.x"),
+        (Tool::Claude, "A.LOCK"),
+    ] {
+        assert!(is_private(tool, name), "{name}");
+    }
+    assert!(!is_private(Tool::Codex, "AGENTS.md"));
+    let d = tempfile::tempdir().unwrap();
+    let shared = d.path().join("shared");
+    let acct = d.path().join("acct");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(&acct).unwrap();
+    std::fs::write(shared.join("Auth.json"), "x").unwrap();
+    let rep = sync_links(Tool::Codex, &shared, &acct).unwrap();
+    assert!(rep.linked.is_empty());
+    assert!(std::fs::symlink_metadata(acct.join("Auth.json")).is_err());
+    assert!(relink(Tool::Codex, &shared, &acct, "AUTH.JSON", 1).is_err());
+}
