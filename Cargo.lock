@@ -3567,6 +3567,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-proto"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "tempfile",
+ "twenty2nd-term",
+]
+
+[[package]]
 name = "twenty2nd-term"
 version = "0.1.0"
 dependencies = [
