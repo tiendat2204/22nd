@@ -257,21 +257,40 @@ fn adopt_restores_title() {
     assert_eq!(s.title().as_deref(), Some("Tiếng Việt; title"));
 }
 
+/// Freezes a live child, replaces the state with `state`, adopts: adopt must succeed on a
+/// blank screen, report the restore error, and keep the child alive and reachable.
+fn adopt_with_state(state: Vec<u8>) -> String {
+    let c = start("trap 'echo HUP > G' HUP TERM; echo $$ > F; read x; printf \"got:$x\"; sleep 5");
+    let mut frozen = c.session.freeze().expect("freeze");
+    frozen.state = state;
+    let s = Session::adopt(frozen).expect("adopt must keep the child");
+    let err = s.state_restore_error().expect("restore error reported");
+    assert!(alive(c.pid));
+    s.write(b"yo\r").expect("write");
+    wait_for(&s, |scr| screen_text(scr).contains("got:yo"), TIMEOUT);
+    assert!(!file(&c.dir, "G").exists(), "child was signalled");
+    assert!(alive(c.pid));
+    err
+}
+
 #[test]
 fn state_rejects_unknown_version() {
-    let (rx, _tx) = std::io::pipe().expect("pipe");
-    let frozen = twenty2nd_term::Frozen {
-        master: rx.into(),
-        // No such process; adopt must fail before it would ever look at it.
-        pid: 99_999_999,
-        state: postcard::to_stdvec(&99u32).expect("encode"),
-        exit: None,
-    };
-    let err = Session::adopt(frozen).err().expect("adopt must fail");
-    assert!(
-        format!("{err:#}").contains("state version"),
-        "unexpected error: {err:#}"
-    );
+    let err = adopt_with_state(postcard::to_stdvec(&99u32).expect("encode"));
+    assert!(err.contains("state version"), "unexpected error: {err}");
+}
+
+#[test]
+fn adopt_with_bad_state_keeps_child() {
+    let mut garbage = postcard::to_stdvec(&twenty2nd_term::state::STATE_VERSION).expect("encode");
+    garbage.extend((0..4096u32).map(|i| (i * 31 % 256) as u8));
+    adopt_with_state(garbage);
+}
+
+#[test]
+fn good_state_reports_no_restore_error() {
+    let c = start("echo $$ > F; read x");
+    let s = handoff(c.session);
+    assert_eq!(s.state_restore_error(), None);
 }
 
 #[test]

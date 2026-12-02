@@ -84,6 +84,10 @@ pub enum TermEvent {
 /// A session taken out of its threads for handing to another process: the PTY master, the
 /// child's pid and the serialized terminal state. Produced and consumed by
 /// `Session::freeze` / `Session::adopt` (Track B1).
+///
+/// Dropping a `Frozen` closes the master; if that was the last copy the kernel hangs up the
+/// PTY and the child gets SIGHUP. When handing over to another process, the old side must keep
+/// its `Frozen` until the new side acknowledges that it adopted the session.
 #[derive(Debug)]
 pub struct Frozen {
     pub master: OwnedFd,
@@ -388,7 +392,8 @@ impl Threads {
 /// [`Frozen`] one handed over by another process (the child is not ours: exit code unknown).
 pub struct Session {
     term: Arc<Mutex<Term<EventProxy>>>,
-    master: OwnedFd,
+    /// Always `Some` until `freeze` moves it out.
+    master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
     /// Spawned sessions only.
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
@@ -403,6 +408,8 @@ pub struct Session {
     hook: Arc<Mutex<Option<EventHook>>>,
     /// Set by `freeze`: `Drop` must neither stop the child nor touch the threads.
     disarmed: bool,
+    /// Why the handed-over terminal state could not be restored (adopted sessions only).
+    restore_error: Option<String>,
 }
 
 /// Everything a session needs besides its PTY master and child.
@@ -493,12 +500,25 @@ impl Session {
         Session::start(master, parts, Some(child), pid, None)
     }
 
-    /// Stop the I/O threads and hand the PTY over: returns a `dup` of the master, the child's
-    /// pid and the terminal state. The child is never signalled; bytes it writes from now on
-    /// wait in the kernel for the adopter. Input still queued after a short drain is dropped.
+    /// Stop the I/O threads and hand the PTY over: returns the master, the child's pid and the
+    /// terminal state. The child is never signalled, on success or failure; bytes it writes
+    /// from now on wait in the kernel for the adopter. Input still queued after a short drain
+    /// is dropped.
+    ///
+    /// The parser thread may run the wakeup and event hooks while `freeze` joins it: the
+    /// caller must not hold any lock those hooks take, or `freeze` deadlocks.
+    ///
+    /// On error (no child pid) the session is abandoned: its threads stop, but the child keeps
+    /// running and its PTY stays open (the master is leaked rather than closed).
     pub fn freeze(mut self) -> anyhow::Result<Frozen> {
-        let pid = self.pid.context("session has no child pid")?;
-        let master = self.master.try_clone().context("dup pty master")?;
+        let Some(pid) = self.pid else {
+            self.abandon();
+            anyhow::bail!("session has no child pid");
+        };
+        let Some(master) = self.master.take() else {
+            self.abandon();
+            anyhow::bail!("session has no pty master");
+        };
         if let Some(t) = self.threads.take() {
             // Reader first, then the parser drains what was read; replies it generates still
             // reach the writer, which then finishes the queue.
@@ -532,9 +552,29 @@ impl Session {
         })
     }
 
+    /// Give up on the session without stopping the child or hanging up its PTY.
+    fn abandon(&mut self) {
+        self.disarmed = true;
+        if let Some(t) = self.threads.take() {
+            t.signal(&self.input);
+        }
+        if let Some(master) = self.master.take() {
+            std::mem::forget(master);
+        }
+        if let Some(child) = lock(&self.child).take() {
+            std::mem::forget(child);
+        }
+    }
+
     /// Take over a session frozen by [`Session::freeze`] (possibly in another process). The
     /// adopted session is not the child's parent, so its exit code is reported as unknown.
-    /// An empty `state` starts a blank terminal of the PTY's current size.
+    ///
+    /// An empty `state` starts a blank terminal of the PTY's current size. A state that cannot
+    /// be restored (other version or alacritty build, corrupt bytes) does the same: the child
+    /// is kept and the reason is available from [`Session::state_restore_error`].
+    ///
+    /// If this fails, `frozen.master` is closed: the old side must still hold its own copy
+    /// (see [`Frozen`]) so the child is not hung up.
     pub fn adopt(frozen: Frozen) -> anyhow::Result<Session> {
         let Frozen {
             master,
@@ -542,16 +582,32 @@ impl Session {
             state,
             exit,
         } = frozen;
+        let blank = |fd: BorrowedFd<'_>| {
+            let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
+            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))
+        };
+        let mut restore_error = None;
         let parts = if state.is_empty() {
-            let size = get_winsize(master.as_fd()).unwrap_or(Size { cols: 80, rows: 24 });
-            let size = normalize(size);
-            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?
+            blank(master.as_fd())?
         } else {
-            Parts::new(|proxy| state::import(&state, proxy))?
+            match Parts::new(|proxy| state::import(&state, proxy)) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    restore_error = Some(format!("{e:#}"));
+                    blank(master.as_fd())?
+                }
+            }
         };
         let mut session = Session::start(master, parts, None, Some(pid), exit)?;
         session.adopted = true;
+        session.restore_error = restore_error;
         Ok(session)
+    }
+
+    /// For an adopted session: why the handed-over screen could not be restored (it then
+    /// starts blank). `None` when it was restored, or for a spawned session.
+    pub fn state_restore_error(&self) -> Option<String> {
+        self.restore_error.clone()
     }
 
     fn start(
@@ -571,25 +627,35 @@ impl Session {
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
 
+        // If a later thread fails to start, stop the ones already running before returning.
         let writer = spawn_thread("22nd-pty-writer", {
             let stop = Arc::clone(&write_stop);
             let input_rx = parts.input_rx;
             move || write_loop(write_fd, &stop, input_rx)
         })?;
+        let stop_writer = || {
+            let _ = parts.input.send(WriterMsg::Stop);
+            write_stop.signal();
+        };
         let reader = spawn_thread("22nd-pty-reader", {
             let stop = Arc::clone(&read_stop);
             let hung_up = Arc::clone(&hung_up);
             move || read_loop(read_fd, &stop, chunk_tx, &hung_up)
-        })?;
+        })
+        .inspect_err(|_| stop_writer())?;
         let parser = spawn_thread("22nd-pty-parser", {
             let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
             move || parse_loop(chunk_rx, term, wakeup)
+        })
+        .inspect_err(|_| {
+            read_stop.signal();
+            stop_writer();
         })?;
 
         Ok(Session {
             term: parts.term,
-            master,
+            master: Some(master),
             input: parts.input,
             child: Mutex::new(child),
             pid,
@@ -607,7 +673,15 @@ impl Session {
             title: parts.title,
             hook: parts.hook,
             disarmed: false,
+            restore_error: None,
         })
+    }
+
+    fn master_fd(&self) -> BorrowedFd<'_> {
+        self.master
+            .as_ref()
+            .expect("pty master is only taken by freeze, which consumes the session")
+            .as_fd()
     }
 
     /// Queue raw bytes (already encoded input) for the child. Never blocks on the PTY; fails
@@ -623,7 +697,7 @@ impl Session {
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
         lock(&self.term).resize(Dims::from(size));
-        set_winsize(self.master.as_fd(), size).context("resize pty")?;
+        set_winsize(self.master_fd(), size).context("resize pty")?;
         Ok(())
     }
 
@@ -666,7 +740,7 @@ impl Session {
     /// Process group currently in the PTY's foreground (`tcgetpgrp` on the master).
     pub fn foreground_pgid(&self) -> Option<i32> {
         // SAFETY: tcgetpgrp on a valid descriptor.
-        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let pgid = unsafe { libc::tcgetpgrp(self.master_fd().as_raw_fd()) };
         (pgid > 0).then_some(pgid)
     }
 
@@ -824,5 +898,53 @@ fn parse_loop(
             }
         }
         notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed `freeze` must neither signal the child nor hang up its PTY.
+    #[test]
+    fn failed_freeze_never_signals_child() {
+        let dir = tempfile::Builder::new()
+            .prefix("22nd-freeze-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let script = "trap 'echo HUP > G' HUP TERM; echo $$ > F; while :; do sleep 0.05; done";
+        let mut session = Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: Some(dir.path().to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        let pid = session.pid().expect("pid");
+        let start = Instant::now();
+        while !std::fs::read_to_string(dir.path().join("F")).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "child never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Force the one remaining error path.
+        session.pid = None;
+        assert!(session.freeze().is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        let signalled = dir.path().join("G").exists();
+        let alive = process_exists(pid);
+        // SAFETY: the child leads its own process group, which we spawned.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(!signalled, "child was signalled by a failed freeze");
+        assert!(alive, "child died after a failed freeze");
     }
 }

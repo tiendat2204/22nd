@@ -22,6 +22,13 @@ pub const MAX_CELLS: usize = 500_000;
 /// Widest grid a session runs, in columns.
 pub const MAX_COLS: usize = 1000;
 
+/// Soft size limit for an exported state: history is trimmed (oldest first) to fit.
+pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The alacritty_terminal build whose `Grid`/`Cell` layout the payload uses. Must match
+/// Cargo.lock (a unit test checks), so a dependency bump reads as a mismatch, not garbage.
+const ALACRITTY: &str = "alacritty_terminal 0.26.0";
+
 /// Version of the payload; `import` rejects any other.
 pub const STATE_VERSION: u32 = 1;
 
@@ -56,10 +63,13 @@ impl CursorState {
     }
 }
 
-/// `version` must stay the first field: `import` reads it alone before decoding the rest.
+/// `version` and `alacritty` must stay the first fields: `import` checks them alone before
+/// decoding the rest.
 #[derive(Serialize, Deserialize)]
 struct Payload {
     version: u32,
+    /// [`ALACRITTY`] of the exporting build: the grid layout below is alacritty's.
+    alacritty: String,
     cols: u32,
     rows: u32,
     primary: Grid<Cell>,
@@ -75,6 +85,10 @@ struct Payload {
 
 /// Serialize `term`'s grids, cursors and modes. Leaves `term` as it was (it briefly swaps
 /// screens to reach the inactive grid, which alacritty keeps private).
+///
+/// The result aims to stay under [`MAX_STATE_BYTES`]: the oldest scrollback of the copy is
+/// dropped until it fits. With no scrollback left it is returned as is (a 1000x500 grid in
+/// both screens can exceed the budget); export never fails for size.
 pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Result<Vec<u8>> {
     let mode = *term.mode();
     let cols = term.grid().columns();
@@ -92,6 +106,7 @@ pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Resu
     let active = alt.as_ref().unwrap_or(&primary);
     let payload = Payload {
         version: STATE_VERSION,
+        alacritty: ALACRITTY.to_owned(),
         cols: cols as u32,
         rows: rows as u32,
         cursor: CursorState::from(&active.cursor),
@@ -102,7 +117,18 @@ pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Resu
         primary,
         alt,
     };
-    postcard::to_stdvec(&payload).context("encode terminal state")
+    let mut payload = payload;
+    loop {
+        let bytes = postcard::to_stdvec(&payload).context("encode terminal state")?;
+        let history = payload.primary.history_size();
+        if bytes.len() <= MAX_STATE_BYTES || history == 0 {
+            return Ok(bytes);
+        }
+        // Scale history to the budget (with 10% slack), and at least halve it.
+        let scaled =
+            (history as u128 * MAX_STATE_BYTES as u128 * 9 / 10 / bytes.len() as u128) as usize;
+        payload.primary.update_history(scaled.min(history / 2));
+    }
 }
 
 /// Escape sequences that put a fresh `Term` into the modes in `mode` (relative to the
@@ -153,7 +179,12 @@ pub(crate) fn import<T: EventListener>(
     if version != STATE_VERSION {
         bail!("unsupported terminal state version {version} (expected {STATE_VERSION})");
     }
-    let p: Payload = postcard::from_bytes(bytes).context("decode terminal state")?;
+    let (_, rest) = postcard::take_from_bytes::<u32>(bytes).context("terminal state version")?;
+    let (layout, _) = postcard::take_from_bytes::<String>(rest).context("terminal state layout")?;
+    if layout != ALACRITTY {
+        bail!("terminal state from {layout}, this build uses {ALACRITTY}");
+    }
+    let mut p: Payload = postcard::from_bytes(bytes).context("decode terminal state")?;
     let (cols, rows) = (p.cols as usize, p.rows as usize);
     if cols < 2 || rows < 1 || cols > MAX_COLS || cols * rows > MAX_CELLS {
         bail!("terminal state: invalid size {cols}x{rows}");
@@ -163,8 +194,14 @@ pub(crate) fn import<T: EventListener>(
         check_grid(alt, cols, rows, "alternate")?;
     }
     let mode = TermMode::from_bits_truncate(p.mode_bits);
+    // The payload must not dictate memory: scrollback limits come from our config.
+    let config = Config::default();
+    p.primary.update_history(config.scrolling_history);
+    if let Some(alt) = p.alt.as_mut() {
+        alt.update_history(0);
+    }
 
-    let mut term = Term::new(Config::default(), &Dims { cols, rows }, listener);
+    let mut term = Term::new(config, &Dims { cols, rows }, listener);
     *term.grid_mut() = p.primary;
     if let Some(alt) = p.alt {
         if let Some(c) = p.primary_cursor {
@@ -226,10 +263,94 @@ mod tests {
     fn rejects_mismatched_grid() {
         let mut term = term_after(b"x");
         let mut bytes = export(&mut term, None).expect("export");
-        // cols is the second varint: claim 21 columns for a 20-column grid.
-        assert_eq!(bytes[1], 20);
-        bytes[1] = 21;
+        // cols follows the version and layout header: claim 21 columns for a 20-column grid.
+        let at = postcard::to_stdvec(&STATE_VERSION).expect("encode").len()
+            + postcard::to_stdvec(ALACRITTY).expect("encode").len();
+        assert_eq!(bytes[at], 20);
+        bytes[at] = 21;
         let err = import(&bytes, VoidListener).err().expect("must fail");
         assert!(format!("{err:#}").contains("grid"), "{err:#}");
+    }
+
+    #[test]
+    fn wide_full_history_state_fits_budget() {
+        let mut term = Term::new(
+            Config::default(),
+            &Dims {
+                cols: 250,
+                rows: 24,
+            },
+            VoidListener,
+        );
+        let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        let mut out = Vec::new();
+        for i in 0..10_000u32 {
+            out.clear();
+            let text: String = (0..240)
+                .map(|j| char::from(b'a' + ((i + j) % 26) as u8))
+                .collect();
+            out.extend_from_slice(
+                format!(
+                    "\x1b[38;2;{};80;{}m{i:05}{text}\r\n",
+                    i % 256,
+                    (i * 7) % 256
+                )
+                .as_bytes(),
+            );
+            parser.advance(&mut term, &out);
+        }
+        assert!(term.grid().history_size() >= 9_000);
+        let bytes = export(&mut term, None).expect("export");
+        assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
+        let (back, _) = import(&bytes, VoidListener).expect("import");
+        // The newest output survives; only the oldest history was dropped.
+        let last = back.grid().screen_lines() as i32 - 2;
+        let line: String = (0..5)
+            .map(|c| back.grid()[Line(last)][Column(c)].c)
+            .collect();
+        assert_eq!(line, "09999");
+        assert!(back.grid().history_size() > 0);
+    }
+
+    #[test]
+    fn small_state_keeps_full_history() {
+        let mut term = term_after(&b"line\r\n".repeat(300));
+        let history = term.grid().history_size();
+        let bytes = export(&mut term, None).expect("export");
+        let (back, _) = import(&bytes, VoidListener).expect("import");
+        assert_eq!(back.grid().history_size(), history);
+    }
+
+    #[test]
+    fn header_names_the_alacritty_version_in_cargo_lock() {
+        let lock =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+                .expect("Cargo.lock");
+        let block = lock
+            .split("[[package]]")
+            .find(|b| b.contains("name = \"alacritty_terminal\""))
+            .expect("alacritty_terminal in Cargo.lock");
+        let version = block
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("version line");
+        assert_eq!(ALACRITTY, format!("alacritty_terminal {version}"));
+    }
+
+    #[test]
+    fn rejects_other_alacritty_layout() {
+        let mut term = term_after(b"x");
+        let bytes = export(&mut term, None).expect("export");
+        let (_, rest) = postcard::take_from_bytes::<u32>(&bytes).expect("version");
+        let (_, rest) = postcard::take_from_bytes::<String>(rest).expect("layout");
+        let mut forged = postcard::to_stdvec(&STATE_VERSION).expect("encode");
+        forged.extend(postcard::to_stdvec("alacritty_terminal 0.0.1").expect("encode"));
+        forged.extend_from_slice(rest);
+        let err = import(&forged, VoidListener).err().expect("must fail");
+        assert!(
+            format!("{err:#}").contains("alacritty_terminal 0.0.1"),
+            "{err:#}"
+        );
     }
 }
