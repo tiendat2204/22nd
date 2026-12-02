@@ -1,6 +1,7 @@
 //! A child process on a PTY, parsed into an alacritty `Term`.
 
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,11 +13,12 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde::{Deserialize, Serialize};
 
 use crate::screen::{self, Screen, Size};
 
 /// What to run inside the PTY.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -60,21 +62,71 @@ impl CommandSpec {
     }
 }
 
+/// How a session's child ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exit {
+    /// Exit code; `None` when unknown (e.g. a session adopted from another daemon, which is not
+    /// the child's parent).
+    pub code: Option<i32>,
+}
+
+/// Terminal events forwarded to the hook set with [`Session::set_event_hook`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermEvent {
+    Bell,
+    Title(String),
+    ResetTitle,
+}
+
+/// A session taken out of its threads for handing to another process: the PTY master, the
+/// child's pid and the serialized terminal state. Produced and consumed by
+/// `Session::freeze` / `Session::adopt` (Track B1).
+#[derive(Debug)]
+pub struct Frozen {
+    pub master: OwnedFd,
+    pub pid: i32,
+    pub state: Vec<u8>,
+    pub exit: Option<Exit>,
+}
+
 type Wakeup = Box<dyn Fn() + Send + Sync>;
+type EventHook = Box<dyn Fn(TermEvent) + Send + Sync>;
 
 /// Raw PTY chunks buffered between the blocking reader and the parser.
 const READ_QUEUE_CHUNKS: usize = 4;
 
 /// Forwards bytes the terminal wants written back to the PTY (e.g. device-attribute replies)
 /// to the writer thread. Sending never blocks, so it is safe under the `Term` lock.
+///
+/// Bell and title changes are recorded and passed to the event hook; the hook runs under the
+/// `Term` lock and must not block.
 #[derive(Clone)]
 struct EventProxy {
     input: Sender<Vec<u8>>,
+    title: Arc<Mutex<Option<String>>>,
+    hook: Arc<Mutex<Option<EventHook>>>,
+}
+
+impl EventProxy {
+    fn emit(&self, event: TermEvent) {
+        if let Some(f) = lock(&self.hook).as_ref() {
+            f(event);
+        }
+    }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let reply = match event {
+            Event::Bell => return self.emit(TermEvent::Bell),
+            Event::Title(title) => {
+                *lock(&self.title) = Some(title.clone());
+                return self.emit(TermEvent::Title(title));
+            }
+            Event::ResetTitle => {
+                *lock(&self.title) = None;
+                return self.emit(TermEvent::ResetTitle);
+            }
             Event::PtyWrite(text) => text,
             Event::ColorRequest(index, format) => {
                 let c = screen::default_color(index);
@@ -156,8 +208,11 @@ pub struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
     input: Sender<Vec<u8>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
-    exit_code: Mutex<Option<i32>>,
+    pid: Option<i32>,
+    exit: Mutex<Option<Exit>>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
+    title: Arc<Mutex<Option<String>>>,
+    hook: Arc<Mutex<Option<EventHook>>>,
 }
 
 impl Session {
@@ -192,6 +247,7 @@ impl Session {
             .slave
             .spawn_command(builder)
             .with_context(|| format!("spawn {}", cmd.program))?;
+        let pid = child.process_id().map(|p| p as i32);
         // Close our copy of the slave so reads see EOF once the child side is gone.
         drop(pair.slave);
 
@@ -200,11 +256,15 @@ impl Session {
 
         let (input, input_rx) = mpsc::channel::<Vec<u8>>();
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
+        let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let hook: Arc<Mutex<Option<EventHook>>> = Arc::new(Mutex::new(None));
         let term = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &Dims::from(size),
             EventProxy {
                 input: input.clone(),
+                title: Arc::clone(&title),
+                hook: Arc::clone(&hook),
             },
         )));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
@@ -222,8 +282,11 @@ impl Session {
             master: Mutex::new(pair.master),
             input,
             child: Mutex::new(Some(child)),
-            exit_code: Mutex::new(None),
+            pid,
+            exit: Mutex::new(None),
             wakeup,
+            title,
+            hook,
         })
     }
 
@@ -256,17 +319,40 @@ impl Session {
         lock(&self.term).scroll_display(Scroll::Delta(lines));
     }
 
-    /// The child's exit code once it has exited.
-    pub fn exited(&self) -> Option<i32> {
-        let mut code = lock(&self.exit_code);
-        if code.is_none() {
+    /// How the child ended, once it has exited.
+    pub fn exited(&self) -> Option<Exit> {
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
             if let Some(child) = lock(&self.child).as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
-                    *code = Some(status.exit_code() as i32);
+                    *exit = Some(Exit {
+                        code: Some(status.exit_code() as i32),
+                    });
                 }
             }
         }
-        *code
+        *exit
+    }
+
+    /// The child's process id.
+    pub fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+
+    /// Process group currently in the PTY's foreground (`tcgetpgrp` on the master).
+    pub fn foreground_pgid(&self) -> Option<i32> {
+        lock(&self.master).process_group_leader()
+    }
+
+    /// Latest title set by the program (OSC 0/2); `None` until set or after a reset.
+    pub fn title(&self) -> Option<String> {
+        lock(&self.title).clone()
+    }
+
+    /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
+    /// must not block and must not call back into this session.
+    pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
+        *lock(&self.hook) = Some(f);
     }
 
     /// Called from the parser thread after each chunk of output, on a synchronized-update

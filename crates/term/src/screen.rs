@@ -6,23 +6,24 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use serde::{Deserialize, Serialize};
 
 /// Terminal grid size in character cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Size {
     pub cols: u16,
     pub rows: u16,
 }
 
 /// An sRGB colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 /// One character cell with resolved colours.
 ///
 /// `fg`/`bg` are reported as the program set them; `inverse`, `dim` and `hidden` are left for
 /// the renderer to apply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     pub ch: char,
     /// Combining / zero-width characters drawn on top of `ch` (e.g. NFD diacritics); usually empty.
@@ -44,7 +45,7 @@ pub struct Cell {
 }
 
 /// Snapshot of the visible viewport.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     pub size: Size,
     /// `size.rows * size.cols` cells, row-major.

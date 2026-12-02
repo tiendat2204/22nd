@@ -71,8 +71,8 @@ impl TerminalView {
         })
     }
 
-    /// Exit code of the child once it has ended.
-    pub fn exited(&self) -> Option<i32> {
+    /// How the child ended, once it has.
+    pub fn exited(&self) -> Option<twenty2nd_term::Exit> {
         self.session.exited()
     }
 

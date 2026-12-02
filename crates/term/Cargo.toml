@@ -11,3 +11,13 @@ name = "twenty2nd_term"
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
 anyhow = "1"
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", features = ["use-std"] }
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3.27"
+
+[lints]
+workspace = true

@@ -17,12 +17,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.terminal.ui(ui);
-        if let Some(code) = self.terminal.exited() {
+        if let Some(exit) = self.terminal.exited() {
             let rect = ui.max_rect();
             ui.painter_at(rect).text(
                 rect.left_bottom() + egui::vec2(12.0, -12.0),
                 egui::Align2::LEFT_BOTTOM,
-                exit_message(code),
+                exit_message(exit.code),
                 egui::FontId::monospace(14.0),
                 theme::DIM,
             );
@@ -38,8 +38,11 @@ fn shell_cwd(home: Option<std::ffi::OsString>) -> std::path::PathBuf {
     }
 }
 
-fn exit_message(code: i32) -> String {
-    format!("process exited (code {code})")
+fn exit_message(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("process exited (code {code})"),
+        None => "process exited".to_owned(),
+    }
 }
 
 fn main() -> eframe::Result {
@@ -68,8 +71,9 @@ mod tests {
 
     #[test]
     fn exit_message_includes_code() {
-        assert_eq!(exit_message(0), "process exited (code 0)");
-        assert_eq!(exit_message(130), "process exited (code 130)");
+        assert_eq!(exit_message(Some(0)), "process exited (code 0)");
+        assert_eq!(exit_message(Some(130)), "process exited (code 130)");
+        assert_eq!(exit_message(None), "process exited");
     }
 
     #[test]

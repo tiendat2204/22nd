@@ -144,7 +144,7 @@ fn exit_is_reported() {
         assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(s.exited(), Some(3));
+    assert_eq!(s.exited(), Some(twenty2nd_term::Exit { code: Some(3) }));
 }
 
 #[test]
