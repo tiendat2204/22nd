@@ -113,16 +113,38 @@ let iconA = icon { ctx in
     glyph(ctx, "d", x: ox + 6*sp, y: oy, cell: sp, dot: 9, on: DIM)
 }
 
-// 16/32 px: drawSmall lands in K2; until then the downscaled master is used.
+// 16/32 px: BG body + solid-cell "22" only, snapped to whole pixels (no shadow, hatch, frame, grid, "nd").
+func drawSmall(ctx: CGContext, px: Int) {
+    let cell = px / 16                       // 1 at 16, 2 at 32
+    let margin = CGFloat(cell)               // 1 px at 16, 2 px at 32
+    let bodyR = CGRect(x: margin, y: margin, width: CGFloat(px) - 2 * margin, height: CGFloat(px) - 2 * margin)
+    let radius = bodyR.width * 185 / 824
+    ctx.setFillColor(col(BG))
+    ctx.addPath(CGPath(roundedRect: bodyR, cornerWidth: radius, cornerHeight: radius, transform: nil)); ctx.fillPath()
+    let c = CGFloat(cell)
+    let w = 11 * c, h = 7 * c
+    let x0 = ((CGFloat(px) - w) / 2 / c).rounded(.down) * c
+    let y0 = ((CGFloat(px) - h) / 2 / c).rounded(.down) * c
+    glyph(ctx, "2", x: x0, y: y0, cell: c, dot: nil, on: FG)
+    glyph(ctx, "2", x: x0 + 6 * c, y: y0, cell: c, dot: nil, on: FG)
+}
+
 func scaled(_ img: CGImage, _ px: Int) -> CGImage {
     if px == Int(S) { return img }
     let c = makeCtx(px, px); c.interpolationQuality = .high
     c.draw(img, in: CGRect(x: 0, y: 0, width: px, height: px)); return c.makeImage()!
 }
+func small(_ px: Int) -> CGImage {
+    let c = makeCtx(px, px)
+    c.translateBy(x: 0, y: CGFloat(px)); c.scaleBy(x: 1, y: -1)
+    drawSmall(ctx: c, px: px)
+    return c.makeImage()!
+}
+
 try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
 let sizes: [(String, Int)] = [
     ("icon_16x16", 16), ("icon_16x16@2x", 32), ("icon_32x32", 32), ("icon_32x32@2x", 64),
     ("icon_128x128", 128), ("icon_128x128@2x", 256), ("icon_256x256", 256), ("icon_256x256@2x", 512),
     ("icon_512x512", 512), ("icon_512x512@2x", 1024),
 ]
-for (name, px) in sizes { save(scaled(iconA, px), "\(name).png") }
+for (name, px) in sizes { save(px <= 32 ? small(px) : scaled(iconA, px), "\(name).png") }
