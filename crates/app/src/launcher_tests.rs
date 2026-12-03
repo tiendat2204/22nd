@@ -298,7 +298,10 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     h.press(egui::Key::ArrowDown, modifiers_none());
     h.press(egui::Key::Enter, modifiers_none());
     let w = wait_writes(&mut h, 1);
-    assert_eq!(w.last().unwrap().1, b"claude\r");
+    assert_eq!(
+        w.last().unwrap().1,
+        b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+    );
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
     h.until(|v| v.agent_accounts.get(id).is_some());
@@ -309,11 +312,17 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     // ⌘⌥T and ⌘⌥C run the same without opening the launcher.
     cmd_alt_key(&mut h, egui::Key::C);
     let w = wait_writes(&mut h, 2);
-    assert_eq!(w.last().unwrap().1, b"codex\r");
+    assert_eq!(
+        w.last().unwrap().1,
+        b"TWENTY2ND_CODEX_ACCOUNT='system' codex\r"
+    );
     assert!(!open(&h));
     cmd_alt_key(&mut h, egui::Key::T);
     let w = wait_writes(&mut h, 3);
-    assert_eq!(w.last().unwrap().1, b"claude\r");
+    assert_eq!(
+        w.last().unwrap().1,
+        b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+    );
     // The system login is an explicit choice too.
     h.cmd(egui::Key::T, false);
     h.press(egui::Key::ArrowDown, modifiers_none());
@@ -322,7 +331,7 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     h.press(egui::Key::ArrowUp, modifiers_none());
     h.press(egui::Key::Enter, modifiers_none());
     let w = wait_writes(&mut h, 4);
-    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT=system claude\r");
+    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT='system' claude\r");
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
     h.until(|v| v.agent_accounts.get(id).is_some());

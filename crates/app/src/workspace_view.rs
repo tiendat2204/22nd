@@ -1853,27 +1853,33 @@ impl WorkspaceView {
             self.message = Some(format!("{} is not installed", tool.name()));
             return;
         }
-        let launched = match &account {
-            Some(sel) => sel.clone().into(),
-            None => self
-                .accounts
-                .selection_of(tool)
-                .map_or(crate::session_accounts::Launched::Unknown, Into::into),
-        };
+        // One Selection decides both what is typed and what is recorded: the picker may move
+        // before the shim runs, so the line always names the account explicitly.
+        let chosen = account.or_else(|| self.accounts.selection_of(tool));
         // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
         // quoted anyway.
-        if let Some(Selection::Account(id)) = &account {
+        if let Some(Selection::Account(id)) = &chosen {
             if AccountId::parse(id.as_str()).is_err() {
                 self.message = Some("invalid account id".to_owned());
                 return;
             }
         }
-        let line = match &account {
-            Some(Selection::Account(id)) => {
-                format!("{}='{}' {}\r", tool.override_env(), id, tool.name())
+        let (line, launched) = match &chosen {
+            Some(sel) => {
+                let name = match sel {
+                    Selection::Account(id) => id.as_str(),
+                    Selection::System => "system",
+                };
+                (
+                    format!("{}='{}' {}\r", tool.override_env(), name, tool.name()),
+                    sel.clone().into(),
+                )
             }
-            Some(Selection::System) => format!("{}=system {}\r", tool.override_env(), tool.name()),
-            None => format!("{}\r", tool.name()),
+            // Accounts not loaded yet: the shim reads the selection; the account is unknown.
+            None => (
+                format!("{}\r", tool.name()),
+                crate::session_accounts::Launched::Unknown,
+            ),
         };
         self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
     }

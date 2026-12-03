@@ -275,3 +275,26 @@ fn account_ids_are_quoted_in_the_launch_line() {
     let w = wait_writes(&mut h, 1);
     assert_eq!(w[0].1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
 }
+
+#[test]
+fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    // The picker is on `side`; launch with the current account.
+    h.view.launch_agent(Tool::Claude, None);
+    let w = wait_writes(&mut h, 1);
+    let line = w[0].1.clone();
+    assert_eq!(line, b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
+    let id = w[0].0;
+    // The owner moves the picker before the agent shows up.
+    h.view
+        .accounts
+        .act(AccountAction::Select(Tool::Claude, Selection::System));
+    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(Selection::System));
+    make_agent(&mut h, id);
+    h.until(|v| v.agent_accounts.get(id).is_some());
+    assert_eq!(
+        h.view.agent_accounts.get(id),
+        Some(&crate::session_accounts::Launched::Account(account("side")))
+    );
+    assert_eq!(wait_writes(&mut h, 1).len(), 1, "nothing was typed again");
+}
