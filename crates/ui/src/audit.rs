@@ -1,11 +1,15 @@
 //! Shape audit: the CI "square everything" check on headless `Context::run_ui` output.
 //!
 //! Flags rounded rects, shadows (blurred rects), painted circles and ellipses, outline boxes
-//! (stroked rects or closed paths with no fill) and dashed lines (six or more collinear,
-//! equal-length segments with equal gaps). Text glyphs are not shapes and always pass.
+//! (stroked rects or closed paths with no fill), framed fills (a filled rect or closed path
+//! with any stroke but the rule hairline: 1 hair in `COLOR_RULE`, kept for popups and menus) and
+//! dashed lines (six or more collinear, equal-length segments with equal gaps). Text glyphs are
+//! not shapes and always pass.
 
-use egui::epaint::{ClippedShape, CornerRadius, Shape};
-use egui::{Pos2, Rect};
+use egui::epaint::{ClippedShape, ColorMode, CornerRadius, Shape};
+use egui::{Color32, Pos2, Rect, Stroke};
+
+use crate::tokens::COLOR_RULE;
 
 /// A shape the portfolio design language forbids.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +18,8 @@ pub enum Violation {
     Shadow(Rect),
     Circle(Pos2),
     OutlineBox(Rect),
+    /// A filled rect or closed path with a frame stroke other than the rule hairline.
+    StrokedFill(Rect),
     Dashed,
 }
 
@@ -44,13 +50,26 @@ fn visit(shape: &Shape, found: &mut Vec<Violation>, segments: &mut Vec<[Pos2; 2]
             }
             if rect.stroke.width > 0.0 && rect.fill.a() == 0 {
                 found.push(Violation::OutlineBox(rect.rect));
+            } else if rect.fill.a() > 0 && !allowed_frame(rect.stroke) {
+                found.push(Violation::StrokedFill(rect.rect));
             }
         }
         Shape::Circle(circle) => found.push(Violation::Circle(circle.center)),
         Shape::Ellipse(ellipse) => found.push(Violation::Circle(ellipse.center)),
         Shape::Path(path) => {
-            if path.closed && path.stroke.width > 0.0 && path.fill.a() == 0 {
-                found.push(Violation::OutlineBox(Rect::from_points(&path.points)));
+            let bounds = || Rect::from_points(&path.points);
+            let width = path.stroke.width;
+            if path.closed && width > 0.0 && path.fill.a() == 0 {
+                found.push(Violation::OutlineBox(bounds()));
+            } else if path.closed && path.fill.a() > 0 && width > 0.0 {
+                // A gradient (UV) frame is never the rule hairline.
+                let color = match path.stroke.color {
+                    ColorMode::Solid(color) => color,
+                    ColorMode::UV(_) => Color32::RED,
+                };
+                if !allowed_frame(Stroke::new(width, color)) {
+                    found.push(Violation::StrokedFill(bounds()));
+                }
             }
         }
         Shape::LineSegment { points, stroke } if stroke.width > 0.0 && points[0] != points[1] => {
@@ -58,6 +77,13 @@ fn visit(shape: &Shape, found: &mut Vec<Violation>, segments: &mut Vec<[Pos2; 2]
         }
         _ => {}
     }
+}
+
+/// No frame, or the rule hairline: `COLOR_RULE`, at most 1.5 points (one hair up to 1.5x).
+fn allowed_frame(stroke: Stroke) -> bool {
+    stroke.width <= 0.0
+        || stroke.color.a() == 0
+        || (stroke.color == COLOR_RULE && stroke.width <= 1.5)
 }
 
 /// Fewest equal dashes with equal gaps that make a dashed line.
@@ -183,6 +209,54 @@ mod tests {
         let found = audit(&shapes);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|v| matches!(v, Violation::OutlineBox(_))));
+    }
+
+    #[test]
+    fn stroked_filled_rect_flagged() {
+        let red = Stroke::new(1.0, Color32::RED);
+        let thick_rule = Stroke::new(2.0, crate::tokens::COLOR_RULE);
+        let shapes = clipped([
+            Shape::Rect(RectShape::new(square(), 0, FG, red, StrokeKind::Inside)),
+            Shape::Rect(RectShape::new(
+                square(),
+                0,
+                FG,
+                thick_rule,
+                StrokeKind::Inside,
+            )),
+            Shape::convex_polygon(
+                vec![pos2(0.0, 0.0), pos2(9.0, 0.0), pos2(0.0, 9.0)],
+                FG,
+                red,
+            ),
+        ]);
+        let found = audit(&shapes);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|v| matches!(v, Violation::StrokedFill(_))));
+    }
+
+    #[test]
+    fn rule_hairline_on_filled_rect_passes() {
+        // R2 ruling: popups and menus keep a 1 px hairline in COLOR_RULE (also the badge inset).
+        let rule = Stroke::new(1.0, crate::tokens::COLOR_RULE);
+        let shapes = clipped([Shape::Rect(RectShape::new(
+            square(),
+            0,
+            FG,
+            rule,
+            StrokeKind::Inside,
+        ))]);
+        assert!(audit(&shapes).is_empty());
+        // At 1.5x a hairline is 2 physical pixels = 1.33 points.
+        let rule_15 = Stroke::new(2.0 / 1.5, crate::tokens::COLOR_RULE);
+        let shapes = clipped([Shape::Rect(RectShape::new(
+            square(),
+            0,
+            FG,
+            rule_15,
+            StrokeKind::Inside,
+        ))]);
+        assert!(audit(&shapes).is_empty());
     }
 
     #[test]
