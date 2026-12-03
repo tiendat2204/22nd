@@ -91,6 +91,25 @@ pub(super) fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
 
 /// A harness with Claude (accounts `work` and `side`, the picker on `system`) and Codex
 /// installed, in a temp home: no real `~/.claude`, `~/.codex` or app data is read.
+/// What the launcher types for `tool` with account `id`: `env` and the shim by absolute path.
+pub(super) fn line_for(h: &Harness, tool: Tool, id: &str) -> Vec<u8> {
+    let shim = h
+        .view
+        .accounts
+        .source()
+        .installed_home()
+        .expect("accounts installed")
+        .layout()
+        .shim(tool);
+    format!(
+        "/usr/bin/env {}='{}' '{}'\r",
+        tool.override_env(),
+        id,
+        shim.display()
+    )
+    .into_bytes()
+}
+
 pub(super) fn tools_harness_for_fix() -> (tempfile::TempDir, Harness) {
     tools_harness()
 }
@@ -272,7 +291,7 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     assert!(!open(&h));
     let w = wait_writes(&mut h, 1);
     h.settle();
-    assert_eq!(w.last().unwrap().1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+    assert_eq!(w.last().unwrap().1, line_for(&h, Tool::Claude, "work"));
     let id = w.last().unwrap().0;
     let wt = &h.view.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), before + 1);
@@ -300,7 +319,7 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     let w = wait_writes(&mut h, 1);
     assert_eq!(
         w.last().unwrap().1,
-        b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+        line_for(&h, Tool::Claude, "side")
     );
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
@@ -314,14 +333,14 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     let w = wait_writes(&mut h, 2);
     assert_eq!(
         w.last().unwrap().1,
-        b"/usr/bin/env TWENTY2ND_CODEX_ACCOUNT='system' codex\r"
+        line_for(&h, Tool::Codex, "system")
     );
     assert!(!open(&h));
     cmd_alt_key(&mut h, egui::Key::T);
     let w = wait_writes(&mut h, 3);
     assert_eq!(
         w.last().unwrap().1,
-        b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+        line_for(&h, Tool::Claude, "side")
     );
     // The system login is an explicit choice too.
     h.cmd(egui::Key::T, false);
@@ -331,7 +350,7 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     h.press(egui::Key::ArrowUp, modifiers_none());
     h.press(egui::Key::Enter, modifiers_none());
     let w = wait_writes(&mut h, 4);
-    assert_eq!(w.last().unwrap().1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='system' claude\r");
+    assert_eq!(w.last().unwrap().1, line_for(&h, Tool::Claude, "system"));
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
     h.until(|v| v.agent_accounts.get(id).is_some());

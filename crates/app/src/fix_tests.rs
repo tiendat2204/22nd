@@ -276,7 +276,7 @@ fn account_ids_are_quoted_in_the_launch_line() {
     h.view
         .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
     let w = wait_writes(&mut h, 1);
-    assert_eq!(w[0].1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+    assert_eq!(w[0].1, super::launcher_tests::line_for(&h, Tool::Claude, "work"));
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
     h.view.launch_agent(Tool::Claude, None);
     let w = wait_writes(&mut h, 1);
     let line = w[0].1.clone();
-    assert_eq!(line, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
+    assert_eq!(line, super::launcher_tests::line_for(&h, Tool::Claude, "side"));
     let id = w[0].0;
     // The owner moves the picker before the agent shows up.
     h.view
@@ -335,7 +335,7 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
 #[test]
 fn a_new_daemon_epoch_forgets_every_launch_record() {
     let mut h = Harness::new();
-    h.view.agent_accounts.adopt([5]);
+    h.view.agent_accounts.adopt([(5, None)]);
     h.view
         .agent_accounts
         .expect(6, Tool::Claude, crate::session_accounts::Launched::Account(account("old")));
@@ -453,4 +453,118 @@ fn close_tab_confirm_covers_a_pane_that_was_still_starting() {
             .all(|t| t.leaves().iter().all(|(_, s)| *s != first && *s != leaves[1].1))),
         "the tab is gone"
     );
+}
+
+#[test]
+fn agents_running_at_startup_count_in_the_warnings_before_the_first_poll() {
+    // Two Claude agents and a Codex one were running before this app started.
+    let h = Harness::unstarted(
+        memory_ws(),
+        None,
+        crate::accounts_panel::Startup::default(),
+        |_, backend| {
+            for (id, agent) in [
+                (11, AgentKind::Claude),
+                (12, AgentKind::Claude),
+                (13, AgentKind::Codex),
+            ] {
+                backend.add_session(twenty2nd_proto::SessionInfo {
+                    id,
+                    tag: "/r/app".into(),
+                    title: None,
+                    size: SPAWN_SIZE,
+                    exit: None,
+                    status: twenty2nd_proto::AgentStatus {
+                        agent: Some(agent),
+                        state: AgentState::Running,
+                        attention: false,
+                    },
+                });
+            }
+        },
+    );
+    // No frame has run, so no poll has: the first snapshot alone says which tool each is.
+    let unknown = h.view.agent_accounts.unknown_counts();
+    assert_eq!(unknown.get(&Tool::Claude), Some(&2));
+    assert_eq!(unknown.get(&Tool::Codex), Some(&1));
+    let mut v = crate::accounts_view::AccountsView::new();
+    v.set_agents(
+        h.view.agent_accounts.counts(),
+        h.view.agent_accounts.unknown_counts(),
+    );
+    let work = twenty2nd_accounts::Account {
+        id: account("work"),
+        tool: Tool::Claude,
+        label: "Work".into(),
+        created_unix: 0,
+    };
+    assert_eq!(v.agents_at_risk(&work), 2);
+}
+
+#[test]
+fn an_explicit_account_runs_the_shim_by_its_absolute_path() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    let w = wait_writes(&mut h, 1);
+    let line = String::from_utf8(w[0].1.clone()).unwrap();
+    let shim = h
+        .view
+        .accounts
+        .source()
+        .installed_home()
+        .unwrap()
+        .layout()
+        .shim(Tool::Claude);
+    assert!(shim.is_absolute() && shim.is_file());
+    assert_eq!(
+        line,
+        format!(
+            "/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' '{}'\r",
+            shim.display()
+        )
+    );
+}
+
+#[test]
+fn a_missing_shim_cancels_the_launch_and_records_nothing() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    let shim = h
+        .view
+        .accounts
+        .source()
+        .installed_home()
+        .unwrap()
+        .layout()
+        .shim(Tool::Claude);
+    std::fs::remove_file(&shim).unwrap();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let (tabs, spawns) = (
+        h.view.layout.worktrees[&sel].tabs().count(),
+        lock(&h.backend.specs).len(),
+    );
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    h.settle();
+    let message = h.view.message.clone().unwrap_or_default();
+    assert!(message.contains("shim is missing"), "{message}");
+    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), tabs, "no tab");
+    assert_eq!(lock(&h.backend.specs).len(), spawns, "no shell");
+    assert!(h.view.agent_accounts.counts().is_empty(), "nothing recorded");
+    assert!(h
+        .backend
+        .calls()
+        .iter()
+        .all(|c| !matches!(c, Call::Write(..))));
+}
+
+#[test]
+fn dividers_keep_every_group_a_usable_size() {
+    // 1000 pt wide: a drag to the far left stops at 140 pt, the far right at 860.
+    assert_eq!(min_extent_ratio(0.0, 1000.0, 140.0), 0.14);
+    assert_eq!(min_extent_ratio(1.0, 1000.0, 140.0), 0.86);
+    assert_eq!(min_extent_ratio(0.5, 1000.0, 140.0), 0.5);
+    // Too small to hold two: no extra limit.
+    assert_eq!(min_extent_ratio(0.05, 200.0, 140.0), 0.05);
+    const { assert!(MIN_GROUP_W >= 140.0) };
 }

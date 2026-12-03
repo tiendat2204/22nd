@@ -434,9 +434,28 @@ pub fn show(
     };
     // Close Group and the splits stay reachable on a narrow bar: icon plates without their
     // hints, then one `…` menu.
-    let (mode, tools_w) =
-        tools_mode(rect.width(), new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0));
-    let plan = Plan::new(rect, &natural, tools_w, opts);
+    let overflow_w = 2.0 * 10.0 + PLATE_ICON_ONLY + 4.0;
+    // When `+` and `…` together would leave less than one tab's minimum width, `+` moves into
+    // the `…` menu: the bar then holds `…` and as much of the active tab as fits.
+    let merge_new =
+        opts.new_tab_plate && !tools.is_empty() && rect.width() - new_w - overflow_w < MIN_TAB_W;
+    let (mode, tools_w) = if merge_new {
+        tools.insert(
+            0,
+            (
+                Action::NewTab,
+                "⌘T",
+                "New tab or launcher (⌘T)",
+                TabAction::New,
+            ),
+        );
+        (ToolsMode::Overflow, overflow_w)
+    } else {
+        tools_mode(rect.width(), new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0))
+    };
+    let mut plan_opts = *opts;
+    plan_opts.new_tab_plate = opts.new_tab_plate && !merge_new;
+    let plan = Plan::new(rect, &natural, tools_w, &plan_opts);
 
     // Scroll state: the offset, and what was active when it last followed the active tab.
     let state_id = opts.scroll_id();
@@ -689,7 +708,7 @@ mod tests {
 
     #[test]
     fn narrow_bars_keep_close_group_and_the_splits_at_120_190_and_250() {
-        for width in [120.0, 190.0, 250.0] {
+        for width in [60.0, 86.0, 120.0, 190.0, 250.0] {
             reaches_group_actions(width);
         }
     }
@@ -737,11 +756,25 @@ mod tests {
                 .map(|(_, p)| *p + vec2(6.0, 6.0))
                 .unwrap_or_else(|| panic!("menu has no {what:?}: {items:?}"))
         };
-        for (what, want) in [
+        let mut wanted = vec![
             ("Close group", TabAction::CloseGroup),
             ("Split group right", TabAction::SplitRight),
             ("Split group down", TabAction::SplitDown),
-        ] {
+        ];
+        // `+` joins the menu when the two plates would leave under a tab's minimum width.
+        let merged =
+            width - (PLATE_ICON_ONLY + 2.0 * CELL_PAD) - (2.0 * 10.0 + PLATE_ICON_ONLY + 4.0)
+                < MIN_TAB_W;
+        if merged {
+            wanted.insert(0, ("New tab or launcher", TabAction::New));
+        }
+        // The active tab keeps some visible, clickable width either way.
+        let seen = visible_tabs(&ctx, &opts);
+        assert!(
+            seen.first().is_some_and(|(_, r)| r.width() > 8.0),
+            "no tab reachable at {width}: {seen:?}"
+        );
+        for (what, want) in wanted {
             let at = find(what);
             let mut got = None;
             frame(vec![egui::Event::PointerMoved(at)]);
