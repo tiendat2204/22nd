@@ -1,18 +1,21 @@
 //! The app window: sidebar, tab bar, split panes, agent info panel and status line.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense, Stroke};
+use twenty2nd_accounts::{AccountId, AccountsHome, Tool};
 use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
 };
 use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{CommandSpec, Size};
+use twenty2nd_term::Size;
 
+use crate::accounts_panel::{self, AccountsPanel};
 use crate::dialogs;
 use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
@@ -59,11 +62,60 @@ struct PendingSpawn {
     epoch: Option<u64>,
     /// The pane was closed before the shell came up: stop the shell when it does.
     cancelled: bool,
-    job: JobHandle<anyhow::Result<SessionId>>,
+    job: JobHandle<anyhow::Result<Spawned>>,
+}
+
+/// A started session, and what to type into it once its shell has printed something.
+pub struct Spawned {
+    pub id: SessionId,
+    pub type_when_ready: Option<Vec<u8>>,
+}
+
+/// Input waiting for a new shell's first output (its prompt), so it is neither echoed
+/// before the prompt nor swallowed by the rc files.
+struct PendingTyping {
+    id: SessionId,
+    bytes: Vec<u8>,
+    /// Type anyway after this (a prompt that prints nothing we can see).
+    deadline: Instant,
+}
+
+/// How long a login command waits for the new shell's prompt before it is typed anyway.
+const TYPE_WAIT: Duration = Duration::from_secs(3);
+
+/// The shell has printed something (the screen is not blank any more).
+fn has_output(screen: &twenty2nd_term::Screen) -> bool {
+    screen.cells.iter().any(|c| c.ch != ' ')
 }
 
 /// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
 type StopJob = JobHandle<Result<Vec<SessionId>, String>>;
+
+/// Open a login shell in `cwd` (shim env included) for logging an account in, and return it
+/// with the line to type into it once its prompt shows, so the owner sees exactly what runs:
+/// `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login` or
+/// `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip): run
+/// it on a job thread. The caller shows the session as a new, focused tab.
+pub fn login_in_new_tab(
+    backend: &dyn Backend,
+    accounts: &AccountsHome,
+    user_path: Option<&OsStr>,
+    tool: Tool,
+    account: &AccountId,
+    cwd: &Path,
+    tag: &str,
+) -> anyhow::Result<Spawned> {
+    let spec = SpawnSpec {
+        command: crate::wiring::shell_spec(cwd, Some(accounts), user_path),
+        tag: tag.to_owned(),
+    };
+    let id = backend.spawn(spec, SPAWN_SIZE)?;
+    let line = format!("{}\r", accounts.login_command(tool, account));
+    Ok(Spawned {
+        id,
+        type_when_ready: Some(line.into_bytes()),
+    })
+}
 
 /// Repos, worktrees and their status as last read from the `Workspace`.
 #[derive(Debug, Clone, Default)]
@@ -278,6 +330,11 @@ pub struct WorkspaceView {
     /// Shells being started; their panes show a placeholder id.
     pending_spawns: Vec<PendingSpawn>,
     next_placeholder: SessionId,
+    /// Login commands waiting for their shell's prompt.
+    typing: Vec<PendingTyping>,
+    type_wait: Duration,
+    /// Claude/Codex accounts: the shell env every spawn gets, and the picker.
+    accounts: AccountsPanel,
 }
 
 impl WorkspaceView {
@@ -327,6 +384,9 @@ impl WorkspaceView {
             banner: None,
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
+            typing: Vec::new(),
+            type_wait: TYPE_WAIT,
+            accounts: AccountsPanel::disabled(),
         };
         view.start_refresh();
         view
@@ -340,6 +400,11 @@ impl WorkspaceView {
 
     pub fn set_banner(&mut self, banner: Option<String>) {
         self.banner = banner;
+    }
+
+    /// Accounts for this run (default: none, shells are plain login shells).
+    pub fn set_accounts(&mut self, accounts: AccountsPanel) {
+        self.accounts = accounts;
     }
 
     /// Learn the current epoch; on a change, every session id the view holds is dead.
@@ -371,6 +436,7 @@ impl WorkspaceView {
         // Shells still starting may land in either lineage; the next poll adopts any that
         // exists in the new one as an orphan tab.
         self.pending_spawns.clear();
+        self.typing.clear();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
         self.mark_changed();
@@ -405,18 +471,24 @@ impl WorkspaceView {
         let ctx = ui.ctx().clone();
         self.check_epoch(&ctx);
         self.poll_spawns();
+        self.poll_typing(&ctx);
         self.poll_jobs();
+        self.poll_accounts();
         let focus_gained = ui.input(|i| {
             i.events
                 .iter()
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         });
+        if focus_gained {
+            self.accounts.on_focus_gained();
+        }
         if self.refreshing.is_none() && refresh_due(self.last_refresh, now, focus_gained) {
             self.start_refresh();
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
-        if self.snapshot.loaded && !self.started && !self.epoch_pending {
+        // The first shell waits for the account shims (a quick install), so it gets them too.
+        if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
             self.initial_selection();
         }
@@ -429,7 +501,7 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && !self.accounts.has_dialog() {
             for command in take_commands(ui) {
                 if !self.epoch_pending {
                     self.run(command);
@@ -449,11 +521,18 @@ impl WorkspaceView {
         );
         let model = self.sidebar_model();
         self.reveal_selected = false;
-        for action in sidebar::show(ui, side, &model) {
+        let accounts_h = self.accounts.height();
+        for action in sidebar::show(ui, side, &model, accounts_h) {
             if !self.epoch_pending {
                 self.sidebar_action(action);
             }
         }
+        let accounts_rect = Rect::from_min_max(
+            egui::pos2(side.min.x + sidebar::PAD, side.max.y - accounts_h),
+            egui::pos2(side.max.x - 1.0 - sidebar::PAD, side.max.y),
+        );
+        self.accounts
+            .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let bar = Rect::from_min_size(main.min, egui::vec2(main.width(), tabs::HEIGHT));
         let panes = Rect::from_min_max(egui::pos2(main.min.x, bar.max.y), main.max);
         self.panes_area = panes;
@@ -499,6 +578,50 @@ impl WorkspaceView {
                 }
                 self.start_refresh();
             }
+        }
+    }
+
+    fn poll_accounts(&mut self) {
+        self.accounts.poll();
+        if let Some(m) = self.accounts.take_messages().pop() {
+            self.message = Some(m);
+        }
+        for (tool, id) in self.accounts.take_logins() {
+            self.login_tab(tool, id);
+        }
+    }
+
+    /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
+    /// account's login command.
+    fn login_tab(&mut self, tool: Tool, id: AccountId) {
+        if self.epoch_pending {
+            self.message = Some("waiting for the daemon".to_owned());
+            return;
+        }
+        if self.accounts.source().installed_home().is_none() {
+            self.message = Some(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
+            return;
+        }
+        let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
+            self.message = Some("no folder to open the login tab in".to_owned());
+            return;
+        };
+        let source = self.accounts.source().clone();
+        let tag = tag_of(&cwd);
+        let dir = cwd.clone();
+        let placeholder = self.spawn_session(move |backend| {
+            let home = source
+                .installed_home()
+                .ok_or_else(|| anyhow::anyhow!(accounts_panel::UNAVAILABLE))?;
+            login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
+        });
+        let pane = self.layout.alloc_pane();
+        let wt = self.layout.worktrees.entry(cwd.clone()).or_default();
+        wt.tabs.push(Tab::new(pane, placeholder));
+        wt.active = wt.tabs.len() - 1;
+        self.mark_changed();
+        if self.layout.selected.as_deref() != Some(cwd.as_path()) {
+            self.select(&cwd);
         }
     }
 
@@ -640,20 +763,32 @@ impl WorkspaceView {
             self.message = Some("waiting for the daemon".to_owned());
             return None;
         }
-        let mut command = CommandSpec::login_shell();
-        command.cwd = Some(wt.to_owned());
-        let spec = SpawnSpec {
-            command,
-            tag: tag_of(wt),
-        };
-        // Spawn is a request/response with the daemon: run it off the UI thread and show a
-        // placeholder pane until the id arrives (`poll_spawns`).
+        let source = self.accounts.source().clone();
+        let cwd = wt.to_owned();
+        let tag = tag_of(wt);
+        Some(self.spawn_session(move |backend| {
+            let spec = SpawnSpec {
+                command: source.spec(&cwd),
+                tag,
+            };
+            Ok(Spawned {
+                id: backend.spawn(spec, SPAWN_SIZE)?,
+                type_when_ready: None,
+            })
+        }))
+    }
+
+    /// Run `start` (a spawn, maybe followed by writes) on `session_jobs` and return the
+    /// placeholder id its pane shows until the real id arrives (`poll_spawns`). Spawn is a
+    /// request/response with the daemon, so it never runs on the UI thread.
+    fn spawn_session(
+        &mut self,
+        start: impl FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send + 'static,
+    ) -> SessionId {
         let placeholder = self.next_placeholder;
         self.next_placeholder -= 1;
         let backend = Arc::clone(&self.backend);
-        let job = self
-            .session_jobs
-            .spawn(move || backend.spawn(spec, SPAWN_SIZE));
+        let job = self.session_jobs.spawn(move || start(&*backend));
         self.pending_spawns.push(PendingSpawn {
             placeholder,
             epoch: self.epoch,
@@ -661,7 +796,7 @@ impl WorkspaceView {
             job,
         });
         self.sessions_gen += 1;
-        Some(placeholder)
+        placeholder
     }
 
     /// Swap placeholders for the ids of shells that have started.
@@ -679,7 +814,10 @@ impl WorkspaceView {
             self.infos_at = None;
             let stale = epoch != self.epoch || self.epoch_pending;
             match result {
-                Ok(id) if !cancelled && !stale => {
+                Ok(Spawned {
+                    id,
+                    type_when_ready,
+                }) if !cancelled && !stale => {
                     let shown = self
                         .layout
                         .worktrees
@@ -689,12 +827,19 @@ impl WorkspaceView {
                     if shown {
                         self.attach(id);
                         self.mark_changed();
+                        if let Some(bytes) = type_when_ready {
+                            self.typing.push(PendingTyping {
+                                id,
+                                bytes,
+                                deadline: Instant::now() + self.type_wait,
+                            });
+                        }
                     } else if let Err(e) = self.backend.kill(id) {
                         self.message = Some(format!("could not stop session {id}: {e:#}"));
                     }
                 }
                 // The pane was closed meanwhile: the shell is not wanted.
-                Ok(id) if cancelled && !stale => {
+                Ok(Spawned { id, .. }) if cancelled && !stale => {
                     let _ = self.backend.kill(id);
                 }
                 // Another epoch now: the id may not be ours; the poll adopts it if it is.
@@ -704,6 +849,33 @@ impl WorkspaceView {
                     self.forget_pane(placeholder);
                 }
             }
+        }
+    }
+
+    /// Type waiting login commands once their shell shows its prompt (or after `type_wait`).
+    /// `screen` reads the local mirror and `write` is send-only, so this never blocks a frame.
+    fn poll_typing(&mut self, ctx: &egui::Context) {
+        if self.typing.is_empty() || self.epoch_pending {
+            return;
+        }
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        self.typing.retain(|t| {
+            let shown = self.backend.screen(t.id).is_some_and(|s| has_output(&s));
+            if shown || now >= t.deadline {
+                ready.push((t.id, t.bytes.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (id, bytes) in ready {
+            if let Err(e) = self.backend.write(id, &bytes) {
+                self.message = Some(format!("could not type the login command: {e:#}"));
+            }
+        }
+        if !self.typing.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -786,6 +958,7 @@ impl WorkspaceView {
             self.message = Some(format!("could not stop session {id}: {e:#}"));
         }
         self.sessions_gen += 1;
+        self.typing.retain(|t| t.id != id);
         self.attached.remove(&id);
         self.views.remove(&id);
         self.infos.remove(&id);
@@ -1178,7 +1351,8 @@ impl WorkspaceView {
                 .views
                 .entry(session)
                 .or_insert_with(|| TerminalView::new(backend, session));
-            let resp = view.ui(ui, term_rect, focused && self.dialog.is_none());
+            let keyboard = self.dialog.is_none() && !self.accounts.has_dialog();
+            let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started()) {
                 focus_to = Some(pane);
             }
@@ -1490,9 +1664,12 @@ impl WorkspaceView {
             right("│ ".into(), FAINT, &painter);
             right(draw::ellipsize(msg, 60), YELLOW, &painter);
         }
-        if let Some(banner) = &self.banner {
+        for banner in [self.banner.as_deref(), self.accounts.banner()]
+            .into_iter()
+            .flatten()
+        {
             right("│ ".into(), FAINT, &painter);
-            right(banner.clone(), YELLOW, &painter);
+            right(draw::ellipsize(banner, 60), YELLOW, &painter);
         }
     }
 }
@@ -2143,7 +2320,10 @@ mod tests {
     use super::*;
     use twenty2nd_client::MemoryWorkspace;
 
+    use crate::accounts_view::AccountAction;
     use crate::fake_backend::{lock, Call, FakeBackend};
+    use std::ffi::OsStr;
+    use twenty2nd_accounts::{AccountId, AccountsHome, SharedDirs, Tool};
 
     struct Harness {
         ctx: egui::Context,
@@ -2199,6 +2379,20 @@ mod tests {
         }
 
         fn with_shared(ws: Arc<MemoryWorkspace>) -> Harness {
+            Harness::with_accounts(ws, None)
+        }
+
+        /// `accounts`: a home in a temp root (fake `$HOME`); its login `PATH` is a temp dir
+        /// with no `claude`/`codex` in it, so nothing real ever runs.
+        fn with_accounts(ws: Arc<MemoryWorkspace>, accounts: Option<Arc<AccountsHome>>) -> Harness {
+            Harness::with_startup(ws, accounts, crate::accounts_panel::Startup::default())
+        }
+
+        fn with_startup(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+        ) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
@@ -2207,6 +2401,15 @@ mod tests {
             let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
+            if let Some(home) = accounts {
+                // Shells print a prompt at once, so login commands are typed right away.
+                *lock(&backend.prompt_on_spawn) = true;
+                let empty_bin = dir.path().join("empty-bin");
+                std::fs::create_dir_all(&empty_bin).unwrap();
+                let probe: crate::accounts_panel::PathProbe =
+                    Arc::new(move || Some(empty_bin.clone().into_os_string()));
+                view.set_accounts(AccountsPanel::start_with(&ctx, home, probe, startup));
+            }
             let mut h = Harness {
                 ctx,
                 backend,
@@ -2765,5 +2968,284 @@ mod tests {
         assert_eq!(dirty, 3);
         let child = &s.repos[0].worktrees[1].worktree.path;
         assert!(s.find(child).is_some());
+    }
+
+    fn temp_accounts() -> (tempfile::TempDir, Arc<AccountsHome>) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = Arc::new(AccountsHome::new(
+            dir.path().join("root"),
+            SharedDirs::from_home(&dir.path().join("home")),
+        ));
+        (dir, home)
+    }
+
+    fn two_worktrees() -> Arc<MemoryWorkspace> {
+        Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+        )]))
+    }
+
+    fn env_of<'a>(spec: &'a SpawnSpec, key: &str) -> Option<&'a str> {
+        spec.command
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn spawned_shells_carry_the_shim_env() {
+        let (dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        // The first shell (opened at start) and a later one.
+        h.view.run(Command::NewTab);
+        h.settle();
+        let specs = lock(&h.backend.specs).clone();
+        assert_eq!(specs.len(), 2);
+        let root = dir.path().join("root");
+        for spec in &specs {
+            assert_eq!(
+                env_of(spec, "ZDOTDIR"),
+                Some(root.join("shell/zsh").to_str().unwrap())
+            );
+            let path = env_of(spec, "PATH").unwrap();
+            assert!(
+                path.starts_with(&format!("{}:", root.join("bin").display())),
+                "{path}"
+            );
+            assert!(spec
+                .command
+                .env_remove
+                .iter()
+                .any(|v| v == "CLAUDE_CONFIG_DIR"));
+        }
+    }
+
+    fn account(id: &str) -> AccountId {
+        AccountId::parse(id).unwrap()
+    }
+
+    /// Frames until the backend saw `n` writes (≤ 2 s).
+    fn wait_writes(h: &mut Harness, n: usize) -> Vec<(SessionId, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            h.frame(vec![]);
+            let writes: Vec<_> = h
+                .backend
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Write(id, b) => Some((id, b)),
+                    _ => None,
+                })
+                .collect();
+            if writes.len() >= n || Instant::now() > deadline {
+                return writes;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn login_flow_spawns_shell_and_types_command() {
+        let (dir, home) = temp_accounts();
+        let backend = FakeBackend::default();
+        let cwd = Path::new("/r/app-x");
+        let spawned = login_in_new_tab(
+            &backend,
+            &home,
+            Some(OsStr::new("/usr/bin:/bin")),
+            Tool::Claude,
+            &account("work"),
+            cwd,
+            &tag_of(cwd),
+        )
+        .unwrap();
+        let spec = lock(&backend.specs)[0].clone();
+        assert_eq!(spec.tag, tag_of(cwd));
+        assert_eq!(spec.command.cwd.as_deref(), Some(cwd));
+        assert_eq!(
+            env_of(&spec, "ZDOTDIR"),
+            Some(dir.path().join("root/shell/zsh").to_str().unwrap())
+        );
+        assert_eq!(spawned.id, 1);
+        assert_eq!(
+            spawned.type_when_ready.as_deref(),
+            Some(&b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r"[..])
+        );
+        // Typed by the view once the prompt shows, never straight after the spawn.
+        assert!(!backend.calls().iter().any(|c| matches!(c, Call::Write(..))));
+        let codex = login_in_new_tab(
+            &backend,
+            &home,
+            None,
+            Tool::Codex,
+            &account("side"),
+            cwd,
+            &tag_of(cwd),
+        )
+        .unwrap();
+        assert_eq!(
+            codex.type_when_ready.as_deref(),
+            Some(&b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r"[..])
+        );
+    }
+
+    #[test]
+    fn log_in_opens_a_focused_tab_in_the_selected_worktree() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        let sel = h.view.layout.selected.clone().unwrap();
+        let before = h.view.layout.worktrees[&sel].tabs.len();
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Claude, account("work")));
+        let writes = wait_writes(&mut h, 1);
+        h.settle();
+        let wt = &h.view.layout.worktrees[&sel];
+        assert_eq!(wt.tabs.len(), before + 1);
+        assert_eq!(wt.active, before);
+        let (id, bytes) = writes.last().unwrap().clone();
+        assert_eq!(bytes, b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r");
+        assert_eq!(wt.tabs[before].focused_session(), Some(id));
+        assert_eq!(lock(&h.backend.specs).last().unwrap().tag, tag_of(&sel));
+    }
+
+    #[test]
+    fn login_without_worktree_uses_home() {
+        let (dir, home) = temp_accounts();
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let mut h = Harness::with_accounts(Arc::new(MemoryWorkspace::new(vec![])), Some(home));
+        h.view.home = Some(fake_home.clone());
+        assert_eq!(h.view.layout.selected, None);
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Codex, account("side")));
+        let writes = wait_writes(&mut h, 1);
+        h.settle();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r");
+        let spec = lock(&h.backend.specs).last().unwrap().clone();
+        assert_eq!(spec.tag, tag_of(&fake_home));
+        assert_eq!(spec.command.cwd.as_deref(), Some(fake_home.as_path()));
+        assert_eq!(h.view.layout.selected.as_deref(), Some(fake_home.as_path()));
+        assert_eq!(h.view.layout.worktrees[&fake_home].tabs.len(), 1);
+    }
+
+    #[test]
+    fn clicking_log_in_in_the_sidebar_types_the_login_command() {
+        let (_dir, home) = temp_accounts();
+        home.install().unwrap();
+        home.add(Tool::Claude, "Work", 0).unwrap();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h
+            .view
+            .accounts
+            .states()
+            .iter()
+            .all(|s| s.accounts.is_empty())
+            && Instant::now() < deadline
+        {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.view.accounts.toggle(Tool::Claude);
+        let mut found = false;
+        for y in (500..800).rev().step_by(4) {
+            h.click(egui::pos2(36.0, y as f32));
+            if !h.view.accounts.is_open(Tool::Claude) {
+                h.view.accounts.toggle(Tool::Claude);
+            }
+            if h.backend.calls().iter().any(|c| {
+                matches!(c, Call::Write(_, b)
+                if b == b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r")
+            }) {
+                found = true;
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < deadline {
+                h.frame(vec![]);
+            }
+        }
+        assert!(found, "no click on the picker logged in");
+    }
+
+    #[test]
+    fn a_panicked_accounts_install_still_opens_a_plain_shell() {
+        let (_dir, home) = temp_accounts();
+        let startup = crate::accounts_panel::Startup {
+            install: |_| panic!("install blew up"),
+            sync: AccountsHome::sync_all,
+        };
+        let h = Harness::with_startup(two_worktrees(), Some(home), startup);
+        let specs = lock(&h.backend.specs).clone();
+        assert_eq!(specs.len(), 1, "no shell opened");
+        assert_eq!(env_of(&specs[0], "ZDOTDIR"), None);
+        assert!(h
+            .view
+            .accounts
+            .banner()
+            .is_some_and(|b| b.starts_with("accounts unavailable")));
+    }
+
+    fn login_writes(h: &Harness) -> Vec<(SessionId, Vec<u8>)> {
+        h.backend
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Write(id, b) => Some((id, b)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn login_command_waits_for_the_prompt() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        *lock(&h.backend.prompt_on_spawn) = false;
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Claude, account("work")));
+        h.frame(vec![]);
+        h.settle();
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+        assert!(login_writes(&h).is_empty(), "typed before the prompt");
+        let id = *h.view.typing.first().map(|t| &t.id).unwrap();
+        h.backend.show_text(id, "~ % ");
+        h.frame(vec![]);
+        assert_eq!(
+            login_writes(&h),
+            vec![(
+                id,
+                b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r".to_vec()
+            )]
+        );
+        assert!(h.view.typing.is_empty());
+    }
+
+    #[test]
+    fn login_command_is_typed_anyway_after_the_wait() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        *lock(&h.backend.prompt_on_spawn) = false;
+        h.view.type_wait = Duration::from_millis(100);
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Codex, account("side")));
+        let writes = wait_writes(&mut h, 1);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r");
     }
 }

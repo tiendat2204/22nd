@@ -49,10 +49,29 @@ impl Jobs {
     }
 }
 
+/// State of a job, from [`JobHandle::poll`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum JobPoll<T> {
+    Pending,
+    Ready(T),
+    /// The job ended without a result (it panicked, or the worker is gone): it never will.
+    Gone,
+}
+
 impl<T> JobHandle<T> {
     /// The result once the job has finished; `None` while it runs (or if it panicked).
     pub fn try_take(&mut self) -> Option<T> {
         self.rx.try_recv().ok()
+    }
+
+    /// Like [`JobHandle::try_take`], but tells a job that will never answer from one that
+    /// is still running.
+    pub fn poll(&mut self) -> JobPoll<T> {
+        match self.rx.try_recv() {
+            Ok(v) => JobPoll::Ready(v),
+            Err(mpsc::TryRecvError::Empty) => JobPoll::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => JobPoll::Gone,
+        }
     }
 }
 
@@ -93,6 +112,27 @@ mod tests {
             }
         }
         assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn a_panicked_job_reports_gone() {
+        let jobs = Jobs::new(egui::Context::default());
+        let mut h = jobs.spawn(|| -> u32 { panic!("boom") });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut last = JobPoll::Pending;
+        while last == JobPoll::Pending && Instant::now() < deadline {
+            last = h.poll();
+            std::thread::yield_now();
+        }
+        assert_eq!(last, JobPoll::Gone);
+        // The worker survives the panic.
+        let mut ok = jobs.spawn(|| 7);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got = JobPoll::Pending;
+        while got == JobPoll::Pending && Instant::now() < deadline {
+            got = ok.poll();
+        }
+        assert_eq!(got, JobPoll::Ready(7));
     }
 
     #[test]

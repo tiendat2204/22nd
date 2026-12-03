@@ -11,7 +11,8 @@ use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, RULE2, SEL, SURFACE, YEL
 
 /// Sidebar width in points.
 pub const WIDTH: f32 = 300.0;
-const PAD: f32 = 14.0;
+/// Horizontal padding inside the sidebar.
+pub const PAD: f32 = 14.0;
 const INDENT: f32 = 26.0;
 const HEAD_H: f32 = 70.0;
 const COLS_H: f32 = 24.0;
@@ -158,8 +159,14 @@ pub fn two_digits(n: usize) -> String {
     format!("{n:02}")
 }
 
-/// Draw the sidebar into `rect` and report clicks.
-pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarAction> {
+/// Draw the sidebar into `rect` and report clicks. The bottom `bottom_h` points are left
+/// to the caller (the accounts section).
+pub fn show(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    model: &SidebarModel,
+    bottom_h: f32,
+) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
@@ -229,7 +236,8 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
     draw::bottom_rule(&painter, cols, HAIRLINE);
 
     let foot_h = FOOT_ROW_H * 4.0;
-    let list_bottom = inner.max.y - foot_h;
+    let foot_bottom = inner.max.y - bottom_h;
+    let list_bottom = foot_bottom - foot_h;
     let list_rect = Rect::from_min_max(
         egui::pos2(inner.min.x, cols.max.y),
         egui::pos2(inner.max.x, list_bottom),
@@ -262,7 +270,10 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
     }
 
     // Footer summary table.
-    let foot = Rect::from_min_max(egui::pos2(inner.min.x, list_bottom), inner.max);
+    let foot = Rect::from_min_max(
+        egui::pos2(inner.min.x, list_bottom),
+        egui::pos2(inner.max.x, foot_bottom),
+    );
     painter.rect_filled(foot, 0.0, BG);
     painter.hline(foot.x_range(), foot.min.y + 0.5, Stroke::new(1.0, HAIRLINE));
     let rows: [(&str, usize, Color32); 4] = [

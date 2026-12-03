@@ -1,4 +1,4 @@
-#[allow(dead_code, reason = "wired in M3 Task I2")]
+mod accounts_panel;
 mod accounts_view;
 mod daemon_link;
 mod dialogs;
@@ -76,6 +76,13 @@ fn main() -> eframe::Result {
             let mut view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
             view.set_epoch_source(epoch);
             view.set_banner(banner);
+            if let Some(home) = wiring::accounts(&paths) {
+                view.set_accounts(accounts_panel::AccountsPanel::start(
+                    &cc.egui_ctx,
+                    home,
+                    accounts_panel::login_path_probe(),
+                ));
+            }
             Ok(Box::new(App { view }))
         }),
     )

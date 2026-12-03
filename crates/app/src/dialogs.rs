@@ -197,7 +197,7 @@ mod tests {
         BranchSource, MemoryWorkspace, Repo, RepoKind, Worktree, WorktreeStatus,
     };
     use twenty2nd_proto::{AgentKind, AgentState, SpawnSpec};
-    use twenty2nd_term::{CommandSpec, Size};
+    use twenty2nd_term::Size;
 
     fn preview(branch: Option<&str>, dirty: u32, unpushed: u32) -> DeletePreview {
         DeletePreview {
@@ -295,7 +295,7 @@ mod tests {
 
     fn spec(tag: &str) -> SpawnSpec {
         SpawnSpec {
-            command: CommandSpec::login_shell(),
+            command: crate::wiring::shell_spec(Path::new(tag), None, None),
             tag: tag.into(),
         }
     }
