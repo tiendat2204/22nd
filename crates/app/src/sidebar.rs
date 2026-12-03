@@ -18,8 +18,7 @@ const COLS_H: f32 = 24.0;
 const REPO_H: f32 = 28.0;
 const ROW_H: f32 = 24.0;
 const FOOT_ROW_H: f32 = 24.0;
-/// Width of the Δ and AGENT columns.
-const DELTA_W: f32 = 44.0;
+/// Width of the AGENT column (Δ is right-aligned against it).
 const AGENT_W: f32 = 58.0;
 
 /// Short git status: `~dirty ↑ahead ↓behind`, each part only when non-zero; clean → `""`.
@@ -96,6 +95,8 @@ pub struct SidebarModel {
     pub other: Vec<WorktreeRow>,
     /// Common parent of the repos, `~`-shortened.
     pub root_label: Option<String>,
+    /// Scroll the selected row into view (selection moved by keyboard).
+    pub reveal_selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -229,88 +230,32 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
 
     let foot_h = FOOT_ROW_H * 4.0;
     let list_bottom = inner.max.y - foot_h;
-    let list_painter = painter.with_clip_rect(Rect::from_min_max(
+    let list_rect = Rect::from_min_max(
         egui::pos2(inner.min.x, cols.max.y),
         egui::pos2(inner.max.x, list_bottom),
-    ));
-    let mut y = cols.max.y;
-    for repo in &model.repos {
-        let row = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), REPO_H);
-        y += REPO_H;
-        repo_row(ui, &list_painter, row, repo, &mut actions);
-        if !repo.collapsed {
-            if let Some(err) = &repo.error {
-                let r = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), ROW_H);
-                y += ROW_H;
-                list_painter.text(
-                    egui::pos2(r.min.x + INDENT, r.center().y),
-                    Align2::LEFT_CENTER,
-                    draw::ellipsize(err, 34),
-                    mono(11.0),
-                    YELLOW,
-                );
-                draw::bottom_rule(&list_painter, r, RULE2);
-            }
-            for wt in &repo.worktrees {
-                let r = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), ROW_H);
-                y += ROW_H;
-                worktree_row(ui, &list_painter, r, wt, Some(repo), &mut actions);
-            }
-        }
-        list_painter.hline(inner.x_range(), y - 0.5, Stroke::new(1.0, HAIRLINE));
-    }
-    if !model.other.is_empty() {
-        let row = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), REPO_H);
-        y += REPO_H;
-        list_painter.text(
-            egui::pos2(row.min.x + PAD, row.center().y),
-            Align2::LEFT_CENTER,
-            "other",
-            bold(UI),
-            DIM,
-        );
-        draw::bottom_rule(&list_painter, row, RULE2);
-        for wt in &model.other {
-            let r = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), ROW_H);
-            y += ROW_H;
-            worktree_row(ui, &list_painter, r, wt, None, &mut actions);
-        }
-        list_painter.hline(inner.x_range(), y - 0.5, Stroke::new(1.0, HAIRLINE));
-    }
-    // Add repo.
-    let add = draw::rect_at(egui::pos2(inner.min.x, y), inner.width(), ROW_H);
-    y += ROW_H;
-    let resp = ui.interact(
-        add.intersect(list_painter.clip_rect()),
-        egui::Id::unique("22nd-sidebar-add-repo"),
-        Sense::click(),
     );
-    let color = if resp.hovered() { FG } else { FAINT };
-    caps(
-        &list_painter,
-        egui::pos2(add.min.x + PAD, add.center().y),
-        Align2::LEFT_CENTER,
-        "+ add repo",
-        color,
+    let content_h = list_height(model);
+    let mut list_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect)
+            .id_salt("22nd-sidebar-list"),
     );
-    caps(
-        &list_painter,
-        egui::pos2(add.max.x - PAD, add.center().y),
-        Align2::RIGHT_CENTER,
-        "⌘O",
-        FAINT,
-    );
-    draw::bottom_rule(&list_painter, add, HAIRLINE);
-    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-        actions.push(SidebarAction::AddRepo);
-    }
+    egui::ScrollArea::vertical()
+        .id_salt("22nd-sidebar-scroll")
+        .auto_shrink([false, false])
+        .show(&mut list_ui, |ui| {
+            let (content, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), content_h), Sense::hover());
+            let painter = ui.painter().clone();
+            list_rows(ui, &painter, content, model, &mut actions);
+        });
 
-    // Hatched spacer down to the footer.
-    if y < list_bottom {
+    // Hatched spacer between the list and the footer.
+    if list_rect.min.y + content_h < list_bottom {
         hatch(
             &painter,
             Rect::from_min_max(
-                egui::pos2(inner.min.x, y),
+                egui::pos2(inner.min.x, list_rect.min.y + content_h),
                 egui::pos2(inner.max.x, list_bottom),
             ),
         );
@@ -351,6 +296,105 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
         }
     }
     actions
+}
+
+/// Height of the scrollable list: repo rows, their worktrees (unless collapsed), the `other`
+/// group and the add-repo row.
+fn list_height(model: &SidebarModel) -> f32 {
+    let mut h = ROW_H;
+    for r in &model.repos {
+        h += REPO_H;
+        if !r.collapsed {
+            h += ROW_H * (r.worktrees.len() + usize::from(r.error.is_some())) as f32;
+        }
+    }
+    if !model.other.is_empty() {
+        h += REPO_H + ROW_H * model.other.len() as f32;
+    }
+    h
+}
+
+/// The list rows, laid out from the top of `content` (inside the scroll area).
+fn list_rows(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    content: Rect,
+    model: &SidebarModel,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let mut y = content.min.y;
+    for repo in &model.repos {
+        let row = draw::rect_at(egui::pos2(content.min.x, y), content.width(), REPO_H);
+        y += REPO_H;
+        repo_row(ui, painter, row, repo, actions);
+        if !repo.collapsed {
+            if let Some(err) = &repo.error {
+                let r = draw::rect_at(egui::pos2(content.min.x, y), content.width(), ROW_H);
+                y += ROW_H;
+                painter.text(
+                    egui::pos2(r.min.x + INDENT, r.center().y),
+                    Align2::LEFT_CENTER,
+                    draw::ellipsize(err, 34),
+                    mono(11.0),
+                    YELLOW,
+                );
+                draw::bottom_rule(painter, r, RULE2);
+            }
+            for wt in &repo.worktrees {
+                let r = draw::rect_at(egui::pos2(content.min.x, y), content.width(), ROW_H);
+                y += ROW_H;
+                if wt.selected && model.reveal_selected {
+                    ui.scroll_to_rect(r, None);
+                }
+                worktree_row(ui, painter, r, wt, Some(repo), actions);
+            }
+        }
+        painter.hline(content.x_range(), y - 0.5, Stroke::new(1.0, HAIRLINE));
+    }
+    if !model.other.is_empty() {
+        let row = draw::rect_at(egui::pos2(content.min.x, y), content.width(), REPO_H);
+        y += REPO_H;
+        painter.text(
+            egui::pos2(row.min.x + PAD, row.center().y),
+            Align2::LEFT_CENTER,
+            "other",
+            bold(UI),
+            DIM,
+        );
+        draw::bottom_rule(painter, row, RULE2);
+        for wt in &model.other {
+            let r = draw::rect_at(egui::pos2(content.min.x, y), content.width(), ROW_H);
+            y += ROW_H;
+            worktree_row(ui, painter, r, wt, None, actions);
+        }
+        painter.hline(content.x_range(), y - 0.5, Stroke::new(1.0, HAIRLINE));
+    }
+    // Add repo.
+    let add = draw::rect_at(egui::pos2(content.min.x, y), content.width(), ROW_H);
+    let resp = ui.interact(
+        add.intersect(painter.clip_rect()),
+        egui::Id::unique("22nd-sidebar-add-repo"),
+        Sense::click(),
+    );
+    let color = if resp.hovered() { FG } else { FAINT };
+    caps(
+        painter,
+        egui::pos2(add.min.x + PAD, add.center().y),
+        Align2::LEFT_CENTER,
+        "+ add repo",
+        color,
+    );
+    caps(
+        painter,
+        egui::pos2(add.max.x - PAD, add.center().y),
+        Align2::RIGHT_CENTER,
+        "⌘O",
+        FAINT,
+    );
+    draw::bottom_rule(painter, add, HAIRLINE);
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(SidebarAction::AddRepo);
+    }
 }
 
 fn repo_row(
@@ -454,7 +498,6 @@ fn worktree_row(
         Some(n) => (format!("+{n}"), text_color),
         None => ("–".to_owned(), FAINT),
     };
-    let _ = DELTA_W;
     painter.text(
         egui::pos2(delta_x, row.center().y),
         Align2::RIGHT_CENTER,
@@ -582,6 +625,7 @@ mod tests {
             }],
             other: vec![row(AgentState::Waiting, false, Some(0))],
             root_label: None,
+            reveal_selected: false,
         };
         assert_eq!(
             model.totals(),

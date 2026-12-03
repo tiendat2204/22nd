@@ -92,20 +92,36 @@ pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) 
     ids
 }
 
-/// The UI-thread half of deleting a worktree: kill its sessions and forget its layout.
-/// Returns the sessions killed.
-pub fn prepare_delete(backend: &dyn Backend, layout: &mut LayoutFile, wt: &Path) -> Vec<SessionId> {
+/// The UI-thread half of deleting a worktree: kill its sessions, then forget its layout.
+/// Returns the sessions killed. If any kill fails (a session that is already gone does not
+/// count), nothing is forgotten and the error is returned: the delete must not go ahead while
+/// a terminal may still run inside the directory.
+pub fn prepare_delete(
+    backend: &dyn Backend,
+    layout: &mut LayoutFile,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
     let ids = worktree_sessions(backend, layout, wt);
+    let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
-            eprintln!("22nd: kill session {id}: {e:#}");
+            let msg = format!("{e:#}");
+            if !msg.to_lowercase().contains("no such session") {
+                failed.push(format!("session {id}: {msg}"));
+            }
         }
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "Could not stop every terminal; nothing was deleted. {}",
+            failed.join("; ")
+        ));
     }
     layout.worktrees.remove(wt);
     if layout.selected.as_deref() == Some(wt) {
         layout.selected = None;
     }
-    ids
+    Ok(ids)
 }
 
 /// Delete worktree `wt` of `repo`: sessions are killed first, then the layout entry is
@@ -122,7 +138,7 @@ pub fn delete_worktree_flow(
     repo: &Path,
     wt: &Path,
 ) -> Result<(), WorkspaceError> {
-    prepare_delete(backend, layout, wt);
+    prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
     ws.delete_worktree(repo, wt)
 }
 
@@ -234,6 +250,57 @@ mod tests {
             command: CommandSpec::login_shell(),
             tag: tag.into(),
         }
+    }
+
+    #[test]
+    fn delete_aborts_when_kill_fails() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = RecordingWorkspace {
+            inner: MemoryWorkspace::new(vec![(
+                Repo {
+                    name: "app".into(),
+                    root: "/r/app".into(),
+                    kind: RepoKind::Git,
+                },
+                vec![Worktree {
+                    path: "/r/app-x".into(),
+                    branch: Some("x".into()),
+                    head: "0".into(),
+                    is_main: false,
+                    locked: false,
+                    prunable: false,
+                }],
+            )]),
+            log: Arc::clone(&log),
+        };
+        let id = backend
+            .spawn(spec("/r/app-x"), Size { cols: 80, rows: 24 })
+            .unwrap();
+        let mut layout = LayoutFile::default();
+        let tab = Tab::new(layout.alloc_pane(), id);
+        layout.worktrees.insert(
+            "/r/app-x".into(),
+            WorktreeTabs {
+                active: 0,
+                tabs: vec![tab],
+            },
+        );
+        *lock(&backend.fail_kill) = true;
+        let err = delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not permitted"), "{err}");
+        let calls = lock(&log).clone();
+        assert!(calls.contains(&Call::Kill(id)));
+        assert!(!calls.iter().any(|c| matches!(c, Call::Other(_))));
+        assert!(layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
     }
 
     #[test]

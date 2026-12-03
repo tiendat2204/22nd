@@ -219,6 +219,8 @@ pub struct WorkspaceView {
     pending_select: Option<PathBuf>,
     /// Unregistering a repo, then refreshing.
     removing: Option<JobHandle<WsResult<()>>>,
+    /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
+    reveal_selected: bool,
 }
 
 impl WorkspaceView {
@@ -258,6 +260,7 @@ impl WorkspaceView {
             dialog: None,
             pending_select: None,
             removing: None,
+            reveal_selected: false,
         };
         view.start_refresh();
         view
@@ -299,6 +302,14 @@ impl WorkspaceView {
             self.initial_selection();
         }
 
+        // Cmd+Q quits from anywhere, dialog or not.
+        if ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, Event::Key { key: egui::Key::Q, pressed: true, modifiers, .. } if modifiers.mac_cmd)
+            })
+        }) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.dialog.is_none() {
             for command in take_commands(ui) {
                 self.run(command);
@@ -316,6 +327,7 @@ impl WorkspaceView {
             egui::pos2(full.max.x, status.min.y),
         );
         let model = self.sidebar_model();
+        self.reveal_selected = false;
         for action in sidebar::show(ui, side, &model) {
             self.sidebar_action(action);
         }
@@ -668,6 +680,7 @@ impl WorkspaceView {
             });
         let path = order[i].clone();
         self.select(&path);
+        self.reveal_selected = true;
     }
 
     fn run(&mut self, command: Command) {
@@ -806,6 +819,7 @@ impl WorkspaceView {
             repos,
             other,
             root_label,
+            reveal_selected: self.reveal_selected,
         }
     }
 
@@ -1215,7 +1229,6 @@ impl WorkspaceView {
             right("│ ".into(), FAINT, &painter);
             right(draw::ellipsize(msg, 60), YELLOW, &painter);
         }
-        let _ = SURFACE;
     }
 }
 
@@ -1378,19 +1391,27 @@ impl WorkspaceView {
                     repo,
                     worktree,
                     busy,
+                    error,
                     ..
                 } = &mut dialog
                 {
-                    // Sessions die first (they may hold files open in the worktree).
-                    for id in dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
-                        self.attached.remove(&id);
-                        self.views.remove(&id);
-                        self.infos.remove(&id);
+                    // Sessions die first (they may hold files open in the worktree); if one
+                    // cannot be stopped the delete does not start.
+                    self.infos_at = None;
+                    match dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
+                        Ok(ids) => {
+                            for id in ids {
+                                self.attached.remove(&id);
+                                self.views.remove(&id);
+                                self.infos.remove(&id);
+                            }
+                            self.mark_changed();
+                            let ws = Arc::clone(&self.ws);
+                            let (repo, wt) = (repo.clone(), worktree.clone());
+                            *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
+                        }
+                        Err(e) => *error = Some(e),
                     }
-                    self.mark_changed();
-                    let ws = Arc::clone(&self.ws);
-                    let (repo, wt) = (repo.clone(), worktree.clone());
-                    *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
                 }
                 self.dialog = Some(dialog);
             }
@@ -1679,34 +1700,25 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
 }
 
 /// Remove this frame's app shortcuts from the input (so terminals never see them) and return
-/// them. Cmd+Q closes the window from anywhere.
+/// them.
 fn take_commands(ui: &egui::Ui) -> Vec<Command> {
     ui.ctx().input_mut(|i| {
         let mut out = Vec::new();
-        let mut quit = false;
         i.events.retain(|e| match e {
             Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
-            } => {
-                if modifiers.mac_cmd && *key == egui::Key::Q {
-                    quit = true;
+            } => match command_for(*key, *modifiers) {
+                Some(c) => {
+                    out.push(c);
+                    false
                 }
-                match command_for(*key, *modifiers) {
-                    Some(c) => {
-                        out.push(c);
-                        false
-                    }
-                    None => true,
-                }
-            }
+                None => true,
+            },
             _ => true,
         });
-        if quit {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         out
     })
 }
@@ -1723,11 +1735,22 @@ mod tests {
         backend: Arc<FakeBackend>,
         view: WorkspaceView,
         _dir: tempfile::TempDir,
+        time: f64,
+    }
+
+    fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
+        Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "0".into(),
+            is_main,
+            locked: false,
+            prunable: false,
+        }
     }
 
     impl Harness {
         fn new() -> Harness {
-            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ws = MemoryWorkspace::new(vec![(
                 Repo {
                     name: "app".into(),
@@ -1753,6 +1776,11 @@ mod tests {
                     },
                 ],
             )]);
+            Harness::with(ws)
+        }
+
+        fn with(ws: MemoryWorkspace) -> Harness {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
             let view = WorkspaceView::new(
@@ -1766,6 +1794,7 @@ mod tests {
                 backend,
                 view,
                 _dir: dir,
+                time: 0.0,
             };
             let deadline = Instant::now() + Duration::from_secs(2);
             while !h.view.started && Instant::now() < deadline {
@@ -1775,9 +1804,11 @@ mod tests {
             h
         }
 
-        fn frame(&mut self, events: Vec<Event>) {
+        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.time += 0.1;
             let input = egui::RawInput {
                 events,
+                time: Some(self.time),
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1280.0, 800.0),
@@ -1787,6 +1818,20 @@ mod tests {
             let view = &mut self.view;
             let mut out = self.ctx.run_ui(input, |ui| view.ui(ui));
             out.textures_delta.clear();
+            out
+        }
+
+        fn click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![]);
         }
 
         fn cmd(&mut self, key: egui::Key, shift: bool) {
@@ -1811,6 +1856,70 @@ mod tests {
             let wt = &self.view.layout.worktrees[&sel];
             wt.tabs[wt.active].clone()
         }
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_reach_last_worktree() {
+        let mut wts = vec![wt("/r/app", "main", true)];
+        for i in 1..40 {
+            wts.push(wt(&format!("/r/app-{i:02}"), &format!("b{i:02}"), false));
+        }
+        let ws = MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            wts,
+        )]);
+        let mut h = Harness::with(ws);
+        let over_list = egui::pos2(100.0, 300.0);
+        h.frame(vec![Event::PointerMoved(over_list)]);
+        for _ in 0..30 {
+            h.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        // Scrolled to the end: the last worktree sits right above the add-repo row, which ends
+        // where the footer (4 rows of 24) starts, above the 24 pt status line.
+        let list_bottom = 800.0 - STATUS_H - 4.0 * 24.0;
+        h.click(egui::pos2(100.0, list_bottom - 24.0 - 12.0));
+        assert_eq!(
+            h.view.layout.selected.as_deref(),
+            Some(Path::new("/r/app-39"))
+        );
+    }
+
+    #[test]
+    fn cmd_q_closes_even_with_dialog_open() {
+        let mut h = Harness::new();
+        h.view.open_add_repo();
+        h.frame(vec![]);
+        assert!(h.view.dialog.is_some());
+        let modifiers = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
+        let out = h.frame(vec![Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        let closes = out
+            .viewport_output
+            .values()
+            .any(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(closes);
     }
 
     #[test]

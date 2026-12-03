@@ -32,6 +32,8 @@ pub struct FakeBackend {
     pub screens: Mutex<BTreeMap<SessionId, Screen>>,
     pub infos: Mutex<BTreeMap<SessionId, SessionInfo>>,
     next: Mutex<SessionId>,
+    /// When set, `kill` fails (after recording the call).
+    pub fail_kill: Mutex<bool>,
 }
 
 impl FakeBackend {
@@ -134,6 +136,9 @@ impl Backend for FakeBackend {
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
         self.record(Call::Kill(id));
+        if *lock(&self.fail_kill) {
+            anyhow::bail!("kill {id}: operation not permitted");
+        }
         lock(&self.infos).remove(&id);
         lock(&self.screens).remove(&id);
         Ok(())
