@@ -138,6 +138,8 @@ pub fn run_adopted(config: ServerConfig, adopted: Adopted) -> anyhow::Result<()>
     let mut sizes = Vec::new();
     for (info, session) in sessions {
         sizes.push((info.id, info.size));
+        // The handoff has committed: start reading the PTY.
+        session.resume();
         registry.insert_adopted(info, session);
     }
     registry.set_next_id(next_id);

@@ -468,6 +468,8 @@ pub struct Session {
     leader_group_kept: AtomicBool,
     /// Set by the reader when the master reports EOF or an error (all slave ends closed).
     hung_up: Arc<AtomicBool>,
+    /// Opens the reader of a session adopted paused (see [`Session::adopt_paused`]).
+    go: Option<Arc<StopPipe>>,
     threads: Option<Threads>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     title: Arc<Mutex<Option<String>>>,
@@ -563,7 +565,7 @@ impl Session {
 
         let parts =
             Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
-        Session::start(master, parts, Some(child), pid, None)
+        Session::start(master, parts, Some(child), pid, None, false)
     }
 
     /// Stop the I/O threads and hand the PTY over: returns the master, the child's pid and the
@@ -645,6 +647,26 @@ impl Session {
     /// If this fails, `frozen.master` is closed: the old side must still hold its own copy
     /// (see [`Frozen`]) so the child is not hung up.
     pub fn adopt(frozen: Frozen) -> anyhow::Result<Session> {
+        Session::adopt_with(frozen, false)
+    }
+
+    /// [`adopt`](Self::adopt), but the PTY is not read until [`resume`](Self::resume): until
+    /// then its output stays in the kernel. A session adopted while a handover may still be
+    /// rolled back must not consume output the previous owner would then never see; freezing
+    /// it before `resume` hands back a PTY nothing was read from.
+    pub fn adopt_paused(frozen: Frozen) -> anyhow::Result<Session> {
+        Session::adopt_with(frozen, true)
+    }
+
+    /// Start reading the PTY of a session adopted with [`adopt_paused`](Self::adopt_paused).
+    /// Does nothing for other sessions, or when called again.
+    pub fn resume(&self) {
+        if let Some(go) = &self.go {
+            go.signal();
+        }
+    }
+
+    fn adopt_with(frozen: Frozen, paused: bool) -> anyhow::Result<Session> {
         let Frozen {
             master,
             pid,
@@ -668,7 +690,7 @@ impl Session {
                 }
             }
         };
-        let mut session = Session::start(master, parts, None, Some(pid), exit)?;
+        let mut session = Session::start(master, parts, None, Some(pid), exit, paused)?;
         session.adopted = true;
         if lock(&session.exit).is_none() {
             match try_reap(pid) {
@@ -699,8 +721,14 @@ impl Session {
         child: Option<Box<dyn Child + Send + Sync>>,
         pid: Option<i32>,
         exit: Option<Exit>,
+        paused: bool,
     ) -> anyhow::Result<Session> {
         set_cloexec(master.as_fd()).context("pty master cloexec")?;
+        let go = if paused {
+            Some(Arc::new(StopPipe::new().context("go pipe")?))
+        } else {
+            None
+        };
         set_nonblocking(master.as_fd()).context("pty master non-blocking")?;
         let read_fd = master.try_clone().context("dup pty master")?;
         let write_fd = master.try_clone().context("dup pty master")?;
@@ -723,7 +751,16 @@ impl Session {
         let reader = spawn_thread("22nd-pty-reader", {
             let stop = Arc::clone(&read_stop);
             let hung_up = Arc::clone(&hung_up);
-            move || read_loop(read_fd, &stop, chunk_tx, &hung_up)
+            let go = go.clone();
+            move || {
+                // Paused: read nothing until `resume` (or stop without ever reading).
+                if let Some(go) = go {
+                    if let Ok(Ready::Stop) = wait_ready(go.rx.as_fd(), libc::POLLIN, &stop) {
+                        return;
+                    }
+                }
+                read_loop(read_fd, &stop, chunk_tx, &hung_up)
+            }
         })
         .inspect_err(|_| stop_writer())?;
         let parser = spawn_thread("22nd-pty-parser", {
@@ -747,6 +784,7 @@ impl Session {
             leader_group_kept: AtomicBool::new(exit.is_none() || pid.is_some_and(group_exists)),
             exit: Mutex::new(exit),
             hung_up,
+            go,
             threads: Some(Threads {
                 reader,
                 parser,

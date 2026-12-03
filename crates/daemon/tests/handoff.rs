@@ -966,6 +966,126 @@ fn takeover_with_unwritable_log() {
     assert!(!g.exists(), "child got SIGHUP");
 }
 
+/// Fix C2: a new daemon that adopted a session must not read its PTY before the handoff
+/// commits. Here the old daemon (played by the test) hands over one streaming session, then
+/// refuses instead of sending the second; after the rollback its scrollback has no gap.
+#[test]
+fn rollback_loses_no_output() {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use twenty2nd_daemon::fdpass::send_with_fds;
+    use twenty2nd_proto::frame::encode_frame;
+    const LINES: usize = 1500;
+    let size = Size {
+        cols: 40,
+        rows: 200,
+    };
+
+    let mut home = Home::new();
+    let paths = home.paths();
+    paths.ensure().unwrap();
+    let f = home.pid_file("F");
+    let listener = UnixListener::bind(paths.socket()).expect("bind");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.lock())
+        .unwrap();
+    let session = twenty2nd_term::Session::spawn(
+        sh(&format!(
+            "echo $$ > {f}; i=0; while [ $i -lt {LINES} ]; do echo line$i; i=$((i+1)); \
+             sleep 0.002; done; echo END; cat",
+            f = shell_quote(&f)
+        ))
+        .command,
+        size,
+    )
+    .expect("spawn");
+    wait_pid(&f);
+    let start = Instant::now();
+    while !has_line(&session.screen(), "line100") {
+        assert!(start.elapsed() < Duration::from_secs(30), "no output");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let frozen = session.freeze().expect("freeze");
+
+    home.takeover();
+    let (conn, _) = listener.accept().expect("accept the takeover daemon");
+    match read_frame::<ClientMsg>(&mut &conn, MAX_FRAME).expect("Takeover") {
+        ClientMsg::Takeover { .. } => {}
+        other => panic!("expected Takeover, got {other:?}"),
+    }
+    let begin = encode_frame(&HandoffMsg::Begin {
+        handoff_version: HANDOFF_VERSION,
+        old_pid: std::process::id(),
+        next_id: 3,
+        count: 2,
+        epoch: 42,
+    })
+    .unwrap();
+    send_with_fds(&conn, &begin, &[lock.as_fd(), listener.as_fd()], None).expect("Begin");
+    let session_frame = encode_frame(&HandoffMsg::Session {
+        info: SessionInfo {
+            id: 1,
+            tag: "/w".into(),
+            title: None,
+            size,
+            exit: None,
+            status: Default::default(),
+        },
+        pid: frozen.pid,
+        state: frozen.state.clone(),
+        leader_group_owned: frozen.leader_group_owned,
+    })
+    .unwrap();
+    send_with_fds(&conn, &session_frame, &[frozen.master.as_fd()], None).expect("Session");
+    // The new daemon has adopted it; the child keeps streaming meanwhile.
+    std::thread::sleep(Duration::from_millis(700));
+    let refused = encode_frame(&HandoffMsg::Refused {
+        reason: "test rollback".into(),
+    })
+    .unwrap();
+    send_with_fds(&conn, &refused, &[], None).expect("Refused");
+    // Only once it has hung up do we read the PTY again.
+    conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut buf = [0u8; 256];
+    loop {
+        match (&conn).read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => panic!("the new daemon did not hang up: {e}"),
+        }
+    }
+    drop(conn);
+
+    let restored = twenty2nd_term::Session::adopt(frozen).expect("re-adopt");
+    let start = Instant::now();
+    while !has_line(&restored.screen(), "END") {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "END never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Walk the whole history, top to bottom.
+    restored.scroll(1_000_000);
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        let scr = restored.screen();
+        seen.extend(rows(&scr));
+        if scr.display_offset == 0 {
+            break;
+        }
+        restored.scroll(-i32::from(size.rows));
+    }
+    let missing: Vec<usize> = (0..LINES)
+        .filter(|i| !seen.contains(&format!("line{i}")))
+        .collect();
+    assert!(missing.is_empty(), "lost lines: {missing:?}");
+}
+
 // ---------------------------------------------------------------------------------------
 // B2.2: client-triggered upgrade
 

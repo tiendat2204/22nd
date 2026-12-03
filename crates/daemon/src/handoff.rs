@@ -419,6 +419,7 @@ fn restore(registry: &Registry, frozen: Vec<(SessionInfo, Frozen)>) {
 
 /// What the new daemon took over.
 pub struct Adopted {
+    /// Adopted paused: call `Session::resume` on each to start reading its PTY.
     pub sessions: Vec<(SessionInfo, Session)>,
     /// The id the next spawn gets.
     pub next_id: SessionId,
@@ -566,7 +567,9 @@ fn receive_sessions(
         let [master]: [OwnedFd; 1] = fds
             .try_into()
             .map_err(|_| anyhow!("Session must carry one pty master"))?;
-        let session = Session::adopt(Frozen {
+        // Paused: nothing is read from the PTY until the handoff commits, so a rollback hands
+        // back every byte of output the old daemon has not seen.
+        let session = Session::adopt_paused(Frozen {
             master,
             pid,
             state,

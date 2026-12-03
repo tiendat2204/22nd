@@ -382,3 +382,22 @@ fn adopt_carries_an_owned_leader_group() {
     let s = Session::adopt(frozen).expect("adopt");
     assert!(s.leader_group_owned());
 }
+
+/// Fix C2: a session adopted paused reads nothing until `resume`; frozen again before that,
+/// it hands back a PTY whose output is all still there.
+#[test]
+fn paused_adopt_reads_nothing_until_resume() {
+    let c = start("echo $$ > F; read x; echo got-$x; sleep 5");
+    let frozen = c.session.freeze().expect("freeze");
+    let paused = Session::adopt_paused(frozen).expect("adopt paused");
+    paused.write(b"one\r").expect("write");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !screen_text(&paused.screen()).contains("got-one"),
+        "a paused session read the PTY"
+    );
+    let frozen = paused.freeze().expect("freeze paused");
+    let s = Session::adopt_paused(frozen).expect("adopt paused again");
+    s.resume();
+    wait_for(&s, |scr| screen_text(scr).contains("got-one"), TIMEOUT);
+}
