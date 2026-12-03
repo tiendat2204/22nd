@@ -837,7 +837,7 @@ impl Session {
 
     /// Search the visible screen and scrollback; see [`crate::search`].
     pub fn search(&self, query: &str, opts: SearchOpts) -> Vec<Match> {
-        search::search_term(&lock(&self.term), query, opts)
+        search::search_term(&self.term, query, opts)
     }
 
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.

@@ -1,20 +1,30 @@
 //! Search over the visible screen and scrollback.
+//!
+//! The scan runs from the newest row upward in chunks, holding the terminal lock only while a
+//! chunk's cells are copied out (never splitting a soft-wrapped logical line); folding and
+//! matching happen after the lock is released, so a large history does not stall the reader
+//! thread. Text is compared after canonical decomposition (NFD), so precomposed and decomposed
+//! forms of the same text match each other.
+
+use std::sync::{Mutex, MutexGuard};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
+use unicode_normalization::char::canonical_combining_class;
+use unicode_normalization::UnicodeNormalization;
 
 /// Search options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchOpts {
     pub case_sensitive: bool,
-    /// Reserved; regex matching is not implemented yet and is treated as a literal search.
-    pub regex: bool,
 }
 
-/// One hit. Lines are absolute: 0 is the first visible row of the live screen, history is negative.
+/// One hit, in the coordinates of the live screen at search time: 0 is the first visible row of
+/// the live screen and history is negative. Lines shift as new output arrives, so a `Match` is
+/// stale after any output and callers should search again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Match {
     pub line: i32,
@@ -25,15 +35,33 @@ pub struct Match {
     pub end_line: i32,
 }
 
+/// At most this many matches are returned: the ones nearest the live screen.
 pub(crate) const MAX_MATCHES: usize = 1000;
+/// Rows copied per lock acquisition (a chunk grows to keep a logical line whole).
+const CHUNK_ROWS: usize = 256;
 
-/// One searchable character with the cell it came from.
-struct Ch {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A cell character copied out of the grid.
+struct Raw {
     c: char,
     line: i32,
     col: u16,
     /// Columns the owning cell spans (2 for a wide character).
     width: u16,
+    /// First char of its cell (later ones are zero-width marks).
+    first: bool,
+}
+
+/// A decomposed, case-folded character with the cell it came from.
+struct Ch {
+    c: char,
+    line: i32,
+    col: u16,
+    width: u16,
+    mark: bool,
 }
 
 fn fold(c: char, case_sensitive: bool) -> char {
@@ -47,24 +75,29 @@ fn fold(c: char, case_sensitive: bool) -> char {
     }
 }
 
-/// Search every row, joining soft-wrapped rows into one logical line.
-pub(crate) fn search_term<T>(term: &Term<T>, query: &str, opts: SearchOpts) -> Vec<Match> {
-    let needle: Vec<char> = query
-        .chars()
-        .map(|c| fold(c, opts.case_sensitive))
-        .collect();
-    let mut out = Vec::new();
-    if needle.is_empty() {
-        return out;
-    }
+/// Copy the rows `[start, end]` (start moved up to a logical line start) as logical lines.
+/// Returns them top to bottom plus the next `end` to scan (`None` at the top of history).
+fn copy_chunk<T>(term: &Term<T>, end: i32, rows: usize) -> (Vec<Vec<Raw>>, Option<i32>) {
     let grid = term.grid();
     let cols = grid.columns();
     let first = -(grid.history_size() as i32);
     let last = grid.screen_lines() as i32 - 1;
+    let end = end.min(last);
+    let wraps = |line: i32| {
+        grid[Line(line)][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    };
+    let mut start = (end - rows as i32 + 1).max(first);
+    // A row below the previous chunk's start never continues upward into it, but this chunk's
+    // first row may continue from the row above: pull that logical line in whole.
+    while start > first && wraps(start - 1) {
+        start -= 1;
+    }
 
-    let mut hay: Vec<Ch> = Vec::new();
-    let mut folded: Vec<char> = Vec::new();
-    for line in first..=last {
+    let mut lines = Vec::new();
+    let mut cur: Vec<Raw> = Vec::new();
+    for line in start..=end {
         let row = &grid[Line(line)];
         for col in 0..cols {
             let cell = &row[Column(col)];
@@ -79,51 +112,129 @@ pub(crate) fn search_term<T>(term: &Term<T>, query: &str, opts: SearchOpts) -> V
             } else {
                 1
             };
-            let mut push = |c: char| {
-                hay.push(Ch {
-                    c,
-                    line,
-                    col: col as u16,
-                    width,
-                });
-            };
-            push(cell.c);
+            let col = col as u16;
+            cur.push(Raw {
+                c: cell.c,
+                line,
+                col,
+                width,
+                first: true,
+            });
             for &z in cell.zerowidth().unwrap_or(&[]) {
-                push(z);
+                cur.push(Raw {
+                    c: z,
+                    line,
+                    col,
+                    width,
+                    first: false,
+                });
             }
         }
-        let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        if wraps && line < last {
+        if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) && line < end {
             continue;
         }
-        // End of a logical line: drop trailing blanks, then scan.
-        while hay.last().is_some_and(|h| h.c == ' ') {
-            hay.pop();
+        while cur.last().is_some_and(|r| r.c == ' ') {
+            cur.pop();
         }
-        if hay.len() >= needle.len() {
-            folded.clear();
-            folded.extend(hay.iter().map(|h| fold(h.c, opts.case_sensitive)));
-            let mut i = 0;
-            while i + needle.len() <= folded.len() {
-                if folded[i] == needle[0] && folded[i..i + needle.len()] == needle[..] {
-                    let (s, e) = (&hay[i], &hay[i + needle.len() - 1]);
-                    out.push(Match {
-                        line: s.line,
-                        col_start: s.col,
-                        col_end: e.col + e.width,
-                        end_line: e.line,
-                    });
-                    if out.len() >= MAX_MATCHES {
-                        return out;
-                    }
-                    i += needle.len();
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        hay.clear();
+        lines.push(std::mem::take(&mut cur));
     }
+    (lines, (start > first).then_some(start - 1))
+}
+
+/// NFD-decompose each cell (base plus marks, canonically ordered) and fold case.
+fn decompose(raw: &[Raw], case_sensitive: bool) -> Vec<Ch> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let mut j = i + 1;
+        while j < raw.len() && !raw[j].first {
+            j += 1;
+        }
+        let r = &raw[i];
+        let mut push = |c: char| {
+            out.push(Ch {
+                c: fold(c, case_sensitive),
+                line: r.line,
+                col: r.col,
+                width: r.width,
+                mark: canonical_combining_class(c) != 0,
+            });
+        };
+        if j == i + 1 && r.c.is_ascii() {
+            push(r.c);
+        } else {
+            raw[i..j].iter().map(|x| x.c).nfd().for_each(&mut push);
+        }
+        i = j;
+    }
+    out
+}
+
+fn match_line(hay: &[Ch], needle: &[char], out: &mut Vec<Match>) {
+    if hay.len() < needle.len() {
+        return;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        let h = &hay[i];
+        // A match must start at a base character, not on a combining mark.
+        if h.c == needle[0]
+            && !h.mark
+            && hay[i..i + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(a, &b)| a.c == b)
+        {
+            let e = &hay[i + needle.len() - 1];
+            out.push(Match {
+                line: h.line,
+                col_start: h.col,
+                col_end: e.col + e.width,
+                end_line: e.line,
+            });
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Search the whole grid; matches are returned top to bottom, capped at `MAX_MATCHES` keeping
+/// those nearest the live screen.
+pub(crate) fn search_term<T>(term: &Mutex<Term<T>>, query: &str, opts: SearchOpts) -> Vec<Match> {
+    search_chunked(term, query, opts, CHUNK_ROWS)
+}
+
+fn search_chunked<T>(
+    term: &Mutex<Term<T>>,
+    query: &str,
+    opts: SearchOpts,
+    chunk_rows: usize,
+) -> Vec<Match> {
+    let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    // Chunks newest first; each holds its matches top to bottom.
+    let mut chunks: Vec<Vec<Match>> = Vec::new();
+    let mut total = 0;
+    let mut end = Some(i32::MAX);
+    while let Some(e) = end {
+        let (lines, next) = copy_chunk(&lock(term), e, chunk_rows.max(1));
+        end = next;
+        let mut found = Vec::new();
+        for raw in &lines {
+            match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
+        }
+        total += found.len();
+        chunks.push(found);
+        if total >= MAX_MATCHES {
+            break;
+        }
+    }
+    let mut out: Vec<Match> = chunks.into_iter().rev().flatten().collect();
+    // Drop the oldest excess.
+    out.drain(..out.len().saturating_sub(MAX_MATCHES));
     out
 }
 
@@ -144,7 +255,11 @@ pub(crate) fn scroll_term_to<T: EventListener>(term: &mut Term<T>, line: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Dims;
     use crate::{CommandSpec, Session, Size};
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use std::time::{Duration, Instant};
 
     fn spawn(script: &str, cols: u16, rows: u16) -> Session {
@@ -178,7 +293,6 @@ mod tests {
     fn o(case: bool) -> SearchOpts {
         SearchOpts {
             case_sensitive: case,
-            regex: false,
         }
     }
 
@@ -279,5 +393,65 @@ mod tests {
         let m = s.search("nomatchhere", o(false));
         assert!(m.is_empty());
         assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
+    fn feed(text: &str, cols: usize, rows: usize) -> Mutex<Term<VoidListener>> {
+        let mut term = Term::new(Config::default(), &Dims { cols, rows }, VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        Mutex::new(term)
+    }
+
+    fn texts(m: &[Match]) -> Vec<(i32, u16, u16)> {
+        m.iter().map(|m| (m.line, m.col_start, m.col_end)).collect()
+    }
+
+    #[test]
+    fn wrapped_match_on_chunk_boundary_is_found() {
+        let text = "abcdefghijKLMNOPQRST\r\n".repeat(30);
+        let t = feed(&text, 10, 8);
+        let all = search_chunked(&t, "ijKLMN", o(true), 10_000);
+        assert_eq!(all.len(), 30);
+        for rows in 1..=9 {
+            assert_eq!(
+                search_chunked(&t, "ijKLMN", o(true), rows),
+                all,
+                "rows={rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_keeps_newest_in_top_down_order() {
+        let text: String = (0..3000).map(|i| format!("foo {i}\r\n")).collect();
+        let t = feed(&text, 40, 10);
+        let m = search_term(&t, "foo", o(true));
+        assert_eq!(m.len(), MAX_MATCHES);
+        assert!(m.windows(2).all(|w| w[0].line < w[1].line));
+        let cursor = lock(&t).grid().cursor.point.line.0;
+        assert_eq!(m.last().unwrap().line, cursor - 1);
+    }
+
+    #[test]
+    fn nfc_nfd_equivalence() {
+        let nfc = "Vi\u{1ec7}t";
+        let nfd = "Vie\u{323}\u{302}t";
+        for (grid, query) in [(nfc, nfd), (nfd, nfc), (nfd, nfd), (nfc, nfc)] {
+            let t = feed(&format!("xx {grid} yy"), 40, 4);
+            let m = search_term(&t, query, o(true));
+            assert_eq!(texts(&m), vec![(0, 3, 7)], "grid {grid:?} query {query:?}");
+        }
+        // Mark order does not matter.
+        let t = feed("a\u{302}\u{323}", 10, 2);
+        assert_eq!(search_term(&t, "a\u{323}\u{302}", o(true)).len(), 1);
+        assert_eq!(search_term(&t, "\u{1ea1}\u{302}", o(true)).len(), 1);
+        // Case-insensitive across forms.
+        let t = feed("VI\u{1ec6}T", 20, 2);
+        assert_eq!(search_term(&t, "vie\u{323}\u{302}t", o(false)).len(), 1);
+    }
+
+    #[test]
+    fn match_cannot_start_on_combining_mark() {
+        let t = feed("e\u{301}", 10, 2);
+        assert!(search_term(&t, "\u{301}", o(true)).is_empty());
     }
 }
