@@ -17,6 +17,7 @@ use crate::band;
 use crate::controls::{self, Action};
 use crate::draw::mono;
 use crate::theme::{DIM, FAINT, FG, HAIRLINE, PANEL, ROW_HOVER, RULE2, SEL, YELLOW};
+use twenty2nd_ui::tokens::COLOR_DANGER;
 
 /// What the owner asked for; the caller performs it off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,17 @@ pub fn remove_message(account: &Account) -> Vec<String> {
     ]
 }
 
+/// The warning line of the Remove and Log out bands: running agents use the account.
+pub fn running_agents_note(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 running agent was launched with this account and will lose it.".to_owned()),
+        n => Some(format!(
+            "{n} running agents were launched with this account and will lose it."
+        )),
+    }
+}
+
 pub fn diverged_text(name: &str) -> String {
     format!("{name} is no longer shared (the agent saved its own copy).")
 }
@@ -154,6 +166,10 @@ pub struct AccountsView {
     open: Option<Tool>,
     add: Option<AddDialog>,
     remove: Option<RemoveDialog>,
+    /// Log out, asked first when running agents use the account.
+    logout: Option<RemoveDialog>,
+    /// Running agents per account they were launched with (set by the view each frame).
+    agents: HashMap<(Tool, AccountId), usize>,
     /// What runs in the background right now (shown under the heading).
     busy: Option<String>,
 }
@@ -197,8 +213,35 @@ impl AccountsView {
         }
     }
 
+    pub fn set_agents(&mut self, agents: HashMap<(Tool, AccountId), usize>) {
+        self.agents = agents;
+    }
+
+    /// Running agents launched with `account`.
+    pub fn agents_using(&self, account: &Account) -> usize {
+        self.agents
+            .get(&(account.tool, account.id.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn start_log_out(&mut self, account: Account) {
+        self.add = None;
+        self.remove = None;
+        self.logout = Some(RemoveDialog {
+            account,
+            fresh: true,
+        });
+    }
+
+    pub fn confirm_log_out(&mut self) -> Option<AccountAction> {
+        let a = self.logout.take()?.account;
+        Some(AccountAction::LogOut(a.tool, a.id))
+    }
+
     pub fn start_remove(&mut self, account: Account) {
         self.add = None;
+        self.logout = None;
         self.remove = Some(RemoveDialog {
             account,
             fresh: true,
@@ -217,10 +260,11 @@ impl AccountsView {
     pub fn cancel(&mut self) {
         self.add = None;
         self.remove = None;
+        self.logout = None;
     }
 
     pub fn has_dialog(&self) -> bool {
-        self.add.is_some() || self.remove.is_some()
+        self.add.is_some() || self.remove.is_some() || self.logout.is_some()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, states: &[ToolState]) -> Vec<AccountAction> {
@@ -279,6 +323,8 @@ impl AccountsView {
             self.add_ui(ctx, area, &mut actions);
         } else if self.remove.is_some() {
             self.remove_ui(ctx, area, &mut actions);
+        } else if self.logout.is_some() {
+            self.logout_ui(ctx, area, &mut actions);
         }
         actions
     }
@@ -501,6 +547,62 @@ impl AccountsView {
         }
     }
 
+    fn logout_ui(&mut self, ctx: &egui::Context, area: Rect, actions: &mut Vec<AccountAction>) {
+        let mut cancel = false;
+        let mut confirm = false;
+        let Some(d) = self.logout.as_mut() else {
+            return;
+        };
+        let caption = format!("{} account", d.account.tool.name());
+        let spec = band::BandSpec {
+            tone: band::Tone::Destructive,
+            icon: Icon::LogOut,
+            kind: "destructive",
+            title: "log out",
+            caption: &caption,
+        };
+        let agents = self
+            .agents
+            .get(&(d.account.tool, d.account.id.clone()))
+            .copied()
+            .unwrap_or(0);
+        band::band(ctx, area, "22nd-logout-account", &spec, |ui| {
+            band::line(
+                ui,
+                Icon::LogOut,
+                FAINT,
+                &format!(
+                    "Signs {} out of {}.",
+                    d.account.label,
+                    d.account.tool.name()
+                ),
+                FG,
+            );
+            if let Some(note) = running_agents_note(agents) {
+                band::line(ui, Icon::CircleStop, FAINT, &note, COLOR_DANGER);
+            }
+            band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
+                confirm = controls::plate(Action::RemoveAccount, Some("log out"))
+                    .icon(Icon::LogOut)
+                    .show(ui)
+                    .clicked();
+                let c = controls::plate(Action::Cancel, None)
+                    .shortcut("esc")
+                    .show(ui);
+                if std::mem::take(&mut d.fresh) {
+                    c.request_focus();
+                }
+                cancel = c.clicked();
+            });
+        });
+        if cancel {
+            self.cancel();
+        }
+        if confirm {
+            actions.extend(self.confirm_log_out());
+        }
+    }
+
     fn remove_ui(&mut self, ctx: &egui::Context, area: Rect, actions: &mut Vec<AccountAction>) {
         let mut cancel = false;
         let mut confirm = false;
@@ -515,12 +617,19 @@ impl AccountsView {
             title: "remove",
             caption: &caption,
         };
+        let agents = self
+            .agents
+            .get(&(d.account.tool, d.account.id.clone()))
+            .copied()
+            .unwrap_or(0);
         band::band(ctx, area, "22nd-remove-account", &spec, |ui| {
-            let lines = remove_message(&d.account);
+            let mut lines = remove_message(&d.account);
+            lines.extend(running_agents_note(agents));
             for (i, line) in lines.iter().enumerate() {
                 let (icon, color) = match i {
                     0 => (Icon::UserX, FG),
                     1 => (Icon::LogOut, DIM),
+                    n if n + 1 == lines.len() && agents > 0 => (Icon::CircleStop, COLOR_DANGER),
                     _ => (Icon::Folder, DIM),
                 };
                 band::line(ui, icon, FAINT, line, color);
@@ -638,6 +747,76 @@ mod tests {
             plan: None,
         };
         assert_eq!(status_text(&none), ("signed in".into(), DIM));
+    }
+
+    fn band_text(v: &mut AccountsView) -> String {
+        let ctx = egui::Context::default();
+        let mut out = egui::FullOutput::default();
+        // A few passes: the band sizes itself from the previous one.
+        for _ in 0..4 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    v.dialog_ui(
+                        ui.ctx(),
+                        Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let mut text = String::new();
+        fn walk(s: &egui::Shape, text: &mut String) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text)),
+                egui::Shape::Text(t) => {
+                    text.push_str(t.galley.text());
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, &mut text);
+        }
+        text
+    }
+
+    #[test]
+    fn remove_and_log_out_bands_warn_about_running_agents() {
+        assert_eq!(running_agents_note(0), None);
+        assert!(running_agents_note(1)
+            .unwrap()
+            .starts_with("1 running agent was"));
+        assert!(running_agents_note(3)
+            .unwrap()
+            .starts_with("3 running agents were"));
+        let work = acct("work", "Work", Tool::Claude);
+        let mut v = AccountsView::new();
+        v.set_agents(HashMap::from([((Tool::Claude, work.id.clone()), 2)]));
+        assert_eq!(v.agents_using(&work), 2);
+        assert_eq!(v.agents_using(&acct("side", "Side", Tool::Claude)), 0);
+        v.start_remove(work.clone());
+        assert!(band_text(&mut v).contains("2 running agents were launched"));
+        v.cancel();
+        v.start_log_out(work.clone());
+        assert!(v.has_dialog());
+        assert!(band_text(&mut v).contains("2 running agents were launched"));
+        assert_eq!(
+            v.confirm_log_out(),
+            Some(AccountAction::LogOut(Tool::Claude, work.id.clone()))
+        );
+        assert!(!v.has_dialog());
+        // Without running agents there is no warning line.
+        v.set_agents(HashMap::new());
+        v.start_remove(work);
+        assert!(!band_text(&mut v).contains("running agent"));
     }
 
     #[test]

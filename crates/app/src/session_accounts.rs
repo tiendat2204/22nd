@@ -142,6 +142,18 @@ impl AgentAccounts {
         self.expected.retain(|id, _| live.contains(id));
     }
 
+    /// Running agents per account they were launched with (`Account` launches only: the
+    /// system login and unknown launches belong to no 22nd account).
+    pub fn counts(&self) -> HashMap<(Tool, AccountId), usize> {
+        let mut out = HashMap::new();
+        for r in self.map.values() {
+            if let (Some(tool), Launched::Account(id)) = (r.tool, &r.launched) {
+                *out.entry((tool, id.clone())).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
     pub fn get(&self, id: SessionId) -> Option<&Launched> {
         self.map.get(&id).map(|r| &r.launched)
     }
@@ -289,6 +301,30 @@ mod tests {
         let mut a = AgentAccounts::default();
         a.observe([(1, Some(Tool::Claude))], |_| None, Instant::now());
         assert_eq!(a.get(1), None);
+    }
+
+    #[test]
+    fn counts_running_agents_per_account() {
+        let mut a = AgentAccounts::default();
+        let t0 = Instant::now();
+        a.expect(1, Tool::Claude, Launched::Account(acct("work")));
+        a.expect(2, Tool::Claude, Launched::Account(acct("work")));
+        a.expect(3, Tool::Codex, Launched::Account(acct("work")));
+        a.expect(4, Tool::Claude, Launched::System);
+        a.observe(
+            [1, 2, 3, 4].map(|i| (i, Some(if i == 3 { Tool::Codex } else { Tool::Claude }))),
+            pick("side"),
+            t0,
+        );
+        let c = a.counts();
+        assert_eq!(c.get(&(Tool::Claude, acct("work"))), Some(&2));
+        assert_eq!(c.get(&(Tool::Codex, acct("work"))), Some(&1));
+        assert_eq!(c.len(), 2, "the system login counts for no account");
+        // An agent that ended is not counted.
+        a.observe([(1, None), (2, Some(Tool::Claude))], pick("side"), t0);
+        a.observe([(1, None), (2, Some(Tool::Claude))], pick("side"), t0);
+        a.observe([(1, None), (2, Some(Tool::Claude))], pick("side"), t0);
+        assert_eq!(a.counts().get(&(Tool::Claude, acct("work"))), Some(&1));
     }
 
     #[test]

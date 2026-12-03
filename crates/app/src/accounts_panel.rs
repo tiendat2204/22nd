@@ -264,6 +264,11 @@ impl AccountsPanel {
         self.reload();
     }
 
+    /// Running agents per account they were launched with, for the Remove and Log out bands.
+    pub fn set_agent_counts(&mut self, counts: HashMap<(Tool, AccountId), usize>) {
+        self.view.set_agents(counts);
+    }
+
     pub fn source(&self) -> &ShellEnvSource {
         &self.source
     }
@@ -835,6 +840,20 @@ impl AccountsPanel {
     fn screen_event(&mut self, event: ScreenEvent) {
         match event {
             ScreenEvent::Back => self.close_screen(),
+            // Signing out under running agents asks first.
+            ScreenEvent::Action(AccountAction::LogOut(tool, id)) => {
+                let account = self
+                    .loaded
+                    .iter()
+                    .filter(|(t, ..)| *t == tool)
+                    .flat_map(|(_, a, _)| a)
+                    .find(|a| a.id == id)
+                    .cloned();
+                match account {
+                    Some(a) if self.view.agents_using(&a) > 0 => self.view.start_log_out(a),
+                    _ => self.act(AccountAction::LogOut(tool, id)),
+                }
+            }
             ScreenEvent::Action(a) => self.act(a),
             ScreenEvent::Add(tool) => self.view.start_add(tool),
             ScreenEvent::AskRemove(account) => self.view.start_remove(account),
@@ -1084,6 +1103,36 @@ mod tests {
         assert!(claude(&p).accounts.is_empty());
         assert_eq!(claude(&p).selection, Selection::System);
         assert!(!f.account_dir("work").exists());
+    }
+
+    #[test]
+    fn log_out_asks_first_only_when_agents_use_the_account() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        // No agent uses it: signs out at once, no band.
+        p.screen_event(ScreenEvent::Action(AccountAction::LogOut(
+            Tool::Claude,
+            work(),
+        )));
+        assert!(!p.has_dialog());
+        wait_idle(&mut p);
+        // Two do: the band opens and nothing runs until it is confirmed.
+        p.set_agent_counts(std::collections::HashMap::from([(
+            (Tool::Claude, work()),
+            2,
+        )]));
+        p.screen_event(ScreenEvent::Action(AccountAction::LogOut(
+            Tool::Claude,
+            work(),
+        )));
+        assert!(p.has_dialog());
+        assert!(p.busy().is_none());
+        assert_eq!(
+            p.view.confirm_log_out(),
+            Some(AccountAction::LogOut(Tool::Claude, work()))
+        );
     }
 
     #[test]
