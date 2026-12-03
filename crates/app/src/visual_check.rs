@@ -8,9 +8,13 @@ use twenty2nd_ui::tokens::{COLOR_HATCH, COLOR_RULE, COLOR_RULE_SOFT};
 
 /// Run a few frames of `h` at `size` and `ppp`; return the last output.
 fn shot(h: &mut Harness, size: egui::Vec2, ppp: f32) -> egui::FullOutput {
-    // As `main` does: the app's fonts, then the design system's style.
-    crate::theme::install_fonts(&h.ctx);
-    crate::theme::install_style(&h.ctx);
+    // As `main` does: the app's fonts, then the design system's style (once per harness).
+    let styled = egui::Id::unique("22nd-visual-check-styled");
+    if !h.ctx.data(|d| d.get_temp::<bool>(styled).unwrap_or(false)) {
+        crate::theme::install_fonts(&h.ctx);
+        crate::theme::install_style(&h.ctx);
+        h.ctx.data_mut(|d| d.insert_temp(styled, true));
+    }
     h.ctx.set_pixels_per_point(ppp);
     let mut last = None;
     for _ in 0..4 {
@@ -135,12 +139,12 @@ fn empty_state() -> Harness {
 #[test]
 fn whole_app_audit_at_scales() {
     let size = egui::vec2(1440.0, 900.0);
-    for ppp in [1.0, 1.5, 2.0] {
-        check(&shot(&mut main_state(), size, ppp), ppp);
-        check(&shot(&mut delete_state(), size, ppp), ppp);
-        let (_dir, mut h) = accounts_state();
-        check(&shot(&mut h, size, ppp), ppp);
-        check(&shot(&mut empty_state(), size, ppp), ppp);
+    let (_dir, accounts) = accounts_state();
+    let mut states = [main_state(), delete_state(), accounts, empty_state()];
+    for h in &mut states {
+        for ppp in [1.0, 1.5, 2.0] {
+            check(&shot(h, size, ppp), ppp);
+        }
     }
 }
 
