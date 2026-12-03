@@ -1891,7 +1891,14 @@ impl WorkspaceView {
                     Selection::System => "system",
                 };
                 (
-                    format!("{}='{}' {}\r", tool.override_env(), name, tool.name()),
+                    // `env` runs the tool through PATH (the shims first) and takes the assignment
+                    // as an argument, so csh-family and fish shells work as well as POSIX ones.
+                    format!(
+                        "/usr/bin/env {}='{}' {}\r",
+                        tool.override_env(),
+                        name,
+                        tool.name()
+                    ),
                     sel.clone().into(),
                 )
             }

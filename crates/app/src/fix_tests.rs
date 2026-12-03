@@ -276,7 +276,7 @@ fn account_ids_are_quoted_in_the_launch_line() {
     h.view
         .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
     let w = wait_writes(&mut h, 1);
-    assert_eq!(w[0].1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+    assert_eq!(w[0].1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
     h.view.launch_agent(Tool::Claude, None);
     let w = wait_writes(&mut h, 1);
     let line = w[0].1.clone();
-    assert_eq!(line, b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
+    assert_eq!(line, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
     let id = w[0].0;
     // The owner moves the picker before the agent shows up.
     h.view

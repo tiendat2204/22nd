@@ -272,7 +272,7 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     assert!(!open(&h));
     let w = wait_writes(&mut h, 1);
     h.settle();
-    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+    assert_eq!(w.last().unwrap().1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
     let id = w.last().unwrap().0;
     let wt = &h.view.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), before + 1);
@@ -300,7 +300,7 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     let w = wait_writes(&mut h, 1);
     assert_eq!(
         w.last().unwrap().1,
-        b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+        b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
     );
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
@@ -314,14 +314,14 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     let w = wait_writes(&mut h, 2);
     assert_eq!(
         w.last().unwrap().1,
-        b"TWENTY2ND_CODEX_ACCOUNT='system' codex\r"
+        b"/usr/bin/env TWENTY2ND_CODEX_ACCOUNT='system' codex\r"
     );
     assert!(!open(&h));
     cmd_alt_key(&mut h, egui::Key::T);
     let w = wait_writes(&mut h, 3);
     assert_eq!(
         w.last().unwrap().1,
-        b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
+        b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r"
     );
     // The system login is an explicit choice too.
     h.cmd(egui::Key::T, false);
@@ -331,7 +331,7 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     h.press(egui::Key::ArrowUp, modifiers_none());
     h.press(egui::Key::Enter, modifiers_none());
     let w = wait_writes(&mut h, 4);
-    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT='system' claude\r");
+    assert_eq!(w.last().unwrap().1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='system' claude\r");
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
     h.until(|v| v.agent_accounts.get(id).is_some());
