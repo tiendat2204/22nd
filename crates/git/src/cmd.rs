@@ -1,10 +1,13 @@
 //! Git command runner (env, redaction). Owned by Track C.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use twenty2nd_client::workspace::WorkspaceError;
@@ -21,43 +24,116 @@ const POLL: Duration = Duration::from_millis(20);
 /// output read so far is used.
 const READER_GRACE: Duration = Duration::from_secs(2);
 
-/// Reads a pipe to EOF on its own thread into a shared buffer.
+/// How often a reader wakes to see whether it was told to stop.
+const READER_WAKE_MS: i32 = 50;
+
+/// Kept of stderr (the rest is read and dropped, so git never blocks on it).
+const MAX_STDERR: usize = 64 * 1024;
+
+/// Reads a pipe to EOF on its own thread into a shared buffer, keeping at most `keep` bytes.
+/// The thread polls, so [`finish`](Drain::finish) can stop it and join it in bounded time
+/// even while a grandchild holds the pipe open.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
     done: mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    /// More than `keep` bytes arrived.
+    full: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// What a [`Drain`] read.
+struct Drained {
+    bytes: Vec<u8>,
+    /// More arrived than was kept.
+    full: bool,
 }
 
 impl Drain {
-    fn start(pipe: Option<impl Read + Send + 'static>) -> Drain {
+    /// `stop_when_full`: stop reading once more than `keep` bytes came (the writer then
+    /// blocks, and the caller stops it); otherwise the excess is read and dropped.
+    fn start(
+        pipe: Option<impl Read + AsRawFd + Send + 'static>,
+        keep: usize,
+        stop_when_full: bool,
+    ) -> Drain {
         let buf = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let full = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
-        let shared = Arc::clone(&buf);
-        std::thread::spawn(move || {
-            if let Some(mut p) = pipe {
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match p.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend_from_slice(&chunk[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+        let (shared, stopped, overflow) = (Arc::clone(&buf), Arc::clone(&stop), Arc::clone(&full));
+        let thread = std::thread::Builder::new()
+            .name("22nd-git-reader".into())
+            .spawn(move || {
+                if let Some(mut p) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    while !stopped.load(Ordering::Acquire) {
+                        let mut fds = libc::pollfd {
+                            fd: p.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: one valid pollfd on a fd this thread owns.
+                        let rc = unsafe { libc::poll(&mut fds, 1, READER_WAKE_MS) };
+                        if rc < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if rc == 0 {
+                            continue;
+                        }
+                        match p.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let mut b = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let room = keep.saturating_sub(b.len());
+                                b.extend_from_slice(&chunk[..n.min(room)]);
+                                if n > room {
+                                    overflow.store(true, Ordering::Release);
+                                    if stop_when_full {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
                     }
                 }
-            }
-            let _ = tx.send(());
-        });
-        Drain { buf, done }
+                let _ = tx.send(());
+            })
+            .ok();
+        Drain {
+            buf,
+            done,
+            stop,
+            full,
+            thread,
+        }
     }
 
-    /// The bytes read once the pipe closed, or by `until` (whatever arrived by then).
-    fn finish(self, until: Instant) -> Vec<u8> {
+    fn full(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
+    /// The bytes read once the pipe closed, or by `until` (whatever arrived by then). The
+    /// reader is then stopped and joined (it wakes within `READER_WAKE_MS`).
+    fn finish(mut self, until: Instant) -> Drained {
         let _ = self
             .done
             .recv_timeout(until.saturating_duration_since(Instant::now()));
-        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        Drained {
+            bytes: std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner())),
+            full: self.full(),
+        }
     }
 }
 
@@ -119,22 +195,55 @@ pub fn run_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, WorkspaceError> {
+    let c = run_capture(cwd, args, timeout, usize::MAX)?;
+    if c.status.success() {
+        Ok(String::from_utf8_lossy(&c.stdout).into_owned())
+    } else {
+        Err(WorkspaceError::Git {
+            command: redact(&describe(args)),
+            stderr: redact(&String::from_utf8_lossy(&c.stderr)),
+        })
+    }
+}
+
+/// What [`run_capture`] got from a git that finished (or was stopped at the output cap).
+pub struct Capture {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    /// At most 64 KiB.
+    pub stderr: Vec<u8>,
+    /// stdout went over `max_stdout`: git (and its group) was killed, `stdout` holds the first
+    /// `max_stdout` bytes.
+    pub truncated: bool,
+}
+
+/// Run git in its own process group with a bound, reading at most `max_stdout` bytes of
+/// output. On timeout, or once the output passes the cap, the whole group is killed while
+/// git is still unreaped (its pid, the pgid, cannot name another process then); once git has
+/// exited on its own its group is never signalled. A grandchild holding the pipes delays the
+/// result by at most `READER_GRACE`, and the reader threads are always joined.
+pub fn run_capture(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Capture, WorkspaceError> {
     let mut child = git(cwd, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
     let pgid = child.id() as i32;
-    let stdout = Drain::start(child.stdout.take());
-    let stderr = Drain::start(child.stderr.take());
+    let stdout = Drain::start(child.stdout.take(), max_stdout, true);
+    let stderr = Drain::start(child.stderr.take(), MAX_STDERR, false);
     // Signal git's group only while git is unreaped: until then its pid (= the pgid) cannot
     // name another process. Once reaped, the group is never signalled again.
-    let kill_unreaped = |child: &mut std::process::Child| {
+    let kill_unreaped = |child: &mut Child| {
         // SAFETY: plain syscall; a negative pid addresses git's own process group, reserved
         // while its leader is not reaped.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.kill();
-        let _ = child.wait();
+        child.wait()
     };
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -142,12 +251,19 @@ pub fn run_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                kill_unreaped(&mut child);
+                let _ = kill_unreaped(&mut child);
+                let now = Instant::now();
+                let _ = (stdout.finish(now), stderr.finish(now));
                 return Err(e.into());
             }
         }
+        if stdout.full() {
+            break kill_unreaped(&mut child)?;
+        }
         if Instant::now() >= deadline {
-            kill_unreaped(&mut child);
+            let _ = kill_unreaped(&mut child);
+            let now = Instant::now();
+            let _ = (stdout.finish(now), stderr.finish(now));
             return Err(WorkspaceError::TimedOut {
                 command: redact(&describe(args)),
                 after_secs: timeout.as_secs_f64().ceil() as u64,
@@ -156,18 +272,16 @@ pub fn run_with_timeout(
         std::thread::sleep(POLL);
     };
     // git has exited; a grandchild may still hold the pipes. Wait a bounded time for EOF,
-    // then take what was read (all git itself wrote) and leave the reader threads behind.
+    // then take what was read (all git itself wrote) and stop the readers.
     let until = Instant::now() + READER_GRACE;
     let out = stdout.finish(until);
     let err = stderr.finish(until);
-    if status.success() {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    } else {
-        Err(WorkspaceError::Git {
-            command: redact(&describe(args)),
-            stderr: redact(&String::from_utf8_lossy(&err)),
-        })
-    }
+    Ok(Capture {
+        status,
+        stdout: out.bytes,
+        stderr: err.bytes,
+        truncated: out.full,
+    })
 }
 
 /// Replace `scheme://user:pass@` (or `scheme://token@`) with `scheme://***@`.
@@ -191,4 +305,29 @@ pub fn redact(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    /// Final review S17: a reader whose pipe stays open (a daemonised helper holds it) is
+    /// stopped and joined once the grace ends, instead of being left blocked forever.
+    #[test]
+    fn a_held_pipe_does_not_leak_its_reader() {
+        let (held, read) = UnixStream::pair().unwrap();
+        (&held).write_all(b"partial").unwrap();
+        let drain = Drain::start(Some(read), usize::MAX, false);
+        let start = Instant::now();
+        let got = drain.finish(Instant::now() + Duration::from_millis(100));
+        assert_eq!(got.bytes, b"partial");
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "finish took {:?}",
+            start.elapsed()
+        );
+        drop(held);
+    }
 }
