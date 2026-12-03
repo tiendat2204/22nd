@@ -16,7 +16,8 @@ use twenty2nd_proto::{
 };
 use twenty2nd_term::{CommandSpec, Exit, Screen, Size};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+// Generous: only failures wait this long, and a loaded machine (parallel builds) is slow.
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn temp_home() -> TempDir {
     tempfile::Builder::new()

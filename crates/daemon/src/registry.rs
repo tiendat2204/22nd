@@ -905,17 +905,19 @@ mod tests {
         let reg = Registry::new(1, null_probe_factory());
         let id = session_with_history(&reg, 3000);
         // Chunks are bounded by cells (about 800 rows here): make each one slow.
-        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(60))));
+        // Each chunk takes 500 ms, so the whole scan takes about 2 s: a freeze well under that
+        // proves it did not wait for the scan, with room for a loaded machine.
+        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(500))));
         let (tx, rx) = mpsc::channel();
         reg.search_then(id, "foo".into(), Default::default(), move |o| {
             let _ = tx.send(o);
         })
         .unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(100));
         let t = Instant::now();
         let frozen = reg.freeze_all();
         assert!(
-            t.elapsed() < Duration::from_millis(500),
+            t.elapsed() < Duration::from_millis(1200),
             "freeze waited {:?} for the scan",
             t.elapsed()
         );
