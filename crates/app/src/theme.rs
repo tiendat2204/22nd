@@ -1,26 +1,20 @@
-//! Portfolio palette and fonts.
+//! Palette (aliases of the design tokens) and fonts.
 
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily};
 
-pub const BG: Color32 = Color32::from_rgb(0x09, 0x09, 0x0b);
-pub const FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
-pub const DIM: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
-pub const FAINT: Color32 = Color32::from_rgb(0x71, 0x71, 0x7a);
-pub const SURFACE: Color32 = Color32::from_rgb(0x27, 0x27, 0x2a);
-/// Agent running (terminal palette green).
-pub const GREEN: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
-/// Agent waiting on the user (terminal palette yellow).
-pub const YELLOW: Color32 = Color32::from_rgb(0xfa, 0xcc, 0x15);
-/// 1 px rules between regions.
-pub const HAIRLINE: Color32 = SURFACE;
-/// Rules between rows inside a group.
-pub const RULE2: Color32 = Color32::from_rgb(0x18, 0x18, 0x1b);
-/// Selected sidebar row and active tab background.
-pub const SEL: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
-/// Diagonal hatch lines in empty areas.
-pub const HATCH: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x22);
+pub use twenty2nd_ui::tokens::{
+    COLOR_BG as BG, COLOR_DIM as DIM, COLOR_FAINT as FAINT, COLOR_FG as FG, COLOR_RULE as HAIRLINE,
+    COLOR_RULE_SOFT as RULE2, COLOR_RUNNING as GREEN, COLOR_SELECTED as SEL,
+    COLOR_SURFACE as SURFACE, COLOR_WAITING as YELLOW,
+};
+
+/// Docked dialog bands and the open account picker sit on this, a step above `BG`
+/// (context-a `.band`, `.pick`).
+pub const PANEL: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0e);
+/// A hovered sidebar row (context-a `.row.hov`).
+pub const ROW_HOVER: Color32 = twenty2nd_ui::tokens::COLOR_HATCH_BASE;
 
 /// Font family name for IBM Plex Mono Bold (regular Plex Mono is `FontFamily::Monospace`).
 pub const MONO_BOLD: &str = "plex-mono-bold";
@@ -88,61 +82,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(MONO_BOLD.into()), bold);
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(twenty2nd_ui::fonts::with_ui_fonts(fonts));
 }
 
-/// Dark, square, monospace egui style for dialogs and menus.
+/// The design system's square, shadowless dark style (both themes).
 pub fn install_style(ctx: &egui::Context) {
-    use egui::{CornerRadius, FontId, Shadow, Stroke, TextStyle};
-    ctx.all_styles_mut(|style| {
-        let v = &mut style.visuals;
-        v.dark_mode = true;
-        v.panel_fill = BG;
-        v.window_fill = BG;
-        v.extreme_bg_color = BG;
-        v.faint_bg_color = SEL;
-        v.window_stroke = Stroke::new(1.0, SURFACE);
-        v.window_corner_radius = CornerRadius::ZERO;
-        v.menu_corner_radius = CornerRadius::ZERO;
-        v.window_shadow = Shadow::NONE;
-        v.popup_shadow = Shadow::NONE;
-        v.selection.bg_fill = SURFACE;
-        v.selection.stroke = Stroke::new(1.0, FG);
-        v.warn_fg_color = YELLOW;
-        v.error_fg_color = YELLOW;
-        for w in [
-            &mut v.widgets.noninteractive,
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-            &mut v.widgets.open,
-        ] {
-            w.corner_radius = CornerRadius::ZERO;
-            w.expansion = 0.0;
-        }
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, SURFACE);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, DIM);
-        v.widgets.inactive.bg_fill = BG;
-        v.widgets.inactive.weak_bg_fill = BG;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, SURFACE);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, DIM);
-        v.widgets.hovered.bg_fill = SEL;
-        v.widgets.hovered.weak_bg_fill = SEL;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, FAINT);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, FG);
-        v.widgets.active.bg_fill = SURFACE;
-        v.widgets.active.weak_bg_fill = SURFACE;
-        v.widgets.active.bg_stroke = Stroke::new(1.0, FG);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, FG);
-        style.text_styles = [
-            (TextStyle::Small, FontId::monospace(10.0)),
-            (TextStyle::Body, FontId::monospace(12.5)),
-            (TextStyle::Button, FontId::monospace(12.5)),
-            (TextStyle::Monospace, FontId::monospace(12.5)),
-            (TextStyle::Heading, FontId::monospace(16.0)),
-        ]
-        .into();
-    });
+    twenty2nd_ui::style::apply(ctx);
 }
 
 #[cfg(test)]
@@ -172,6 +117,38 @@ mod tests {
             .copied()
             .filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c)))
             .collect()
+    }
+
+    #[test]
+    fn theme_aliases_tokens() {
+        use twenty2nd_ui::tokens as t;
+        assert_eq!(
+            [BG, FG, DIM, FAINT, SURFACE, HAIRLINE, GREEN, YELLOW],
+            [
+                t::COLOR_BG,
+                t::COLOR_FG,
+                t::COLOR_DIM,
+                t::COLOR_FAINT,
+                t::COLOR_SURFACE,
+                t::COLOR_RULE,
+                t::COLOR_RUNNING,
+                t::COLOR_WAITING
+            ]
+        );
+        assert_eq!(BG, Color32::from_rgb(0x09, 0x09, 0x0b));
+        assert_eq!(HAIRLINE, Color32::from_rgb(0x27, 0x27, 0x2a));
+    }
+
+    /// The design system's families (Doto, Plex SemiBold, Lucide) sit on top of the app's
+    /// Plex chain, so icons never fall back to a box.
+    #[test]
+    fn ui_fonts_are_installed() {
+        let ctx = fonts_ctx(false);
+        let icon = twenty2nd_ui::fonts::icon(14.0);
+        let trash = twenty2nd_ui::icons::Icon::Trash2.char();
+        assert!(ctx.fonts_mut(|f| f.has_glyph(&icon, trash)));
+        assert!(ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::monospace(12.5), trash)));
+        assert!(ctx.fonts_mut(|f| f.has_glyph(&twenty2nd_ui::fonts::title(), '2')));
     }
 
     #[test]

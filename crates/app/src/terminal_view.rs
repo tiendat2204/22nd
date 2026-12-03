@@ -15,10 +15,10 @@ use unicode_normalization::UnicodeNormalization;
 use crate::selection::{row_span, Anchored, Point};
 use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
 
-const FONT_SIZE: f32 = 14.0;
+const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
 /// Inset between the pane edge and the grid, in points.
-const PADDING_X: f32 = 14.0;
-const PADDING_Y: f32 = 8.0;
+const PADDING_X: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD_X;
+const PADDING_Y: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD_Y;
 
 /// Grid that fits in `available` points with cells of `cell` points (floored, at least 2x1).
 pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
@@ -112,6 +112,9 @@ impl TerminalView {
         let cell = ui
             .ctx()
             .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
+        // Rows are `FONT_TERM_LINE` apart (ui-2 `.term` 12.5/19); glyphs sit centred in them.
+        let row_h = cell.y;
+        let cell = egui::vec2(cell.x, cell.y.max(twenty2nd_ui::tokens::FONT_TERM_LINE));
 
         let inner = rect.shrink2(egui::vec2(PADDING_X, PADDING_Y));
         let ppp = ui.ctx().pixels_per_point();
@@ -173,6 +176,7 @@ impl TerminalView {
             painter: &painter,
             origin,
             cell,
+            text_dy: snap((cell.y - row_h) / 2.0),
             font,
             bold,
         };
@@ -192,8 +196,9 @@ impl TerminalView {
             if block.is_some() {
                 painter.rect_filled(rect, 0.0, FG);
             } else {
-                let stroke = Stroke::new(1.0, if focused { FG } else { FAINT });
-                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+                // Unfocused: a flat surface block (no outline box), the glyph stays readable.
+                let _ = focused;
+                painter.rect_filled(rect, 0.0, SURFACE);
             }
         }
         renderer.glyphs(&screen, block);
@@ -578,6 +583,8 @@ struct Renderer<'a> {
     painter: &'a egui::Painter,
     origin: Pos2,
     cell: egui::Vec2,
+    /// Glyphs are drawn this far below the top of their cell.
+    text_dy: f32,
     font: FontId,
     bold: FontId,
 }
@@ -651,7 +658,7 @@ impl Renderer<'_> {
                     }
                     Glyph::Run { col, text, style } => {
                         self.painter.text(
-                            self.pos(col, row),
+                            self.pos(col, row) + egui::vec2(0.0, self.text_dy),
                             Align2::LEFT_TOP,
                             text,
                             self.font(style.bold),
@@ -683,7 +690,7 @@ impl Renderer<'_> {
         let galley = self
             .painter
             .layout_no_wrap(text.to_owned(), self.font(style.bold), style.fg);
-        let mut pos = self.pos(col, row);
+        let mut pos = self.pos(col, row) + egui::vec2(0.0, self.text_dy);
         if wide {
             pos.x += ((2.0 * self.cell.x - galley.size().x) / 2.0).max(0.0);
         }
@@ -697,7 +704,8 @@ impl Renderer<'_> {
             .layout_no_wrap(text.to_owned(), self.font.clone(), FG);
         let rect = Rect::from_min_size(pos, egui::vec2(galley.size().x, self.cell.y));
         self.painter.rect_filled(rect, 0.0, BG);
-        self.painter.galley(pos, galley, FG);
+        self.painter
+            .galley(pos + egui::vec2(0.0, self.text_dy), galley, FG);
         self.painter
             .hline(rect.x_range(), rect.max.y - 1.0, Stroke::new(1.0, FG));
     }

@@ -1,0 +1,211 @@
+// R5: the whole app's shapes at 1x / 1.5x / 2x and at the 800×500 minimum window.
+// Included from `workspace_view::tests` so it can drive the view through its test harness.
+
+use super::*;
+use eframe::egui::{Color32, Shape};
+use twenty2nd_ui::paint::hair_width;
+use twenty2nd_ui::tokens::{COLOR_HATCH, COLOR_RULE, COLOR_RULE_SOFT};
+
+/// Run a few frames of `h` at `size` and `ppp`; return the last output.
+fn shot(h: &mut Harness, size: egui::Vec2, ppp: f32) -> egui::FullOutput {
+    // As `main` does: the app's fonts, then the design system's style (once per harness).
+    let styled = egui::Id::unique("22nd-visual-check-styled");
+    if !h.ctx.data(|d| d.get_temp::<bool>(styled).unwrap_or(false)) {
+        crate::theme::install_fonts(&h.ctx);
+        crate::theme::install_style(&h.ctx);
+        h.ctx.data_mut(|d| d.insert_temp(styled, true));
+    }
+    h.ctx.set_pixels_per_point(ppp);
+    let mut last = None;
+    for _ in 0..4 {
+        h.time += 0.1;
+        let input = egui::RawInput {
+            time: Some(h.time),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let view = &mut h.view;
+        let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
+        out.textures_delta.clear();
+        last = Some(out);
+    }
+    last.unwrap()
+}
+
+fn walk<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+    match shape {
+        Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+        s => out.push(s),
+    }
+}
+
+fn flat(out: &egui::FullOutput) -> Vec<&Shape> {
+    let mut v = Vec::new();
+    for c in &out.shapes {
+        walk(&c.shape, &mut v);
+    }
+    v
+}
+
+/// Rules and hatch lines are whole-pixel hairlines at every scale.
+fn assert_hairlines(out: &egui::FullOutput, ppp: f32) {
+    let want = hair_width(ppp);
+    for s in flat(out) {
+        if let Shape::LineSegment { stroke, .. } = s {
+            if [COLOR_RULE, COLOR_RULE_SOFT, COLOR_HATCH].contains(&stroke.color) {
+                assert!(
+                    (stroke.width - want).abs() < 1e-3,
+                    "hairline {} at ppp {ppp}, want {want}",
+                    stroke.width
+                );
+            }
+        }
+    }
+}
+
+/// egui's own default look: fills and the selection blue never show up.
+fn assert_no_default_egui_look(out: &egui::FullOutput) {
+    let defaults = [
+        Color32::from_rgb(0x1b, 0x1b, 0x1b),
+        Color32::from_rgb(0x3c, 0x3c, 0x3c),
+        Color32::from_rgb(0x5a, 0x5a, 0x5a),
+        Color32::from_rgb(0x90, 0xd1, 0xff),
+    ];
+    for s in flat(out) {
+        let colors: Vec<Color32> = match s {
+            Shape::Rect(r) => vec![r.fill, r.stroke.color],
+            Shape::LineSegment { stroke, .. } => vec![stroke.color],
+            Shape::Path(p) => vec![p.fill],
+            _ => Vec::new(),
+        };
+        for c in colors {
+            assert!(!defaults.contains(&c), "default egui colour {c:?} in {s:?}");
+        }
+    }
+}
+
+fn check(out: &egui::FullOutput, ppp: f32) {
+    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    assert_hairlines(out, ppp);
+    assert_no_default_egui_look(out);
+}
+
+/// Main state: a worktree with two stacked panes, an agent in the first.
+fn main_state() -> Harness {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::D, true);
+    h.settle();
+    let first = h.tab().leaves()[0].1;
+    let running = twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state: AgentState::Running,
+        attention: false,
+    };
+    if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
+        i.status = running;
+    }
+    if let Some(i) = h.view.infos.get_mut(&first) {
+        i.status = running;
+    }
+    h
+}
+
+fn delete_state() -> Harness {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.view
+        .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+    h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+    h
+}
+
+fn accounts_state() -> (tempfile::TempDir, Harness) {
+    let (dir, home) = temp_accounts();
+    home.install().unwrap();
+    home.add(Tool::Claude, "Work", 0).unwrap();
+    let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    h.until(|v| v.accounts.states().iter().any(|s| !s.accounts.is_empty()));
+    h.view.accounts.toggle(Tool::Claude);
+    (dir, h)
+}
+
+fn empty_state() -> Harness {
+    Harness::with(MemoryWorkspace::new(Vec::new()))
+}
+
+#[test]
+fn whole_app_audit_at_scales() {
+    let size = egui::vec2(1440.0, 900.0);
+    let (_dir, accounts) = accounts_state();
+    let mut states = [main_state(), delete_state(), accounts, empty_state()];
+    for h in &mut states {
+        for ppp in [1.0, 1.5, 2.0] {
+            check(&shot(h, size, ppp), ppp);
+        }
+    }
+}
+
+#[test]
+fn narrow_window_layout() {
+    let size = egui::vec2(800.0, 500.0);
+    let frame = chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size));
+    let parts = [frame.title_cell, frame.tabbar, frame.sidebar, frame.main, frame.status];
+    for (i, a) in parts.iter().enumerate() {
+        for b in &parts[i + 1..] {
+            assert!(!a.intersects(b.shrink(0.5)), "{a:?} overlaps {b:?}");
+        }
+    }
+    for ppp in [1.0, 2.0] {
+        let mut h = main_state();
+        let out = shot(&mut h, size, ppp);
+        check(&out, ppp);
+        for s in flat(&out) {
+            if let Shape::Text(t) = s {
+                let r = t.visual_bounding_rect();
+                if r.max.y <= frame.title_cell.max.y && r.max.x <= frame.title_cell.max.x {
+                    assert!(
+                        r.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH,
+                        "{:?} under the traffic lights",
+                        t.galley.text()
+                    );
+                }
+                assert!(r.max.x <= size.x + 0.5, "{:?} past the window", t.galley.text());
+            }
+        }
+        // The terminal takes the whole pane width: no info column (the facts are in the
+        // status line).
+        assert!(!flat(&out).iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "agent")));
+    }
+}
+
+#[test]
+fn no_default_egui_look() {
+    let size = egui::vec2(1280.0, 800.0);
+    assert_no_default_egui_look(&shot(&mut main_state(), size, 1.0));
+    assert_no_default_egui_look(&shot(&mut delete_state(), size, 1.0));
+    // Context menus too: right-click a worktree row.
+    let mut h = main_state();
+    crate::theme::install_fonts(&h.ctx);
+    crate::theme::install_style(&h.ctx);
+    let pos = egui::pos2(60.0, 36.0 + 78.0 + 24.0 + 28.0 + 24.0 + 12.0);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        h.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let out = shot(&mut h, size, 1.0);
+    assert!(
+        flat(&out)
+            .iter()
+            .any(|s| matches!(s, Shape::Text(t) if t.galley.text().contains("Delete worktree"))),
+        "context menu open"
+    );
+    check(&out, 1.0);
+}

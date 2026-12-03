@@ -1,6 +1,9 @@
 mod accounts_panel;
 mod accounts_view;
+mod band;
 mod bundle_paths;
+mod chrome;
+mod controls;
 mod daemon_gate;
 mod daemon_link;
 mod dialogs;
@@ -14,6 +17,7 @@ mod panes;
 mod selection;
 mod shortcuts;
 mod sidebar;
+mod status_line;
 mod tabs;
 mod terminal_view;
 mod theme;
@@ -95,6 +99,12 @@ impl eframe::App for App {
     }
 }
 
+/// The 256 px app icon (the bundle uses `22nd.icns`; this one is for `cargo run`).
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/22nd-256.png"))
+        .unwrap_or_default()
+}
+
 fn main() -> eframe::Result {
     let args = wiring::parse_args(std::env::args().skip(1));
     let paths = match Paths::from_env() {
@@ -113,7 +123,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([720.0, 420.0]),
+            .with_min_inner_size([800.0, 500.0])
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_icon(app_icon()),
         ..Default::default()
     };
     if !startup.keeps_default_menu() {

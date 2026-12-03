@@ -1,0 +1,197 @@
+//! The terminal-native window frame (`ui-2-terminal-native`, `context-a`): a title cell over the
+//! sidebar (native traffic lights, Doto `22nd`, version), the tab bar beside it, the sidebar,
+//! the main column and the status line across the bottom.
+
+use eframe::egui::{self, pos2, Align2, Painter, Rect, Sense};
+use twenty2nd_ui::fonts::{self, tracked};
+use twenty2nd_ui::paint::{hline, plus_mark, vline};
+use twenty2nd_ui::tokens::{
+    FONT_CAP_SIZE, FONT_CAP_TRACKING, LAYOUT_SIDEBAR_WIDTH, LAYOUT_SIDE_PAD, LAYOUT_STATUS_HEIGHT,
+    LAYOUT_TITLE_HEIGHT,
+};
+
+use crate::theme::{BG, FAINT, FG, HAIRLINE};
+
+/// Room the native traffic lights take at the left of the title row.
+pub const TRAFFIC_LIGHTS_WIDTH: f32 = 62.0;
+/// Gap between the traffic lights and the Doto `22nd` (context-a `.title .doto` margin).
+const TITLE_GAP: f32 = 8.0;
+
+/// The frame's regions, in window points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLayout {
+    pub title_cell: Rect,
+    pub tabbar: Rect,
+    pub sidebar: Rect,
+    pub main: Rect,
+    pub status: Rect,
+}
+
+/// Split `window` into the frame: a `LAYOUT_TITLE_HEIGHT` row (title cell over the sidebar,
+/// tab bar beside it), the `LAYOUT_SIDEBAR_WIDTH` sidebar, the main column and the
+/// `LAYOUT_STATUS_HEIGHT` status line. Never yields a negative rect.
+pub fn frame_layout(window: Rect) -> FrameLayout {
+    let side_w = LAYOUT_SIDEBAR_WIDTH.min(window.width()).max(0.0);
+    let title_h = LAYOUT_TITLE_HEIGHT.min(window.height());
+    let status_top = (window.max.y - LAYOUT_STATUS_HEIGHT).max(window.min.y + title_h);
+    let split_x = window.min.x + side_w;
+    let top = window.min.y + title_h;
+    FrameLayout {
+        title_cell: Rect::from_min_max(window.min, pos2(split_x, top)),
+        tabbar: Rect::from_min_max(pos2(split_x, window.min.y), pos2(window.max.x, top)),
+        sidebar: Rect::from_min_max(pos2(window.min.x, top), pos2(split_x, status_top)),
+        main: Rect::from_min_max(pos2(split_x, top), pos2(window.max.x, status_top)),
+        status: Rect::from_min_max(pos2(window.min.x, status_top), window.max),
+    }
+}
+
+/// Left edge of the Doto `22nd` in the title cell.
+pub fn title_x(rect: Rect) -> f32 {
+    rect.min.x + TRAFFIC_LIGHTS_WIDTH + LAYOUT_SIDE_PAD + TITLE_GAP
+}
+
+/// The title cell: empty at the left for the native traffic lights, then Doto `22nd`, the
+/// version on the right in faint caps, rules right and bottom. The empty part drags the window.
+pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, BG);
+    let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), FG);
+    let y = rect.center().y - title.size().y / 2.0;
+    painter.galley(pos2(title_x(rect), y), title, FG);
+    let version = painter.layout_job(tracked(
+        &format!("V{}", env!("CARGO_PKG_VERSION")),
+        egui::FontId::monospace(FONT_CAP_SIZE),
+        FAINT,
+        FONT_CAP_TRACKING,
+    ));
+    let at = Align2::RIGHT_CENTER.anchor_size(
+        pos2(rect.max.x - LAYOUT_SIDE_PAD, rect.center().y),
+        version.size(),
+    );
+    painter.galley(at.min, version, FAINT);
+    vline(&painter, rect.max.x - 0.5, rect.y_range(), HAIRLINE);
+    hline(&painter, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
+    drag_area(ui, rect, egui::Id::unique("22nd-title-drag"));
+}
+
+/// Pressing the primary button in `rect` (and not on a widget above it) drags the window.
+pub fn drag_area(ui: &egui::Ui, rect: Rect, id: egui::Id) {
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let zoomed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!zoomed));
+    }
+}
+
+/// The spec sheet's two faint `+` marks where the sidebar's right rule meets the title row
+/// and the status line.
+pub fn sidebar_marks(painter: &Painter, layout: &FrameLayout) {
+    let x = layout.sidebar.max.x - 0.5;
+    plus_mark(painter, pos2(x, layout.sidebar.min.y - 0.5), FAINT);
+    plus_mark(painter, pos2(x, layout.sidebar.max.y + 0.5), FAINT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::vec2;
+
+    fn window(w: f32, h: f32) -> Rect {
+        Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))
+    }
+
+    fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    }
+
+    #[test]
+    fn frame_layout_mockup() {
+        let l = frame_layout(window(1440.0, 900.0));
+        assert_eq!(l.title_cell, r(0.0, 0.0, 300.0, 36.0));
+        assert_eq!(l.tabbar, r(300.0, 0.0, 1440.0, 36.0));
+        assert_eq!(l.sidebar, r(0.0, 36.0, 300.0, 876.0));
+        assert_eq!(l.main, r(300.0, 36.0, 1440.0, 876.0));
+        assert_eq!(l.status, r(0.0, 876.0, 1440.0, 900.0));
+    }
+
+    #[test]
+    fn frame_layout_minimum() {
+        let l = frame_layout(window(800.0, 500.0));
+        assert_eq!(l.main.width(), 500.0);
+        for rect in [l.title_cell, l.tabbar, l.sidebar, l.main, l.status] {
+            assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{rect:?}");
+        }
+        // A window smaller than the frame still gives no negative rect.
+        let tiny = frame_layout(window(100.0, 20.0));
+        for rect in [
+            tiny.title_cell,
+            tiny.tabbar,
+            tiny.sidebar,
+            tiny.main,
+            tiny.status,
+        ] {
+            assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{rect:?}");
+        }
+    }
+
+    fn run(ppp: f32, add: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::install_style(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(window(1440.0, 900.0)),
+            viewports: std::iter::once((
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(ppp),
+                    ..Default::default()
+                },
+            ))
+            .collect(),
+            ..Default::default()
+        };
+        let mut add = add;
+        let mut out = ctx.run_ui(input(), &mut add);
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input(), &mut add);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn text_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn title_cell_text_clears_traffic_lights() {
+        let out = run(1.0, |ui| title_cell(ui, r(0.0, 0.0, 300.0, 36.0)));
+        let texts = text_rects(&out);
+        let (_, title) = texts.iter().find(|(t, _)| t == "22nd").expect("22nd drawn");
+        assert!(title.min.x > TRAFFIC_LIGHTS_WIDTH + 14.0, "{title:?}");
+        assert!(title.max.x < 300.0);
+    }
+
+    #[test]
+    fn frame_passes_audit() {
+        for ppp in [1.0, 1.5, 2.0] {
+            let out = run(ppp, |ui| {
+                let l = frame_layout(window(1440.0, 900.0));
+                title_cell(ui, l.title_cell);
+                sidebar_marks(ui.painter(), &l);
+            });
+            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+        }
+    }
+}

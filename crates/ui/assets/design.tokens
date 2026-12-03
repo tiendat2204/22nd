@@ -37,6 +37,7 @@ color.waiting_hover = #fde047     # sheet-a .v-warning.hover
 color.waiting_pressed = #ca8a04   # sheet-a .v-warning.pressed
 color.key_rule = #09090b38        # sheet-a .btn .k border-left rgba(9,9,11,.22)
 color.busy_stripe = #09090b4d     # sheet-a .btn.busy stripes rgba(9,9,11,.30)
+color.scrim = #09090b96           # band dim over the window behind it, rgba(9,9,11,.59)
 
 # Type
 font.body_size = 12.5             # ui-2 html, body font size
