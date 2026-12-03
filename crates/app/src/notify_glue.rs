@@ -513,17 +513,24 @@ impl WorkspaceView {
     }
 
     /// The session with keyboard focus in the selected worktree (the one place that knows
-    /// how a focused session is found).
-    fn focused_session_now(&self) -> Option<SessionId> {
+    /// how a focused session is found): `None` while CHANGES or the Accounts screen covers
+    /// the terminals, else the focused group's focused pane.
+    pub(crate) fn focused_session_now(&self) -> Option<SessionId> {
         // A terminal hidden behind CHANGES or the Accounts screen is not being watched.
         if self.changes.is_some() || self.accounts.screen_open() {
             return None;
         }
+        self.focused_pane_session()
+    }
+
+    /// The focused pane's session in the selected worktree: the focused group's active tab,
+    /// its focused pane (shown or not; the status line still describes it).
+    pub(crate) fn focused_pane_session(&self) -> Option<SessionId> {
         self.layout
             .selected
             .as_ref()
             .and_then(|s| self.layout.worktrees.get(s))
-            .and_then(|w| w.tabs.get(w.active))
+            .and_then(|w| w.active_tab())
             .and_then(|t| t.focused_session())
             .filter(|s| !is_provisional(*s))
     }

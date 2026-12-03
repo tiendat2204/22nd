@@ -241,12 +241,12 @@ fn quota_refresh_goes_through_the_service() {
 fn log_in_on_the_screen_opens_a_login_tab() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let sel = h.view.layout.selected.clone().unwrap();
-    let tabs = h.view.layout.worktrees[&sel].tabs.len();
+    let tabs = h.view.layout.worktrees[&sel].tabs().count();
     click_text(&mut h, "LOG IN");
     h.frame(vec![]);
     let wt = &h.view.layout.worktrees[&sel];
-    assert_eq!(wt.tabs.len(), tabs + 1);
-    assert_eq!(wt.active, tabs, "the login tab is the active one");
+    assert_eq!(wt.tabs().count(), tabs + 1);
+    assert_eq!(wt.focused_group().active, tabs, "the login tab is the active one");
     // The screen gave way to the terminal so the login prompts are visible.
     assert!(!h.view.accounts.screen_open());
     assert!(has_text(&h.frame(vec![]), "WORKTREES"));

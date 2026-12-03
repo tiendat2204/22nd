@@ -14,10 +14,14 @@ mod draw;
 #[allow(dead_code, reason = "parts used by the dialog tests")]
 mod fake_backend;
 mod find_bar;
+mod group_view;
+mod groups;
 mod jobs;
 mod layout;
 mod panes;
 mod quota;
+#[cfg(test)]
+mod raster;
 mod selection;
 mod session_accounts;
 mod shortcuts;

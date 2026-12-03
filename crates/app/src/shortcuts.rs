@@ -18,6 +18,12 @@ pub enum Command {
     PrevWorktree,
     AddRepo,
     NewWorktree,
+    /// A new tab group right of / below the focused one (in-tab splits stay on ⌘D / ⌘⇧D).
+    SplitGroupRight,
+    SplitGroupDown,
+    /// Focus the next / previous tab group (reading order).
+    FocusNextGroup,
+    FocusPrevGroup,
     /// Show or hide the changed files and diff of the selected worktree.
     ToggleChanges,
     /// Open the Accounts screen (macOS settings shortcut).
@@ -47,6 +53,8 @@ pub fn command_for(key: Key, m: Modifiers) -> Option<Command> {
         return match key {
             Key::ArrowDown if !m.shift => Some(Command::NextWorktree),
             Key::ArrowUp if !m.shift => Some(Command::PrevWorktree),
+            Key::ArrowRight if !m.shift => Some(Command::FocusNextGroup),
+            Key::ArrowLeft if !m.shift => Some(Command::FocusPrevGroup),
             _ => None,
         };
     }
@@ -62,6 +70,9 @@ pub fn command_for(key: Key, m: Modifiers) -> Option<Command> {
         (Key::OpenBracket | Key::OpenCurlyBracket, true) => Command::PrevTab,
         (Key::O, false) => Command::AddRepo,
         (Key::N, false) => Command::NewWorktree,
+        (Key::Backslash, false) => Command::SplitGroupRight,
+        // With Shift held the layout may report `|` instead.
+        (Key::Backslash | Key::Pipe, true) => Command::SplitGroupDown,
         (Key::C, true) => Command::ToggleChanges,
         (Key::Comma, false) => Command::OpenAccounts,
         (k, false) => Command::SelectTab(digit(k)?),
@@ -155,6 +166,68 @@ mod tests {
         assert_eq!(command_for(Key::ArrowDown, cmd()), None);
         assert_eq!(command_for(Key::O, cmd()), Some(Command::AddRepo));
         assert_eq!(command_for(Key::N, cmd()), Some(Command::NewWorktree));
+    }
+
+    #[test]
+    fn group_shortcuts_do_not_clash() {
+        let alt = Modifiers { alt: true, ..cmd() };
+        assert_eq!(
+            command_for(Key::Backslash, cmd()),
+            Some(Command::SplitGroupRight)
+        );
+        assert_eq!(
+            command_for(Key::Backslash, cmd_shift()),
+            Some(Command::SplitGroupDown)
+        );
+        assert_eq!(
+            command_for(Key::Pipe, cmd_shift()),
+            Some(Command::SplitGroupDown)
+        );
+        assert_eq!(
+            command_for(Key::ArrowRight, alt),
+            Some(Command::FocusNextGroup)
+        );
+        assert_eq!(
+            command_for(Key::ArrowLeft, alt),
+            Some(Command::FocusPrevGroup)
+        );
+        // In-tab splits and pane focus keep their keys; plain ⌘← / ⌘→ go to the terminal.
+        assert_eq!(command_for(Key::D, cmd()), Some(Command::SplitRight));
+        assert_eq!(command_for(Key::D, cmd_shift()), Some(Command::SplitDown));
+        assert_eq!(command_for(Key::ArrowLeft, cmd()), None);
+        assert_eq!(command_for(Key::ArrowRight, cmd()), None);
+        assert_eq!(
+            command_for(Key::ArrowLeft, Modifiers { shift: true, ..alt }),
+            None
+        );
+        // Every bound key maps to one command only.
+        let keys = [
+            Key::T,
+            Key::W,
+            Key::D,
+            Key::O,
+            Key::N,
+            Key::C,
+            Key::Comma,
+            Key::Backslash,
+            Key::OpenBracket,
+            Key::CloseBracket,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for k in keys {
+            for m in [cmd(), cmd_shift(), alt] {
+                if let Some(c) = command_for(k, m) {
+                    assert!(
+                        seen.insert(format!("{c:?}"), (k, m)).is_none(),
+                        "{c:?} bound twice"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

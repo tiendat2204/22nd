@@ -7,15 +7,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use twenty2nd_proto::SessionInfo;
 
+pub use crate::groups::WorktreeTabs;
 use crate::panes::{PaneId, Tab};
 
-pub const LAYOUT_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct WorktreeTabs {
-    pub active: usize,
-    pub tabs: Vec<Tab>,
-}
+/// 1: one tab list per worktree (`{"active", "tabs"}`). 2: a group tree per worktree
+/// (`{"groups", "focused"}`, see `groups`); version-1 entries load as one group.
+pub const LAYOUT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +25,9 @@ pub struct LayoutFile {
     /// Daemon epoch the session ids in `worktrees` belong to; `None` in files written before
     /// it was saved (then the ids are not trusted).
     pub epoch: Option<u64>,
+    /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
+    #[serde(skip)]
+    pub keep_newer_file: bool,
 }
 
 impl Default for LayoutFile {
@@ -39,6 +39,7 @@ impl Default for LayoutFile {
             worktrees: BTreeMap::new(),
             next_pane: 1,
             epoch: None,
+            keep_newer_file: false,
         }
     }
 }
@@ -50,6 +51,39 @@ impl LayoutFile {
         self.next_pane = id.0 + 1;
         id
     }
+
+    /// Every pane id and every session shown once across all worktrees (see
+    /// `WorktreeTabs::dedupe`); worktrees left without tabs go, and `next_pane` moves past
+    /// every id in use.
+    pub fn dedupe(&mut self) -> bool {
+        let used = self
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs().flat_map(|t| t.leaves()))
+            .map(|(p, _)| p.0)
+            .max()
+            .unwrap_or(0);
+        let mut next = self.next_pane.max(used + 1).max(1);
+        let mut panes = BTreeSet::new();
+        let mut sessions = BTreeSet::new();
+        let mut changed = false;
+        for wt in self.worktrees.values_mut() {
+            changed |= wt.dedupe(&mut panes, &mut sessions, &mut || {
+                next += 1;
+                PaneId(next - 1)
+            });
+        }
+        self.next_pane = next;
+        self.worktrees.retain(|_, w| !w.is_empty());
+        changed
+    }
+}
+
+/// `<path>.v<version>.bak`.
+fn backup_path(path: &Path, version: u32) -> PathBuf {
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(format!(".v{version}.bak"));
+    PathBuf::from(bak)
 }
 
 /// The layout at `path`; default when missing. A file that cannot be parsed is moved aside to
@@ -60,7 +94,28 @@ pub fn load(path: &Path) -> LayoutFile {
         Err(_) => return LayoutFile::default(),
     };
     match serde_json::from_slice::<LayoutFile>(&bytes) {
-        Ok(layout) => layout,
+        Ok(mut layout) => {
+            if layout.version > LAYOUT_VERSION {
+                // A newer 22nd wrote it: keep a copy before this version writes over it.
+                let bak = backup_path(path, layout.version);
+                let kept = bak.exists() || std::fs::copy(path, &bak).is_ok();
+                eprintln!(
+                    "22nd: layout version {} is newer than {LAYOUT_VERSION}; reading what it \
+                     knows; {}",
+                    layout.version,
+                    if kept {
+                        format!("the original is kept as {}", bak.display())
+                    } else {
+                        "it could not be backed up, so it will not be overwritten".to_owned()
+                    }
+                );
+                layout.keep_newer_file = !kept;
+            }
+            // Older entries were migrated while parsing; the next save writes this version.
+            layout.version = LAYOUT_VERSION;
+            layout.dedupe();
+            layout
+        }
         Err(e) => {
             let mut bad = path.as_os_str().to_owned();
             bad.push(".bad");
@@ -73,6 +128,11 @@ pub fn load(path: &Path) -> LayoutFile {
 
 /// Write atomically (temp file + rename).
 pub fn save(path: &Path, layout: &LayoutFile) -> io::Result<()> {
+    if layout.keep_newer_file {
+        return Err(io::Error::other(
+            "the layout file is from a newer 22nd and has no backup; not overwriting it",
+        ));
+    }
     let json = serde_json::to_vec_pretty(layout).map_err(io::Error::other)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -94,7 +154,7 @@ pub fn reconcile_keeping(layout: &mut LayoutFile, sessions: &[SessionInfo], keep
     let mut shown = BTreeSet::new();
     let mut max_pane = 0;
     for wt in layout.worktrees.values_mut() {
-        wt.tabs.retain_mut(|tab| {
+        wt.retain_tabs(|tab| {
             for (pane, session) in tab.leaves() {
                 if !alive.contains(&session) {
                     if tab.close(pane).is_some_and(|c| c.tab_now_empty) {
@@ -107,7 +167,6 @@ pub fn reconcile_keeping(layout: &mut LayoutFile, sessions: &[SessionInfo], keep
             }
             true
         });
-        wt.active = wt.active.min(wt.tabs.len().saturating_sub(1));
     }
     layout.next_pane = layout.next_pane.max(max_pane + 1);
     for s in sessions.iter().filter(|s| !shown.contains(&s.id)) {
@@ -116,10 +175,9 @@ pub fn reconcile_keeping(layout: &mut LayoutFile, sessions: &[SessionInfo], keep
             .worktrees
             .entry(PathBuf::from(&s.tag))
             .or_default()
-            .tabs
-            .push(Tab::new(pane, s.id));
+            .push_tab(Tab::new(pane, s.id));
     }
-    layout.worktrees.retain(|_, wt| !wt.tabs.is_empty());
+    layout.worktrees.retain(|_, wt| !wt.is_empty());
 }
 
 #[cfg(test)]
@@ -152,21 +210,11 @@ mod tests {
         let p2 = l.alloc_pane();
         assert!(t1.split(Dir::Right, p2, 2, area(), egui::vec2(10.0, 10.0)));
         let t2 = Tab::new(l.alloc_pane(), 3);
-        l.worktrees.insert(
-            "/a".into(),
-            WorktreeTabs {
-                active: 1,
-                tabs: vec![t1, t2],
-            },
-        );
+        l.worktrees
+            .insert("/a".into(), WorktreeTabs::single(vec![t1, t2], 1));
         let t3 = Tab::new(l.alloc_pane(), 4);
-        l.worktrees.insert(
-            "/b".into(),
-            WorktreeTabs {
-                active: 0,
-                tabs: vec![t3],
-            },
-        );
+        l.worktrees
+            .insert("/b".into(), WorktreeTabs::single(vec![t3], 0));
         l.selected = Some("/a".into());
         l.collapsed = vec!["/r".into()];
         l.epoch = Some(0xfeed);
@@ -180,6 +228,197 @@ mod tests {
         let l = sample();
         save(&path, &l).unwrap();
         assert_eq!(load(&path), l);
+    }
+
+    /// `sample()` with `/a` split into two groups: tab 1 left, tab 2 (session 3) right.
+    fn grouped() -> LayoutFile {
+        let mut l = sample();
+        let a = l.worktrees.get_mut(Path::new("/a")).unwrap();
+        let g = a.focused;
+        assert!(a
+            .move_tab_to_new_group(
+                g,
+                1,
+                g,
+                crate::groups::Side::Right,
+                area(),
+                egui::vec2(100.0, 100.0)
+            )
+            .is_some());
+        l
+    }
+
+    #[test]
+    fn grouped_layout_round_trip() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("layout.json");
+        let l = grouped();
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 2"), "{text}");
+        assert!(text.contains("\"groups\""), "{text}");
+        let back = load(&path);
+        assert_eq!(back, l);
+        assert_eq!(back.worktrees[Path::new("/a")].group_count(), 2);
+    }
+
+    /// A version-1 file (written by M4) loads with each worktree as one group, keeps its
+    /// session ids and epoch (so sessions reattach), and saves as version 2.
+    #[test]
+    fn v1_layout_migrates_to_one_group() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("layout.json");
+        let v1 = r#"{
+          "version": 1,
+          "selected": "/a",
+          "collapsed": [],
+          "worktrees": {
+            "/a": {"active": 1, "tabs": [
+              {"root": {"Leaf": {"pane": 1, "session": 11}}, "focused": 1},
+              {"root": {"Split": {"dir": "Right", "ratio": 0.5,
+                 "a": {"Leaf": {"pane": 2, "session": 12}},
+                 "b": {"Leaf": {"pane": 3, "session": 13}}}}, "focused": 3}
+            ]}
+          },
+          "next_pane": 4,
+          "epoch": 77
+        }"#;
+        std::fs::write(&path, v1).unwrap();
+        let l = load(&path);
+        assert_eq!(l.version, LAYOUT_VERSION);
+        assert_eq!(l.epoch, Some(77));
+        let a = &l.worktrees[Path::new("/a")];
+        assert_eq!(a.group_count(), 1);
+        assert_eq!(a.focused_group().active, 1);
+        let sessions: Vec<u64> = a
+            .tabs()
+            .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
+            .collect();
+        assert_eq!(sessions, vec![11, 12, 13]);
+        assert_eq!(a.active_tab().unwrap().focused, PaneId(3));
+        // Bound to the same daemon, every session is still shown (reattach after a restart).
+        let mut bound = l.clone();
+        reconcile(
+            &mut bound,
+            &[info(11, "/a"), info(12, "/a"), info(13, "/a")],
+        );
+        assert_eq!(bound, l);
+        save(&path, &l).unwrap();
+        assert_eq!(load(&path), l);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"groups\""));
+    }
+
+    #[test]
+    fn reconcile_collapses_a_group_whose_sessions_died() {
+        let mut l = grouped();
+        // Session 3 (the right group's only tab) is gone.
+        reconcile(&mut l, &[info(1, "/a"), info(2, "/a"), info(4, "/b")]);
+        let a = &l.worktrees[Path::new("/a")];
+        assert_eq!(a.group_count(), 1);
+        assert_eq!(a.tabs().count(), 1);
+        // Orphans are adopted into the focused group.
+        let mut l = grouped();
+        reconcile(
+            &mut l,
+            &[
+                info(1, "/a"),
+                info(2, "/a"),
+                info(3, "/a"),
+                info(4, "/b"),
+                info(9, "/a"),
+            ],
+        );
+        let a = &l.worktrees[Path::new("/a")];
+        assert_eq!(a.group_count(), 2);
+        assert_eq!(a.focused_group().tabs.len(), 2);
+    }
+
+    /// A file from a newer 22nd: kept as `layout.json.v3.bak` before anything is written
+    /// over it, byte for byte.
+    #[test]
+    fn newer_layout_is_backed_up_before_it_is_overwritten() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("layout.json");
+        let newer = br#"{"version":3,"next_pane":5,"selected":"/a","future_field":{"x":1}}"#;
+        std::fs::write(&path, newer).unwrap();
+        let l = load(&path);
+        assert_eq!(l.selected.as_deref(), Some(Path::new("/a")));
+        let bak = dir.path().join("layout.json.v3.bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), newer);
+        save(&path, &l).unwrap();
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            newer,
+            "the backup is never rewritten"
+        );
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"version\": 2"));
+        // A backup that cannot be made: the newer file is left alone.
+        let ro = dir.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        let path = ro.join("layout.json");
+        std::fs::write(&path, newer).unwrap();
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+        std::fs::set_permissions(&ro, perms.clone()).unwrap();
+        let l = load(&path);
+        assert!(save(&path, &l).is_err());
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        std::fs::set_permissions(&ro, perms).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        assert!(l.keep_newer_file);
+        // Even where it could write, a layout marked so refuses.
+        let path = dir.path().join("other.json");
+        std::fs::write(&path, newer).unwrap();
+        assert!(save(&path, &l).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+    }
+
+    /// Two worktrees that share a pane id and a session (a hand-edited file): after loading
+    /// every pane id and every session is shown once, and new panes get fresh ids.
+    #[test]
+    fn load_makes_panes_and_sessions_unique() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("layout.json");
+        let mut l = LayoutFile::default();
+        l.worktrees.insert(
+            "/a".into(),
+            WorktreeTabs::single(vec![Tab::new(PaneId(1), 5), Tab::new(PaneId(2), 6)], 0),
+        );
+        l.worktrees.insert(
+            "/b".into(),
+            WorktreeTabs::single(vec![Tab::new(PaneId(1), 7), Tab::new(PaneId(3), 5)], 0),
+        );
+        l.worktrees.insert(
+            "/c".into(),
+            WorktreeTabs::single(vec![Tab::new(PaneId(9), 6)], 0),
+        );
+        l.next_pane = 2;
+        save(&path, &l).unwrap();
+        let l = load(&path);
+        let mut panes = Vec::new();
+        let mut sessions = Vec::new();
+        for wt in l.worktrees.values() {
+            for t in wt.tabs() {
+                for (p, s) in t.leaves() {
+                    panes.push(p);
+                    sessions.push(s);
+                }
+            }
+        }
+        let (np, ns) = (panes.len(), sessions.len());
+        panes.sort();
+        panes.dedup();
+        sessions.sort();
+        sessions.dedup();
+        assert_eq!((panes.len(), sessions.len()), (np, ns));
+        assert_eq!(sessions, vec![5, 6, 7]);
+        // `/c` showed only a repeated session: it is gone.
+        assert!(!l.worktrees.contains_key(Path::new("/c")));
+        assert!(l.next_pane > panes.last().unwrap().0);
     }
 
     #[test]
@@ -216,10 +455,11 @@ mod tests {
         // Session 2 (right half of /a tab 1) and 3 (/a tab 2) and 4 (/b) are gone.
         reconcile(&mut l, &[info(1, "/a")]);
         let a = &l.worktrees[Path::new("/a")];
-        assert_eq!(a.tabs.len(), 1);
-        assert_eq!(a.active, 0);
-        assert_eq!(a.tabs[0].leaves(), vec![(PaneId(1), 1)]);
-        assert_eq!(a.tabs[0].focused, PaneId(1));
+        let tabs: Vec<&Tab> = a.tabs().collect();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(a.focused_group().active, 0);
+        assert_eq!(tabs[0].leaves(), vec![(PaneId(1), 1)]);
+        assert_eq!(tabs[0].focused, PaneId(1));
         assert!(!l.worktrees.contains_key(Path::new("/b")));
     }
 
@@ -228,11 +468,12 @@ mod tests {
         let mut l = LayoutFile::default();
         reconcile(&mut l, &[info(7, "/w"), info(8, "/w")]);
         let w = &l.worktrees[Path::new("/w")];
-        assert_eq!(w.tabs.len(), 2);
-        assert_eq!(w.tabs[0].leaves()[0].1, 7);
-        assert_eq!(w.tabs[1].leaves()[0].1, 8);
-        assert_ne!(w.tabs[0].leaves()[0].0, w.tabs[1].leaves()[0].0);
-        assert!(l.next_pane > w.tabs[1].leaves()[0].0 .0);
+        let tabs: Vec<&Tab> = w.tabs().collect();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].leaves()[0].1, 7);
+        assert_eq!(tabs[1].leaves()[0].1, 8);
+        assert_ne!(tabs[0].leaves()[0].0, tabs[1].leaves()[0].0);
+        assert!(l.next_pane > tabs[1].leaves()[0].0 .0);
     }
 
     #[test]

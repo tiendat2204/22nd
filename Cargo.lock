@@ -3563,6 +3563,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_system_font_provider",
+ "png",
  "serde",
  "serde_json",
  "tempfile",

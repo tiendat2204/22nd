@@ -38,6 +38,7 @@ color.waiting_pressed = #ca8a04   # sheet-a .v-warning.pressed
 color.key_rule = #09090b38        # sheet-a .btn .k border-left rgba(9,9,11,.22)
 color.busy_stripe = #09090b4d     # sheet-a .btn.busy stripes rgba(9,9,11,.30)
 color.scrim = #09090b96           # band dim over the window behind it, rgba(9,9,11,.59)
+color.drop_zone = #fafafa14       # M5 tab groups: where a dragged tab lands, fg at 8 %
 
 # Type
 font.body_size = 12.5             # ui-2 html, body font size

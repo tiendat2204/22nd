@@ -22,6 +22,8 @@ use crate::controls;
 use crate::dialogs;
 use crate::diff_view::{DiffView, Outcome};
 use crate::draw::{self, mono, spans, UI};
+use crate::group_view::{self, Drop as TabDrop, GroupGeom};
+use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
@@ -43,6 +45,8 @@ const STATUS_H: f32 = twenty2nd_ui::tokens::LAYOUT_STATUS_HEIGHT;
 const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
 /// Smallest pane a split may create (about 20 columns by 4 rows plus the header).
 const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
+/// Smallest tab group a group split may create: a minimum pane under a tab bar.
+const MIN_GROUP: egui::Vec2 = egui::vec2(MIN_PANE.x, group_view::BAR_H + MIN_PANE.y);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
@@ -351,6 +355,10 @@ pub struct WorkspaceView {
     attached: BTreeSet<SessionId>,
     /// Pane area of the last frame, used to check splits.
     panes_area: Rect,
+    /// The main column (tab bars and panes) of the last frame, which the groups divide.
+    groups_area: Rect,
+    /// Each group's pane area in the last frame, used to check in-tab splits.
+    group_bodies: Vec<(GroupId, Rect)>,
     /// Last error worth showing, in the status line.
     message: Option<String>,
     shell: String,
@@ -445,6 +453,8 @@ impl WorkspaceView {
             views: HashMap::new(),
             attached: BTreeSet::new(),
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+            groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
+            group_bodies: Vec::new(),
             message: None,
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -698,8 +708,7 @@ impl WorkspaceView {
         let panes = frame.main;
         self.panes_area = panes;
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
-            self.tab_bar(ui, frame.tabbar);
-            self.panes(ui, panes);
+            self.groups_ui(ui, frame.tabbar, panes);
         }
         self.status_line(ui, frame.status, &model);
         chrome::sidebar_marks(ui.painter(), &frame);
@@ -789,9 +798,11 @@ impl WorkspaceView {
             login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
         });
         let pane = self.layout.alloc_pane();
-        let wt = self.layout.worktrees.entry(cwd.clone()).or_default();
-        wt.tabs.push(Tab::new(pane, placeholder));
-        wt.active = wt.tabs.len() - 1;
+        self.layout
+            .worktrees
+            .entry(cwd.clone())
+            .or_default()
+            .open_tab(Tab::new(pane, placeholder));
         self.mark_changed();
         if self.layout.selected.as_deref() != Some(cwd.as_path()) {
             self.select(&cwd);
@@ -951,8 +962,7 @@ impl WorkspaceView {
             .worktrees
             .get(wt)
             .map(|w| {
-                w.tabs
-                    .iter()
+                w.tabs()
                     .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                     .collect()
             })
@@ -981,7 +991,7 @@ impl WorkspaceView {
             .layout
             .worktrees
             .get(path)
-            .is_some_and(|w| !w.tabs.is_empty());
+            .is_some_and(|w| !w.is_empty());
         if !has_tabs && self.snapshot.find(path).is_some() {
             self.new_tab();
         }
@@ -1094,7 +1104,7 @@ impl WorkspaceView {
                         .layout
                         .worktrees
                         .values_mut()
-                        .flat_map(|w| w.tabs.iter_mut())
+                        .flat_map(|w| w.tabs_mut())
                         .any(|t| t.replace_session(placeholder, id));
                     if shown {
                         self.attach(id);
@@ -1152,16 +1162,15 @@ impl WorkspaceView {
     /// Remove the pane showing `session` from the layout (no backend call).
     fn forget_pane(&mut self, session: SessionId) {
         for wt in self.layout.worktrees.values_mut() {
-            wt.tabs.retain_mut(|tab| {
+            wt.retain_tabs(|tab| {
                 let pane = tab.leaves().into_iter().find(|(_, s)| *s == session);
                 match pane {
                     Some((pane, _)) => !tab.close(pane).is_some_and(|c| c.tab_now_empty),
                     None => true,
                 }
             });
-            wt.active = wt.active.min(wt.tabs.len().saturating_sub(1));
         }
-        self.layout.worktrees.retain(|_, w| !w.tabs.is_empty());
+        self.layout.worktrees.retain(|_, w| !w.is_empty());
         self.mark_changed();
     }
 
@@ -1170,10 +1179,42 @@ impl WorkspaceView {
         self.layout.worktrees.get_mut(&sel)
     }
 
+    /// The focused group's active tab.
     fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        let wt = self.selected_tabs_mut()?;
-        let i = wt.active;
-        wt.tabs.get_mut(i)
+        self.selected_tabs_mut()?.active_tab_mut()
+    }
+
+    /// Group `group`'s active tab.
+    fn group_tab_mut(&mut self, group: GroupId) -> Option<&mut Tab> {
+        let g = self.selected_tabs_mut()?.group_mut(group)?;
+        let i = g.active;
+        g.tabs.get_mut(i)
+    }
+
+    /// Focus group `group` and, in its active tab, `pane`.
+    fn focus_pane(&mut self, group: GroupId, pane: PaneId) {
+        if let Some(wt) = self.selected_tabs_mut() {
+            if wt.group(group).is_some() {
+                wt.focused = group;
+            }
+        }
+        if let Some(t) = self.group_tab_mut(group) {
+            t.focused = pane;
+        }
+    }
+
+    /// The focused group's pane area in the last frame.
+    fn focused_body(&self) -> Rect {
+        let focused = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .map(|w| w.focused);
+        self.group_bodies
+            .iter()
+            .find(|(g, _)| Some(*g) == focused)
+            .map_or(self.panes_area, |(_, r)| *r)
     }
 
     fn new_tab(&mut self) {
@@ -1184,14 +1225,63 @@ impl WorkspaceView {
             return;
         };
         let pane = self.layout.alloc_pane();
-        let wt = self.layout.worktrees.entry(sel).or_default();
-        wt.tabs.push(Tab::new(pane, id));
-        wt.active = wt.tabs.len() - 1;
+        self.layout
+            .worktrees
+            .entry(sel)
+            .or_default()
+            .open_tab(Tab::new(pane, id));
         self.mark_changed();
     }
 
+    /// A new tab group with a fresh shell on `side` of the focused group (⌘\, ⌘⇧\, the
+    /// bar's split plates).
+    fn split_group(&mut self, side: Side) {
+        let area = self.groups_area;
+        let Some(sel) = self.layout.selected.clone() else {
+            return;
+        };
+        // No layout yet (as for ⌘T): start with one empty group, which the split fills and
+        // which then collapses into the new one.
+        let wt = self.layout.worktrees.entry(sel.clone()).or_default();
+        let target = wt.focused;
+        let mut trial = wt.clone();
+        let probe = Tab::new(PaneId(u64::MAX), 0);
+        if trial
+            .split_group(target, side, probe, area, MIN_GROUP)
+            .is_none()
+        {
+            self.message = Some("group too small to split".to_owned());
+            return;
+        }
+        let Some(id) = self.spawn_shell(&sel) else {
+            return;
+        };
+        let pane = self.layout.alloc_pane();
+        if let Some(wt) = self.layout.worktrees.get_mut(&sel) {
+            wt.split_group(target, side, Tab::new(pane, id), area, MIN_GROUP);
+            wt.collapse_empty();
+        }
+        self.mark_changed();
+    }
+
+    /// Close group `group`: its tabs join the group beside it; no session stops.
+    fn close_group(&mut self, group: GroupId) {
+        if let Some(wt) = self.selected_tabs_mut() {
+            if wt.close_group(group) {
+                self.mark_changed();
+            }
+        }
+    }
+
+    fn step_group(&mut self, by: isize) {
+        if let Some(wt) = self.selected_tabs_mut() {
+            wt.focus_step(by);
+            self.mark_changed();
+        }
+    }
+
     fn split(&mut self, dir: Dir) {
-        let area = self.panes_area;
+        let area = self.focused_body();
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1320,8 +1410,9 @@ impl WorkspaceView {
         else {
             return;
         };
-        let i = index.unwrap_or(wt.active);
-        let Some(tab) = wt.tabs.get(i) else {
+        let g = wt.focused_group();
+        let i = index.unwrap_or(g.active);
+        let Some(tab) = g.tabs.get(i) else {
             return;
         };
         let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
@@ -1354,8 +1445,7 @@ impl WorkspaceView {
         let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
             return;
         };
-        let active = wt.active;
-        let Some(tab) = wt.tabs.get_mut(active) else {
+        let Some(tab) = wt.active_tab() else {
             return;
         };
         let Some(session) = tab.focused_session() else {
@@ -1374,8 +1464,9 @@ impl WorkspaceView {
         let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
             return;
         };
-        let i = index.unwrap_or(wt.active);
-        let Some(tab) = wt.tabs.get(i) else {
+        let g = wt.focused_group();
+        let i = index.unwrap_or(g.active);
+        let Some(tab) = g.tabs.get(i) else {
             return;
         };
         // Each pane goes once its session is stopped; the tab goes with its last pane.
@@ -1386,9 +1477,10 @@ impl WorkspaceView {
 
     fn step_tab(&mut self, by: isize) {
         if let Some(wt) = self.selected_tabs_mut() {
-            let n = wt.tabs.len() as isize;
+            let g = wt.focused_group_mut();
+            let n = g.tabs.len() as isize;
             if n > 0 {
-                wt.active = (wt.active as isize + by).rem_euclid(n) as usize;
+                g.active = (g.active as isize + by).rem_euclid(n) as usize;
                 self.mark_changed();
             }
         }
@@ -1449,13 +1541,14 @@ impl WorkspaceView {
             Command::NextTab => self.step_tab(1),
             Command::PrevTab => self.step_tab(-1),
             Command::SelectTab(i) => {
-                if let Some(wt) = self.selected_tabs_mut() {
-                    if i < wt.tabs.len() {
-                        wt.active = i;
-                        self.mark_changed();
-                    }
+                if self.selected_tabs_mut().is_some_and(|wt| wt.select_tab(i)) {
+                    self.mark_changed();
                 }
             }
+            Command::SplitGroupRight => self.split_group(Side::Right),
+            Command::SplitGroupDown => self.split_group(Side::Bottom),
+            Command::FocusNextGroup => self.step_group(1),
+            Command::FocusPrevGroup => self.step_group(-1),
             Command::NextWorktree => self.step_worktree(1),
             Command::PrevWorktree => self.step_worktree(-1),
             Command::AddRepo => self.open_add_repo(),
@@ -1620,57 +1713,212 @@ impl WorkspaceView {
         tabs::session_name(self.infos.get(&id), &self.shell)
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
+    fn tab_info(&self, t: &Tab) -> tabs::TabInfo {
+        let name = t
+            .focused_session()
+            .map_or_else(String::new, |s| self.name_of(s));
+        let leaves = t.leaves();
+        let statuses: Vec<_> = leaves
+            .iter()
+            .filter_map(|(_, s)| self.infos.get(s))
+            .map(|i| i.status)
+            .collect();
+        tabs::TabInfo {
+            key: leaves.first().map_or(0, |(p, _)| p.0),
+            name,
+            agent: statuses.iter().any(|s| s.agent.is_some()),
+            agent_running: dialogs::close_needs_confirm(&statuses),
+        }
+    }
+
+    /// The main column: the selected worktree's tab groups, each a tab bar over its panes,
+    /// the dividers between groups, then tab drag-and-drop on top.
+    fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
+        let column = bar_row.union(main);
+        self.groups_area = column;
+        let wt = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .filter(|_| !self.epoch_pending);
+        let (rects, focused, n) = match wt {
+            Some(wt) => (wt.rects(column), wt.focused, wt.group_count()),
+            None => (vec![(GroupId(1), column)], GroupId(1), 1),
+        };
+        let mut geoms = Vec::new();
+        let mut actions = Vec::new();
+        for (id, rect) in rects {
+            let (bar, body) = group_view::bar_and_body(rect);
+            let top_row = bar.min.y <= column.min.y + 0.5;
+            let (opts, count, action) = self.group_bar(ui, bar, id, n, id == focused, top_row);
+            if let Some(a) = action {
+                actions.push((id, a));
+            }
+            self.panes(ui, body, id, id == focused);
+            geoms.push(GroupGeom {
+                id,
+                bar,
+                body,
+                tabs: tabs::visible_tabs(ui.ctx(), &opts),
+                count,
+            });
+        }
+        self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        self.group_dividers(ui, column);
+        // Bar actions run after every group is drawn, so no group changes mid-frame.
+        for (id, action) in actions {
+            self.group_action(id, action);
+        }
+        self.tab_drop(ui, &geoms);
+    }
+
+    /// Group `group`'s tab bar. Returns its options (for the drop targeting), its tab count
+    /// and what was clicked.
+    fn group_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        group: GroupId,
+        groups: usize,
+        focused: bool,
+        top_row: bool,
+    ) -> (tabs::TabBarOptions, usize, Option<TabAction>) {
         let (infos, active) = match self
             .layout
             .selected
             .as_ref()
             .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.group(group))
+            .filter(|_| !self.epoch_pending)
         {
-            Some(wt) => {
-                let infos = wt
-                    .tabs
-                    .iter()
-                    .map(|t| {
-                        let name = t
-                            .focused_session()
-                            .map_or_else(String::new, |s| self.name_of(s));
-                        let statuses: Vec<_> = t
-                            .leaves()
-                            .iter()
-                            .filter_map(|(_, s)| self.infos.get(s))
-                            .map(|i| i.status)
-                            .collect();
-                        let agent = statuses.iter().any(|s| s.agent.is_some());
-                        tabs::TabInfo {
-                            name,
-                            agent,
-                            agent_running: dialogs::close_needs_confirm(&statuses),
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                (infos, wt.active)
-            }
+            Some(g) => (
+                g.tabs.iter().map(|t| self.tab_info(t)).collect::<Vec<_>>(),
+                g.active,
+            ),
             None => (Vec::new(), 0),
         };
-        match tabs::show(
-            ui,
-            rect,
-            &infos,
-            active,
-            &tabs::TabBarOptions::new("22nd-tabbar"),
-        ) {
-            _ if self.epoch_pending => {}
-            Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
-            Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
-            Some(TabAction::New) => self.new_tab(),
-            Some(TabAction::SplitRight) => self.run(Command::SplitRight),
-            Some(TabAction::SplitDown) => self.run(Command::SplitDown),
-            None => {}
+        let mut opts = tabs::TabBarOptions::new(("22nd-group-bar", group.0));
+        opts.close_plate = groups > 1;
+        opts.drag_source = (!self.epoch_pending).then_some(group.0);
+        opts.drag_window = top_row;
+        opts.focus = match (groups, focused) {
+            (0 | 1, _) => tabs::BarFocus::Only,
+            (_, true) => tabs::BarFocus::Focused,
+            (_, false) => tabs::BarFocus::Unfocused,
+        };
+        let action = tabs::show(ui, rect, &infos, active, &opts);
+        (opts, infos.len(), action)
+    }
+
+    /// A click on group `group`'s bar: it takes the focus, then the action runs there.
+    fn group_action(&mut self, group: GroupId, action: TabAction) {
+        if self.epoch_pending {
+            return;
+        }
+        if let Some(wt) = self.selected_tabs_mut() {
+            if wt.group(group).is_some() && wt.focused != group {
+                wt.focused = group;
+                self.mark_changed();
+            }
+        }
+        match action {
+            TabAction::Select(i) => self.run(Command::SelectTab(i)),
+            TabAction::Close(i) => self.request_close_tab(Some(i)),
+            TabAction::New => self.new_tab(),
+            TabAction::SplitRight => self.split_group(Side::Right),
+            TabAction::SplitDown => self.split_group(Side::Bottom),
+            TabAction::CloseGroup => self.close_group(group),
         }
     }
 
-    fn panes(&mut self, ui: &mut egui::Ui, area: Rect) {
+    /// Hairlines between groups, each with a drag strip that moves it.
+    fn group_dividers(&mut self, ui: &egui::Ui, column: Rect) {
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .filter(|_| !self.epoch_pending)
+        else {
+            return;
+        };
+        let wt = wt.clone();
+        let painter = ui.painter_at(column);
+        for (path, div, dir) in wt.dividers(column) {
+            painter.rect_filled(div, 0.0, HAIRLINE);
+            let id = egui::Id::unique(("22nd-group-divider", &path));
+            if let Some(ratio) = divider_drag(ui, div, dir, id, wt.split_area(&path, column)) {
+                if let Some(w) = self.selected_tabs_mut() {
+                    w.set_ratio(&path, ratio);
+                }
+                self.mark_changed();
+            }
+        }
+    }
+
+    /// A dragged tab: mark where it would land while it moves (the overlay repaints only on
+    /// pointer events, so nothing ticks while it rests); on release, move it there.
+    fn tab_drop(&mut self, ui: &egui::Ui, geoms: &[GroupGeom]) {
+        let ctx = ui.ctx();
+        let Some(drag) = egui::DragAndDrop::payload::<tabs::TabDrag>(ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        // Over its own group's middle a drop does nothing, so nothing is marked there.
+        let from = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.locate_pane(PaneId(drag.key)))
+            .map(|(g, _)| g);
+        let target = group_view::drop_target(pos, geoms)
+            .filter(|t| from.is_none_or(|from| !t.is_noop_for(from)));
+        if !ctx.input(|i| i.pointer.any_released()) {
+            if let Some(t) = target {
+                if let Some(zone) = group_view::drop_zone(t, geoms) {
+                    let mark = matches!(t, TabDrop::Insert { .. });
+                    group_view::paint_drop(ctx, zone, mark, pos, &drag.label);
+                }
+            }
+            return;
+        }
+        egui::DragAndDrop::clear_payload(ctx);
+        if let (Some(target), false) = (target, self.epoch_pending) {
+            self.drop_tab(&drag, target);
+        }
+    }
+
+    /// Move the dragged tab to `target`. The tab is found by its key (a pane id), since
+    /// indexes may have shifted while it was dragged.
+    fn drop_tab(&mut self, drag: &tabs::TabDrag, target: TabDrop) {
+        let area = self.groups_area;
+        let Some(wt) = self.selected_tabs_mut() else {
+            return;
+        };
+        let Some((from, index)) = wt.locate_pane(PaneId(drag.key)) else {
+            return;
+        };
+        let moved = match target {
+            TabDrop::Insert { group, slot } => wt.move_tab(from, index, group, slot),
+            TabDrop::Join { group } if group == from => false,
+            TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
+            TabDrop::Split { group, side } => wt
+                .move_tab_to_new_group(from, index, group, side, area, MIN_GROUP)
+                .is_some(),
+        };
+        if moved {
+            self.mark_changed();
+        }
+    }
+
+    /// Group `group`'s body: its active tab's panes. Only the focused group's focused pane
+    /// takes the keyboard; a click elsewhere focuses that pane (and its group).
+    fn panes(&mut self, ui: &mut egui::Ui, area: Rect, group: GroupId, group_focused: bool) {
         let painter = ui.painter_at(area);
         if self.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
@@ -1685,7 +1933,8 @@ impl WorkspaceView {
             .layout
             .worktrees
             .get(&sel)
-            .and_then(|w| w.tabs.get(w.active))
+            .and_then(|w| w.group(group))
+            .and_then(|g| g.tabs.get(g.active))
             .cloned()
         else {
             empty_state(&painter, area, "⌘T new tab");
@@ -1703,7 +1952,7 @@ impl WorkspaceView {
             else {
                 continue;
             };
-            let focused = pane == tab.focused;
+            let focused = pane == tab.focused && group_focused;
             let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let info = self.infos.get(&session).cloned();
@@ -1735,50 +1984,22 @@ impl WorkspaceView {
             }
         }
         if let Some(pane) = close_pane {
-            if let Some(t) = self.active_tab_mut() {
-                t.focused = pane;
-            }
+            self.focus_pane(group, pane);
             self.request_close_pane();
         }
         if let Some(pane) = focus_to {
-            if let Some(t) = self.active_tab_mut() {
-                t.focused = pane;
-            }
+            self.focus_pane(group, pane);
             self.mark_changed();
         }
         // Dividers last so their drag strips sit above the terminals.
         for (path, div, dir) in tab.dividers(area) {
             painter.rect_filled(div, 0.0, HAIRLINE);
-            let _ = &dir;
-            let hit = match dir {
-                Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - 1.0) / 2.0, 0.0)),
-                Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - 1.0) / 2.0)),
-            };
-            let resp = ui.interact(
-                hit,
-                egui::Id::unique(("22nd-divider", &path)),
-                Sense::drag(),
-            );
-            let icon = match dir {
-                Dir::Right => CursorIcon::ResizeHorizontal,
-                Dir::Down => CursorIcon::ResizeVertical,
-            };
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(icon);
-            }
-            if resp.dragged() {
-                if let (Some(pos), Some(split)) =
-                    (resp.interact_pointer_pos(), tab.split_area(&path, area))
-                {
-                    let ratio = match dir {
-                        Dir::Right => (pos.x - split.min.x) / (split.width() - 1.0).max(1.0),
-                        Dir::Down => (pos.y - split.min.y) / (split.height() - 1.0).max(1.0),
-                    };
-                    if let Some(t) = self.active_tab_mut() {
-                        t.set_ratio(&path, ratio);
-                    }
-                    self.mark_changed();
+            let id = egui::Id::unique(("22nd-divider", group.0, &path));
+            if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
+                if let Some(t) = self.group_tab_mut(group) {
+                    t.set_ratio(&path, ratio);
                 }
+                self.mark_changed();
             }
         }
     }
@@ -1929,14 +2150,8 @@ impl WorkspaceView {
                 .map(|w| status_line::changed_text(w.dirty_files));
         }
         f.sync = wt.filter(|w| w.has_upstream).map(|w| (w.ahead, w.behind));
-        let session = self
-            .layout
-            .worktrees
-            .get(sel)
-            .and_then(|w| w.tabs.get(w.active))
-            .and_then(|t| t.focused_session())
-            .filter(|s| !is_provisional(*s));
-        let Some(id) = session else {
+        // The focused group's active tab's focused pane.
+        let Some(id) = self.focused_pane_session() else {
             return f;
         };
         if let Some(info) = self.infos.get(&id) {
@@ -2008,6 +2223,8 @@ impl WorkspaceView {
                 None => repo,
             });
             if let Some(wt) = self.layout.worktrees.get(sel) {
+                // The focused group's tabs.
+                let wt = wt.focused_group();
                 m.tabs = wt
                     .tabs
                     .iter()
@@ -2847,6 +3064,37 @@ fn dir_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// A divider's drag strip: the resize cursor on hover, and while dragged the ratio of the
+/// pointer's place in `split` (the area the divider cuts).
+fn divider_drag(
+    ui: &egui::Ui,
+    div: Rect,
+    dir: Dir,
+    id: egui::Id,
+    split: Option<Rect>,
+) -> Option<f32> {
+    let hit = match dir {
+        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - 1.0) / 2.0, 0.0)),
+        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - 1.0) / 2.0)),
+    };
+    let resp = ui.interact(hit, id, Sense::drag());
+    let icon = match dir {
+        Dir::Right => CursorIcon::ResizeHorizontal,
+        Dir::Down => CursorIcon::ResizeVertical,
+    };
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(icon);
+    }
+    if !resp.dragged() {
+        return None;
+    }
+    let (pos, split) = (resp.interact_pointer_pos()?, split?);
+    Some(match dir {
+        Dir::Right => (pos.x - split.min.x) / (split.width() - 1.0).max(1.0),
+        Dir::Down => (pos.y - split.min.y) / (split.height() - 1.0).max(1.0),
+    })
+}
+
 /// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on `BG`.
 fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
     painter.rect_filled(area, 0.0, BG);
@@ -2936,6 +3184,10 @@ mod tests {
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {
         include!("visual_check.rs");
+    }
+    /// M5 tab groups through the whole view (`group_tests.rs`; needs this module's harness).
+    mod group_tests {
+        include!("group_tests.rs");
     }
     mod notify_view_tests {
         include!("notify_glue_tests.rs");
@@ -3147,8 +3399,10 @@ mod tests {
 
         fn tab(&self) -> Tab {
             let sel = self.view.layout.selected.clone().unwrap();
-            let wt = &self.view.layout.worktrees[&sel];
-            wt.tabs[wt.active].clone()
+            self.view.layout.worktrees[&sel]
+                .active_tab()
+                .unwrap()
+                .clone()
         }
     }
 
@@ -3457,10 +3711,7 @@ mod tests {
                 let pane = layout.alloc_pane();
                 layout.worktrees.insert(
                     "/r/app-x".into(),
-                    crate::layout::WorktreeTabs {
-                        active: 0,
-                        tabs: vec![Tab::new(pane, 1)],
-                    },
+                    crate::layout::WorktreeTabs::single(vec![Tab::new(pane, 1)], 0),
                 );
                 layout::save(path, &layout).unwrap();
                 *lock(&backend.next) = 1;
@@ -3482,8 +3733,7 @@ mod tests {
             .worktrees
             .get(Path::new(wt))
             .map(|w| {
-                w.tabs
-                    .iter()
+                w.tabs()
                     .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                     .collect()
             })
@@ -3895,7 +4145,7 @@ mod tests {
         h.until(|v| {
             let sel = v.layout.selected.clone().unwrap();
             let wt = &v.layout.worktrees[&sel];
-            wt.tabs[wt.active].leaves().len() == 1
+            wt.active_tab().unwrap().leaves().len() == 1
         });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
     }
@@ -3972,8 +4222,8 @@ mod tests {
         h.cmd(egui::Key::T, false);
         h.settle();
         let sel = h.view.layout.selected.clone().unwrap();
-        assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 2);
-        assert_eq!(h.view.layout.worktrees[&sel].active, 1);
+        assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 2);
+        assert_eq!(h.view.layout.worktrees[&sel].focused_group().active, 1);
         let modifiers = egui::Modifiers {
             mac_cmd: true,
             command: true,
@@ -4032,7 +4282,7 @@ mod tests {
         h.cmd(egui::Key::T, false);
         h.frame(vec![Event::Text("z".into())]);
         let sel = h.view.layout.selected.clone().unwrap();
-        assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 1);
+        assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 1);
         assert!(!h
             .backend
             .calls()
@@ -4249,18 +4499,18 @@ mod tests {
         let (_dir, home) = temp_accounts();
         let mut h = Harness::with_accounts(two_worktrees(), Some(home));
         let sel = h.view.layout.selected.clone().unwrap();
-        let before = h.view.layout.worktrees[&sel].tabs.len();
+        let before = h.view.layout.worktrees[&sel].tabs().count();
         h.view
             .accounts
             .act(AccountAction::LogIn(Tool::Claude, account("work")));
         let writes = wait_writes(&mut h, 1);
         h.settle();
         let wt = &h.view.layout.worktrees[&sel];
-        assert_eq!(wt.tabs.len(), before + 1);
-        assert_eq!(wt.active, before);
+        assert_eq!(wt.tabs().count(), before + 1);
+        assert_eq!(wt.focused_group().active, before);
         let (id, bytes) = writes.last().unwrap().clone();
         assert_eq!(bytes, b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r");
-        assert_eq!(wt.tabs[before].focused_session(), Some(id));
+        assert_eq!(wt.tabs().nth(before).unwrap().focused_session(), Some(id));
         assert_eq!(lock(&h.backend.specs).last().unwrap().tag, tag_of(&sel));
     }
 
@@ -4283,7 +4533,7 @@ mod tests {
         assert_eq!(spec.tag, tag_of(&fake_home));
         assert_eq!(spec.command.cwd.as_deref(), Some(fake_home.as_path()));
         assert_eq!(h.view.layout.selected.as_deref(), Some(fake_home.as_path()));
-        assert_eq!(h.view.layout.worktrees[&fake_home].tabs.len(), 1);
+        assert_eq!(h.view.layout.worktrees[&fake_home].tabs().count(), 1);
     }
 
     #[test]

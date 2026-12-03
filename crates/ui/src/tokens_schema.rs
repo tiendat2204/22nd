@@ -67,6 +67,7 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("color.key_rule", Kind::Color),
     ("color.busy_stripe", Kind::Color),
     ("color.scrim", Kind::Color),
+    ("color.drop_zone", Kind::Color),
     ("font.body_size", SIZE),
     ("font.body_line", SIZE),
     ("font.term_size", SIZE),
@@ -337,6 +338,10 @@ mod tests {
         assert_eq!(
             get(&tokens, "color.scrim"),
             Value::Color([0x09, 0x09, 0x0b, 0x96])
+        );
+        assert_eq!(
+            get(&tokens, "color.drop_zone"),
+            Value::Color([0xfa, 0xfa, 0xfa, 0x14])
         );
         assert_eq!(get(&tokens, "plate.height"), Value::Number(26.0));
         assert_eq!(get(&tokens, "badge.height"), Value::Number(18.0));

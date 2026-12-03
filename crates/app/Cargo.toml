@@ -30,6 +30,8 @@ serde_json = "1.0"
 egui = "0.38"
 egui_system_font_provider = "0.38"
 tempfile = "3.27"
+# Headless screenshots in tests (`raster.rs`); already in the lock through eframe.
+png = "0.18"
 
 [lints]
 workspace = true

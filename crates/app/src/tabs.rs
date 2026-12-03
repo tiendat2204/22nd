@@ -1,5 +1,6 @@
 //! tmux-style tab bar (`context-a`): `1:claude*` tabs with an icon and a close plate, the
-//! active tab inverted, a new-tab plate, the hatched drag strip and the split plates.
+//! active tab inverted, a new-tab plate, the hatched drag strip and the group plates (split
+//! right / down, close). One bar per tab group: tabs drag between bars (see [`TabDrag`]).
 
 use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, PointerButton, Rect, Sense};
 use twenty2nd_proto::{AgentKind, SessionInfo};
@@ -52,6 +53,8 @@ pub fn session_name(info: Option<&SessionInfo>, shell: &str) -> String {
 /// What one tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
+    /// Stable key the caller finds the tab by when it is dropped (e.g. one of its pane ids).
+    pub key: u64,
     pub name: String,
     /// An agent runs in one of the tab's panes (bot icon).
     pub agent: bool,
@@ -84,7 +87,33 @@ pub enum TabAction {
     New,
     SplitRight,
     SplitDown,
+    /// The bar's close plate (its group goes).
+    CloseGroup,
 }
+
+/// The drag-and-drop payload of a tab being dragged (`egui::DragAndDrop`): which bar it left
+/// (`TabBarOptions::drag_source`), its index and key there, and its label for the ghost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabDrag {
+    pub source: u64,
+    pub index: usize,
+    pub key: u64,
+    pub label: String,
+}
+
+/// How the bar shows group focus when the window holds several groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarFocus {
+    /// The only group: the active tab is inverted, no accent.
+    Only,
+    /// The focused group: the active tab is inverted and an accent rule runs along the top.
+    Focused,
+    /// Another group: its active tab is raised (surface), not inverted.
+    Unfocused,
+}
+
+/// Height of the accent rule on the focused group's bar.
+pub const ACCENT_H: f32 = 2.0;
 
 /// A tab never shrinks below this (it ellipsizes its name instead); past that the strip scrolls.
 pub const MIN_TAB_W: f32 = 112.0;
@@ -99,6 +128,13 @@ pub struct TabBarOptions {
     pub split_plates: bool,
     /// Show the new-tab plate after the last tab.
     pub new_tab_plate: bool,
+    /// Show a close plate after the split plates.
+    pub close_plate: bool,
+    /// Tabs can be dragged; their payload names this source.
+    pub drag_source: Option<u64>,
+    /// The hatched strip drags the window (only bars in the title row should).
+    pub drag_window: bool,
+    pub focus: BarFocus,
 }
 
 impl TabBarOptions {
@@ -108,6 +144,10 @@ impl TabBarOptions {
             id_salt: egui::Id::unique(id_salt),
             split_plates: true,
             new_tab_plate: true,
+            close_plate: false,
+            drag_source: None,
+            drag_window: true,
+            focus: BarFocus::Only,
         }
     }
 
@@ -123,6 +163,43 @@ impl TabBarOptions {
     fn scroll_id(&self) -> egui::Id {
         self.id_salt.with("scroll")
     }
+
+    fn rects_id(&self) -> egui::Id {
+        self.id_salt.with("visible")
+    }
+}
+
+/// The tabs this bar showed last frame (index, visible rect), for drop targeting.
+pub fn visible_tabs(ctx: &egui::Context, opts: &TabBarOptions) -> Vec<(usize, Rect)> {
+    ctx.data(|d| d.get_temp(opts.rects_id()))
+        .unwrap_or_default()
+}
+
+/// The slot a tab dropped at `x` goes to: before the first visible tab whose centre is right
+/// of `x`, else after the last visible one (`count` when none is visible).
+pub fn drop_slot(visible: &[(usize, Rect)], count: usize, x: f32) -> usize {
+    visible
+        .iter()
+        .find(|(_, r)| x < r.center().x)
+        .map(|(i, _)| *i)
+        .or_else(|| visible.last().map(|(i, _)| i + 1))
+        .unwrap_or(count)
+}
+
+/// Where the insertion mark for `slot` goes: the left edge of that tab, or the right edge of
+/// the last visible one.
+pub fn slot_x(visible: &[(usize, Rect)], slot: usize, bar: Rect) -> f32 {
+    visible
+        .iter()
+        .find(|(i, _)| *i == slot)
+        .map(|(_, r)| r.min.x)
+        .or_else(|| {
+            visible
+                .iter()
+                .find(|(i, _)| i + 1 == slot)
+                .map(|(_, r)| r.max.x)
+        })
+        .unwrap_or(bar.min.x)
 }
 
 /// Widths of the tabs in a strip `viewport` wide: natural widths while they fit, else the
@@ -170,7 +247,10 @@ impl Plan {
         } else {
             0.0
         };
-        let tools_w = if opts.split_plates && tools_w + new_w + MIN_TAB_W <= rect.width() {
+        let tools_w = if (opts.split_plates || opts.close_plate)
+            && tools_w > 0.0
+            && tools_w + new_w + MIN_TAB_W <= rect.width()
+        {
             tools_w
         } else {
             0.0
@@ -271,15 +351,45 @@ pub fn show(
         .collect();
 
     let hint_font = egui::FontId::monospace(11.5);
-    let tools: [(Action, &str, TabAction); 2] = [
-        (Action::SplitRight, "⌘D", TabAction::SplitRight),
-        (Action::SplitDown, "⌘⇧D", TabAction::SplitDown),
-    ];
+    // Group plates: split this group right / down (in-tab splits stay on ⌘D / ⌘⇧D), close it.
+    let mut tools: Vec<(Action, &str, &str, TabAction)> = Vec::new();
+    if opts.split_plates {
+        tools.push((
+            Action::SplitRight,
+            "⌘\\",
+            "Split group right (⌘\\)",
+            TabAction::SplitRight,
+        ));
+        tools.push((
+            Action::SplitDown,
+            "⌘⇧\\",
+            "Split group down (⌘⇧\\)",
+            TabAction::SplitDown,
+        ));
+    }
+    if opts.close_plate {
+        tools.push((
+            Action::CloseGroup,
+            "",
+            "Close group (its tabs move beside it)",
+            TabAction::CloseGroup,
+        ));
+    }
     let hints_w: f32 = tools
         .iter()
-        .map(|(_, k, _)| draw::width(&painter, k, hint_font.clone()) + 4.0 + 10.0)
+        .map(|(_, k, _, _)| {
+            if k.is_empty() {
+                0.0
+            } else {
+                draw::width(&painter, k, hint_font.clone()) + 4.0 + 10.0
+            }
+        })
         .sum();
-    let tools_w = 2.0 * 10.0 + tools.len() as f32 * PLATE_ICON_ONLY + hints_w;
+    let tools_w = if tools.is_empty() {
+        0.0
+    } else {
+        2.0 * 10.0 + tools.len() as f32 * (PLATE_ICON_ONLY + 4.0) + hints_w
+    };
     let plan = Plan::new(rect, &natural, tools_w, opts);
 
     // Scroll state: the offset, and what was active when it last followed the active tab.
@@ -298,23 +408,43 @@ pub fn show(
     ui.data_mut(|d| d.insert_temp(state_id, (offset, Some((active, tabs.len())))));
 
     let strip = painter.with_clip_rect(plan.viewport);
+    let mut visible = Vec::new();
+    let sense = if opts.drag_source.is_some() {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
     for (i, info) in tabs.iter().enumerate() {
         let Some((tab, vis)) = plan.visible_tab(i, offset) else {
             continue;
         };
+        visible.push((i, vis));
         let is_active = i == active;
         let font = font_of(is_active);
         let full = &labels[i];
         let label = draw::fit_width(&painter, full, font.clone(), tab.width() - fixed_w);
         let mut resp = ui
-            .interact(vis, opts.tab_id(i), Sense::click())
+            .interact(vis, opts.tab_id(i), sense)
             .on_hover_cursor(CursorIcon::PointingHand);
         if &label != full {
             resp = resp.on_hover_text(full);
         }
-        let (bg, fg) = if is_active {
+        if let Some(source) = opts.drag_source {
+            if resp.drag_started_by(PointerButton::Primary) {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    TabDrag {
+                        source,
+                        index: i,
+                        key: info.key,
+                        label: full.clone(),
+                    },
+                );
+            }
+        }
+        let (bg, fg) = if is_active && opts.focus != BarFocus::Unfocused {
             (FG, BG)
-        } else if resp.hovered() {
+        } else if is_active || resp.hovered() {
             (SURFACE, FG)
         } else {
             (BG, DIM)
@@ -355,6 +485,7 @@ pub fn show(
             action = Some(TabAction::Close(i));
         }
     }
+    ui.data_mut(|d| d.insert_temp(opts.rects_id(), visible));
     let after_tabs = plan.new.map_or(plan.viewport.max.x, |n| n.min.x);
     if let Some(new) = plan.new {
         let clicked = controls::in_rect(ui, new.shrink2(vec2(CELL_PAD, 0.0)), false, |ui| {
@@ -374,16 +505,24 @@ pub fn show(
     let fill = Rect::from_min_max(pos2(fill_start, rect.min.y), pos2(fill_end, rect.max.y));
     if fill.width() > 0.0 {
         hatch_clipped(&painter, fill.shrink2(vec2(0.0, 0.5)));
-        chrome::drag_area(ui, fill, opts.drag_id());
+        if opts.drag_window {
+            chrome::drag_area(ui, fill, opts.drag_id());
+        }
     }
     if let Some(tools_rect) = plan.tools {
         vline(&painter, tools_rect.min.x + 0.5, rect.y_range(), HAIRLINE);
         let inner = tools_rect.shrink2(vec2(10.0, 0.0));
         controls::in_rect(ui, inner, false, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (act, key, out) in tools {
-                if controls::button(ui, act, false).clicked() {
+            for (act, key, hover, out) in tools {
+                if controls::button(ui, act, false)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
                     action = Some(out);
+                }
+                if key.is_empty() {
+                    continue;
                 }
                 let g = ui
                     .painter()
@@ -395,6 +534,13 @@ pub fn show(
         });
     }
     hline(&painter, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
+    if opts.focus == BarFocus::Focused {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width(), ACCENT_H)),
+            0.0,
+            FG,
+        );
+    }
     action
 }
 
@@ -441,6 +587,7 @@ mod tests {
 
     fn tab(name: &str, agent: bool, running: bool) -> TabInfo {
         TabInfo {
+            key: 0,
             name: name.into(),
             agent,
             agent_running: running,
