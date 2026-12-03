@@ -154,6 +154,7 @@ fn handoff_msgs() -> Vec<HandoffMsg> {
             old_pid: 1,
             next_id: 10,
             count: 2,
+            epoch: u64::MAX,
         },
         HandoffMsg::Session {
             info: info(),
@@ -345,6 +346,17 @@ fn wire_layout_is_pinned() {
     assert_eq!(
         payload(&HandoffMsg::Refused { reason: "x".into() }),
         vec![4, 1, b'x']
+    );
+    assert_eq!(HANDOFF_VERSION, 2);
+    assert_eq!(
+        payload(&HandoffMsg::Begin {
+            handoff_version: 2,
+            old_pid: 300,
+            next_id: 3,
+            count: 1,
+            epoch: 300,
+        }),
+        vec![0, 2, 0xac, 0x02, 3, 1, 0xac, 0x02]
     );
 }
 

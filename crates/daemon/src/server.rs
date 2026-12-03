@@ -2,19 +2,21 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use twenty2nd_agent::ProbeFactory;
 use twenty2nd_proto::paths::{Paths, MAX_SOCKET_PATH};
+use twenty2nd_term::Size;
 
 use crate::conn;
+use crate::handoff::{self, Adopted, TakeoverCtx, TakeoverOutcome};
 use crate::lockfile;
 use crate::registry::Registry;
 
@@ -43,6 +45,10 @@ pub fn log(args: fmt::Arguments<'_>) {
     eprintln!("{secs} 22nd-daemon[{}]: {args}", std::process::id());
 }
 
+fn lock_mutex<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Counts live client connections; decrements on drop (also on panic).
 struct ClientGuard(Arc<AtomicUsize>);
 
@@ -68,24 +74,84 @@ fn same_user(stream: &UnixStream) -> bool {
     rc == 0 && uid == unsafe { libc::geteuid() }
 }
 
+/// The daemon lock: taken here, or inherited from the daemon we took over.
+enum Lock {
+    Own(lockfile::DaemonLock),
+    Inherited(OwnedFd),
+}
+
+impl AsFd for Lock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Lock::Own(l) => l.as_fd(),
+            Lock::Inherited(fd) => fd.as_fd(),
+        }
+    }
+}
+
+/// State every connection thread shares.
+struct Daemon {
+    registry: Arc<Registry>,
+    build: String,
+    epoch: u64,
+    lock: Lock,
+    /// A copy of the listener currently accepting, for a takeover to hand on.
+    listener: Mutex<Option<OwnedFd>>,
+}
+
 /// Serve until idle. Returns `Ok(())` at once when another daemon holds the lock.
 pub fn run(config: ServerConfig) -> anyhow::Result<()> {
-    let ServerConfig {
-        paths,
-        idle_exit,
-        build,
-        probe_factory,
-    } = config;
-
-    paths
+    config
+        .paths
         .ensure()
-        .with_context(|| format!("create {}", paths.root.display()))?;
-    let Some(lock) = lockfile::try_lock(&paths.lock())
-        .with_context(|| format!("lock {}", paths.lock().display()))?
+        .with_context(|| format!("create {}", config.paths.root.display()))?;
+    let Some(lock) = lockfile::try_lock(&config.paths.lock())
+        .with_context(|| format!("lock {}", config.paths.lock().display()))?
     else {
         return Ok(());
     };
+    check_socket_path(&config.paths)?;
+    let registry = Registry::new(1, Arc::clone(&config.probe_factory));
+    serve(config, registry, new_epoch(), Lock::Own(lock), None)
+}
 
+/// Serve the sessions taken over from the previous daemon, under its epoch, lock and
+/// listening socket. Each session gets a resize nudge so full-screen programs repaint.
+pub fn run_adopted(config: ServerConfig, adopted: Adopted) -> anyhow::Result<()> {
+    let Adopted {
+        sessions,
+        next_id,
+        epoch,
+        lock,
+        listener,
+    } = adopted;
+    let registry = Registry::new(next_id, Arc::clone(&config.probe_factory));
+    let mut sizes = Vec::new();
+    for (info, session) in sessions {
+        sizes.push((info.id, info.size));
+        registry.insert_adopted(info, session);
+    }
+    registry.set_next_id(next_id);
+    log(format_args!("took over {} sessions", sizes.len()));
+    for (id, size) in sizes {
+        let rows = if size.rows > 1 {
+            size.rows - 1
+        } else {
+            size.rows + 1
+        };
+        let _ = registry.resize(id, Size { rows, ..size });
+        let _ = registry.resize(id, size);
+    }
+    serve(
+        config,
+        registry,
+        epoch,
+        Lock::Inherited(lock),
+        Some(listener),
+    )
+}
+
+fn check_socket_path(paths: &Paths) -> anyhow::Result<()> {
     let socket = paths.socket();
     let len = socket.as_os_str().len();
     if len > MAX_SOCKET_PATH {
@@ -94,24 +160,49 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
             socket.display()
         );
     }
-    let registry = Registry::new(1, probe_factory);
-    let epoch = new_epoch();
+    Ok(())
+}
+
+fn serve(
+    config: ServerConfig,
+    registry: Arc<Registry>,
+    epoch: u64,
+    lock: Lock,
+    listener: Option<UnixListener>,
+) -> anyhow::Result<()> {
+    let ServerConfig {
+        paths,
+        idle_exit,
+        build,
+        probe_factory: _,
+    } = config;
+    let socket = paths.socket();
+    let daemon = Arc::new(Daemon {
+        registry: Arc::clone(&registry),
+        build,
+        epoch,
+        lock,
+        listener: Mutex::new(None),
+    });
     let clients = Arc::new(AtomicUsize::new(0));
-    let serve = || -> anyhow::Result<()> {
-        let listener = bind(&socket)?;
+    let start = |listener: Option<UnixListener>| -> anyhow::Result<()> {
+        let listener = match listener {
+            Some(l) => l,
+            None => bind(&socket)?,
+        };
+        *lock_mutex(&daemon.listener) = listener.try_clone().ok().map(OwnedFd::from);
         std::thread::Builder::new()
             .name("22nd-accept".into())
             .spawn({
                 let clients = Arc::clone(&clients);
-                let registry = Arc::clone(&registry);
-                let build = build.clone();
-                move || accept_loop(listener, registry, clients, build, epoch)
+                let daemon = Arc::clone(&daemon);
+                move || accept_loop(listener, daemon, clients)
             })
             .context("spawn accept thread")?;
         log(format_args!("listening"));
         Ok(())
     };
-    serve()?;
+    start(listener)?;
 
     // This thread is the ticker: exit, title and agent-status polling, and idle exit.
     let mut idle_since: Option<Instant> = None;
@@ -136,12 +227,40 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
         log(format_args!("idle exit cancelled: a client connected"));
         idle_since = None;
-        serve()?;
+        start(None)?;
     }
 
     log(format_args!("idle, exiting"));
-    drop(lock);
     Ok(())
+}
+
+/// Answer a takeover request on a connection thread. Exits the process once the new daemon
+/// owns every session.
+fn takeover(daemon: &Daemon, stream: UnixStream, version: u32) {
+    let listener = lock_mutex(&daemon.listener)
+        .as_ref()
+        .and_then(|fd| fd.try_clone().ok());
+    let Some(listener) = listener else {
+        log(format_args!("takeover refused: no listener to hand over"));
+        return;
+    };
+    let ctx = TakeoverCtx {
+        registry: &daemon.registry,
+        epoch: daemon.epoch,
+        lock: daemon.lock.as_fd(),
+        listener: listener.as_fd(),
+    };
+    match handoff::serve_takeover(stream, version, &ctx) {
+        Ok(TakeoverOutcome::HandedOff) => {
+            log(format_args!("handed over to the new daemon, exiting"));
+            // No destructors: nothing may close, signal or wait on the handed-over sessions.
+            std::process::exit(0);
+        }
+        Ok(TakeoverOutcome::Aborted(reason)) => {
+            log(format_args!("takeover aborted, still serving: {reason}"));
+        }
+        Err(e) => log(format_args!("takeover failed, still serving: {e:#}")),
+    }
 }
 
 /// A random, non-zero id for this daemon's sessions (see `DaemonMsg::Epoch`).
@@ -165,13 +284,7 @@ fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-fn accept_loop(
-    listener: UnixListener,
-    registry: Arc<Registry>,
-    clients: Arc<AtomicUsize>,
-    build: String,
-    epoch: u64,
-) {
+fn accept_loop(listener: UnixListener, daemon: Arc<Daemon>, clients: Arc<AtomicUsize>) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -186,13 +299,18 @@ fn accept_loop(
             continue;
         }
         let guard = ClientGuard::new(&clients);
-        let build = build.clone();
-        let registry = Arc::clone(&registry);
+        let daemon = Arc::clone(&daemon);
         let spawned = std::thread::Builder::new()
             .name("22nd-conn".into())
             .spawn(move || {
                 let _guard = guard;
-                conn::serve(stream, registry, &build, epoch);
+                conn::serve(
+                    stream,
+                    Arc::clone(&daemon.registry),
+                    &daemon.build,
+                    daemon.epoch,
+                    &|s, version| takeover(&daemon, s, version),
+                );
             });
         if let Err(e) = spawned {
             log(format_args!("spawn connection thread: {e}"));

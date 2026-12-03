@@ -33,7 +33,9 @@ use crate::diff::ScreenUpdate;
 /// 2: `DaemonMsg::Epoch` follows `Welcome`.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
-pub const HANDOFF_VERSION: u32 = 1;
+///
+/// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
+pub const HANDOFF_VERSION: u32 = 2;
 
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
@@ -171,11 +173,17 @@ pub enum DaemonMsg {
 /// it contains bumps `HANDOFF_VERSION`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandoffMsg {
+    /// Old → new. The frame carries exactly two fds (SCM_RIGHTS): the daemon lock file (the
+    /// `flock` travels with it) and the listening socket, so the socket path never stops
+    /// answering. `count` `Session` frames and `End` follow.
     Begin {
         handoff_version: u32,
         old_pid: u32,
         next_id: SessionId,
         count: u32,
+        /// `DaemonMsg::Epoch` of the old daemon; the new one keeps it, so clients keep their
+        /// mirrors.
+        epoch: u64,
     },
     /// The frame carries exactly one fd (SCM_RIGHTS): the PTY master.
     Session {
@@ -184,10 +192,13 @@ pub enum HandoffMsg {
         state: Vec<u8>,
     },
     End,
-    /// New → old: these sessions are now owned by the new daemon.
+    /// New → old: these sessions are now owned by the new daemon. The old daemon exits at
+    /// once (closing the connection is the new daemon's go-ahead).
     Adopted {
         ids: Vec<SessionId>,
     },
+    /// Old → new: no takeover (unsupported version, one already running), or, after
+    /// `Adopted`, the old daemon kept its sessions after all.
     Refused {
         reason: String,
     },
@@ -270,12 +281,14 @@ impl fmt::Debug for HandoffMsg {
                 old_pid,
                 next_id,
                 count,
+                epoch,
             } => f
                 .debug_struct("Begin")
                 .field("handoff_version", handoff_version)
                 .field("old_pid", old_pid)
                 .field("next_id", next_id)
                 .field("count", count)
+                .field("epoch", epoch)
                 .finish(),
             HandoffMsg::Session { info, pid, state } => f
                 .debug_struct("Session")

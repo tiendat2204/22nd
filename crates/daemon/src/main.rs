@@ -1,4 +1,5 @@
-//! `22nd-daemon` entry point: no arguments = serve on `$TWENTY2ND_HOME/daemon.sock`.
+//! `22nd-daemon` entry point: no arguments = serve on `$TWENTY2ND_HOME/daemon.sock`;
+//! `--takeover` = first take over every session of the daemon running there (upgrade).
 
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
@@ -7,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use twenty2nd_agent::null_probe_factory;
+use twenty2nd_daemon::handoff;
 use twenty2nd_daemon::server::{self, ServerConfig};
 use twenty2nd_proto::build_id::build_id;
 use twenty2nd_proto::paths::Paths;
@@ -36,10 +38,15 @@ fn idle_exit() -> Duration {
 }
 
 fn main() {
-    if std::env::args_os().len() > 1 {
-        eprintln!("usage: 22nd-daemon (no arguments)");
-        std::process::exit(2);
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let takeover = match args.as_slice() {
+        [] => false,
+        [flag] if flag == "--takeover" => true,
+        _ => {
+            eprintln!("usage: 22nd-daemon [--takeover]");
+            std::process::exit(2);
+        }
+    };
     let paths = Paths::from_env();
     if let Err(e) = paths.ensure() {
         eprintln!("22nd-daemon: cannot create {}: {e}", paths.root.display());
@@ -56,7 +63,17 @@ fn main() {
         build,
         probe_factory: null_probe_factory(),
     };
-    match server::run(config) {
+    let result = if takeover {
+        match handoff::take_over(&config.paths, &config.build) {
+            Ok(Some(adopted)) => server::run_adopted(config, adopted),
+            // Nobody to take over: start like a plain daemon.
+            Ok(None) => server::run(config),
+            Err(e) => Err(e.context("takeover")),
+        }
+    } else {
+        server::run(config)
+    };
+    match result {
         Ok(()) => std::process::exit(0),
         Err(e) => {
             server::log(format_args!("fatal: {e:#}"));

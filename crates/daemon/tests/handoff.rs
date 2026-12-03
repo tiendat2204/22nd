@@ -1,0 +1,650 @@
+//! Upgrade takeover: a new `22nd-daemon --takeover` adopts every live PTY from the running
+//! daemon. Children are never signalled and keep their ids, screens and output.
+
+use std::collections::{HashMap, HashSet};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use twenty2nd_proto::frame::{decode_payload, read_frame, write_frame, MAX_FRAME};
+use twenty2nd_proto::paths::Paths;
+use twenty2nd_proto::{
+    apply, ClientMsg, DaemonMsg, HandoffMsg, SessionId, SessionInfo, SpawnSpec, HANDOFF_VERSION,
+    PROTOCOL_VERSION,
+};
+use twenty2nd_term::{CommandSpec, Screen, Size};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const SIZE: Size = Size { cols: 80, rows: 24 };
+
+fn daemon_exe() -> &'static str {
+    env!("CARGO_BIN_EXE_22nd-daemon")
+}
+
+/// A temp home under `/tmp` plus every process a test starts in it. On drop: sessions are
+/// killed through whichever daemon answers, then every recorded child process group, then
+/// every daemon. Declare it before any client so clients are dropped first.
+struct Home {
+    dir: TempDir,
+    daemons: Vec<Child>,
+    /// Files a child wrote its pid into (`echo $$ > F`).
+    pid_files: Vec<PathBuf>,
+}
+
+impl Home {
+    fn new() -> Home {
+        let dir = tempfile::Builder::new()
+            .prefix("22nd-h-")
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        Home {
+            dir,
+            daemons: Vec::new(),
+            pid_files: Vec::new(),
+        }
+    }
+
+    fn paths(&self) -> Paths {
+        Paths {
+            root: self.dir.path().to_path_buf(),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn pid_file(&mut self, name: &str) -> PathBuf {
+        let f = self.file(name);
+        self.pid_files.push(f.clone());
+        f
+    }
+
+    fn cmd(&self, exe: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.env("TWENTY2ND_HOME", self.dir.path())
+            .env_remove("TWENTY2ND_IDLE_EXIT_SECS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    /// Start a plain daemon and wait for its socket. Returns its index in `daemons`.
+    fn start(&mut self) -> usize {
+        let child = self.cmd(Path::new(daemon_exe())).spawn().expect("spawn");
+        self.daemons.push(child);
+        wait_socket(&self.paths());
+        self.daemons.len() - 1
+    }
+
+    /// Start `22nd-daemon --takeover`. Returns its index in `daemons`.
+    fn takeover(&mut self) -> usize {
+        let child = self
+            .cmd(Path::new(daemon_exe()))
+            .arg("--takeover")
+            .spawn()
+            .expect("spawn takeover");
+        self.daemons.push(child);
+        self.daemons.len() - 1
+    }
+
+    fn pid(&self, i: usize) -> u32 {
+        self.daemons[i].id()
+    }
+
+    fn wait_exit(&mut self, i: usize, within: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.daemons[i].try_wait().expect("try_wait") {
+                return Some(status);
+            }
+            if start.elapsed() > within {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn running(&mut self, i: usize) -> bool {
+        matches!(self.daemons[i].try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if let Ok(mut c) = Client::try_connect(&self.paths()) {
+            if let Some(list) = c.try_list() {
+                for s in &list {
+                    c.send(ClientMsg::Kill { session: s.id });
+                }
+                if !list.is_empty() {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+        for f in &self.pid_files {
+            if let Some(pid) = read_pid(f) {
+                // The child's own process group (portable-pty makes it a session leader).
+                // SAFETY: signalling a process group this test started.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        for d in &mut self.daemons {
+            if let Ok(None) = d.try_wait() {
+                let _ = d.kill();
+            }
+            let _ = d.wait();
+        }
+    }
+}
+
+fn wait_socket(paths: &Paths) {
+    let start = Instant::now();
+    while UnixStream::connect(paths.socket()).is_err() {
+        assert!(start.elapsed() < TIMEOUT, "daemon socket never came up");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn read_pid(f: &Path) -> Option<i32> {
+    std::fs::read_to_string(f).ok()?.trim().parse().ok()
+}
+
+fn wait_pid(f: &Path) -> i32 {
+    let start = Instant::now();
+    loop {
+        if let Some(pid) = read_pid(f) {
+            return pid;
+        }
+        assert!(start.elapsed() < TIMEOUT, "child never wrote its pid");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks existence.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// A protocol client whose frames are read on a background thread.
+struct Client {
+    stream: UnixStream,
+    rx: Receiver<DaemonMsg>,
+    next_req: u32,
+    mirrors: HashMap<SessionId, Option<Screen>>,
+    pid: u32,
+    epoch: u64,
+}
+
+impl Client {
+    fn try_connect(paths: &Paths) -> Result<Client, String> {
+        let mut stream = UnixStream::connect(paths.socket()).map_err(|e| e.to_string())?;
+        write_frame(
+            &mut stream,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                build: "test".into(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            while let Ok(msg) = read_frame::<DaemonMsg>(&mut reader, MAX_FRAME) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = Client {
+            stream,
+            rx,
+            next_req: 1,
+            mirrors: HashMap::new(),
+            pid: 0,
+            epoch: 0,
+        };
+        match c.recv(TIMEOUT) {
+            Some(DaemonMsg::Welcome { pid, .. }) => c.pid = pid,
+            other => return Err(format!("expected Welcome, got {other:?}")),
+        }
+        match c.recv(TIMEOUT) {
+            Some(DaemonMsg::Epoch { epoch }) => c.epoch = epoch,
+            other => return Err(format!("expected Epoch, got {other:?}")),
+        }
+        Ok(c)
+    }
+
+    /// Connect, retrying while a takeover is finishing.
+    fn connect(paths: &Paths) -> Client {
+        let start = Instant::now();
+        loop {
+            match Client::try_connect(paths) {
+                Ok(c) => return c,
+                Err(e) => {
+                    assert!(start.elapsed() < TIMEOUT, "client connect: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, msg: ClientMsg) {
+        let _ = write_frame(&mut self.stream, &msg);
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Option<DaemonMsg> {
+        let msg = self.rx.recv_timeout(timeout).ok()?;
+        if let DaemonMsg::Screen { session, update } = &msg {
+            let slot = self.mirrors.entry(*session).or_default();
+            apply(slot, update.clone()).expect("apply screen update");
+        }
+        Some(msg)
+    }
+
+    fn req(&mut self) -> u32 {
+        let r = self.next_req;
+        self.next_req += 1;
+        r
+    }
+
+    fn try_list(&mut self) -> Option<Vec<SessionInfo>> {
+        let req = self.req();
+        write_frame(&mut self.stream, &ClientMsg::List { req }).ok()?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if let Some(DaemonMsg::Sessions { req: r, sessions }) = self.recv(left) {
+                if r == req {
+                    return Some(sessions);
+                }
+            }
+        }
+    }
+
+    fn list(&mut self) -> Vec<SessionInfo> {
+        self.try_list().expect("list")
+    }
+
+    fn spawn(&mut self, spec: SpawnSpec, size: Size) -> SessionId {
+        let req = self.req();
+        self.send(ClientMsg::Spawn { req, spec, size });
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for Spawned");
+            match self.recv(left) {
+                Some(DaemonMsg::Spawned { req: r, session }) if r == req => return session,
+                Some(DaemonMsg::Error {
+                    req: Some(r),
+                    message,
+                }) if r == req => panic!("spawn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn attach(&mut self, id: SessionId) {
+        self.send(ClientMsg::Attach { session: id });
+    }
+
+    fn input(&mut self, id: SessionId, text: &str) {
+        self.send(ClientMsg::Input {
+            session: id,
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+
+    fn screen(&self, id: SessionId) -> Option<&Screen> {
+        self.mirrors.get(&id).and_then(Option::as_ref)
+    }
+
+    fn wait_screen_for(
+        &mut self,
+        id: SessionId,
+        within: Duration,
+        what: &str,
+        pred: impl Fn(&Screen) -> bool,
+    ) {
+        let deadline = Instant::now() + within;
+        while !self.screen(id).is_some_and(&pred) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let text = self.screen(id).map(screen_text).unwrap_or_default();
+                panic!("timed out waiting for {what}; screen:\n{text}");
+            }
+            self.recv(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    fn wait_screen(&mut self, id: SessionId, what: &str, pred: impl Fn(&Screen) -> bool) {
+        self.wait_screen_for(id, TIMEOUT, what, pred);
+    }
+
+    /// Wait until the mirror of `id` differs from `prev`; `false` if it did not within `d`.
+    fn wait_change(&mut self, id: SessionId, prev: &Screen, d: Duration) -> bool {
+        let deadline = Instant::now() + d;
+        loop {
+            if self.screen(id).is_some_and(|s| s != prev) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            self.recv(left.min(Duration::from_millis(100)));
+        }
+    }
+}
+
+fn spec(program: &str, args: &[&str], tag: &str) -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: tag.into(),
+    }
+}
+
+fn sh(script: &str) -> SpawnSpec {
+    spec("/bin/sh", &["-c", script], "/w")
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .filter(|c| !c.wide_spacer)
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn rows(scr: &Screen) -> Vec<String> {
+    (0..scr.size.rows as usize)
+        .map(|r| row_text(scr, r))
+        .collect()
+}
+
+fn screen_text(scr: &Screen) -> String {
+    rows(scr).join("\n")
+}
+
+fn has_line(scr: &Screen, line: &str) -> bool {
+    rows(scr).iter().any(|r| r == line)
+}
+
+fn shell_quote(p: &Path) -> String {
+    format!("'{}'", p.display())
+}
+
+/// Run `--takeover` and wait for the old daemon (index `old`) to exit 0. Returns the new
+/// daemon's index.
+fn take_over(home: &mut Home, old: usize) -> usize {
+    let new = home.takeover();
+    let status = home
+        .wait_exit(old, TIMEOUT)
+        .expect("old daemon did not exit within 5 s");
+    assert!(status.success(), "old daemon exited with {status}");
+    assert!(home.running(new), "takeover daemon is not running");
+    new
+}
+
+// ---------------------------------------------------------------------------------------
+// B2.1
+
+#[test]
+fn takeover_keeps_child_alive_and_ids() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(sh(&format!("echo $$ > {}; cat", shell_quote(&f))), SIZE);
+    let child = wait_pid(&f);
+    c.attach(id);
+    c.input(id, "one\r");
+    c.wait_screen(id, "one", |s| has_line(s, "one"));
+    let epoch = c.epoch;
+
+    let new = take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    assert_eq!(c.pid, home.pid(new), "connected to the new daemon");
+    assert_eq!(c.epoch, epoch, "the epoch survives the takeover");
+    let list = c.list();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].id, id);
+    assert_eq!(list[0].tag, "/w");
+    assert!(pid_alive(child), "child died in the takeover");
+    c.attach(id);
+    c.wait_screen(id, "one kept", |s| has_line(s, "one"));
+    c.input(id, "two\r");
+    c.wait_screen(id, "one and two", |s| {
+        has_line(s, "one") && has_line(s, "two")
+    });
+}
+
+#[test]
+fn next_id_continues_after_takeover() {
+    let mut home = Home::new();
+    let old = home.start();
+    let mut c = Client::connect(&home.paths());
+    let a = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    let b = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.send(ClientMsg::Kill { session: b });
+    take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![a]);
+    let next = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    assert_eq!(next, b + 1, "ids are never reused across a takeover");
+}
+
+#[test]
+fn takeover_refused_on_unknown_version() {
+    let mut home = Home::new();
+    let old = home.start();
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+
+    let mut s = UnixStream::connect(home.paths().socket()).expect("connect");
+    write_frame(
+        &mut s,
+        &ClientMsg::Takeover {
+            handoff_version: 99,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    match read_frame::<HandoffMsg>(&mut s, MAX_FRAME).expect("reply") {
+        HandoffMsg::Refused { reason } => assert!(reason.contains("99"), "{reason}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    drop(s);
+
+    assert!(home.running(old));
+    c.attach(id);
+    c.input(id, "still\r");
+    c.wait_screen(id, "still", |s| has_line(s, "still"));
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+}
+
+#[test]
+fn failed_takeover_keeps_sessions_on_old_daemon() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let g = home.file("G");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo HUP > {g}' HUP; echo $$ > {f}; cat",
+            g = shell_quote(&g),
+            f = shell_quote(&f)
+        )),
+        SIZE,
+    );
+    let child = wait_pid(&f);
+    c.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| has_line(s, "before"));
+
+    // A peer that starts a takeover, reads Begin, then goes away.
+    let s = UnixStream::connect(home.paths().socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let (payload, fds) =
+        twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME).expect("read Begin");
+    assert!(matches!(
+        decode_payload::<HandoffMsg>(&payload),
+        Ok(HandoffMsg::Begin { .. })
+    ));
+    drop(fds);
+    drop(s);
+
+    // The old daemon takes its sessions back: the same client keeps its mirror and its input
+    // reaches `cat` again.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        c.input(id, "after\r");
+        let got = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < got && !c.screen(id).is_some_and(|s| has_line(s, "after")) {
+            c.recv(Duration::from_millis(50));
+        }
+        if c.screen(id).is_some_and(|s| has_line(s, "after")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "input never reached cat again");
+    }
+    assert!(has_line(c.screen(id).unwrap(), "before"));
+    assert!(home.running(old), "old daemon exited");
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(pid_alive(child));
+    assert!(!g.exists(), "child got SIGHUP");
+}
+
+#[test]
+fn takeover_nudges_resize() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo WINCH' WINCH; echo $$ > {}; echo ready; while :; do sleep 0.05; done",
+            shell_quote(&f)
+        )),
+        SIZE,
+    );
+    c.attach(id);
+    c.wait_screen(id, "ready", |s| has_line(s, "ready"));
+    assert!(!has_line(c.screen(id).unwrap(), "WINCH"));
+
+    take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    c.attach(id);
+    c.wait_screen(id, "WINCH after takeover", |s| has_line(s, "WINCH"));
+    let info = c.list().into_iter().find(|s| s.id == id).expect("listed");
+    assert_eq!(info.size, SIZE, "the nudge restores the size");
+}
+
+/// Review Focus 3: an agent streaming output during an upgrade keeps running, loses no lines
+/// and gets no SIGHUP.
+#[test]
+fn takeover_during_flood_loses_nothing() {
+    const LINES: usize = 3000;
+    let size = Size {
+        cols: 40,
+        rows: 200,
+    };
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let g = home.file("G");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo HUP > {g}' HUP; echo $$ > {f}; i=0; \
+             while [ $i -lt {LINES} ]; do echo line$i; i=$((i+1)); sleep 0.001; done; \
+             echo END; cat",
+            g = shell_quote(&g),
+            f = shell_quote(&f)
+        )),
+        size,
+    );
+    let child = wait_pid(&f);
+    c.attach(id);
+    // Start the takeover mid-stream.
+    c.wait_screen_for(id, Duration::from_secs(30), "line300", |s| {
+        has_line(s, "line300")
+    });
+    take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    c.attach(id);
+    c.wait_screen_for(id, Duration::from_secs(60), "END", |s| has_line(s, "END"));
+    assert!(pid_alive(child), "child died");
+
+    // Walk the whole history, top to bottom.
+    c.send(ClientMsg::Scroll {
+        session: id,
+        lines: 1_000_000,
+    });
+    let bottom = c.screen(id).unwrap().clone();
+    assert!(c.wait_change(id, &bottom, TIMEOUT), "scroll had no effect");
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        let scr = c.screen(id).unwrap().clone();
+        seen.extend(rows(&scr));
+        if scr.display_offset == 0 {
+            break;
+        }
+        c.send(ClientMsg::Scroll {
+            session: id,
+            lines: -i32::from(size.rows),
+        });
+        assert!(c.wait_change(id, &scr, TIMEOUT), "scroll down stalled");
+    }
+    let missing: Vec<usize> = (0..LINES)
+        .filter(|i| !seen.contains(&format!("line{i}")))
+        .collect();
+    assert!(missing.is_empty(), "lost lines: {missing:?}");
+    assert!(seen.contains("END"));
+
+    // Still running and never hung up.
+    c.input(id, "alive\r");
+    c.wait_screen(id, "alive", |s| has_line(s, "alive"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(pid_alive(child));
+    assert!(!g.exists(), "child got SIGHUP");
+}

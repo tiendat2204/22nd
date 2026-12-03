@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -10,6 +10,15 @@ use std::path::Path;
 #[derive(Debug)]
 pub struct DaemonLock {
     _file: File,
+}
+
+impl AsFd for DaemonLock {
+    /// The lock file's descriptor. The `flock` belongs to its open file description, so a
+    /// copy passed to another process (upgrade takeover) keeps the lock held after this
+    /// process exits.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self._file.as_fd()
+    }
 }
 
 /// Take the lock at `path` (created with mode 0600). `Ok(None)` when another process holds it.
