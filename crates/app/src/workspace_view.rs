@@ -72,7 +72,17 @@ struct PendingSpawn {
     epoch: Option<u64>,
     /// The pane was closed before the shell came up: stop the shell when it does.
     cancelled: bool,
-    job: JobHandle<anyhow::Result<Spawned>>,
+    job: SpawnJob,
+}
+
+/// What starts a session: a spawn and maybe writes, run on `session_jobs`.
+type StartFn = Box<dyn FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send>;
+
+enum SpawnJob {
+    /// Waiting for the account shims to install, so the shell gets the env it must keep for
+    /// life (success: shims; failure: plain shell).
+    Queued(StartFn),
+    Running(JobHandle<anyhow::Result<Spawned>>),
 }
 
 /// A started session, and what to type into it once its shell has printed something.
@@ -864,8 +874,10 @@ impl WorkspaceView {
     ) -> SessionId {
         let placeholder = self.next_placeholder;
         self.next_placeholder -= 1;
-        let backend = Arc::clone(&self.backend);
-        let job = self.session_jobs.spawn(move || start(&*backend));
+        let mut job = SpawnJob::Queued(Box::new(start));
+        if self.accounts.settled() {
+            job = self.start_job(job);
+        }
         self.pending_spawns.push(PendingSpawn {
             placeholder,
             epoch: self.epoch,
@@ -876,15 +888,42 @@ impl WorkspaceView {
         placeholder
     }
 
-    /// Swap placeholders for the ids of shells that have started.
-    fn poll_spawns(&mut self) {
-        let mut done = Vec::new();
-        self.pending_spawns.retain_mut(|p| match p.job.try_take() {
-            Some(r) => {
-                done.push((p.placeholder, p.epoch, p.cancelled, r));
-                false
+    /// Run a queued spawn on `session_jobs`.
+    fn start_job(&self, job: SpawnJob) -> SpawnJob {
+        match job {
+            SpawnJob::Queued(start) => {
+                let backend = Arc::clone(&self.backend);
+                SpawnJob::Running(self.session_jobs.spawn(move || start(&*backend)))
             }
-            None => true,
+            running => running,
+        }
+    }
+
+    /// Start queued spawns once account install has settled, and swap placeholders for the
+    /// ids of shells that have started.
+    fn poll_spawns(&mut self) {
+        if self.accounts.settled() {
+            let pending = std::mem::take(&mut self.pending_spawns);
+            self.pending_spawns = pending
+                .into_iter()
+                // A pane closed while its shell waited: never start it.
+                .filter(|p| !(p.cancelled && matches!(p.job, SpawnJob::Queued(_))))
+                .map(|mut p| {
+                    p.job = self.start_job(p.job);
+                    p
+                })
+                .collect();
+        }
+        let mut done = Vec::new();
+        self.pending_spawns.retain_mut(|p| match &mut p.job {
+            SpawnJob::Running(h) => match h.try_take() {
+                Some(r) => {
+                    done.push((p.placeholder, p.epoch, p.cancelled, r));
+                    false
+                }
+                None => true,
+            },
+            SpawnJob::Queued(_) => true,
         });
         for (placeholder, epoch, cancelled, result) in done {
             self.sessions_gen += 1;
@@ -2536,6 +2575,23 @@ mod tests {
             startup: crate::accounts_panel::Startup,
             seed: impl FnOnce(&Path, &FakeBackend),
         ) -> Harness {
+            let mut h = Harness::unstarted(ws, accounts, startup, seed);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !h.view.started && Instant::now() < deadline {
+                h.frame(vec![]);
+            }
+            assert!(h.view.started, "snapshot never loaded");
+            h.settle();
+            h
+        }
+
+        /// The view before its first worktree is selected (no frame run yet).
+        fn unstarted(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+            seed: impl FnOnce(&Path, &FakeBackend),
+        ) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
@@ -2563,20 +2619,13 @@ mod tests {
                     Arc::new(move || Some(empty_bin.clone().into_os_string()));
                 view.set_accounts(AccountsPanel::start_with(&ctx, home, probe, startup));
             }
-            let mut h = Harness {
+            Harness {
                 ctx,
                 backend,
                 view,
                 _dir: dir,
                 time: 0.0,
-            };
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !h.view.started && Instant::now() < deadline {
-                h.frame(vec![]);
             }
-            assert!(h.view.started, "snapshot never loaded");
-            h.settle();
-            h
         }
 
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -3404,6 +3453,41 @@ mod tests {
             .rev()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn shells_opened_during_a_slow_install_still_get_the_shims() {
+        let (dir, home) = temp_accounts();
+        let startup = crate::accounts_panel::Startup {
+            install: |h| {
+                std::thread::sleep(Duration::from_millis(400));
+                AccountsHome::install(h)
+            },
+            sync: AccountsHome::sync_all,
+        };
+        let mut h = Harness::unstarted(two_worktrees(), Some(home), startup, |_, _| {});
+        h.until(|v| v.snapshot.loaded);
+        assert!(
+            !h.view.accounts.settled(),
+            "install finished too early for the test"
+        );
+        // A click on a worktree with no tabs opens a shell while install is still running.
+        h.view.select(Path::new("/r/app-x"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock(&h.backend.specs).is_empty() && Instant::now() < deadline {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let specs = lock(&h.backend.specs).clone();
+        assert!(!specs.is_empty(), "no shell started");
+        let root = dir.path().join("root");
+        for spec in &specs {
+            let path = env_of(spec, "PATH").unwrap_or_default();
+            assert!(
+                path.starts_with(&format!("{}:", root.join("bin").display())),
+                "shell without shims: {path}"
+            );
+        }
     }
 
     #[test]
