@@ -460,7 +460,10 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
                 d
             }
         };
-        if !refreshed {
+        let ok = report.status == UsageStatus::Ok;
+        if !refreshed || !ok {
+            // A refresh queued during the fetch survives a success; a failure's backoff
+            // always wins over it.
             slot.next_due = Some(finished + delay);
         }
         if !publish {

@@ -549,10 +549,12 @@ fn dropped_target_forgets_cached_reports() {
 struct Gated {
     go: Mutex<mpsc::Receiver<()>>,
     status: UsageStatus,
+    calls: std::sync::atomic::AtomicU32,
 }
 
 impl Fetcher for Gated {
     fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.go.lock().unwrap().recv();
         let mut r = Counting::default().fetch(t, _ctl);
         r.status = self.status.clone();
@@ -571,6 +573,7 @@ fn in_flight_result_of_an_old_login_is_not_published() {
         Arc::new(Gated {
             go: Mutex::new(rx),
             status: UsageStatus::Ok,
+            calls: Default::default(),
         }),
         config(Duration::from_secs(3600)),
     );
@@ -585,4 +588,33 @@ fn in_flight_result_of_an_old_login_is_not_published() {
         e.latest.is_none() && e.last_ok.is_none(),
         "old login's quota published"
     );
+}
+
+/// A refresh queued while a Claude fetch is in flight does not survive that fetch's 429.
+#[test]
+fn rate_limit_beats_a_refresh_queued_during_the_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Claude, "work");
+    let (tx, rx) = mpsc::channel();
+    let f = Arc::new(Gated {
+        go: Mutex::new(rx),
+        status: UsageStatus::Unknown("rate limited".into()),
+        calls: Default::default(),
+    });
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    std::thread::sleep(Duration::from_millis(100));
+    svc.refresh(&a); // queued while in flight
+    tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refetched during the 429 cooldown"
+    );
+    drop(tx);
 }
