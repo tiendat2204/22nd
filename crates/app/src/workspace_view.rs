@@ -1119,16 +1119,16 @@ impl WorkspaceView {
             self.sessions_gen += 1;
             self.infos_at = None;
             match result {
-                Ok(()) => {
+                Err(e) if !dialogs::already_gone(&e, id) => {
+                    self.message = Some(format!(
+                        "could not stop session {id}; it may still be running: {e:#}"
+                    ));
+                }
+                _ => {
                     self.forget_pane(id);
                     self.attached.remove(&id);
                     self.views.remove(&id);
                     self.infos.remove(&id);
-                }
-                Err(e) => {
-                    self.message = Some(format!(
-                        "could not stop session {id}; it may still be running: {e:#}"
-                    ));
                 }
             }
         }
@@ -3375,10 +3375,14 @@ mod tests {
             .filter(|c| matches!(c, Call::Write(..)))
             .collect();
         assert_eq!(writes, vec![Call::Write(focused, b"x".to_vec())]);
-        // Cmd+W closes the focused pane and kills its session.
+        // Cmd+W kills the focused pane's session (off the UI thread), then closes the pane.
         h.cmd(egui::Key::W, false);
+        h.until(|v| {
+            let sel = v.layout.selected.clone().unwrap();
+            let wt = &v.layout.worktrees[&sel];
+            wt.tabs[wt.active].leaves().len() == 1
+        });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
-        assert_eq!(h.tab().leaves().len(), 1);
     }
 
     #[test]

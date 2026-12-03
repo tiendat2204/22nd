@@ -132,9 +132,8 @@ pub fn stop_worktree_sessions(
     let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
-            let msg = format!("{e:#}");
-            if !msg.to_lowercase().contains("no such session") {
-                failed.push(format!("session {id}: {msg}"));
+            if !already_gone(&e, id) {
+                failed.push(format!("session {id}: {e:#}"));
             }
         }
     }
@@ -145,6 +144,16 @@ pub fn stop_worktree_sessions(
         ));
     }
     Ok(ids)
+}
+
+/// A kill error that means session `id` is gone (nothing of it runs): the daemon's own typed
+/// answer, or the in-process backend's bare "no such session". Anything else (refused,
+/// unanswered, not connected, another epoch) means it may still be running.
+pub fn already_gone(e: &anyhow::Error, id: SessionId) -> bool {
+    match e.downcast_ref::<twenty2nd_client::daemon::NoSuchSession>() {
+        Some(gone) => gone.0 == id,
+        None => e.chain().count() == 1 && e.to_string() == twenty2nd_proto::no_such_session(id),
+    }
 }
 
 /// Drop `wt` from the layout once its sessions are stopped.
@@ -312,6 +321,23 @@ mod tests {
         let more_commits = still_confirmed(&shown, Ok(preview(Some("b"), 2, 2)));
         assert_eq!(more_commits.unwrap_err().unwrap().unpushed_commits, 2);
         assert!(still_confirmed(&shown, Ok(preview(Some("c"), 2, 1))).is_err());
+    }
+
+    #[test]
+    fn only_a_bare_no_such_session_answer_means_gone() {
+        use twenty2nd_client::daemon::NoSuchSession;
+        assert!(already_gone(&NoSuchSession(5).into(), 5));
+        // In-process backend: its own map is the authority.
+        assert!(already_gone(&anyhow::anyhow!("no such session: 5"), 5));
+        // Anything wrapped or about another id: the session may still run.
+        let timed_out =
+            anyhow::anyhow!("daemon did not answer: no such session: 5").context("kill session 5");
+        assert!(!already_gone(&timed_out, 5));
+        assert!(!already_gone(&NoSuchSession(6).into(), 5));
+        assert!(!already_gone(
+            &anyhow::anyhow!("not connected to the daemon"),
+            5
+        ));
     }
 
     #[test]
