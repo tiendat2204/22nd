@@ -39,7 +39,7 @@ const PANE_HEAD_H: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT;
 #[cfg(test)]
 const STATUS_H: f32 = twenty2nd_ui::tokens::LAYOUT_STATUS_HEIGHT;
 /// The info column's diff stat is re-read after this long.
-const DIFF_MAX_AGE: Duration = Duration::from_secs(5);
+const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
 /// Smallest pane a split may create (about 20 columns by 4 rows plus the header).
 const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
@@ -1761,7 +1761,7 @@ impl WorkspaceView {
     }
 
     /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
-    /// 5 s, only while the window is focused.
+    /// `REFRESH_INTERVAL`, only while the window is focused.
     fn want_diff(&mut self, ui: &egui::Ui, wt: &Path) {
         if let Some(h) = &mut self.diff_job {
             if let Some((path, d)) = h.try_take() {
@@ -1833,7 +1833,9 @@ impl WorkspaceView {
                     });
             }
         }
-        if let Some(d) = self.session_detail(id) {
+        // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
+        // does not get one: idle stays idle).
+        if let (Some(d), Some(_)) = (self.session_detail(id), f.agent) {
             f.pid = Some(d.fg_pid);
             f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
         }
