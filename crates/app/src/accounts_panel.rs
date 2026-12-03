@@ -124,6 +124,8 @@ pub struct AccountsPanel {
     targets: Vec<UsageTarget>,
     /// The full-window Accounts screen is open.
     screen_open: bool,
+    /// Why the last login could not start, shown on the screen.
+    problem: Option<String>,
 }
 
 fn now_unix() -> u64 {
@@ -188,6 +190,7 @@ impl AccountsPanel {
             usage: None,
             targets: Vec::new(),
             screen_open: false,
+            problem: None,
         }
     }
 
@@ -772,6 +775,17 @@ impl AccountsPanel {
 
     pub fn open_screen(&mut self) {
         self.screen_open = true;
+        self.problem = None;
+    }
+
+    /// A login tab could not be started: the screen stays open and says why.
+    pub fn login_failed(&mut self, why: String) {
+        self.problem = Some(why);
+    }
+
+    /// A login tab was started: the screen has done its job, show the terminal.
+    pub fn login_started(&mut self) {
+        self.close_screen();
     }
 
     pub fn close_screen(&mut self) {
@@ -806,6 +820,7 @@ impl AccountsPanel {
             usage: usage.as_ref(),
             busy: busy.as_deref(),
             banner: self.banner.as_deref(),
+            problem: self.problem.as_deref(),
             now: std::time::SystemTime::now(),
         };
         let events = accounts_screen::show(ui, rect, &model);

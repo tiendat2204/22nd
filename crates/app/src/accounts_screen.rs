@@ -56,6 +56,8 @@ pub struct ScreenModel<'a> {
     pub busy: Option<&'a str>,
     /// Setup problem (`accounts unavailable: …`): management is off.
     pub banner: Option<&'a str>,
+    /// The last thing that went wrong (a login that could not start); sections stay usable.
+    pub problem: Option<&'a str>,
     pub now: SystemTime,
 }
 
@@ -156,6 +158,9 @@ pub fn show(ui: &mut Ui, rect: Rect, model: &ScreenModel) -> Vec<ScreenEvent> {
         .show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             heading(ui, model);
+            if let Some(problem) = model.problem {
+                notice(ui, problem);
+            }
             if let Some(banner) = model.banner {
                 notice(ui, banner);
             } else {
