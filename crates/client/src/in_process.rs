@@ -78,8 +78,11 @@ fn fire(wakeup: &Mutex<Option<Wakeup>>) {
     }
 }
 
-/// Polls every live session's status each `TICK` and wakes the UI when one changed. Runs only
-/// while the backend exists and has live sessions (`spawn` restarts it).
+/// Polls every live session's status each `TICK` and wakes the UI when one changed. Also keeps
+/// following the process group of every exited session whose leader's group still had members
+/// (as the daemon's tick does), so `kill` never signals that pgid once it could be reused (see
+/// `Session::leader_group_owned`). Runs only while the backend exists and has live sessions or
+/// such groups (`spawn` restarts it).
 fn tick_loop(shared: Weak<Shared>) {
     loop {
         std::thread::sleep(TICK);
@@ -88,13 +91,21 @@ fn tick_loop(shared: Weak<Shared>) {
         };
         let live: Vec<Arc<Entry>> = {
             let mut inner = lock(&shared.inner);
+            let mut following = false;
             let live: Vec<Arc<Entry>> = inner
                 .sessions
                 .values()
-                .filter(|e| e.session.exited().is_none())
+                .filter(|e| {
+                    if e.session.exited().is_none() {
+                        return true;
+                    }
+                    // Once seen empty, the group is never owned again: no need to keep ticking.
+                    following |= e.session.leader_group_owned();
+                    false
+                })
                 .cloned()
                 .collect();
-            if live.is_empty() {
+            if live.is_empty() && !following {
                 inner.ticker = false;
                 return;
             }
@@ -385,5 +396,39 @@ mod tests {
         let _ = id;
         std::thread::sleep(TICK * 3);
         assert!(weak.upgrade().is_none(), "ticker keeps the backend alive");
+    }
+
+    /// Final review M2: an exited session whose process group lives on (a background job) is
+    /// still followed every tick, as the daemon does, so `leader_group_owned` sees the group
+    /// empty before its pgid can be reused; the ticker stops only once it is.
+    #[test]
+    fn ticker_follows_an_exited_leaders_group_until_it_empties() {
+        let b = InProcessBackend::new();
+        let mut spec = sleeper();
+        // Ignoring SIGHUP keeps the job alive when the session leader exits.
+        spec.command.args[1] = "trap '' HUP; sleep 1 & exit 0".into();
+        let id = b.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+        let pgid = b.get(id).unwrap().session.pid().unwrap();
+        let start = Instant::now();
+        while b.get(id).unwrap().session.exited().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "shell never exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(group_exists(pgid), "the background job keeps the group");
+        std::thread::sleep(TICK * 2);
+        assert!(
+            b.inner().ticker,
+            "the ticker must keep following an exited leader's live group"
+        );
+        while group_exists(pgid) {
+            assert!(start.elapsed() < Duration::from_secs(5), "job never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(TICK * 3);
+        assert!(!b.inner().ticker, "ticker must stop once the group is gone");
+        assert!(!b.get(id).unwrap().session.leader_group_owned());
     }
 }
