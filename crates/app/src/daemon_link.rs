@@ -19,8 +19,69 @@ use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{ClientMsg, DaemonMsg, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION};
 use twenty2nd_term::{Screen, Size};
 
-/// Time between attempts to reach the daemon again after the client gave up.
-const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// First wait before reaching the daemon again after the client gave up; doubles per failed
+/// attempt up to `RETRY_MAX`.
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Wait before retry number `attempt` (0-based): 2, 4, 8, 16, then 30 s.
+pub fn retry_delay(attempt: u32) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(RETRY_MAX)
+}
+
+/// Sessions the app attached, and the epoch they belong to. Ids are only meaningful within
+/// one epoch, so a new epoch forgets them, and a rebuilt client re-attaches them only once a
+/// probe confirms it reached the same epoch.
+#[derive(Debug, Default)]
+struct Attachments {
+    ids: BTreeSet<SessionId>,
+    epoch: Option<u64>,
+    /// A rebuilt client has not re-attached `ids` yet (its epoch was not known).
+    pending: bool,
+}
+
+impl Attachments {
+    /// A probe learned epoch `e` for the current daemon.
+    fn confirm_epoch(&mut self, e: u64) {
+        if self.epoch.is_some_and(|old| old != e) {
+            self.ids.clear();
+        }
+        self.epoch = Some(e);
+    }
+
+    /// The client was rebuilt and its daemon probed (`None`: not known yet). Returns the ids
+    /// to attach on the new client.
+    fn after_rebuild(&mut self, probed: Option<u64>) -> Vec<SessionId> {
+        match probed {
+            None => {
+                self.pending = true;
+                Vec::new()
+            }
+            Some(e) => {
+                self.pending = false;
+                if self.epoch == Some(e) {
+                    self.ids.iter().copied().collect()
+                } else {
+                    self.ids.clear();
+                    self.epoch = Some(e);
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// A probe learned epoch `e`: ids to attach now (only after an unconfirmed rebuild).
+    fn on_probe(&mut self, e: u64) -> Vec<SessionId> {
+        if self.pending {
+            self.after_rebuild(Some(e))
+        } else {
+            self.confirm_epoch(e);
+            Vec::new()
+        }
+    }
+}
 /// Bound on each step of the epoch handshake.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Least time between two epoch probes of the same daemon.
@@ -67,8 +128,7 @@ struct Inner {
     exe: PathBuf,
     client: RwLock<Arc<DaemonClient>>,
     wakeup: Mutex<Option<Wakeup>>,
-    /// Sessions the app attached, re-attached on a rebuilt client.
-    attached: Mutex<BTreeSet<SessionId>>,
+    attached: Mutex<Attachments>,
     retrying: AtomicBool,
     last_error: Mutex<Option<String>>,
     epochs: Mutex<EpochCache>,
@@ -88,7 +148,8 @@ impl Inner {
 }
 
 /// `Backend` over the daemon that never stays `Lost`: a client that gave up is replaced by a
-/// new `connect_or_launch` every 2 s (on a background thread) until one succeeds.
+/// new `connect_or_launch` (on a background thread, backing off from 2 s to 30 s) until one
+/// succeeds.
 #[derive(Clone)]
 pub struct DaemonLink {
     inner: Arc<Inner>,
@@ -107,7 +168,10 @@ impl DaemonLink {
                 exe: exe.to_owned(),
                 client: RwLock::new(Arc::new(client)),
                 wakeup: Mutex::new(None),
-                attached: Mutex::new(BTreeSet::new()),
+                attached: Mutex::new(Attachments {
+                    epoch,
+                    ..Attachments::default()
+                }),
                 retrying: AtomicBool::new(false),
                 last_error: Mutex::new(None),
                 epochs: Mutex::new(EpochCache {
@@ -143,12 +207,21 @@ impl DaemonLink {
                 .name("22nd-epoch-probe".into())
                 .spawn(move || {
                     let result = probe_epoch(&inner.paths.socket(), pid).ok();
-                    {
+                    let current = {
                         let mut cache = lock(&inner.epochs);
-                        if cache.pid == pid {
+                        let current = cache.pid == pid;
+                        if current {
                             cache.epoch = result;
                             cache.probing = false;
                             cache.last_try = Some(Instant::now());
+                        }
+                        current
+                    };
+                    if let (true, Some(e)) = (current, result) {
+                        let ids = lock(&inner.attached).on_probe(e);
+                        let client = inner.client();
+                        for id in ids {
+                            let _ = client.attach(id);
                         }
                     }
                     inner.wake();
@@ -169,27 +242,40 @@ impl DaemonLink {
         let inner = Arc::clone(&self.inner);
         let spawned = std::thread::Builder::new()
             .name("22nd-daemon-retry".into())
-            .spawn(move || loop {
-                std::thread::sleep(RETRY_INTERVAL);
-                match DaemonClient::connect_or_launch(&inner.paths, &inner.exe) {
-                    Ok(client) => {
-                        if let Some(f) = lock(&inner.wakeup).clone() {
-                            client.set_wakeup(f);
+            .spawn(move || {
+                let mut attempt = 0;
+                loop {
+                    std::thread::sleep(retry_delay(attempt));
+                    attempt = attempt.saturating_add(1);
+                    match DaemonClient::connect_or_launch(&inner.paths, &inner.exe) {
+                        Ok(client) => {
+                            if let Some(f) = lock(&inner.wakeup).clone() {
+                                client.set_wakeup(f);
+                            }
+                            let pid = client.daemon_pid();
+                            let probed = probe_epoch(&inner.paths.socket(), pid).ok();
+                            *lock(&inner.epochs) = EpochCache {
+                                pid,
+                                epoch: probed,
+                                probing: false,
+                                last_try: Some(Instant::now()),
+                            };
+                            // Re-attach only into the same lineage; ids of another epoch name
+                            // other sessions.
+                            for id in lock(&inner.attached).after_rebuild(probed) {
+                                let _ = client.attach(id);
+                            }
+                            *inner.client.write().unwrap_or_else(|e| e.into_inner()) =
+                                Arc::new(client);
+                            *lock(&inner.last_error) = None;
+                            inner.retrying.store(false, Ordering::SeqCst);
+                            inner.wake();
+                            return;
                         }
-                        // Same daemon lineage: its sessions are still ours. (A different
-                        // epoch makes the app drop them; these attaches then just fail.)
-                        for id in lock(&inner.attached).iter() {
-                            let _ = client.attach(*id);
+                        Err(e) => {
+                            *lock(&inner.last_error) = Some(format!("{e:#}"));
+                            inner.wake();
                         }
-                        *inner.client.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(client);
-                        *lock(&inner.last_error) = None;
-                        inner.retrying.store(false, Ordering::SeqCst);
-                        inner.wake();
-                        return;
-                    }
-                    Err(e) => {
-                        *lock(&inner.last_error) = Some(format!("{e:#}"));
-                        inner.wake();
                     }
                 }
             });
@@ -210,12 +296,12 @@ impl Backend for DaemonLink {
 
     fn attach(&self, id: SessionId) -> anyhow::Result<()> {
         self.inner.client().attach(id)?;
-        lock(&self.inner.attached).insert(id);
+        lock(&self.inner.attached).ids.insert(id);
         Ok(())
     }
 
     fn detach(&self, id: SessionId) {
-        lock(&self.inner.attached).remove(&id);
+        lock(&self.inner.attached).ids.remove(&id);
         self.inner.client().detach(id);
     }
 
@@ -232,7 +318,7 @@ impl Backend for DaemonLink {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        lock(&self.inner.attached).remove(&id);
+        lock(&self.inner.attached).ids.remove(&id);
         self.inner.client().kill(id)
     }
 
@@ -288,6 +374,37 @@ mod tests {
             write_frame(&mut s, &DaemonMsg::Epoch { epoch }).unwrap();
         });
         (socket, t)
+    }
+
+    #[test]
+    fn retry_backs_off_to_thirty_seconds() {
+        let d: Vec<u64> = (0..8).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(d, vec![2, 4, 8, 16, 30, 30, 30, 30]);
+    }
+
+    #[test]
+    fn attachments_cleared_on_epoch_change() {
+        let mut a = Attachments::default();
+        a.confirm_epoch(5);
+        a.ids.extend([1, 2]);
+        a.confirm_epoch(5);
+        assert_eq!(a.ids.len(), 2);
+        a.confirm_epoch(6);
+        assert!(a.ids.is_empty());
+    }
+
+    #[test]
+    fn reattach_only_when_probe_confirms_same_epoch() {
+        let mut a = Attachments::default();
+        a.confirm_epoch(5);
+        a.ids.extend([1, 2]);
+        // Unknown epoch: re-attach nothing yet, keep the ids for a later confirmation.
+        assert!(a.after_rebuild(None).is_empty());
+        assert_eq!(a.ids.len(), 2);
+        assert_eq!(a.after_rebuild(Some(5)), vec![1, 2]);
+        // Another lineage: forget them.
+        assert!(a.after_rebuild(Some(9)).is_empty());
+        assert!(a.ids.is_empty());
     }
 
     #[test]
