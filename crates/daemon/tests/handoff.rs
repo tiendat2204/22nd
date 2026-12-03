@@ -911,6 +911,60 @@ fn stalled_new_daemon_does_not_hang_old() {
     assert!(!g.exists(), "child got SIGHUP");
 }
 
+/// Start a daemon (`--takeover` if asked) whose stderr is a pipe nobody reads (its read end is
+/// closed, so every write fails with EPIPE). With `daemon.log` read-only the daemon keeps that
+/// stderr. Returns its index in `daemons`.
+fn start_with_broken_stderr(home: &mut Home, takeover: bool) -> usize {
+    let mut cmd = home.cmd(Path::new(daemon_exe()));
+    if takeover {
+        cmd.arg("--takeover");
+    }
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn");
+    drop(child.stderr.take());
+    home.daemons.push(child);
+    home.daemons.len() - 1
+}
+
+/// Fix C1: nothing between accepting `Adopted` and exiting may fail. Logging to a stderr that
+/// cannot be written (a full disk, here a closed pipe) used to panic, which could unwind only
+/// the connection thread and leave the old daemon alive with every session frozen.
+#[test]
+fn takeover_with_unwritable_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut home = Home::new();
+    let paths = home.paths();
+    paths.ensure().unwrap();
+    std::fs::write(paths.daemon_log(), b"").unwrap();
+    std::fs::set_permissions(paths.daemon_log(), std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let old = start_with_broken_stderr(&mut home, false);
+    wait_socket(&paths);
+    let mut c = Client::connect(&paths);
+    let (id, child, g) = spawn_hup_cat(&mut home, &mut c, "");
+    c.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| has_line(s, "before"));
+
+    let new = start_with_broken_stderr(&mut home, true);
+    let status = home
+        .wait_exit(old, TIMEOUT)
+        .expect("old daemon did not exit within 5 s");
+    assert!(status.success(), "old daemon exited with {status}");
+    assert!(home.running(new), "takeover daemon is not running");
+    drop(c);
+
+    let mut c = Client::connect(&paths);
+    assert_eq!(c.pid, home.pid(new));
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    c.attach(id);
+    c.input(id, "after\r");
+    c.wait_screen(id, "after", |s| has_line(s, "after"));
+    assert!(pid_alive(child));
+    assert!(!g.exists(), "child got SIGHUP");
+}
+
 // ---------------------------------------------------------------------------------------
 // B2.2: client-triggered upgrade
 

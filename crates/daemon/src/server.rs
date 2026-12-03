@@ -37,12 +37,21 @@ pub struct ServerConfig {
 
 /// One line to stderr (`daemon.log`). Callers pass only ids, basenames and exit codes: never
 /// input bytes, env values or argv.
+///
+/// Never panics: a log that cannot be written (full disk, closed pipe) is dropped. `eprintln!`
+/// panics on a failed write, and a panic on a connection thread mid-takeover could leave the
+/// daemon alive with every session frozen.
 pub fn log(args: fmt::Arguments<'_>) {
+    use std::io::Write;
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    eprintln!("{secs} 22nd-daemon[{}]: {args}", std::process::id());
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{secs} 22nd-daemon[{}]: {args}",
+        std::process::id()
+    );
 }
 
 fn lock_mutex<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -251,11 +260,6 @@ fn takeover(daemon: &Daemon, stream: UnixStream, version: u32) {
         listener: listener.as_fd(),
     };
     match handoff::serve_takeover(stream, version, &ctx) {
-        Ok(TakeoverOutcome::HandedOff) => {
-            log(format_args!("handed over to the new daemon, exiting"));
-            // No destructors: nothing may close, signal or wait on the handed-over sessions.
-            std::process::exit(0);
-        }
         Ok(TakeoverOutcome::Aborted(reason)) => {
             log(format_args!("takeover aborted, still serving: {reason}"));
         }

@@ -116,8 +116,6 @@ pub struct TakeoverCtx<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeoverOutcome {
-    /// The new daemon owns every session: the caller must exit now (`std::process::exit`).
-    HandedOff,
     /// Nothing changed hands; the daemon keeps serving its sessions.
     Aborted(String),
 }
@@ -188,9 +186,9 @@ fn refuse(conn: &UnixStream, reason: &str) {
     );
 }
 
-/// Old side: answer a `ClientMsg::Takeover` on `conn`. On `HandedOff` the caller exits at
-/// once; on `Aborted` every session is back in `registry` under its id and the daemon keeps
-/// serving.
+/// Old side: answer a `ClientMsg::Takeover` on `conn`. Once the new daemon owns every session
+/// this never returns: the process exits right here (`_exit(0)`). On `Aborted` every session
+/// is back in `registry` under its id and the daemon keeps serving.
 pub fn serve_takeover(
     conn: UnixStream,
     handoff_version: u32,
@@ -217,13 +215,15 @@ pub fn serve_takeover(
     ));
     match hand_over(&conn, ctx, &frozen) {
         Ok(()) => {
-            // The new daemon owns the sessions. Our copies of the masters close when this
-            // process exits; closing them earlier would not hurt either, but nothing here
-            // needs to run destructors. The connection stays open until then too: the new
-            // daemon starts accepting only once it sees EOF, i.e. once we are gone.
+            // The new daemon owns the sessions and waits for our exit (EOF on `conn`) to start
+            // serving. Nothing fallible may run between here and the exit: a panic or a stuck
+            // write (a log line to a full disk) would leave us alive with every session
+            // frozen. `_exit` runs no destructors and no atexit handlers; the kernel closes
+            // our copies of the masters and `conn` (the go-ahead).
             std::mem::forget(frozen);
             std::mem::forget(conn);
-            Ok(TakeoverOutcome::HandedOff)
+            // SAFETY: _exit(2) never returns and touches no Rust state.
+            unsafe { libc::_exit(0) }
         }
         Err(e) => {
             let reason = format!("{e:#}");
