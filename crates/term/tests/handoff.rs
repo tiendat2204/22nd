@@ -159,8 +159,11 @@ fn bytes_written_while_frozen_arrive() {
     wait_for(&s, |scr| screen_text(scr).contains("late"), TIMEOUT);
 }
 
+/// Adopting a child of this very process (as the old daemon does when it takes its sessions
+/// back after a failed takeover): it is reaped, so it does not linger as a zombie, and its real
+/// exit code is reported. (A session adopted by another process reports `code: None`.)
 #[test]
-fn adopted_exit_has_unknown_code() {
+fn adopted_own_child_reports_exit_code() {
     let c = start("echo $$ > F; read x; exit 7");
     let s = handoff(c.session);
     assert_eq!(s.exited(), None);
@@ -170,7 +173,8 @@ fn adopted_exit_has_unknown_code() {
         assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(s.exited(), Some(Exit { code: None }));
+    assert_eq!(s.exited(), Some(Exit { code: Some(7) }));
+    assert!(!alive(c.pid), "the child was not reaped");
 }
 
 #[test]

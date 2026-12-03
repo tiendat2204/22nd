@@ -375,6 +375,38 @@ fn write_fd(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<usize> {
 }
 
 /// True while `pid` exists (a zombie counts as existing).
+/// What `waitpid(pid, WNOHANG)` tells about `pid`.
+enum Reap {
+    Running,
+    /// It had exited and is now reaped.
+    Exited(Exit),
+    /// Not a child of this process (or already reaped).
+    NotOurs,
+}
+
+fn try_reap(pid: i32) -> Reap {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: waitpid writes the status into a local.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            // Like portable-pty: a signal counts as code 1.
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                1
+            };
+            return Reap::Exited(Exit { code: Some(code) });
+        }
+        if r == 0 {
+            return Reap::Running;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Reap::NotOurs;
+        }
+    }
+}
+
 fn process_exists(pid: i32) -> bool {
     // SAFETY: signal 0 performs only the existence and permission check.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -418,6 +450,9 @@ pub struct Session {
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     pid: Option<i32>,
     adopted: bool,
+    /// Adopted, and the child is ours (this process spawned it, and took it back after a
+    /// failed handover): it is reaped with `waitpid` and its exit code is known.
+    own_child: bool,
     exit: Mutex<Option<Exit>>,
     /// Set by the reader when the master reports EOF or an error (all slave ends closed).
     hung_up: Arc<AtomicBool>,
@@ -585,8 +620,9 @@ impl Session {
         }
     }
 
-    /// Take over a session frozen by [`Session::freeze`] (possibly in another process). The
-    /// adopted session is not the child's parent, so its exit code is reported as unknown.
+    /// Take over a session frozen by [`Session::freeze`] (possibly in another process). An
+    /// adopted session that is not the child's parent reports its exit code as unknown; one
+    /// that is (the process that spawned it takes it back) reaps it and reports the code.
     ///
     /// An empty `state` starts a blank terminal of the PTY's current size. A state that cannot
     /// be restored (other version or alacritty build, corrupt bytes) does the same: the child
@@ -619,6 +655,13 @@ impl Session {
         };
         let mut session = Session::start(master, parts, None, Some(pid), exit)?;
         session.adopted = true;
+        if lock(&session.exit).is_none() {
+            match try_reap(pid) {
+                Reap::Running => session.own_child = true,
+                Reap::Exited(exit) => *lock(&session.exit) = Some(exit),
+                Reap::NotOurs => {}
+            }
+        }
         session.restore_error = restore_error;
         Ok(session)
     }
@@ -679,6 +722,7 @@ impl Session {
             child: Mutex::new(child),
             pid,
             adopted: false,
+            own_child: false,
             exit: Mutex::new(exit),
             hung_up,
             threads: Some(Threads {
@@ -741,6 +785,13 @@ impl Session {
                         code: Some(status.exit_code() as i32),
                     });
                 }
+            } else if let Some(pid) = self.pid.filter(|_| self.own_child) {
+                match try_reap(pid) {
+                    Reap::Running => {}
+                    Reap::Exited(e) => *exit = Some(e),
+                    // Someone else reaped it: gone, code unknown.
+                    Reap::NotOurs => *exit = Some(Exit { code: None }),
+                }
             } else if self.adopted {
                 let gone = self.pid.is_none_or(|pid| !process_exists(pid));
                 if gone || self.hung_up.load(Ordering::Acquire) {
@@ -800,19 +851,32 @@ impl Drop for Session {
                 let _ = child.wait();
             });
         } else if let Some(pid) = self.pid.filter(|_| self.adopted) {
-            // Not our child: no exit status to reap, so the same escalation by pid only.
+            // No portable-pty child: the same escalation by pid only, reaping our own child.
+            let own = self.own_child;
+            let gone = move || {
+                if own {
+                    !matches!(try_reap(pid), Reap::Running)
+                } else {
+                    !process_exists(pid)
+                }
+            };
             let _ = spawn_thread("22nd-pty-reaper", move || {
                 // SAFETY: plain kill(2) on the adopted session's child.
                 unsafe { libc::kill(pid, libc::SIGHUP) };
                 let deadline = Instant::now() + ADOPTED_KILL_GRACE;
                 while Instant::now() < deadline {
-                    if !process_exists(pid) {
+                    if gone() {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 // SAFETY: as above.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
+                if own {
+                    let mut status = 0;
+                    // SAFETY: waits for our own child, which SIGKILL ends.
+                    unsafe { libc::waitpid(pid, &mut status, 0) };
+                }
             });
         }
     }
