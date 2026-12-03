@@ -1,0 +1,231 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>22nd in context A</title>
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/lucide-static@1.73.0/font/lucide.css" rel="stylesheet">
+<style>
+:root{--bg:#09090b;--fg:#fafafa;--dim:#a1a1aa;--faint:#71717a;--surf:#27272a;--rule:#27272a;--rule2:#18181b;
+--sel:#141416;--hc:#1f1f22;--run:#4ade80;--wait:#facc15;--destr:#7f1d1d;--danger:#f87171;--g3:#3f3f46;--g5:#52525b;
+--hatch:repeating-linear-gradient(135deg,var(--hc) 0 1px,transparent 0 50%) 0 0/10px 10px;}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--fg);font:400 12.5px/20px "IBM Plex Mono",monospace;-webkit-font-smoothing:antialiased;overflow:hidden}
+.doto{font-family:"Doto",monospace;font-weight:900}
+.dim{color:var(--dim)}.faint{color:var(--faint)}.run{color:var(--run)}.wait{color:var(--wait)}.danger{color:var(--danger)}
+.ic{font-family:lucide;font-style:normal;font-size:14px;line-height:1;display:inline-block;width:1em;text-align:center;flex:none}
+.cm{position:absolute;width:7px;height:7px;pointer-events:none}
+.cm::before{content:"";position:absolute;left:0;right:0;top:3px;height:1px;background:var(--fg)}
+.cm::after{content:"";position:absolute;top:0;bottom:0;left:3px;width:1px;background:var(--fg)}
+.cm.tl{left:-7px;top:-7px}.cm.tr{right:-7px;top:-7px}.cm.bl{left:-7px;bottom:-7px}.cm.br{right:-7px;bottom:-7px}
+.hatchbg{background:var(--hatch)}
+
+.btn{position:relative;display:inline-flex;align-items:center;gap:7px;height:26px;padding:0 9px;
+ font:600 11px/1 "IBM Plex Mono";letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;vertical-align:middle}
+.btn .ic{font-size:13px}
+.btn .k{margin-left:3px;padding-left:8px;height:26px;display:flex;align-items:center;border-left:1px solid rgba(9,9,11,.22);font-weight:500;letter-spacing:0;text-transform:none;opacity:.75}
+.btn.sm{height:22px;padding:0 8px;font-size:10.5px;gap:6px}.btn.sm .ic{font-size:12px}.btn.sm .k{height:22px}
+.v-primary{background:var(--fg);color:var(--bg)} .v-primary.hover{background:#d4d4d8} .v-primary.pressed{background:#a1a1aa}
+.v-secondary{background:var(--surf);color:var(--fg)} .v-secondary .k{border-color:#3f3f46}
+.v-secondary.hover{background:#3f3f46} .v-secondary.pressed{background:#18181b;color:var(--dim)}
+.v-destructive{background:#7f1d1d;color:#fef2f2} .v-destructive .k{border-color:#450a0a}
+.v-destructive.hover{background:#991b1b} .v-destructive.pressed{background:#450a0a;color:#fca5a5}
+.v-success{background:var(--run);color:var(--bg)} .v-success.hover{background:#86efac} .v-success.pressed{background:#16a34a}
+.v-warning{background:var(--wait);color:var(--bg)} .v-warning.hover{background:#fde047} .v-warning.pressed{background:#ca8a04}
+.v-ghost{background:none;color:var(--dim)} .v-ghost.hover{background:var(--sel);color:var(--fg)} .v-ghost.pressed{background:var(--surf);color:var(--fg)}
+.v-ghost .k,.v-gdanger .k{border-color:var(--surf)}
+.v-gdanger{background:none;color:var(--danger)} .v-gdanger.hover{background:#2a0f0f;color:#fca5a5} .v-gdanger.pressed{background:#7f1d1d;color:#fef2f2}
+.v-icon{width:26px;padding:0;justify-content:center;background:none;color:var(--dim)} .v-icon .ic{font-size:14px}
+.v-icon.hover{background:var(--surf);color:var(--fg)} .v-icon.pressed{background:var(--fg);color:var(--bg)}
+.v-icon.sm{width:22px;padding:0}
+.v-icondanger{width:26px;padding:0;justify-content:center;background:none;color:var(--dim)}
+.v-icondanger.hover{background:#7f1d1d;color:#fef2f2}
+.btn.disabled{background:var(--hatch),#0f0f11;color:var(--g5)} .btn.disabled .k{border-color:var(--rule)}
+.v-ghost.disabled,.v-gdanger.disabled,.v-icon.disabled{background:none;color:var(--g3)}
+.btn.busy{background-image:repeating-linear-gradient(135deg,rgba(9,9,11,.30) 0 2px,transparent 0 7px)}
+.v-ghost.busy,.v-gdanger.busy,.v-icon.busy{background:var(--hatch)}
+/* tags */
+.tag{display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 6px;font:600 10px/1 "IBM Plex Mono";letter-spacing:.08em;text-transform:uppercase;white-space:nowrap;vertical-align:middle}
+.tag .ic{font-size:11px}
+.t-run{background:var(--run);color:var(--bg)} .t-wait{background:var(--wait);color:var(--bg)}
+.t-idle{background:var(--surf);color:var(--dim)} .t-unk{background:var(--hatch),#0f0f11;color:var(--faint);box-shadow:inset 0 0 0 1px var(--surf)}
+.t-num{background:var(--surf);color:var(--fg);letter-spacing:0;font-weight:500;font-size:11px}
+.t-num0{background:none;color:var(--g5);letter-spacing:0;font-weight:500;font-size:11px}
+.t-branch{background:var(--rule2);color:var(--fg);text-transform:none;letter-spacing:0;font-weight:500;font-size:11.5px}
+.t-sel{background:var(--fg);color:var(--bg);text-transform:none;letter-spacing:0;font-size:11.5px}
+.t-in{background:var(--surf);color:var(--fg)} .t-in .dot{width:6px;height:6px;background:var(--run)}
+.t-out{background:var(--hatch),#0f0f11;color:var(--faint);box-shadow:inset 0 0 0 1px var(--surf)}
+.t-sys{background:var(--surf);color:var(--dim)}
+.t-busy{background:var(--hatch),#0f0f11;color:var(--dim);box-shadow:inset 0 0 0 1px var(--surf);text-transform:none;letter-spacing:0;font-weight:500;font-size:11px}
+.t-warn{background:var(--wait);color:var(--bg);text-transform:none;letter-spacing:0;font-size:11px}
+.t-err{background:#7f1d1d;color:#fef2f2}
+.t-sess{background:var(--fg);color:var(--bg);text-transform:none;letter-spacing:0;font-size:12px}
+
+.win{display:grid;grid-template-columns:300px 1fr;grid-template-rows:36px 1fr 26px;height:900px}
+.title{border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);display:flex;align-items:center;padding:0 14px}
+.lights{display:flex;gap:8px}.lights i{width:12px;height:12px;border-radius:50%;display:block}
+.title .doto{margin-left:18px;font-size:19px;line-height:1}.title .ver{margin-left:auto;color:var(--faint);font-size:10px;letter-spacing:.12em}
+.tabs{display:flex;border-bottom:1px solid var(--rule);white-space:pre;align-items:stretch}
+.tab{display:flex;align-items:center;gap:8px;padding:0 6px 0 14px;color:var(--dim);border-right:1px solid var(--rule)}
+.tab .ic{font-size:13px}
+.tab.on{background:var(--fg);color:var(--bg);font-weight:600}
+.tab .x{width:22px;height:22px;display:flex;align-items:center;justify-content:center;color:var(--g5)}
+.tab.on .x{color:#71717a}
+.tabs .fill{flex:1}
+.tabs .tools{display:flex;align-items:center;gap:4px;padding:0 10px;border-left:1px solid var(--rule)}
+.tabs .tools .hint{color:var(--faint);font-size:11.5px;margin:0 8px 0 2px}
+.tabs .newt{display:flex;align-items:center;padding:0 5px;border-right:1px solid var(--rule)}
+.side{border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0}
+.shead{padding:14px 14px 10px;border-bottom:1px solid var(--rule);display:flex;align-items:flex-end}
+.shead .doto{font-size:25px;line-height:1}
+.shead .meta{font-size:9.5px;letter-spacing:.14em;color:var(--faint);margin-top:9px}
+.shead .r{margin-left:auto}
+.colh{display:flex;height:24px;align-items:center;padding:0 14px;border-bottom:1px solid var(--rule);color:var(--faint);font-size:9.5px;letter-spacing:.14em}
+.colh .d{margin-left:auto;width:44px;text-align:right}.colh .a{width:72px;text-align:right}
+.row{display:flex;align-items:center;height:26px;padding:0 14px 0 26px;border-bottom:1px solid var(--rule2);white-space:nowrap;position:relative}
+.row .n{flex:1;overflow:hidden;color:var(--dim)}
+.row .d{width:44px;display:flex;justify-content:flex-end}.row .a{width:72px;display:flex;justify-content:flex-end}
+.row.repo{padding-left:14px;border-bottom:1px solid var(--rule);border-top:1px solid var(--rule);gap:7px}
+.row.repo .n{color:var(--fg);font-weight:600}.row.repo .lang{color:var(--faint);font-size:11px;margin-right:6px}
+.row.repo .ic{font-size:13px;color:var(--faint)}
+.row.sel{background:var(--sel)}.row.sel::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--fg)}
+.row.sel .n{color:var(--fg)}
+.row.hov{background:#0f0f11}
+.row .acts{display:flex;gap:2px;margin-right:6px}
+.addrow{display:flex;align-items:center;height:30px;padding:0 8px;border-bottom:1px solid var(--rule)}
+.addrow .r{margin-left:auto;color:var(--faint);font-size:11px;padding-right:6px}
+.spacer{flex:1;background:var(--hatch);min-height:20px}
+.acc{border-top:1px solid var(--rule)}
+.acch{display:flex;align-items:center;height:30px;padding:0 8px 0 14px;border-bottom:1px solid var(--rule2);color:var(--faint);font-size:9.5px;letter-spacing:.14em}
+.acch .r{margin-left:auto}
+.agrow{display:flex;align-items:center;gap:8px;height:32px;padding:0 10px 0 14px;border-bottom:1px solid var(--rule2)}
+.agrow .who{width:52px;color:var(--dim)}
+.agrow .r{margin-left:auto;color:var(--faint)}
+.pick{background:#0c0c0e;border-bottom:1px solid var(--rule)}
+.prow{display:flex;align-items:center;gap:8px;min-height:30px;padding:0 10px 0 14px;border-bottom:1px solid var(--rule2)}
+.prow .nm{color:var(--dim)}.prow .nm.on{color:var(--fg);font-weight:600}
+.prow .r{margin-left:auto;display:flex;gap:4px;align-items:center}
+.prow .ic.lead{font-size:13px;color:var(--faint);width:14px}
+.prow.sub{min-height:26px;color:var(--faint);font-size:10.5px;padding-left:36px;padding-right:6px}
+.prow.sub .em{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.warnl{display:flex;gap:8px;padding:8px 10px 8px 14px;border-bottom:1px solid var(--rule2);font-size:11.5px;line-height:16px;color:var(--wait);align-items:flex-start}
+.warnl .ic{font-size:13px;margin-top:1px}
+.warnl .t{flex:1}
+.prow.addacc{padding:8px 10px 8px 14px;gap:10px}
+.prow.addacc .note{color:var(--faint);font-size:10.5px;line-height:14px}
+.main{display:flex;flex-direction:column;min-height:0}
+.phead{height:32px;display:flex;align-items:center;gap:8px;padding:0 10px 0 16px;border-bottom:1px solid var(--rule);white-space:pre}
+.phead .r{margin-left:auto;display:flex;align-items:center;gap:6px}
+.phead .time{color:var(--faint);margin:0 6px}
+.body{flex:1;display:grid;grid-template-columns:1fr 250px;min-height:0}
+.term{padding:10px 16px;white-space:pre;overflow:hidden;font-size:12.5px;line-height:19px}
+.u{background:#18181b;display:block;margin:0 -16px;padding:0 16px}
+.add{background:rgba(74,222,128,.10);display:block;margin:0 -16px;padding:0 16px}
+.ln{color:var(--faint)}.cur{background:var(--fg);color:var(--bg)}
+.info{border-left:1px solid var(--rule);display:flex;flex-direction:column}
+.kv{padding:10px 14px}
+.kv div{display:flex;align-items:center;height:24px}
+.kv b{width:70px;color:var(--faint);font-weight:400}
+.kv .acts{padding:10px 14px;border-top:1px solid var(--rule);display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.band{border-top:2px solid #7f1d1d;background:#0c0c0e;padding:0 0 0 0;display:grid;grid-template-columns:200px 1fr}
+.band .lab{padding:14px 16px;border-right:1px solid var(--rule)}
+.band .lab .k{display:flex;align-items:center;gap:8px;color:var(--danger);font-weight:600;font-size:11px;letter-spacing:.12em}
+.band .lab .doto{font-size:22px;line-height:1;margin-top:10px;display:block}
+.band .lab .s{color:var(--faint);font-size:10px;letter-spacing:.12em;margin-top:8px}
+.band .txt{padding:12px 20px 0;line-height:21px}
+.band .txt .l{display:flex;gap:8px;align-items:center}
+.band .txt .l .ic{font-size:13px;width:14px}
+.band .foot{grid-column:2;display:flex;align-items:center;gap:14px;padding:12px 20px 16px}
+.band .foot .msg{color:var(--faint);font-size:11px;margin-right:auto}
+.status{grid-column:1/3;display:flex;align-items:center;gap:0;white-space:pre;font-size:12px;border-top:1px solid var(--rule)}
+.status>span{padding:0 10px;display:flex;align-items:center;gap:6px}
+.status .r{margin-left:auto;color:var(--dim)}
+.status .sep{color:var(--g3)}
+
+html,body{width:1440px;height:900px}
+</style></head><body><div class="win">
+<div class="title"><div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div><span class="doto">22nd</span><span class="ver">V0.1.0</span></div>
+
+<div class="tabs">
+ <div class="tab on"><i class="ic icon-bot "></i>1:claude*<span class="x"><i class="ic icon-x "></i></span></div>
+ <div class="tab"><i class="ic icon-square-terminal "></i>2:cargo<span class="x" style="padding:0"><span class="btn v-icondanger hover sm"><i class="ic icon-x "></i></span></span></div>
+ <div class="tab"><i class="ic icon-square-terminal "></i>3:zsh<span class="x"><i class="ic icon-x "></i></span></div>
+ <div class="newt"><span class="btn v-icon "><i class="ic icon-plus "></i></span></div>
+ <div class="fill hatchbg"></div>
+ <div class="tools"><span class="btn v-icon hover"><i class="ic icon-columns-2 "></i></span><span class="hint">⌘D</span><span class="btn v-icon "><i class="ic icon-rows-2 "></i></span><span class="hint">⌘⇧D</span><span class="btn v-ghost  sm"><i class="ic icon-play "></i><span class="l">run</span></span><span class="hint">⌘K</span></div>
+</div>
+<aside class="side">
+ <div class="shead"><div><span class="doto">WORKTREES</span><div class="meta">03 REPOS · 07 TREES · ~/CODE</div></div>
+  <span class="r"><span class="btn v-icon  sm"><i class="ic icon-refresh-cw "></i></span></span></div>
+ <div class="colh"><span>BRANCH</span><span class="d">Δ</span><span class="a">AGENT</span></div>
+ <div class="row repo"><i class="ic icon-folder-git-2 "></i><span class="n">api-server</span><span class="lang">rust</span><span class="btn v-icon hover sm"><i class="ic icon-git-branch-plus "></i></span></div>
+ <div class="row "><span class="n">main</span><span class="d"><span class="tag t-num0">Δ0</span></span><span class="a"><span class="tag t-idle"><i class="ic icon-circle-dashed "></i>idle</span></span></div>
+ <div class="row sel"><span class="n">feat/rate-limit</span><span class="d"><span class="tag t-num">Δ3</span></span><span class="a"><span class="tag t-run"><i class="ic icon-activity "></i>run</span></span></div>
+ <div class="row hov"><span class="n">fix/pool-timeout</span><span class="d"><span class="btn v-icondanger hover sm"><i class="ic icon-trash-2 "></i></span></span><span class="a"><span class="tag t-wait"><i class="ic icon-bell-dot "></i>wait</span></span></div>
+ <div class="row repo"><i class="ic icon-folder-git-2 "></i><span class="n">web-app</span><span class="lang">ts</span></div>
+ <div class="row "><span class="n">main</span><span class="d"><span class="tag t-num0">Δ0</span></span><span class="a"><span class="tag t-idle"><i class="ic icon-circle-dashed "></i>idle</span></span></div>
+ <div class="row "><span class="n">feat/onboarding-v2</span><span class="d"><span class="tag t-num">Δ7</span></span><span class="a"><span class="tag t-run"><i class="ic icon-activity "></i>run</span></span></div>
+ <div class="row repo"><i class="ic icon-folder-git-2 "></i><span class="n">mobile</span><span class="lang">swift</span></div>
+ <div class="row "><span class="n">main</span><span class="d"><span class="tag t-num0">Δ0</span></span><span class="a"><span class="tag t-unk"><i class="ic icon-circle-help "></i>?</span></span></div>
+ <div class="row "><span class="n">fix/push-tokens</span><span class="d"><span class="tag t-num">Δ2</span></span><span class="a"><span class="tag t-idle"><i class="ic icon-circle-dashed "></i>idle</span></span></div>
+ <div class="addrow"><span class="btn v-ghost  sm"><i class="ic icon-folder-plus "></i><span class="l">add repo</span></span><span class="r">⌘O</span></div>
+ <div class="spacer"></div>
+ <div class="acc">
+  <div class="acch"><span>ACCOUNTS</span><span class="r"><span class="btn v-ghost  sm"><i class="ic icon-refresh-cw "></i><span class="l">refresh</span></span></span></div>
+  <div class="agrow"><span class="who">claude</span><span class="tag t-sel"><i class="ic icon-check "></i>work</span><span class="r"><i class="ic icon-chevron-down "></i></span></div>
+  <div class="pick">
+   <div class="prow"><i class="ic icon-monitor lead"></i><span class="nm">System</span><span class="faint" style="font-size:11px">~/.claude</span><span class="r"><span class="tag t-sys">system</span></span></div>
+   <div class="prow"><i class="ic icon-check lead"></i><span class="nm on">Work</span><span class="r"><span class="tag t-in"><i class="ic icon-circle-check "></i><i class="dot"></i>signed in</span></span></div>
+   <div class="prow sub"><span class="em">work@example.test</span><span class="r" style="margin-left:auto;display:flex;gap:0"><span class="btn v-ghost  sm"><i class="ic icon-log-out "></i><span class="l">log out</span></span><span class="btn v-gdanger  sm"><i class="ic icon-user-x "></i><span class="l">remove</span></span></span></div>
+   <div class="warnl"><i class="ic icon-triangle-alert "></i><span class="t">settings.json diverged: the agent saved its own copy.</span><span class="btn v-warning  sm"><i class="ic icon-link-2 "></i><span class="l">re-share</span></span></div>
+   <div class="prow"><i class="ic icon-user-round lead"></i><span class="nm">Personal</span><span class="r"><span class="tag t-out"><i class="ic icon-log-out "></i>signed out</span><span class="btn v-primary  sm"><i class="ic icon-log-in "></i><span class="l">log in</span></span></span></div>
+   <div class="prow addacc"><span class="btn v-secondary  sm"><i class="ic icon-user-plus "></i><span class="l">add account</span></span><span class="note">MCP servers: add with the system account; 22nd copies them.</span></div>
+  </div>
+  <div class="agrow"><span class="who">codex</span><span class="tag t-sys"><i class="ic icon-monitor "></i>system</span><span class="r"><i class="ic icon-chevron-right "></i></span></div>
+ </div>
+</aside>
+<main class="main">
+ <div class="phead"><span><span class="run">➜</span> <span class="dim">api-server</span> <span class="faint">git:(</span>feat/rate-limit<span class="faint">)</span> <span class="wait">✗</span> claude</span>
+  <span class="r"><span class="tag t-run"><i class="ic icon-activity "></i>run</span><span class="tag t-num">Δ3</span><span class="tag t-num"><i class="ic icon-arrow-up "></i>2</span><span class="time">[1] 00:12:41</span><span class="btn v-icondanger  sm"><i class="ic icon-circle-stop "></i></span></span></div>
+ <div class="body">
+  <div class="term"><span class="u"><span class="faint">&gt;</span> add per-ip rate limiting to POST /v1/sessions, 10 req/s burst 20</span>
+⏺ I'll add a token-bucket layer in front of the sessions router. Checking how
+  middleware is wired first.
+
+<span class="run">⏺</span> <b>Read</b>(src/http/router.rs)
+  <span class="faint">⎿  Read 142 lines</span>
+
+<span class="run">⏺</span> <b>Update</b>(src/http/middleware/rate_limit.rs)
+  <span class="faint">⎿  Updated rate_limit.rs with 48 additions</span>
+<span class="add"><span class="ln">     12 </span>+ pub struct RateLimit {</span><span class="add"><span class="ln">     13 </span>+     buckets: DashMap&lt;IpAddr, Bucket&gt;,</span><span class="add"><span class="ln">     14 </span>+     rate: u32, burst: u32,</span><span class="add"><span class="ln">     15 </span>+ }</span>
+<span class="run">⏺</span> <b>Bash</b>(cargo test -p api rate_limit)
+  <span class="faint">⎿  test result: ok. 4 passed; 0 failed</span>
+
+<span style="color:#d97757">✶ Wiring…</span> <span class="faint">(esc to interrupt · 41s · ↓ 1.8k tokens)</span>
+
+<span class="dim">&gt;</span> <span class="cur"> </span><span class="faint">Try "add a test for the 429 path"</span></div>
+  <div class="info"><div class="kv">
+   <div><b>agent</b><span class="tag t-sel"><i class="ic icon-bot "></i>claude</span></div>
+   <div><b>state</b><span class="tag t-run"><i class="ic icon-activity "></i>run</span></div>
+   <div><b>account</b><span class="tag t-in"><i class="ic icon-circle-check "></i><i class="dot"></i>work</span></div>
+   <div><b>branch</b><span class="tag t-branch"><i class="ic icon-git-branch "></i>feat/rate-limit</span></div>
+   <div><b>diff</b><span class="dim">+48 −0 · 3 files</span></div>
+   <div><b>sync</b><span class="tag t-num"><i class="ic icon-arrow-up "></i>2</span>&nbsp;<span class="tag t-num0"><i class="ic icon-arrow-down "></i>0</span></div>
+   <div><b>pid</b><span class="dim">48213</span></div>
+  </div><div class="hatchbg" style="flex:1;border-top:1px solid var(--rule)"></div></div>
+ </div>
+ <div class="band">
+  <div class="lab"><div class="k"><i class="ic icon-trash-2 "></i>DESTRUCTIVE</div><span class="doto">DELETE</span><div class="s">WORKTREE + BRANCH</div></div>
+  <div class="txt">
+   <div class="l"><i class="ic icon-folder faint"></i><span><span class="faint">removes</span> ~/code/api-server-fix-pool-timeout</span></div>
+   <div class="l"><i class="ic icon-git-branch faint"></i><span><span class="faint">branch</span> fix/pool-timeout <span class="faint">will be deleted</span></span></div>
+   <div class="l wait"><i class="ic icon-triangle-alert "></i><span>3 uncommitted files will be lost · 1 commit only on this branch will be lost</span></div>
+   <div class="l danger"><i class="ic icon-circle-stop "></i><span>1 terminal running claude will be stopped first</span></div>
+  </div>
+  <div class="foot"><span class="msg">esc cancels · focus starts on cancel</span>
+   <span class="btn v-secondary focus"><i class="ic icon-x "></i><span class="l">cancel</span><span class="k">esc</span><i class="cm tl"></i><i class="cm tr"></i><i class="cm bl"></i><i class="cm br"></i></span>
+   <span class="btn v-destructive "><i class="ic icon-trash-2 "></i><span class="l">stop 1 terminal &amp; delete</span><span class="k">⌘⌫</span></span></div>
+ </div>
+</main>
+<footer class="status">
+ <span style="padding-left:0"><span class="tag t-sess">[22nd]</span></span>
+ <span><span class="tag t-branch"><i class="ic icon-git-branch "></i>api-server:feat/rate-limit</span></span>
+ <span class="faint">1:claude*  2:cargo  3:zsh</span>
+ <span class="r"><span class="tag t-run"><i class="ic icon-activity "></i>3</span><span class="tag t-wait"><i class="ic icon-bell-dot "></i>3</span><span class="tag t-idle"><i class="ic icon-circle-dashed "></i>6</span><span class="sep">│</span><span class="tag t-busy"><i class="ic icon-loader-circle "></i>upgrading daemon…</span><span class="sep">│</span>pty 14<span class="sep">│</span>09:44</span>
+</footer></div></body></html>
