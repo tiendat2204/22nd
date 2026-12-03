@@ -21,6 +21,11 @@
 //! serving. It never closes the connection first while it is alive: on success it keeps the
 //! connection open until it exits.
 //!
+//! Deadlines: every frame must be read or written within one step (10 s), and the new daemon
+//! gets one step plus 1 s per session and per MiB of screen state to answer `Adopted`. The
+//! wait for the new daemon to hang up after `Refused` has no deadline (its own step timeouts
+//! bound it); one that has not hung up after 30 s is stopped or deadlocked and is killed.
+//!
 //! So on the new side, once `Begin` has arrived, the connection closing without a `Refused`
 //! means the old process is gone, and its copies of the fds with it: whatever was adopted by
 //! then is kept (releasing it would close the last copy and hang the children up).
@@ -31,7 +36,7 @@
 //! their own in the gap, and reconnect into the same epoch, keeping their mirrors.
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,10 +52,36 @@ use crate::fdpass::{recv_with_fds, send_with_fds};
 use crate::registry::Registry;
 use crate::server::log;
 
-/// How long either side waits for the other's next frame.
+/// How long either side waits for the other's next frame, or to write one.
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the new daemon waits for the old one to exit after `Adopted`.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Overrides [`STEP_TIMEOUT`] (milliseconds); for tests.
+pub const STEP_ENV: &str = "TWENTY2ND_HANDOFF_STEP_MS";
+/// On top of one step, the old daemon gives the new one this long per session, and per MiB of
+/// screen state, to adopt everything and answer `Adopted`.
+const ADOPT_PER_SESSION: Duration = Duration::from_secs(1);
+const ADOPT_PER_MIB: Duration = Duration::from_secs(1);
+/// After refusing, the old daemon waits this long for the new one to hang up before it kills
+/// it (it may be stopped or deadlocked while holding copies of every PTY master).
+const PEER_GRACE: Duration = Duration::from_secs(30);
+/// Overrides [`PEER_GRACE`] (milliseconds); for tests.
+pub const PEER_GRACE_ENV: &str = "TWENTY2ND_HANDOFF_PEER_GRACE_MS";
+
+fn env_ms(name: &str) -> Option<Duration> {
+    let ms = std::env::var(name).ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
+fn step_timeout() -> Duration {
+    env_ms(STEP_ENV).unwrap_or(STEP_TIMEOUT)
+}
+
+fn peer_grace() -> Duration {
+    env_ms(PEER_GRACE_ENV).unwrap_or(PEER_GRACE)
+}
+
+fn step_deadline() -> Option<Instant> {
+    Some(Instant::now() + step_timeout())
+}
 
 /// One takeover at a time per process.
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -118,7 +149,9 @@ fn recv(
             bail!("no answer within {} s", timeout.as_secs());
         }
     }
-    let (payload, fds) = recv_with_fds(conn, MAX_FRAME)?;
+    // The rest of the frame must follow within the same time.
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let (payload, fds) = recv_with_fds(conn, MAX_FRAME, deadline)?;
     match decode_payload::<HandoffMsg>(&payload) {
         Ok(msg) => Ok((msg, fds)),
         Err(e) => match decode_payload::<DaemonMsg>(&payload) {
@@ -128,9 +161,10 @@ fn recv(
     }
 }
 
+/// Send one frame; it must be written within one step.
 fn send(conn: &UnixStream, msg: &HandoffMsg, fds: &[BorrowedFd<'_>]) -> anyhow::Result<()> {
     let frame = encode_frame(msg)?;
-    send_with_fds(conn, &frame, fds)?;
+    send_with_fds(conn, &frame, fds, step_deadline())?;
     Ok(())
 }
 
@@ -185,8 +219,9 @@ pub fn serve_takeover(
             let reason = format!("{e:#}");
             refuse(&conn, &reason);
             // A new daemon that already adopted gives its copies back when it reads
-            // `Refused`, then hangs up; only then do we read the PTYs again.
-            wait_for_eof(&conn, EXIT_TIMEOUT);
+            // `Refused`, then hangs up; only then do we read the PTYs again, or two readers
+            // would split the output between them.
+            wait_until_peer_gone(&conn);
             drop(conn);
             restore(ctx.registry, frozen);
             ctx.registry.end_draining();
@@ -208,6 +243,8 @@ fn hand_over(
         count: u32::try_from(frozen.len()).context("too many sessions")?,
         epoch: ctx.epoch,
     };
+    // Every frame must be written within one step: a new daemon that stops reading would
+    // otherwise keep us blocked, with every session frozen, forever.
     send(conn, &begin, &[ctx.lock, ctx.listener]).context("send Begin")?;
     for (info, f) in frozen {
         let mut msg = HandoffMsg::Session {
@@ -228,12 +265,12 @@ fn hand_over(
             }
             frame = encode_frame(&msg)?;
         }
-        send_with_fds(conn, &frame, &[f.master.as_fd()])
+        send_with_fds(conn, &frame, &[f.master.as_fd()], step_deadline())
             .with_context(|| format!("send session {}", info.id))?;
     }
     send(conn, &HandoffMsg::End, &[]).context("send End")?;
 
-    let (msg, _fds) = recv(conn, Some(STEP_TIMEOUT)).context("wait for Adopted")?;
+    let (msg, _fds) = recv(conn, Some(adopt_timeout(frozen))).context("wait for Adopted")?;
     let HandoffMsg::Adopted { ids } = msg else {
         bail!("expected Adopted");
     };
@@ -245,18 +282,112 @@ fn hand_over(
     Ok(())
 }
 
-/// Discard whatever the peer still sends until it hangs up (or `timeout`).
-fn wait_for_eof(conn: &UnixStream, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+/// How long the new daemon gets to adopt everything: adopting scales with the number of
+/// sessions and the size of their screens.
+fn adopt_timeout(frozen: &[(SessionInfo, Frozen)]) -> Duration {
+    let bytes: usize = frozen.iter().map(|(_, f)| f.state.len()).sum();
+    let mib = u32::try_from(bytes >> 20).unwrap_or(u32::MAX);
+    let sessions = u32::try_from(frozen.len()).unwrap_or(u32::MAX);
+    step_timeout()
+        .saturating_add(ADOPT_PER_SESSION.saturating_mul(sessions))
+        .saturating_add(ADOPT_PER_MIB.saturating_mul(mib))
+}
+
+/// Discard whatever the peer still sends until it hangs up. There is no deadline: until then
+/// it may hold copies of every master and read them. A peer that has not hung up after
+/// [`PEER_GRACE`] (stopped, or deadlocked) is killed, which closes its copies; we still wait
+/// for the hangup that follows.
+fn wait_until_peer_gone(conn: &UnixStream) {
+    let start = Instant::now();
+    let grace = peer_grace();
+    let mut killed = false;
+    let mut buf = [0u8; 4096];
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if !matches!(wait_readable(conn, left), Ok(true)) {
-            return;
-        }
-        if recv_with_fds(conn, MAX_FRAME).is_err() {
-            return;
+        let left = if killed {
+            Duration::from_secs(1)
+        } else {
+            grace.saturating_sub(start.elapsed())
+        };
+        match wait_readable(conn, left) {
+            // Raw reads: the stream may be out of sync after a timed-out write. The peer never
+            // sends descriptors.
+            Ok(true) => match (&*conn).read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return,
+            },
+            Ok(false) if !killed => {
+                killed = true;
+                match peer_pid(conn) {
+                    Some(pid) => {
+                        log(format_args!(
+                            "takeover: the new daemon (pid {pid}) did not hang up within {} ms, killing it",
+                            grace.as_millis()
+                        ));
+                        // SAFETY: plain kill(2) of the process at the other end of `conn`.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    None => log(format_args!(
+                        "takeover: the new daemon did not hang up and its pid is unknown; still waiting"
+                    )),
+                }
+            }
+            Ok(false) => {}
+            // Not expected from poll(2) on a valid fd; keep waiting rather than share the PTYs.
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+}
+
+/// Pid of the process that connected to `conn`; never ourselves.
+fn peer_pid(conn: &UnixStream) -> Option<i32> {
+    let pid = raw_peer_pid(conn)?;
+    (pid > 1 && pid != std::process::id() as i32).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn raw_peer_pid(conn: &UnixStream) -> Option<i32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `pid`.
+    let rc = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn raw_peer_pid(conn: &UnixStream) -> Option<i32> {
+    // SAFETY: ucred is plain data.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn raw_peer_pid(_conn: &UnixStream) -> Option<i32> {
+    None
 }
 
 /// Take frozen sessions back after a failed takeover.
@@ -319,7 +450,7 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
     })?;
     conn.write_all(&hello).context("send Takeover")?;
 
-    let (begin, fds) = recv(&conn, Some(STEP_TIMEOUT)).context("wait for Begin")?;
+    let (begin, fds) = recv(&conn, Some(step_timeout())).context("wait for Begin")?;
     let (next_id, count, epoch) = match begin {
         HandoffMsg::Begin {
             handoff_version,
@@ -411,7 +542,7 @@ fn receive_sessions(
     out: &mut Vec<(SessionInfo, Session)>,
 ) -> anyhow::Result<()> {
     for _ in 0..count {
-        let (msg, fds) = recv(conn, Some(STEP_TIMEOUT)).context("wait for Session")?;
+        let (msg, fds) = recv(conn, Some(step_timeout())).context("wait for Session")?;
         let HandoffMsg::Session { info, pid, state } = msg else {
             bail!("expected Session");
         };
@@ -433,7 +564,7 @@ fn receive_sessions(
         }
         out.push((info, session));
     }
-    match recv(conn, Some(STEP_TIMEOUT)).context("wait for End")?.0 {
+    match recv(conn, Some(step_timeout())).context("wait for End")?.0 {
         HandoffMsg::End => Ok(()),
         _ => bail!("expected End"),
     }

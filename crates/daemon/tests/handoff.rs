@@ -22,6 +22,10 @@ use twenty2nd_term::{CommandSpec, Screen, Size};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const SIZE: Size = Size { cols: 80, rows: 24 };
+/// Handoff step timeout override (ms), read by the daemon.
+const STEP_ENV: &str = "TWENTY2ND_HANDOFF_STEP_MS";
+/// How long the old daemon waits for a refused peer to hang up before killing it (ms).
+const GRACE_ENV: &str = "TWENTY2ND_HANDOFF_PEER_GRACE_MS";
 
 fn daemon_exe() -> &'static str {
     env!("CARGO_BIN_EXE_22nd-daemon")
@@ -70,6 +74,8 @@ impl Home {
         let mut cmd = Command::new(exe);
         cmd.env("TWENTY2ND_HOME", self.dir.path())
             .env_remove("TWENTY2ND_IDLE_EXIT_SECS")
+            .env_remove(STEP_ENV)
+            .env_remove(GRACE_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -82,6 +88,19 @@ impl Home {
         self.daemons.push(child);
         wait_socket(&self.paths());
         self.daemons.len() - 1
+    }
+
+    /// [`start`](Self::start) with extra environment variables.
+    fn start_with(&mut self, env: &[(&str, &str)]) -> usize {
+        let mut cmd = self.cmd(Path::new(daemon_exe()));
+        cmd.envs(env.iter().copied());
+        self.daemons.push(cmd.spawn().expect("spawn"));
+        wait_socket(&self.paths());
+        self.daemons.len() - 1
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.paths().daemon_log()).unwrap_or_default()
     }
 
     /// Start `22nd-daemon --takeover`. Returns its index in `daemons`.
@@ -522,7 +541,7 @@ fn failed_takeover_keeps_sessions_on_old_daemon() {
     )
     .unwrap();
     let (payload, fds) =
-        twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME).expect("read Begin");
+        twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("read Begin");
     assert!(matches!(
         decode_payload::<HandoffMsg>(&payload),
         Ok(HandoffMsg::Begin { .. })
@@ -705,7 +724,7 @@ fn old_daemon_dies_mid_handoff_children_survive() {
         epoch: 42,
     })
     .unwrap();
-    send_with_fds(&conn, &begin, &[lock.as_fd(), listener.as_fd()]).expect("Begin");
+    send_with_fds(&conn, &begin, &[lock.as_fd(), listener.as_fd()], None).expect("Begin");
     let session_frame = encode_frame(&HandoffMsg::Session {
         info: SessionInfo {
             id: 7,
@@ -719,7 +738,7 @@ fn old_daemon_dies_mid_handoff_children_survive() {
         state: frozen.state.clone(),
     })
     .unwrap();
-    send_with_fds(&conn, &session_frame, &[frozen.master.as_fd()]).expect("Session");
+    send_with_fds(&conn, &session_frame, &[frozen.master.as_fd()], None).expect("Session");
     // "Exit": every copy this old daemon had closes.
     drop(conn);
     drop(frozen);
@@ -736,6 +755,159 @@ fn old_daemon_dies_mid_handoff_children_survive() {
     c.wait_screen(7, "alive", |s| has_line(s, "alive"));
     std::thread::sleep(Duration::from_millis(300));
     assert!(pid_alive(child), "child died");
+    assert!(!g.exists(), "child got SIGHUP");
+}
+
+/// Wait until input typed into `id` shows up again (the old daemon serves it once more).
+fn wait_input_echoes(c: &mut Client, id: SessionId, line: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        c.input(id, &format!("{line}\r"));
+        let got = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < got && !c.screen(id).is_some_and(|s| has_line(s, line)) {
+            c.recv(Duration::from_millis(50));
+        }
+        if c.screen(id).is_some_and(|s| has_line(s, line)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "input never reached cat again");
+    }
+}
+
+/// Spawn `trap HUP; <pre>; echo $$ > F; cat` on `c`; returns the session, the child pid and
+/// the file the HUP trap writes.
+fn spawn_hup_cat(home: &mut Home, c: &mut Client, pre: &str) -> (SessionId, i32, PathBuf) {
+    let f = home.pid_file("F");
+    let g = home.file("G");
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo HUP > {g}' HUP; {pre} echo $$ > {f}; cat",
+            g = shell_quote(&g),
+            f = shell_quote(&f)
+        )),
+        SIZE,
+    );
+    let child = wait_pid(&f);
+    (id, child, g)
+}
+
+/// Fix I2: a new daemon that adopts slowly still holds every master when the old daemon gives
+/// up on it. The old daemon must not read the PTYs again (two readers lose output) until that
+/// new daemon has hung up, however long that takes.
+#[test]
+fn slow_adopter_never_shares_ptys() {
+    let mut home = Home::new();
+    let old = home.start_with(&[(STEP_ENV, "1000")]);
+    let mut c = Client::connect(&home.paths());
+    let (id, child, g) = spawn_hup_cat(&mut home, &mut c, "");
+    c.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| has_line(s, "before"));
+
+    // A new daemon that receives everything, then takes its time.
+    let s = UnixStream::connect(home.paths().socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    loop {
+        let (payload, fds) =
+            twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("handoff frame");
+        held.extend(fds);
+        match decode_payload::<HandoffMsg>(&payload).expect("decode") {
+            HandoffMsg::End => break,
+            HandoffMsg::Begin { .. } | HandoffMsg::Session { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let (payload, _) =
+        twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("Refused");
+    assert!(matches!(
+        decode_payload::<HandoffMsg>(&payload),
+        Ok(HandoffMsg::Refused { .. })
+    ));
+    let refused = Instant::now();
+    while refused.elapsed() < Duration::from_secs(6) {
+        assert!(
+            !home.log().contains("adopt id="),
+            "the old daemon took its sessions back while the new one still held them"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(held);
+    drop(s);
+
+    wait_input_echoes(&mut c, id, "after", TIMEOUT);
+    assert!(has_line(c.screen(id).unwrap(), "before"));
+    assert!(home.running(old), "old daemon exited");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(pid_alive(child));
+    assert!(!g.exists(), "child got SIGHUP");
+}
+
+/// Kills and reaps a helper process on drop.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Fix I3: a new daemon that asks for the sessions and then never reads (stopped, or
+/// deadlocked) must not hang the old daemon with every session frozen. The peer is a separate
+/// process (`perl`) because the old daemon kills a peer that will not hang up.
+#[test]
+fn stalled_new_daemon_does_not_hang_old() {
+    let mut home = Home::new();
+    let old = home.start_with(&[(STEP_ENV, "1000"), (GRACE_ENV, "1000")]);
+    let mut c = Client::connect(&home.paths());
+    // Lots of scrollback, so the handed-over screen does not fit the socket buffers.
+    let (id, child, g) = spawn_hup_cat(
+        &mut home,
+        &mut c,
+        "seq -f 'line %g ................................................' 1 5000;",
+    );
+    c.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| has_line(s, "before"));
+
+    let hello = twenty2nd_proto::frame::encode_frame(&ClientMsg::Takeover {
+        handoff_version: HANDOFF_VERSION,
+        build: "test".into(),
+    })
+    .unwrap();
+    let hex: String = hello.iter().map(|b| format!("{b:02x}")).collect();
+    let script = "use Socket; socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die \"socket: $!\"; \
+                  connect($s, pack_sockaddr_un($ARGV[0])) or die \"connect: $!\"; \
+                  syswrite($s, pack('H*', $ARGV[1])) or die \"write: $!\"; sleep 600;";
+    let mut peer = KillOnDrop(
+        Command::new("/usr/bin/perl")
+            .arg("-e")
+            .arg(script)
+            .arg(home.paths().socket())
+            .arg(&hex)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn perl"),
+    );
+    wait_until(
+        "the stalled peer to be dealt with",
+        Duration::from_secs(15),
+        || matches!(peer.0.try_wait(), Ok(Some(_))),
+    );
+
+    wait_input_echoes(&mut c, id, "after", TIMEOUT);
+    assert!(has_line(c.screen(id).unwrap(), "before"));
+    assert!(home.running(old), "old daemon exited");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(pid_alive(child));
     assert!(!g.exists(), "child got SIGHUP");
 }
 
