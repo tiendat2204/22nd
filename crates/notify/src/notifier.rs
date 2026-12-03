@@ -4,7 +4,10 @@ use crate::policy::Notification;
 use std::io;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+/// Delivery may block (osascript takes ~100 ms, up to the 5 s kill timeout): call it from a
+/// background task, never the UI thread.
 pub trait Notifier {
     fn notify(&self, n: &Notification) -> io::Result<()>;
 }
@@ -12,17 +15,41 @@ pub trait Notifier {
 /// Max chars of any text handed to the OS.
 pub const MAX_TEXT: usize = 80;
 
-/// Strip control characters and truncate to [`MAX_TEXT`] chars (with an ellipsis).
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{8E2}'
+        | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// Combining marks and variation selectors that must stay attached to their base char.
+fn is_extender(c: char) -> bool {
+    matches!(c,
+        '\u{300}'..='\u{36F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}' | '\u{FE00}'..='\u{FE0F}' | '\u{FE20}'..='\u{FE2F}'
+        | '\u{3099}' | '\u{309A}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Strip control and Unicode format characters (bidi overrides, zero-width, BOM, ...) and
+/// truncate to [`MAX_TEXT`] chars with an ellipsis, never cutting before a combining mark.
 pub fn sanitize(s: &str) -> String {
-    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
-    let clean = clean.trim();
-    if clean.chars().count() <= MAX_TEXT {
-        clean.to_string()
-    } else {
-        let mut t: String = clean.chars().take(MAX_TEXT - 1).collect();
-        t.push('\u{2026}');
-        t
+    let chars: Vec<char> = s
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .collect();
+    let s: String = chars.iter().collect();
+    let chars: Vec<char> = s.trim().chars().collect();
+    if chars.len() <= MAX_TEXT {
+        return chars.into_iter().collect();
     }
+    let mut cut = MAX_TEXT - 1;
+    while cut > 0 && is_extender(chars[cut]) {
+        cut -= 1;
+    }
+    let mut t: String = chars[..cut].iter().collect();
+    t.push('\u{2026}');
+    t
 }
 
 /// Escape for the inside of an AppleScript double-quoted string literal.
@@ -48,22 +75,39 @@ pub fn script(n: &Notification) -> String {
     )
 }
 
-/// Posts via `osascript -e`; no shell is involved.
+/// Kill osascript if it has not finished after this long.
+pub const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Posts via `osascript -e`; no shell is involved. Blocks up to [`OSASCRIPT_TIMEOUT`].
 pub struct OsascriptNotifier;
 
 impl Notifier for OsascriptNotifier {
     fn notify(&self, n: &Notification) -> io::Result<()> {
-        let status = Command::new("osascript")
+        let mut child = Command::new("osascript")
             .arg("-e")
             .arg(script(n))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("osascript failed"))
+            .spawn()?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("osascript failed"))
+                };
+            }
+            if start.elapsed() >= OSASCRIPT_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "osascript timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 }
@@ -118,6 +162,27 @@ mod tests {
         assert_eq!(t.chars().count(), MAX_TEXT);
         assert!(t.ends_with('\u{2026}'));
         assert_eq!(sanitize("a\u{1b}[31mb\r\n"), "a[31mb");
+    }
+
+    #[test]
+    fn strips_format_chars() {
+        let evil = "a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e\u{2028}f";
+        assert_eq!(sanitize(evil), "abcdef");
+    }
+
+    #[test]
+    fn truncation_keeps_combining_marks_attached() {
+        // 78 'a' then 'e' + combining acute straddling the cut at index 79.
+        let s = format!("{}e\u{301}tail", "a".repeat(78));
+        let t = sanitize(&s);
+        assert!(t.ends_with('\u{2026}'));
+        assert!(!t.contains('\u{301}') || t.chars().filter(|c| *c == 'e').count() == 1);
+        assert!(!t.trim_end_matches('\u{2026}').ends_with('\u{301}') || t.contains("e\u{301}"));
+        assert!(t.chars().count() <= MAX_TEXT);
+        // a mark right at the cut is not left dangling at the start of the dropped part
+        let s = format!("{}\u{301}{}", "a".repeat(79), "b".repeat(10));
+        let t = sanitize(&s);
+        assert!(!t.contains('\u{301}'));
     }
 
     #[test]

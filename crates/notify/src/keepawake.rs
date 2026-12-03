@@ -16,6 +16,7 @@ pub struct KeepAwake<B: PowerBackend> {
     enabled: bool,
     running: HashSet<SessionId>,
     held: bool,
+    warned: bool,
 }
 
 impl<B: PowerBackend> KeepAwake<B> {
@@ -25,6 +26,7 @@ impl<B: PowerBackend> KeepAwake<B> {
             enabled,
             running: HashSet::new(),
             held: false,
+            warned: false,
         }
     }
 
@@ -51,6 +53,12 @@ impl<B: PowerBackend> KeepAwake<B> {
         let want = self.enabled && !self.running.is_empty();
         if want && !self.held {
             self.held = self.backend.acquire();
+            // Acquire failures are logged once (no secrets involved); the next state change
+            // retries because `held` stays false while `want` is true.
+            if !self.held && !self.warned {
+                self.warned = true;
+                eprintln!("22nd: keep-awake: could not take power assertion; will retry");
+            }
         } else if !want && self.held {
             self.backend.release();
             self.held = false;
@@ -236,6 +244,17 @@ mod tests {
         assert!(!k.is_held());
         drop(k);
         assert_eq!(l.borrow().releases, 0);
+    }
+
+    #[test]
+    fn failed_acquire_retried_on_next_change() {
+        let (mut k, l) = mk(true);
+        l.borrow_mut().fail = true;
+        k.set_running(1, true);
+        assert!(!k.is_held());
+        l.borrow_mut().fail = false;
+        k.set_running(2, true);
+        assert!(k.is_held());
     }
 
     #[cfg(target_os = "macos")]

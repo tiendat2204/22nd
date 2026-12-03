@@ -1,11 +1,14 @@
 //! Pure notification policy: events in, notifications out. Time is passed in by the caller.
+//!
+//! Shell sessions (`kind: None`) never notify, not even on a bell: a bare shell ringing the
+//! bell is routine and the feature is about agents. This is intentional.
 
 use crate::config::NotifyConfig;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use twenty2nd_proto::{AgentKind, AgentState, SessionId};
 
-/// No second notification for the same session within this window.
+/// No second notification of the same group for a session within this window.
 pub const DEBOUNCE: Duration = Duration::from_secs(10);
 /// WAIT must hold this long before it notifies, and a RUN shorter than this never notifies.
 pub const MIN_HOLD: Duration = Duration::from_millis(1500);
@@ -36,6 +39,16 @@ pub enum Reason {
     Bell,
 }
 
+impl Reason {
+    /// Debounce group: Waiting and Bell both mean "needs input"; Done is its own.
+    fn group(self) -> usize {
+        match self {
+            Reason::Waiting | Reason::Bell => 0,
+            Reason::Done => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
     pub session: SessionId,
@@ -52,6 +65,12 @@ pub struct Context {
     pub window_focused: bool,
 }
 
+impl Context {
+    fn suppresses(&self, id: SessionId) -> bool {
+        self.window_focused && self.focused_session == Some(id)
+    }
+}
+
 #[derive(Debug)]
 struct Track {
     worktree: String,
@@ -59,8 +78,16 @@ struct Track {
     kind: Option<AgentKind>,
     state: AgentState,
     run_since: Option<Instant>,
+    /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
     pending_wait: Option<Instant>,
-    last_notified: Option<Instant>,
+    last_notified: [Option<Instant>; 2],
+}
+
+enum Verdict {
+    Fire,
+    /// Not now, but may become eligible later (debounce / focus).
+    Defer,
+    Drop,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +105,36 @@ impl Policy {
         }
     }
 
+    fn touch(
+        &mut self,
+        session: SessionId,
+        worktree: String,
+        label: String,
+        kind: Option<AgentKind>,
+    ) {
+        let t = self.tracks.entry(session).or_insert_with(|| Track {
+            worktree: worktree.clone(),
+            label: String::new(),
+            kind,
+            state: AgentState::NoAgent,
+            run_since: None,
+            pending_wait: None,
+            last_notified: [None; 2],
+        });
+        if t.worktree != worktree {
+            // Stale unread entry under the old worktree.
+            if let Some(set) = self.unread.get_mut(&t.worktree) {
+                set.remove(&session);
+                if set.is_empty() {
+                    self.unread.remove(&t.worktree);
+                }
+            }
+            t.worktree = worktree;
+        }
+        t.label = label;
+        t.kind = kind;
+    }
+
     pub fn observe(&mut self, now: Instant, ev: Event, ctx: Context) -> Vec<Notification> {
         match ev {
             Event::State {
@@ -87,18 +144,8 @@ impl Policy {
                 kind,
                 state,
             } => {
-                let t = self.tracks.entry(session).or_insert_with(|| Track {
-                    worktree: worktree.clone(),
-                    label: label.clone(),
-                    kind,
-                    state: AgentState::NoAgent,
-                    run_since: None,
-                    pending_wait: None,
-                    last_notified: None,
-                });
-                t.worktree = worktree;
-                t.label = label;
-                t.kind = kind;
+                self.touch(session, worktree, label, kind);
+                let t = self.tracks.get_mut(&session).expect("just touched");
                 let prev = std::mem::replace(&mut t.state, state);
                 if prev == state {
                     return vec![];
@@ -130,51 +177,29 @@ impl Policy {
                 label,
                 kind,
             } => {
-                let t = self.tracks.entry(session).or_insert_with(|| Track {
-                    worktree: worktree.clone(),
-                    label: label.clone(),
-                    kind,
-                    state: AgentState::NoAgent,
-                    run_since: None,
-                    pending_wait: None,
-                    last_notified: None,
-                });
-                t.worktree = worktree;
-                t.label = label;
-                t.kind = kind;
+                self.touch(session, worktree, label, kind);
                 self.fire(now, session, Reason::Bell, ctx)
             }
         }
     }
 
-    /// Release WAIT notifications whose hold time has elapsed. Call at [`Self::next_deadline`].
-    pub fn poll(&mut self, now: Instant, ctx: Context) -> Vec<Notification> {
-        let mut due: Vec<SessionId> = self
-            .tracks
-            .iter()
-            .filter(|(_, t)| {
-                t.pending_wait
-                    .is_some_and(|s| now.duration_since(s) >= MIN_HOLD)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        due.sort_unstable();
-        let mut out = vec![];
-        for id in due {
-            if let Some(t) = self.tracks.get_mut(&id) {
-                t.pending_wait = None;
-            }
-            out.extend(self.fire(now, id, Reason::Waiting, ctx));
+    fn verdict(&self, now: Instant, id: SessionId, reason: Reason, ctx: Context) -> Verdict {
+        let Some(t) = self.tracks.get(&id) else {
+            return Verdict::Drop;
+        };
+        let Some(kind) = t.kind else {
+            return Verdict::Drop;
+        };
+        if !self.config.notifications_enabled || !self.config.kind_enabled(kind) {
+            return Verdict::Drop;
         }
-        out
-    }
-
-    /// When the app should next call [`Self::poll`], if anything is pending.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.tracks
-            .values()
-            .filter_map(|t| t.pending_wait.map(|s| s + MIN_HOLD))
-            .min()
+        if ctx.suppresses(id) {
+            return Verdict::Defer;
+        }
+        if t.last_notified[reason.group()].is_some_and(|l| now.duration_since(l) < DEBOUNCE) {
+            return Verdict::Defer;
+        }
+        Verdict::Fire
     }
 
     fn fire(
@@ -184,22 +209,12 @@ impl Policy {
         reason: Reason,
         ctx: Context,
     ) -> Vec<Notification> {
-        let Some(t) = self.tracks.get_mut(&id) else {
-            return vec![];
-        };
-        let Some(kind) = t.kind else { return vec![] };
-        if !self.config.notifications_enabled || !self.config.kind_enabled(kind) {
+        if !matches!(self.verdict(now, id, reason, ctx), Verdict::Fire) {
             return vec![];
         }
-        if ctx.window_focused && ctx.focused_session == Some(id) {
-            return vec![];
-        }
-        if t.last_notified
-            .is_some_and(|l| now.duration_since(l) < DEBOUNCE)
-        {
-            return vec![];
-        }
-        t.last_notified = Some(now);
+        let t = self.tracks.get_mut(&id).expect("verdict checked");
+        let kind = t.kind.expect("verdict checked");
+        t.last_notified[reason.group()] = Some(now);
         self.unread
             .entry(t.worktree.clone())
             .or_default()
@@ -221,6 +236,49 @@ impl Policy {
         }]
     }
 
+    /// Release pending WAIT notifications that are now eligible. Call at
+    /// [`Self::next_deadline`], and again whenever focus changes (a WAIT that was held back
+    /// because its session was focused fires once focus leaves).
+    pub fn poll(&mut self, now: Instant, ctx: Context) -> Vec<Notification> {
+        let mut due: Vec<SessionId> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| {
+                t.pending_wait
+                    .is_some_and(|s| now.duration_since(s) >= MIN_HOLD)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        due.sort_unstable();
+        let mut out = vec![];
+        for id in due {
+            match self.verdict(now, id, Reason::Waiting, ctx) {
+                Verdict::Fire => {
+                    self.tracks.get_mut(&id).expect("listed").pending_wait = None;
+                    out.extend(self.fire(now, id, Reason::Waiting, ctx));
+                }
+                Verdict::Drop => self.tracks.get_mut(&id).expect("listed").pending_wait = None,
+                Verdict::Defer => {}
+            }
+        }
+        out
+    }
+
+    /// When the app should next call [`Self::poll`], if a time-based wake-up is needed.
+    /// Waits held back only by focus have no deadline: poll again on focus change.
+    pub fn next_deadline(&self, ctx: Context) -> Option<Instant> {
+        self.tracks
+            .iter()
+            .filter(|(id, _)| !ctx.suppresses(**id))
+            .filter_map(|(_, t)| {
+                let since = t.pending_wait?;
+                let hold = since + MIN_HOLD;
+                let deb = t.last_notified[Reason::Waiting.group()].map(|l| l + DEBOUNCE);
+                Some(deb.map_or(hold, |d| d.max(hold)))
+            })
+            .min()
+    }
+
     pub fn unread_count(&self, worktree: &str) -> usize {
         self.unread.get(worktree).map_or(0, HashSet::len)
     }
@@ -234,16 +292,13 @@ impl Policy {
         self.unread.remove(worktree);
     }
 
-    /// The session closed: drop its state and unread mark.
+    /// The session closed: drop its state and unread mark under every worktree key.
     pub fn forget(&mut self, session: SessionId) {
-        if let Some(t) = self.tracks.remove(&session) {
-            if let Some(set) = self.unread.get_mut(&t.worktree) {
-                set.remove(&session);
-                if set.is_empty() {
-                    self.unread.remove(&t.worktree);
-                }
-            }
-        }
+        self.tracks.remove(&session);
+        self.unread.retain(|_, set| {
+            set.remove(&session);
+            !set.is_empty()
+        });
     }
 }
 
@@ -279,14 +334,14 @@ mod tests {
         let (mut p, t0) = pol();
         assert!(p.observe(t0, st(1, Running), BG).is_empty());
         assert!(p.observe(t0 + ms(5000), st(1, Waiting), BG).is_empty());
-        assert_eq!(p.next_deadline(), Some(t0 + ms(6500)));
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(6500)));
         assert!(p.poll(t0 + ms(6000), BG).is_empty());
         let n = p.poll(t0 + ms(6500), BG);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].reason, Reason::Waiting);
         assert_eq!(n[0].title, "Claude needs input");
         assert_eq!(n[0].body, "feat");
-        assert_eq!(p.next_deadline(), None);
+        assert_eq!(p.next_deadline(BG), None);
         assert_eq!(p.unread_count("/w"), 1);
     }
 
@@ -425,5 +480,112 @@ mod tests {
         p.observe(t0 + ms(5000), st(1, Waiting), BG);
         assert!(p.observe(t0 + ms(5200), st(1, NoAgent), BG).is_empty());
         assert!(p.poll(t0 + ms(9000), BG).is_empty());
+    }
+
+    fn bell(session: SessionId, wt: &str, kind: Option<AgentKind>) -> Event {
+        Event::Bell {
+            session,
+            worktree: wt.into(),
+            label: "feat".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn debounced_wait_fires_at_debounce_expiry() {
+        let (mut p, t0) = pol();
+        p.observe(t0, st(1, Running), BG);
+        assert_eq!(
+            p.observe(t0, bell(1, "/w", Some(AgentKind::Claude)), BG)
+                .len(),
+            1
+        );
+        p.observe(t0 + ms(5000), st(1, Waiting), BG);
+        assert!(p.poll(t0 + ms(7000), BG).is_empty());
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(10_000)));
+        assert!(p.poll(t0 + ms(9999), BG).is_empty());
+        let n = p.poll(t0 + ms(30_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, Reason::Waiting);
+        assert!(p.poll(t0 + ms(40_000), BG).is_empty());
+    }
+
+    #[test]
+    fn focused_wait_fires_when_focus_leaves() {
+        let (mut p, t0) = pol();
+        let focused = Context {
+            focused_session: Some(1),
+            window_focused: true,
+        };
+        p.observe(t0, st(1, Running), focused);
+        p.observe(t0 + ms(5000), st(1, Waiting), focused);
+        assert!(p.poll(t0 + ms(8000), focused).is_empty());
+        assert_eq!(p.next_deadline(focused), None);
+        let n = p.poll(t0 + ms(9000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, Reason::Waiting);
+    }
+
+    #[test]
+    fn pending_wait_dropped_when_leaving_wait_or_disabled() {
+        let (mut p, t0) = pol();
+        let focused = Context {
+            focused_session: Some(1),
+            window_focused: true,
+        };
+        p.observe(t0, st(1, Running), focused);
+        p.observe(t0 + ms(5000), st(1, Waiting), focused);
+        p.observe(t0 + ms(6000), st(1, Running), focused);
+        assert!(p.poll(t0 + ms(9000), BG).is_empty());
+        p.observe(t0 + ms(10_000), st(1, Waiting), focused);
+        p.config.notify_claude = false;
+        assert!(p.poll(t0 + ms(20_000), BG).is_empty());
+        p.config.notify_claude = true;
+        assert!(p.poll(t0 + ms(30_000), BG).is_empty());
+    }
+
+    #[test]
+    fn done_not_eaten_by_earlier_wait() {
+        let (mut p, t0) = pol();
+        p.observe(t0, st(1, Running), BG);
+        p.observe(t0 + ms(3000), st(1, Waiting), BG);
+        assert_eq!(p.poll(t0 + ms(5000), BG)[0].reason, Reason::Waiting);
+        p.observe(t0 + ms(6000), st(1, Running), BG);
+        p.observe(t0 + ms(8000), st(1, Waiting), BG);
+        let n = p.observe(t0 + ms(8500), st(1, NoAgent), BG);
+        assert!(n.is_empty()); // WAIT->NoAgent is quiet
+        p.observe(t0 + ms(9000), st(1, Running), BG);
+        let n = p.observe(t0 + ms(11_000), st(1, NoAgent), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, Reason::Done);
+    }
+
+    #[test]
+    fn unread_follows_worktree_change_and_forget_clears_all() {
+        let (mut p, t0) = pol();
+        p.observe(t0, st(1, Running), BG);
+        p.observe(t0 + ms(3000), st(1, NoAgent), BG);
+        assert!(p.has_unread("/w"));
+        let moved = Event::State {
+            session: 1,
+            worktree: "/v".into(),
+            label: "feat".into(),
+            kind: Some(AgentKind::Claude),
+            state: NoAgent,
+        };
+        p.observe(t0 + ms(4000), moved, BG);
+        assert!(!p.has_unread("/w"));
+        p.observe(t0 + ms(30_000), st(1, Running), BG);
+        p.observe(t0 + ms(33_000), st(1, NoAgent), BG);
+        assert!(p.has_unread("/w"));
+        p.forget(1);
+        assert!(!p.has_unread("/w") && !p.has_unread("/v"));
+    }
+
+    #[test]
+    fn shell_bell_is_silent_by_design() {
+        let (mut p, t0) = pol();
+        assert!(p.observe(t0, bell(1, "/w", None), BG).is_empty());
+        assert!(!p.has_unread("/w"));
     }
 }
