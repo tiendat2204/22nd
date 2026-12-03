@@ -237,13 +237,24 @@ impl AccountsView {
             "Accounts",
         );
         let refresh = Rect::from_min_max(
-            egui::pos2(head.max.x - 120.0, head.min.y),
+            egui::pos2(head.max.x - 200.0, head.min.y),
             egui::pos2(head.max.x - 8.0, head.max.y),
         );
-        if controls::in_rect(ui, refresh, true, |ui| {
-            controls::button(ui, Action::RefreshInline, true).clicked()
-        }) {
+        let (refresh_clicked, manage_clicked) = controls::in_rect(ui, refresh, true, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let r = controls::button(ui, Action::RefreshInline, true).clicked();
+            let m = controls::button(ui, Action::ManageAccounts, true).clicked();
+            (r, m)
+        });
+        if refresh_clicked {
             actions.push(AccountAction::Refresh);
+        }
+        if manage_clicked {
+            // Until the full-screen Accounts view lands, "manage" opens the inline picker.
+            self.open = match self.open {
+                Some(_) => None,
+                None => states.first().map(|s| s.tool),
+            };
         }
         rule(ui.painter(), head, RULE2);
         if let Some(busy) = &self.busy {

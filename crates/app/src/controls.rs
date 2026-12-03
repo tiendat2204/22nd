@@ -17,11 +17,8 @@ pub enum Action {
     AddRepo,
     AddAccount,
     LogIn,
-    /// Close a tab or pane whose agent keeps running only after confirming (confirm band).
-    ConfirmClose,
     // secondary
     Cancel,
-    Refresh,
     // destructive: loses data or kills work
     DeleteWorktree,
     RemoveAccount,
@@ -34,7 +31,8 @@ pub enum Action {
     AddAccountRow,
     LogInInline,
     RefreshInline,
-    ChooseBranchMode,
+    /// Opens account management (the inline picker until the Accounts view lands).
+    ManageAccounts,
     // ghost·danger: inline remove
     RemoveAccountInline,
     // icon-only
@@ -59,9 +57,7 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::AddRepo => (V::Primary, Icon::FolderPlus, "add repo"),
         A::AddAccount => (V::Primary, Icon::UserPlus, "add account"),
         A::LogIn => (V::Primary, Icon::LogIn, "log in"),
-        A::ConfirmClose => (V::Destructive, Icon::CircleStop, "stop & close"),
         A::Cancel => (V::Secondary, Icon::X, "cancel"),
-        A::Refresh => (V::Secondary, Icon::RefreshCw, "refresh"),
         A::DeleteWorktree => (V::Destructive, Icon::Trash2, "delete"),
         A::RemoveAccount => (V::Destructive, Icon::UserX, "remove"),
         A::StopAgentTerminal => (V::Destructive, Icon::CircleStop, "stop"),
@@ -70,7 +66,7 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::AddAccountRow => (V::Secondary, Icon::UserPlus, "add account"),
         A::LogInInline => (V::Ghost, Icon::LogIn, "log in"),
         A::RefreshInline => (V::Ghost, Icon::RefreshCw, "refresh"),
-        A::ChooseBranchMode => (V::Ghost, Icon::GitBranch, "branch"),
+        A::ManageAccounts => (V::Ghost, Icon::UserRound, "manage"),
         A::RemoveAccountInline => (V::GhostDanger, Icon::UserX, "remove"),
         A::SplitRight => (V::IconOnly, Icon::Columns2, "split right"),
         A::SplitDown => (V::IconOnly, Icon::Rows2, "split down"),
@@ -166,7 +162,7 @@ mod tests {
             (A::AddAccount, V::Primary, Icon::UserPlus),
             (A::LogIn, V::Primary, Icon::LogIn),
             (A::Cancel, V::Secondary, Icon::X),
-            (A::Refresh, V::Secondary, Icon::RefreshCw),
+            (A::RefreshInline, V::Ghost, Icon::RefreshCw),
             (A::DeleteWorktree, V::Destructive, Icon::Trash2),
             (A::RemoveAccount, V::Destructive, Icon::UserX),
             (A::StopAgentTerminal, V::Destructive, Icon::CircleStop),
@@ -191,7 +187,6 @@ mod tests {
     fn only_losing_actions_are_red() {
         use Action as A;
         let red = [
-            A::ConfirmClose,
             A::DeleteWorktree,
             A::RemoveAccount,
             A::StopAgentTerminal,
@@ -206,14 +201,7 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-        for a in [
-            A::Cancel,
-            A::Refresh,
-            A::AddRepo,
-            A::LogIn,
-            A::Reshare,
-            A::NewTab,
-        ] {
+        for a in [A::Cancel, A::AddRepo, A::LogIn, A::Reshare, A::NewTab] {
             assert!(!matches!(
                 spec(a).0,
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger

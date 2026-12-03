@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense, Stroke};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
 use twenty2nd_accounts::{AccountId, AccountsHome, Tool};
 use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
@@ -20,8 +20,7 @@ use crate::band;
 use crate::chrome;
 use crate::controls;
 use crate::dialogs;
-use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
-use crate::info_panel;
+use crate::draw::{self, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
@@ -30,11 +29,10 @@ use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, SURFACE, YELLOW};
+use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, YELLOW};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::{badge, AgentState as BadgeAgent, BadgeKind};
 use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::tokens::LAYOUT_INFO_WIDTH;
 use twenty2nd_ui::tokens::{COLOR_DANGER, LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
 const PANE_HEAD_H: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT;
@@ -784,7 +782,6 @@ impl WorkspaceView {
     /// refresh (at most about a second old); `None` while unknown, after the program or
     /// session is gone, or for a session this view does not fetch (not in the selected
     /// worktree).
-    #[allow(dead_code)] // read by the agent info panel and pane header (restyle track)
     pub fn session_detail(&self, id: SessionId) -> Option<&SessionDetail> {
         self.details.get(&id)
     }
@@ -1525,7 +1522,7 @@ impl WorkspaceView {
                             .leaves()
                             .iter()
                             .filter_map(|(_, s)| self.infos.get(s))
-                            .map(|i| i.status.clone())
+                            .map(|i| i.status)
                             .collect();
                         let agent = statuses.iter().any(|s| s.agent.is_some());
                         tabs::TabInfo {
@@ -1601,15 +1598,8 @@ impl WorkspaceView {
                 );
                 continue;
             }
-            let (term_rect, info_rect) = if info_panel::show_info_column(body.width()) {
-                let split = body.max.x - LAYOUT_INFO_WIDTH;
-                (
-                    Rect::from_min_max(body.min, egui::pos2(split, body.max.y)),
-                    Some(Rect::from_min_max(egui::pos2(split, body.min.y), body.max)),
-                )
-            } else {
-                (body, None)
-            };
+            // The terminal takes the whole body; the agent facts live in the status line.
+            let term_rect = body;
             let backend = Arc::clone(&self.scoped);
             let view = self
                 .views
@@ -1619,9 +1609,6 @@ impl WorkspaceView {
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started()) {
                 focus_to = Some(pane);
-            }
-            if let Some(r) = info_rect {
-                self.info_column(ui, r, info.as_ref(), &sel);
             }
         }
         if let Some(pane) = close_pane {
@@ -1737,8 +1724,11 @@ impl WorkspaceView {
             let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
             ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, FAINT);
             if let Some(st) = &wt {
-                if st.has_upstream && st.ahead > 0 {
-                    badge(ui, BadgeKind::Ahead(st.ahead));
+                for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
+                    .into_iter()
+                    .rev()
+                {
+                    badge(ui, kind);
                 }
                 if st.dirty_files > 0 {
                     badge(ui, BadgeKind::Dirty(st.dirty_files));
@@ -1770,52 +1760,6 @@ impl WorkspaceView {
         stop
     }
 
-    /// The agent info column of a pane: rows when an agent runs, hatch otherwise.
-    fn info_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        info: Option<&SessionInfo>,
-        wt: &Path,
-    ) {
-        let status = info.map(|i| i.status.clone()).unwrap_or_default();
-        if status.agent.is_some() {
-            self.want_diff(ui, wt);
-        }
-        let wt_status = self.snapshot.find(wt).and_then(|(_, w)| w.status.clone());
-        let diff = self
-            .diff
-            .as_ref()
-            .filter(|(p, _, _)| p == wt)
-            .and_then(|(_, _, d)| *d);
-        let tool = match status.agent {
-            Some(AgentKind::Codex) => Tool::Codex,
-            _ => Tool::Claude,
-        };
-        let account = self
-            .accounts
-            .states()
-            .into_iter()
-            .find(|s| s.tool == tool)
-            .and_then(|s| match &s.selection {
-                twenty2nd_accounts::Selection::System => None,
-                twenty2nd_accounts::Selection::Account(_) => {
-                    Some(crate::accounts_view::selected_label(&s))
-                }
-            });
-        let facts = info_panel::Facts {
-            status: &status,
-            account: account.as_deref(),
-            worktree: wt_status.as_ref(),
-            diff,
-            // SLOT (P1 `Detail`): pid and uptime appear once the daemon call is wired.
-            detail: None,
-            now_unix: 0,
-        };
-        let rows = info_panel::rows(&facts);
-        info_panel::show(ui, rect, &rows);
-    }
-
     /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
     /// 5 s, only while the window is focused.
     fn want_diff(&mut self, ui: &egui::Ui, wt: &Path) {
@@ -1838,6 +1782,62 @@ impl WorkspaceView {
             let d = ws.diffstat(&path).ok();
             (path, d)
         }));
+    }
+
+    /// Facts about the focused pane of the selected worktree for the status line.
+    fn focus_facts(&self, now_unix: u64) -> status_line::Focus {
+        let mut f = status_line::Focus::default();
+        let Some(sel) = self.layout.selected.as_deref() else {
+            return f;
+        };
+        let wt = self.snapshot.find(sel).and_then(|(_, w)| w.status.as_ref());
+        f.branch = wt.and_then(|w| w.branch.clone());
+        f.diff = self
+            .diff
+            .as_ref()
+            .filter(|(p, _, _)| p == sel)
+            .and_then(|(_, _, d)| *d)
+            .filter(|d| d.files > 0)
+            .map(|d| status_line::diff_text(d.insertions, d.deletions, d.files));
+        let session = self
+            .layout
+            .worktrees
+            .get(sel)
+            .and_then(|w| w.tabs.get(w.active))
+            .and_then(|t| t.focused_session())
+            .filter(|s| !is_provisional(*s));
+        let Some(id) = session else {
+            return f;
+        };
+        if let Some(info) = self.infos.get(&id) {
+            f.state = Some(controls::agent_state(
+                info.status.state,
+                info.status.attention,
+            ));
+            if let Some(agent) = info.status.agent {
+                let (name, tool) = match agent {
+                    AgentKind::Claude => ("claude", Tool::Claude),
+                    AgentKind::Codex => ("codex", Tool::Codex),
+                };
+                f.agent = Some(name);
+                f.account = self
+                    .accounts
+                    .states()
+                    .into_iter()
+                    .find(|s| s.tool == tool)
+                    .map(|s| match &s.selection {
+                        twenty2nd_accounts::Selection::System => None,
+                        twenty2nd_accounts::Selection::Account(_) => {
+                            Some(crate::accounts_view::selected_label(&s))
+                        }
+                    });
+            }
+        }
+        if let Some(d) = self.session_detail(id) {
+            f.pid = Some(d.fg_pid);
+            f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
+        }
+        f
     }
 
     fn status_model(&self, model: &SidebarModel) -> StatusModel {
@@ -1889,14 +1889,22 @@ impl WorkspaceView {
         m
     }
 
-    fn status_line(&self, ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) {
+    fn status_line(&mut self, ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) {
+        if let Some(sel) = self.layout.selected.clone() {
+            self.want_diff(ui, &sel);
+        }
         let mut m = self.status_model(model);
+        m.focus = self.focus_facts(status_line::now_unix());
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
-        // The clock only moves while someone can see it.
+        // The clock (and an uptime) only move while someone can see them.
         if ui.input(|i| i.focused) {
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs(u64::from(60 - second.min(59))));
+            let wait = if m.focus.uptime.is_some() {
+                1
+            } else {
+                u64::from(60 - second.min(59))
+            };
+            ui.ctx().request_repaint_after(Duration::from_secs(wait));
         }
         status_line::status_line(ui, rect, &m);
     }
@@ -2123,7 +2131,7 @@ impl WorkspaceView {
                 Dialog::NewWorktree {
                     fresh,
                     repo,
-                    repo_name,
+                    repo_name: _,
                     existing,
                     name,
                     base,
@@ -2145,7 +2153,6 @@ impl WorkspaceView {
                         NewWorktreeFields {
                             fresh: first,
                             repo,
-                            repo_name,
                             existing,
                             name,
                             base,
@@ -2418,7 +2425,6 @@ fn add_repo_ui(
 struct NewWorktreeFields<'a> {
     fresh: bool,
     repo: &'a PathBuf,
-    repo_name: &'a str,
     existing: &'a mut bool,
     name: &'a mut String,
     base: &'a mut String,
@@ -2641,7 +2647,7 @@ fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutco
         ui,
         Foot {
             hint: "esc cancels · enter stops and closes",
-            act: controls::Action::ConfirmClose,
+            act: controls::Action::StopAgentTerminal,
             label: Some(if tab.is_some() {
                 "stop & close tab"
             } else {
@@ -2759,6 +2765,11 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
+    mod visual_check {
+        include!("visual_check.rs");
+    }
     use twenty2nd_client::MemoryWorkspace;
 
     use crate::accounts_view::AccountAction;

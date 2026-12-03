@@ -1,17 +1,22 @@
-//! tmux-style status line (`context-a` footer): the `[22nd]` session plate, the selected
-//! worktree as a branch badge and the tab list on the left; agent counts, notices, terminal
-//! count and the clock on the right.
+//! tmux-style status line (`context-a` footer, owner's layout change: the agent info panel
+//! lives here now).
+//!
+//! Left: the `[22nd]` session plate, the selected worktree (`repo:branch`) and the tab list.
+//! Right, left to right: a reserved slot for a future usage-quota segment, the focused pane's
+//! facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE counts,
+//! notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
+//! priority first ([`keep_by_priority`]); the tab list on the left goes before any of them.
 
 use std::borrow::Cow;
 
-use eframe::egui::{self, pos2, Align, Color32, Layout, Rect, Sense, UiBuilder};
-use twenty2nd_ui::badge::{badge, AgentState, BadgeKind};
+use eframe::egui::{self, pos2, Align, Color32, Layout, Painter, Rect, Sense, UiBuilder};
+use twenty2nd_ui::badge::{badge, badge_width, AgentState, BadgeKind};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::hline;
 use twenty2nd_ui::tokens::{BADGE_SPACING, COLOR_G3, LAYOUT_STATUS_PAD};
 
-use crate::theme::{BG, DIM, FAINT, HAIRLINE, YELLOW};
+use crate::theme::{BG, DIM, FAINT, FG, HAIRLINE, YELLOW};
 
 /// Something the status line must say beside the counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +29,28 @@ pub enum Notice {
     Warning(String),
 }
 
+/// What the app knows about the focused pane. Absent facts are not shown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Focus {
+    /// `claude` / `codex` when an agent runs in the focused pane.
+    pub agent: Option<&'static str>,
+    pub state: Option<AgentState>,
+    /// `Some(None)`: the system login; `Some(Some(label))`: a 22nd account.
+    pub account: Option<Option<String>>,
+    pub branch: Option<String>,
+    /// `+48 −0 · 3 files`.
+    pub diff: Option<String>,
+    /// From the daemon's `Detail` (absent until it answers).
+    pub pid: Option<i32>,
+    pub uptime: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusModel {
     /// `repo:branch` of the selected worktree.
     pub location: Option<String>,
     pub tabs: Vec<String>,
+    pub focus: Focus,
     pub running: usize,
     pub waiting: usize,
     pub idle: usize,
@@ -37,52 +59,181 @@ pub struct StatusModel {
     pub notices: Vec<Notice>,
 }
 
-/// One item of the right-hand part, left to right.
+/// One item of a segment, left to right.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part<'a> {
     Badge(BadgeKind<'a>),
-    /// `│` in g3.
-    Sep,
     Text(Cow<'a, str>, Color32),
     Icon(Icon, Color32),
+}
+
+/// A unit the right-hand group keeps or drops as a whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment<'a> {
+    /// Higher stays longer when the window is narrow.
+    pub priority: u8,
+    /// A `│` goes before it when anything is kept to its left (it starts a group).
+    pub sep_before: bool,
+    pub parts: Vec<Part<'a>>,
+}
+
+/// Priorities, highest kept longest.
+pub mod prio {
+    pub const CLOCK: u8 = 100;
+    pub const COUNTS: u8 = 90;
+    pub const NOTICE: u8 = 85;
+    pub const STATE: u8 = 80;
+    pub const AGENT: u8 = 75;
+    pub const PTY: u8 = 60;
+    pub const BRANCH: u8 = 55;
+    pub const DIFF: u8 = 50;
+    pub const ACCOUNT: u8 = 45;
+    pub const UPTIME: u8 = 40;
+    pub const PID: u8 = 35;
 }
 
 /// Longest notice text shown (characters); the rest is cut with `…`.
 const NOTICE_MAX: usize = 60;
 
-/// The right-hand part: RUN/WAIT/IDLE count badges, each notice, `pty N`, the clock.
-pub fn right_parts(m: &StatusModel) -> Vec<Part<'_>> {
-    let count = |s, n: usize| Part::Badge(BadgeKind::AgentCount(s, n as u32));
-    let mut out = vec![
-        count(AgentState::Run, m.running),
-        count(AgentState::Wait, m.waiting),
-        count(AgentState::Idle, m.idle),
-    ];
-    for notice in &m.notices {
-        out.push(Part::Sep);
-        match notice {
-            Notice::Reconnecting => out.push(Part::Badge(BadgeKind::Reconnecting)),
-            Notice::Lost(why) => {
-                out.push(Part::Badge(BadgeKind::Error("daemon lost")));
-                out.push(Part::Text(
-                    crate::draw::ellipsize(why, NOTICE_MAX).into(),
-                    DIM,
-                ));
-            }
-            Notice::Warning(text) => {
-                out.push(Part::Icon(Icon::TriangleAlert, YELLOW));
-                out.push(Part::Text(
-                    crate::draw::ellipsize(text, NOTICE_MAX).into(),
-                    YELLOW,
-                ));
-            }
-        }
+fn seg(priority: u8, sep_before: bool, parts: Vec<Part<'_>>) -> Segment<'_> {
+    Segment {
+        priority,
+        sep_before,
+        parts,
     }
-    out.push(Part::Sep);
-    out.push(Part::Text(format!("pty {}", m.ptys).into(), DIM));
-    out.push(Part::Sep);
-    out.push(Part::Text(Cow::Borrowed(&m.clock), DIM));
+}
+
+/// The right-hand group's segments, left to right.
+pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
+    let f = &m.focus;
+    let mut out = Vec::new();
+    // SLOT: a usage-quota segment (Claude / Codex %) goes here, first in the group, once
+    // the data exists. Nothing is drawn for it yet.
+    if let Some(agent) = f.agent {
+        out.push(seg(
+            prio::AGENT,
+            false,
+            vec![Part::Badge(BadgeKind::AgentName(agent))],
+        ));
+    }
+    if let Some(state) = f.state {
+        out.push(seg(
+            prio::STATE,
+            false,
+            vec![Part::Badge(BadgeKind::Agent(state))],
+        ));
+    }
+    if let Some(account) = &f.account {
+        let kind = match account {
+            Some(label) => BadgeKind::AccountSelected(label),
+            None => BadgeKind::System,
+        };
+        out.push(seg(prio::ACCOUNT, false, vec![Part::Badge(kind)]));
+    }
+    if let Some(branch) = &f.branch {
+        out.push(seg(
+            prio::BRANCH,
+            false,
+            vec![Part::Badge(BadgeKind::Branch(branch))],
+        ));
+    }
+    if let Some(diff) = &f.diff {
+        out.push(seg(
+            prio::DIFF,
+            false,
+            vec![Part::Text(Cow::Borrowed(diff), DIM)],
+        ));
+    }
+    if let Some(pid) = f.pid {
+        out.push(seg(
+            prio::PID,
+            false,
+            vec![
+                Part::Text("pid".into(), FAINT),
+                Part::Text(pid.to_string().into(), DIM),
+            ],
+        ));
+    }
+    if let Some(up) = &f.uptime {
+        out.push(seg(
+            prio::UPTIME,
+            false,
+            vec![Part::Text(Cow::Borrowed(up), DIM)],
+        ));
+    }
+    let count = |s, n: usize| Part::Badge(BadgeKind::AgentCount(s, n as u32));
+    out.push(seg(
+        prio::COUNTS,
+        true,
+        vec![
+            count(AgentState::Run, m.running),
+            count(AgentState::Wait, m.waiting),
+            count(AgentState::Idle, m.idle),
+        ],
+    ));
+    for notice in &m.notices {
+        let parts = match notice {
+            Notice::Reconnecting => vec![Part::Badge(BadgeKind::Reconnecting)],
+            Notice::Lost(why) => vec![
+                Part::Badge(BadgeKind::Error("daemon lost")),
+                Part::Text(crate::draw::ellipsize(why, NOTICE_MAX).into(), DIM),
+            ],
+            Notice::Warning(text) => vec![
+                Part::Icon(Icon::TriangleAlert, YELLOW),
+                Part::Text(crate::draw::ellipsize(text, NOTICE_MAX).into(), YELLOW),
+            ],
+        };
+        out.push(seg(prio::NOTICE, true, parts));
+    }
+    out.push(seg(
+        prio::PTY,
+        true,
+        vec![Part::Text(format!("pty {}", m.ptys).into(), DIM)],
+    ));
+    out.push(seg(
+        prio::CLOCK,
+        true,
+        vec![Part::Text(Cow::Borrowed(&m.clock), DIM)],
+    ));
     out
+}
+
+/// Which items to keep so their widths fit `available`: the lowest priority goes first (the
+/// rightmost of equal priorities first). Items after a kept one are `gap` apart, or `sep`
+/// when they start a group (`starts_group`).
+pub fn keep_by_priority(
+    widths: &[f32],
+    priorities: &[u8],
+    starts_group: &[bool],
+    gap: f32,
+    sep: f32,
+    available: f32,
+) -> Vec<bool> {
+    let total = |keep: &[bool]| {
+        let mut sum = 0.0;
+        let mut any = false;
+        for i in 0..widths.len() {
+            if !keep[i] {
+                continue;
+            }
+            if any {
+                sum += if starts_group[i] { sep } else { gap };
+            }
+            sum += widths[i];
+            any = true;
+        }
+        sum
+    };
+    let mut keep = vec![true; widths.len()];
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by_key(|&i| (priorities[i], std::cmp::Reverse(i)));
+    for i in order {
+        if total(&keep) <= available {
+            break;
+        }
+        keep[i] = false;
+    }
+    keep
 }
 
 /// `HH:MM`, zero-padded.
@@ -90,12 +241,29 @@ pub fn clock_text(hour: u32, minute: u32) -> String {
     format!("{hour:02}:{minute:02}")
 }
 
+/// `HH:MM:SS` since `started`; hours may pass 99; a start in the future reads `00:00:00`.
+pub fn uptime(started_unix: u64, now_unix: u64) -> String {
+    let s = now_unix.saturating_sub(started_unix);
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// `+48 −0 · 3 files`.
+pub fn diff_text(insertions: u32, deletions: u32, files: u32) -> String {
+    format!(
+        "+{insertions} −{deletions} · {files} file{}",
+        if files == 1 { "" } else { "s" }
+    )
+}
+
 /// Local wall-clock `(hour, minute, second)`.
 pub fn local_time() -> (u32, u32, u32) {
-    let now = std::time::SystemTime::now()
+    local::hms(now_unix() as i64)
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as i64;
-    local::hms(now)
+        .map_or(0, |d| d.as_secs())
 }
 
 mod local {
@@ -145,6 +313,34 @@ mod local {
     }
 }
 
+fn text_width(painter: &Painter, s: &str) -> f32 {
+    painter
+        .layout_no_wrap(s.to_owned(), fonts::status(), Color32::WHITE)
+        .size()
+        .x
+}
+
+/// Width of a notice icon.
+const ICON_W: f32 = 13.0;
+
+fn part_width(painter: &Painter, p: &Part) -> f32 {
+    match p {
+        Part::Badge(kind) => badge_width(painter, kind),
+        Part::Text(s, _) => text_width(painter, s),
+        Part::Icon(..) => ICON_W,
+    }
+}
+
+fn segment_width(painter: &Painter, s: &Segment) -> f32 {
+    let n = s.parts.len() as f32;
+    s.parts.iter().map(|p| part_width(painter, p)).sum::<f32>() + BADGE_SPACING * (n - 1.0)
+}
+
+/// Width of a `│` with its padding.
+fn sep_width(painter: &Painter) -> f32 {
+    text_width(painter, "│") + 2.0 * LAYOUT_STATUS_PAD
+}
+
 /// Text in the status font, vertically centred in the row.
 fn text(ui: &mut egui::Ui, s: &str, color: Color32) {
     let galley = ui
@@ -159,20 +355,22 @@ fn part(ui: &mut egui::Ui, p: &Part) {
         Part::Badge(kind) => {
             badge(ui, *kind);
         }
-        Part::Sep => {
-            ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
-            text(ui, "│", COLOR_G3);
-            ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
-        }
         Part::Text(s, c) => text(ui, s, *c),
         Part::Icon(icon, c) => {
             let galley = ui
                 .painter()
-                .layout_no_wrap(icon.to_string(), fonts::icon(13.0), *c);
-            let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                .layout_no_wrap(icon.to_string(), fonts::icon(ICON_W), *c);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ICON_W, galley.size().y), Sense::hover());
             ui.painter().galley(rect.min, galley, *c);
         }
     }
+}
+
+fn sep(ui: &mut egui::Ui) {
+    ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
+    text(ui, "│", COLOR_G3);
+    ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
 }
 
 /// Draw the status line into `rect`.
@@ -182,6 +380,26 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
     hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
     let inner = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 1.0), rect.max);
 
+    // The left part's must-haves: the session plate and the location.
+    let session = BadgeKind::Session("[22nd]");
+    let mut left_min = badge_width(&painter, &session) + LAYOUT_STATUS_PAD;
+    if let Some(loc) = &m.location {
+        left_min += text_width(&painter, loc) + LAYOUT_STATUS_PAD;
+    }
+    let available = (inner.width() - left_min - 2.0 * LAYOUT_STATUS_PAD).max(0.0);
+    let segs = segments(m);
+    let widths: Vec<f32> = segs.iter().map(|s| segment_width(&painter, s)).collect();
+    let prios: Vec<u8> = segs.iter().map(|s| s.priority).collect();
+    let starts: Vec<bool> = segs.iter().map(|s| s.sep_before).collect();
+    let keep = keep_by_priority(
+        &widths,
+        &prios,
+        &starts,
+        BADGE_SPACING,
+        sep_width(&painter),
+        available,
+    );
+
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(inner.shrink2(egui::vec2(LAYOUT_STATUS_PAD, 0.0)))
@@ -189,8 +407,18 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
             .id_salt("22nd-status-right"),
     );
     right.spacing_mut().item_spacing.x = BADGE_SPACING;
-    for p in right_parts(m).iter().rev() {
-        part(&mut right, p);
+    let kept: Vec<&Segment> = segs
+        .iter()
+        .zip(&keep)
+        .filter_map(|(s, k)| k.then_some(s))
+        .collect();
+    for (i, s) in kept.iter().enumerate().rev() {
+        for p in s.parts.iter().rev() {
+            part(&mut right, p);
+        }
+        if s.sep_before && i > 0 {
+            sep(&mut right);
+        }
     }
     let right_min = right.min_rect().min.x;
 
@@ -209,12 +437,15 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
     );
     left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     left.spacing_mut().item_spacing.x = LAYOUT_STATUS_PAD;
-    badge(&mut left, BadgeKind::Session("[22nd]"));
+    badge(&mut left, session);
     if let Some(loc) = &m.location {
-        badge(&mut left, BadgeKind::Branch(loc));
+        text(&mut left, loc, FG);
     }
     if !m.tabs.is_empty() {
-        text(&mut left, &m.tabs.join("  "), FAINT);
+        let list = m.tabs.join("  ");
+        if text_width(&painter, &list) <= left.available_width() {
+            text(&mut left, &list, FAINT);
+        }
     }
 }
 
@@ -222,14 +453,24 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
 mod tests {
     use super::*;
 
-    fn flat(parts: &[Part]) -> String {
-        parts
-            .iter()
-            .map(|p| match p {
-                Part::Badge(k) => format!("[{}]", twenty2nd_ui::badge::badge_text(k)),
-                Part::Sep => "│".to_owned(),
-                Part::Text(s, _) => s.to_string(),
-                Part::Icon(..) => "!".to_owned(),
+    fn flat(segs: &[Segment]) -> String {
+        segs.iter()
+            .map(|s| {
+                let body = s
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        Part::Badge(k) => format!("[{}]", twenty2nd_ui::badge::badge_text(k)),
+                        Part::Text(s, _) => s.to_string(),
+                        Part::Icon(..) => "!".to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if s.sep_before {
+                    format!("│ {body}")
+                } else {
+                    body
+                }
             })
             .collect::<Vec<_>>()
             .join(" ")
@@ -239,6 +480,7 @@ mod tests {
         StatusModel {
             location: Some("api-server:feat/rate-limit".into()),
             tabs: vec!["1:claude*".into(), "2:cargo".into(), "3:zsh".into()],
+            focus: Focus::default(),
             running: 3,
             waiting: 3,
             idle: 6,
@@ -248,18 +490,41 @@ mod tests {
         }
     }
 
+    fn focused() -> Focus {
+        Focus {
+            agent: Some("claude"),
+            state: Some(AgentState::Run),
+            account: Some(Some("work".into())),
+            branch: Some("feat/rate-limit".into()),
+            diff: Some(diff_text(48, 0, 3)),
+            pid: Some(48213),
+            uptime: Some(uptime(1000, 1761)),
+        }
+    }
+
     #[test]
     fn status_right_text_mockup() {
         let m = mockup();
-        let parts = right_parts(&m);
-        assert_eq!(flat(&parts), "[3] [3] [6] │ pty 14 │ 09:44");
+        assert_eq!(flat(&segments(&m)), "│ [3] [3] [6] │ pty 14 │ 09:44");
+    }
+
+    #[test]
+    fn focused_pane_facts_come_first() {
+        let mut m = mockup();
+        m.focus = focused();
         assert_eq!(
-            parts[..3],
-            [
-                Part::Badge(BadgeKind::AgentCount(AgentState::Run, 3)),
-                Part::Badge(BadgeKind::AgentCount(AgentState::Wait, 3)),
-                Part::Badge(BadgeKind::AgentCount(AgentState::Idle, 6)),
-            ]
+            flat(&segments(&m)),
+            "[claude] [RUN] [work] [feat/rate-limit] +48 −0 · 3 files pid 48213 00:12:41 \
+             │ [3] [3] [6] │ pty 14 │ 09:44"
+        );
+        // System login, no Detail yet: no pid / uptime.
+        m.focus.account = Some(None);
+        m.focus.pid = None;
+        m.focus.uptime = None;
+        assert_eq!(
+            flat(&segments(&m)),
+            "[claude] [RUN] [SYSTEM] [feat/rate-limit] +48 −0 · 3 files │ [3] [3] [6] │ pty 14 \
+             │ 09:44"
         );
     }
 
@@ -272,34 +537,128 @@ mod tests {
             Notice::Warning("daemon unavailable".into()),
         ];
         assert_eq!(
-            flat(&right_parts(&m)),
-            "[3] [3] [6] │ [reconnecting…] │ [DAEMON LOST] socket closed │ ! daemon unavailable \
-             │ pty 14 │ 09:44"
+            flat(&segments(&m)),
+            "│ [3] [3] [6] │ [reconnecting…] │ [DAEMON LOST] socket closed │ ! daemon \
+             unavailable │ pty 14 │ 09:44"
         );
     }
 
+    /// Narrow windows drop pid, uptime, account, diff, branch, pty, agent, state, notices,
+    /// counts, clock: in that order.
     #[test]
-    fn clock_text_pads() {
+    fn narrow_drops_lowest_priority_first() {
+        let mut m = mockup();
+        m.focus = focused();
+        let segs = segments(&m);
+        let widths = vec![10.0; segs.len()];
+        let prios: Vec<u8> = segs.iter().map(|s| s.priority).collect();
+        let starts: Vec<bool> = segs.iter().map(|s| s.sep_before).collect();
+        let kept = |keep: &[bool]| {
+            segs.iter()
+                .zip(keep)
+                .filter(|(_, k)| **k)
+                .map(|(s, _)| s.priority)
+                .collect::<Vec<_>>()
+        };
+        let all = keep_by_priority(&widths, &prios, &starts, 0.0, 0.0, 1000.0);
+        assert!(all.iter().all(|k| *k));
+        let three = keep_by_priority(&widths, &prios, &starts, 0.0, 0.0, 30.0);
+        assert_eq!(kept(&three), [prio::STATE, prio::COUNTS, prio::CLOCK]);
+        let five = keep_by_priority(&widths, &prios, &starts, 0.0, 0.0, 50.0);
+        assert_eq!(
+            kept(&five),
+            [
+                prio::AGENT,
+                prio::STATE,
+                prio::COUNTS,
+                prio::PTY,
+                prio::CLOCK
+            ]
+        );
+        assert!(keep_by_priority(&widths, &prios, &starts, 0.0, 0.0, 0.0)
+            .iter()
+            .all(|k| !*k));
+        // Separators and gaps count.
+        let k = keep_by_priority(&[10.0, 10.0], &[1, 2], &[false, true], 2.0, 5.0, 24.0);
+        assert_eq!(k, [false, true]);
+        let k = keep_by_priority(&[10.0, 10.0], &[1, 2], &[false, true], 2.0, 5.0, 25.0);
+        assert_eq!(k, [true, true]);
+    }
+
+    #[test]
+    fn clock_uptime_and_diff_text() {
         assert_eq!(clock_text(9, 4), "09:04");
         assert_eq!(clock_text(23, 59), "23:59");
         let (h, m, s) = local_time();
         assert!(h < 24 && m < 60 && s < 61);
+        assert_eq!(uptime(0, 0), "00:00:00");
+        assert_eq!(uptime(1000, 1761), "00:12:41");
+        assert_eq!(uptime(0, 3600 * 100 + 1), "100:00:01");
+        assert_eq!(uptime(50, 10), "00:00:00");
+        assert_eq!(diff_text(48, 0, 3), "+48 −0 · 3 files");
+        assert_eq!(diff_text(1, 2, 1), "+1 −2 · 1 file");
     }
 
-    #[test]
-    fn status_line_passes_audit() {
+    fn render(m: &StatusModel, width: f32, ppp: f32) -> egui::FullOutput {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::install_style(&ctx);
-        let mut m = mockup();
-        m.notices = vec![Notice::Reconnecting, Notice::Warning("x".into())];
+        ctx.set_pixels_per_point(ppp);
+        let mut last = None;
         for _ in 0..2 {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let r = Rect::from_min_size(pos2(0.0, 500.0), egui::vec2(1280.0, 24.0));
-                status_line(ui, r, &m);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = Rect::from_min_size(pos2(0.0, 576.0), egui::vec2(width, 24.0));
+                status_line(ui, r, m);
             });
             out.textures_delta.clear();
-            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+            last = Some(out);
         }
+        last.unwrap()
+    }
+
+    fn texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_line_passes_audit_and_never_overlaps() {
+        let mut m = mockup();
+        m.focus = focused();
+        m.notices = vec![Notice::Reconnecting, Notice::Warning("x".into())];
+        for (width, ppp) in [(1440.0, 1.0), (1440.0, 2.0), (800.0, 1.5), (500.0, 1.0)] {
+            let out = render(&m, width, ppp);
+            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+            let t = texts(&out);
+            assert!(t.iter().any(|(s, _)| s == "09:44"), "{width}");
+            assert!(t.iter().all(|(_, r)| r.max.x <= width + 0.5), "{width}");
+            let loc = t
+                .iter()
+                .find(|(s, _)| s.starts_with("api-server:"))
+                .unwrap()
+                .1;
+            assert!(t
+                .iter()
+                .filter(|(s, _)| !s.starts_with("api-server:") && !s.contains("[22nd]"))
+                .all(|(_, r)| r.min.x >= loc.max.x || r.max.x <= loc.min.x));
+        }
+        let wide = texts(&render(&m, 1440.0, 1.0));
+        assert!(wide.iter().any(|(s, _)| s == "48213"));
+        let narrow = texts(&render(&m, 800.0, 1.0));
+        assert!(!narrow.iter().any(|(s, _)| s == "48213"));
     }
 }

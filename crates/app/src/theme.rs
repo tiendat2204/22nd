@@ -5,9 +5,9 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily};
 
 pub use twenty2nd_ui::tokens::{
-    COLOR_BG as BG, COLOR_DIM as DIM, COLOR_FAINT as FAINT, COLOR_FG as FG, COLOR_HATCH as HATCH,
-    COLOR_RULE as HAIRLINE, COLOR_RULE_SOFT as RULE2, COLOR_RUNNING as GREEN,
-    COLOR_SELECTED as SEL, COLOR_SURFACE as SURFACE, COLOR_WAITING as YELLOW,
+    COLOR_BG as BG, COLOR_DIM as DIM, COLOR_FAINT as FAINT, COLOR_FG as FG, COLOR_RULE as HAIRLINE,
+    COLOR_RULE_SOFT as RULE2, COLOR_RUNNING as GREEN, COLOR_SELECTED as SEL,
+    COLOR_SURFACE as SURFACE, COLOR_WAITING as YELLOW,
 };
 
 /// Docked dialog bands and the open account picker sit on this, a step above `BG`

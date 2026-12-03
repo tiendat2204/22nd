@@ -4,25 +4,22 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Painter, Rangef, Rect, Sense};
-use twenty2nd_client::WorktreeStatus;
 use twenty2nd_proto::{AgentState, AgentStatus};
 use twenty2nd_ui::badge::{badge, BadgeKind};
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
 use twenty2nd_ui::tokens::{
-    COLOR_G5, FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_TITLE_TRACKING, LAYOUT_SIDEBAR_WIDTH,
-    LAYOUT_SIDE_COLS_HEIGHT, LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_FOOT_ROW_HEIGHT,
-    LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD, LAYOUT_SIDE_REPO_HEIGHT, LAYOUT_SIDE_ROW_HEIGHT,
-    LAYOUT_SIDE_ROW_INDENT, LAYOUT_SIDE_SELECT_BAR,
+    COLOR_G5, FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_TITLE_TRACKING, LAYOUT_SIDE_COLS_HEIGHT,
+    LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_FOOT_ROW_HEIGHT, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
+    LAYOUT_SIDE_REPO_HEIGHT, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_SIDE_ROW_INDENT,
+    LAYOUT_SIDE_SELECT_BAR,
 };
 
 use crate::controls::{self, Action};
 use crate::draw::{self, mono};
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, ROW_HOVER, RULE2, SEL, SURFACE, YELLOW};
+use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, ROW_HOVER, RULE2, SEL, YELLOW};
 
-/// Sidebar width in points.
-pub const WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
 /// Horizontal padding inside the sidebar.
 pub const PAD: f32 = LAYOUT_SIDE_PAD;
 const INDENT: f32 = LAYOUT_SIDE_ROW_INDENT;
@@ -42,21 +39,6 @@ pub const AGENT_W: f32 = 72.0;
 /// Gap between the branch text and the Δ column.
 const NAME_GAP: f32 = 6.0;
 
-/// Short git status: `~dirty ↑ahead ↓behind`, each part only when non-zero; clean → `""`.
-pub fn status_text(s: &WorktreeStatus) -> String {
-    let mut parts = Vec::new();
-    if s.dirty_files > 0 {
-        parts.push(format!("~{}", s.dirty_files));
-    }
-    if s.ahead > 0 {
-        parts.push(format!("↑{}", s.ahead));
-    }
-    if s.behind > 0 {
-        parts.push(format!("↓{}", s.behind));
-    }
-    parts.join(" ")
-}
-
 /// Worktree-level agent state from its sessions: Waiting beats Running beats NoAgent;
 /// attention when any session wants it.
 pub fn worktree_agent_state<'a>(it: impl Iterator<Item = &'a AgentStatus>) -> (AgentState, bool) {
@@ -71,15 +53,6 @@ pub fn worktree_agent_state<'a>(it: impl Iterator<Item = &'a AgentStatus>) -> (A
         };
     }
     (state, attention)
-}
-
-/// Badge colour: Running → green, Waiting or attention → yellow, nothing for no agent.
-pub fn badge_color(state: AgentState, attention: bool) -> Option<Color32> {
-    match (state, attention) {
-        (AgentState::Waiting, _) | (_, true) => Some(YELLOW),
-        (AgentState::Running, false) => Some(GREEN),
-        (AgentState::NoAgent, false) => None,
-    }
 }
 
 /// One worktree row.
@@ -170,15 +143,6 @@ pub enum SidebarAction {
     AddRepo,
     /// Re-read the repos now (head refresh button).
     Refresh,
-}
-
-/// `RUN` / `WAIT` / `IDLE` and the colour of its word and square.
-pub fn agent_label(state: AgentState, attention: bool) -> (&'static str, Color32, Color32) {
-    match badge_color(state, attention) {
-        Some(c) if c == GREEN => ("RUN", GREEN, GREEN),
-        Some(c) => ("WAIT", c, c),
-        None => ("IDLE", FAINT, SURFACE),
-    }
 }
 
 /// Two-digit, zero-padded count (`03`, `12`, `128`).
@@ -799,28 +763,6 @@ mod tests {
     use super::*;
     use twenty2nd_proto::AgentKind;
 
-    #[test]
-    fn status_text_formats() {
-        assert_eq!(status_text(&WorktreeStatus::default()), "");
-        let s = WorktreeStatus {
-            dirty_files: 3,
-            ahead: 1,
-            behind: 2,
-            ..Default::default()
-        };
-        assert_eq!(status_text(&s), "~3 ↑1 ↓2");
-        let s = WorktreeStatus {
-            dirty_files: 3,
-            ..Default::default()
-        };
-        assert_eq!(status_text(&s), "~3");
-        let s = WorktreeStatus {
-            behind: 4,
-            ..Default::default()
-        };
-        assert_eq!(status_text(&s), "↓4");
-    }
-
     fn st(state: AgentState, attention: bool) -> AgentStatus {
         AgentStatus {
             agent: (state != AgentState::NoAgent).then_some(AgentKind::Claude),
@@ -892,18 +834,6 @@ mod tests {
             }
         );
         assert_eq!(two_digits(3), "03");
-        assert_eq!(agent_label(AgentState::Running, false).0, "RUN");
-        assert_eq!(agent_label(AgentState::NoAgent, true).0, "WAIT");
-        assert_eq!(agent_label(AgentState::NoAgent, false).0, "IDLE");
-    }
-
-    #[test]
-    fn badge_colors() {
-        assert_eq!(badge_color(AgentState::Running, false), Some(GREEN));
-        assert_eq!(badge_color(AgentState::Waiting, false), Some(YELLOW));
-        assert_eq!(badge_color(AgentState::Running, true), Some(YELLOW));
-        assert_eq!(badge_color(AgentState::NoAgent, true), Some(YELLOW));
-        assert_eq!(badge_color(AgentState::NoAgent, false), None);
     }
 
     fn wt_row(label: &str, selected: bool, state: AgentState, dirty: Option<u32>) -> WorktreeRow {
