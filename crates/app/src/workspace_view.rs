@@ -528,11 +528,16 @@ impl WorkspaceView {
         };
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
-        let running: Vec<SessionId> = view
+        let running: Vec<(SessionId, Option<Tool>)> = view
             .infos
             .values()
-            .filter(|i| i.status.agent.is_some())
-            .map(|i| i.id)
+            .filter_map(|i| {
+                let tool = match i.status.agent? {
+                    AgentKind::Claude => Tool::Claude,
+                    AgentKind::Codex => Tool::Codex,
+                };
+                Some((i.id, Some(tool)))
+            })
             .collect();
         view.agent_accounts.adopt(running);
         view

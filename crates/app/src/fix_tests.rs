@@ -335,7 +335,7 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
 #[test]
 fn a_new_daemon_epoch_forgets_every_launch_record() {
     let mut h = Harness::new();
-    h.view.agent_accounts.adopt([5]);
+    h.view.agent_accounts.adopt([(5, None)]);
     h.view
         .agent_accounts
         .expect(6, Tool::Claude, crate::session_accounts::Launched::Account(account("old")));
@@ -453,4 +453,50 @@ fn close_tab_confirm_covers_a_pane_that_was_still_starting() {
             .all(|t| t.leaves().iter().all(|(_, s)| *s != first && *s != leaves[1].1))),
         "the tab is gone"
     );
+}
+
+#[test]
+fn agents_running_at_startup_count_in_the_warnings_before_the_first_poll() {
+    // Two Claude agents and a Codex one were running before this app started.
+    let h = Harness::unstarted(
+        memory_ws(),
+        None,
+        crate::accounts_panel::Startup::default(),
+        |_, backend| {
+            for (id, agent) in [
+                (11, AgentKind::Claude),
+                (12, AgentKind::Claude),
+                (13, AgentKind::Codex),
+            ] {
+                backend.add_session(twenty2nd_proto::SessionInfo {
+                    id,
+                    tag: "/r/app".into(),
+                    title: None,
+                    size: SPAWN_SIZE,
+                    exit: None,
+                    status: twenty2nd_proto::AgentStatus {
+                        agent: Some(agent),
+                        state: AgentState::Running,
+                        attention: false,
+                    },
+                });
+            }
+        },
+    );
+    // No frame has run, so no poll has: the first snapshot alone says which tool each is.
+    let unknown = h.view.agent_accounts.unknown_counts();
+    assert_eq!(unknown.get(&Tool::Claude), Some(&2));
+    assert_eq!(unknown.get(&Tool::Codex), Some(&1));
+    let mut v = crate::accounts_view::AccountsView::new();
+    v.set_agents(
+        h.view.agent_accounts.counts(),
+        h.view.agent_accounts.unknown_counts(),
+    );
+    let work = twenty2nd_accounts::Account {
+        id: account("work"),
+        tool: Tool::Claude,
+        label: "Work".into(),
+        created_unix: 0,
+    };
+    assert_eq!(v.agents_at_risk(&work), 2);
 }

@@ -67,10 +67,12 @@ pub struct AgentAccounts {
 }
 
 impl AgentAccounts {
-    /// Agents that were already running when the view attached: account unknown.
-    pub fn adopt(&mut self, running: impl IntoIterator<Item = SessionId>) {
-        for id in running {
-            self.map.insert(id, Record::new(Launched::Unknown, None));
+    /// Agents that were already running when the view attached, with the tool each showed in
+    /// that first snapshot: the account is unknown, but the tool is not, so warnings count
+    /// them before the first poll.
+    pub fn adopt(&mut self, running: impl IntoIterator<Item = (SessionId, Option<Tool>)>) {
+        for (id, tool) in running {
+            self.map.insert(id, Record::new(Launched::Unknown, tool));
         }
     }
 
@@ -274,7 +276,7 @@ mod tests {
         let mut a = AgentAccounts::default();
         let id: SessionId = 3;
         let t = Instant::now();
-        a.adopt([id]);
+        a.adopt([(id, None)]);
         a.observe([(id, Some(Tool::Claude))], |_| Some(Selection::System), t);
         assert_eq!(a.get(id), Some(&Launched::Unknown));
         // A flicker does not turn it into a recorded launch either.
@@ -301,7 +303,7 @@ mod tests {
         a.observe([(id, Some(Tool::Claude))], |_| Some(Selection::System), t);
         assert_eq!(a.get(id), Some(&Launched::System));
         // An adopted agent that turns into another tool is recorded afresh too.
-        a.adopt([9]);
+        a.adopt([(9, None)]);
         a.observe([(9, Some(Tool::Claude))], pick("a"), t);
         assert_eq!(a.get(9), Some(&Launched::Unknown));
         a.observe([(9, Some(Tool::Codex))], pick("b"), t);
@@ -316,10 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn adopted_agents_count_by_the_tool_of_the_first_snapshot() {
+        let mut a = AgentAccounts::default();
+        a.adopt([(1, Some(Tool::Claude)), (2, Some(Tool::Codex)), (3, None)]);
+        // No poll yet: the tools are already known.
+        let u = a.unknown_counts();
+        assert_eq!(u.get(&Tool::Claude), Some(&1));
+        assert_eq!(u.get(&Tool::Codex), Some(&1));
+        // A later sighting of the same tool keeps the record; another tool replaces it.
+        let t0 = Instant::now();
+        a.observe(
+            [(1, Some(Tool::Claude)), (2, Some(Tool::Claude))],
+            |_| Some(Selection::System),
+            t0,
+        );
+        assert_eq!(a.get(1), Some(&Launched::Unknown));
+        assert_eq!(a.get(2), Some(&Launched::System));
+    }
+
+    #[test]
     fn adopted_agents_count_as_unknown_per_tool() {
         let mut a = AgentAccounts::default();
         let t0 = Instant::now();
-        a.adopt([1, 2, 3]);
+        a.adopt([(1, None), (2, None), (3, None)]);
         // Seen again by the first poll after the restart: tool known, account not.
         a.observe(
             [

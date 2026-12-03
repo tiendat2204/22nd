@@ -312,7 +312,7 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     assert_eq!(badge, Some(Some("Work".to_owned())), "still the launch account");
     assert_eq!(quota_account, Some(AccountRef::Account(account("work"))));
     // An agent adopted from before this run: unknown, and no quota for it.
-    h.view.agent_accounts.adopt([7]);
+    h.view.agent_accounts.adopt([(7, None)]);
     assert_eq!(h.view.agent_accounts.get(7), Some(&Launched::Unknown));
     let (badge, quota_account) = h.view.launched_account(Tool::Claude, 7);
     assert_eq!(badge, Some(Some("—".to_owned())));
