@@ -44,14 +44,24 @@ fn wait_until(what: &str, within: Duration, mut pred: impl FnMut() -> bool) {
     }
 }
 
-/// Kills (SIGKILL) a daemon this test started, by pid, on drop.
-struct DaemonPid(u32);
+/// Daemons this test launched, SIGKILLed on drop. Declare it before the clients so they are
+/// dropped first: a client still alive when its daemon dies would reconnect and launch another.
+#[derive(Default)]
+struct DaemonPids(std::sync::Mutex<Vec<u32>>);
 
-impl Drop for DaemonPid {
+impl DaemonPids {
+    fn add(&self, pid: u32) {
+        self.0.lock().unwrap().push(pid);
+    }
+}
+
+impl Drop for DaemonPids {
     fn drop(&mut self) {
-        if pid_alive(self.0) {
-            // SAFETY: plain syscall on a daemon this test launched.
-            unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+        for &pid in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if pid_alive(pid) {
+                // SAFETY: plain syscall on a daemon this test launched.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
         }
     }
 }
@@ -128,8 +138,9 @@ fn start_daemon_in(paths: &Paths) -> Child {
 fn connect_or_launch_starts_daemon() {
     let (_dir, paths) = temp_home();
     assert!(DaemonClient::connect(&paths).is_err(), "no daemon yet");
+    let daemons = DaemonPids::default();
     let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     assert!(pid_alive(client.daemon_pid()));
     assert_ne!(client.daemon_pid(), std::process::id());
     assert!(!client.daemon_build().is_empty());
@@ -143,8 +154,9 @@ fn connect_or_launch_starts_daemon() {
 #[test]
 fn session_survives_client_disconnect() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let first = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(first.daemon_pid());
+    daemons.add(first.daemon_pid());
     let id = first
         .spawn(sh("printf A; sleep 1; printf B; sleep 30"), SIZE)
         .unwrap();
@@ -166,8 +178,9 @@ fn session_survives_client_disconnect() {
 #[test]
 fn client_mirror_matches_daemon_screen() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let a = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(a.daemon_pid());
+    daemons.add(a.daemon_pid());
     let id = a
         .spawn(
             sh("i=1; while [ $i -le 50 ]; do echo line$i; i=$((i+1)); done; sleep 30"),
@@ -195,8 +208,9 @@ fn client_mirror_matches_daemon_screen() {
 #[test]
 fn client_wakeup_fires_on_output() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     let count = Arc::new(AtomicUsize::new(0));
     client.set_wakeup(Arc::new({
         let count = Arc::clone(&count);
@@ -220,8 +234,9 @@ fn client_wakeup_fires_on_output() {
 #[test]
 fn unknown_session_is_an_error() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     assert!(client.attach(4242).is_err());
     assert!(client.kill(4242).is_err());
     assert!(client.screen(4242).is_none());
@@ -231,7 +246,9 @@ fn unknown_session_is_an_error() {
 #[test]
 fn reconnects_to_new_daemon() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let mut old = start_daemon(&paths);
+    daemons.add(old.id());
     let client = DaemonClient::connect(&paths).expect("connect");
     assert_eq!(client.daemon_pid(), old.id());
     old.kill().unwrap();
@@ -243,6 +260,7 @@ fn reconnects_to_new_daemon() {
 
     let mut new = start_daemon(&paths);
     let new_pid = new.id();
+    daemons.add(new_pid);
     wait_until("Connected to the new daemon", TIMEOUT, || {
         client.connection() == ConnectionState::Connected && client.daemon_pid() == new_pid
     });
@@ -260,6 +278,7 @@ fn reconnects_to_new_daemon() {
 #[test]
 fn client_survives_daemon_idle_exit() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     // A daemon that exits after 1 s without clients or sessions.
     let mut first = Command::new(exe())
         .env("TWENTY2ND_HOME", &paths.root)
@@ -269,12 +288,13 @@ fn client_survives_daemon_idle_exit() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daemon");
+    daemons.add(first.id());
     wait_until("socket", TIMEOUT, || paths.socket().exists());
     // Its socket is gone: it is shutting down and may still hold the lock, so a daemon
     // launched now can find the lock taken and exit.
     wait_until("idle shutdown", TIMEOUT, || !paths.socket().exists());
     let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch after idle exit");
-    let _guard = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     assert_ne!(client.daemon_pid(), first.id());
     assert_eq!(first.wait().unwrap().code(), Some(0));
     assert!(client.sessions().is_ok());
@@ -290,15 +310,16 @@ fn client_survives_daemon_idle_exit() {
             && client.daemon_pid() != old
             && client.daemon_pid() != 0
     });
-    let _guard2 = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     assert!(client.sessions().is_ok());
 }
 
 #[test]
 fn client_clamps_sizes_like_the_daemon() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
-    let _guard = DaemonPid(client.daemon_pid());
+    daemons.add(client.daemon_pid());
     let huge = Size {
         cols: 5000,
         rows: 5000,
@@ -324,7 +345,9 @@ fn client_clamps_sizes_like_the_daemon() {
 #[test]
 fn epoch_change_drops_mirrors() {
     let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
     let mut old = start_daemon(&paths);
+    daemons.add(old.id());
     let client = DaemonClient::connect(&paths).expect("connect");
     let id = client.spawn(sh("echo OLD; sleep 30"), SIZE).unwrap();
     client.attach(id).unwrap();
@@ -336,6 +359,7 @@ fn epoch_change_drops_mirrors() {
     // separate home so the client cannot reach it before it is ready.
     let (_dir2, other) = temp_home();
     let mut new = start_daemon_in(&other);
+    daemons.add(new.id());
     let helper = DaemonClient::connect(&other).expect("helper");
     let new_id = helper.spawn(sh("echo NEW; sleep 30"), SIZE).unwrap();
     assert_eq!(new_id, id, "both daemons hand out the same first id");
