@@ -113,6 +113,9 @@ pub struct Frozen {
     pub pid: i32,
     pub state: Vec<u8>,
     pub exit: Option<Exit>,
+    /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
+    /// adopter: the pgid may by then name an unrelated group.
+    pub leader_group_owned: bool,
 }
 
 type Wakeup = Box<dyn Fn() + Send + Sync>;
@@ -597,6 +600,7 @@ impl Session {
             let _ = t.writer.join();
         }
         let exit = self.exited();
+        let leader_group_owned = self.leader_group_owned();
         let title = self.title();
         // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
         // blank screen rather than lose (and kill) the child.
@@ -612,6 +616,7 @@ impl Session {
             pid,
             state,
             exit,
+            leader_group_owned,
         })
     }
 
@@ -645,6 +650,7 @@ impl Session {
             pid,
             state,
             exit,
+            leader_group_owned,
         } = frozen;
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
@@ -671,6 +677,12 @@ impl Session {
                 Reap::NotOurs => {}
             }
         }
+        // Ownership of the leader's group carries over, and is checked again now: an exited
+        // leader (also one reaped just above) keeps it only while its group has members.
+        let still = lock(&session.exit).is_none() || group_exists(pid);
+        session
+            .leader_group_kept
+            .store(leader_group_owned && still, Ordering::Release);
         session.restore_error = restore_error;
         Ok(session)
     }

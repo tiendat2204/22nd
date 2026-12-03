@@ -35,7 +35,8 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
-pub const HANDOFF_VERSION: u32 = 2;
+/// 3: `HandoffMsg::Session` carries `leader_group_owned`.
+pub const HANDOFF_VERSION: u32 = 3;
 
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
@@ -190,6 +191,9 @@ pub enum HandoffMsg {
         info: SessionInfo,
         pid: i32,
         state: Vec<u8>,
+        /// The leader's own process group (pgid = `pid`) is still known to be the session's
+        /// (`Session::leader_group_owned`); once false, it must never be signalled.
+        leader_group_owned: bool,
     },
     End,
     /// New → old: these sessions are now owned by the new daemon. The old daemon exits at
@@ -290,11 +294,17 @@ impl fmt::Debug for HandoffMsg {
                 .field("count", count)
                 .field("epoch", epoch)
                 .finish(),
-            HandoffMsg::Session { info, pid, state } => f
+            HandoffMsg::Session {
+                info,
+                pid,
+                state,
+                leader_group_owned,
+            } => f
                 .debug_struct("Session")
                 .field("info", info)
                 .field("pid", pid)
                 .field("state", &ByteCount(state.len()))
+                .field("leader_group_owned", leader_group_owned)
                 .finish(),
             HandoffMsg::End => f.write_str("End"),
             HandoffMsg::Adopted { ids } => f.debug_struct("Adopted").field("ids", ids).finish(),

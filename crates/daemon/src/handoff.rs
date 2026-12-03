@@ -261,6 +261,7 @@ fn hand_over(
             info: info.clone(),
             pid: f.pid,
             state: f.state.clone(),
+            leader_group_owned: f.leader_group_owned,
         };
         let mut frame = encode_frame(&msg)?;
         if frame.len() - 4 > MAX_FRAME as usize {
@@ -553,7 +554,13 @@ fn receive_sessions(
 ) -> anyhow::Result<()> {
     for _ in 0..count {
         let (msg, fds) = recv(conn, Some(step_timeout())).context("wait for Session")?;
-        let HandoffMsg::Session { info, pid, state } = msg else {
+        let HandoffMsg::Session {
+            info,
+            pid,
+            state,
+            leader_group_owned,
+        } = msg
+        else {
             bail!("expected Session");
         };
         let [master]: [OwnedFd; 1] = fds
@@ -564,6 +571,7 @@ fn receive_sessions(
             pid,
             state,
             exit: info.exit,
+            leader_group_owned,
         })
         .with_context(|| format!("adopt session {}", info.id))?;
         if let Some(e) = session.state_restore_error() {

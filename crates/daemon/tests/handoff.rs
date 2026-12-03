@@ -736,6 +736,7 @@ fn old_daemon_dies_mid_handoff_children_survive() {
         },
         pid: frozen.pid,
         state: frozen.state.clone(),
+        leader_group_owned: frozen.leader_group_owned,
     })
     .unwrap();
     send_with_fds(&conn, &session_frame, &[frozen.master.as_fd()], None).expect("Session");

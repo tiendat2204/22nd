@@ -342,3 +342,43 @@ fn huge_resize_is_capped() {
         "{size:?}"
     );
 }
+
+/// Fix C3: a leader group seen empty before the handoff stays unowned after it, even if by
+/// then its pgid names a live, unrelated group (simulated by swapping in such a group's pid).
+#[test]
+fn adopt_keeps_a_lost_leader_group_unowned() {
+    use std::os::unix::process::CommandExt;
+    let dir = tmp();
+    let s = spawn("exit 0", dir.path());
+    let start = Instant::now();
+    while s.exited().is_none() {
+        assert!(start.elapsed() < TIMEOUT, "leader never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!s.leader_group_owned());
+    let mut frozen = s.freeze().expect("freeze");
+    assert!(!frozen.leader_group_owned);
+
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    frozen.pid = unrelated.id() as i32;
+    let adopted = Session::adopt(frozen).expect("adopt");
+    let owned = adopted.leader_group_owned();
+    drop(adopted);
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    assert!(!owned, "a reused pgid counted as the session's");
+}
+
+/// Fix C3: a running leader's group is still owned after the handoff.
+#[test]
+fn adopt_carries_an_owned_leader_group() {
+    let c = start("echo $$ > F; sleep 5");
+    let frozen = c.session.freeze().expect("freeze");
+    assert!(frozen.leader_group_owned);
+    let s = Session::adopt(frozen).expect("adopt");
+    assert!(s.leader_group_owned());
+}

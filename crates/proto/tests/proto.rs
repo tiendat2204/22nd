@@ -160,6 +160,7 @@ fn handoff_msgs() -> Vec<HandoffMsg> {
             info: info(),
             pid: 123,
             state: vec![9; 1000],
+            leader_group_owned: true,
         },
         HandoffMsg::End,
         HandoffMsg::Adopted { ids: vec![1, 2] },
@@ -347,16 +348,16 @@ fn wire_layout_is_pinned() {
         payload(&HandoffMsg::Refused { reason: "x".into() }),
         vec![4, 1, b'x']
     );
-    assert_eq!(HANDOFF_VERSION, 2);
+    assert_eq!(HANDOFF_VERSION, 3);
     assert_eq!(
         payload(&HandoffMsg::Begin {
-            handoff_version: 2,
+            handoff_version: 3,
             old_pid: 300,
             next_id: 3,
             count: 1,
             epoch: 300,
         }),
-        vec![0, 2, 0xac, 0x02, 3, 1, 0xac, 0x02]
+        vec![0, 3, 0xac, 0x02, 3, 1, 0xac, 0x02]
     );
 }
 
