@@ -332,6 +332,9 @@ enum DialogOutcome {
     CloseConfirmed(Option<usize>),
 }
 
+#[path = "notify_glue.rs"]
+pub mod notify_glue;
+
 pub struct WorkspaceView {
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
@@ -407,6 +410,8 @@ pub struct WorkspaceView {
     changes: Option<DiffView>,
     /// The account each running agent was launched with (the status line shows it).
     agent_accounts: crate::session_accounts::AgentAccounts,
+    /// Notifications and keep-awake (inert until `set_notify`).
+    notify: notify_glue::NotifyGlue,
 }
 
 impl WorkspaceView {
@@ -473,6 +478,7 @@ impl WorkspaceView {
             diff_job: None,
             changes: None,
             agent_accounts: Default::default(),
+            notify: notify_glue::NotifyGlue::inert(),
         };
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
@@ -641,6 +647,7 @@ impl WorkspaceView {
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
         self.poll_details(now);
+        self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
         if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
@@ -1540,6 +1547,7 @@ impl WorkspaceView {
                 state,
                 attention,
                 selected: selected == Some(path),
+                unread: self.notify.has_unread(&tag_of(path)),
                 deletable,
             }
         };
@@ -2018,6 +2026,7 @@ impl WorkspaceView {
             self.want_diff(ui, &sel);
         }
         let mut m = self.status_model(model);
+        m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
         m.quota = self.accounts.status_quota(match m.focus.agent {
             Some("claude") => Some((Tool::Claude, m.focus.account_ref.clone())),
@@ -2035,7 +2044,9 @@ impl WorkspaceView {
             };
             ui.ctx().request_repaint_after(Duration::from_secs(wait));
         }
-        if status_line::status_line(ui, rect, &m) {
+        let (diff_clicked, actions) = status_line::status_line(ui, rect, &m);
+        self.notify_status_actions(&actions);
+        if diff_clicked {
             self.open_changes();
         }
     }
@@ -2902,6 +2913,9 @@ mod tests {
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {
         include!("visual_check.rs");
+    }
+    mod notify_view_tests {
+        include!("notify_glue_tests.rs");
     }
     use twenty2nd_client::MemoryWorkspace;
 

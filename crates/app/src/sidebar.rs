@@ -66,6 +66,8 @@ pub struct WorktreeRow {
     pub state: AgentState,
     pub attention: bool,
     pub selected: bool,
+    /// Unread notifications for this worktree: a dot beside the label.
+    pub unread: bool,
     /// Main worktrees and folders cannot be deleted from the sidebar.
     pub deletable: bool,
 }
@@ -677,6 +679,11 @@ fn worktree_row(
         text_color,
     );
 
+    if wt.unread {
+        let c = pos2(row.min.x + INDENT * 0.5, row.center().y);
+        painter.rect_filled(Rect::from_center_size(c, vec2(5.0, 5.0)), 0.0, YELLOW);
+    }
+
     let agent_right = row.max.x - PAD;
     let delta = Rect::from_min_max(
         pos2(agent_right - AGENT_W - DELTA_W, row.min.y),
@@ -819,6 +826,7 @@ mod tests {
             state,
             attention,
             selected: false,
+            unread: false,
             deletable: true,
         };
         let model = SidebarModel {
@@ -861,6 +869,7 @@ mod tests {
             state,
             attention: false,
             selected,
+            unread: false,
             deletable: true,
         }
     }

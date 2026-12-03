@@ -68,6 +68,7 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
     let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
+    view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
     if let Some(home) = wiring::accounts(paths) {
         let probe = accounts_panel::login_path_probe();
         let mut panel = accounts_panel::AccountsPanel::start(ctx, Arc::clone(&home), probe.clone());
