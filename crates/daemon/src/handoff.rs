@@ -54,7 +54,7 @@ use crate::server::log;
 
 /// How long either side waits for the other's next frame, or to write one.
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Overrides [`STEP_TIMEOUT`] (milliseconds); for tests.
+/// Shortens [`STEP_TIMEOUT`] (milliseconds; never lengthens it); for tests.
 pub const STEP_ENV: &str = "TWENTY2ND_HANDOFF_STEP_MS";
 /// On top of one step, the old daemon gives the new one this long per session, and per MiB of
 /// screen state, to adopt everything and answer `Adopted`.
@@ -63,20 +63,30 @@ const ADOPT_PER_MIB: Duration = Duration::from_secs(1);
 /// After refusing, the old daemon waits this long for the new one to hang up before it kills
 /// it (it may be stopped or deadlocked while holding copies of every PTY master).
 const PEER_GRACE: Duration = Duration::from_secs(30);
-/// Overrides [`PEER_GRACE`] (milliseconds); for tests.
+/// Shortens [`PEER_GRACE`] (milliseconds; never lengthens it); for tests.
 pub const PEER_GRACE_ENV: &str = "TWENTY2ND_HANDOFF_PEER_GRACE_MS";
 
-fn env_ms(name: &str) -> Option<Duration> {
-    let ms = std::env::var(name).ok()?.trim().parse::<u64>().ok()?;
-    Some(Duration::from_millis(ms))
+/// A duration from an override in milliseconds (`value`, e.g. an environment variable) or
+/// `default` when it is unset or unparsable. Overrides exist for tests and may only shorten:
+/// a larger value is clamped to `default`, so the environment cannot make a takeover hang
+/// longer than designed.
+fn overridden(value: Option<&str>, default: Duration) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .map_or(default, |d| d.min(default))
+}
+
+fn env_override(name: &str, default: Duration) -> Duration {
+    overridden(std::env::var(name).ok().as_deref(), default)
 }
 
 fn step_timeout() -> Duration {
-    env_ms(STEP_ENV).unwrap_or(STEP_TIMEOUT)
+    env_override(STEP_ENV, STEP_TIMEOUT)
 }
 
 fn peer_grace() -> Duration {
-    env_ms(PEER_GRACE_ENV).unwrap_or(PEER_GRACE)
+    env_override(PEER_GRACE_ENV, PEER_GRACE)
 }
 
 fn step_deadline() -> Option<Instant> {
@@ -567,5 +577,23 @@ fn receive_sessions(
     match recv(conn, Some(step_timeout())).context("wait for End")?.0 {
         HandoffMsg::End => Ok(()),
         _ => bail!("expected End"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fix M2: the overrides exist for tests and may only shorten a timeout.
+    #[test]
+    fn overrides_only_shorten() {
+        assert_eq!(overridden(None, STEP_TIMEOUT), STEP_TIMEOUT);
+        assert_eq!(overridden(Some("junk"), STEP_TIMEOUT), STEP_TIMEOUT);
+        assert_eq!(
+            overridden(Some("1000"), STEP_TIMEOUT),
+            Duration::from_secs(1)
+        );
+        assert_eq!(overridden(Some("600000"), STEP_TIMEOUT), STEP_TIMEOUT);
+        assert_eq!(overridden(Some("999999999"), PEER_GRACE), PEER_GRACE);
     }
 }
