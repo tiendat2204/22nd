@@ -3574,6 +3574,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-accounts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-term",
+]
+
+[[package]]
 name = "twenty2nd-agent"
 version = "0.1.0"
 dependencies = [
