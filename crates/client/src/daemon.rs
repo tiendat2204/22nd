@@ -202,6 +202,8 @@ struct Shared {
     wakeup: Mutex<Option<Wakeup>>,
     welcome: Mutex<Welcome>,
     closed: AtomicBool,
+    /// Set by `connect_upgrading` when it kept a daemon of another build.
+    upgrade_warning: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -432,6 +434,7 @@ impl DaemonClient {
                 epoch: 0,
             }),
             closed: AtomicBool::new(false),
+            upgrade_warning: Mutex::new(None),
         });
         let reader = shared.resync(stream, welcome)?;
         std::thread::Builder::new()
@@ -484,6 +487,10 @@ impl DaemonClient {
     /// place: launch `daemon_exe --takeover`, which takes over every session without
     /// signalling it, and wait (up to 10 s) until a daemon of the new build answers. Other
     /// clients of the old daemon reconnect on their own and keep their mirrors.
+    ///
+    /// When the upgrade does not happen (another upgrade holds the daemon busy, or it cannot
+    /// be taken over) but the old daemon is still connected, that client is returned after
+    /// the 10 s, with [`upgrade_warning`](Self::upgrade_warning) set, rather than an error.
     pub fn connect_upgrading(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
         let want = build_id(daemon_exe)
             .with_context(|| format!("build id of {}", daemon_exe.display()))?;
@@ -524,6 +531,32 @@ impl DaemonClient {
                     }
                 }
             }
+            if let Some(client) = &current {
+                // A usable daemon is connected. Our takeover may have been refused because
+                // another one is in progress (this client then moves to the new build when it
+                // completes), or the daemon cannot be taken over at all: keep looking until
+                // the deadline, then keep the old daemon rather than fail.
+                if Instant::now() >= deadline {
+                    if client.connection() != ConnectionState::Connected {
+                        return Err(failed("no daemon of the new build answered within 10 s"));
+                    }
+                    let why = if exited.load(Ordering::SeqCst) {
+                        "the new daemon exited"
+                    } else {
+                        "no daemon of the new build answered within 10 s"
+                    };
+                    let warning = format!(
+                        "daemon upgrade failed: {why} (see {}); still using the running daemon (build {})",
+                        paths.daemon_log().display(),
+                        client.daemon_build()
+                    );
+                    eprintln!("22nd: {warning}");
+                    *lock(&client.shared.upgrade_warning) = Some(warning);
+                    return current.ok_or_else(|| failed("no client"));
+                }
+                std::thread::sleep(UPGRADE_POLL);
+                continue;
+            }
             if exited.load(Ordering::SeqCst) {
                 // The takeover daemon gave up (or found nothing to take over and exited).
                 // One last look in case it handed over and a later one answers.
@@ -540,6 +573,12 @@ impl DaemonClient {
             }
             std::thread::sleep(UPGRADE_POLL);
         }
+    }
+
+    /// Why [`connect_upgrading`](Self::connect_upgrading) kept a daemon of another build
+    /// instead of upgrading it; `None` when it did not.
+    pub fn upgrade_warning(&self) -> Option<String> {
+        lock(&self.shared.upgrade_warning).clone()
     }
 
     /// Build id of the daemon we are connected to (changes after a reconnect).

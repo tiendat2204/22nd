@@ -1046,3 +1046,98 @@ fn client_survives_takeover() {
     wait_until("after", TIMEOUT, || mirror_has(&early, id, "after"));
     kill_sessions(&upgrader);
 }
+
+/// Fix I4: two apps upgrading at once. The second takeover is refused ("another takeover is
+/// in progress") or finds the first one done; either way both callers end up connected to
+/// the new build instead of failing while a usable daemon is right there.
+#[test]
+fn concurrent_upgrades_both_succeed() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(first.daemon_pid());
+    let id = first.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    drop(first);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let upgraders: Vec<_> = (0..2)
+        .map(|_| {
+            let paths = paths.clone();
+            let b = b.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                DaemonClient::connect_upgrading(&paths, &b)
+            })
+        })
+        .collect();
+    let clients: Vec<DaemonClient> = upgraders
+        .into_iter()
+        .map(|h| h.join().unwrap().expect("upgrade"))
+        .collect();
+    let want = build_id(&b).unwrap();
+    for c in &clients {
+        pids.0.push(c.daemon_pid());
+        wait_until("client on the new build", Duration::from_secs(10), || {
+            c.connection() == ConnectionState::Connected && c.daemon_build() == want
+        });
+        let ids: Vec<SessionId> = c.sessions().unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![id]);
+    }
+    kill_sessions(&clients[0]);
+}
+
+/// Fix I4, deterministic: while another takeover holds the daemon busy, the upgrade's own
+/// takeover is refused. The caller still gets a working client, on the old build, rather than
+/// an error.
+#[test]
+fn upgrade_refused_as_busy_returns_usable_client() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(first.daemon_pid());
+    let id = first.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    drop(first);
+
+    // Another takeover in progress: it got Begin and holds on.
+    let s = UnixStream::connect(paths.socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let (_, held) = twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("Begin");
+
+    let upgrader = {
+        let paths = paths.clone();
+        std::thread::spawn(move || DaemonClient::connect_upgrading(&paths, &b))
+    };
+    wait_until("the upgrade's takeover to be refused", TIMEOUT, || {
+        home.log().contains("another takeover is in progress")
+    });
+    // The other takeover gives up; the old daemon keeps serving.
+    drop(held);
+    drop(s);
+
+    let client = upgrader
+        .join()
+        .unwrap()
+        .expect("a usable client, not an error");
+    pids.0.push(client.daemon_pid());
+    assert_eq!(client.daemon_build(), build_id(&a).unwrap());
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    let warning = client
+        .upgrade_warning()
+        .expect("the caller learns the upgrade failed");
+    assert!(warning.contains("upgrade failed"), "{warning}");
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    kill_sessions(&client);
+}
