@@ -8,7 +8,7 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
@@ -195,7 +195,7 @@ pub(crate) fn import<T: EventListener>(
     }
     let mode = TermMode::from_bits_truncate(p.mode_bits);
     // The payload must not dictate memory: scrollback limits come from our config.
-    let config = Config::default();
+    let config = crate::term_config();
     p.primary.update_history(config.scrolling_history);
     if let Some(alt) = p.alt.as_mut() {
         alt.update_history(0);
@@ -226,6 +226,7 @@ pub(crate) fn import<T: EventListener>(
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
 
     use super::*;
 
