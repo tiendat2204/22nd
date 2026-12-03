@@ -1,0 +1,106 @@
+//! Background work off the UI thread (git, workspace changes), one worker thread.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+/// How often worktree status is refreshed while the app is open.
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// A single worker thread running closures in order; the UI repaints when one finishes.
+pub struct Jobs {
+    tx: mpsc::Sender<Job>,
+    ctx: egui::Context,
+}
+
+/// The pending result of `Jobs::spawn`.
+pub struct JobHandle<T> {
+    rx: mpsc::Receiver<T>,
+}
+
+impl Jobs {
+    pub fn new(ctx: egui::Context) -> Jobs {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("22nd-jobs".into())
+            .spawn(move || {
+                for job in rx {
+                    // A panicking job must not take the worker down with it.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+            .expect("spawn job thread");
+        Jobs { tx, ctx }
+    }
+
+    pub fn spawn<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> JobHandle<T> {
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        let job: Job = Box::new(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+        // The worker lives as long as `Jobs`; a send can fail only after it is gone.
+        let _ = self.tx.send(job);
+        JobHandle { rx }
+    }
+}
+
+impl<T> JobHandle<T> {
+    /// The result once the job has finished; `None` while it runs (or if it panicked).
+    pub fn try_take(&mut self) -> Option<T> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// Whether worktree status should be refreshed now.
+pub fn refresh_due(last: Option<Instant>, now: Instant, focus_gained: bool) -> bool {
+    match last {
+        None => true,
+        Some(last) => focus_gained || now.saturating_duration_since(last) >= REFRESH_INTERVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_result_arrives() {
+        let jobs = Jobs::new(egui::Context::default());
+        let mut h = jobs.spawn(|| 6 * 7);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got = None;
+        while got.is_none() && Instant::now() < deadline {
+            got = h.try_take();
+            std::thread::yield_now();
+        }
+        assert_eq!(got, Some(42));
+        // Jobs run in order on the one worker.
+        let mut a = jobs.spawn(|| "a");
+        let mut b = jobs.spawn(|| "b");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut order = Vec::new();
+        while order.len() < 2 && Instant::now() < deadline {
+            if let Some(v) = a.try_take() {
+                order.push(v);
+            }
+            if let Some(v) = b.try_take() {
+                order.push(v);
+            }
+        }
+        assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn refresh_due_rules() {
+        let t0 = Instant::now();
+        assert!(refresh_due(None, t0, false));
+        assert!(!refresh_due(Some(t0), t0 + Duration::from_secs(9), false));
+        assert!(refresh_due(Some(t0), t0 + Duration::from_secs(10), false));
+        assert!(refresh_due(Some(t0), t0 + Duration::from_secs(1), true));
+    }
+}

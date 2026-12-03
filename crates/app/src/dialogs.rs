@@ -1,0 +1,439 @@
+//! Add-repo, new-worktree, delete-worktree and close-confirm dialogs: copy, validation and
+//! the destructive flows behind them.
+
+use std::path::{Path, PathBuf};
+
+use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
+use twenty2nd_proto::{AgentStatus, SessionId};
+
+use crate::layout::LayoutFile;
+
+/// `~` and `~/…` expanded against `home`; surrounding whitespace dropped.
+pub fn expand_tilde(input: &str, home: &Path) -> PathBuf {
+    let input = input.trim();
+    if input == "~" {
+        return home.to_owned();
+    }
+    match input.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(input),
+    }
+}
+
+/// Cheap checks before asking git (which has the final say).
+pub fn validate_branch_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("Branch name is empty.");
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("Branch name cannot contain spaces.");
+    }
+    if name.contains("..") {
+        return Err("Branch name cannot contain \"..\".");
+    }
+    if name.starts_with('-') {
+        return Err("Branch name cannot start with \"-\".");
+    }
+    Ok(())
+}
+
+/// Body lines of the delete dialog.
+pub fn delete_message(p: &DeletePreview, open_terminals: usize) -> Vec<String> {
+    let mut lines = vec![format!("Removes {}.", p.path.display())];
+    lines.push(match &p.branch {
+        Some(b) => format!("Branch {b} will be deleted."),
+        None => "Detached HEAD: no branch to delete.".to_owned(),
+    });
+    lines.push(match p.dirty_files {
+        0 => "No uncommitted files.".to_owned(),
+        1 => "1 uncommitted file will be lost.".to_owned(),
+        n => format!("{n} uncommitted files will be lost."),
+    });
+    match p.unpushed_commits {
+        0 => {}
+        1 => lines.push("1 commit only on this branch will be lost.".to_owned()),
+        m => lines.push(format!("{m} commits only on this branch will be lost.")),
+    }
+    if open_terminals > 0 {
+        lines.push(format!("{open_terminals} open terminal(s) will be closed."));
+    }
+    lines
+}
+
+/// Closing a tab or pane needs a confirmation only when an agent runs in it.
+pub fn close_needs_confirm(statuses: &[AgentStatus]) -> bool {
+    statuses.iter().any(|s| s.agent.is_some())
+}
+
+/// Confirmation line for closing panes with agents in them.
+pub fn close_message(agents: usize) -> String {
+    format!("{agents} agent(s) running here will be stopped.")
+}
+
+/// Sessions that belong to worktree `wt`: every pane in its layout entry plus every live
+/// session tagged with it.
+pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
+    let mut ids: Vec<SessionId> = layout
+        .worktrees
+        .get(wt)
+        .map(|w| {
+            w.tabs
+                .iter()
+                .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tag = wt.to_string_lossy();
+    for info in backend.sessions().unwrap_or_default() {
+        if info.tag == tag && !ids.contains(&info.id) {
+            ids.push(info.id);
+        }
+    }
+    ids
+}
+
+/// The UI-thread half of deleting a worktree: kill its sessions, then forget its layout.
+/// Returns the sessions killed. If any kill fails (a session that is already gone does not
+/// count), nothing is forgotten and the error is returned: the delete must not go ahead while
+/// a terminal may still run inside the directory.
+pub fn prepare_delete(
+    backend: &dyn Backend,
+    layout: &mut LayoutFile,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
+    let ids = worktree_sessions(backend, layout, wt);
+    let mut failed = Vec::new();
+    for &id in &ids {
+        if let Err(e) = backend.kill(id) {
+            let msg = format!("{e:#}");
+            if !msg.to_lowercase().contains("no such session") {
+                failed.push(format!("session {id}: {msg}"));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "Could not stop every terminal; nothing was deleted. {}",
+            failed.join("; ")
+        ));
+    }
+    layout.worktrees.remove(wt);
+    if layout.selected.as_deref() == Some(wt) {
+        layout.selected = None;
+    }
+    Ok(ids)
+}
+
+/// Delete worktree `wt` of `repo`: sessions are killed first, then the layout entry is
+/// removed, then git removes the directory and branch. The UI runs the same two halves
+/// (`prepare_delete` on the UI thread, `delete_worktree` on the job thread).
+#[allow(
+    dead_code,
+    reason = "blocking form of the flow the UI runs in two halves"
+)]
+pub fn delete_worktree_flow(
+    backend: &dyn Backend,
+    ws: &dyn Workspace,
+    layout: &mut LayoutFile,
+    repo: &Path,
+    wt: &Path,
+) -> Result<(), WorkspaceError> {
+    prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
+    ws.delete_worktree(repo, wt)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fake_backend::{lock, Call, CallLog, FakeBackend};
+    use crate::layout::WorktreeTabs;
+    use crate::panes::{Dir, Tab};
+    use eframe::egui;
+    use twenty2nd_client::{
+        BranchSource, MemoryWorkspace, Repo, RepoKind, Worktree, WorktreeStatus,
+    };
+    use twenty2nd_proto::{AgentKind, AgentState, SpawnSpec};
+    use twenty2nd_term::{CommandSpec, Size};
+
+    fn preview(branch: Option<&str>, dirty: u32, unpushed: u32) -> DeletePreview {
+        DeletePreview {
+            path: "/c/app-feat-x".into(),
+            branch: branch.map(Into::into),
+            dirty_files: dirty,
+            unpushed_commits: unpushed,
+        }
+    }
+
+    #[test]
+    fn delete_copy_plural() {
+        let lines = delete_message(&preview(Some("feat/x"), 3, 2), 1);
+        assert_eq!(
+            lines,
+            vec![
+                "Removes /c/app-feat-x.",
+                "Branch feat/x will be deleted.",
+                "3 uncommitted files will be lost.",
+                "2 commits only on this branch will be lost.",
+                "1 open terminal(s) will be closed.",
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_copy_zero_and_one() {
+        let lines = delete_message(&preview(Some("b"), 0, 0), 0);
+        assert_eq!(
+            lines,
+            vec![
+                "Removes /c/app-feat-x.",
+                "Branch b will be deleted.",
+                "No uncommitted files.",
+            ]
+        );
+        let lines = delete_message(&preview(Some("b"), 1, 1), 2);
+        assert!(lines.contains(&"1 uncommitted file will be lost.".to_owned()));
+        assert!(lines.contains(&"1 commit only on this branch will be lost.".to_owned()));
+        assert!(lines.contains(&"2 open terminal(s) will be closed.".to_owned()));
+    }
+
+    #[test]
+    fn delete_copy_detached() {
+        let lines = delete_message(&preview(None, 0, 0), 0);
+        assert_eq!(lines[1], "Detached HEAD: no branch to delete.");
+    }
+
+    /// `Workspace` that logs `delete_worktree` into the backend's call log.
+    struct RecordingWorkspace {
+        inner: MemoryWorkspace,
+        log: CallLog,
+    }
+
+    impl Workspace for RecordingWorkspace {
+        fn repos(&self) -> Vec<Repo> {
+            self.inner.repos()
+        }
+        fn add_repo(&self, path: &Path) -> Result<Repo, WorkspaceError> {
+            self.inner.add_repo(path)
+        }
+        fn remove_repo(&self, root: &Path) -> Result<(), WorkspaceError> {
+            self.inner.remove_repo(root)
+        }
+        fn worktrees(&self, repo: &Path) -> Result<Vec<Worktree>, WorkspaceError> {
+            self.inner.worktrees(repo)
+        }
+        fn status(&self, wt: &Path) -> Result<WorktreeStatus, WorkspaceError> {
+            self.inner.status(wt)
+        }
+        fn branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
+            self.inner.branches(repo)
+        }
+        fn create_worktree(
+            &self,
+            repo: &Path,
+            source: &BranchSource,
+        ) -> Result<Worktree, WorkspaceError> {
+            self.inner.create_worktree(repo, source)
+        }
+        fn delete_preview(&self, wt: &Path) -> Result<DeletePreview, WorkspaceError> {
+            self.inner.delete_preview(wt)
+        }
+        fn delete_worktree(&self, repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+            lock(&self.log).push(Call::Other(format!("delete_worktree {}", wt.display())));
+            self.inner.delete_worktree(repo, wt)
+        }
+    }
+
+    fn spec(tag: &str) -> SpawnSpec {
+        SpawnSpec {
+            command: CommandSpec::login_shell(),
+            tag: tag.into(),
+        }
+    }
+
+    #[test]
+    fn delete_aborts_when_kill_fails() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = RecordingWorkspace {
+            inner: MemoryWorkspace::new(vec![(
+                Repo {
+                    name: "app".into(),
+                    root: "/r/app".into(),
+                    kind: RepoKind::Git,
+                },
+                vec![Worktree {
+                    path: "/r/app-x".into(),
+                    branch: Some("x".into()),
+                    head: "0".into(),
+                    is_main: false,
+                    locked: false,
+                    prunable: false,
+                }],
+            )]),
+            log: Arc::clone(&log),
+        };
+        let id = backend
+            .spawn(spec("/r/app-x"), Size { cols: 80, rows: 24 })
+            .unwrap();
+        let mut layout = LayoutFile::default();
+        let tab = Tab::new(layout.alloc_pane(), id);
+        layout.worktrees.insert(
+            "/r/app-x".into(),
+            WorktreeTabs {
+                active: 0,
+                tabs: vec![tab],
+            },
+        );
+        *lock(&backend.fail_kill) = true;
+        let err = delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not permitted"), "{err}");
+        let calls = lock(&log).clone();
+        assert!(calls.contains(&Call::Kill(id)));
+        assert!(!calls.iter().any(|c| matches!(c, Call::Other(_))));
+        assert!(layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_kills_sessions_before_removal() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = RecordingWorkspace {
+            inner: MemoryWorkspace::new(vec![(
+                Repo {
+                    name: "app".into(),
+                    root: "/r/app".into(),
+                    kind: RepoKind::Git,
+                },
+                vec![
+                    Worktree {
+                        path: "/r/app".into(),
+                        branch: Some("main".into()),
+                        head: "0".into(),
+                        is_main: true,
+                        locked: false,
+                        prunable: false,
+                    },
+                    Worktree {
+                        path: "/r/app-x".into(),
+                        branch: Some("x".into()),
+                        head: "0".into(),
+                        is_main: false,
+                        locked: false,
+                        prunable: false,
+                    },
+                ],
+            )]),
+            log: Arc::clone(&log),
+        };
+        let size = Size { cols: 80, rows: 24 };
+        let a = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let b = backend.spawn(spec("/r/app-x"), size).unwrap();
+        // Tagged for the worktree but not in the layout (e.g. adopted later).
+        let c = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let other = backend.spawn(spec("/r/app"), size).unwrap();
+        let mut layout = LayoutFile::default();
+        let mut tab = Tab::new(layout.alloc_pane(), a);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        tab.split(
+            Dir::Right,
+            layout.alloc_pane(),
+            b,
+            area,
+            egui::vec2(10.0, 10.0),
+        );
+        layout.worktrees.insert(
+            "/r/app-x".into(),
+            WorktreeTabs {
+                active: 0,
+                tabs: vec![tab],
+            },
+        );
+        let other_tab = Tab::new(layout.alloc_pane(), other);
+        layout.worktrees.insert(
+            "/r/app".into(),
+            WorktreeTabs {
+                active: 0,
+                tabs: vec![other_tab],
+            },
+        );
+        layout.selected = Some("/r/app-x".into());
+
+        delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+        )
+        .unwrap();
+
+        let calls = lock(&log).clone();
+        let delete_at = calls
+            .iter()
+            .position(|c| matches!(c, Call::Other(s) if s == "delete_worktree /r/app-x"))
+            .expect("delete_worktree called");
+        for id in [a, b, c] {
+            let kill_at = calls
+                .iter()
+                .position(|x| *x == Call::Kill(id))
+                .unwrap_or_else(|| panic!("session {id} not killed"));
+            assert!(kill_at < delete_at, "kill {id} after delete");
+        }
+        assert!(!calls.contains(&Call::Kill(other)));
+        assert!(!layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert!(layout.worktrees.contains_key(Path::new("/r/app")));
+        assert_eq!(layout.selected, None);
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expand_tilde_cases() {
+        let home = Path::new("/Users/me");
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/Users/me"));
+        assert_eq!(
+            expand_tilde("~/code/x", home),
+            PathBuf::from("/Users/me/code/x")
+        );
+        assert_eq!(
+            expand_tilde("  ~/a b  ", home),
+            PathBuf::from("/Users/me/a b")
+        );
+        assert_eq!(expand_tilde("/abs/path", home), PathBuf::from("/abs/path"));
+        assert_eq!(expand_tilde("~other/x", home), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn validate_branch_name_cases() {
+        assert!(validate_branch_name("feat/x").is_ok());
+        assert!(validate_branch_name("fix-1.2").is_ok());
+        assert!(validate_branch_name("").is_err());
+        assert!(validate_branch_name("   ").is_err());
+        assert!(validate_branch_name("a b").is_err());
+        assert!(validate_branch_name("a\tb").is_err());
+        assert!(validate_branch_name("a..b").is_err());
+        assert!(validate_branch_name("-x").is_err());
+    }
+
+    #[test]
+    fn close_needs_confirm_only_with_agent() {
+        assert!(!close_needs_confirm(&[]));
+        assert!(!close_needs_confirm(&[AgentStatus::default()]));
+        let claude = AgentStatus {
+            agent: Some(AgentKind::Claude),
+            state: AgentState::Waiting,
+            attention: false,
+        };
+        assert!(close_needs_confirm(&[AgentStatus::default(), claude]));
+        assert_eq!(close_message(2), "2 agent(s) running here will be stopped.");
+    }
+}
