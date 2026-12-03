@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use twenty2nd_client::workspace::{
-    BranchSource, DeleteExpect, DeletePreview, WorkspaceError, Worktree,
+    BranchSource, DeleteExpect, DeletePreview, NestedRepo, WorkspaceError, Worktree,
 };
 
 use crate::cmd;
-use crate::status::status;
+use crate::status::{losses, status};
+
+/// How many ignored paths the delete dialog names.
+const IGNORED_EXAMPLES: usize = 3;
 
 pub fn list(repo: &Path) -> Result<Vec<Worktree>, WorkspaceError> {
     let out = cmd::run(repo, &["worktree", "list", "--porcelain", "-z"])?;
@@ -118,7 +121,7 @@ pub fn branches(repo: &Path) -> Result<Vec<String>, WorkspaceError> {
 }
 
 fn local_exists(repo: &Path, name: &str) -> bool {
-    cmd::git(
+    cmd::run(
         repo,
         &[
             "show-ref",
@@ -127,9 +130,7 @@ fn local_exists(repo: &Path, name: &str) -> bool {
             &format!("refs/heads/{name}"),
         ],
     )
-    .status()
-    .map(|s| s.success())
-    .unwrap_or(false)
+    .is_ok()
 }
 
 fn remote_ref(repo: &Path, name: &str) -> Result<Option<String>, WorkspaceError> {
@@ -206,7 +207,8 @@ fn count(wt: &Path, rest: &[&str]) -> Result<u32, WorkspaceError> {
 /// such a worktree cannot be deleted (its branch would be deleted under the other one), and
 /// the preview says so before the app stops any of its terminals.
 pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
-    let st = status(wt)?;
+    let found = losses(wt)?;
+    let st = found.status;
     if let Some(b) = &st.branch {
         let me = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
         checked_out_elsewhere(&list(wt)?, b, &me)?;
@@ -222,12 +224,44 @@ pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
         }
     };
     let head = cmd::run(wt, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let nested_repos = found
+        .nested
+        .iter()
+        .map(|dir| nested_repo(wt, dir))
+        .collect::<Result<_, _>>()?;
     Ok(DeletePreview {
         path: wt.to_owned(),
         branch: st.branch,
         dirty_files: st.dirty_files,
         unpushed_commits,
         head,
+        ignored_files: count_u32(found.ignored.iter().filter(|p| !p.ends_with('/'))),
+        ignored_folders: count_u32(found.ignored.iter().filter(|p| p.ends_with('/'))),
+        ignored_examples: found.ignored.into_iter().take(IGNORED_EXAMPLES).collect(),
+        nested_repos,
+    })
+}
+
+fn count_u32<T>(it: impl Iterator<Item = T>) -> u32 {
+    u32::try_from(it.count()).unwrap_or(u32::MAX)
+}
+
+/// The work of its own a repo nested at `wt/dir` would lose: uncommitted files, and commits
+/// of its `HEAD` no remote-tracking branch has (all of them when it has no remote). A repo
+/// without commits yet has none.
+fn nested_repo(wt: &Path, dir: &str) -> Result<NestedRepo, WorkspaceError> {
+    let path = wt.join(dir);
+    let dirty_files = status(&path)?.dirty_files;
+    let has_head = cmd::run(&path, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let unpushed_commits = if has_head {
+        count(&path, &["HEAD", "--not", "--remotes"])?
+    } else {
+        0
+    };
+    Ok(NestedRepo {
+        path: PathBuf::from(dir),
+        dirty_files,
+        unpushed_commits,
     })
 }
 

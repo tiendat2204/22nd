@@ -292,3 +292,50 @@ fn preview_refuses_branch_checked_out_in_another_worktree() {
         Some("x")
     );
 }
+
+/// Final review I1: removal deletes everything in the worktree, so the preview must also
+/// count ignored files (`.env`, build output) and nested repos with work of their own.
+#[test]
+fn delete_preview_counts_ignored_files_and_nested_repos() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    commit_file(&repo, ".gitignore", ".env\ntarget/\n");
+    let w = child(&repo, "x");
+    fs::write(w.join(".env"), "SECRET=1").unwrap();
+    fs::create_dir_all(w.join("target/debug")).unwrap();
+    fs::write(w.join("target/debug/a"), "a").unwrap();
+    fs::write(w.join("target/debug/b"), "b").unwrap();
+    // A nested repo (an agent's scratch clone) with an uncommitted file and a local commit.
+    let nested = w.join("scratch");
+    init_repo(&nested);
+    fs::write(nested.join("wip.txt"), "w").unwrap();
+    // A clean nested repo inside an untracked directory.
+    init_repo(&w.join("vendor/clean"));
+    fs::write(w.join("new.txt"), "n").unwrap();
+
+    let p = worktree::delete_preview(&w).unwrap();
+    // `new.txt` only: nested repos are reported on their own, not as one untracked file.
+    assert_eq!(p.dirty_files, 1);
+    // `.env` is a file; `target/` is one folder (its contents are not walked).
+    assert_eq!((p.ignored_files, p.ignored_folders), (1, 1));
+    assert!(p.ignored_examples.contains(&".env".to_owned()));
+    let nested: Vec<_> = p
+        .nested_repos
+        .iter()
+        .map(|n| {
+            (
+                n.path.to_string_lossy().into_owned(),
+                n.dirty_files,
+                n.unpushed_commits,
+            )
+        })
+        .collect();
+    assert_eq!(
+        nested,
+        vec![
+            ("scratch".to_owned(), 1, 1),
+            ("vendor/clean".to_owned(), 0, 1)
+        ]
+    );
+}

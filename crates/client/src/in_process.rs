@@ -47,6 +47,9 @@ impl Entry {
     }
 }
 
+/// How long a killed session gets between SIGHUP and SIGKILL (as in the daemon).
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
 /// How often the ticker polls agent status (a status can change without output, e.g.
 /// running → waiting once the agent goes quiet).
 const TICK: Duration = Duration::from_millis(250);
@@ -227,26 +230,20 @@ impl Backend for InProcessBackend {
         Ok(())
     }
 
+    /// Same semantics as the daemon's kill: SIGHUP the session's process groups, wait
+    /// [`KILL_GRACE`], SIGKILL what is left, and return `Ok` only once the leader and every
+    /// group are confirmed gone. Blocks for up to about 3 s. The session stays listed (and a
+    /// concurrent kill waits the same way) until then; one that cannot be confirmed gone stays
+    /// listed and the kill is `Err`.
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        let e = self
-            .inner()
-            .sessions
-            .remove(&id)
-            .ok_or_else(|| anyhow!("no such session: {id}"))?;
-        if e.session.exited().is_none() {
-            // The child leads its own process group (setsid on the PTY); hang up the group and
-            // the foreground job so the whole tree goes, not just the shell.
-            let pid = e.session.pid();
-            let fg = e.session.foreground_pgid();
-            for pgid in [pid, fg].into_iter().flatten() {
-                if pgid > 1 {
-                    // SAFETY: plain syscall; a negative pid addresses a process group.
-                    unsafe { libc::kill(-pgid, libc::SIGHUP) };
-                }
-            }
+        let e = self.entry(id)?;
+        let gone = twenty2nd_term::kill::terminate(&e.session, KILL_GRACE);
+        if !gone {
+            anyhow::bail!("session {id}: its processes were still running after SIGKILL");
         }
-        // Dropping the last reference reaps the child (Session::drop kills and waits off-thread).
-        drop(e);
+        let removed = self.inner().sessions.remove(&id);
+        // Dropping the last reference reaps the child.
+        drop((e, removed));
         Ok(())
     }
 
@@ -291,6 +288,41 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    fn group_exists(pgid: i32) -> bool {
+        // SAFETY: signal 0 only checks existence.
+        unsafe { libc::kill(-pgid, 0) == 0 }
+    }
+
+    /// Final review I3: `kill` returns `Ok` only once the session's whole process tree is
+    /// gone, also when it ignores SIGHUP and left a background job behind; the delete flow
+    /// relies on that before removing the worktree.
+    #[test]
+    fn kill_returns_once_the_process_tree_is_gone() {
+        let b = InProcessBackend::new();
+        let mut spec = sleeper();
+        // Ignoring SIGHUP is inherited by the background job, which stays in the group.
+        spec.command.args[1] = "trap '' HUP; sleep 30 & echo up; wait".into();
+        let id = b.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+        let start = Instant::now();
+        while !b
+            .screen(id)
+            .is_some_and(|s| s.cells.iter().any(|c| c.ch == 'u'))
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "shell never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pgid = b.get(id).unwrap().session.pid().unwrap();
+        b.kill(id).unwrap();
+        assert!(
+            !group_exists(pgid),
+            "kill returned Ok while the process group lived"
+        );
+        assert!(b.kill(id).is_err(), "a killed session is forgotten");
     }
 
     #[test]

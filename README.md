@@ -29,7 +29,9 @@ Rebuilding and reopening the app upgrades a running daemon in place: the new dae
 Options:
 
 - `22nd --in-process` keeps terminals inside the app (they close with it). Useful for debugging.
+- If the daemon cannot be reached, the app never falls back on its own: it shows an error band with Retry and "Run without daemon (terminals close when the app quits)". In that mode (and with `--in-process`), Cmd+Q and closing the window ask first while terminals are open. A daemon that is running but refuses this app (another version that could not be upgraded) only gets Retry.
 - `TWENTY2ND_HOME=/tmp/some-dir` uses another data root instead of `~/Library/Application Support/22nd/` (repos, layout, accounts, daemon socket and log). Keep it short: the socket path must fit in 104 bytes.
+- Scrollback: 5000 lines per terminal by default (`SCROLLBACK_LINES` in `crates/term/src/lib.rs`). `TWENTY2ND_SCROLLBACK_LINES=N` in the environment the daemon starts with overrides it (0 to 100000); a running daemon keeps its value until it is restarted or upgraded.
 
 ## Measuring
 

@@ -275,3 +275,19 @@ fn cursor_position_reply() {
     );
     wait_for(&s, |scr| row_text(scr, 1).starts_with("[E[1;1R]"), TIMEOUT);
 }
+
+/// Owner decision after the M1-M3 review: 5000 lines of scrollback per terminal (was
+/// alacritty's 10000), set in one place (`twenty2nd_term::SCROLLBACK_LINES`).
+#[test]
+fn scrollback_keeps_five_thousand_lines() {
+    assert_eq!(twenty2nd_term::SCROLLBACK_LINES, 5000);
+    let s = spawn("i=0; while [ $i -lt 7000 ]; do echo $i; i=$((i+1)); done; echo done");
+    wait_for(
+        &s,
+        |scr| screen_text(scr).contains("done"),
+        Duration::from_secs(10),
+    );
+    s.scroll(100_000);
+    let scr = s.screen();
+    assert_eq!(scr.display_offset, 5000, "history kept");
+}

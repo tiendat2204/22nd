@@ -53,6 +53,24 @@ pub fn log(args: fmt::Arguments<'_>) {
     );
 }
 
+/// Run `f`; a panic in it is logged (with `what`) instead of unwinding further. For the
+/// daemon's long-lived loops: a panic that ended the daemon would close every PTY master and
+/// hang up every agent, so a bug in probe or registry code costs one tick, not the sessions.
+pub fn survive<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic".to_owned());
+            log(format_args!("{what} panicked, continuing: {msg}"));
+            None
+        }
+    }
+}
+
 fn lock_mutex<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -216,7 +234,7 @@ fn serve(
     let mut idle_since: Option<Instant> = None;
     loop {
         std::thread::sleep(TICK);
-        registry.tick();
+        survive("tick", || registry.tick());
         let idle = clients.load(Ordering::SeqCst) == 0 && registry.is_empty();
         if !idle {
             idle_since = None;
@@ -289,34 +307,38 @@ fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
 
 fn accept_loop(listener: UnixListener, daemon: Arc<Daemon>, clients: Arc<AtomicUsize>) {
     for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                log(format_args!("accept: {e}"));
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-        };
-        if !same_user(&stream) {
-            log(format_args!("rejected a peer with another uid"));
-            continue;
+        survive("accept", || accept_one(stream, &daemon, &clients));
+    }
+}
+
+fn accept_one(stream: io::Result<UnixStream>, daemon: &Arc<Daemon>, clients: &Arc<AtomicUsize>) {
+    let stream = match stream {
+        Ok(s) => s,
+        Err(e) => {
+            log(format_args!("accept: {e}"));
+            std::thread::sleep(Duration::from_millis(100));
+            return;
         }
-        let guard = ClientGuard::new(&clients);
-        let daemon = Arc::clone(&daemon);
-        let spawned = std::thread::Builder::new()
-            .name("22nd-conn".into())
-            .spawn(move || {
-                let _guard = guard;
-                conn::serve(
-                    stream,
-                    Arc::clone(&daemon.registry),
-                    &daemon.build,
-                    daemon.epoch,
-                    &|s, version| takeover(&daemon, s, version),
-                );
-            });
-        if let Err(e) = spawned {
-            log(format_args!("spawn connection thread: {e}"));
-        }
+    };
+    if !same_user(&stream) {
+        log(format_args!("rejected a peer with another uid"));
+        return;
+    }
+    let guard = ClientGuard::new(clients);
+    let daemon = Arc::clone(daemon);
+    let spawned = std::thread::Builder::new()
+        .name("22nd-conn".into())
+        .spawn(move || {
+            let _guard = guard;
+            conn::serve(
+                stream,
+                Arc::clone(&daemon.registry),
+                &daemon.build,
+                daemon.epoch,
+                &|s, version| takeover(&daemon, s, version),
+            );
+        });
+    if let Err(e) = spawned {
+        log(format_args!("spawn connection thread: {e}"));
     }
 }

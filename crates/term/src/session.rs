@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
@@ -564,8 +564,12 @@ impl Session {
         drop(pair.slave);
         drop(pair.master);
 
-        let parts =
-            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
+        let parts = Parts::new(|proxy| {
+            Ok((
+                Term::new(crate::term_config(), &Dims::from(size), proxy),
+                None,
+            ))
+        })?;
         Session::start(master, parts, Some(child), pid, None, false)
     }
 
@@ -677,7 +681,12 @@ impl Session {
         } = frozen;
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
-            Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))
+            Parts::new(|proxy| {
+                Ok((
+                    Term::new(crate::term_config(), &Dims::from(size), proxy),
+                    None,
+                ))
+            })
         };
         let mut restore_error = None;
         let parts = if state.is_empty() {
