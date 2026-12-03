@@ -38,6 +38,8 @@ pub struct FakeBackend {
     pub epoch: Mutex<Option<u64>>,
     /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
     pub delay: Mutex<std::time::Duration>,
+    /// Every spawn's full spec, in order.
+    pub specs: Mutex<Vec<SpawnSpec>>,
 }
 
 impl FakeBackend {
@@ -119,6 +121,7 @@ impl Backend for FakeBackend {
             *next
         };
         self.record(Call::Spawn(spec.tag.clone()));
+        lock(&self.specs).push(spec.clone());
         lock(&self.screens).insert(id, blank_screen(size));
         self.add_session(SessionInfo {
             id,

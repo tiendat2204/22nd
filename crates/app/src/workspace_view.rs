@@ -11,8 +11,9 @@ use twenty2nd_client::{
     WorkspaceError, Worktree, WorktreeStatus,
 };
 use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{CommandSpec, Size};
+use twenty2nd_term::Size;
 
+use crate::accounts_panel::AccountsPanel;
 use crate::dialogs;
 use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
@@ -278,6 +279,8 @@ pub struct WorkspaceView {
     /// Shells being started; their panes show a placeholder id.
     pending_spawns: Vec<PendingSpawn>,
     next_placeholder: SessionId,
+    /// Claude/Codex accounts: the shell env every spawn gets, and the picker.
+    accounts: AccountsPanel,
 }
 
 impl WorkspaceView {
@@ -327,6 +330,7 @@ impl WorkspaceView {
             banner: None,
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
+            accounts: AccountsPanel::disabled(),
         };
         view.start_refresh();
         view
@@ -340,6 +344,11 @@ impl WorkspaceView {
 
     pub fn set_banner(&mut self, banner: Option<String>) {
         self.banner = banner;
+    }
+
+    /// Accounts for this run (default: none, shells are plain login shells).
+    pub fn set_accounts(&mut self, accounts: AccountsPanel) {
+        self.accounts = accounts;
     }
 
     /// Learn the current epoch; on a change, every session id the view holds is dead.
@@ -406,6 +415,7 @@ impl WorkspaceView {
         self.check_epoch(&ctx);
         self.poll_spawns();
         self.poll_jobs();
+        self.poll_accounts();
         let focus_gained = ui.input(|i| {
             i.events
                 .iter()
@@ -416,7 +426,8 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
-        if self.snapshot.loaded && !self.started && !self.epoch_pending {
+        // The first shell waits for the account shims (a quick install), so it gets them too.
+        if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
             self.initial_selection();
         }
@@ -499,6 +510,13 @@ impl WorkspaceView {
                 }
                 self.start_refresh();
             }
+        }
+    }
+
+    fn poll_accounts(&mut self) {
+        self.accounts.poll();
+        if let Some(m) = self.accounts.take_messages().pop() {
+            self.message = Some(m);
         }
     }
 
@@ -640,20 +658,29 @@ impl WorkspaceView {
             self.message = Some("waiting for the daemon".to_owned());
             return None;
         }
-        let mut command = CommandSpec::login_shell();
-        command.cwd = Some(wt.to_owned());
-        let spec = SpawnSpec {
-            command,
-            tag: tag_of(wt),
-        };
-        // Spawn is a request/response with the daemon: run it off the UI thread and show a
-        // placeholder pane until the id arrives (`poll_spawns`).
+        let source = self.accounts.source().clone();
+        let cwd = wt.to_owned();
+        let tag = tag_of(wt);
+        Some(self.spawn_session(move |backend| {
+            let spec = SpawnSpec {
+                command: source.spec(&cwd),
+                tag,
+            };
+            backend.spawn(spec, SPAWN_SIZE)
+        }))
+    }
+
+    /// Run `start` (a spawn, maybe followed by writes) on `session_jobs` and return the
+    /// placeholder id its pane shows until the real id arrives (`poll_spawns`). Spawn is a
+    /// request/response with the daemon, so it never runs on the UI thread.
+    fn spawn_session(
+        &mut self,
+        start: impl FnOnce(&dyn Backend) -> anyhow::Result<SessionId> + Send + 'static,
+    ) -> SessionId {
         let placeholder = self.next_placeholder;
         self.next_placeholder -= 1;
         let backend = Arc::clone(&self.backend);
-        let job = self
-            .session_jobs
-            .spawn(move || backend.spawn(spec, SPAWN_SIZE));
+        let job = self.session_jobs.spawn(move || start(&*backend));
         self.pending_spawns.push(PendingSpawn {
             placeholder,
             epoch: self.epoch,
@@ -661,7 +688,7 @@ impl WorkspaceView {
             job,
         });
         self.sessions_gen += 1;
-        Some(placeholder)
+        placeholder
     }
 
     /// Swap placeholders for the ids of shells that have started.
@@ -1490,9 +1517,12 @@ impl WorkspaceView {
             right("│ ".into(), FAINT, &painter);
             right(draw::ellipsize(msg, 60), YELLOW, &painter);
         }
-        if let Some(banner) = &self.banner {
+        for banner in [self.banner.as_deref(), self.accounts.banner()]
+            .into_iter()
+            .flatten()
+        {
             right("│ ".into(), FAINT, &painter);
-            right(banner.clone(), YELLOW, &painter);
+            right(draw::ellipsize(banner, 60), YELLOW, &painter);
         }
     }
 }
@@ -2144,6 +2174,7 @@ mod tests {
     use twenty2nd_client::MemoryWorkspace;
 
     use crate::fake_backend::{lock, Call, FakeBackend};
+    use twenty2nd_accounts::{AccountsHome, SharedDirs};
 
     struct Harness {
         ctx: egui::Context,
@@ -2199,6 +2230,12 @@ mod tests {
         }
 
         fn with_shared(ws: Arc<MemoryWorkspace>) -> Harness {
+            Harness::with_accounts(ws, None)
+        }
+
+        /// `accounts`: a home in a temp root (fake `$HOME`); its login `PATH` is a temp dir
+        /// with no `claude`/`codex` in it, so nothing real ever runs.
+        fn with_accounts(ws: Arc<MemoryWorkspace>, accounts: Option<Arc<AccountsHome>>) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
@@ -2207,6 +2244,13 @@ mod tests {
             let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
+            if let Some(home) = accounts {
+                let empty_bin = dir.path().join("empty-bin");
+                std::fs::create_dir_all(&empty_bin).unwrap();
+                let probe: crate::accounts_panel::PathProbe =
+                    Arc::new(move || Some(empty_bin.clone().into_os_string()));
+                view.set_accounts(AccountsPanel::start(&ctx, home, probe));
+            }
             let mut h = Harness {
                 ctx,
                 backend,
@@ -2765,5 +2809,62 @@ mod tests {
         assert_eq!(dirty, 3);
         let child = &s.repos[0].worktrees[1].worktree.path;
         assert!(s.find(child).is_some());
+    }
+
+    fn temp_accounts() -> (tempfile::TempDir, Arc<AccountsHome>) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = Arc::new(AccountsHome::new(
+            dir.path().join("root"),
+            SharedDirs::from_home(&dir.path().join("home")),
+        ));
+        (dir, home)
+    }
+
+    fn two_worktrees() -> Arc<MemoryWorkspace> {
+        Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+        )]))
+    }
+
+    fn env_of<'a>(spec: &'a SpawnSpec, key: &str) -> Option<&'a str> {
+        spec.command
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn spawned_shells_carry_the_shim_env() {
+        let (dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        // The first shell (opened at start) and a later one.
+        h.view.run(Command::NewTab);
+        h.settle();
+        let specs = lock(&h.backend.specs).clone();
+        assert_eq!(specs.len(), 2);
+        let root = dir.path().join("root");
+        for spec in &specs {
+            assert_eq!(
+                env_of(spec, "ZDOTDIR"),
+                Some(root.join("shell/zsh").to_str().unwrap())
+            );
+            let path = env_of(spec, "PATH").unwrap();
+            assert!(
+                path.starts_with(&format!("{}:", root.join("bin").display())),
+                "{path}"
+            );
+            assert!(spec
+                .command
+                .env_remove
+                .iter()
+                .any(|v| v == "CLAUDE_CONFIG_DIR"));
+        }
     }
 }
