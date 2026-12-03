@@ -11,8 +11,8 @@ Status: **code complete; owner hand-check pending.** Everything below marked PAS
 - **Workspace.** Repo → worktree sidebar with branch, dirty count, ahead/behind and agent state (RUN green, WAIT yellow, IDLE); tabs and splits per worktree; add repo (git or plain folder); create a child worktree from a new or existing branch; delete a worktree.
 - **Safe delete.** One confirmation listing what will be lost (uncommitted files, branch-only commits, open terminals). Then:
   - a fresh preview is compared with the one shown: a different branch or commit, or more files or commits to lose, refreshes the dialog instead of deleting (fewer losses still pass, so it never asks forever);
-  - a branch checked out in another worktree is refused up front, before any terminal stops;
-  - the worktree's terminals are stopped off the UI thread, under the confirmed epoch; a session list that cannot be read, or a kill the daemon refuses or does not acknowledge, aborts the delete;
+  - a branch checked out in another worktree is refused up front, before any terminal stops (git's preview reports it, and the app checks the worktree list too);
+  - the worktree's terminals are stopped off the UI thread, under the confirmed epoch; a session list that cannot be read, or a kill the daemon refuses or does not acknowledge (it acknowledges once the processes are gone), aborts the delete; only the daemon's own "no such session" counts as already stopped;
   - right before git removes it, the preview is checked once more (the stopped terminals may have written files);
   - git itself deletes the branch only at the confirmed commit (compare-and-swap), and refuses a branch checked out elsewhere;
   - the worktree's layout is forgotten only once git succeeded.
@@ -76,7 +76,7 @@ From the ledger, still open:
 - **Daemon housekeeping.** One accept thread leaks per cancelled idle exit; a takeover during the idle re-check can receive an unlinked listener; process-group reuse long after a reap relies on the kernel's `tcgetpgrp` (exact on macOS).
 - **Agent status.** Rule 4 (spinner title = running) is unverified; the tracker drops spinner/BEL output seen before detection; an adopted tracker ignores the restored title.
 - **First start after this build.** A `layout.json` written before the epoch was recorded is treated as another lineage: tabs come back from session tags, but split layout is lost once.
-- **Delete.** If git refuses after the terminals were stopped, the worktree stays selected with no terminals (Cmd+T opens one). The branch-elsewhere check lists worktrees app-side until `DeletePreview` carries the field from the daemon/git hardening round 2; kill acknowledgements that wait for the processes to be gone, and a "busy" list during a takeover, are also round 2 (the app already treats any unconfirmed kill or unreadable list as "not safe to delete").
+- **Delete.** If git refuses after the terminals were stopped, the worktree stays selected with no terminals (Cmd+T opens one). A kill is acknowledged only once the processes are gone (up to 8 s); a pane being closed stays visible meanwhile.
 - **UI.** Agent info panel lacks pid, uptime, tokens and diff; no repo language tag; worktree and repo context menus are right-click only (no keyboard path to delete); a selection that jumps by exactly the whole area above the cursor in one frame is dropped; placeholder ids can be saved in `layout.json` if the app quits while a shell starts (dropped on the next start).
 - **Start time.** The first launch after a build (cold disk cache) took 1.2 s to the first shell; warm launches take about 0.45 s.
 - **Packaging.** The daemon is found next to the app binary; the `.app` bundle path is M4.
