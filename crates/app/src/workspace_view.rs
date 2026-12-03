@@ -2371,6 +2371,7 @@ mod tests {
     fn new_daemon_epoch_drops_old_sessions_and_respawns() {
         let mut h = Harness::new();
         h.cmd(egui::Key::D, false);
+        h.settle();
         assert_eq!(h.tab().leaves().len(), 2);
         let old: Vec<SessionId> = h.tab().leaves().iter().map(|(_, s)| *s).collect();
         // The daemon died and a new one started: its ids start over, and it already runs an
@@ -2631,6 +2632,7 @@ mod tests {
     fn split_then_typing_reaches_only_focused_pane() {
         let mut h = Harness::new();
         h.cmd(egui::Key::D, false);
+        h.settle();
         let tab = h.tab();
         assert_eq!(tab.leaves().len(), 2);
         let focused = tab.focused_session().unwrap();
@@ -2702,6 +2704,7 @@ mod tests {
             h.frame(vec![]);
         }
         assert_eq!(h.view.layout.selected.as_ref(), Some(&wt.path));
+        h.settle();
         assert!(h.backend.calls().contains(&Call::Spawn(tag_of(&wt.path))));
         assert_eq!(h.tab().leaves().len(), 1);
     }
