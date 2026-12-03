@@ -3,6 +3,9 @@
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
+/// After SIGKILL: how long to wait for the leader and the groups to be gone before giving up
+/// on confirming the kill (a process stuck in uninterruptible sleep).
+pub const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
 fn signal_group(pgid: i32, sig: libc::c_int) {
     if pgid > 1 {
@@ -75,19 +78,22 @@ fn confirmed_groups(t: &impl KillTarget) -> Vec<i32> {
 
 /// SIGHUP the session's groups (the leader's own, while it is known to be the session's, and
 /// the PTY's foreground job), poll every 50 ms for up to `grace` until the leader and those
-/// groups are gone, then SIGKILL every group still answering. Blocks for at most about
-/// `grace`.
+/// groups are gone, then SIGKILL every group still answering and wait (up to
+/// [`KILL_CONFIRM`]) until they are gone. `true` once the leader and every signalled group are
+/// confirmed gone; `false` when that could not be confirmed in time. Blocks for at most about
+/// `grace + KILL_CONFIRM`.
 ///
 /// Only groups confirmed at kill time are signalled, and each is followed only while it keeps
 /// answering (a pgid cannot be reused while its group has members): a job that survives the
 /// leader, a foreground agent or a background job ignoring SIGHUP, is still killed, also when
 /// the leader had already exited, but a pid reused by an unrelated group never is.
-pub fn terminate(t: &impl KillTarget, grace: Duration) {
+pub fn terminate(t: &impl KillTarget, grace: Duration) -> bool {
     let mut groups = confirmed_groups(t);
     for &g in &groups {
         signal_group(g, libc::SIGHUP);
     }
     let deadline = Instant::now() + grace;
+    let mut killed = false;
     loop {
         // The leader first: checking it reaps it, so its zombie stops counting for its group.
         let leader = t.leader_alive();
@@ -98,13 +104,18 @@ pub fn terminate(t: &impl KillTarget, grace: Duration) {
             }
         }
         if !leader && groups.is_empty() {
-            return;
+            return true;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if killed && now >= deadline + KILL_CONFIRM {
+            return false;
+        }
+        if now >= deadline {
+            // Every group still answering, also one that turned up since the first SIGKILL.
             for &g in &groups {
                 signal_group(g, libc::SIGKILL);
             }
-            return;
+            killed = true;
         }
         std::thread::sleep(POLL);
     }

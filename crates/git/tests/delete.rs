@@ -228,7 +228,9 @@ fn delete_refuses_branch_checked_out_in_another_worktree() {
     init_repo(&repo);
     let w = child(&repo, "x");
     commit_file(&w, "only-on-x", "1");
-    // A second worktree on the same branch, as `worktree add --force` allows.
+    let p = worktree::delete_preview(&w).unwrap();
+    // After the preview, a second worktree checks out the same branch (as
+    // `worktree add --force` allows): the delete itself re-checks.
     let other = t.path().join("other");
     sh(
         &repo,
@@ -241,7 +243,6 @@ fn delete_refuses_branch_checked_out_in_another_worktree() {
             "x",
         ],
     );
-    let p = worktree::delete_preview(&w).unwrap();
     match worktree::delete(&repo, &w, &p.expect()) {
         Err(WorkspaceError::BranchCheckedOutElsewhere { branch, worktree }) => {
             assert_eq!(branch, "x");
@@ -254,4 +255,40 @@ fn delete_refuses_branch_checked_out_in_another_worktree() {
     assert!(other.exists());
     assert!(sh(&repo, &["branch", "--list", "x"]).contains('x'));
     assert_eq!(worktree::list(&repo).unwrap().len(), 3);
+}
+
+#[test]
+fn preview_refuses_branch_checked_out_in_another_worktree() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    let other = t.path().join("other");
+    sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--force",
+            other.to_str().unwrap(),
+            "x",
+        ],
+    );
+    // Visible in the preview, before the app stops any terminal: from either worktree.
+    for (wt, elsewhere) in [(&w, canon(&other)), (&other, canon(&w))] {
+        match worktree::delete_preview(wt) {
+            Err(WorkspaceError::BranchCheckedOutElsewhere { branch, worktree }) => {
+                assert_eq!(branch, "x");
+                assert_eq!(worktree, elsewhere);
+            }
+            r => panic!("expected BranchCheckedOutElsewhere, got {r:?}"),
+        }
+    }
+    // A detached second worktree is no conflict.
+    sh(&other, &["switch", "-q", "--detach"]);
+    assert_eq!(
+        worktree::delete_preview(&w).unwrap().branch.as_deref(),
+        Some("x")
+    );
 }

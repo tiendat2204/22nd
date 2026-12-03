@@ -155,9 +155,14 @@ pub trait Workspace: Send + Sync {
         repo: &Path,
         source: &BranchSource,
     ) -> Result<Worktree, WorkspaceError>;
+    /// What deleting `worktree` would lose. `Err(BranchCheckedOutElsewhere)` when another
+    /// worktree has its branch checked out: it cannot be deleted, and the caller learns so
+    /// before stopping anything.
     fn delete_preview(&self, worktree: &Path) -> Result<DeletePreview, WorkspaceError>;
     /// Delete `worktree` and its branch, but only while its branch and HEAD still match
     /// `expect` (from `delete_preview`); otherwise `ChangedSinceConfirmed` and nothing changes.
+    /// Also refused (`BranchCheckedOutElsewhere`, nothing changes) when another worktree has
+    /// checked out its branch since the preview.
     fn delete_worktree(
         &self,
         repo: &Path,
@@ -302,6 +307,23 @@ impl MemoryWorkspace {
             w.branch = branch.map(str::to_owned);
             w.head = head.to_owned();
         }
+    }
+}
+
+/// `Err(BranchCheckedOutElsewhere)` when a worktree other than `wt` has its branch checked out.
+fn shared_branch(all: &[Worktree], wt: &Worktree) -> Result<(), WorkspaceError> {
+    let Some(branch) = &wt.branch else {
+        return Ok(());
+    };
+    match all
+        .iter()
+        .find(|w| w.path != wt.path && w.branch.as_ref() == Some(branch))
+    {
+        Some(w) => Err(WorkspaceError::BranchCheckedOutElsewhere {
+            branch: branch.clone(),
+            worktree: w.path.clone(),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -460,6 +482,8 @@ impl Workspace for MemoryWorkspace {
         if repo.kind == RepoKind::Folder {
             return Err(WorkspaceError::FolderRepo(repo.root.clone()));
         }
+        let (_, siblings) = state.repo(&repo.root)?;
+        shared_branch(siblings, wt)?;
         Ok(DeletePreview {
             path: wt.path.clone(),
             branch: wt.branch.clone(),
@@ -490,9 +514,53 @@ impl Workspace for MemoryWorkspace {
         if wts[i].branch != expect.branch || wts[i].head != expect.head {
             return Err(WorkspaceError::ChangedSinceConfirmed(worktree.to_owned()));
         }
+        shared_branch(wts, &wts[i])?;
         wts.remove(i);
         state.status.remove(worktree);
         state.unpushed.remove(worktree);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
+        Worktree {
+            path: PathBuf::from(path),
+            branch: Some(branch.to_owned()),
+            head: "1".to_owned(),
+            is_main,
+            locked: false,
+            prunable: false,
+        }
+    }
+
+    /// Hardening R3: like git, the memory workspace refuses in the preview to delete a
+    /// worktree whose branch another worktree has checked out.
+    #[test]
+    fn preview_refuses_branch_checked_out_elsewhere() {
+        let ws = MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: PathBuf::from("/r/app"),
+                kind: RepoKind::Git,
+            },
+            vec![
+                wt("/r/app", "main", true),
+                wt("/r/app-x", "x", false),
+                wt("/r/app-y", "y", false),
+            ],
+        )]);
+        assert!(ws.delete_preview(Path::new("/r/app-x")).is_ok());
+        ws.checkout(Path::new("/r/app-y"), Some("x"), "1");
+        assert_eq!(
+            ws.delete_preview(Path::new("/r/app-x")),
+            Err(WorkspaceError::BranchCheckedOutElsewhere {
+                branch: "x".into(),
+                worktree: PathBuf::from("/r/app-y"),
+            })
+        );
     }
 }

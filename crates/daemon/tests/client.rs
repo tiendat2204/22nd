@@ -451,3 +451,40 @@ fn stale_epoch_ids_are_refused() {
     let _ = new.kill();
     let _ = new.wait();
 }
+
+/// Hardening R1: a kill is acknowledged only once the process tree is gone. A child ignoring
+/// SIGHUP survives the grace period and is SIGKILLed; `kill` must not return before that.
+#[test]
+fn kill_ack_waits_for_a_hup_ignoring_child() {
+    let (dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    let f = dir.path().join("F");
+    let id = client
+        .spawn(
+            sh(&format!(
+                "trap '' HUP; echo $$ > '{}'; while :; do sleep 0.05; done",
+                f.display()
+            )),
+            SIZE,
+        )
+        .unwrap();
+    wait_until("pid file", TIMEOUT, || {
+        std::fs::read_to_string(&f).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
+    });
+    let pid: u32 = std::fs::read_to_string(&f).unwrap().trim().parse().unwrap();
+    let started = Instant::now();
+    client.kill(id).expect("kill");
+    assert!(
+        !pid_alive(pid),
+        "kill acknowledged after {:?} while the HUP-ignoring child still runs",
+        started.elapsed()
+    );
+    // Its whole group (the `sleep`s) is gone too.
+    // SAFETY: signal 0 to a group only checks existence.
+    assert!(
+        unsafe { libc::kill(-(pid as i32), 0) } != 0,
+        "group survives"
+    );
+}

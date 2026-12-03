@@ -42,6 +42,12 @@ pub const HANDOFF_VERSION: u32 = 3;
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
 
+/// The `DaemonMsg::Error` message for a session the daemon does not have. Clients compare
+/// against it to tell "confirmed absent" from other failures, so it is built only here.
+pub fn no_such_session(id: SessionId) -> String {
+    format!("no such session: {id}")
+}
+
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSpec {
@@ -129,9 +135,10 @@ pub enum ClientMsg {
     Kill {
         session: SessionId,
     },
-    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its process tree
-    /// is being terminated, or `Error { req: Some(req) }` when it was refused (no such
-    /// session, or it is being handed over to a new daemon).
+    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its whole process
+    /// tree is confirmed gone (after the SIGHUP grace and a SIGKILL if needed), or
+    /// `Error { req: Some(req) }` when it was refused (no such session, or it is being handed
+    /// over to a new daemon) or the processes could not be confirmed gone.
     KillReq {
         req: u32,
         session: SessionId,
