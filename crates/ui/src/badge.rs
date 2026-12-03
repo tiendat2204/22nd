@@ -221,22 +221,25 @@ pub fn badge_text(kind: &BadgeKind) -> String {
     }
 }
 
-/// Paint one 18 px badge for `kind` and return its response (`Sense::hover`).
-pub fn badge(ui: &mut Ui, kind: BadgeKind) -> Response {
-    let look = badge_look(&kind);
+type Galleys = (
+    std::sync::Arc<egui::Galley>,
+    Option<std::sync::Arc<egui::Galley>>,
+);
+
+fn badge_galleys(painter: &egui::Painter, kind: &BadgeKind, look: &BadgeLook) -> (Galleys, f32) {
     let font = if look.font.strong {
         fonts::strong(look.font.size)
     } else {
         egui::FontId::monospace(look.font.size)
     };
-    let label = ui.painter().layout_job(tracked(
-        &badge_text(&kind),
+    let label = painter.layout_job(tracked(
+        &badge_text(kind),
         font,
         Color32::PLACEHOLDER,
         look.font.tracking,
     ));
     let icon = look.icon.map(|icon| {
-        ui.painter().layout_no_wrap(
+        painter.layout_no_wrap(
             icon.to_string(),
             fonts::icon(BADGE_ICON),
             Color32::PLACEHOLDER,
@@ -250,6 +253,18 @@ pub fn badge(ui: &mut Ui, kind: BadgeKind) -> Response {
     if look.dot.is_some() {
         width += BADGE_DOT + BADGE_GAP;
     }
+    ((label, icon), width.round())
+}
+
+/// Width [`badge`] allocates for `kind` (for layouts that measure before drawing).
+pub fn badge_width(painter: &egui::Painter, kind: &BadgeKind) -> f32 {
+    badge_galleys(painter, kind, &badge_look(kind)).1
+}
+
+/// Paint one 18 px badge for `kind` and return its response (`Sense::hover`).
+pub fn badge(ui: &mut Ui, kind: BadgeKind) -> Response {
+    let look = badge_look(&kind);
+    let ((label, icon), width) = badge_galleys(ui.painter(), &kind, &look);
     let (rect, response) =
         ui.allocate_exact_size(vec2(width.round(), BADGE_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
