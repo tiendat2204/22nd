@@ -123,11 +123,11 @@ fn close_band_asks_again_when_more_agents_appeared() {
 fn close_band_from_another_epoch_does_nothing() {
     let (mut h, ids) = three_agent_tabs();
     h.view.request_close_tab(Some(1));
-    let Some(Dialog::Close { sessions, tab, agents, .. }) = h.view.dialog.take() else {
+    let Some(Dialog::Close { panes, tab, agents, .. }) = h.view.dialog.take() else {
         panic!("band")
     };
     // Same ids, another lineage.
-    h.view.close_confirmed(sessions, tab, Some(99), agents);
+    h.view.close_confirmed(panes, tab, Some(99), agents);
     h.settle();
     assert!(kills(&h).is_empty());
     assert_eq!(tab_sessions(&h), ids);
@@ -417,4 +417,40 @@ fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
     assert!(!h.backend.calls()[mark..]
         .iter()
         .any(|c| matches!(c, Call::Write(..))));
+}
+
+#[test]
+fn close_tab_confirm_covers_a_pane_that_was_still_starting() {
+    let mut h = Harness::new();
+    let first = h.tab().leaves()[0].1;
+    make_agent(&mut h, first);
+    // A split whose shell takes a while.
+    *lock(&h.backend.delay) = Duration::from_millis(300);
+    h.view.run(Command::SplitRight);
+    h.frame(vec![]);
+    let leaves = h.tab().leaves();
+    assert_eq!(leaves.len(), 2);
+    assert!(is_provisional(leaves[1].1), "the new pane shows `starting…`");
+    h.view.request_close_tab(None);
+    assert!(matches!(
+        h.view.dialog,
+        Some(Dialog::Close { agents: 1, tab: true, .. })
+    ));
+    // The shell appears while the band is open: the pane's session id changes.
+    h.until(|v| v.pending_spawns.is_empty());
+    let leaves = h.tab().leaves();
+    assert!(!is_provisional(leaves[1].1));
+    *lock(&h.backend.delay) = Duration::ZERO;
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.until(|v| v.closing.is_empty());
+    let killed = kills(&h);
+    assert!(killed.contains(&first), "the agent pane");
+    assert!(killed.contains(&leaves[1].1), "and the pane that was starting");
+    let sel = h.view.layout.selected.clone().unwrap();
+    assert!(
+        h.view.layout.worktrees.get(&sel).is_none_or(|w| w
+            .tabs()
+            .all(|t| t.leaves().iter().all(|(_, s)| *s != first && *s != leaves[1].1))),
+        "the tab is gone"
+    );
 }
