@@ -201,8 +201,16 @@ fn count(wt: &Path, rest: &[&str]) -> Result<u32, WorkspaceError> {
 }
 
 /// What deleting `wt` would lose: uncommitted files and commits only on its branch.
+///
+/// `Err(BranchCheckedOutElsewhere)` when another worktree has its branch checked out too:
+/// such a worktree cannot be deleted (its branch would be deleted under the other one), and
+/// the preview says so before the app stops any of its terminals.
 pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
     let st = status(wt)?;
+    if let Some(b) = &st.branch {
+        let me = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
+        checked_out_elsewhere(&list(wt)?, b, &me)?;
+    }
     let unpushed_commits = match &st.branch {
         // Detached: commits reachable only from HEAD are lost on delete.
         None => count(wt, &["HEAD", "--not", "--branches", "--remotes"])?,
