@@ -40,7 +40,13 @@ fn main() {
         eprintln!("usage: 22nd-daemon (no arguments)");
         std::process::exit(2);
     }
-    let paths = Paths::from_env();
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("22nd-daemon: cannot locate the data folder: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = paths.ensure() {
         eprintln!("22nd-daemon: cannot create {}: {e}", paths.root.display());
         std::process::exit(1);
