@@ -140,6 +140,8 @@ pub enum SidebarAction {
         worktree: PathBuf,
     },
     RemoveRepo(PathBuf),
+    /// The Δ count of a worktree was clicked: open its changes.
+    OpenChanges(PathBuf),
     AddRepo,
     /// Re-read the repos now (head refresh button).
     Refresh,
@@ -685,6 +687,7 @@ fn worktree_row(
         pos2(agent_right, row.max.y),
     );
     let mut delete_clicked = false;
+    let mut changes_clicked = false;
     let can_delete = wt.deletable && repo.is_some_and(|r| r.can_branch);
     if can_delete && hovered {
         let p = controls::in_rect(ui, delta, true, |ui| {
@@ -713,6 +716,17 @@ fn worktree_row(
         match controls::dirty_badge(wt.dirty) {
             Some(kind) => {
                 controls::in_rect(ui, delta, true, |ui| badge(ui, kind));
+                if wt.dirty.is_some_and(|d| d > 0) {
+                    let r = ui.interact(
+                        delta.intersect(painter.clip_rect()),
+                        egui::Id::unique(("22nd-sidebar-wt-changes", &wt.path)),
+                        Sense::click(),
+                    );
+                    changes_clicked = r
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Show changes")
+                        .clicked();
+                }
             }
             None => {
                 painter.text(
@@ -738,6 +752,8 @@ fn worktree_row(
             repo: repo.root.clone(),
             worktree: wt.path.clone(),
         });
+    } else if changes_clicked {
+        actions.push(SidebarAction::OpenChanges(wt.path.clone()));
     } else if resp.clicked() {
         actions.push(SidebarAction::Select(wt.path.clone()));
     }

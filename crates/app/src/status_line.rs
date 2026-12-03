@@ -402,8 +402,9 @@ fn sep(ui: &mut egui::Ui) {
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
 }
 
-/// Draw the status line into `rect`.
-pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
+/// Draw the status line into `rect`; true when the diff fact was clicked.
+pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> bool {
+    let mut diff_clicked = false;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
     hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
@@ -460,8 +461,21 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
         .filter_map(|(s, k)| k.then_some(s))
         .collect();
     for (i, s) in kept.iter().enumerate().rev() {
-        for p in s.parts.iter().rev() {
-            part(&mut right, p);
+        let drawn = right.scope(|right| {
+            for p in s.parts.iter().rev() {
+                part(right, p);
+            }
+        });
+        if s.priority == prio::DIFF {
+            let r = right.interact(
+                drawn.response.rect,
+                right.scope_id().with("diff"),
+                Sense::click(),
+            );
+            diff_clicked = r
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show changes")
+                .clicked();
         }
         if s.sep_before && i > 0 {
             sep(&mut right);
@@ -494,6 +508,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
             text(&mut left, &list, FAINT);
         }
     }
+    diff_clicked
 }
 
 #[cfg(test)]

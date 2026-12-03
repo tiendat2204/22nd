@@ -132,6 +132,69 @@ fn accounts_state() -> (tempfile::TempDir, Harness) {
     (dir, h)
 }
 
+/// Fixed changes for the CHANGES view: three files, a diff with adds, deletes and context.
+struct SampleChanges;
+
+impl crate::diff_view::DiffSource for SampleChanges {
+    fn files(&self, _: &Path) -> Result<Vec<twenty2nd_git::diff::ChangedFile>, String> {
+        use twenty2nd_git::diff::{ChangedFile, FileStatus};
+        let f = |path: &str, status, insertions, deletions| ChangedFile {
+            path: path.into(),
+            status,
+            insertions,
+            deletions,
+            binary: false,
+        };
+        Ok(vec![
+            f("crates/app/src/main.rs", FileStatus::Modified, 2, 1),
+            f("docs/new.md", FileStatus::Untracked, 4, 0),
+            f("old.rs", FileStatus::Deleted, 0, 9),
+        ])
+    }
+
+    fn diff(
+        &self,
+        _: &Path,
+        _: &twenty2nd_git::diff::ChangedFile,
+    ) -> Result<crate::diff_view::DiffDoc, String> {
+        use twenty2nd_git::diff::{FileDiff, Hunk, Line, LineKind};
+        let l = |kind, text: &str| Line {
+            kind,
+            text: text.into(),
+        };
+        Ok(crate::diff_view::DiffDoc::from_diff(FileDiff {
+            hunks: vec![Hunk {
+                old_start: 10,
+                new_start: 10,
+                lines: vec![
+                    l(LineKind::Context, "fn main() {"),
+                    l(LineKind::Del, "    old();"),
+                    l(LineKind::Add, "    new();"),
+                    l(LineKind::Add, "    more();"),
+                    l(LineKind::Context, "}"),
+                ],
+            }],
+            ..FileDiff::default()
+        }))
+    }
+}
+
+fn changes_state() -> Harness {
+    let mut h = main_state();
+    h.view.changes = Some(crate::diff_view::DiffView::with_source(
+        h.view.jobs.sibling(),
+        "/r/app-x".into(),
+        "feature/x".into(),
+        Arc::new(SampleChanges),
+    ));
+    h.until(|v| {
+        v.changes
+            .as_ref()
+            .is_some_and(|c| c.is_ready_for_test())
+    });
+    h
+}
+
 fn empty_state() -> Harness {
     Harness::with(MemoryWorkspace::new(Vec::new()))
 }
@@ -140,7 +203,13 @@ fn empty_state() -> Harness {
 fn whole_app_audit_at_scales() {
     let size = egui::vec2(1440.0, 900.0);
     let (_dir, accounts) = accounts_state();
-    let mut states = [main_state(), delete_state(), accounts, empty_state()];
+    let mut states = [
+        main_state(),
+        delete_state(),
+        accounts,
+        empty_state(),
+        changes_state(),
+    ];
     for h in &mut states {
         for ppp in [1.0, 1.5, 2.0] {
             check(&shot(h, size, ppp), ppp);
