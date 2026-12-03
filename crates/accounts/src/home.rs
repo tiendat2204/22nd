@@ -160,6 +160,7 @@ impl AccountsHome {
         if !self.accounts(tool).iter().any(|a| &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
+        validate_account_path(&self.layout, tool, id)?;
         relink(
             tool,
             self.shared.dir(tool),

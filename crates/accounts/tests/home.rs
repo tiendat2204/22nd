@@ -353,3 +353,18 @@ fn mcp_sync_never_writes_through_symlinked_account_dir() {
     assert!(h.sync_all().iter().all(|(_, _, r)| r.is_err()));
     assert!(!other.join(".claude.json").exists());
 }
+
+#[test]
+fn relink_refuses_symlinked_tool_dir() {
+    let e = setup();
+    let h = e.home();
+    let a = h.add(Tool::Claude, "Work", 1).unwrap();
+    let other = symlink_tool_dir_to_copy(&h, &e, Tool::Claude, &a.id);
+    fs::write(other.join("work").join("CLAUDE.md"), "mine").unwrap();
+    let r = h.relink(Tool::Claude, &a.id, "CLAUDE.md", 5);
+    assert!(matches!(r, Err(AccountError::UnsafePath(_))));
+    assert_eq!(
+        fs::read_to_string(other.join("work/CLAUDE.md")).unwrap(),
+        "mine"
+    );
+}

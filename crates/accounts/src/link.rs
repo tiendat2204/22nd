@@ -73,10 +73,16 @@ pub fn is_private(tool: Tool, name: &str) -> bool {
             CODEX_PRIVATE_SUFFIXES,
         ),
     };
-    names.contains(&name)
-        || prefixes.iter().any(|p| name.starts_with(p))
-        || suffixes.iter().any(|s| name.ends_with(s))
-        || name.contains(".tmp")
+    // APFS is case-insensitive by default: `Auth.json` is the private `auth.json`.
+    let lower = name.to_ascii_lowercase();
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        || prefixes
+            .iter()
+            .any(|p| lower.starts_with(&p.to_ascii_lowercase()))
+        || suffixes
+            .iter()
+            .any(|s| lower.ends_with(&s.to_ascii_lowercase()))
+        || lower.contains(".tmp")
 }
 
 /// What one `sync_links` run did. Names are entry names in the account dir.
