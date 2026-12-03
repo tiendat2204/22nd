@@ -133,6 +133,9 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         },
         DaemonMsg::Info { info: info() },
         DaemonMsg::Removed { session: 9 },
+        DaemonMsg::Epoch {
+            epoch: u64::MAX - 7,
+        },
         DaemonMsg::Error {
             req: None,
             message: "protocol mismatch".into(),
@@ -298,6 +301,11 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(
+        payload(&DaemonMsg::Epoch { epoch: 300 }),
+        vec![7, 0xac, 0x02]
+    );
     assert_eq!(
         payload(&ClientMsg::Hello {
             protocol: 1,

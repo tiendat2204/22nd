@@ -29,7 +29,9 @@ use twenty2nd_term::{CommandSpec, Exit, Size};
 use crate::diff::ScreenUpdate;
 
 /// Version of `ClientMsg`/`DaemonMsg`; checked in `Hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: `DaemonMsg::Epoch` follows `Welcome`.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 pub const HANDOFF_VERSION: u32 = 1;
 
@@ -156,6 +158,12 @@ pub enum DaemonMsg {
     Error {
         req: Option<u32>,
         message: String,
+    },
+    /// Sent right after `Welcome`. Random per daemon start and kept across a takeover: session
+    /// ids are only meaningful within one epoch, so a client that reconnects into a different
+    /// epoch drops everything it mirrored.
+    Epoch {
+        epoch: u64,
     },
 }
 

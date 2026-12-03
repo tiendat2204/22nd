@@ -1,0 +1,389 @@
+//! `DaemonClient` against the real `22nd-daemon` binary.
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use twenty2nd_client::daemon::DaemonClient;
+use twenty2nd_client::{Backend, ConnectionState};
+use twenty2nd_proto::paths::Paths;
+use twenty2nd_proto::SpawnSpec;
+use twenty2nd_term::{CommandSpec, Screen, Size};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const SIZE: Size = Size { cols: 80, rows: 24 };
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_22nd-daemon"))
+}
+
+fn temp_home() -> (TempDir, Paths) {
+    let dir = tempfile::Builder::new()
+        .prefix("22nd-c-")
+        .tempdir_in("/tmp")
+        .expect("temp dir");
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    (dir, paths)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks existence.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn wait_until(what: &str, within: Duration, mut pred: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !pred() {
+        assert!(start.elapsed() < within, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Daemons this test launched, SIGKILLed on drop. Declare it before the clients so they are
+/// dropped first: a client still alive when its daemon dies would reconnect and launch another.
+#[derive(Default)]
+struct DaemonPids(std::sync::Mutex<Vec<u32>>);
+
+impl DaemonPids {
+    fn add(&self, pid: u32) {
+        self.0.lock().unwrap().push(pid);
+    }
+}
+
+impl Drop for DaemonPids {
+    fn drop(&mut self) {
+        for &pid in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if pid_alive(pid) {
+                // SAFETY: plain syscall on a daemon this test launched.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+/// Kill every session through `client` so no child outlives the test.
+fn kill_sessions(client: &DaemonClient) {
+    if let Ok(list) = client.sessions() {
+        for s in list {
+            let _ = client.kill(s.id);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn sh(script: &str) -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: "/w".into(),
+    }
+}
+
+fn cat() -> SpawnSpec {
+    SpawnSpec {
+        command: CommandSpec {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        },
+        tag: "/w".into(),
+    }
+}
+
+fn row_text(scr: &Screen, row: usize) -> String {
+    let cols = scr.size.cols as usize;
+    scr.cells[row * cols..(row + 1) * cols]
+        .iter()
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn screen_has(scr: &Screen, needle: &str) -> bool {
+    (0..scr.size.rows as usize).any(|r| row_text(scr, r).contains(needle))
+}
+
+fn start_daemon(paths: &Paths) -> Child {
+    start_daemon_in(paths)
+}
+
+fn start_daemon_in(paths: &Paths) -> Child {
+    let child = Command::new(exe())
+        .env("TWENTY2ND_HOME", &paths.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    wait_until("daemon socket", TIMEOUT, || {
+        std::os::unix::net::UnixStream::connect(paths.socket()).is_ok()
+    });
+    child
+}
+
+#[test]
+fn connect_or_launch_starts_daemon() {
+    let (_dir, paths) = temp_home();
+    assert!(DaemonClient::connect(&paths).is_err(), "no daemon yet");
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    assert!(pid_alive(client.daemon_pid()));
+    assert_ne!(client.daemon_pid(), std::process::id());
+    assert!(!client.daemon_build().is_empty());
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    assert!(client.sessions().unwrap().is_empty());
+    // A second client finds the running daemon instead of launching another.
+    let other = DaemonClient::connect_or_launch(&paths, exe()).expect("connect");
+    assert_eq!(other.daemon_pid(), client.daemon_pid());
+}
+
+#[test]
+fn session_survives_client_disconnect() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let first = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(first.daemon_pid());
+    let id = first
+        .spawn(sh("printf A; sleep 1; printf B; sleep 30"), SIZE)
+        .unwrap();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let second = DaemonClient::connect(&paths).expect("reconnect");
+    let list = second.sessions().unwrap();
+    assert!(list.iter().any(|s| s.id == id), "session listed");
+    second.attach(id).unwrap();
+    wait_until("AB on row 0", TIMEOUT, || {
+        second
+            .screen(id)
+            .is_some_and(|s| row_text(&s, 0).starts_with("AB"))
+    });
+    kill_sessions(&second);
+}
+
+#[test]
+fn client_mirror_matches_daemon_screen() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let a = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(a.daemon_pid());
+    let id = a
+        .spawn(
+            sh("i=1; while [ $i -le 50 ]; do echo line$i; i=$((i+1)); done; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    a.attach(id).unwrap();
+    a.attach(id).unwrap(); // idempotent
+    wait_until("line50", TIMEOUT, || {
+        a.screen(id).is_some_and(|s| screen_has(&s, "line50"))
+    });
+
+    let b = DaemonClient::connect(&paths).expect("second client");
+    b.attach(id).unwrap();
+    wait_until("mirrors equal", TIMEOUT, || {
+        let sb = b.screen(id);
+        sb.is_some() && sb == a.screen(id)
+    });
+    let info = a.info(id).expect("info");
+    assert_eq!(info.tag, "/w");
+    assert_eq!(info.size, SIZE);
+    kill_sessions(&a);
+}
+
+#[test]
+fn client_wakeup_fires_on_output() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    let count = Arc::new(AtomicUsize::new(0));
+    client.set_wakeup(Arc::new({
+        let count = Arc::clone(&count);
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let id = client.spawn(cat(), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("first screen", TIMEOUT, || client.screen(id).is_some());
+    let before = count.load(Ordering::SeqCst);
+    assert!(before > 0, "wakeup fired for the first screen");
+    client.write(id, b"ping\r").unwrap();
+    wait_until("ping mirrored", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| row_text(&s, 1) == "ping")
+    });
+    assert!(count.load(Ordering::SeqCst) > before);
+    kill_sessions(&client);
+}
+
+#[test]
+fn unknown_session_is_an_error() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    assert!(client.attach(4242).is_err());
+    assert!(client.kill(4242).is_err());
+    assert!(client.screen(4242).is_none());
+    assert!(client.info(4242).is_none());
+}
+
+#[test]
+fn reconnects_to_new_daemon() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let mut old = start_daemon(&paths);
+    daemons.add(old.id());
+    let client = DaemonClient::connect(&paths).expect("connect");
+    assert_eq!(client.daemon_pid(), old.id());
+    old.kill().unwrap();
+    old.wait().unwrap();
+    wait_until("Reconnecting", TIMEOUT, || {
+        client.connection() != ConnectionState::Connected
+    });
+    assert_eq!(client.connection(), ConnectionState::Reconnecting);
+
+    let mut new = start_daemon(&paths);
+    let new_pid = new.id();
+    daemons.add(new_pid);
+    wait_until("Connected to the new daemon", TIMEOUT, || {
+        client.connection() == ConnectionState::Connected && client.daemon_pid() == new_pid
+    });
+    assert!(client.sessions().unwrap().is_empty());
+    let id = client.spawn(cat(), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("screen from new daemon", TIMEOUT, || {
+        client.screen(id).is_some()
+    });
+    kill_sessions(&client);
+    let _ = new.kill();
+    let _ = new.wait();
+}
+
+#[test]
+fn client_survives_daemon_idle_exit() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    // A daemon that exits after 1 s without clients or sessions.
+    let mut first = Command::new(exe())
+        .env("TWENTY2ND_HOME", &paths.root)
+        .env("TWENTY2ND_IDLE_EXIT_SECS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    daemons.add(first.id());
+    wait_until("socket", TIMEOUT, || paths.socket().exists());
+    // Its socket is gone: it is shutting down and may still hold the lock, so a daemon
+    // launched now can find the lock taken and exit.
+    wait_until("idle shutdown", TIMEOUT, || !paths.socket().exists());
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch after idle exit");
+    daemons.add(client.daemon_pid());
+    assert_ne!(client.daemon_pid(), first.id());
+    assert_eq!(first.wait().unwrap().code(), Some(0));
+    assert!(client.sessions().is_ok());
+
+    // The daemon vanishes under a connected client (as after an idle exit): the client
+    // launches a new one instead of giving up.
+    let old = client.daemon_pid();
+    // SAFETY: plain syscall on the daemon this client launched.
+    unsafe { libc::kill(old as i32, libc::SIGKILL) };
+    let _ = std::fs::remove_file(paths.socket());
+    wait_until("relaunched daemon", Duration::from_secs(8), || {
+        client.connection() == ConnectionState::Connected
+            && client.daemon_pid() != old
+            && client.daemon_pid() != 0
+    });
+    daemons.add(client.daemon_pid());
+    assert!(client.sessions().is_ok());
+}
+
+#[test]
+fn client_clamps_sizes_like_the_daemon() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    let huge = Size {
+        cols: 5000,
+        rows: 5000,
+    };
+    let max = Size {
+        cols: 1000,
+        rows: 500,
+    };
+    let id = client.spawn(cat(), huge).unwrap();
+    // Known at once (before the daemon's Info arrives) and already clamped.
+    assert_eq!(client.info(id).unwrap().size, max);
+    client.resize(id, Size { cols: 0, rows: 0 }).unwrap();
+    assert_eq!(client.info(id).unwrap().size, Size { cols: 2, rows: 1 });
+    client.attach(id).unwrap();
+    wait_until("clamped mirror", TIMEOUT, || {
+        client
+            .screen(id)
+            .is_some_and(|s| s.size == Size { cols: 2, rows: 1 })
+    });
+    kill_sessions(&client);
+}
+
+#[test]
+fn epoch_change_drops_mirrors() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let mut old = start_daemon(&paths);
+    daemons.add(old.id());
+    let client = DaemonClient::connect(&paths).expect("connect");
+    let id = client.spawn(sh("echo OLD; sleep 30"), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("OLD", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| screen_has(&s, "OLD"))
+    });
+
+    // A new daemon (new epoch) that has its own session with the same id, prepared on a
+    // separate home so the client cannot reach it before it is ready.
+    let (_dir2, other) = temp_home();
+    let mut new = start_daemon_in(&other);
+    daemons.add(new.id());
+    let helper = DaemonClient::connect(&other).expect("helper");
+    let new_id = helper.spawn(sh("echo NEW; sleep 30"), SIZE).unwrap();
+    assert_eq!(new_id, id, "both daemons hand out the same first id");
+
+    old.kill().unwrap();
+    old.wait().unwrap();
+    // Point the client's socket path at the new daemon.
+    std::fs::rename(other.socket(), paths.socket()).expect("move socket");
+    wait_until("Connected to the new daemon", TIMEOUT, || {
+        client.connection() == ConnectionState::Connected && client.daemon_pid() == new.id()
+    });
+    // The session with this id is a different one: it must not stay attached.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        client.screen(id).is_none(),
+        "mirror survived an epoch change"
+    );
+    assert_eq!(
+        client.info(id).map(|i| i.id),
+        Some(id),
+        "infos come from the new list"
+    );
+
+    kill_sessions(&helper);
+    let _ = new.kill();
+    let _ = new.wait();
+}
