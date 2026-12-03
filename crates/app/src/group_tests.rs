@@ -59,7 +59,7 @@ fn two_groups() -> Harness {
     let mut h = Harness::with_shared(memory_ws());
     h.view.select(Path::new("/r/app-x"));
     h.settle();
-    h.cmd(egui::Key::T, false);
+    h.new_tab();
     h.settle();
     h.cmd(egui::Key::Backslash, false);
     h.settle();

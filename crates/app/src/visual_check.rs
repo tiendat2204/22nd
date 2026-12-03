@@ -7,7 +7,7 @@ use twenty2nd_ui::paint::hair_width;
 use twenty2nd_ui::tokens::{COLOR_HATCH, COLOR_RULE, COLOR_RULE_SOFT};
 
 /// Run a few frames of `h` at `size` and `ppp`; return the last output.
-fn shot(h: &mut Harness, size: egui::Vec2, ppp: f32) -> egui::FullOutput {
+pub(super) fn shot(h: &mut Harness, size: egui::Vec2, ppp: f32) -> egui::FullOutput {
     // As `main` does: the app's fonts, then the design system's style (once per harness).
     let styled = egui::Id::unique("22nd-visual-check-styled");
     if !h.ctx.data(|d| d.get_temp::<bool>(styled).unwrap_or(false)) {
@@ -84,7 +84,7 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
     }
 }
 
-fn check(out: &egui::FullOutput, ppp: f32) {
+pub(super) fn check(out: &egui::FullOutput, ppp: f32) {
     twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);

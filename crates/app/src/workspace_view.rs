@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
-use twenty2nd_accounts::{AccountId, AccountsHome, Tool};
+use twenty2nd_accounts::{AccountId, AccountsHome, Selection, Tool};
 use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
@@ -25,6 +25,7 @@ use crate::draw::{self, mono, spans, UI};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
+use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
 use crate::shortcuts::{command_for, Command};
@@ -105,10 +106,16 @@ enum SpawnJob {
     Running(JobHandle<anyhow::Result<Spawned>>),
 }
 
+/// A line to type into a new shell, and the agent and account it starts.
+type Typed = (Vec<u8>, Tool, crate::session_accounts::Launched);
+
 /// A started session, and what to type into it once its shell has printed something.
 pub struct Spawned {
     pub id: SessionId,
     pub type_when_ready: Option<Vec<u8>>,
+    /// An agent this view started on purpose and the account it was started with, so the
+    /// status line shows that account whatever the picker says later.
+    pub launch: Option<(Tool, crate::session_accounts::Launched)>,
 }
 
 /// Input waiting for a new shell's first output (its prompt), so it is neither echoed
@@ -162,6 +169,7 @@ pub fn login_in_new_tab(
     Ok(Spawned {
         id,
         type_when_ready: Some(line.into_bytes()),
+        launch: None,
     })
 }
 
@@ -420,6 +428,9 @@ pub struct WorkspaceView {
     agent_accounts: crate::session_accounts::AgentAccounts,
     /// Notifications and keep-awake (inert until `set_notify`).
     notify: notify_glue::NotifyGlue,
+    /// The quick-open launcher, while open.
+    launcher: Option<Launcher>,
+    ctx: egui::Context,
 }
 
 impl WorkspaceView {
@@ -489,6 +500,8 @@ impl WorkspaceView {
             changes: None,
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
+            launcher: None,
+            ctx: ctx.clone(),
         };
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
@@ -681,8 +694,11 @@ impl WorkspaceView {
             }
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
+            // While the launcher is open the shortcuts are still taken (the field and the
+            // terminals must not see them) but only the launcher's own keys act.
+            let launcher_open = self.launcher.is_some();
             for command in take_commands(ui) {
-                if !self.epoch_pending {
+                if !self.epoch_pending && !launcher_open {
                     self.run(command);
                 }
             }
@@ -714,6 +730,7 @@ impl WorkspaceView {
         chrome::sidebar_marks(ui.painter(), &frame);
         self.dialog_ui(&ctx);
         self.accounts.dialog_ui(&ctx, self.panes_area);
+        self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
     }
 
@@ -1012,6 +1029,12 @@ impl WorkspaceView {
     }
 
     fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
+        self.spawn_shell_typing(wt, None)
+    }
+
+    /// A shell in `wt`; `typed` is a line to type once its prompt shows (an agent command)
+    /// with the agent and account it starts.
+    fn spawn_shell_typing(&mut self, wt: &Path, typed: Option<Typed>) -> Option<SessionId> {
         if self.epoch_pending {
             self.message = Some("waiting for the daemon".to_owned());
             return None;
@@ -1024,9 +1047,18 @@ impl WorkspaceView {
                 command: source.spec(&cwd),
                 tag,
             };
-            Ok(Spawned {
-                id: backend.spawn(spec, SPAWN_SIZE)?,
-                type_when_ready: None,
+            let id = backend.spawn(spec, SPAWN_SIZE)?;
+            Ok(match typed {
+                Some((line, tool, launched)) => Spawned {
+                    id,
+                    type_when_ready: Some(line),
+                    launch: Some((tool, launched)),
+                },
+                None => Spawned {
+                    id,
+                    type_when_ready: None,
+                    launch: None,
+                },
             })
         }))
     }
@@ -1099,6 +1131,7 @@ impl WorkspaceView {
                 Ok(Spawned {
                     id,
                     type_when_ready,
+                    launch,
                 }) if !cancelled && !stale => {
                     let shown = self
                         .layout
@@ -1109,6 +1142,9 @@ impl WorkspaceView {
                     if shown {
                         self.attach(id);
                         self.mark_changed();
+                        if let Some((tool, launched)) = launch {
+                            self.agent_accounts.expect(id, tool, launched);
+                        }
                         if let Some(bytes) = type_when_ready {
                             self.typing.push(PendingTyping {
                                 id,
@@ -1218,10 +1254,16 @@ impl WorkspaceView {
     }
 
     fn new_tab(&mut self) {
+        self.open_shell_tab(None);
+    }
+
+    /// A new tab in the focused group of the selected worktree: a plain shell, or one that
+    /// then types `typed` (an agent command).
+    fn open_shell_tab(&mut self, typed: Option<Typed>) {
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
-        let Some(id) = self.spawn_shell(&sel) else {
+        let Some(id) = self.spawn_shell_typing(&sel, typed) else {
             return;
         };
         let pane = self.layout.alloc_pane();
@@ -1518,12 +1560,16 @@ impl WorkspaceView {
                 | Command::PrevWorktree
                 | Command::AddRepo
                 | Command::NewWorktree
+                | Command::OpenLauncher
                 | Command::OpenAccounts => {}
                 _ => self.changes = None,
             }
         }
         match command {
             Command::NewTab => self.new_tab(),
+            Command::OpenLauncher => self.open_launcher(None),
+            Command::NewClaudeTab => self.launch_agent(Tool::Claude, None),
+            Command::NewCodexTab => self.launch_agent(Tool::Codex, None),
             Command::CloseTab => self.request_close_tab(None),
             Command::ClosePane => self.request_close_pane(),
             Command::SplitRight => self.split(Dir::Right),
@@ -1576,6 +1622,185 @@ impl WorkspaceView {
         }
     }
 
+    /// Open the launcher under group `group`'s `+` (default: the focused group's).
+    fn open_launcher(&mut self, group: Option<GroupId>) {
+        if self.epoch_pending {
+            return;
+        }
+        let group = group.or_else(|| {
+            self.layout
+                .selected
+                .as_ref()
+                .and_then(|s| self.layout.worktrees.get(s))
+                .map(|w| w.focused)
+        });
+        let plate = group.and_then(|g| {
+            tabs::new_plate(
+                &self.ctx,
+                &tabs::TabBarOptions::new(("22nd-group-bar", g.0)),
+            )
+        });
+        // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
+        let anchor = plate.unwrap_or_else(|| {
+            Rect::from_min_size(
+                self.groups_area.min + egui::vec2(160.0, 0.0),
+                egui::vec2(28.0, group_view::BAR_H),
+            )
+        });
+        self.launcher = Some(Launcher::new(anchor));
+    }
+
+    /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
+    fn launcher_input(&self) -> launcher::Input {
+        let mut order = self.worktree_order();
+        // The selected worktree's tabs first, then the rest in sidebar order.
+        if let Some(sel) = &self.layout.selected {
+            order.retain(|p| p != sel);
+            order.insert(0, sel.clone());
+        }
+        let mut tabs = Vec::new();
+        let mut worktrees = Vec::new();
+        for path in &order {
+            let (repo, branch, _) = self.header_parts(path);
+            let place = match &branch {
+                Some(b) => format!("{repo}:{b}"),
+                None => repo.clone(),
+            };
+            if let Some(wt) = self.layout.worktrees.get(path) {
+                for tab in wt.tabs() {
+                    let info = self.tab_info(tab);
+                    let Some(&(pane, session)) = tab.leaves().first() else {
+                        continue;
+                    };
+                    let state = self.infos.get(&session).and_then(|i| {
+                        i.status
+                            .agent
+                            .map(|_| controls::agent_state(i.status.state, i.status.attention))
+                    });
+                    tabs.push(launcher::Entry {
+                        target: launcher::Target::Tab {
+                            worktree: path.clone(),
+                            pane,
+                        },
+                        icon: tabs::tab_icon(&info),
+                        label: info.name,
+                        detail: place.clone(),
+                        hint: String::new(),
+                        state,
+                    });
+                }
+            }
+            let (state, attention) = self.agent_of(path);
+            worktrees.push(launcher::Entry {
+                target: launcher::Target::Worktree(path.clone()),
+                icon: Icon::FolderGit2,
+                label: branch.unwrap_or_else(|| dir_name(path)),
+                detail: repo,
+                hint: String::new(),
+                state: (state != AgentState::NoAgent)
+                    .then(|| controls::agent_state(state, attention)),
+            });
+        }
+        launcher::Input {
+            tabs,
+            worktrees,
+            tools: self.accounts.states(),
+        }
+    }
+
+    /// Draw the launcher and act on what it reports. It closes when something else takes the
+    /// keyboard (a dialog) or the daemon's epoch is unknown.
+    fn launcher_ui(&mut self, ctx: &egui::Context) {
+        if self.launcher.is_none() {
+            return;
+        }
+        if self.dialog.is_some() || self.accounts.has_dialog() || self.epoch_pending {
+            self.launcher = None;
+            return;
+        }
+        let input = self.launcher_input();
+        let Some(launcher) = &mut self.launcher else {
+            return;
+        };
+        match launcher.ui(ctx, &input) {
+            None => {}
+            Some(launcher::Outcome::Close) => self.launcher = None,
+            Some(launcher::Outcome::Pick(pick)) => {
+                self.launcher = None;
+                self.launcher_pick(pick);
+            }
+        }
+    }
+
+    fn launcher_pick(&mut self, pick: launcher::Pick) {
+        use launcher::{Pick, Quick, Target};
+        match pick {
+            Pick::Target(Target::Command(c)) => self.run(c),
+            Pick::Target(Target::Worktree(path)) => {
+                self.select(&path);
+                self.reveal_selected = true;
+            }
+            Pick::Target(Target::Tab { worktree, pane }) => {
+                self.changes = None;
+                self.focus_tab(&worktree, pane);
+            }
+            Pick::Target(Target::Quick(Quick::Terminal)) => {
+                self.changes = None;
+                self.new_tab();
+            }
+            Pick::Target(Target::Quick(Quick::Agent(tool))) => self.launch_agent(tool, None),
+            Pick::Account(tool, account) => self.launch_agent(tool, Some(account)),
+        }
+    }
+
+    /// Switch to worktree `worktree` and focus the tab holding `pane`, in whatever group.
+    fn focus_tab(&mut self, worktree: &Path, pane: PaneId) {
+        self.select(worktree);
+        let Some(wt) = self.layout.worktrees.get_mut(worktree) else {
+            return;
+        };
+        let Some((group, index)) = wt.locate_pane(pane) else {
+            return;
+        };
+        wt.focused = group;
+        if let Some(g) = wt.group_mut(group) {
+            g.active = index;
+        }
+        self.mark_changed();
+    }
+
+    /// A new tab in the focused group of the selected worktree that runs `tool`: with
+    /// `account` when given (the one-shot override the shim reads), else with whatever the
+    /// sidebar has selected. Either way the launch is recorded, so the status line shows the
+    /// account this agent started with.
+    fn launch_agent(&mut self, tool: Tool, account: Option<Selection>) {
+        self.changes = None;
+        let installed = self
+            .accounts
+            .states()
+            .iter()
+            .any(|s| s.tool == tool && s.installed);
+        if !installed {
+            self.message = Some(format!("{} is not installed", tool.name()));
+            return;
+        }
+        let launched = match &account {
+            Some(sel) => sel.clone().into(),
+            None => self
+                .accounts
+                .selection_of(tool)
+                .map_or(crate::session_accounts::Launched::Unknown, Into::into),
+        };
+        let line = match &account {
+            Some(Selection::Account(id)) => {
+                format!("{}={} {}\r", tool.override_env(), id, tool.name())
+            }
+            Some(Selection::System) => format!("{}=system {}\r", tool.override_env(), tool.name()),
+            None => format!("{}\r", tool.name()),
+        };
+        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+    }
+
     /// Show the changes of the selected worktree over the main column.
     fn open_changes(&mut self) {
         let Some(wt) = self.layout.selected.clone() else {
@@ -1599,7 +1824,7 @@ impl WorkspaceView {
             self.changes = None;
             self.open_changes();
         }
-        let keys = self.dialog.is_none() && !self.accounts.has_dialog();
+        let keys = self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
         let Some(view) = &mut self.changes else {
             return false;
         };
@@ -1826,7 +2051,12 @@ impl WorkspaceView {
         match action {
             TabAction::Select(i) => self.run(Command::SelectTab(i)),
             TabAction::Close(i) => self.request_close_tab(Some(i)),
-            TabAction::New => self.new_tab(),
+            TabAction::New => {
+                // The `+` toggles the launcher; a press on it never counted as outside.
+                if self.launcher.take().is_none() {
+                    self.open_launcher(Some(group));
+                }
+            }
             TabAction::SplitRight => self.split_group(Side::Right),
             TabAction::SplitDown => self.split_group(Side::Bottom),
             TabAction::CloseGroup => self.close_group(group),
@@ -1977,7 +2207,8 @@ impl WorkspaceView {
                 .views
                 .entry(session)
                 .or_insert_with(|| TerminalView::new(backend, session));
-            let keyboard = self.dialog.is_none() && !self.accounts.has_dialog();
+            let keyboard =
+                self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started()) {
                 focus_to = Some(pane);
@@ -3192,6 +3423,10 @@ mod tests {
     mod notify_view_tests {
         include!("notify_glue_tests.rs");
     }
+    /// The quick-open launcher through the whole view (`launcher_tests.rs`).
+    mod launcher_tests {
+        include!("launcher_tests.rs");
+    }
     use twenty2nd_client::MemoryWorkspace;
 
     use crate::accounts_view::AccountAction;
@@ -3385,6 +3620,25 @@ mod tests {
                 modifiers,
             }]);
             self.frame(vec![]);
+        }
+
+        /// One key press with `modifiers`, then a frame without events.
+        fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            self.frame(vec![]);
+        }
+
+        /// ⌘T, then Enter on the launcher's default row (Terminal): a new shell, as ⌘T was
+        /// before the launcher.
+        fn new_tab(&mut self) {
+            self.cmd(egui::Key::T, false);
+            self.press(egui::Key::Enter, egui::Modifiers::NONE);
         }
 
         /// Run frames until `done` or 2 s pass.
@@ -3865,7 +4119,7 @@ mod tests {
     fn slow_daemon_never_blocks_a_frame_on_spawn() {
         let mut h = Harness::new();
         *lock(&h.backend.delay) = Duration::from_secs(1);
-        prompt(|| h.cmd(egui::Key::T, false));
+        prompt(|| h.new_tab());
         let tab = h.tab();
         let (_, placeholder) = tab.leaves()[0];
         assert!(
@@ -4219,7 +4473,7 @@ mod tests {
     #[test]
     fn new_tab_and_worktree_switch() {
         let mut h = Harness::new();
-        h.cmd(egui::Key::T, false);
+        h.new_tab();
         h.settle();
         let sel = h.view.layout.selected.clone().unwrap();
         assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 2);

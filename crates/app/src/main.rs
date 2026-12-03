@@ -17,6 +17,7 @@ mod find_bar;
 mod group_view;
 mod groups;
 mod jobs;
+mod launcher;
 mod layout;
 mod panes;
 mod quota;
