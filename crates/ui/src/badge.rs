@@ -233,7 +233,8 @@ pub fn badge(ui: &mut Ui, kind: BadgeKind) -> Response {
             Color32::PLACEHOLDER,
         )
     });
-    let mut width = BADGE_PAD * 2.0 + label.size().x;
+    // CSS letter spacing also follows the last letter.
+    let mut width = BADGE_PAD * 2.0 + label.size().x + look.font.tracking;
     if let Some(icon) = &icon {
         width += icon.size().x + BADGE_GAP;
     }

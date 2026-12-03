@@ -268,6 +268,8 @@ struct Metrics {
     gap: f32,
     icon: f32,
     label: f32,
+    /// Letter spacing; CSS also adds it after the last letter, so the label advances by it.
+    tracking: f32,
     icon_only: f32,
 }
 
@@ -279,6 +281,7 @@ fn metrics(small: bool) -> Metrics {
             gap: PLATE_SM_GAP,
             icon: PLATE_SM_ICON,
             label: PLATE_SM_LABEL_SIZE,
+            tracking: PLATE_SM_LABEL_SIZE * PLATE_TRACKING / PLATE_LABEL_SIZE,
             icon_only: PLATE_SM_ICON_ONLY,
         }
     } else {
@@ -288,6 +291,7 @@ fn metrics(small: bool) -> Metrics {
             gap: PLATE_GAP,
             icon: PLATE_ICON,
             label: PLATE_LABEL_SIZE,
+            tracking: PLATE_TRACKING,
             icon_only: PLATE_ICON_ONLY,
         }
     }
@@ -389,7 +393,7 @@ impl<'a> PlateButton<'a> {
                 &cap_text(label),
                 fonts::strong(m.label),
                 Color32::PLACEHOLDER,
-                m.label * PLATE_TRACKING / PLATE_LABEL_SIZE,
+                m.tracking,
             );
             let key = shortcut.map(|key| {
                 ui.painter().layout_no_wrap(
@@ -409,13 +413,15 @@ impl<'a> PlateButton<'a> {
                 parts.push(g.size().x);
             }
             if let Some(g) = &label_galley {
-                parts.push(g.size().x);
+                parts.push(g.size().x + m.tracking);
             }
             let content: f32 = parts.iter().sum::<f32>() + m.gap * (parts.len() as f32 - 1.0);
             let key = key_galley.as_ref().map_or(0.0, |g| {
                 m.gap + PLATE_KEY_GAP + 1.0 + PLATE_KEY_PAD + g.size().x
             });
-            (m.pad * 2.0 + content.max(0.0) + key).round()
+            // sheet-a keeps a gap after a busy label (its progress-bar slot).
+            let busy_tail = if busy { m.gap } else { 0.0 };
+            (m.pad * 2.0 + content.max(0.0) + key + busy_tail).round()
         };
         let sense = if busy { Sense::hover() } else { Sense::click() };
         let (rect, response) = ui.allocate_exact_size(vec2(width, m.height), sense);
@@ -531,7 +537,7 @@ fn paint_plate(
         if let Some(label) = parts.label {
             let size = label.size();
             painter.galley(centred(rect, x, size.y), label, look.text);
-            x += size.x;
+            x += size.x + m.tracking;
         }
         if let Some(key) = parts.key {
             x += m.gap + PLATE_KEY_GAP;
