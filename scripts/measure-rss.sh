@@ -117,12 +117,14 @@ wait_for 10000 has_spawns 1 || { echo "no shell started" >&2; cat "$WORK/app.log
 T_SHELL=$(now_ms)
 DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock")"
 
-# --- terminals 2 and 3 ---------------------------------------------------------------------
+# --- terminals 2 and 3 (Cmd+T opens the launcher; Enter on its default row = Terminal) ---
 sleep 1
 for n in 2 3; do
   if ! osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP)
       set frontmost to true
       keystroke \"t\" using command down
+      delay 0.3
+      key code 36
     end tell" >/dev/null 2>&1; then
     echo "note: could not send Cmd+T (Accessibility permission?); measuring with $(spawns) terminal(s)" >&2
     break

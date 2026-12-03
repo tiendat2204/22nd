@@ -22,7 +22,7 @@ Platform: **macOS arm64 only** (PTY via `libc`, Unix sockets, `SCM_RIGHTS`, Core
 | `m0-terminal` | M0 complete, PR #1 open; owner hand-check pending |
 | `m4` | **Integration branch**: M1-M2, M3, M4 (UI, icon, bundle) and M5 (groups, launcher, find, CHANGES, quota, notifications), plus the final fix waves |
 | `m4-v` | Verification, screenshots, reports, README, this handoff. Merge into `m4`, then `m4` into `main` |
-| `m1-m2`, `m1m2/*`, `m3-merge`, `m3/*`, `m4-*`, `m5-*`, `fix/*` | Per-track and fix branches, already merged into `m4`; safe to delete after the owner agrees |
+| `m1-m2`, `m1m2/*`, `m3-merge`, `m3/*`, `m4-*`, `m5-*`, `fix/*` | Per-track and fix branches, all merged into `m4` (checked with `git merge-base --is-ancestor <branch> m4`); safe to delete after the owner agrees |
 
 ## What is done
 
