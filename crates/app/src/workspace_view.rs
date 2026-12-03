@@ -654,7 +654,10 @@ impl WorkspaceView {
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.accounts.screen_ui(ui, ui.max_rect());
-            return;
+            // Esc / back closed it: draw the workspace in this same frame (no blank frame).
+            if self.accounts.screen_open() {
+                return;
+            }
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             for command in take_commands(ui) {
@@ -875,6 +878,7 @@ impl WorkspaceView {
                 (i.id, tool)
             }),
             |tool| accounts.selection_of(tool),
+            Instant::now(),
         );
         let infos = &self.infos;
         self.views.retain(|id, _| infos.contains_key(id));

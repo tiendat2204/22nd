@@ -185,6 +185,11 @@ impl AccountsHome {
 
     /// Signs the account out (the tool's own logout through the shim) and keeps the account.
     /// Blocks up to the sign-out timeout: run it off the UI thread. `true` when it succeeded.
+    ///
+    /// Like `remove`, it holds the accounts lock through the sign-out (up to the timeout), so
+    /// an `add`, `select` or `remove` waits meanwhile. That is deliberate: the lock keeps the
+    /// account's directory from being replaced or deleted under the running logout. It is
+    /// not narrowed to the registry check because releasing it earlier could race a `remove`.
     pub fn log_out(
         &self,
         tool: Tool,

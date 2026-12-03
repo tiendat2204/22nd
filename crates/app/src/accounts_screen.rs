@@ -24,6 +24,10 @@ use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, PANEL, RULE2, SURFACE, Y
 /// The note under the Keychain switch (spec, "Quota Claude").
 pub const KEYCHAIN_NOTE: &str = "Reads each Claude account's token from the macOS Keychain only to fetch usage. Never stored or sent elsewhere. If macOS asks, choose Allow — not Always Allow.";
 
+/// Shown under the Claude section head: MCP servers live in the system account.
+pub const MCP_NOTE: &str =
+    "MCP servers: add them with the system account; 22nd copies them to every account.";
+
 /// Widest the content column grows.
 const MAX_W: f32 = 940.0;
 const PAD: f32 = 24.0;
@@ -263,6 +267,17 @@ fn tool_section(
         events.push(ScreenEvent::Add(state.tool));
     }
     hline(ui.painter(), head.max.y - 0.5, head.x_range(), HAIRLINE);
+    if state.tool == Tool::Claude {
+        let note = column_row(ui, 26.0);
+        ui.painter().text(
+            pos2(note.min.x + 14.0, note.center().y),
+            Align2::LEFT_CENTER,
+            crate::sidebar::fit(ui.painter(), MCP_NOTE, mono(10.5), note.width() - 28.0),
+            mono(10.5),
+            FAINT,
+        );
+        hline(ui.painter(), note.max.y - 0.5, note.x_range(), RULE2);
+    }
     let rows = std::iter::once(Row {
         state,
         account: None,

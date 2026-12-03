@@ -117,7 +117,9 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     let f = &m.focus;
     let mut out = Vec::new();
     if let Some(q) = &m.quota {
-        let color = if q.pct >= crate::quota::WARN_PCT {
+        let color = if q.pct >= crate::quota::DANGER_PCT {
+            twenty2nd_ui::tokens::COLOR_DANGER
+        } else if q.pct >= crate::quota::WARN_PCT {
             YELLOW
         } else {
             DIM
@@ -646,6 +648,18 @@ mod tests {
         assert_eq!(
             segments(&m)[0].parts,
             vec![Part::Text("CLAUDE week 91%".into(), YELLOW)]
+        );
+        // And red at the screen bars' danger level.
+        m.quota = Some(crate::quota::StatusQuota {
+            text: "CLAUDE 5h 97%".into(),
+            pct: 97,
+        });
+        assert_eq!(
+            segments(&m)[0].parts,
+            vec![Part::Text(
+                "CLAUDE 5h 97%".into(),
+                twenty2nd_ui::tokens::COLOR_DANGER
+            )]
         );
     }
 

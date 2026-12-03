@@ -115,6 +115,9 @@ pub struct AccountsPanel {
     height: f32,
     /// Tools set up on this machine (the Accounts screen lists only these).
     installed: Vec<Tool>,
+    /// Tools whose binary is on the owner's login `PATH`.
+    on_path: Vec<Tool>,
+    path_job: Option<JobHandle<Vec<Tool>>>,
     /// The quota service, when the app started one.
     usage: Option<Arc<UsageService>>,
     /// What the service was last told to poll.
@@ -127,6 +130,15 @@ fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// `name` is an executable file in one of the directories of `path`.
+fn on_path(path: &OsStr, name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).any(|dir| {
+        std::fs::metadata(dir.join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 fn load(home: &AccountsHome) -> Loaded {
@@ -171,6 +183,8 @@ impl AccountsPanel {
             logins: Vec::new(),
             height: 0.0,
             installed: Vec::new(),
+            on_path: Vec::new(),
+            path_job: None,
             usage: None,
             targets: Vec::new(),
             screen_open: false,
@@ -235,8 +249,14 @@ impl AccountsPanel {
         }));
         let s = self.source.clone();
         let probe = Arc::clone(&self.probe);
-        drop(status_jobs.spawn(move || {
-            s.probe_user_path(|| probe());
+        // The tools whose binary is on the login `PATH` count as installed even when their
+        // config directory does not exist yet (an account can still be added).
+        self.path_job = Some(status_jobs.spawn(move || {
+            let path = s.probe_user_path(|| probe());
+            Tool::ALL
+                .into_iter()
+                .filter(|t| path.is_some_and(|p| on_path(p, t.name())))
+                .collect()
         }));
         self.reload();
     }
@@ -316,7 +336,7 @@ impl AccountsPanel {
                         .iter()
                         .filter_map(|(k, v)| of_tool(k).map(|id| (id, v.clone())))
                         .collect(),
-                    installed: self.installed.contains(tool),
+                    installed: self.is_installed(*tool),
                 }
             })
             .collect()
@@ -483,6 +503,18 @@ impl AccountsPanel {
 
     /// Collect finished jobs; call once per frame.
     pub fn poll(&mut self) {
+        if let Some(h) = &mut self.path_job {
+            let found = match h.poll() {
+                JobPoll::Pending => None,
+                JobPoll::Ready(tools) => Some(tools),
+                JobPoll::Gone => Some(Vec::new()),
+            };
+            if let Some(tools) = found {
+                self.path_job = None;
+                self.on_path = tools;
+                self.sync_usage_targets();
+            }
+        }
         if let Some(h) = &mut self.install {
             match h.poll() {
                 JobPoll::Pending => {}
@@ -653,7 +685,7 @@ impl AccountsPanel {
     fn wanted_targets(&self) -> Vec<UsageTarget> {
         let mut out = Vec::new();
         for (tool, accounts, _) in &self.loaded {
-            if !self.installed.contains(tool) {
+            if !self.is_installed(*tool) {
                 continue;
             }
             out.push(UsageTarget {
@@ -693,9 +725,15 @@ impl AccountsPanel {
     ) -> Option<crate::quota::StatusQuota> {
         let usage = self.usage.as_ref()?;
         let candidates: Vec<(Tool, Option<AccountRef>)> = match focus {
-            // An agent runs in the focused pane: its own account, or nothing when unknown.
+            // An agent runs in the focused pane: its own account. When that account is not
+            // known (an adopted agent) there is no quota: the picker's choice is not it.
+            Some((_, None)) => return None,
             Some(f) => vec![f],
-            None => self.installed.iter().map(|t| (*t, None)).collect(),
+            None => Tool::ALL
+                .into_iter()
+                .filter(|t| self.is_installed(*t))
+                .map(|t| (t, None))
+                .collect(),
         };
         candidates.into_iter().find_map(|(tool, account)| {
             let account = match account {
@@ -708,6 +746,11 @@ impl AccountsPanel {
             let entry = usage.entry(&UsageTarget { tool, account })?;
             crate::quota::status_quota(entry.latest.as_ref()?)
         })
+    }
+
+    /// The tool is set up here: config dir or accounts, or its binary is on the login `PATH`.
+    fn is_installed(&self, tool: Tool) -> bool {
+        self.installed.contains(&tool) || self.on_path.contains(&tool)
     }
 
     /// The picker's current choice for `tool` (`None` until the accounts are loaded).
@@ -1170,5 +1213,44 @@ mod tests {
         p.act(AccountAction::Refresh);
         assert!(!p.idle());
         wait_idle(&mut p);
+    }
+
+    #[test]
+    fn a_tool_on_the_login_path_counts_as_installed_without_its_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Neither `~/.claude` nor `~/.codex` exists; only `codex` is on the login PATH.
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("codex");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A file that is not executable does not count.
+        std::fs::write(bin.join("claude"), "").unwrap();
+        let home = Arc::new(AccountsHome::new(
+            dir.path().join("root"),
+            SharedDirs::from_home(&dir.path().join("home")),
+        ));
+        let path = bin.into_os_string();
+        let mut p = AccountsPanel::start(
+            &egui::Context::default(),
+            home,
+            Arc::new(move || Some(path.clone())),
+        );
+        settle(&mut p);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.path_job.is_some() && Instant::now() < deadline {
+            p.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_idle(&mut p);
+        let installed: Vec<Tool> = p
+            .states()
+            .into_iter()
+            .filter(|s| s.installed)
+            .map(|s| s.tool)
+            .collect();
+        assert_eq!(installed, vec![Tool::Codex]);
     }
 }

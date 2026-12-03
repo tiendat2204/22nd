@@ -118,9 +118,10 @@ fn cmd_comma_opens_the_screen_and_esc_returns() {
     assert!(has_text(&out, "ACCOUNTS"));
     // The workspace is not drawn behind it.
     assert!(!has_text(&out, "WORKTREES"));
-    h.frame(vec![esc()]);
+    // The very frame that handles Esc already shows the workspace (no blank frame).
+    let out = h.frame(vec![esc()]);
     assert!(!h.view.accounts.screen_open());
-    assert!(has_text(&h.frame(vec![]), "WORKTREES"));
+    assert!(has_text(&out, "WORKTREES"));
 }
 
 #[test]
@@ -261,7 +262,11 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     let accounts = &h.view.accounts;
     h.view
         .agent_accounts
-        .observe([(id, Some(Tool::Claude))], |t| accounts.selection_of(t));
+        .observe(
+            [(id, Some(Tool::Claude))],
+            |t| accounts.selection_of(t),
+            Instant::now(),
+        );
     // The owner now picks the other account in the sidebar.
     let other = home.accounts(Tool::Claude).unwrap().into_iter().find(|a| a.label == "Other").unwrap();
     h.view.accounts.act(AccountAction::Select(
@@ -272,7 +277,11 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     let accounts = &h.view.accounts;
     h.view
         .agent_accounts
-        .observe([(id, Some(Tool::Claude))], |t| accounts.selection_of(t));
+        .observe(
+            [(id, Some(Tool::Claude))],
+            |t| accounts.selection_of(t),
+            Instant::now(),
+        );
     let (badge, quota_account) = h.view.launched_account(Tool::Claude, id);
     assert_eq!(badge, Some(Some("Work".to_owned())), "still the launch account");
     assert_eq!(quota_account, Some(AccountRef::Account(account("work"))));
@@ -292,4 +301,34 @@ fn the_screen_passes_the_square_shape_audit() {
     h.frame(vec![]);
     let out = h.frame(vec![]);
     twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+}
+
+#[test]
+fn an_adopted_agent_gets_no_quota_not_the_pickers() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    // `add` selected the new account; the owner picks the system login again.
+    h.view.accounts.act(AccountAction::Select(
+        Tool::Claude,
+        twenty2nd_accounts::Selection::System,
+    ));
+    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
+    // Claude's system login (the picker's choice) has a 42% report: without a focused
+    // agent that is what shows...
+    let q = h.view.accounts.status_quota(None).expect("picker quota");
+    assert_eq!(q.text, "CLAUDE 5h 42%");
+    // ...but an agent whose account is unknown must not borrow it.
+    assert_eq!(h.view.accounts.status_quota(Some((Tool::Claude, None))), None);
+    // A known account shows its own.
+    let own = Some((Tool::Claude, Some(AccountRef::System)));
+    assert_eq!(h.view.accounts.status_quota(own).unwrap().text, "CLAUDE 5h 42%");
+}
+
+#[test]
+fn the_claude_section_carries_the_mcp_note() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    let out = h.frame(vec![]);
+    assert!(has_text(
+        &out,
+        "MCP servers: add them with the system account; 22nd copies them to every account."
+    ));
 }
