@@ -2311,6 +2311,14 @@ mod tests {
         /// `accounts`: a home in a temp root (fake `$HOME`); its login `PATH` is a temp dir
         /// with no `claude`/`codex` in it, so nothing real ever runs.
         fn with_accounts(ws: Arc<MemoryWorkspace>, accounts: Option<Arc<AccountsHome>>) -> Harness {
+            Harness::with_startup(ws, accounts, crate::accounts_panel::Startup::default())
+        }
+
+        fn with_startup(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+        ) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
@@ -2324,7 +2332,7 @@ mod tests {
                 std::fs::create_dir_all(&empty_bin).unwrap();
                 let probe: crate::accounts_panel::PathProbe =
                     Arc::new(move || Some(empty_bin.clone().into_os_string()));
-                view.set_accounts(AccountsPanel::start(&ctx, home, probe));
+                view.set_accounts(AccountsPanel::start_with(&ctx, home, probe, startup));
             }
             let mut h = Harness {
                 ctx,
@@ -3090,5 +3098,23 @@ mod tests {
             }
         }
         assert!(found, "no click on the picker logged in");
+    }
+
+    #[test]
+    fn a_panicked_accounts_install_still_opens_a_plain_shell() {
+        let (_dir, home) = temp_accounts();
+        let startup = crate::accounts_panel::Startup {
+            install: |_| panic!("install blew up"),
+            sync: AccountsHome::sync_all,
+        };
+        let h = Harness::with_startup(two_worktrees(), Some(home), startup);
+        let specs = lock(&h.backend.specs).clone();
+        assert_eq!(specs.len(), 1, "no shell opened");
+        assert_eq!(env_of(&specs[0], "ZDOTDIR"), None);
+        assert!(h
+            .view
+            .accounts
+            .banner()
+            .is_some_and(|b| b.starts_with("accounts unavailable")));
     }
 }

@@ -7,14 +7,17 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Rect};
+use twenty2nd_accounts::home::SyncOutcome;
 use twenty2nd_accounts::runner::login_shell_path;
-use twenty2nd_accounts::{Account, AccountId, AccountStatus, AccountsHome, Selection, Tool};
+use twenty2nd_accounts::{
+    Account, AccountError, AccountId, AccountStatus, AccountsHome, Selection, Tool,
+};
 
 use crate::accounts_view::{AccountAction, AccountsView, ToolState};
-use crate::jobs::{JobHandle, Jobs};
+use crate::jobs::{JobHandle, JobPoll, Jobs};
 use crate::wiring::ShellEnvSource;
 
 /// How long reading the owner's login-shell `PATH` may take.
@@ -36,11 +39,31 @@ pub fn login_path_probe() -> PathProbe {
 /// Prefix of the status-line banner when the shims cannot be installed.
 pub const UNAVAILABLE: &str = "accounts unavailable";
 /// Shown (in `YELLOW`) when a removed account's CLI logout failed or timed out.
+/// A focus gain re-checks statuses at most this often.
+const FOCUS_REFRESH: Duration = Duration::from_secs(30);
+/// Shown when a background accounts task ended without a result (it panicked).
+const TASK_FAILED: &str = "accounts: a background task failed";
 pub const SIGN_OUT_UNFINISHED: &str = "Sign-out did not finish; the Keychain entry may remain.";
 
-/// Result of the startup job: `install` failed (banner), or diverged entries and
-/// per-account sync problems.
-type Startup = Result<(Diverged, Vec<String>), String>;
+/// What startup runs (swappable in tests): `install`, then, once shells may use the shims,
+/// `sync_all`.
+#[derive(Clone, Copy)]
+pub struct Startup {
+    pub install: fn(&AccountsHome) -> Result<(), AccountError>,
+    pub sync: fn(&AccountsHome) -> Result<Vec<SyncOutcome>, AccountError>,
+}
+
+impl Default for Startup {
+    fn default() -> Self {
+        Startup {
+            install: AccountsHome::install,
+            sync: AccountsHome::sync_all,
+        }
+    }
+}
+
+/// Diverged entries per account, and per-account sync problems.
+type Synced = Result<(Diverged, Vec<String>), String>;
 type Diverged = HashMap<(Tool, AccountId), Vec<String>>;
 type Loaded = Result<Vec<(Tool, Vec<Account>, Selection)>, String>;
 
@@ -61,9 +84,16 @@ struct Op {
 
 pub struct AccountsPanel {
     source: ShellEnvSource,
+    /// Install, sync and every change (select, add, remove, relink), in order.
     jobs: Option<Jobs>,
+    /// Status checks (up to 10 s each) on their own thread, so a change never waits for them.
+    status_jobs: Option<Jobs>,
     probe: PathProbe,
-    startup: Option<JobHandle<Startup>>,
+    startup: Startup,
+    install: Option<JobHandle<Result<(), String>>>,
+    sync: Option<JobHandle<Synced>>,
+    /// When statuses were last asked for.
+    last_status: Option<Instant>,
     banner: Option<String>,
     /// One-line problems for the status line, taken by the view.
     messages: Vec<String>,
@@ -103,8 +133,12 @@ impl AccountsPanel {
         AccountsPanel {
             source: ShellEnvSource::default(),
             jobs: None,
+            status_jobs: None,
             probe: Arc::new(|| None),
-            startup: None,
+            startup: Startup::default(),
+            install: None,
+            sync: None,
+            last_status: None,
             banner: None,
             messages: Vec::new(),
             view: AccountsView::new(),
@@ -119,16 +153,49 @@ impl AccountsPanel {
         }
     }
 
-    /// Starts `install` + `sync_all` on a job thread of its own; the login `PATH`, the
+    /// Starts `install` on a job thread of its own; `sync_all`, the login `PATH`, the
     /// registry and the statuses follow once install succeeded.
     pub fn start(ctx: &egui::Context, home: Arc<AccountsHome>, probe: PathProbe) -> Self {
+        Self::start_with(ctx, home, probe, Startup::default())
+    }
+
+    pub fn start_with(
+        ctx: &egui::Context,
+        home: Arc<AccountsHome>,
+        probe: PathProbe,
+        startup: Startup,
+    ) -> Self {
         let jobs = Jobs::new(ctx.clone());
         let source = ShellEnvSource::new(Arc::clone(&home));
         let s = source.clone();
-        let startup = jobs.spawn(move || -> Startup {
-            home.install().map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
+        let install = jobs.spawn(move || {
+            (startup.install)(&home).map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
             s.mark_installed();
-            let outcomes = home.sync_all().map_err(|e| format!("accounts: {e}"))?;
+            Ok(())
+        });
+        AccountsPanel {
+            source,
+            jobs: Some(jobs),
+            status_jobs: Some(Jobs::new(ctx.clone())),
+            probe,
+            startup,
+            install: Some(install),
+            ..AccountsPanel::disabled()
+        }
+    }
+
+    /// After install: re-link every account (diverged entries surface in the picker), read
+    /// the login `PATH` (once per run), then load the registry.
+    fn after_install(&mut self) {
+        let (Some(jobs), Some(status_jobs), Some(home)) =
+            (&self.jobs, &self.status_jobs, self.source.home())
+        else {
+            return;
+        };
+        let sync = self.startup.sync;
+        let h = Arc::clone(home);
+        self.sync = Some(jobs.spawn(move || -> Synced {
+            let outcomes = sync(&h).map_err(|e| format!("accounts sync: {e}"))?;
             let mut diverged = Diverged::new();
             let mut problems = Vec::new();
             for (tool, id, r) in outcomes {
@@ -141,14 +208,13 @@ impl AccountsPanel {
                 }
             }
             Ok((diverged, problems))
-        });
-        AccountsPanel {
-            source,
-            jobs: Some(jobs),
-            probe,
-            startup: Some(startup),
-            ..AccountsPanel::disabled()
-        }
+        }));
+        let s = self.source.clone();
+        let probe = Arc::clone(&self.probe);
+        drop(status_jobs.spawn(move || {
+            s.probe_user_path(|| probe());
+        }));
+        self.reload();
     }
 
     pub fn source(&self) -> &ShellEnvSource {
@@ -157,7 +223,7 @@ impl AccountsPanel {
 
     /// Install has finished (either way); shells spawned from now on get the right env.
     pub fn settled(&self) -> bool {
-        self.startup.is_none()
+        self.install.is_none()
     }
 
     /// Installed and usable: the picker is shown and actions run.
@@ -186,7 +252,10 @@ impl AccountsPanel {
     /// No job of this panel is running.
     #[cfg(test)]
     pub fn idle(&self) -> bool {
-        self.startup.is_none() && self.ops.is_empty() && self.status_job.is_none()
+        self.install.is_none()
+            && self.sync.is_none()
+            && self.ops.is_empty()
+            && self.status_job.is_none()
     }
 
     #[cfg(test)]
@@ -267,7 +336,7 @@ impl AccountsPanel {
             self.status_again = true;
             return;
         }
-        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
+        let (Some(jobs), Some(home)) = (&self.status_jobs, self.source.home()) else {
             return;
         };
         let accounts: Vec<(Tool, AccountId)> = self
@@ -281,6 +350,7 @@ impl AccountsPanel {
         for key in &accounts {
             self.statuses.insert(key.clone(), AccountStatus::Checking);
         }
+        self.last_status = Some(Instant::now());
         let home = Arc::clone(home);
         let source = self.source.clone();
         let probe = Arc::clone(&self.probe);
@@ -366,53 +436,96 @@ impl AccountsPanel {
         }
     }
 
-    /// The window came back into focus: logins may have changed meanwhile.
+    /// The window came back into focus: logins may have changed meanwhile. At most every
+    /// 30 s, so switching windows does not keep the status thread busy.
     pub fn on_focus_gained(&mut self) {
-        self.refresh_statuses();
+        if self
+            .last_status
+            .is_none_or(|t| t.elapsed() >= FOCUS_REFRESH)
+        {
+            self.refresh_statuses();
+        }
     }
 
     /// Collect finished jobs; call once per frame.
     pub fn poll(&mut self) {
-        if let Some(h) = &mut self.startup {
-            if let Some(result) = h.try_take() {
-                self.startup = None;
-                match result {
-                    Ok((diverged, problems)) => {
-                        self.diverged = diverged;
-                        self.messages.extend(problems);
-                        // Read the login PATH early (once per run), then the registry.
-                        let s = self.source.clone();
-                        let probe = Arc::clone(&self.probe);
-                        if let Some(jobs) = &self.jobs {
-                            drop(jobs.spawn(move || {
-                                s.probe_user_path(|| probe());
-                            }));
+        if let Some(h) = &mut self.install {
+            match h.poll() {
+                JobPoll::Pending => {}
+                JobPoll::Ready(Ok(())) => {
+                    self.install = None;
+                    self.after_install();
+                }
+                JobPoll::Ready(Err(banner)) => {
+                    self.install = None;
+                    self.banner = Some(banner);
+                }
+                // Install panicked: no shims, plain shells, and say so.
+                JobPoll::Gone => {
+                    self.install = None;
+                    self.banner = Some(format!("{UNAVAILABLE}: install did not finish"));
+                }
+            }
+        }
+        if let Some(h) = &mut self.sync {
+            match h.poll() {
+                JobPoll::Pending => {}
+                JobPoll::Ready(r) => {
+                    self.sync = None;
+                    match r {
+                        Ok((diverged, problems)) => {
+                            self.diverged.extend(diverged);
+                            self.messages.extend(problems);
                         }
-                        self.reload();
+                        // The picker stays: the owner can still switch, e.g. back to system.
+                        Err(e) => self.messages.push(e),
                     }
-                    Err(banner) => self.banner = Some(banner),
+                }
+                JobPoll::Gone => {
+                    self.sync = None;
+                    self.messages.push(TASK_FAILED.to_owned());
                 }
             }
         }
         let mut done = Vec::new();
-        self.ops.retain_mut(|op| match op.job.try_take() {
-            Some(d) => {
+        let mut gone = false;
+        self.ops.retain_mut(|op| match op.job.poll() {
+            JobPoll::Pending => true,
+            JobPoll::Ready(d) => {
                 done.push(d);
                 false
             }
-            None => true,
+            JobPoll::Gone => {
+                gone = true;
+                false
+            }
         });
         for d in done {
             self.finish(d);
         }
+        if gone {
+            self.messages.push(TASK_FAILED.to_owned());
+            self.reload();
+        }
         if let Some(h) = &mut self.status_job {
-            if let Some(list) = h.try_take() {
+            let list = match h.poll() {
+                JobPoll::Pending => None,
+                JobPoll::Ready(list) => Some(list),
+                JobPoll::Gone => Some(Vec::new()),
+            };
+            if let Some(list) = list {
                 self.status_job = None;
                 for (tool, id, st) in list {
                     let key = (tool, id);
                     // Only accounts still listed (one may have been removed meanwhile).
                     if self.statuses.contains_key(&key) {
                         self.statuses.insert(key, st);
+                    }
+                }
+                // Anything still `checking…` (the check panicked) is unknown.
+                for st in self.statuses.values_mut() {
+                    if *st == AccountStatus::Checking {
+                        *st = AccountStatus::Unknown;
                     }
                 }
                 if std::mem::take(&mut self.status_again) {
@@ -520,7 +633,7 @@ mod tests {
     use super::*;
     use crate::accounts_view::{AccountAction, ToolState};
     use std::time::Instant;
-    use twenty2nd_accounts::{AccountId, AccountStatus, Selection, SharedDirs, Tool};
+    use twenty2nd_accounts::{AccountError, AccountId, AccountStatus, Selection, SharedDirs, Tool};
 
     pub(crate) fn settle(panel: &mut AccountsPanel) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -604,7 +717,7 @@ mod tests {
             std::fs::create_dir_all(&bin).unwrap();
             let script = format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n\
-                 'auth status') printf '%s' '{SIGNED_IN}' ;;\n\
+                 'auth status') [ -e '{bin}/slow' ] && sleep 3; printf '%s' '{SIGNED_IN}' ;;\n\
                  'auth logout') [ -e '{bin}/logout-ok' ] || exit 1 ;;\n\
                  esac\n",
                 bin = bin.display()
@@ -743,5 +856,101 @@ mod tests {
         wait_idle(&mut p);
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(claude(&p).diverged.get(&work()), None);
+    }
+
+    fn plain_start(dir: &Path, startup: Startup) -> AccountsPanel {
+        let home = Arc::new(AccountsHome::new(
+            dir.join("root"),
+            SharedDirs::from_home(&dir.join("home")),
+        ));
+        let mut p =
+            AccountsPanel::start_with(&egui::Context::default(), home, Arc::new(|| None), startup);
+        settle(&mut p);
+        p
+    }
+
+    #[test]
+    fn panicked_install_shows_banner_and_plain_shells() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let p = plain_start(
+            dir.path(),
+            Startup {
+                install: |_| panic!("install blew up"),
+                sync: AccountsHome::sync_all,
+            },
+        );
+        let banner = p.banner().unwrap();
+        assert!(banner.starts_with("accounts unavailable: "), "{banner}");
+        assert!(!has_shims(&p, dir.path()));
+        assert!(!p.available());
+    }
+
+    #[test]
+    fn failed_sync_keeps_the_picker_and_says_why() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let mut p = plain_start(
+            dir.path(),
+            Startup {
+                install: AccountsHome::install,
+                sync: |_| Err(AccountError::Io("disk on fire".into())),
+            },
+        );
+        wait_idle(&mut p);
+        assert_eq!(p.banner(), None);
+        assert!(p.available());
+        assert!(has_shims(&p, dir.path()));
+        let msgs = p.take_messages();
+        assert!(msgs.iter().any(|m| m.contains("disk on fire")), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_panicked_task_does_not_stay_busy() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.run("doomed…".into(), |_| panic!("task blew up"));
+        assert_eq!(p.busy(), Some("doomed…"));
+        wait_idle(&mut p);
+        assert_eq!(p.busy(), None);
+        assert!(!p.take_messages().is_empty());
+    }
+
+    #[test]
+    fn select_does_not_wait_behind_status_checks() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        std::fs::write(f.dir.path().join("bin/slow"), b"").unwrap();
+        p.act(AccountAction::Refresh);
+        assert!(!p.idle(), "status check did not start");
+        let t0 = Instant::now();
+        p.act(AccountAction::Select(Tool::Claude, Selection::System));
+        while f.home.selection(Tool::Claude) != Selection::System
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            p.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "select waited {:?} behind a status check",
+            t0.elapsed()
+        );
+        wait_idle(&mut p);
+    }
+
+    #[test]
+    fn focus_gain_refresh_is_throttled() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        // Statuses were just checked: a focus gain right now does not check again.
+        p.on_focus_gained();
+        assert!(p.idle());
+        // An explicit refresh always does.
+        p.act(AccountAction::Refresh);
+        assert!(!p.idle());
+        wait_idle(&mut p);
     }
 }
