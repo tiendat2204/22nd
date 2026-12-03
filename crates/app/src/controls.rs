@@ -50,6 +50,8 @@ pub enum Action {
     CloseTab,
     /// Close a tab group: its tabs move to the group beside it (nothing stops).
     CloseGroup,
+    /// A narrow bar's `…`: the group's plates in a menu.
+    GroupMenu,
     NewWorktreeRow,
     RefreshIcon,
     // icon-only·danger: close with a running agent, row-hover delete, stop the pane's agent
@@ -87,6 +89,7 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::NewTab => (V::IconOnly, Icon::Plus, "new tab"),
         A::CloseTab => (V::IconOnly, Icon::X, "close tab"),
         A::CloseGroup => (V::IconOnly, Icon::X, "close group"),
+        A::GroupMenu => (V::IconOnly, Icon::Ellipsis, "group actions"),
         A::NewWorktreeRow => (V::IconOnly, Icon::GitBranchPlus, "new worktree"),
         A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
         A::CloseTabWithAgent => (V::IconOnlyDanger, Icon::X, "close tab"),

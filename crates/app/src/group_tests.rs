@@ -310,7 +310,7 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
         i.status = running;
     }
     h.cmd(egui::Key::W, true);
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: Some(0), agents: 1 })));
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: true, agents: 1, .. })));
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
 }
 

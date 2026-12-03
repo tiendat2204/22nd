@@ -52,6 +52,8 @@ const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
 const DETAIL_POLL: Duration = Duration::from_secs(1);
+/// How long the selection must rest before an open CHANGES view moves to it.
+const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
@@ -323,8 +325,14 @@ enum Dialog {
         busy: Option<JobHandle<WsResult<()>>>,
     },
     Close {
-        /// `None` closes the focused pane, `Some(i)` the tab at `i`.
-        tab: Option<usize>,
+        /// What was asked to close, by identity: the sessions of the tab (or the one pane)
+        /// when the band opened, so a layout that shifts meanwhile cannot redirect the Enter.
+        sessions: Vec<SessionId>,
+        /// A whole tab (false: one pane); only the caption and button differ.
+        tab: bool,
+        /// The daemon epoch those session ids belong to.
+        epoch: Option<u64>,
+        /// Agents among them when it opened: more at confirm asks again.
         agents: usize,
     },
 }
@@ -341,7 +349,7 @@ enum DialogOutcome {
     /// The worktree's terminals are stopped: forget its layout and run git.
     TerminalsStopped(Vec<SessionId>),
     Deleted,
-    CloseConfirmed(Option<usize>),
+    CloseConfirmed,
 }
 
 #[path = "notify_glue.rs"]
@@ -424,12 +432,21 @@ pub struct WorkspaceView {
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// The CHANGES view over the main column, while open.
     changes: Option<DiffView>,
+    /// The one worker every CHANGES view reads git on (made on first use).
+    changes_jobs: Option<Jobs>,
+    /// The worktree CHANGES should move to, and since when: it retargets once the selection
+    /// has rested for `CHANGES_DEBOUNCE` (stepping through worktrees reads no git).
+    changes_retarget: Option<(PathBuf, Instant)>,
+    /// Views opened so far (tests count them).
+    changes_opens: u64,
     /// The account each running agent was launched with (the status line shows it).
     agent_accounts: crate::session_accounts::AgentAccounts,
     /// Notifications and keep-awake (inert until `set_notify`).
     notify: notify_glue::NotifyGlue,
     /// The quick-open launcher, while open.
     launcher: Option<Launcher>,
+    /// The group whose `+` it hangs under.
+    launcher_group: Option<GroupId>,
     ctx: egui::Context,
 }
 
@@ -498,9 +515,13 @@ impl WorkspaceView {
             diff: None,
             diff_job: None,
             changes: None,
+            changes_jobs: None,
+            changes_retarget: None,
+            changes_opens: 0,
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
+            launcher_group: None,
             ctx: ctx.clone(),
         };
         view.start_refresh();
@@ -617,6 +638,8 @@ impl WorkspaceView {
         self.typing.clear();
         // Kills under the old epoch: whatever they report is about another lineage.
         self.closing.clear();
+        // Another lineage reuses ids: no launch record may carry over to a new session.
+        self.agent_accounts = Default::default();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
         self.layout.epoch = self.epoch;
@@ -685,6 +708,7 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.accounts.set_agent_counts(self.agent_accounts.counts());
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.accounts.screen_ui(ui, ui.max_rect());
@@ -695,12 +719,18 @@ impl WorkspaceView {
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             // While the launcher is open the shortcuts are still taken (the field and the
-            // terminals must not see them) but only the launcher's own keys act.
-            let launcher_open = self.launcher.is_some();
+            // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui) {
-                if !self.epoch_pending && !launcher_open {
-                    self.run(command);
+                if self.epoch_pending {
+                    continue;
                 }
+                if self.launcher.is_some() {
+                    if command == Command::OpenLauncher {
+                        self.launcher = None;
+                    }
+                    continue;
+                }
+                self.run(command);
             }
         }
 
@@ -1436,7 +1466,12 @@ impl WorkspaceView {
         };
         let agents = self.agents_in(tab.focused_session().into_iter());
         if agents > 0 {
-            self.dialog = Some(Dialog::Close { tab: None, agents });
+            self.dialog = Some(Dialog::Close {
+                sessions: tab.focused_session().into_iter().collect(),
+                tab: false,
+                epoch: self.epoch,
+                agents,
+            });
         } else {
             self.close_pane();
         }
@@ -1460,11 +1495,59 @@ impl WorkspaceView {
         let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
-                tab: Some(i),
+                sessions: tab.leaves().into_iter().map(|(_, s)| s).collect(),
+                tab: true,
+                epoch: self.epoch,
                 agents,
             });
         } else {
             self.close_tab(Some(i));
+        }
+    }
+
+    fn layout_has_session(&self, id: SessionId) -> bool {
+        self.layout
+            .worktrees
+            .values()
+            .any(|w| w.tabs().any(|t| t.leaves().iter().any(|(_, s)| *s == id)))
+    }
+
+    /// Enter on the Close band: stop the sessions it was opened for, those still in the
+    /// layout, under the same epoch. A target that is gone (or an unknown or new epoch) does
+    /// nothing; more agents than were confirmed asks again.
+    fn close_confirmed(
+        &mut self,
+        sessions: Vec<SessionId>,
+        tab: bool,
+        epoch: Option<u64>,
+        agents: usize,
+    ) {
+        if self.refuse_while_pending() {
+            return;
+        }
+        if self.epoch != epoch {
+            self.message = Some("the daemon restarted: nothing was closed".to_owned());
+            return;
+        }
+        let live: Vec<SessionId> = sessions
+            .into_iter()
+            .filter(|id| self.layout_has_session(*id))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let now = self.agents_in(live.iter().copied());
+        if now > agents {
+            self.dialog = Some(Dialog::Close {
+                sessions: live,
+                tab,
+                epoch,
+                agents: now,
+            });
+            return;
+        }
+        for id in live {
+            self.kill(id);
         }
     }
 
@@ -1647,6 +1730,7 @@ impl WorkspaceView {
                 egui::vec2(28.0, group_view::BAR_H),
             )
         });
+        self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
     }
 
@@ -1784,19 +1868,33 @@ impl WorkspaceView {
             self.message = Some(format!("{} is not installed", tool.name()));
             return;
         }
-        let launched = match &account {
-            Some(sel) => sel.clone().into(),
-            None => self
-                .accounts
-                .selection_of(tool)
-                .map_or(crate::session_accounts::Launched::Unknown, Into::into),
-        };
-        let line = match &account {
-            Some(Selection::Account(id)) => {
-                format!("{}={} {}\r", tool.override_env(), id, tool.name())
+        // One Selection decides both what is typed and what is recorded: the picker may move
+        // before the shim runs, so the line always names the account explicitly.
+        let chosen = account.or_else(|| self.accounts.selection_of(tool));
+        // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
+        // quoted anyway.
+        if let Some(Selection::Account(id)) = &chosen {
+            if AccountId::parse(id.as_str()).is_err() {
+                self.message = Some("invalid account id".to_owned());
+                return;
             }
-            Some(Selection::System) => format!("{}=system {}\r", tool.override_env(), tool.name()),
-            None => format!("{}\r", tool.name()),
+        }
+        let (line, launched) = match &chosen {
+            Some(sel) => {
+                let name = match sel {
+                    Selection::Account(id) => id.as_str(),
+                    Selection::System => "system",
+                };
+                (
+                    format!("{}='{}' {}\r", tool.override_env(), name, tool.name()),
+                    sel.clone().into(),
+                )
+            }
+            // Accounts not loaded yet: the shim reads the selection; the account is unknown.
+            None => (
+                format!("{}\r", tool.name()),
+                crate::session_accounts::Launched::Unknown,
+            ),
         };
         self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
     }
@@ -1811,7 +1909,12 @@ impl WorkspaceView {
         }
         let (_, branch, _) = self.header_parts(&wt);
         let label = branch.unwrap_or_else(|| wt.display().to_string());
-        self.changes = Some(DiffView::open(self.jobs.sibling(), wt, label));
+        let jobs = self
+            .changes_jobs
+            .get_or_insert_with(|| self.jobs.sibling())
+            .clone();
+        self.changes_opens += 1;
+        self.changes = Some(DiffView::open(jobs, wt, label));
     }
 
     /// Draw the CHANGES view when open (true), following the selected worktree; it closes
@@ -1821,8 +1924,29 @@ impl WorkspaceView {
             return false;
         }
         if self.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
-            self.changes = None;
-            self.open_changes();
+            // Wait for the selection to rest: each step would otherwise start a git run.
+            let now = Instant::now();
+            let Some(target) = self.layout.selected.clone() else {
+                self.changes = None;
+                return false;
+            };
+            let since = match &self.changes_retarget {
+                Some((p, t)) if *p == target => *t,
+                _ => {
+                    self.changes_retarget = Some((target, now));
+                    now
+                }
+            };
+            if now.saturating_duration_since(since) >= CHANGES_DEBOUNCE {
+                self.changes_retarget = None;
+                self.changes = None;
+                self.open_changes();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(CHANGES_DEBOUNCE - now.saturating_duration_since(since));
+            }
+        } else {
+            self.changes_retarget = None;
         }
         let keys = self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
         let Some(view) = &mut self.changes else {
@@ -2052,8 +2176,11 @@ impl WorkspaceView {
             TabAction::Select(i) => self.run(Command::SelectTab(i)),
             TabAction::Close(i) => self.request_close_tab(Some(i)),
             TabAction::New => {
-                // The `+` toggles the launcher; a press on it never counted as outside.
-                if self.launcher.take().is_none() {
+                // The `+` toggles the launcher under its own group; from another group's `+`
+                // it moves there.
+                let same = self.launcher.is_some() && self.launcher_group == Some(group);
+                self.launcher = None;
+                if !same {
                     self.open_launcher(Some(group));
                 }
             }
@@ -2210,7 +2337,7 @@ impl WorkspaceView {
             let keyboard =
                 self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
             let resp = view.ui(ui, term_rect, focused && keyboard);
-            if !focused && (resp.clicked() || resp.drag_started()) {
+            if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
             }
         }
@@ -2685,8 +2812,8 @@ impl WorkspaceView {
             Dialog::AddRepo { .. } => "git repo or folder".to_owned(),
             Dialog::NewWorktree { repo_name, .. } => format!("in {repo_name}"),
             Dialog::Delete { .. } => "worktree + branch".to_owned(),
-            Dialog::Close { tab: Some(_), .. } => "tab".to_owned(),
-            Dialog::Close { tab: None, .. } => "pane".to_owned(),
+            Dialog::Close { tab: true, .. } => "tab".to_owned(),
+            Dialog::Close { tab: false, .. } => "pane".to_owned(),
         };
         let spec = match &dialog {
             Dialog::AddRepo { .. } => band::BandSpec {
@@ -2862,7 +2989,7 @@ impl WorkspaceView {
                         delete_ui(ui, *terminals, preview, note, error, status, pending)
                     }
                 }
-                Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
+                Dialog::Close { tab, agents, .. } => close_ui(ui, *tab, *agents),
             }
         });
         let busy = match &dialog {
@@ -2907,8 +3034,17 @@ impl WorkspaceView {
                 }
                 self.start_refresh();
             }
-            DialogOutcome::CloseConfirmed(None) => self.close_pane(),
-            DialogOutcome::CloseConfirmed(Some(i)) => self.close_tab(Some(i)),
+            DialogOutcome::CloseConfirmed => {
+                if let Dialog::Close {
+                    sessions,
+                    tab,
+                    epoch,
+                    agents,
+                } = dialog
+                {
+                    self.close_confirmed(sessions, tab, epoch, agents);
+                }
+            }
         }
     }
 }
@@ -3247,7 +3383,7 @@ fn delete_ui(
     DialogOutcome::Keep
 }
 
-fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutcome {
+fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
     band::line(
         ui,
         Icon::CircleStop,
@@ -3260,7 +3396,7 @@ fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutco
         Foot {
             hint: "esc cancels · enter stops and closes",
             act: controls::Action::StopAgentTerminal,
-            label: Some(if tab.is_some() {
+            label: Some(if tab {
                 "stop & close tab"
             } else {
                 "stop & close pane"
@@ -3276,7 +3412,7 @@ fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutco
         return DialogOutcome::Cancel;
     }
     if act || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        return DialogOutcome::CloseConfirmed(tab);
+        return DialogOutcome::CloseConfirmed;
     }
     DialogOutcome::Keep
 }
@@ -3389,13 +3525,29 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
         i.events.retain(|e| match e {
             Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 repeat,
                 modifiers,
-                ..
-            } => match command_for(*key, *modifiers) {
-                // A held close key must not close pane after pane: only a fresh press counts.
-                Some(Command::CloseTab | Command::ClosePane) if *repeat => false,
+            } => match command_for(
+                // macOS Option changes the logical key (⌥T types `†`): with Option held the
+                // physical key is the one the shortcut names.
+                if modifiers.alt {
+                    physical_key.unwrap_or(*key)
+                } else {
+                    *key
+                },
+                *modifiers,
+            ) {
+                // A held key must not close pane after pane, nor open or start tab after
+                // tab: only a fresh press counts.
+                Some(
+                    Command::CloseTab
+                    | Command::ClosePane
+                    | Command::OpenLauncher
+                    | Command::NewClaudeTab
+                    | Command::NewCodexTab,
+                ) if *repeat => false,
                 Some(c) => {
                     out.push(c);
                     false
@@ -3422,6 +3574,10 @@ mod tests {
     }
     mod notify_view_tests {
         include!("notify_glue_tests.rs");
+    }
+    /// The final-review fix wave (`fix_tests.rs`).
+    mod fix_tests {
+        include!("fix_tests.rs");
     }
     /// The quick-open launcher through the whole view (`launcher_tests.rs`).
     mod launcher_tests {
@@ -3619,7 +3775,13 @@ mod tests {
                 repeat: false,
                 modifiers,
             }]);
-            self.frame(vec![]);
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }]);
         }
 
         /// One key press with `modifiers`, then a frame without events.
@@ -3631,7 +3793,14 @@ mod tests {
                 repeat: false,
                 modifiers,
             }]);
-            self.frame(vec![]);
+            // The release: egui reads a second press of a key still down as a repeat.
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }]);
         }
 
         /// ⌘T, then Enter on the launcher's default row (Terminal): a new shell, as ⌘T was
@@ -4465,6 +4634,9 @@ mod tests {
         h.settle();
         h.cmd(egui::Key::C, true);
         h.view.select(Path::new("/r/app-x"));
+        h.frame(vec![]);
+        // It follows once the selection has rested (see the debounce).
+        std::thread::sleep(CHANGES_DEBOUNCE + Duration::from_millis(60));
         h.frame(vec![]);
         let open = h.view.changes.as_ref().expect("still open");
         assert_eq!(open.worktree(), Path::new("/r/app-x"));

@@ -61,6 +61,8 @@ pub struct TerminalView {
     selection: Option<Anchored>,
     /// The Cmd+F find bar, while open.
     find: Option<FindBar>,
+    /// The bar was pressed on the last frame.
+    bar_pressed: bool,
 }
 
 /// Text shown once the session's process has ended.
@@ -82,6 +84,7 @@ impl TerminalView {
             scroll_acc: 0.0,
             selection: None,
             find: None,
+            bar_pressed: false,
         }
     }
 
@@ -94,6 +97,11 @@ impl TerminalView {
     #[cfg(test)]
     pub(crate) fn find_mut(&mut self) -> Option<&mut FindBar> {
         self.find.as_mut()
+    }
+
+    /// The find bar was pressed on the last frame (the pane should take the focus).
+    pub fn bar_pressed(&self) -> bool {
+        self.bar_pressed
     }
 
     #[allow(dead_code, reason = "contract API; the integration track uses it")]
@@ -268,7 +276,8 @@ impl TerminalView {
             );
         }
         if let Some(find) = &mut self.find {
-            let out = find.show(ui, rect, self.backend.as_ref(), self.id, &screen);
+            let out = find.show(ui, rect, self.backend.as_ref(), self.id, &screen, focused);
+            self.bar_pressed = out.pressed;
             if out.close {
                 self.close_find(&response);
             }

@@ -48,7 +48,14 @@ pub struct Outcome {
     pub close: bool,
     /// The viewport was scrolled: fetch the screen again.
     pub scrolled: bool,
+    /// The bar was pressed on this frame (a pane that does not have the focus should take it).
+    pub pressed: bool,
 }
+
+/// A search that comes back lost is asked again this long after, at most `LOST_RETRIES`
+/// times in a row (a backend that stays away is not hammered).
+const LOST_RETRY: f64 = 1.0;
+const LOST_RETRIES: u8 = 5;
 
 /// A search the backend is still answering.
 struct Inflight {
@@ -80,6 +87,24 @@ pub struct FindBar {
     want_focus: bool,
     /// The user clicked the terminal: it types into the PTY again while the bar stays open.
     terminal_typing: bool,
+    /// This pane had the keyboard last frame, and the pass it was last updated in.
+    was_focused: bool,
+    last_pass: u64,
+    /// The pane lost the keyboard while the field had it: give the field back on return.
+    restore_field: bool,
+    /// Scrollback position last frame, and frames to go before a move of it counts as output
+    /// rather than the user's own scrolling.
+    last_offset: u32,
+    recent_input: u8,
+    /// Output seen while scrolled back (the viewport stays on its text, so the fingerprint
+    /// cannot see it), and the count the current matches were found at.
+    output_rev: u64,
+    searched_rev: u64,
+    /// The last search was lost (reconnect, takeover): the old matches stay, shown as `…`,
+    /// until the retry answers. When it was lost (NaN: not stamped yet) and how many times
+    /// in a row.
+    lost_at: Option<f64>,
+    lost: u8,
 }
 
 impl Default for FindBar {
@@ -105,6 +130,15 @@ impl FindBar {
             pending_last: 0.0,
             want_focus: true,
             terminal_typing: false,
+            was_focused: true,
+            last_pass: 0,
+            restore_field: false,
+            last_offset: 0,
+            recent_input: 0,
+            output_rev: 0,
+            searched_rev: 0,
+            lost_at: None,
+            lost: 0,
         }
     }
 
@@ -139,7 +173,7 @@ impl FindBar {
         if self.query.is_empty() {
             return String::new();
         }
-        if self.inflight.as_ref().is_some_and(|i| i.fresh) {
+        if self.inflight.as_ref().is_some_and(|i| i.fresh) || self.lost_at.is_some() {
             return "…".to_owned();
         }
         let text = counter_text(&self.requested.0, self.matches.len(), self.current);
@@ -190,6 +224,11 @@ impl FindBar {
         self.requested = (self.query.clone(), self.case_sensitive);
         self.pending_first = None;
         self.inflight = None;
+        self.lost_at = None;
+        if fresh {
+            self.lost = 0;
+        }
+        self.searched_rev = self.output_rev;
         if self.query.is_empty() {
             self.apply(SearchResult::default(), true);
             self.fingerprint = fingerprint(screen, self.visible_only);
@@ -241,10 +280,23 @@ impl FindBar {
         let result = match backend.search_poll(id, ticket) {
             SearchPoll::Pending => return false,
             SearchPoll::Ready(r) => r,
-            // Replaced or lost: no matches rather than waiting forever (the next change of
-            // the query or screen asks again).
-            SearchPoll::Lost => SearchResult::default(),
+            // Replaced or lost (a reconnect, a daemon takeover): keep what was found, show it
+            // as pending and ask again shortly, rather than claiming "0 results".
+            SearchPoll::Lost => {
+                self.inflight = None;
+                if fresh {
+                    // Another query's hits must not stay highlighted.
+                    self.matches.clear();
+                    self.current = None;
+                }
+                self.lost += 1;
+                if self.lost <= LOST_RETRIES {
+                    self.lost_at = Some(f64::NAN);
+                }
+                return false;
+            }
         };
+        self.lost = 0;
         self.inflight = None;
         self.apply(result, fresh);
         fresh && self.scroll_to_current(backend, id)
@@ -267,6 +319,67 @@ impl FindBar {
         self.scroll_to_current(backend, id)
     }
 
+    /// Which pane has the keyboard changes with groups, tabs and worktrees. A pane that lost it
+    /// while its field had the keys gets the field back on return (also after not being drawn
+    /// at all meanwhile, e.g. on another tab).
+    fn track_focus(&mut self, ui: &Ui, focused: bool) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if pass > self.last_pass + 1 {
+            // Not drawn for a while: it was not focused then.
+            if self.was_focused && !self.terminal_typing {
+                self.restore_field = true;
+            }
+            self.was_focused = false;
+        }
+        self.last_pass = pass;
+        if self.was_focused && !focused && !self.terminal_typing {
+            self.restore_field = true;
+        }
+        if focused && !self.was_focused && self.restore_field {
+            self.restore_field = false;
+            self.want_focus = true;
+        }
+        self.was_focused = focused;
+    }
+
+    /// Output arriving while the view is scrolled back leaves the viewport on its text and
+    /// only grows the scrollback offset (the fingerprint of a scrolled view is `None`). A rise
+    /// of the offset that no input of the user's explains is such output: rebase the hits
+    /// (every live-relative line moves up by the rows added) and search again.
+    fn track_output(&mut self, ui: &Ui, screen: &Screen) {
+        let user = ui.input(|i| {
+            i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.pointer.any_down()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Ime(_)
+                            | egui::Event::PointerButton { .. }
+                    )
+                })
+        });
+        if user {
+            self.recent_input = 3;
+        }
+        let quiet = self.recent_input == 0;
+        self.recent_input = self.recent_input.saturating_sub(1);
+        let offset = u32::try_from(screen.display_offset).unwrap_or(u32::MAX);
+        if quiet && !self.visible_only && self.last_offset > 0 && offset > self.last_offset {
+            let rows = offset - self.last_offset;
+            for m in &mut self.matches {
+                m.line -= rows as i32;
+                m.end_line -= rows as i32;
+            }
+            self.history += rows;
+            self.output_rev += 1;
+        }
+        self.last_offset = offset;
+    }
+
     /// Keys, debounce and search for this frame; runs before the terminal handles input.
     /// `focused`: this pane has the keyboard. Returns whether the viewport scrolled.
     pub fn update(
@@ -280,6 +393,7 @@ impl FindBar {
         let now = ui.input(|i| i.time);
         let mut out = Outcome::default();
         let mut nav: Option<bool> = None;
+        self.track_focus(ui, focused);
         if focused {
             let (shift, none) = (Modifiers::SHIFT, Modifiers::NONE);
             let cmd_shift = Modifiers::MAC_CMD | Modifiers::SHIFT;
@@ -310,17 +424,35 @@ impl FindBar {
         if let Some(forward) = nav {
             out.scrolled |= self.navigate(forward, backend, id, screen);
         }
+        if self.lost_at.is_some_and(f64::is_nan) {
+            self.lost_at = Some(now);
+        }
+        self.track_output(ui, screen);
 
         // Real debounce: every change (typing, output) restarts the quiet period, but a search
         // never waits longer than MAX_WAIT since the first unsearched change.
         let fp = fingerprint(screen, self.visible_only).or(self.fingerprint);
-        let sig = (self.query.clone(), self.case_sensitive, fp);
+        let sig = (
+            self.query.clone(),
+            self.case_sensitive,
+            fp.map(|f| f ^ self.output_rev),
+        );
         if sig != self.seen {
             self.seen = sig;
             self.pending_last = now;
             self.pending_first.get_or_insert(now);
         }
-        let dirty = self.query_stale() || fp != self.fingerprint;
+        let lost_due = self.lost_at.is_some_and(|t| now - t >= LOST_RETRY);
+        if let Some(t) = self.lost_at.filter(|_| !lost_due) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    (LOST_RETRY - (now - t)).max(0.0),
+                ));
+        }
+        let dirty = self.query_stale()
+            || fp != self.fingerprint
+            || self.output_rev != self.searched_rev
+            || lost_due;
         if dirty {
             let first = *self.pending_first.get_or_insert(now);
             if now - self.pending_last >= DEBOUNCE || now - first >= MAX_WAIT {
@@ -336,6 +468,8 @@ impl FindBar {
             self.pending_first = None;
         }
         if out.scrolled {
+            // Our own scroll moves the offset: not output.
+            self.recent_input = 3;
             // The scrolled screen is what the matches were found on.
             if let Some(s) = backend.screen(id) {
                 self.fingerprint = fingerprint(&s, self.visible_only);
@@ -353,6 +487,7 @@ impl FindBar {
         backend: &dyn Backend,
         id: SessionId,
         screen: &Screen,
+        focused: bool,
     ) -> Outcome {
         let mut out = Outcome::default();
         let w = BAR_W.min((pane.width() - 2.0 * BAR_MARGIN).max(0.0));
@@ -360,7 +495,15 @@ impl FindBar {
             pos2(pane.max.x - w - BAR_MARGIN, pane.min.y + BAR_MARGIN),
             vec2(w, BAR_H),
         );
-        // Clicks between the controls must not reach the terminal's selection.
+        // A press on the bar of a pane without the keyboard takes it (the pane focuses, the
+        // field gets the cursor); clicks between the controls never reach the terminal.
+        out.pressed = ui.input(|i| {
+            i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| bar.contains(p))
+        });
+        if out.pressed && !focused {
+            self.want_focus = true;
+            self.terminal_typing = false;
+        }
         ui.interact(
             bar,
             egui::Id::unique(("22nd-find-bar", id)),
@@ -383,7 +526,12 @@ impl FindBar {
         row.spacing_mut().text_edit_width = (inner.width() - fixed).max(40.0);
         let before = self.query.clone();
         let field = twenty2nd_ui::widgets::field(&mut row, &mut self.query, "find");
-        if self.want_focus {
+        if !focused {
+            // Another pane has the keyboard: this field must not keep egui's focus.
+            if field.has_focus() {
+                field.surrender_focus();
+            }
+        } else if self.want_focus {
             field.request_focus();
             self.want_focus = false;
         }
@@ -669,6 +817,8 @@ mod tests {
         ticket: AtomicU64,
         ready: Mutex<Option<(u64, SearchResult)>>,
         scrolled_to: Mutex<Vec<i32>>,
+        /// While set, a search's answer is lost (a reconnect).
+        lose: AtomicBool,
     }
 
     impl twenty2nd_client::Backend for Probe {
@@ -713,6 +863,10 @@ mod tests {
             if self.hold.load(Ordering::SeqCst) {
                 return SearchPoll::Pending;
             }
+            if self.lose.load(Ordering::SeqCst) {
+                *lock(&self.ready) = None;
+                return SearchPoll::Lost;
+            }
             let mut ready = lock(&self.ready);
             match ready.take() {
                 Some((t, r)) if t == ticket => SearchPoll::Ready(r),
@@ -747,6 +901,8 @@ mod tests {
         view: TerminalView,
         time: f64,
         textures: raster::Textures,
+        /// Whether the pane has the keyboard (groups and tabs move it).
+        focused: bool,
     }
 
     fn put(backend: &FakeBackend, rows: &[&str]) {
@@ -776,6 +932,7 @@ mod tests {
             ticket: AtomicU64::new(0),
             ready: Mutex::new(None),
             scrolled_to: Default::default(),
+            lose: AtomicBool::new(false),
         });
         let view = TerminalView::new(probe.clone(), SESSION);
         let mut r = Rig {
@@ -784,6 +941,7 @@ mod tests {
             view,
             time: 1.0,
             textures: raster::Textures::default(),
+            focused: true,
         };
         r.frame(vec![]);
         r
@@ -802,9 +960,10 @@ mod tests {
                 ..Default::default()
             };
             let view = &mut self.view;
+            let focused = self.focused;
             let mut out = self.ctx.run_ui(input, |ui| {
                 let rect = ui.max_rect();
-                view.ui(ui, rect, true);
+                view.ui(ui, rect, focused);
             });
             self.textures.apply(&out.textures_delta);
             out.textures_delta.clear();
@@ -859,6 +1018,154 @@ mod tests {
     }
 
     const GRID: &[&str] = &["foo bar foo", "nothing here", "Foo baz"];
+
+    fn set_offset(r: &Rig, n: usize) {
+        if let Some(s) = lock(&r.probe.inner.screens).get_mut(&SESSION) {
+            s.display_offset = n;
+        }
+    }
+
+    #[test]
+    fn a_pane_that_loses_the_keyboard_lets_go_of_the_field_and_gets_it_back() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        assert!(r.ctx.memory(|m| m.focused()).is_some());
+        // Focus moves to another pane.
+        r.focused = false;
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(
+            r.ctx.memory(|m| m.focused()).is_none(),
+            "egui focus released"
+        );
+        r.frame(vec![Event::Text("zz".into())]);
+        r.press(egui::Key::Enter, Modifiers::NONE);
+        assert_eq!(r.view.find().unwrap().query, "", "no key reached the field");
+        assert!(r.writes().is_empty(), "nor the PTY");
+        // And back: the field has the keys again.
+        r.focused = true;
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.ctx.memory(|m| m.focused()).is_some());
+        r.frame(vec![Event::Text("ab".into())]);
+        assert_eq!(r.view.find().unwrap().query, "ab");
+        assert!(r.writes().is_empty());
+    }
+
+    #[test]
+    fn a_pane_that_was_not_drawn_meanwhile_also_gets_the_field_back() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        // Other tab: this view is not drawn for a while.
+        for _ in 0..5 {
+            r.ctx
+                .run_ui(
+                    egui::RawInput {
+                        time: Some(r.time),
+                        ..Default::default()
+                    },
+                    |_| {},
+                )
+                .textures_delta
+                .clear();
+        }
+        // Not yet drawn again: somebody else took egui's focus.
+        r.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::unique("elsewhere")));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.frame(vec![Event::Text("ok".into())]);
+        assert_eq!(r.view.find().unwrap().query, "ok");
+    }
+
+    #[test]
+    fn pressing_the_bar_of_an_unfocused_pane_asks_for_the_focus_and_the_field() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        r.focused = false;
+        r.frame(vec![]);
+        let at = egui::pos2(430.0, 29.0);
+        r.frame(vec![Event::PointerMoved(at)]);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        r.frame(vec![button(true)]);
+        assert!(r.view.bar_pressed(), "the workspace focuses this pane");
+        r.frame(vec![button(false)]);
+        // The workspace gave it the focus.
+        r.focused = true;
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.ctx.memory(|m| m.focused()).is_some());
+        r.frame(vec![Event::Text("q".into())]);
+        assert_eq!(r.view.find().unwrap().query, "q");
+        // A press elsewhere (not the bar) is not a bar press.
+        r.frame(vec![Event::PointerMoved(egui::pos2(100.0, 300.0))]);
+        r.frame(vec![Event::PointerButton {
+            pos: egui::pos2(100.0, 300.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(!r.view.bar_pressed());
+    }
+
+    #[test]
+    fn output_while_scrolled_back_rebases_the_hits_and_searches_again() {
+        let mut r = rig(GRID, Some(vec![hit(-5)]));
+        r.probe.history.store(100, Ordering::SeqCst);
+        set_offset(&r, 5);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -5);
+        let searches = r.probe.searches.load(Ordering::SeqCst);
+        // Three rows of output arrive; the view stays on its text, so only the offset grows.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-8)]);
+        r.probe.history.store(103, Ordering::SeqCst);
+        set_offset(&r, 8);
+        r.frame(vec![]);
+        assert_eq!(
+            r.view.find().unwrap().matches()[0].line,
+            -8,
+            "rebased at once, not left on the old rows"
+        );
+        // The re-search follows once the debounce passes.
+        r.wait(0.5);
+        assert!(r.probe.searches.load(Ordering::SeqCst) > searches);
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -8);
+        // The user's own scrolling is not output.
+        let searches = r.probe.searches.load(Ordering::SeqCst);
+        r.press(egui::Key::PageUp, Modifiers::SHIFT);
+        set_offset(&r, 11);
+        r.frame(vec![]);
+        r.wait(0.5);
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -8);
+        assert_eq!(r.probe.searches.load(Ordering::SeqCst), searches);
+    }
+
+    #[test]
+    fn a_lost_search_keeps_the_hits_and_is_asked_again() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.counter(), "3/3");
+        let searches = r.probe.searches.load(Ordering::SeqCst);
+        // The daemon is upgraded: the next answer is lost.
+        r.probe.lose.store(true, Ordering::SeqCst);
+        r.frame(vec![Event::Text(String::new())]);
+        r.view.find_mut().unwrap().output_rev += 1;
+        r.wait(0.4);
+        assert_eq!(r.view.find().unwrap().matches().len(), 3, "old hits kept");
+        assert_eq!(r.counter(), "…", "shown as pending, not 0 results");
+        // The new daemon answers: the retry (after a second) restores the counter.
+        r.probe.lose.store(false, Ordering::SeqCst);
+        r.wait(1.5);
+        assert!(r.probe.searches.load(Ordering::SeqCst) > searches + 1);
+        assert_eq!(r.counter(), "3/3");
+    }
 
     #[test]
     fn cmd_f_opens_and_focuses_the_field() {

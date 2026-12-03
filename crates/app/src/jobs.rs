@@ -11,6 +11,8 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 type Job = Box<dyn FnOnce() + Send>;
 
 /// A single worker thread running closures in order; the UI repaints when one finishes.
+/// Clones share the worker (it ends when the last one is dropped).
+#[derive(Clone)]
 pub struct Jobs {
     tx: mpsc::Sender<Job>,
     ctx: egui::Context,

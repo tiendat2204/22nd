@@ -1,0 +1,420 @@
+// Final-review fix wave, through the view. Included from `workspace_view::tests`.
+
+use super::*;
+
+fn agent_status() -> twenty2nd_proto::AgentStatus {
+    twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state: AgentState::Running,
+        attention: false,
+    }
+}
+
+fn make_agent(h: &mut Harness, id: SessionId) {
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status = agent_status();
+    }
+    // Through the poll, so a list asked for before the change cannot undo it.
+    h.until(|v| {
+        v.infos
+            .get(&id)
+            .is_some_and(|i| i.status.agent.is_some())
+    });
+}
+
+/// The first session of each tab of the selected worktree's focused group.
+fn tab_sessions(h: &Harness) -> Vec<SessionId> {
+    let sel = h.view.layout.selected.clone().unwrap();
+    h.view.layout.worktrees[&sel]
+        .focused_group()
+        .tabs
+        .iter()
+        .map(|t| t.leaves()[0].1)
+        .collect()
+}
+
+fn kills(h: &Harness) -> Vec<SessionId> {
+    h.backend
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Kill(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn three_agent_tabs() -> (Harness, Vec<SessionId>) {
+    let mut h = Harness::new();
+    h.view.run(Command::NewTab);
+    h.settle();
+    h.view.run(Command::NewTab);
+    h.settle();
+    let ids = tab_sessions(&h);
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        make_agent(&mut h, *id);
+    }
+    (h, ids)
+}
+
+#[test]
+fn close_band_keeps_its_target_when_tabs_shift() {
+    let (mut h, ids) = three_agent_tabs();
+    // The band opens for the middle tab...
+    h.view.request_close_tab(Some(1));
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: true, .. })));
+    // ...and the first tab goes meanwhile (a kill finished): indexes shift.
+    lock(&h.backend.infos).remove(&ids[0]);
+    h.view.forget_pane(ids[0]);
+    assert_eq!(tab_sessions(&h), vec![ids[1], ids[2]]);
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.until(|v| v.closing.is_empty());
+    assert_eq!(kills(&h), vec![ids[1]], "only the tab the band was opened for");
+}
+
+#[test]
+fn close_band_does_nothing_when_its_target_is_gone() {
+    let (mut h, ids) = three_agent_tabs();
+    h.view.request_close_tab(Some(2));
+    lock(&h.backend.infos).remove(&ids[2]);
+    h.view.forget_pane(ids[2]);
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle();
+    assert!(kills(&h).is_empty());
+    assert_eq!(tab_sessions(&h).len(), 2);
+}
+
+#[test]
+fn close_band_pane_target_is_the_pane_not_the_focus() {
+    let (mut h, ids) = three_agent_tabs();
+    // Band for the active (last) tab's pane; focus then moves to the first tab.
+    h.view.request_close_pane();
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: false, .. })));
+    h.view.run(Command::SelectTab(0));
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.until(|v| v.closing.is_empty());
+    assert_eq!(kills(&h), vec![ids[2]]);
+}
+
+#[test]
+fn close_band_asks_again_when_more_agents_appeared() {
+    let mut h = Harness::new();
+    h.view.run(Command::SplitRight);
+    h.settle();
+    let tab = h.tab();
+    let sessions: Vec<SessionId> = tab.leaves().iter().map(|(_, s)| *s).collect();
+    assert_eq!(sessions.len(), 2);
+    make_agent(&mut h, sessions[0]);
+    h.view.request_close_tab(None);
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { agents: 1, .. })));
+    // A second agent starts in the other pane while the band is open.
+    make_agent(&mut h, sessions[1]);
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.settle();
+    assert!(kills(&h).is_empty(), "nothing stopped without a fresh confirmation");
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { agents: 2, .. })));
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.until(|v| v.closing.is_empty());
+    assert_eq!(kills(&h).len(), 2);
+}
+
+#[test]
+fn close_band_from_another_epoch_does_nothing() {
+    let (mut h, ids) = three_agent_tabs();
+    h.view.request_close_tab(Some(1));
+    let Some(Dialog::Close { sessions, tab, agents, .. }) = h.view.dialog.take() else {
+        panic!("band")
+    };
+    // Same ids, another lineage.
+    h.view.close_confirmed(sessions, tab, Some(99), agents);
+    h.settle();
+    assert!(kills(&h).is_empty());
+    assert_eq!(tab_sessions(&h), ids);
+}
+
+fn key_event(
+    key: egui::Key,
+    physical: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    repeat: bool,
+) -> Event {
+    Event::Key {
+        key,
+        physical_key: physical,
+        pressed: true,
+        repeat,
+        modifiers,
+    }
+}
+
+/// Release `key`, so the next press of it is a fresh one to egui.
+fn release(h: &mut Harness, key: egui::Key, modifiers: egui::Modifiers) {
+    h.frame(vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers,
+    }]);
+}
+
+fn cmd_alt() -> egui::Modifiers {
+    egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        alt: true,
+        ..Default::default()
+    }
+}
+
+fn cmd_only() -> egui::Modifiers {
+    egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn option_changed_logical_key_still_runs_the_shortcut_by_its_physical_key() {
+    let mut h = Harness::new();
+    // Claude is not installed here, so the shortcut's effect is its message.
+    h.frame(vec![key_event(
+        egui::Key::Z,
+        Some(egui::Key::T),
+        cmd_alt(),
+        false,
+    )]);
+    h.frame(vec![]);
+    assert_eq!(h.view.message.as_deref(), Some("claude is not installed"));
+    h.view.message = None;
+    release(&mut h, egui::Key::Z, cmd_alt());
+    h.frame(vec![key_event(
+        egui::Key::Z,
+        Some(egui::Key::C),
+        cmd_alt(),
+        false,
+    )]);
+    assert_eq!(h.view.message.as_deref(), Some("codex is not installed"));
+    // Without Option the logical key rules (other layouts keep their letters).
+    h.view.message = None;
+    h.frame(vec![key_event(
+        egui::Key::K,
+        Some(egui::Key::T),
+        cmd_only(),
+        false,
+    )]);
+    assert!(h.view.launcher.is_some());
+}
+
+/// The commands `take_commands` takes from one frame holding `events`.
+fn taken(events: Vec<Event>) -> Vec<Command> {
+    let ctx = egui::Context::default();
+    let mut out = Vec::new();
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut full = ctx.run_ui(input, |ui| out = take_commands(ui));
+    full.textures_delta.clear();
+    out
+}
+
+#[test]
+fn held_launcher_and_agent_keys_fire_once() {
+    // A press, then the key repeating: only the press counts.
+    for (key, modifiers, command) in [
+        (egui::Key::T, cmd_only(), Command::OpenLauncher),
+        (egui::Key::K, cmd_only(), Command::OpenLauncher),
+        (egui::Key::T, cmd_alt(), Command::NewClaudeTab),
+        (egui::Key::C, cmd_alt(), Command::NewCodexTab),
+        (egui::Key::W, cmd_only(), Command::ClosePane),
+    ] {
+        let got = taken(vec![
+            key_event(key, None, modifiers, false),
+            key_event(key, None, modifiers, true),
+            key_event(key, None, modifiers, true),
+        ]);
+        assert_eq!(got, vec![command], "{key:?}");
+    }
+    // Keys that should repeat still do.
+    let got = taken(vec![
+        key_event(egui::Key::CloseBracket, None, cmd_only(), false),
+        key_event(egui::Key::CloseBracket, None, cmd_only(), true),
+    ]);
+    assert_eq!(got.len(), 2);
+}
+
+#[test]
+fn another_groups_plus_moves_the_launcher() {
+    let mut h = Harness::new();
+    h.view.run(Command::SplitGroupRight);
+    h.settle();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let groups: Vec<GroupId> = h.view.layout.worktrees[&sel]
+        .groups()
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    let plate = |h: &Harness, g: GroupId| {
+        tabs::new_plate(&h.ctx, &tabs::TabBarOptions::new(("22nd-group-bar", g.0))).unwrap()
+    };
+    h.click(plate(&h, groups[0]).center());
+    assert_eq!(h.view.launcher_group, Some(groups[0]));
+    assert!(h.view.launcher.is_some());
+    h.click(plate(&h, groups[1]).center());
+    assert!(h.view.launcher.is_some(), "moved, not just closed");
+    assert_eq!(h.view.launcher_group, Some(groups[1]));
+    h.click(plate(&h, groups[1]).center());
+    assert!(h.view.launcher.is_none(), "its own plus toggles it off");
+}
+
+#[test]
+fn account_ids_are_quoted_in_the_launch_line() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    let w = wait_writes(&mut h, 1);
+    assert_eq!(w[0].1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+}
+
+#[test]
+fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    // The picker is on `side`; launch with the current account.
+    h.view.launch_agent(Tool::Claude, None);
+    let w = wait_writes(&mut h, 1);
+    let line = w[0].1.clone();
+    assert_eq!(line, b"TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
+    let id = w[0].0;
+    // The owner moves the picker before the agent shows up.
+    h.view
+        .accounts
+        .act(AccountAction::Select(Tool::Claude, Selection::System));
+    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(Selection::System));
+    make_agent(&mut h, id);
+    h.until(|v| v.agent_accounts.get(id).is_some());
+    assert_eq!(
+        h.view.agent_accounts.get(id),
+        Some(&crate::session_accounts::Launched::Account(account("side")))
+    );
+    assert_eq!(wait_writes(&mut h, 1).len(), 1, "nothing was typed again");
+}
+
+#[test]
+fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
+    let mut h = Harness::new();
+    h.cmd(egui::Key::K, false);
+    h.frame(vec![Event::Text("close pane".into())]);
+    h.frame(vec![]);
+    assert_eq!(
+        h.view.launcher.as_ref().unwrap().query(),
+        "close pane"
+    );
+    // `z` and Enter arrive together: "close panez" matches nothing, so Enter runs nothing.
+    let sel = h.view.layout.selected.clone().unwrap();
+    let before = h.view.layout.worktrees[&sel].tabs().count();
+    h.frame(vec![
+        Event::Text("z".into()),
+        Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![]);
+    assert!(h.view.launcher.is_some(), "nothing was picked");
+    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), before);
+    assert!(kills(&h).is_empty());
+    assert_eq!(h.view.launcher.as_ref().unwrap().query(), "close panez");
+}
+
+#[test]
+fn a_new_daemon_epoch_forgets_every_launch_record() {
+    let mut h = Harness::new();
+    h.view.agent_accounts.adopt([5]);
+    h.view
+        .agent_accounts
+        .expect(6, Tool::Claude, crate::session_accounts::Launched::Account(account("old")));
+    assert!(h.view.agent_accounts.get(5).is_some());
+    h.backend.restart_daemon();
+    h.backend.set_epoch(Some(2));
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.view.epoch, Some(2));
+    assert!(h.view.agent_accounts.get(5).is_none());
+    // A new session reusing id 6 with the same tool starts from the picker, not the old record.
+    h.view
+        .agent_accounts
+        .observe([(6, Some(Tool::Claude))], |_| Some(Selection::System), Instant::now());
+    assert_eq!(
+        h.view.agent_accounts.get(6),
+        Some(&crate::session_accounts::Launched::System)
+    );
+}
+
+#[test]
+fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
+    let mut h = Harness::new();
+    h.view.run(Command::ToggleChanges);
+    assert_eq!(h.view.changes_opens, 1);
+    let first = h.view.layout.selected.clone().unwrap();
+    // Hold ⌘⌥↓: five steps, a frame each, far inside the debounce.
+    for _ in 0..5 {
+        h.view.run(Command::NextWorktree);
+        h.frame(vec![]);
+    }
+    let last = h.view.layout.selected.clone().unwrap();
+    assert_ne!(first, last);
+    assert_eq!(h.view.changes_opens, 1, "no view (thread, git run) per step");
+    assert_eq!(h.view.changes.as_ref().unwrap().worktree(), first.as_path());
+    // The selection rests: one retarget.
+    std::thread::sleep(CHANGES_DEBOUNCE + Duration::from_millis(60));
+    h.frame(vec![]);
+    assert_eq!(h.view.changes_opens, 2);
+    assert_eq!(h.view.changes.as_ref().unwrap().worktree(), last.as_path());
+    // The worker is the one made for the first view.
+    assert!(h.view.changes_jobs.is_some());
+}
+
+#[test]
+fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
+    let mut h = Harness::new();
+    h.view.run(Command::SplitGroupRight);
+    h.settle();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let right = h.view.layout.worktrees[&sel].focused;
+    // ⌘F in the right group, then the focus moves to the left one.
+    h.cmd(egui::Key::F, false);
+    h.frame(vec![]);
+    super::launcher_tests::cmd_alt_key(&mut h, egui::Key::ArrowLeft);
+    let left = h.view.layout.worktrees[&sel].focused;
+    assert_ne!(left, right);
+    h.frame(vec![]);
+    // The right group's find field is clicked.
+    let body = h
+        .view
+        .group_bodies
+        .iter()
+        .find(|(g, _)| *g == right)
+        .map(|(_, r)| *r)
+        .unwrap();
+    let at = egui::pos2(body.max.x - 400.0 - 8.0 + 40.0, body.min.y + PANE_HEAD_H + 8.0 + 21.0);
+    h.click(at);
+    assert_eq!(
+        h.view.layout.worktrees[&sel].focused,
+        right,
+        "the pane of the clicked bar took the focus"
+    );
+    // Its field has the keys: typing lands in the query, not in a PTY.
+    let mark = h.backend.calls().len();
+    h.frame(vec![Event::Text("zq".into())]);
+    h.frame(vec![]);
+    assert!(!h.backend.calls()[mark..]
+        .iter()
+        .any(|c| matches!(c, Call::Write(..))));
+}

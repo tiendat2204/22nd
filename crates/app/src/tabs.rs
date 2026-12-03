@@ -8,6 +8,7 @@ use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
 use twenty2nd_ui::tokens::{FONT_BODY_SIZE, LAYOUT_TAB_PAD, PLATE_ICON_ONLY, PLATE_SM_ICON_ONLY};
+use twenty2nd_ui::widgets;
 
 use crate::chrome;
 use crate::controls::{self, Action};
@@ -235,6 +236,36 @@ pub fn fit_widths(natural: &[f32], viewport: f32, min: f32) -> Vec<f32> {
     natural.iter().map(|w| w.min(cap)).collect()
 }
 
+/// How the group plates (split right / down, close) are laid out in the room a bar has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsMode {
+    /// Icon plates with their key hints.
+    Full,
+    /// Icon plates only.
+    Compact,
+    /// One `…` plate that opens them as a menu.
+    Overflow,
+}
+
+/// The widest layout of `count` plates (with `hints_w` of key hints) that still leaves a tab
+/// its minimum width next to the new-tab plate in a bar `bar_w` wide, with its width; `None`
+/// when not even the `…` plate fits (a tiny bar).
+pub fn tools_mode(bar_w: f32, new_w: f32, count: usize, hints_w: f32) -> Option<(ToolsMode, f32)> {
+    if count == 0 {
+        return None;
+    }
+    let room = bar_w - new_w - MIN_TAB_W;
+    let compact = 2.0 * 10.0 + count as f32 * (PLATE_ICON_ONLY + 4.0);
+    let overflow = 2.0 * 10.0 + PLATE_ICON_ONLY + 4.0;
+    [
+        (ToolsMode::Full, compact + hints_w),
+        (ToolsMode::Compact, compact),
+        (ToolsMode::Overflow, overflow),
+    ]
+    .into_iter()
+    .find(|(_, w)| *w <= room)
+}
+
 /// Where everything sits in one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -394,11 +425,15 @@ pub fn show(
             }
         })
         .sum();
-    let tools_w = if tools.is_empty() {
-        0.0
+    let new_w = if opts.new_tab_plate {
+        PLATE_ICON_ONLY + 2.0 * CELL_PAD
     } else {
-        2.0 * 10.0 + tools.len() as f32 * (PLATE_ICON_ONLY + 4.0) + hints_w
+        0.0
     };
+    // Close Group and the splits stay reachable on a narrow bar: icon plates without their
+    // hints, then one `…` menu.
+    let (mode, tools_w) =
+        tools_mode(rect.width(), new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0));
     let plan = Plan::new(rect, &natural, tools_w, opts);
 
     // Scroll state: the offset, and what was active when it last followed the active tab.
@@ -525,6 +560,20 @@ pub fn show(
         let inner = tools_rect.shrink2(vec2(10.0, 0.0));
         controls::in_rect(ui, inner, false, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if mode == ToolsMode::Overflow {
+                let more =
+                    controls::button(ui, Action::GroupMenu, false).on_hover_text("Group actions");
+                egui::Popup::menu(&more).show(|ui| {
+                    for (_, _, hover, out) in &tools {
+                        // The hover text already names the key.
+                        if widgets::text_button(ui, hover).clicked() {
+                            action = Some(*out);
+                            ui.close();
+                        }
+                    }
+                });
+                return;
+            }
             for (act, key, hover, out) in tools {
                 if controls::button(ui, act, false)
                     .on_hover_text(hover)
@@ -532,7 +581,7 @@ pub fn show(
                 {
                     action = Some(out);
                 }
-                if key.is_empty() {
+                if key.is_empty() || mode == ToolsMode::Compact {
                     continue;
                 }
                 let g = ui
@@ -572,6 +621,125 @@ mod tests {
                 agent,
                 ..Default::default()
             },
+        }
+    }
+
+    #[test]
+    fn group_plates_degrade_to_icons_then_a_menu_but_never_vanish() {
+        let new_w = PLATE_ICON_ONLY + 2.0 * CELL_PAD;
+        let hints = 90.0;
+        let mode = |w: f32| tools_mode(w, new_w, 3, hints).map(|(m, _)| m);
+        assert_eq!(mode(1000.0), Some(ToolsMode::Full));
+        assert_eq!(mode(250.0), Some(ToolsMode::Overflow));
+        // Every width down to the smallest bar that has room for a tab gets some form.
+        let mut last = ToolsMode::Full;
+        for w in (200..=1000).rev().step_by(5) {
+            let m = mode(w as f32);
+            if let Some(m) = m {
+                let rank = |m: ToolsMode| match m {
+                    ToolsMode::Full => 0,
+                    ToolsMode::Compact => 1,
+                    ToolsMode::Overflow => 2,
+                };
+                assert!(rank(m) >= rank(last), "narrower never gets a wider form");
+                last = m;
+            }
+        }
+        assert!(
+            (200..=1000)
+                .map(|w| mode(w as f32))
+                .any(|m| m == Some(ToolsMode::Compact)),
+            "a width in between uses icon-only plates"
+        );
+        // The form always fits next to a tab's minimum width.
+        for w in 150..1000 {
+            if let Some((_, tw)) = tools_mode(w as f32, new_w, 3, hints) {
+                assert!(tw + new_w + MIN_TAB_W <= w as f32);
+            }
+        }
+        assert_eq!(tools_mode(1000.0, new_w, 0, 0.0), None);
+    }
+
+    /// Text shapes of one frame with the top-left of each: `(text, pos)`.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn walk(s: &egui::Shape, v: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+                egui::Shape::Text(t) => v.push((t.galley.text().to_owned(), t.pos)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    #[test]
+    fn a_250px_bar_still_reaches_close_group_and_the_splits() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::install_style(&ctx);
+        let tabs = [tab("zsh", false, false)];
+        let mut opts = TabBarOptions::new("narrow");
+        opts.close_plate = true;
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(250.0, 36.0));
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.1;
+            let mut got = None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| got = show(ui, bar, &tabs, 0, &opts));
+            out.textures_delta.clear();
+            (got, out)
+        };
+        frame(vec![]);
+        // The `…` plate sits at the bar's right end.
+        let more = pos2(bar.max.x - 10.0 - PLATE_ICON_ONLY / 2.0 - 4.0, 18.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(more)]);
+        frame(vec![button(more, true)]);
+        frame(vec![button(more, false)]);
+        let (_, out) = frame(vec![]);
+        let items = texts(&out);
+        let find = |what: &str| {
+            items
+                .iter()
+                .find(|(t, _)| t.contains(what))
+                .map(|(_, p)| *p + vec2(6.0, 6.0))
+                .unwrap_or_else(|| panic!("menu has no {what:?}: {items:?}"))
+        };
+        for (what, want) in [
+            ("Close group", TabAction::CloseGroup),
+            ("Split group right", TabAction::SplitRight),
+            ("Split group down", TabAction::SplitDown),
+        ] {
+            let at = find(what);
+            let mut got = None;
+            frame(vec![egui::Event::PointerMoved(at)]);
+            let (a, _) = frame(vec![button(at, true)]);
+            got = got.or(a);
+            let (b, _) = frame(vec![button(at, false)]);
+            got = got.or(b);
+            let (c, _) = frame(vec![]);
+            got = got.or(c);
+            assert_eq!(got, Some(want), "{what}");
+            // Reopen the menu for the next one.
+            frame(vec![egui::Event::PointerMoved(more)]);
+            frame(vec![button(more, true)]);
+            frame(vec![button(more, false)]);
+            frame(vec![]);
         }
     }
 
