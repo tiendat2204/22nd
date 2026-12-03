@@ -8,6 +8,7 @@ members = [
     "crates/daemon",
     "crates/git",
     "crates/app",
+    "crates/accounts",
 ]
 
 [workspace.lints.cargo]
