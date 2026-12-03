@@ -264,8 +264,9 @@ enum Dialog {
         loading: Option<JobHandle<WsResult<DeletePreview>>>,
         /// Fresh preview taken after Delete was pressed, compared with the one shown.
         verifying: Option<JobHandle<WsResult<DeletePreview>>>,
-        /// Terminals of the worktree being stopped (off the UI thread) before git runs.
-        stopping: Option<StopJob>,
+        /// Terminals of the worktree being stopped (off the UI thread) before git runs, under
+        /// the epoch their ids belong to.
+        stopping: Option<(Option<u64>, StopJob)>,
         /// The worktree changed after the preview: shown above the buttons, Delete stays on.
         note: Option<String>,
         error: Option<String>,
@@ -1814,10 +1815,11 @@ impl WorkspaceView {
             }
         }
         let backend = Arc::clone(&self.scoped);
-        *stopping = Some(
+        *stopping = Some((
+            self.epoch,
             self.session_jobs
                 .spawn(move || dialogs::stop_worktree_sessions(&*backend, live, &wt)),
-        );
+        ));
         self.sessions_gen += 1;
     }
 
@@ -1973,9 +1975,17 @@ impl WorkspaceView {
                             }
                         }
                         let mut stopped = None;
-                        if let Some(r) = stopping.as_mut().and_then(|h| h.try_take()) {
+                        if let Some((epoch, r)) = stopping
+                            .as_mut()
+                            .and_then(|(e, h)| h.try_take().map(|r| (*e, r)))
+                        {
                             *stopping = None;
                             match r {
+                                // The ids were another lineage's by now: what was stopped is
+                                // not known, so git must not run.
+                                Ok(_) if epoch != self.epoch || self.epoch_pending => {
+                                    *error = Some(dialogs::DAEMON_CHANGED.to_owned());
+                                }
                                 Ok(ids) => stopped = Some(ids),
                                 Err(e) => *error = Some(e),
                             }
@@ -2644,6 +2654,36 @@ mod tests {
         let preview = preview.unwrap();
         assert_eq!((preview.dirty_files, preview.unpushed_commits), (1, 1));
         assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_aborts_when_the_daemon_changes_while_stopping_terminals() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        // A terminal of another client runs in the worktree; no pane of ours shows it.
+        h.backend.add_session(SessionInfo {
+            id: 99,
+            tag: "/r/app-x".into(),
+            title: None,
+            size: SPAWN_SIZE,
+            exit: None,
+            status: Default::default(),
+        });
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        *lock(&h.backend.delay) = Duration::from_millis(300);
+        h.view.delete_verified();
+        // Another daemon lineage answers while the terminals are being looked up.
+        std::thread::sleep(Duration::from_millis(50));
+        h.backend.set_epoch(Some(2));
+        h.until(|v| delete_dialog(v).is_some_and(|(_, _, idle)| idle));
+        assert!(matches!(
+            &h.view.dialog,
+            Some(Dialog::Delete { error: Some(e), .. }) if e.contains("nothing was deleted")
+        ));
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 

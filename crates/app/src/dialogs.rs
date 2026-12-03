@@ -85,19 +85,23 @@ pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
         .unwrap_or_default()
 }
 
-/// `ids` plus every live session tagged with `wt` (asks the backend: may block).
+/// `ids` plus every live session tagged with `wt` (asks the backend: may block). A list that
+/// cannot be read is an error: a terminal we were not told about may still run in `wt`.
 fn with_tagged_sessions(
     backend: &dyn Backend,
     mut ids: Vec<SessionId>,
     wt: &Path,
-) -> Vec<SessionId> {
+) -> Result<Vec<SessionId>, String> {
     let tag = wt.to_string_lossy();
-    for info in backend.sessions().unwrap_or_default() {
+    let live = backend
+        .sessions()
+        .map_err(|e| format!("Could not list the terminals; nothing was deleted. {e:#}"))?;
+    for info in live {
         if info.tag == tag && !ids.contains(&info.id) {
             ids.push(info.id);
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// The UI-thread half of deleting a worktree: kill its sessions, then forget its layout.
@@ -115,14 +119,16 @@ pub fn prepare_delete(
 }
 
 /// Kill `layout_ids` and every live session tagged with `wt`. Blocking (asks the backend):
-/// the UI runs it on a job thread. If any kill fails (a session that is already gone does
-/// not count), the error is returned and the delete must not go ahead.
+/// the UI runs it on a job thread, with the backend scoped to the epoch the ids belong to, so
+/// listing and kills are refused once another daemon lineage answers. If the list cannot be
+/// read or any kill fails (a session that is already gone does not count), the error is
+/// returned and the delete must not go ahead.
 pub fn stop_worktree_sessions(
     backend: &dyn Backend,
     layout_ids: Vec<SessionId>,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
-    let ids = with_tagged_sessions(backend, layout_ids, wt);
+    let ids = with_tagged_sessions(backend, layout_ids, wt)?;
     let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
@@ -167,6 +173,10 @@ pub fn delete_worktree_flow(
     prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
     ws.delete_worktree(repo, wt, expect)
 }
+
+/// The daemon lineage changed while a delete stopped the worktree's terminals.
+pub const DAEMON_CHANGED: &str =
+    "The daemon changed while stopping terminals; nothing was deleted. Try again.";
 
 /// Note shown when the worktree changed between the preview the user saw and the delete.
 pub const CHANGED_NOTE: &str =
