@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,9 @@ use crate::registry::Registry;
 
 /// How often exits, titles and agent status are polled, and idleness is checked.
 pub const TICK: Duration = Duration::from_millis(250);
+/// After removing the socket for an idle exit, wait this long for connections that were
+/// already being accepted before deciding to exit.
+const IDLE_RECHECK: Duration = Duration::from_millis(300);
 
 pub struct ServerConfig {
     pub paths: Paths,
@@ -90,28 +94,23 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
             socket.display()
         );
     }
-    // We hold the lock, so any socket file left behind belongs to a dead daemon.
-    match std::fs::remove_file(&socket) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("remove {}", socket.display())),
-    }
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod {}", socket.display()))?;
-    log(format_args!("listening"));
-
     let registry = Registry::new(1, probe_factory);
     let clients = Arc::new(AtomicUsize::new(0));
-    std::thread::Builder::new()
-        .name("22nd-accept".into())
-        .spawn({
-            let clients = Arc::clone(&clients);
-            let registry = Arc::clone(&registry);
-            move || accept_loop(listener, registry, clients, build)
-        })
-        .context("spawn accept thread")?;
+    let serve = || -> anyhow::Result<()> {
+        let listener = bind(&socket)?;
+        std::thread::Builder::new()
+            .name("22nd-accept".into())
+            .spawn({
+                let clients = Arc::clone(&clients);
+                let registry = Arc::clone(&registry);
+                let build = build.clone();
+                move || accept_loop(listener, registry, clients, build)
+            })
+            .context("spawn accept thread")?;
+        log(format_args!("listening"));
+        Ok(())
+    };
+    serve()?;
 
     // This thread is the ticker: exit, title and agent-status polling, and idle exit.
     let mut idle_since: Option<Instant> = None;
@@ -124,15 +123,38 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
             continue;
         }
         let since = *idle_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= idle_exit {
+        if since.elapsed() < idle_exit {
+            continue;
+        }
+        // Stop taking new connections first, then look again: a client may have connected
+        // (or be waiting in the backlog) since the check above.
+        let _ = std::fs::remove_file(&socket);
+        std::thread::sleep(IDLE_RECHECK);
+        if clients.load(Ordering::SeqCst) == 0 && registry.is_empty() {
             break;
         }
+        log(format_args!("idle exit cancelled: a client connected"));
+        idle_since = None;
+        serve()?;
     }
 
     log(format_args!("idle, exiting"));
-    let _ = std::fs::remove_file(&socket);
     drop(lock);
     Ok(())
+}
+
+/// Bind the socket (replacing any stale file: the caller holds the lock) with mode 0600.
+fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
+    match std::fs::remove_file(socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", socket.display())),
+    }
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("bind {}", socket.display()))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", socket.display()))?;
+    Ok(listener)
 }
 
 fn accept_loop(

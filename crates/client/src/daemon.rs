@@ -13,7 +13,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
+use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
@@ -36,6 +37,14 @@ const LAUNCH_RETRY: Duration = Duration::from_millis(50);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_RETRY: Duration = Duration::from_millis(200);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A write the daemon does not accept within this long fails, so the UI thread never blocks
+/// for long on a stuck daemon; the connection is then re-established.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Launch attempts per connect or reconnect episode (a launch can lose the lock race to a
+/// daemon that is just exiting, and then exits itself).
+const MAX_LAUNCHES: u32 = 5;
+/// Least time between two launches.
+const RELAUNCH_INTERVAL: Duration = Duration::from_millis(250);
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -52,6 +61,7 @@ fn handshake(paths: &Paths) -> anyhow::Result<(UnixStream, Welcome)> {
     let mut stream =
         UnixStream::connect(&socket).with_context(|| format!("connect to {}", socket.display()))?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     write_frame(
         &mut stream,
         &ClientMsg::Hello {
@@ -69,8 +79,56 @@ fn handshake(paths: &Paths) -> anyhow::Result<(UnixStream, Welcome)> {
     }
 }
 
+/// No daemon is listening: the socket file is missing or nobody accepts on it.
+fn daemon_absent(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            )
+        })
+}
+
+/// Launches the daemon on demand. It launches again when the previous daemon exited without
+/// ever answering (it found the lock still held by a daemon that was shutting down), at most
+/// `MAX_LAUNCHES` times.
+struct Launcher<'a> {
+    paths: &'a Paths,
+    exe: &'a Path,
+    /// When the last daemon was launched, and a flag set once it has exited.
+    last: Option<(Instant, Arc<AtomicBool>)>,
+    count: u32,
+}
+
+impl<'a> Launcher<'a> {
+    fn new(paths: &'a Paths, exe: &'a Path) -> Self {
+        Launcher {
+            paths,
+            exe,
+            last: None,
+            count: 0,
+        }
+    }
+
+    /// Launch unless a launched daemon is still starting. `Ok(true)` when it launched.
+    fn ensure_started(&mut self) -> anyhow::Result<bool> {
+        let wait = self.last.as_ref().is_some_and(|(at, exited)| {
+            !exited.load(Ordering::SeqCst) || at.elapsed() < RELAUNCH_INTERVAL
+        });
+        if wait || self.count >= MAX_LAUNCHES {
+            return Ok(false);
+        }
+        self.count += 1;
+        self.last = Some((Instant::now(), launch(self.paths, self.exe)?));
+        Ok(true)
+    }
+}
+
 /// Start `daemon_exe` detached (own session, no terminal), stderr appended to `daemon.log`.
-fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<()> {
+/// The returned flag turns true when the daemon process exits.
+fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
     paths
         .ensure()
         .with_context(|| format!("create {}", paths.root.display()))?;
@@ -100,17 +158,24 @@ fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<()> {
         .spawn()
         .with_context(|| format!("launch {}", daemon_exe.display()))?;
     // Reap it whenever it exits so it never lingers as a zombie of the app.
+    let exited = Arc::new(AtomicBool::new(false));
     std::thread::Builder::new()
         .name("22nd-daemon-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
+        .spawn({
+            let exited = Arc::clone(&exited);
+            move || {
+                let _ = child.wait();
+                exited.store(true, Ordering::SeqCst);
+            }
         })
         .context("spawn reaper thread")?;
-    Ok(())
+    Ok(exited)
 }
 
 struct Shared {
     paths: Paths,
+    /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
+    daemon_exe: Option<PathBuf>,
     /// Write half of the current connection; `None` while disconnected.
     writer: Mutex<Option<UnixStream>>,
     state: Mutex<ConnectionState>,
@@ -262,7 +327,11 @@ impl Shared {
             return None;
         }
         self.set_state(ConnectionState::Reconnecting);
-        let deadline = Instant::now() + RECONNECT_TIMEOUT;
+        let mut launcher = self
+            .daemon_exe
+            .as_deref()
+            .map(|exe| Launcher::new(&self.paths, exe));
+        let mut deadline = Instant::now() + RECONNECT_TIMEOUT;
         loop {
             std::thread::sleep(RECONNECT_RETRY);
             if self.closed.load(Ordering::SeqCst) {
@@ -278,6 +347,12 @@ impl Shared {
                 Err(e) => {
                     if let Some(stream) = lock(&self.writer).take() {
                         let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    // E.g. the daemon exited for idleness just as we were connecting.
+                    if let Some(l) = launcher.as_mut().filter(|_| daemon_absent(&e)) {
+                        if matches!(l.ensure_started(), Ok(true)) {
+                            deadline = deadline.max(Instant::now() + LAUNCH_TIMEOUT);
+                        }
                     }
                     if Instant::now() >= deadline {
                         self.set_state(ConnectionState::Lost(format!(
@@ -316,9 +391,14 @@ pub struct DaemonClient {
 impl DaemonClient {
     /// Connect to a running daemon.
     pub fn connect(paths: &Paths) -> anyhow::Result<DaemonClient> {
+        DaemonClient::connect_with(paths, None)
+    }
+
+    fn connect_with(paths: &Paths, daemon_exe: Option<&Path>) -> anyhow::Result<DaemonClient> {
         let (stream, welcome) = handshake(paths)?;
         let shared = Arc::new(Shared {
             paths: paths.clone(),
+            daemon_exe: daemon_exe.map(Path::to_path_buf),
             writer: Mutex::new(None),
             state: Mutex::new(ConnectionState::Connected),
             mirrors: Mutex::new(HashMap::new()),
@@ -343,24 +423,37 @@ impl DaemonClient {
         Ok(DaemonClient { shared })
     }
 
-    /// Connect, launching `daemon_exe` first when no daemon answers.
+    /// Connect, launching `daemon_exe` when no daemon answers. The client remembers
+    /// `daemon_exe` and also launches it when a reconnect finds no daemon.
     pub fn connect_or_launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
-        if let Ok(client) = DaemonClient::connect(paths) {
-            return Ok(client);
+        let first = match DaemonClient::connect_with(paths, Some(daemon_exe)) {
+            Ok(client) => return Ok(client),
+            Err(e) => e,
+        };
+        if !daemon_absent(&first) {
+            // A daemon answered but refused us (e.g. protocol mismatch): launching won't help.
+            return Err(first);
         }
-        launch(paths, daemon_exe)?;
-        let deadline = Instant::now() + LAUNCH_TIMEOUT;
+        let mut launcher = Launcher::new(paths, daemon_exe);
+        launcher.ensure_started()?;
+        let mut deadline = Instant::now() + LAUNCH_TIMEOUT;
         loop {
             std::thread::sleep(LAUNCH_RETRY);
-            match DaemonClient::connect(paths) {
+            match DaemonClient::connect_with(paths, Some(daemon_exe)) {
                 Ok(client) => return Ok(client),
-                Err(e) if Instant::now() >= deadline => {
-                    return Err(e.context(format!(
-                        "daemon did not start within 3 s (see {})",
-                        paths.daemon_log().display()
-                    )));
+                Err(e) => {
+                    // The launched daemon may have exited at once: the lock was still held by
+                    // a daemon that was exiting for idleness. Launch again.
+                    if daemon_absent(&e) && launcher.ensure_started()? {
+                        deadline = Instant::now() + LAUNCH_TIMEOUT;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(e.context(format!(
+                            "daemon did not start within 3 s (see {})",
+                            paths.daemon_log().display()
+                        )));
+                    }
                 }
-                Err(_) => {}
             }
         }
     }
@@ -397,6 +490,8 @@ impl Drop for DaemonClient {
 
 impl Backend for DaemonClient {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        // The size the session will really run at (the daemon clamps the same way).
+        let size = clamp_size(size);
         let tag = spec.tag.clone();
         match self
             .shared
@@ -457,6 +552,7 @@ impl Backend for DaemonClient {
     }
 
     fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        let size = clamp_size(size);
         self.shared.send(&ClientMsg::Resize { session: id, size })?;
         if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
             info.size = size;

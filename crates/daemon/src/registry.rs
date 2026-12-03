@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{ProbeFactory, StatusProbe};
+use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Session, Size};
 
@@ -143,20 +144,6 @@ pub struct Registry {
     inner: Mutex<Inner>,
     subscribers: Mutex<Vec<Subscriber>>,
     probe_factory: ProbeFactory,
-}
-
-/// Largest grid the daemon runs; `MAX_COLS * MAX_ROWS` equals `MAX_CELLS`, so clients never
-/// refuse a screen we send.
-pub const MAX_COLS: u16 = 1000;
-pub const MAX_ROWS: u16 = 500;
-const _: () = assert!(MAX_COLS as usize * MAX_ROWS as usize <= twenty2nd_proto::MAX_CELLS);
-
-/// Clamp a requested size to what the term crate runs (at least 2x1) and clients accept.
-pub fn clamp_size(size: Size) -> Size {
-    Size {
-        cols: size.cols.clamp(2, MAX_COLS),
-        rows: size.rows.clamp(1, MAX_ROWS),
-    }
 }
 
 fn basename(program: &str) -> String {
