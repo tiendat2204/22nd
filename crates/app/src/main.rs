@@ -30,6 +30,8 @@ mod sidebar;
 mod status_line;
 mod tabs;
 mod terminal_view;
+#[cfg(test)]
+mod test_env;
 mod theme;
 mod wiring;
 mod workspace_view;

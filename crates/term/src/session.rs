@@ -870,6 +870,12 @@ impl Session {
         search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
     }
 
+    /// Rows ever scrolled into history (wraps like the `history` of a search result): it grows
+    /// with output also once the scrollback is full, unlike [`history_size`](Self::history_size).
+    pub fn scrolled_rows(&self) -> u64 {
+        self.scrolled.load(Ordering::SeqCst)
+    }
+
     /// Rows of scrollback above the live screen (capped at the scrollback size; anchor a
     /// match with the base [`search_until`](Self::search_until) returns instead).
     pub fn history_size(&self) -> usize {

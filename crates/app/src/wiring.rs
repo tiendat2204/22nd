@@ -427,6 +427,7 @@ mod tests {
     }
 
     fn temp_paths() -> (tempfile::TempDir, Paths) {
+        crate::test_env::isolate_git();
         let dir = tempfile::Builder::new()
             .prefix("22w-")
             .tempdir_in("/tmp")

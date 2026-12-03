@@ -3700,6 +3700,7 @@ mod tests {
             startup: crate::accounts_panel::Startup,
             seed: impl FnOnce(&Path, &FakeBackend),
         ) -> Harness {
+            crate::test_env::isolate_git();
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
