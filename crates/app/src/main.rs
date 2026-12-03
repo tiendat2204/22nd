@@ -1,6 +1,7 @@
 mod accounts_panel;
 mod accounts_view;
 mod bundle_paths;
+mod daemon_gate;
 mod daemon_link;
 mod dialogs;
 mod draw;
@@ -25,8 +26,48 @@ use eframe::egui;
 use twenty2nd_proto::paths::Paths;
 use workspace_view::WorkspaceView;
 
+/// Before the daemon could be used: the error band. Then: the workspace.
+enum Stage {
+    Gate(daemon_gate::DaemonGate),
+    Running(Box<WorkspaceView>),
+}
+
 struct App {
-    view: WorkspaceView,
+    stage: Stage,
+    paths: Paths,
+    quit: daemon_gate::QuitGuard,
+}
+
+impl App {
+    fn start(&mut self, ctx: &egui::Context, wiring: wiring::Wiring) {
+        self.quit = daemon_gate::QuitGuard::new(wiring.in_process);
+        self.stage = Stage::Running(Box::new(start_view(ctx, wiring, &self.paths)));
+    }
+}
+
+/// The workspace on `wiring`, with accounts when `$HOME` is known.
+fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> WorkspaceView {
+    let wiring::Wiring {
+        backend,
+        ws,
+        epoch,
+        scope,
+        banner,
+        in_process: _,
+    } = wiring;
+    let repaint = ctx.clone();
+    backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
+    let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
+    view.set_epoch_source(epoch, scope);
+    view.set_banner(banner);
+    if let Some(home) = wiring::accounts(paths) {
+        view.set_accounts(accounts_panel::AccountsPanel::start(
+            ctx,
+            home,
+            accounts_panel::login_path_probe(),
+        ));
+    }
+    view
 }
 
 impl eframe::App for App {
@@ -35,7 +76,22 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.view.ui(ui);
+        let ctx = ui.ctx().clone();
+        let close = ctx.input(|i| i.viewport().close_requested());
+        match &mut self.stage {
+            Stage::Gate(gate) => {
+                if let Some(wiring) = gate.ui(ui) {
+                    self.start(&ctx, wiring);
+                }
+            }
+            Stage::Running(view) => {
+                view.ui(ui);
+                if close && self.quit.on_close_requested(view.terminal_count()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                self.quit.ui(&ctx);
+            }
+        }
     }
 }
 
@@ -52,7 +108,7 @@ fn main() -> eframe::Result {
         eprintln!("22nd: cannot create {}: {e}", paths.root.display());
     }
     // Before the window opens, so connecting never stalls a frame.
-    let wiring = wiring::make(&args, &paths);
+    let startup = wiring::make(&args, &paths);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
@@ -66,26 +122,19 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
             theme::install_style(&cc.egui_ctx);
-            let wiring::Wiring {
-                backend,
-                ws,
-                epoch,
-                scope,
-                banner,
-            } = wiring;
-            let repaint = cc.egui_ctx.clone();
-            backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
-            let mut view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
-            view.set_epoch_source(epoch, scope);
-            view.set_banner(banner);
-            if let Some(home) = wiring::accounts(&paths) {
-                view.set_accounts(accounts_panel::AccountsPanel::start(
-                    &cc.egui_ctx,
-                    home,
-                    accounts_panel::login_path_probe(),
-                ));
-            }
-            Ok(Box::new(App { view }))
+            let (stage, quit) = match startup {
+                wiring::Startup::Ready(wiring) => {
+                    let quit = daemon_gate::QuitGuard::new(wiring.in_process);
+                    let view = start_view(&cc.egui_ctx, wiring, &paths);
+                    (Stage::Running(Box::new(view)), quit)
+                }
+                wiring::Startup::Failed { ws, failure } => (
+                    Stage::Gate(daemon_gate::DaemonGate::new(paths.clone(), ws, failure)),
+                    daemon_gate::QuitGuard::default(),
+                ),
+            };
+            let app = App { stage, paths, quit };
+            Ok(Box::new(app))
         }),
     )
 }

@@ -454,6 +454,12 @@ impl WorkspaceView {
         view
     }
 
+    /// Terminals open in this view (live or starting): what quitting closes when they run
+    /// in the app process.
+    pub fn terminal_count(&self) -> usize {
+        self.infos.values().filter(|i| i.exit.is_none()).count() + self.pending_spawns.len()
+    }
+
     /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
     /// constant and the backend itself, as for in-process sessions).
     pub fn set_epoch_source(&mut self, f: EpochFn, scope: ScopeFn) {
