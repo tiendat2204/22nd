@@ -466,3 +466,22 @@ fn private_names_match_case_insensitively() {
     assert!(std::fs::symlink_metadata(acct.join("Auth.json")).is_err());
     assert!(relink(Tool::Codex, &shared, &acct, "AUTH.JSON", 1).is_err());
 }
+
+#[test]
+fn relink_requires_exact_directory_entry() {
+    let f = fixture();
+    fs::write(f.account.join("settings.json"), "local").unwrap();
+    // On case-insensitive filesystems these resolve to the real entry; a byte-exact
+    // match against read_dir must still refuse them.
+    for alias in ["SETTINGS.JSON", "Settings.json", "settings.jſon"] {
+        assert!(
+            relink(Tool::Claude, &f.shared, &f.account, alias, 100).is_err(),
+            "{alias:?} must be refused"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(f.account.join("settings.json")).unwrap(),
+        "local"
+    );
+    assert!(relink(Tool::Claude, &f.shared, &f.account, "settings.json", 100).is_ok());
+}

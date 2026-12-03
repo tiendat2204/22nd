@@ -180,12 +180,17 @@ pub fn relink(
         return Err(AccountError::UnsafePath(PathBuf::from(name)));
     }
     let target = shared.join(name);
-    if !is_real_dir(shared) || fs::symlink_metadata(&target).is_err() {
+    if !is_real_dir(shared) || !has_exact_entry(shared, name)? {
         return Err(AccountError::Io(format!(
             "{name} is not in the shared config dir"
         )));
     }
     ensure_account_dir(account_dir)?;
+    if !has_exact_entry(account_dir, name)? {
+        return Err(AccountError::Io(format!(
+            "{name} is not in the account dir, nothing to re-link"
+        )));
+    }
     let entry = account_dir.join(name);
     let meta = match fs::symlink_metadata(&entry) {
         Ok(meta) => meta,
@@ -213,6 +218,19 @@ pub fn relink(
         return Err(e.into());
     }
     Ok(backup)
+}
+
+/// Whether `dir` lists an entry whose name equals `name` byte for byte. Path lookups on
+/// case-insensitive or normalizing filesystems accept aliases (`auth.jſon`); `read_dir`
+/// reports the real names.
+fn has_exact_entry(dir: &Path, name: &str) -> io::Result<bool> {
+    let want = OsString::from(name);
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == want {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_single_component(name: &str) -> bool {
