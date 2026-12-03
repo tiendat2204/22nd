@@ -49,7 +49,7 @@ pub fn row_span(start: Point, end: Point, row: u16, cols: u16) -> Option<std::op
 }
 
 /// Text of the cells from `start` to `end` inclusive, in reading order whichever way round
-/// they are given. Wide-character spacers are skipped, combining marks are kept (composed to
+/// they are given. Wide-character spacers and concealed cells are skipped, combining marks are kept (composed to
 /// NFC like the renderer draws them), trailing spaces are trimmed from each row, and rows are
 /// joined with `\n`.
 pub fn selection_text(screen: &Screen, start: Point, end: Point) -> String {
@@ -73,7 +73,8 @@ pub fn selection_text(screen: &Screen, start: Point, end: Point) -> String {
             .get(base + from..base + span.end as usize)
             .unwrap_or_default()
         {
-            if !cell.wide_spacer {
+            // Concealed (SGR 8) cells never reach the clipboard.
+            if !cell.wide_spacer && !cell.hidden {
                 line.push_str(&cluster(cell));
             }
         }
@@ -132,6 +133,7 @@ mod tests {
                 rows: rows.len() as u16,
             },
             cells,
+            wrapped: vec![false; rows.len()],
             cursor: (0, 0),
             cursor_visible: true,
             app_cursor: false,
@@ -139,6 +141,18 @@ mod tests {
             bracketed_paste: false,
             display_offset: 0,
         }
+    }
+
+    #[test]
+    fn hidden_cells_never_copied() {
+        let mut s = screen(10, &["pw:secret"]);
+        for c in &mut s.cells[3..9] {
+            c.hidden = true;
+        }
+        assert_eq!(selection_text(&s, (0, 0), (9, 0)), "pw:");
+        let mut s = screen(10, &["ab", "cd"]);
+        s.cells[10].hidden = true;
+        assert_eq!(selection_text(&s, (0, 0), (9, 1)), "ab\nd");
     }
 
     #[test]

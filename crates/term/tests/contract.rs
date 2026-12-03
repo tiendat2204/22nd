@@ -80,3 +80,13 @@ fn exit_has_code() {
     wait_until("exit", || s.exited().is_some());
     assert_eq!(s.exited(), Some(Exit { code: Some(3) }));
 }
+
+#[test]
+fn wrapped_flag_set_for_soft_wrap() {
+    let s = spawn("printf '%0120d' 0");
+    wait_until("wrapped output", || s.screen().cells[80 + 39].ch == '0');
+    let scr = s.screen();
+    assert_eq!(scr.wrapped.len(), 24);
+    assert!(scr.wrapped[0], "row 0 continues on row 1");
+    assert!(!scr.wrapped[1], "row 1 ends the line");
+}

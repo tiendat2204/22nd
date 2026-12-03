@@ -1,0 +1,494 @@
+//! Split tree of terminal panes inside one tab.
+
+use eframe::egui::{self, Rect};
+use serde::{Deserialize, Serialize};
+use twenty2nd_proto::SessionId;
+
+/// Hairline between two panes, in points.
+pub const DIVIDER: f32 = 1.0;
+/// Width of the invisible strip that can be dragged to move a divider.
+pub const DIVIDER_HIT: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PaneId(pub u64);
+
+/// Split direction: `Right` puts the halves side by side, `Down` stacks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dir {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Node {
+    Leaf {
+        pane: PaneId,
+        session: SessionId,
+    },
+    Split {
+        dir: Dir,
+        /// Share of the space (minus the divider) given to `a`.
+        ratio: f32,
+        a: Box<Node>,
+        b: Box<Node>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub root: Node,
+    pub focused: PaneId,
+}
+
+/// What `Tab::close` removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed {
+    pub session: SessionId,
+    /// The closed pane was the last one; the caller drops the tab.
+    pub tab_now_empty: bool,
+}
+
+/// `rect` cut for a split: (a, b, divider).
+fn split_rect(rect: Rect, dir: Dir, ratio: f32) -> (Rect, Rect, Rect) {
+    match dir {
+        Dir::Right => {
+            let x = rect.min.x + (rect.width() - DIVIDER).max(0.0) * ratio;
+            let a = Rect::from_min_max(rect.min, egui::pos2(x, rect.max.y));
+            let div = Rect::from_min_max(
+                egui::pos2(x, rect.min.y),
+                egui::pos2(x + DIVIDER, rect.max.y),
+            );
+            let b = Rect::from_min_max(egui::pos2(x + DIVIDER, rect.min.y), rect.max);
+            (a, b, div)
+        }
+        Dir::Down => {
+            let y = rect.min.y + (rect.height() - DIVIDER).max(0.0) * ratio;
+            let a = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, y));
+            let div = Rect::from_min_max(
+                egui::pos2(rect.min.x, y),
+                egui::pos2(rect.max.x, y + DIVIDER),
+            );
+            let b = Rect::from_min_max(egui::pos2(rect.min.x, y + DIVIDER), rect.max);
+            (a, b, div)
+        }
+    }
+}
+
+impl Node {
+    fn leaves(&self, out: &mut Vec<(PaneId, SessionId)>) {
+        match self {
+            Node::Leaf { pane, session } => out.push((*pane, *session)),
+            Node::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    fn first(&self) -> PaneId {
+        match self {
+            Node::Leaf { pane, .. } => *pane,
+            Node::Split { a, .. } => a.first(),
+        }
+    }
+
+    fn last(&self) -> PaneId {
+        match self {
+            Node::Leaf { pane, .. } => *pane,
+            Node::Split { b, .. } => b.last(),
+        }
+    }
+
+    fn rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
+        match self {
+            Node::Leaf { pane, .. } => out.push((*pane, area)),
+            Node::Split { dir, ratio, a, b } => {
+                let (ra, rb, _) = split_rect(area, *dir, *ratio);
+                a.rects(ra, out);
+                b.rects(rb, out);
+            }
+        }
+    }
+
+    fn dividers(&self, area: Rect, path: &mut Vec<bool>, out: &mut Vec<(Vec<bool>, Rect, Dir)>) {
+        if let Node::Split { dir, ratio, a, b } = self {
+            let (ra, rb, div) = split_rect(area, *dir, *ratio);
+            out.push((path.clone(), div, *dir));
+            path.push(false);
+            a.dividers(ra, path, out);
+            path.pop();
+            path.push(true);
+            b.dividers(rb, path, out);
+            path.pop();
+        }
+    }
+
+    /// Replace the leaf `pane` with `with(leaf)`; true when found.
+    fn replace_leaf(&mut self, pane: PaneId, with: &mut dyn FnMut(Node) -> Node) -> bool {
+        match self {
+            Node::Leaf { pane: p, .. } if *p == pane => {
+                let old = std::mem::replace(self, Node::Leaf { pane, session: 0 });
+                *self = with(old);
+                true
+            }
+            Node::Leaf { .. } => false,
+            Node::Split { a, b, .. } => a.replace_leaf(pane, with) || b.replace_leaf(pane, with),
+        }
+    }
+}
+
+/// Removal result: the remaining subtree (None if it was the removed leaf), and the removed
+/// session plus the pane that should take focus.
+type Removed = (Option<Node>, Option<(SessionId, Option<PaneId>)>);
+
+fn remove(node: Node, pane: PaneId) -> Removed {
+    match node {
+        Node::Leaf { pane: p, session } if p == pane => (None, Some((session, None))),
+        leaf @ Node::Leaf { .. } => (Some(leaf), None),
+        Node::Split { dir, ratio, a, b } => {
+            let (na, hit) = remove(*a, pane);
+            if let Some((session, next)) = hit {
+                return match na {
+                    None => {
+                        let next = next.or(Some(b.first()));
+                        (Some(*b), Some((session, next)))
+                    }
+                    Some(na) => (
+                        Some(Node::Split {
+                            dir,
+                            ratio,
+                            a: Box::new(na),
+                            b,
+                        }),
+                        Some((session, next)),
+                    ),
+                };
+            }
+            let na = na.expect("subtree without the pane is kept");
+            let (nb, hit) = remove(*b, pane);
+            match (nb, hit) {
+                (None, Some((session, next))) => {
+                    let next = next.or(Some(na.last()));
+                    (Some(na), Some((session, next)))
+                }
+                (Some(nb), hit) => (
+                    Some(Node::Split {
+                        dir,
+                        ratio,
+                        a: Box::new(na),
+                        b: Box::new(nb),
+                    }),
+                    hit,
+                ),
+                (None, None) => unreachable!("a subtree disappears only when it held the pane"),
+            }
+        }
+    }
+}
+
+impl Tab {
+    pub fn new(pane: PaneId, session: SessionId) -> Tab {
+        Tab {
+            root: Node::Leaf { pane, session },
+            focused: pane,
+        }
+    }
+
+    /// Split the focused pane in `dir`, putting `pane` (running `session`) in the new half and
+    /// focusing it. Refuses (false) when either half would be smaller than `min` along `dir`.
+    pub fn split(
+        &mut self,
+        dir: Dir,
+        pane: PaneId,
+        session: SessionId,
+        area: Rect,
+        min: egui::Vec2,
+    ) -> bool {
+        let Some(rect) = self.rect_of(self.focused, area) else {
+            return false;
+        };
+        let (a, b, _) = split_rect(rect, dir, 0.5);
+        let fits = match dir {
+            Dir::Right => a.width() >= min.x && b.width() >= min.x,
+            Dir::Down => a.height() >= min.y && b.height() >= min.y,
+        };
+        if !fits {
+            return false;
+        }
+        let new = Node::Leaf { pane, session };
+        let mut new = Some(new);
+        let done = self
+            .root
+            .replace_leaf(self.focused, &mut |old| Node::Split {
+                dir,
+                ratio: 0.5,
+                a: Box::new(old),
+                b: Box::new(new.take().expect("replaced once")),
+            });
+        if done {
+            self.focused = pane;
+        }
+        done
+    }
+
+    /// Remove `pane`; its sibling takes the parent's place (and the focus, if `pane` had it).
+    pub fn close(&mut self, pane: PaneId) -> Option<Closed> {
+        if let Node::Leaf { pane: p, session } = self.root {
+            return (p == pane).then_some(Closed {
+                session,
+                tab_now_empty: true,
+            });
+        }
+        let root = std::mem::replace(&mut self.root, Node::Leaf { pane, session: 0 });
+        let (rest, hit) = remove(root, pane);
+        self.root = rest.expect("a split root keeps at least one side");
+        let (session, next) = hit?;
+        if self.focused == pane {
+            self.focused = next.unwrap_or_else(|| self.root.first());
+        }
+        Some(Closed {
+            session,
+            tab_now_empty: false,
+        })
+    }
+
+    pub fn rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        self.root.rects(area, &mut out);
+        out
+    }
+
+    fn rect_of(&self, pane: PaneId, area: Rect) -> Option<Rect> {
+        self.rects(area)
+            .into_iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, r)| r)
+    }
+
+    /// Every divider: path to its split (`false` = `a`, `true` = `b`), hairline rect, direction.
+    pub fn dividers(&self, area: Rect) -> Vec<(Vec<bool>, Rect, Dir)> {
+        let mut out = Vec::new();
+        self.root.dividers(area, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// The area the split at `path` divides, or `None` when `path` does not lead to a split.
+    pub fn split_area(&self, path: &[bool], area: Rect) -> Option<Rect> {
+        let mut node = &self.root;
+        let mut area = area;
+        for &side in path {
+            match node {
+                Node::Split { dir, ratio, a, b } => {
+                    let (ra, rb, _) = split_rect(area, *dir, *ratio);
+                    (node, area) = if side { (&**b, rb) } else { (&**a, ra) };
+                }
+                Node::Leaf { .. } => return None,
+            }
+        }
+        matches!(node, Node::Split { .. }).then_some(area)
+    }
+
+    /// Set the ratio of the split at `path`, clamped to 0.1..=0.9.
+    pub fn set_ratio(&mut self, path: &[bool], ratio: f32) {
+        let mut node = &mut self.root;
+        for &side in path {
+            match node {
+                Node::Split { a, b, .. } => node = if side { b } else { a },
+                Node::Leaf { .. } => return,
+            }
+        }
+        if let Node::Split { ratio: r, .. } = node {
+            *r = ratio.clamp(0.1, 0.9);
+        }
+    }
+
+    pub fn focus_next(&mut self) {
+        self.step_focus(1);
+    }
+
+    pub fn focus_prev(&mut self) {
+        self.step_focus(-1);
+    }
+
+    fn step_focus(&mut self, by: isize) {
+        let leaves = self.leaves();
+        let n = leaves.len() as isize;
+        let i = leaves
+            .iter()
+            .position(|(p, _)| *p == self.focused)
+            .unwrap_or(0) as isize;
+        self.focused = leaves[(i + by).rem_euclid(n) as usize].0;
+    }
+
+    /// Panes in reading order (left to right, top to bottom).
+    pub fn leaves(&self) -> Vec<(PaneId, SessionId)> {
+        let mut out = Vec::new();
+        self.root.leaves(&mut out);
+        out
+    }
+
+    /// Session of the focused pane.
+    pub fn focused_session(&self) -> Option<SessionId> {
+        self.leaves()
+            .into_iter()
+            .find(|(p, _)| *p == self.focused)
+            .map(|(_, s)| s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area() -> Rect {
+        Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))
+    }
+
+    const MIN: egui::Vec2 = egui::vec2(40.0, 20.0);
+
+    /// A | (B / C), focus on C.
+    fn three() -> Tab {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        assert!(t.split(Dir::Down, PaneId(3), 30, area(), MIN));
+        t
+    }
+
+    #[test]
+    fn split_creates_sibling_and_focuses_new() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        assert_eq!(t.focused, PaneId(2));
+        assert_eq!(t.leaves(), vec![(PaneId(1), 10), (PaneId(2), 20)]);
+        assert!(matches!(
+            t.root,
+            Node::Split {
+                dir: Dir::Right,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn close_collapses_parent() {
+        let mut t = three();
+        t.focused = PaneId(2);
+        let closed = t.close(PaneId(2)).unwrap();
+        assert_eq!(
+            closed,
+            Closed {
+                session: 20,
+                tab_now_empty: false
+            }
+        );
+        assert_eq!(t.leaves(), vec![(PaneId(1), 10), (PaneId(3), 30)]);
+        assert_eq!(t.focused, PaneId(3));
+        // The collapsed split is gone: A | C directly.
+        match &t.root {
+            Node::Split {
+                dir: Dir::Right,
+                a,
+                b,
+                ..
+            } => {
+                assert!(matches!(
+                    **a,
+                    Node::Leaf {
+                        pane: PaneId(1),
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    **b,
+                    Node::Leaf {
+                        pane: PaneId(3),
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn close_last_pane_empties_tab() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert_eq!(t.close(PaneId(9)), None);
+        assert_eq!(
+            t.close(PaneId(1)),
+            Some(Closed {
+                session: 10,
+                tab_now_empty: true
+            })
+        );
+    }
+
+    #[test]
+    fn rects_partition_area_with_divider() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        let rects = t.rects(area());
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].1.width(), 399.5);
+        assert_eq!(rects[1].1.width(), 399.5);
+        assert_eq!(rects[1].1.min.x - rects[0].1.max.x, 1.0);
+        assert_eq!(rects[0].1.union(rects[1].1), area());
+        let divs = t.dividers(area());
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].0, Vec::<bool>::new());
+        assert_eq!(divs[0].1.width(), 1.0);
+    }
+
+    #[test]
+    fn focus_next_wraps_in_reading_order() {
+        let mut t = three();
+        assert_eq!(t.focused, PaneId(3));
+        t.focus_next();
+        assert_eq!(t.focused, PaneId(1));
+        t.focus_next();
+        assert_eq!(t.focused, PaneId(2));
+        t.focus_prev();
+        t.focus_prev();
+        assert_eq!(t.focused, PaneId(3));
+    }
+
+    #[test]
+    fn split_area_follows_path() {
+        let t = three();
+        assert_eq!(t.split_area(&[], area()), Some(area()));
+        let right = t.rects(area())[1].1.union(t.rects(area())[2].1);
+        assert_eq!(t.split_area(&[true], area()), Some(right));
+        assert_eq!(t.split_area(&[false], area()), None);
+    }
+
+    #[test]
+    fn ratio_clamped() {
+        let mut t = three();
+        t.set_ratio(&[], 0.0);
+        t.set_ratio(&[true], 5.0);
+        match &t.root {
+            Node::Split { ratio, b, .. } => {
+                assert_eq!(*ratio, 0.1);
+                assert!(matches!(**b, Node::Split { ratio, .. } if ratio == 0.9));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn min_pane_size_refuses_split() {
+        let small = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(70.0, 30.0));
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(!t.split(Dir::Right, PaneId(2), 20, small, MIN));
+        assert!(!t.split(Dir::Down, PaneId(2), 20, small, MIN));
+        assert_eq!(t, Tab::new(PaneId(1), 10));
+    }
+
+    #[test]
+    fn tab_serde_round_trip() {
+        let t = three();
+        let json = serde_json::to_string(&t).unwrap();
+        let back: Tab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, t);
+    }
+}

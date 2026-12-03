@@ -31,6 +31,14 @@ pub struct Worktree {
     pub prunable: bool,
 }
 
+/// Tracked changes against `HEAD`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub files: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorktreeStatus {
     pub branch: Option<String>,
@@ -108,6 +116,10 @@ pub trait Workspace: Send + Sync {
     fn remove_repo(&self, root: &Path) -> Result<(), WorkspaceError>;
     fn worktrees(&self, repo: &Path) -> Result<Vec<Worktree>, WorkspaceError>;
     fn status(&self, worktree: &Path) -> Result<WorktreeStatus, WorkspaceError>;
+    /// Diff stat against `HEAD`; implementors without git keep the zero default.
+    fn diffstat(&self, _worktree: &Path) -> Result<DiffStat, WorkspaceError> {
+        Ok(DiffStat::default())
+    }
     /// Local branches plus remote-only ones, by short name.
     fn branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError>;
     fn create_worktree(

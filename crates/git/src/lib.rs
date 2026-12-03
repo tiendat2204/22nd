@@ -1,6 +1,7 @@
 //! Git worktrees and the persisted repo registry, behind the `Workspace` trait.
 
 pub mod cmd;
+pub mod diffstat;
 pub mod git_workspace;
 pub mod registry;
 pub mod status;

@@ -178,3 +178,54 @@ fn memory_workspace_demo_shape() {
         .count();
     assert_eq!(dirty, 1);
 }
+
+/// Reports a running Claude for 300 ms after creation, then waiting, with no output involved.
+struct TimedProbe {
+    start: Instant,
+}
+
+impl twenty2nd_agent::StatusProbe for TimedProbe {
+    fn on_output(&mut self, _now: Instant) {}
+    fn on_input(&mut self, _now: Instant) {}
+    fn on_event(&mut self, _event: &twenty2nd_term::TermEvent, _now: Instant) {}
+    fn poll(&mut self, _fg: Option<i32>, now: Instant) -> AgentStatus {
+        let state = if now - self.start < Duration::from_millis(300) {
+            twenty2nd_proto::AgentState::Running
+        } else {
+            twenty2nd_proto::AgentState::Waiting
+        };
+        AgentStatus {
+            agent: Some(twenty2nd_proto::AgentKind::Claude),
+            state,
+            attention: false,
+        }
+    }
+}
+
+#[test]
+fn status_change_without_output_wakes() {
+    let b = InProcessBackend::with_probe(Arc::new(|| {
+        Box::new(TimedProbe {
+            start: Instant::now(),
+        })
+    }));
+    let count = Arc::new(AtomicUsize::new(0));
+    // A silent child: no output, so only a status poll can wake the UI.
+    let id = b.spawn(sh("sleep 5", "/w"), SIZE).unwrap();
+    {
+        let count = Arc::clone(&count);
+        b.set_wakeup(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    wait_until("status wakeup", || count.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        b.info(id).unwrap().status.state,
+        twenty2nd_proto::AgentState::Waiting
+    );
+    // Unchanged status does not keep waking the UI.
+    let settled = count.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(count.load(Ordering::SeqCst), settled);
+    b.kill(id).unwrap();
+}

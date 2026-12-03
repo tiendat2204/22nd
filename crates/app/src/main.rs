@@ -1,13 +1,28 @@
+mod dialogs;
+mod draw;
+#[cfg(test)]
+#[allow(dead_code, reason = "parts used by the dialog tests")]
+mod fake_backend;
+mod jobs;
+mod layout;
+mod panes;
 mod selection;
+mod shortcuts;
+mod sidebar;
+mod tabs;
 mod terminal_view;
 mod theme;
+mod wiring;
+mod workspace_view;
+
+use std::sync::Arc;
 
 use eframe::egui;
-use terminal_view::TerminalView;
-use twenty2nd_term::CommandSpec;
+use twenty2nd_proto::paths::Paths;
+use workspace_view::WorkspaceView;
 
 struct App {
-    terminal: TerminalView,
+    view: WorkspaceView,
 }
 
 impl eframe::App for App {
@@ -16,73 +31,34 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.terminal.ui(ui);
-        if let Some(exit) = self.terminal.exited() {
-            let rect = ui.max_rect();
-            ui.painter_at(rect).text(
-                rect.left_bottom() + egui::vec2(12.0, -12.0),
-                egui::Align2::LEFT_BOTTOM,
-                exit_message(exit.code),
-                egui::FontId::monospace(14.0),
-                theme::DIM,
-            );
-        }
-    }
-}
-
-/// Start directory for the shell: `$HOME`, or `/` when it is unset or empty.
-fn shell_cwd(home: Option<std::ffi::OsString>) -> std::path::PathBuf {
-    match home {
-        Some(h) if !h.is_empty() => h.into(),
-        _ => "/".into(),
-    }
-}
-
-fn exit_message(code: Option<i32>) -> String {
-    match code {
-        Some(code) => format!("process exited (code {code})"),
-        None => "process exited".to_owned(),
+        self.view.ui(ui);
     }
 }
 
 fn main() -> eframe::Result {
+    let args = wiring::parse_args(std::env::args().skip(1));
+    let paths = Paths::from_env();
+    if let Err(e) = paths.ensure() {
+        eprintln!("22nd: cannot create {}: {e}", paths.root.display());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
-            .with_inner_size([1100.0, 700.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native(
         "22nd",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
-            let mut cmd = CommandSpec::login_shell();
-            cmd.cwd = Some(shell_cwd(std::env::var_os("HOME")));
-            let terminal = TerminalView::spawn(&cc.egui_ctx, cmd)?;
-            Ok(Box::new(App { terminal }))
+            theme::install_style(&cc.egui_ctx);
+            let (backend, ws) = wiring::make(&args, &paths);
+            let repaint = cc.egui_ctx.clone();
+            backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
+            let view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
+            Ok(Box::new(App { view }))
         }),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{exit_message, shell_cwd};
-
-    #[test]
-    fn exit_message_includes_code() {
-        assert_eq!(exit_message(Some(0)), "process exited (code 0)");
-        assert_eq!(exit_message(Some(130)), "process exited (code 130)");
-        assert_eq!(exit_message(None), "process exited");
-    }
-
-    #[test]
-    fn shell_cwd_uses_home_or_root() {
-        assert_eq!(
-            shell_cwd(Some("/Users/x".into())),
-            std::path::PathBuf::from("/Users/x")
-        );
-        assert_eq!(shell_cwd(None), std::path::PathBuf::from("/"));
-        assert_eq!(shell_cwd(Some("".into())), std::path::PathBuf::from("/"));
-    }
 }

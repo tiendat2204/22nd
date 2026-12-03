@@ -5,6 +5,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use twenty2nd_term::{palette, Cell, Screen, Size};
 
+/// Largest grid (`cols * rows`) `apply` accepts: 1000 columns × 500 rows. The frame limit
+/// bounds bytes, not cells, so a full update declaring a huge size with no rows would otherwise
+/// make `apply` allocate a giant blank grid.
+pub const MAX_CELLS: usize = 1000 * 500;
+
 /// Changes to apply to a mirrored `Screen`: every non-cell field, plus either all rows
 /// (`full`) or only the rows that changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,13 +24,16 @@ pub struct ScreenUpdate {
     pub full: bool,
     /// `(row index, that row's cells)`.
     pub rows: Vec<(u16, Vec<Cell>)>,
+    /// `Screen::wrapped` for every row (always complete, even in a partial update).
+    pub wrapped: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffError {
     /// A partial update arrived before any full one.
     NoBase,
-    /// A partial update's size (or a row's length) does not match the base screen.
+    /// A partial update's size (or a row's length, or `wrapped`'s length) does not match, or
+    /// the declared grid is empty or larger than [`MAX_CELLS`].
     SizeMismatch,
     RowOutOfRange(u16),
 }
@@ -66,6 +74,7 @@ pub fn diff(prev: Option<&Screen>, next: &Screen) -> ScreenUpdate {
         display_offset: next.display_offset,
         full,
         rows,
+        wrapped: next.wrapped.clone(),
     }
 }
 
@@ -91,6 +100,13 @@ fn blank() -> Cell {
 pub fn apply(base: &mut Option<Screen>, update: ScreenUpdate) -> Result<(), DiffError> {
     let cols = update.size.cols as usize;
     let nrows = update.size.rows;
+    // Validate the declared size before allocating or touching `base`.
+    if cols == 0 || nrows == 0 || cols * nrows as usize > MAX_CELLS {
+        return Err(DiffError::SizeMismatch);
+    }
+    if update.wrapped.len() != nrows as usize {
+        return Err(DiffError::SizeMismatch);
+    }
     if !update.full {
         match base {
             None => return Err(DiffError::NoBase),
@@ -111,6 +127,7 @@ pub fn apply(base: &mut Option<Screen>, update: ScreenUpdate) -> Result<(), Diff
         base.insert(Screen {
             size: update.size,
             cells: vec![blank(); cols * nrows as usize],
+            wrapped: Vec::new(),
             cursor: (0, 0),
             cursor_visible: false,
             app_cursor: false,
@@ -125,6 +142,7 @@ pub fn apply(base: &mut Option<Screen>, update: ScreenUpdate) -> Result<(), Diff
         let start = r as usize * cols;
         screen.cells[start..start + cols].clone_from_slice(&cells);
     }
+    screen.wrapped = update.wrapped;
     screen.cursor = update.cursor;
     screen.cursor_visible = update.cursor_visible;
     screen.app_cursor = update.app_cursor;
@@ -159,6 +177,7 @@ mod tests {
         Screen {
             size: Size { cols, rows },
             cells: vec![blank(); cols as usize * rows as usize],
+            wrapped: vec![false; rows as usize],
             cursor: (0, 0),
             cursor_visible: true,
             app_cursor: false,
@@ -248,6 +267,64 @@ mod tests {
             assert_eq!(base.as_ref(), Some(&b));
             prev = b;
         }
+    }
+
+    #[test]
+    fn diff_round_trip_keeps_wrapped() {
+        let a = screen(10, 4);
+        let mut b = a.clone();
+        b.wrapped[1] = true;
+        // Only the flag changes: no cell rows to send, but the flag must still arrive.
+        let u = diff(Some(&a), &b);
+        assert!(u.rows.is_empty());
+        let mut base = Some(a.clone());
+        apply(&mut base, u).unwrap();
+        assert_eq!(base.as_ref(), Some(&b));
+
+        let mut fresh = None;
+        apply(&mut fresh, diff(None, &b)).unwrap();
+        assert_eq!(fresh.as_ref(), Some(&b));
+
+        let mut bad = diff(Some(&a), &b);
+        bad.wrapped.pop();
+        assert_eq!(apply(&mut base, bad), Err(DiffError::SizeMismatch));
+    }
+
+    #[test]
+    fn apply_rejects_oversized_grid() {
+        let existing = screen(10, 4);
+        let huge = |cols: u16, rows: u16| ScreenUpdate {
+            size: Size { cols, rows },
+            cursor: (0, 0),
+            cursor_visible: true,
+            app_cursor: false,
+            alt_screen: false,
+            bracketed_paste: false,
+            display_offset: 0,
+            full: true,
+            rows: Vec::new(),
+            wrapped: vec![false; rows as usize],
+        };
+        for u in [
+            huge(u16::MAX, u16::MAX),
+            huge(1001, 500),
+            huge(0, 24),
+            huge(80, 0),
+        ] {
+            let mut base = Some(existing.clone());
+            assert_eq!(apply(&mut base, u), Err(DiffError::SizeMismatch));
+            assert_eq!(base.as_ref(), Some(&existing), "base must be unchanged");
+        }
+        // Wrong wrapped length on a full update is rejected before allocating, too.
+        let mut bad = huge(80, 24);
+        bad.wrapped.pop();
+        let mut base = None;
+        assert_eq!(apply(&mut base, bad), Err(DiffError::SizeMismatch));
+        assert!(base.is_none());
+        // The limit itself is accepted.
+        let mut base = None;
+        apply(&mut base, huge(1000, 500)).unwrap();
+        assert_eq!(base.unwrap().cells.len(), MAX_CELLS);
     }
 
     #[test]

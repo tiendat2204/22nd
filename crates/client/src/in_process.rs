@@ -1,12 +1,12 @@
 //! `Backend` that owns sessions in the app process (no daemon): terminals close with the app.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{AgentStatus, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Session, Size};
 
 use crate::backend::{Backend, ConnectionState, Wakeup};
@@ -22,14 +22,20 @@ struct Entry {
     tag: String,
     size: Mutex<Size>,
     probe: Probe,
+    /// Status as of the ticker's last poll; a difference wakes the UI.
+    last_status: Mutex<AgentStatus>,
 }
 
 impl Entry {
-    fn info(&self, id: SessionId) -> SessionInfo {
+    fn poll(&self) -> AgentStatus {
         // Read the pgid before taking the probe lock; the probe lock is also taken from session
         // threads.
         let fg = self.session.foreground_pgid();
-        let status = lock(&self.probe).poll(fg, Instant::now());
+        lock(&self.probe).poll(fg, Instant::now())
+    }
+
+    fn info(&self, id: SessionId) -> SessionInfo {
+        let status = self.poll();
         SessionInfo {
             id,
             tag: self.tag.clone(),
@@ -41,16 +47,71 @@ impl Entry {
     }
 }
 
+/// How often the ticker polls agent status (a status can change without output, e.g.
+/// running → waiting once the agent goes quiet).
+const TICK: Duration = Duration::from_millis(250);
+
 struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
+    /// A ticker thread is running.
+    ticker: bool,
 }
 
-/// Sessions live in this process; every call is answered locally.
-pub struct InProcessBackend {
+struct Shared {
     inner: Mutex<Inner>,
     probe_factory: ProbeFactory,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
+}
+
+fn fire(wakeup: &Mutex<Option<Wakeup>>) {
+    let f = lock(wakeup).clone();
+    if let Some(f) = f {
+        f();
+    }
+}
+
+/// Polls every live session's status each `TICK` and wakes the UI when one changed. Runs only
+/// while the backend exists and has live sessions (`spawn` restarts it).
+fn tick_loop(shared: Weak<Shared>) {
+    loop {
+        std::thread::sleep(TICK);
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let live: Vec<Arc<Entry>> = {
+            let mut inner = lock(&shared.inner);
+            let live: Vec<Arc<Entry>> = inner
+                .sessions
+                .values()
+                .filter(|e| e.session.exited().is_none())
+                .cloned()
+                .collect();
+            if live.is_empty() {
+                inner.ticker = false;
+                return;
+            }
+            live
+        };
+        let mut changed = false;
+        for e in &live {
+            let status = e.poll();
+            let mut last = lock(&e.last_status);
+            if *last != status {
+                *last = status;
+                changed = true;
+            }
+        }
+        if changed {
+            fire(&shared.wakeup);
+        }
+    }
+}
+
+/// Sessions live in this process; every call is answered locally. A ticker thread (only while
+/// there are live sessions) wakes the UI on agent status changes that come without output.
+pub struct InProcessBackend {
+    shared: Arc<Shared>,
 }
 
 impl Default for InProcessBackend {
@@ -68,13 +129,20 @@ impl InProcessBackend {
     /// Backend that tracks each session with a probe from `f`.
     pub fn with_probe(f: ProbeFactory) -> Self {
         InProcessBackend {
-            inner: Mutex::new(Inner {
-                next_id: 1,
-                sessions: BTreeMap::new(),
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    next_id: 1,
+                    sessions: BTreeMap::new(),
+                    ticker: false,
+                }),
+                probe_factory: f,
+                wakeup: Arc::new(Mutex::new(None)),
             }),
-            probe_factory: f,
-            wakeup: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        lock(&self.shared.inner)
     }
 
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
@@ -82,44 +150,52 @@ impl InProcessBackend {
     }
 
     fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
-        lock(&self.inner).sessions.get(&id).cloned()
+        self.inner().sessions.get(&id).cloned()
     }
 }
 
 impl Backend for InProcessBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         let session = Session::spawn(spec.command, size)?;
-        let probe: Probe = Arc::new(Mutex::new((self.probe_factory)()));
+        let probe: Probe = Arc::new(Mutex::new((self.shared.probe_factory)()));
         session.set_wakeup(Box::new({
             let probe = Arc::clone(&probe);
-            let wakeup = Arc::clone(&self.wakeup);
+            let wakeup = Arc::clone(&self.shared.wakeup);
             move || {
                 lock(&probe).on_output(Instant::now());
-                let f = lock(&wakeup).clone();
-                if let Some(f) = f {
-                    f();
-                }
+                fire(&wakeup);
             }
         }));
         session.set_event_hook(Box::new({
             let probe = Arc::clone(&probe);
             move |event| lock(&probe).on_event(&event, Instant::now())
         }));
+        let initial = lock(&probe).poll(session.foreground_pgid(), Instant::now());
         let entry = Arc::new(Entry {
             session,
             tag: spec.tag,
             size: Mutex::new(size),
             probe,
+            last_status: Mutex::new(initial),
         });
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         let id = inner.next_id;
         inner.next_id += 1;
         inner.sessions.insert(id, entry);
+        if !inner.ticker {
+            let weak = Arc::downgrade(&self.shared);
+            // Without a ticker, status changes still show on the next output or repaint.
+            inner.ticker = std::thread::Builder::new()
+                .name("22nd-status-ticker".into())
+                .spawn(move || tick_loop(weak))
+                .is_ok();
+        }
         Ok(id)
     }
 
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
-        let entries: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
+        let entries: Vec<(SessionId, Arc<Entry>)> = self
+            .inner()
             .sessions
             .iter()
             .map(|(id, e)| (*id, Arc::clone(e)))
@@ -152,7 +228,8 @@ impl Backend for InProcessBackend {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        let e = lock(&self.inner)
+        let e = self
+            .inner()
             .sessions
             .remove(&id)
             .ok_or_else(|| anyhow!("no such session: {id}"))?;
@@ -186,6 +263,45 @@ impl Backend for InProcessBackend {
     }
 
     fn set_wakeup(&self, f: Wakeup) {
-        *lock(&self.wakeup) = Some(f);
+        *lock(&self.shared.wakeup) = Some(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twenty2nd_term::CommandSpec;
+
+    fn sleeper() -> SpawnSpec {
+        SpawnSpec {
+            command: CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            tag: "/w".into(),
+        }
+    }
+
+    #[test]
+    fn ticker_runs_only_with_live_sessions() {
+        let b = InProcessBackend::new();
+        assert!(!b.inner().ticker, "no ticker before any session");
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert!(b.inner().ticker);
+        b.kill(id).unwrap();
+        std::thread::sleep(TICK * 3);
+        assert!(!b.inner().ticker, "ticker must stop with no live sessions");
+
+        // Restarts on the next spawn, and the thread lets go of the backend when it is dropped.
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert!(b.inner().ticker);
+        let weak = Arc::downgrade(&b.shared);
+        drop(b);
+        let _ = id;
+        std::thread::sleep(TICK * 3);
+        assert!(weak.upgrade().is_none(), "ticker keeps the backend alive");
     }
 }

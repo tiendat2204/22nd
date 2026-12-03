@@ -1,0 +1,2067 @@
+//! The app window: sidebar, tab bar, split panes, agent info panel and status line.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense, Stroke};
+use twenty2nd_client::{
+    Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
+    WorkspaceError, Worktree, WorktreeStatus,
+};
+use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_term::{CommandSpec, Size};
+
+use crate::dialogs;
+use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
+use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::layout::{self, LayoutFile};
+use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
+use crate::shortcuts::{command_for, Command};
+use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
+use crate::tabs::{self, TabAction};
+use crate::terminal_view::TerminalView;
+use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, SURFACE, YELLOW};
+
+const PANE_HEAD_H: f32 = 30.0;
+const STATUS_H: f32 = 24.0;
+const INFO_W: f32 = 230.0;
+/// Panes narrower than this do not get the agent info panel.
+const INFO_MIN_PANE_W: f32 = 720.0;
+/// Smallest pane a split may create (about 20 columns by 4 rows plus the header).
+const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
+const SESSIONS_POLL: Duration = Duration::from_millis(500);
+const AGENT_POLL: Duration = Duration::from_secs(1);
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
+
+/// Repos, worktrees and their status as last read from the `Workspace`.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub loaded: bool,
+    pub repos: Vec<RepoSnap>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoSnap {
+    pub repo: Repo,
+    pub worktrees: Vec<WorktreeSnap>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeSnap {
+    pub worktree: Worktree,
+    pub status: Option<WorktreeStatus>,
+}
+
+/// Read everything the sidebar shows. Runs on the job thread (git may block).
+pub fn load_snapshot(ws: &dyn Workspace) -> Snapshot {
+    let repos = ws
+        .repos()
+        .into_iter()
+        .map(|repo| match ws.worktrees(&repo.root) {
+            Ok(wts) => RepoSnap {
+                worktrees: wts
+                    .into_iter()
+                    .map(|w| WorktreeSnap {
+                        status: (repo.kind == RepoKind::Git)
+                            .then(|| ws.status(&w.path).ok())
+                            .flatten(),
+                        worktree: w,
+                    })
+                    .collect(),
+                repo,
+                error: None,
+            },
+            Err(e) => RepoSnap {
+                worktrees: Vec::new(),
+                error: Some(e.to_string()),
+                repo,
+            },
+        })
+        .collect();
+    Snapshot {
+        loaded: true,
+        repos,
+    }
+}
+
+impl Snapshot {
+    /// The repo and worktree at `path`, if known.
+    pub fn find(&self, path: &Path) -> Option<(&RepoSnap, &WorktreeSnap)> {
+        self.repos.iter().find_map(|r| {
+            r.worktrees
+                .iter()
+                .find(|w| w.worktree.path == path)
+                .map(|w| (r, w))
+        })
+    }
+}
+
+/// Session tag for a worktree path.
+pub fn tag_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// `path` with `$HOME` replaced by `~`.
+pub fn tilde(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        if let Ok(rest) = path.strip_prefix(home) {
+            return if rest.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
+}
+
+/// Deepest directory containing every path's parent.
+pub fn common_parent<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+    let mut common: Option<PathBuf> = None;
+    for p in paths {
+        let parent = p.parent().unwrap_or(p).to_path_buf();
+        common = Some(match common {
+            None => parent,
+            Some(c) => {
+                let mut out = PathBuf::new();
+                for (a, b) in c.components().zip(parent.components()) {
+                    if a != b {
+                        break;
+                    }
+                    out.push(a.as_os_str());
+                }
+                out
+            }
+        });
+    }
+    common.filter(|c| !c.as_os_str().is_empty())
+}
+
+type WsResult<T> = Result<T, WorkspaceError>;
+
+/// The modal dialog on screen, if any. Workspace calls run on the job thread.
+enum Dialog {
+    AddRepo {
+        /// Focus the field on the first frame.
+        fresh: bool,
+        input: String,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<Repo>>>,
+    },
+    NewWorktree {
+        fresh: bool,
+        repo: PathBuf,
+        repo_name: String,
+        existing: bool,
+        name: String,
+        base: String,
+        filter: String,
+        branches: Option<WsResult<Vec<String>>>,
+        loading: Option<JobHandle<WsResult<Vec<String>>>>,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<Worktree>>>,
+    },
+    Delete {
+        repo: PathBuf,
+        worktree: PathBuf,
+        terminals: usize,
+        preview: Option<WsResult<DeletePreview>>,
+        loading: Option<JobHandle<WsResult<DeletePreview>>>,
+        error: Option<String>,
+        busy: Option<JobHandle<WsResult<()>>>,
+    },
+    Close {
+        /// `None` closes the focused pane, `Some(i)` the tab at `i`.
+        tab: Option<usize>,
+        agents: usize,
+    },
+}
+
+/// What a dialog asks the view to do after drawing it.
+enum DialogOutcome {
+    Keep,
+    Cancel,
+    /// Repo added or worktree created: refresh, then select this path.
+    Created(PathBuf),
+    DeleteConfirmed,
+    Deleted,
+    CloseConfirmed(Option<usize>),
+}
+
+pub struct WorkspaceView {
+    backend: Arc<dyn Backend>,
+    ws: Arc<dyn Workspace>,
+    jobs: Jobs,
+    layout: LayoutFile,
+    layout_path: PathBuf,
+    changed_at: Option<Instant>,
+    snapshot: Snapshot,
+    refreshing: Option<JobHandle<Snapshot>>,
+    last_refresh: Option<Instant>,
+    infos: BTreeMap<SessionId, SessionInfo>,
+    infos_at: Option<Instant>,
+    views: HashMap<SessionId, TerminalView>,
+    attached: BTreeSet<SessionId>,
+    /// Pane area of the last frame, used to check splits.
+    panes_area: Rect,
+    /// Last error worth showing, in the status line.
+    message: Option<String>,
+    shell: String,
+    home: Option<PathBuf>,
+    /// The first worktree selection after the snapshot loads also opens its shell.
+    started: bool,
+    dialog: Option<Dialog>,
+    /// Select this worktree once the next snapshot arrives (after create or add).
+    pending_select: Option<PathBuf>,
+    /// Unregistering a repo, then refreshing.
+    removing: Option<JobHandle<WsResult<()>>>,
+    /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
+    reveal_selected: bool,
+}
+
+impl WorkspaceView {
+    pub fn new(
+        ctx: &egui::Context,
+        backend: Arc<dyn Backend>,
+        ws: Arc<dyn Workspace>,
+        layout_path: PathBuf,
+    ) -> Self {
+        let mut layout = layout::load(&layout_path);
+        let sessions = backend.sessions().unwrap_or_default();
+        layout::reconcile(&mut layout, &sessions);
+        let shell = std::env::var("SHELL")
+            .ok()
+            .and_then(|s| s.rsplit('/').next().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "zsh".to_owned());
+        let mut view = WorkspaceView {
+            backend,
+            ws,
+            jobs: Jobs::new(ctx.clone()),
+            layout,
+            layout_path,
+            changed_at: None,
+            snapshot: Snapshot::default(),
+            refreshing: None,
+            last_refresh: None,
+            infos: sessions.into_iter().map(|s| (s.id, s)).collect(),
+            infos_at: None,
+            views: HashMap::new(),
+            attached: BTreeSet::new(),
+            panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+            message: None,
+            shell,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            started: false,
+            dialog: None,
+            pending_select: None,
+            removing: None,
+            reveal_selected: false,
+        };
+        view.start_refresh();
+        view
+    }
+
+    fn start_refresh(&mut self) {
+        let ws = Arc::clone(&self.ws);
+        self.refreshing = Some(self.jobs.spawn(move || load_snapshot(&*ws)));
+        self.last_refresh = Some(Instant::now());
+    }
+
+    fn mark_changed(&mut self) {
+        self.changed_at = Some(Instant::now());
+    }
+
+    fn save_now(&mut self) {
+        if let Err(e) = layout::save(&self.layout_path, &self.layout) {
+            eprintln!("22nd: saving layout failed: {e}");
+        }
+        self.changed_at = None;
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        let ctx = ui.ctx().clone();
+        self.poll_jobs();
+        let focus_gained = ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(true)))
+        });
+        if self.refreshing.is_none() && refresh_due(self.last_refresh, now, focus_gained) {
+            self.start_refresh();
+        }
+        ctx.request_repaint_after(REFRESH_INTERVAL);
+        self.poll_sessions(now, &ctx);
+        if self.snapshot.loaded && !self.started {
+            self.started = true;
+            self.initial_selection();
+        }
+
+        // Cmd+Q quits from anywhere, dialog or not.
+        if ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, Event::Key { key: egui::Key::Q, pressed: true, modifiers, .. } if modifiers.mac_cmd)
+            })
+        }) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.dialog.is_none() {
+            for command in take_commands(ui) {
+                self.run(command);
+            }
+        }
+
+        let full = ui.max_rect();
+        let side = Rect::from_min_max(
+            full.min,
+            egui::pos2(full.min.x + sidebar::WIDTH, full.max.y - STATUS_H),
+        );
+        let status = Rect::from_min_max(egui::pos2(full.min.x, full.max.y - STATUS_H), full.max);
+        let main = Rect::from_min_max(
+            egui::pos2(side.max.x, full.min.y),
+            egui::pos2(full.max.x, status.min.y),
+        );
+        let model = self.sidebar_model();
+        self.reveal_selected = false;
+        for action in sidebar::show(ui, side, &model) {
+            self.sidebar_action(action);
+        }
+        let bar = Rect::from_min_size(main.min, egui::vec2(main.width(), tabs::HEIGHT));
+        let panes = Rect::from_min_max(egui::pos2(main.min.x, bar.max.y), main.max);
+        self.panes_area = panes;
+        self.tab_bar(ui, bar);
+        self.panes(ui, panes);
+        self.status_line(ui, status, &model);
+        self.dialog_ui(&ctx);
+        self.maybe_save(now, &ctx);
+    }
+
+    fn maybe_save(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some(at) = self.changed_at {
+            let due = at + SAVE_DEBOUNCE;
+            if now >= due {
+                self.save_now();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        if let Some(h) = &mut self.refreshing {
+            if let Some(snapshot) = h.try_take() {
+                self.snapshot = snapshot;
+                self.refreshing = None;
+                if let Some(path) = self.pending_select.take() {
+                    self.select(&path);
+                }
+                let gone = self.layout.selected.as_ref().is_some_and(|s| {
+                    self.snapshot.find(s).is_none() && !self.layout.worktrees.contains_key(s)
+                });
+                if self.started && (self.layout.selected.is_none() || gone) {
+                    self.initial_selection();
+                }
+            }
+        }
+        if let Some(h) = &mut self.removing {
+            if let Some(result) = h.try_take() {
+                self.removing = None;
+                if let Err(e) = result {
+                    self.message = Some(e.to_string());
+                }
+                self.start_refresh();
+            }
+        }
+    }
+
+    fn poll_sessions(&mut self, now: Instant, ctx: &egui::Context) {
+        if self.infos_at.is_some_and(|t| now - t < SESSIONS_POLL) {
+            return;
+        }
+        self.infos_at = Some(now);
+        let Ok(sessions) = self.backend.sessions() else {
+            return;
+        };
+        let before = self.layout.clone();
+        layout::reconcile(&mut self.layout, &sessions);
+        if self.layout != before {
+            self.mark_changed();
+        }
+        self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
+        let infos = &self.infos;
+        self.views.retain(|id, _| infos.contains_key(id));
+        self.attached.retain(|id| infos.contains_key(id));
+        // Agent state can change without output (running → waiting), so poll while any runs.
+        if self.infos.values().any(|i| i.status.agent.is_some()) {
+            ctx.request_repaint_after(AGENT_POLL);
+        }
+    }
+
+    /// Worktree paths in sidebar order (collapsed repos skipped), then `other` entries.
+    fn worktree_order(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .snapshot
+            .repos
+            .iter()
+            .filter(|r| !self.layout.collapsed.contains(&r.repo.root))
+            .flat_map(|r| r.worktrees.iter().map(|w| w.worktree.path.clone()))
+            .collect();
+        out.extend(self.other_keys());
+        out
+    }
+
+    fn other_keys(&self) -> Vec<PathBuf> {
+        self.layout
+            .worktrees
+            .keys()
+            .filter(|k| self.snapshot.find(k).is_none())
+            .cloned()
+            .collect()
+    }
+
+    fn initial_selection(&mut self) {
+        let selected =
+            self.layout.selected.clone().filter(|p| {
+                self.snapshot.find(p).is_some() || self.layout.worktrees.contains_key(p)
+            });
+        let target = selected.or_else(|| self.worktree_order().into_iter().next());
+        self.layout.selected = None;
+        if let Some(path) = target {
+            self.select(&path);
+        }
+    }
+
+    fn sessions_of(&self, wt: &Path) -> Vec<SessionId> {
+        self.layout
+            .worktrees
+            .get(wt)
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Make `path` the selected worktree: detach the old one's sessions, attach the new one's,
+    /// and open a shell if it has no tabs.
+    fn select(&mut self, path: &Path) {
+        if self.layout.selected.as_deref() == Some(path) {
+            return;
+        }
+        if let Some(old) = self.layout.selected.clone() {
+            for id in self.sessions_of(&old) {
+                if self.attached.remove(&id) {
+                    self.backend.detach(id);
+                }
+            }
+        }
+        self.layout.selected = Some(path.to_owned());
+        for id in self.sessions_of(path) {
+            self.attach(id);
+        }
+        self.mark_changed();
+        let has_tabs = self
+            .layout
+            .worktrees
+            .get(path)
+            .is_some_and(|w| !w.tabs.is_empty());
+        if !has_tabs && self.snapshot.find(path).is_some() {
+            self.new_tab();
+        }
+    }
+
+    fn attach(&mut self, id: SessionId) {
+        if self.attached.contains(&id) {
+            return;
+        }
+        match self.backend.attach(id) {
+            Ok(()) => {
+                self.attached.insert(id);
+            }
+            Err(e) => self.message = Some(format!("attach failed: {e:#}")),
+        }
+    }
+
+    fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
+        let mut command = CommandSpec::login_shell();
+        command.cwd = Some(wt.to_owned());
+        let spec = SpawnSpec {
+            command,
+            tag: tag_of(wt),
+        };
+        match self.backend.spawn(spec, SPAWN_SIZE) {
+            Ok(id) => {
+                self.attach(id);
+                self.infos_at = None;
+                Some(id)
+            }
+            Err(e) => {
+                self.message = Some(format!("could not start a shell: {e:#}"));
+                None
+            }
+        }
+    }
+
+    fn selected_tabs_mut(&mut self) -> Option<&mut crate::layout::WorktreeTabs> {
+        let sel = self.layout.selected.clone()?;
+        self.layout.worktrees.get_mut(&sel)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let wt = self.selected_tabs_mut()?;
+        let i = wt.active;
+        wt.tabs.get_mut(i)
+    }
+
+    fn new_tab(&mut self) {
+        let Some(sel) = self.layout.selected.clone() else {
+            return;
+        };
+        let Some(id) = self.spawn_shell(&sel) else {
+            return;
+        };
+        let pane = self.layout.alloc_pane();
+        let wt = self.layout.worktrees.entry(sel).or_default();
+        wt.tabs.push(Tab::new(pane, id));
+        wt.active = wt.tabs.len() - 1;
+        self.mark_changed();
+    }
+
+    fn split(&mut self, dir: Dir) {
+        let area = self.panes_area;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let mut trial = tab.clone();
+        if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
+            self.message = Some("pane too small to split".to_owned());
+            return;
+        }
+        let Some(sel) = self.layout.selected.clone() else {
+            return;
+        };
+        let Some(id) = self.spawn_shell(&sel) else {
+            return;
+        };
+        let pane = self.layout.alloc_pane();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.split(dir, pane, id, area, MIN_PANE);
+        }
+        self.mark_changed();
+    }
+
+    fn kill(&mut self, id: SessionId) {
+        if let Err(e) = self.backend.kill(id) {
+            self.message = Some(format!("could not stop session {id}: {e:#}"));
+        }
+        self.attached.remove(&id);
+        self.views.remove(&id);
+        self.infos.remove(&id);
+    }
+
+    fn agents_in(&self, sessions: impl Iterator<Item = SessionId>) -> usize {
+        sessions
+            .filter_map(|id| self.infos.get(&id))
+            .filter(|i| dialogs::close_needs_confirm(std::slice::from_ref(&i.status)))
+            .count()
+    }
+
+    /// Close the focused pane, asking first when an agent runs in it.
+    fn request_close_pane(&mut self) {
+        let Some(tab) = self.active_tab_mut().map(|t| t.clone()) else {
+            return;
+        };
+        let agents = self.agents_in(tab.focused_session().into_iter());
+        if agents > 0 {
+            self.dialog = Some(Dialog::Close { tab: None, agents });
+        } else {
+            self.close_pane();
+        }
+    }
+
+    /// Close tab `index` (default: active), asking first when agents run in it.
+    fn request_close_tab(&mut self, index: Option<usize>) {
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        else {
+            return;
+        };
+        let i = index.unwrap_or(wt.active);
+        let Some(tab) = wt.tabs.get(i) else {
+            return;
+        };
+        let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
+        if agents > 0 {
+            self.dialog = Some(Dialog::Close {
+                tab: Some(i),
+                agents,
+            });
+        } else {
+            self.close_tab(Some(i));
+        }
+    }
+
+    fn close_pane(&mut self) {
+        let Some(sel) = self.layout.selected.clone() else {
+            return;
+        };
+        let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
+            return;
+        };
+        let active = wt.active;
+        let Some(tab) = wt.tabs.get_mut(active) else {
+            return;
+        };
+        let focused = tab.focused;
+        let Some(closed) = tab.close(focused) else {
+            return;
+        };
+        if closed.tab_now_empty {
+            wt.tabs.remove(active);
+            wt.active = wt.active.min(wt.tabs.len().saturating_sub(1));
+        }
+        self.kill(closed.session);
+        self.mark_changed();
+    }
+
+    fn close_tab(&mut self, index: Option<usize>) {
+        let Some(sel) = self.layout.selected.clone() else {
+            return;
+        };
+        let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
+            return;
+        };
+        let i = index.unwrap_or(wt.active);
+        if i >= wt.tabs.len() {
+            return;
+        }
+        let tab = wt.tabs.remove(i);
+        if wt.active > i || wt.active >= wt.tabs.len() {
+            wt.active = wt.active.saturating_sub(1);
+        }
+        for (_, id) in tab.leaves() {
+            self.kill(id);
+        }
+        self.mark_changed();
+    }
+
+    fn step_tab(&mut self, by: isize) {
+        if let Some(wt) = self.selected_tabs_mut() {
+            let n = wt.tabs.len() as isize;
+            if n > 0 {
+                wt.active = (wt.active as isize + by).rem_euclid(n) as usize;
+                self.mark_changed();
+            }
+        }
+    }
+
+    fn step_worktree(&mut self, by: isize) {
+        let order = self.worktree_order();
+        if order.is_empty() {
+            return;
+        }
+        let i = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| order.iter().position(|p| p == s))
+            .map_or(0, |i| {
+                (i as isize + by).rem_euclid(order.len() as isize) as usize
+            });
+        let path = order[i].clone();
+        self.select(&path);
+        self.reveal_selected = true;
+    }
+
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::NewTab => self.new_tab(),
+            Command::CloseTab => self.request_close_tab(None),
+            Command::ClosePane => self.request_close_pane(),
+            Command::SplitRight => self.split(Dir::Right),
+            Command::SplitDown => self.split(Dir::Down),
+            Command::FocusNextPane | Command::FocusPrevPane => {
+                if let Some(tab) = self.active_tab_mut() {
+                    if command == Command::FocusNextPane {
+                        tab.focus_next();
+                    } else {
+                        tab.focus_prev();
+                    }
+                    self.mark_changed();
+                }
+            }
+            Command::NextTab => self.step_tab(1),
+            Command::PrevTab => self.step_tab(-1),
+            Command::SelectTab(i) => {
+                if let Some(wt) = self.selected_tabs_mut() {
+                    if i < wt.tabs.len() {
+                        wt.active = i;
+                        self.mark_changed();
+                    }
+                }
+            }
+            Command::NextWorktree => self.step_worktree(1),
+            Command::PrevWorktree => self.step_worktree(-1),
+            Command::AddRepo => self.open_add_repo(),
+            Command::NewWorktree => {
+                let repo = self
+                    .layout
+                    .selected
+                    .as_ref()
+                    .and_then(|s| self.snapshot.find(s))
+                    .map(|(r, _)| r.repo.clone())
+                    .or_else(|| {
+                        self.snapshot
+                            .repos
+                            .iter()
+                            .find(|r| r.repo.kind == RepoKind::Git)
+                            .map(|r| r.repo.clone())
+                    });
+                if let Some(repo) = repo.filter(|r| r.kind == RepoKind::Git) {
+                    self.open_new_worktree(&repo.root);
+                }
+            }
+        }
+    }
+
+    fn sidebar_action(&mut self, action: SidebarAction) {
+        match action {
+            SidebarAction::Select(path) => self.select(&path),
+            SidebarAction::ToggleCollapse(root) => {
+                if let Some(i) = self.layout.collapsed.iter().position(|p| *p == root) {
+                    self.layout.collapsed.remove(i);
+                } else {
+                    self.layout.collapsed.push(root);
+                }
+                self.mark_changed();
+            }
+            SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
+            SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
+            SidebarAction::RemoveRepo(root) => {
+                let ws = Arc::clone(&self.ws);
+                self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
+            }
+            SidebarAction::AddRepo => self.open_add_repo(),
+        }
+    }
+
+    fn agent_of(&self, wt: &Path) -> (AgentState, bool) {
+        let tag = tag_of(wt);
+        sidebar::worktree_agent_state(
+            self.infos
+                .values()
+                .filter(|i| i.tag == tag)
+                .map(|i| &i.status),
+        )
+    }
+
+    fn sidebar_model(&self) -> SidebarModel {
+        let selected = self.layout.selected.as_deref();
+        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| {
+            let (state, attention) = self.agent_of(path);
+            WorktreeRow {
+                path: path.to_owned(),
+                label,
+                dirty,
+                state,
+                attention,
+                selected: selected == Some(path),
+                deletable,
+            }
+        };
+        let repos = self
+            .snapshot
+            .repos
+            .iter()
+            .map(|r| RepoRow {
+                name: r.repo.name.clone(),
+                root: r.repo.root.clone(),
+                collapsed: self.layout.collapsed.contains(&r.repo.root),
+                can_branch: r.repo.kind == RepoKind::Git,
+                error: r.error.clone(),
+                worktrees: r
+                    .worktrees
+                    .iter()
+                    .map(|w| {
+                        let label = w
+                            .worktree
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| dir_name(&w.worktree.path));
+                        row(
+                            &w.worktree.path,
+                            label,
+                            w.status.as_ref().map(|s| s.dirty_files),
+                            r.repo.kind == RepoKind::Git && !w.worktree.is_main,
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        let other = self
+            .other_keys()
+            .iter()
+            .map(|p| row(p, tilde(p, self.home.as_deref()), None, false))
+            .collect();
+        let root_label = common_parent(self.snapshot.repos.iter().map(|r| r.repo.root.as_path()))
+            .map(|p| tilde(&p, self.home.as_deref()));
+        SidebarModel {
+            repos,
+            other,
+            root_label,
+            reveal_selected: self.reveal_selected,
+        }
+    }
+
+    fn name_of(&self, id: SessionId) -> String {
+        tabs::session_name(self.infos.get(&id), &self.shell)
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let (names, marks, active) = match self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        {
+            Some(wt) => {
+                let names = wt
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        t.focused_session()
+                            .map_or_else(String::new, |s| self.name_of(s))
+                    })
+                    .collect::<Vec<_>>();
+                let marks = wt
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        let leaves = t.leaves();
+                        let (state, attention) = sidebar::worktree_agent_state(
+                            leaves
+                                .iter()
+                                .filter_map(|(_, s)| self.infos.get(s))
+                                .map(|i| &i.status),
+                        );
+                        sidebar::badge_color(state, attention)
+                    })
+                    .collect::<Vec<_>>();
+                (names, marks, wt.active)
+            }
+            None => (Vec::new(), Vec::new(), 0),
+        };
+        match tabs::show(ui, rect, &names, active, &marks) {
+            Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
+            Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
+            Some(TabAction::New) => self.new_tab(),
+            None => {}
+        }
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let painter = ui.painter_at(area);
+        let Some(sel) = self.layout.selected.clone() else {
+            empty_state(&painter, area, "⌘O add a repo");
+            return;
+        };
+        let Some(tab) = self
+            .layout
+            .worktrees
+            .get(&sel)
+            .and_then(|w| w.tabs.get(w.active))
+            .cloned()
+        else {
+            empty_state(&painter, area, "⌘T new tab");
+            return;
+        };
+        let header = self.header_parts(&sel);
+        let mut focus_to = None;
+        for (pane, rect) in tab.rects(area) {
+            let Some(session) = tab
+                .leaves()
+                .into_iter()
+                .find(|(p, _)| *p == pane)
+                .map(|(_, s)| s)
+            else {
+                continue;
+            };
+            let focused = pane == tab.focused;
+            let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
+            let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
+            let info = self.infos.get(&session).cloned();
+            self.pane_header(&painter, head, &header, session, info.as_ref(), focused);
+            let (term_rect, info_rect) =
+                match info.as_ref().and_then(|i| i.status.agent.map(|a| (i, a))) {
+                    Some((i, agent)) if body.width() >= INFO_MIN_PANE_W => {
+                        let split = body.max.x - INFO_W;
+                        let info_rect = Rect::from_min_max(egui::pos2(split, body.min.y), body.max);
+                        (
+                            Rect::from_min_max(body.min, egui::pos2(split - 1.0, body.max.y)),
+                            Some((info_rect, i.clone(), agent)),
+                        )
+                    }
+                    _ => (body, None),
+                };
+            let backend = Arc::clone(&self.backend);
+            let view = self
+                .views
+                .entry(session)
+                .or_insert_with(|| TerminalView::new(backend, session));
+            let resp = view.ui(ui, term_rect, focused && self.dialog.is_none());
+            if !focused && (resp.clicked() || resp.drag_started()) {
+                focus_to = Some(pane);
+            }
+            if let Some((r, i, agent)) = info_rect {
+                self.info_panel(&painter, r, &i, agent, &sel);
+            }
+        }
+        if let Some(pane) = focus_to {
+            if let Some(t) = self.active_tab_mut() {
+                t.focused = pane;
+            }
+            self.mark_changed();
+        }
+        // Dividers last so their drag strips sit above the terminals.
+        for (path, div, dir) in tab.dividers(area) {
+            painter.rect_filled(div, 0.0, HAIRLINE);
+            let hit = match dir {
+                Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - 1.0) / 2.0, 0.0)),
+                Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - 1.0) / 2.0)),
+            };
+            let resp = ui.interact(
+                hit,
+                egui::Id::unique(("22nd-divider", &path)),
+                Sense::drag(),
+            );
+            let icon = match dir {
+                Dir::Right => CursorIcon::ResizeHorizontal,
+                Dir::Down => CursorIcon::ResizeVertical,
+            };
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(icon);
+            }
+            if resp.dragged() {
+                if let (Some(pos), Some(split)) =
+                    (resp.interact_pointer_pos(), tab.split_area(&path, area))
+                {
+                    let ratio = match dir {
+                        Dir::Right => (pos.x - split.min.x) / (split.width() - 1.0).max(1.0),
+                        Dir::Down => (pos.y - split.min.y) / (split.height() - 1.0).max(1.0),
+                    };
+                    if let Some(t) = self.active_tab_mut() {
+                        t.set_ratio(&path, ratio);
+                    }
+                    self.mark_changed();
+                }
+            }
+        }
+    }
+
+    /// `(repo name, branch, dirty)` for a worktree's pane headers.
+    fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
+        match self.snapshot.find(wt) {
+            Some((r, w)) => (
+                r.repo.name.clone(),
+                w.worktree.branch.clone(),
+                w.status.as_ref().is_some_and(|s| s.dirty_files > 0),
+            ),
+            None => (dir_name(wt), None, false),
+        }
+    }
+
+    /// The pane header reads like the prompt that started it:
+    /// `➜ repo git:(branch) ✗ claude`, with the session number and state on the right.
+    fn pane_header(
+        &self,
+        painter: &egui::Painter,
+        head: Rect,
+        (repo, branch, dirty): &(String, Option<String>, bool),
+        session: SessionId,
+        info: Option<&SessionInfo>,
+        focused: bool,
+    ) {
+        painter.rect_filled(head, 0.0, BG);
+        if focused {
+            painter.hline(head.x_range(), head.min.y + 0.5, Stroke::new(1.0, FAINT));
+        }
+        draw::bottom_rule(painter, head, HAIRLINE);
+        let arrow = if focused { GREEN } else { FAINT };
+        let name = self.name_of(session);
+        let mut parts: Vec<(&str, Color32, bool)> = vec![("➜ ", arrow, false), (repo, DIM, false)];
+        if let Some(b) = branch {
+            parts.extend([
+                (" git:(", FAINT, false),
+                (b.as_str(), if focused { FG } else { DIM }, false),
+                (")", FAINT, false),
+            ]);
+        }
+        if *dirty {
+            parts.push((" ✗", YELLOW, false));
+        }
+        parts.push((" ", FG, false));
+        parts.push((&name, if focused { FG } else { DIM }, false));
+        let clip = painter.with_clip_rect(head.shrink2(egui::vec2(16.0, 0.0)));
+        spans(
+            &clip,
+            egui::pos2(head.min.x + 16.0, head.center().y),
+            &parts,
+        );
+        let (state, color) = match info {
+            Some(i) if i.exit.is_some() => ("exited".to_owned(), FAINT),
+            Some(i) => match (i.status.state, i.status.attention) {
+                (AgentState::Waiting, _) | (_, true) if i.status.agent.is_some() => {
+                    ("waiting".to_owned(), YELLOW)
+                }
+                (AgentState::Running, _) => ("running".to_owned(), GREEN),
+                _ => (format!("{}x{}", i.size.cols, i.size.rows), FAINT),
+            },
+            None => ("connecting".to_owned(), FAINT),
+        };
+        let x = head.max.x - 16.0;
+        let r = painter.text(
+            egui::pos2(x, head.center().y),
+            Align2::RIGHT_CENTER,
+            state,
+            mono(UI),
+            color,
+        );
+        painter.text(
+            egui::pos2(r.min.x - 8.0, head.center().y),
+            Align2::RIGHT_CENTER,
+            format!("[{session}]"),
+            mono(UI),
+            FAINT,
+        );
+    }
+
+    /// Agent facts available through the contracts: agent, state, attention, session, size,
+    /// branch, changed files, ahead/behind.
+    fn info_panel(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        info: &SessionInfo,
+        agent: AgentKind,
+        wt: &Path,
+    ) {
+        painter.rect_filled(rect, 0.0, BG);
+        painter.vline(rect.min.x - 0.5, rect.y_range(), Stroke::new(1.0, HAIRLINE));
+        let status = self.snapshot.find(wt).and_then(|(_, w)| w.status.clone());
+        let (state_word, state_color) = match (info.status.state, info.status.attention) {
+            (AgentState::Waiting, _) | (_, true) => ("waiting", YELLOW),
+            (AgentState::Running, _) => ("running", GREEN),
+            (AgentState::NoAgent, _) => ("idle", FAINT),
+        };
+        let agent = match agent {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+        };
+        let mut rows: Vec<(&str, String, Color32)> = vec![
+            ("agent", agent.to_owned(), DIM),
+            ("state", state_word.to_owned(), state_color),
+            ("session", info.id.to_string(), DIM),
+            (
+                "size",
+                format!("{}x{}", info.size.cols, info.size.rows),
+                DIM,
+            ),
+        ];
+        if let Some(s) = status {
+            if let Some(b) = &s.branch {
+                rows.push(("branch", draw::ellipsize(b, 16), DIM));
+            }
+            rows.push(("files", format!("{} changed", s.dirty_files), DIM));
+            if s.has_upstream {
+                rows.push(("ahead", s.ahead.to_string(), DIM));
+                rows.push(("behind", s.behind.to_string(), DIM));
+            }
+        }
+        let line = 19.0;
+        let mut y = rect.min.y + 10.0;
+        for (k, v, c) in &rows {
+            painter.text(
+                egui::pos2(rect.min.x + 14.0, y),
+                Align2::LEFT_TOP,
+                *k,
+                mono(UI),
+                FAINT,
+            );
+            painter.text(
+                egui::pos2(rect.min.x + 84.0, y),
+                Align2::LEFT_TOP,
+                v,
+                mono(UI),
+                *c,
+            );
+            y += line;
+        }
+        y += 10.0;
+        painter.hline(rect.x_range(), y + 0.5, Stroke::new(1.0, HAIRLINE));
+        hatch(
+            painter,
+            Rect::from_min_max(egui::pos2(rect.min.x, y + 1.0), rect.max),
+        );
+    }
+
+    fn status_line(&self, ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, BG);
+        painter.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, HAIRLINE));
+        let font = mono(12.0);
+        let sess_w = draw::width(&painter, "[22nd]", bold(12.0)) + 24.0;
+        let sess = Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.min.y + 1.0),
+            egui::vec2(sess_w, rect.height() - 1.0),
+        );
+        painter.rect_filled(sess, 0.0, FG);
+        painter.text(
+            sess.center(),
+            Align2::CENTER_CENTER,
+            "[22nd]",
+            bold(12.0),
+            BG,
+        );
+        let mut x = sess.max.x + 12.0;
+        let y = rect.center().y;
+        if let Some(sel) = &self.layout.selected {
+            let (repo, branch, _) = self.header_parts(sel);
+            let label = match branch {
+                Some(b) => format!("{repo}:{b}"),
+                None => repo,
+            };
+            x = painter
+                .text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    FG,
+                )
+                .max
+                .x
+                + 12.0;
+            if let Some(st) = self.snapshot.find(sel).and_then(|(_, w)| w.status.as_ref()) {
+                let text = sidebar::status_text(st);
+                if !text.is_empty() {
+                    x = painter
+                        .text(
+                            egui::pos2(x, y),
+                            Align2::LEFT_CENTER,
+                            text,
+                            font.clone(),
+                            DIM,
+                        )
+                        .max
+                        .x
+                        + 12.0;
+                }
+            }
+            if let Some(wt) = self.layout.worktrees.get(sel) {
+                let list = wt
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let name = t
+                            .focused_session()
+                            .map_or_else(String::new, |s| self.name_of(s));
+                        tabs::tab_label(i, &name, i == wt.active)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                painter.text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    list,
+                    font.clone(),
+                    FAINT,
+                );
+            }
+        }
+        // Right side: agent counts, terminal count, connection.
+        let totals = model.totals();
+        let mut rx = rect.max.x - 12.0;
+        let mut right = |text: String, color: Color32, painter: &egui::Painter| {
+            let r = painter.text(
+                egui::pos2(rx, y),
+                Align2::RIGHT_CENTER,
+                text,
+                mono(12.0),
+                color,
+            );
+            rx = r.min.x - 6.0;
+        };
+        right(format!("pty {}", self.infos.len()), DIM, &painter);
+        right("│".into(), FAINT, &painter);
+        right(format!("{} idle", totals.idle), DIM, &painter);
+        right("○".into(), FAINT, &painter);
+        right(format!("{} wait ", totals.waiting), DIM, &painter);
+        right("●".into(), YELLOW, &painter);
+        right(format!("{} run ", totals.running), DIM, &painter);
+        right("●".into(), GREEN, &painter);
+        match self.backend.connection() {
+            ConnectionState::Connected => {}
+            ConnectionState::Reconnecting => {
+                right("│ ".into(), FAINT, &painter);
+                right("reconnecting…".into(), YELLOW, &painter);
+            }
+            ConnectionState::Lost(why) => {
+                right("│ ".into(), FAINT, &painter);
+                right(
+                    format!("daemon lost: {}", draw::ellipsize(&why, 40)),
+                    YELLOW,
+                    &painter,
+                );
+            }
+        }
+        if let Some(msg) = &self.message {
+            right("│ ".into(), FAINT, &painter);
+            right(draw::ellipsize(msg, 60), YELLOW, &painter);
+        }
+    }
+}
+
+impl WorkspaceView {
+    fn open_add_repo(&mut self) {
+        self.dialog = Some(Dialog::AddRepo {
+            fresh: true,
+            input: String::new(),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn open_new_worktree(&mut self, root: &Path) {
+        let Some(r) = self.snapshot.repos.iter().find(|r| r.repo.root == root) else {
+            return;
+        };
+        let ws = Arc::clone(&self.ws);
+        let repo = root.to_owned();
+        let loading = self.jobs.spawn(move || ws.branches(&repo));
+        self.dialog = Some(Dialog::NewWorktree {
+            fresh: true,
+            repo: root.to_owned(),
+            repo_name: r.repo.name.clone(),
+            existing: false,
+            name: String::new(),
+            base: String::new(),
+            filter: String::new(),
+            branches: None,
+            loading: Some(loading),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn open_delete(&mut self, repo: &Path, worktree: &Path) {
+        let ws = Arc::clone(&self.ws);
+        let wt = worktree.to_owned();
+        let loading = self.jobs.spawn(move || ws.delete_preview(&wt));
+        let terminals = dialogs::worktree_sessions(&*self.backend, &self.layout, worktree).len();
+        self.dialog = Some(Dialog::Delete {
+            repo: repo.to_owned(),
+            worktree: worktree.to_owned(),
+            terminals,
+            preview: None,
+            loading: Some(loading),
+            error: None,
+            busy: None,
+        });
+    }
+
+    fn dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let home = self.home.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let frame = egui::Frame::NONE
+            .fill(BG)
+            .stroke(Stroke::new(1.0, SURFACE))
+            .inner_margin(egui::Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::unique("22nd-dialog"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(160))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                match &mut dialog {
+                    Dialog::AddRepo {
+                        fresh,
+                        input,
+                        error,
+                        busy,
+                    } => {
+                        let out = add_repo_ui(
+                            ui,
+                            (&self.jobs, &self.ws),
+                            &home,
+                            *fresh,
+                            input,
+                            error,
+                            busy,
+                        );
+                        *fresh = false;
+                        out
+                    }
+                    Dialog::NewWorktree {
+                        fresh,
+                        repo,
+                        repo_name,
+                        existing,
+                        name,
+                        base,
+                        filter,
+                        branches,
+                        loading,
+                        error,
+                        busy,
+                    } => {
+                        if let Some(r) = loading.as_mut().and_then(|h| h.try_take()) {
+                            *branches = Some(r);
+                            *loading = None;
+                        }
+                        let first = std::mem::take(fresh);
+                        new_worktree_ui(
+                            ui,
+                            &self.jobs,
+                            &self.ws,
+                            NewWorktreeFields {
+                                fresh: first,
+                                repo,
+                                repo_name,
+                                existing,
+                                name,
+                                base,
+                                filter,
+                                branches,
+                                error,
+                                busy,
+                            },
+                        )
+                    }
+                    Dialog::Delete {
+                        terminals,
+                        preview,
+                        loading,
+                        error,
+                        busy,
+                        ..
+                    } => {
+                        if let Some(r) = loading.as_mut().and_then(|h| h.try_take()) {
+                            *preview = Some(r);
+                            *loading = None;
+                        }
+                        delete_ui(ui, *terminals, preview, error, busy)
+                    }
+                    Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
+                }
+            });
+        let busy = match &dialog {
+            Dialog::AddRepo { busy, .. } => busy.is_some(),
+            Dialog::NewWorktree { busy, .. } => busy.is_some(),
+            Dialog::Delete { busy, .. } => busy.is_some(),
+            Dialog::Close { .. } => false,
+        };
+        let wants_close =
+            matches!(modal.inner, DialogOutcome::Keep) && !busy && modal.should_close();
+        let mut outcome = modal.inner;
+        if wants_close {
+            outcome = DialogOutcome::Cancel;
+        }
+        match outcome {
+            DialogOutcome::Keep => self.dialog = Some(dialog),
+            DialogOutcome::Cancel => {}
+            DialogOutcome::Created(path) => {
+                self.pending_select = Some(path);
+                self.start_refresh();
+            }
+            DialogOutcome::DeleteConfirmed => {
+                if let Dialog::Delete {
+                    repo,
+                    worktree,
+                    busy,
+                    error,
+                    ..
+                } = &mut dialog
+                {
+                    // Sessions die first (they may hold files open in the worktree); if one
+                    // cannot be stopped the delete does not start.
+                    self.infos_at = None;
+                    match dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
+                        Ok(ids) => {
+                            for id in ids {
+                                self.attached.remove(&id);
+                                self.views.remove(&id);
+                                self.infos.remove(&id);
+                            }
+                            self.mark_changed();
+                            let ws = Arc::clone(&self.ws);
+                            let (repo, wt) = (repo.clone(), worktree.clone());
+                            *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+                self.dialog = Some(dialog);
+            }
+            DialogOutcome::Deleted => {
+                self.start_refresh();
+            }
+            DialogOutcome::CloseConfirmed(None) => self.close_pane(),
+            DialogOutcome::CloseConfirmed(Some(i)) => self.close_tab(Some(i)),
+        }
+    }
+}
+
+fn dialog_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).font(bold(16.0)).color(FG));
+}
+
+fn error_line(ui: &mut egui::Ui, error: &Option<String>) {
+    if let Some(e) = error {
+        ui.label(egui::RichText::new(e).color(YELLOW));
+    }
+}
+
+/// Cancel (also Esc) on the left, the action on the right. Returns (cancel, act).
+fn buttons(ui: &mut egui::Ui, act: &str, enabled: bool) -> (bool, bool) {
+    let mut out = (false, false);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        out.0 = ui.button("Cancel").clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            out.1 = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(egui::RichText::new(act).color(FG)),
+                )
+                .clicked();
+        });
+    });
+    out
+}
+
+fn add_repo_ui(
+    ui: &mut egui::Ui,
+    (jobs, ws): (&Jobs, &Arc<dyn Workspace>),
+    home: &Path,
+    fresh: bool,
+    input: &mut String,
+    error: &mut Option<String>,
+    busy: &mut Option<JobHandle<WsResult<Repo>>>,
+) -> DialogOutcome {
+    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+        *busy = None;
+        match r {
+            Ok(repo) => return DialogOutcome::Created(repo.root),
+            Err(e) => *error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "Add repo");
+    ui.label(egui::RichText::new("Path to a git repository or folder").color(DIM));
+    let edit = ui.add(
+        egui::TextEdit::singleline(input)
+            .hint_text("~/code/project")
+            .desired_width(f32::INFINITY)
+            .font(mono(UI)),
+    );
+    if fresh {
+        edit.request_focus();
+    }
+    error_line(ui, error);
+    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let (cancel, act) = buttons(ui, "Add", busy.is_none() && !input.trim().is_empty());
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if (act || enter) && busy.is_none() && !input.trim().is_empty() {
+        let path = dialogs::expand_tilde(input, home);
+        let ws = Arc::clone(ws);
+        *error = None;
+        *busy = Some(jobs.spawn(move || ws.add_repo(&path)));
+    }
+    DialogOutcome::Keep
+}
+
+struct NewWorktreeFields<'a> {
+    fresh: bool,
+    repo: &'a PathBuf,
+    repo_name: &'a str,
+    existing: &'a mut bool,
+    name: &'a mut String,
+    base: &'a mut String,
+    filter: &'a mut String,
+    branches: &'a Option<WsResult<Vec<String>>>,
+    error: &'a mut Option<String>,
+    busy: &'a mut Option<JobHandle<WsResult<Worktree>>>,
+}
+
+fn new_worktree_ui(
+    ui: &mut egui::Ui,
+    jobs: &Jobs,
+    ws: &Arc<dyn Workspace>,
+    f: NewWorktreeFields<'_>,
+) -> DialogOutcome {
+    if let Some(r) = f.busy.as_mut().and_then(|h| h.try_take()) {
+        *f.busy = None;
+        match r {
+            Ok(wt) => return DialogOutcome::Created(wt.path),
+            Err(e) => *f.error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "New worktree");
+    ui.label(egui::RichText::new(format!("in {}", f.repo_name)).color(DIM));
+    ui.horizontal(|ui| {
+        ui.selectable_value(f.existing, false, "New branch");
+        ui.selectable_value(f.existing, true, "Existing branch");
+    });
+    let mut enter = false;
+    if !*f.existing {
+        let edit = ui.add(
+            egui::TextEdit::singleline(f.name)
+                .hint_text("branch name")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+        if f.fresh {
+            edit.request_focus();
+        }
+        enter |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add(
+            egui::TextEdit::singleline(f.base)
+                .hint_text("base (empty = HEAD)")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+    } else {
+        ui.add(
+            egui::TextEdit::singleline(f.filter)
+                .hint_text("filter branches")
+                .desired_width(f32::INFINITY)
+                .font(mono(UI)),
+        );
+        match f.branches {
+            None => {
+                ui.label(egui::RichText::new("loading branches…").color(FAINT));
+            }
+            Some(Err(e)) => {
+                ui.label(egui::RichText::new(e.to_string()).color(YELLOW));
+            }
+            Some(Ok(list)) => {
+                let needle = f.filter.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for b in list.iter().filter(|b| b.to_lowercase().contains(&needle)) {
+                            let selected = *f.name == *b;
+                            if ui.selectable_label(selected, b).clicked() {
+                                *f.name = b.clone();
+                            }
+                        }
+                    });
+            }
+        }
+    }
+    let valid = dialogs::validate_branch_name(f.name);
+    if let (Err(why), false) = (valid, f.name.is_empty()) {
+        ui.label(egui::RichText::new(why).color(YELLOW));
+    }
+    error_line(ui, f.error);
+    let ready = f.busy.is_none() && valid.is_ok();
+    let (cancel, act) = buttons(ui, "Create", ready);
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if (act || enter) && ready {
+        let source = if *f.existing {
+            BranchSource::Existing {
+                name: f.name.clone(),
+            }
+        } else {
+            let base = f.base.trim();
+            BranchSource::New {
+                name: f.name.clone(),
+                base: (!base.is_empty()).then(|| base.to_owned()),
+            }
+        };
+        let ws = Arc::clone(ws);
+        let repo = f.repo.clone();
+        *f.error = None;
+        *f.busy = Some(jobs.spawn(move || ws.create_worktree(&repo, &source)));
+    }
+    DialogOutcome::Keep
+}
+
+fn delete_ui(
+    ui: &mut egui::Ui,
+    terminals: usize,
+    preview: &Option<WsResult<DeletePreview>>,
+    error: &mut Option<String>,
+    busy: &mut Option<JobHandle<WsResult<()>>>,
+) -> DialogOutcome {
+    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+        *busy = None;
+        match r {
+            Ok(()) => return DialogOutcome::Deleted,
+            Err(e) => *error = Some(e.to_string()),
+        }
+    }
+    dialog_title(ui, "Delete worktree");
+    let ready = match preview {
+        None => {
+            ui.label(egui::RichText::new("checking…").color(FAINT));
+            false
+        }
+        Some(Err(e)) => {
+            ui.label(egui::RichText::new(e.to_string()).color(YELLOW));
+            false
+        }
+        Some(Ok(p)) => {
+            for (i, line) in dialogs::delete_message(p, terminals).iter().enumerate() {
+                let lost = line.contains("will be lost") || line.contains("will be closed");
+                let color = if i == 0 {
+                    FG
+                } else if lost {
+                    YELLOW
+                } else {
+                    DIM
+                };
+                ui.label(egui::RichText::new(line).color(color));
+            }
+            true
+        }
+    };
+    error_line(ui, error);
+    if busy.is_some() {
+        ui.label(egui::RichText::new("deleting…").color(FAINT));
+    }
+    let (cancel, act) = buttons(ui, "Delete", ready && busy.is_none() && error.is_none());
+    if cancel && busy.is_none() {
+        return DialogOutcome::Cancel;
+    }
+    if act {
+        return DialogOutcome::DeleteConfirmed;
+    }
+    DialogOutcome::Keep
+}
+
+fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutcome {
+    dialog_title(
+        ui,
+        if tab.is_some() {
+            "Close tab"
+        } else {
+            "Close pane"
+        },
+    );
+    ui.label(egui::RichText::new(dialogs::close_message(agents)).color(YELLOW));
+    let (cancel, act) = buttons(ui, "Close", true);
+    if cancel {
+        return DialogOutcome::Cancel;
+    }
+    if act || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        return DialogOutcome::CloseConfirmed(tab);
+    }
+    DialogOutcome::Keep
+}
+
+impl Drop for WorkspaceView {
+    fn drop(&mut self) {
+        if self.changed_at.is_some() {
+            self.save_now();
+        }
+    }
+}
+
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
+    painter.rect_filled(area, 0.0, BG);
+    hatch(painter, area);
+    let r = Rect::from_center_size(area.center(), egui::vec2(220.0, 44.0));
+    painter.rect_filled(r, 0.0, BG);
+    painter.rect_stroke(r, 0.0, Stroke::new(1.0, HAIRLINE), egui::StrokeKind::Inside);
+    caps(painter, r.center(), Align2::CENTER_CENTER, hint, FAINT);
+}
+
+/// Remove this frame's app shortcuts from the input (so terminals never see them) and return
+/// them.
+fn take_commands(ui: &egui::Ui) -> Vec<Command> {
+    ui.ctx().input_mut(|i| {
+        let mut out = Vec::new();
+        i.events.retain(|e| match e {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match command_for(*key, *modifiers) {
+                Some(c) => {
+                    out.push(c);
+                    false
+                }
+                None => true,
+            },
+            _ => true,
+        });
+        out
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twenty2nd_client::MemoryWorkspace;
+
+    use crate::fake_backend::{Call, FakeBackend};
+
+    struct Harness {
+        ctx: egui::Context,
+        backend: Arc<FakeBackend>,
+        view: WorkspaceView,
+        _dir: tempfile::TempDir,
+        time: f64,
+    }
+
+    fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
+        Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "0".into(),
+            is_main,
+            locked: false,
+            prunable: false,
+        }
+    }
+
+    impl Harness {
+        fn new() -> Harness {
+            let ws = MemoryWorkspace::new(vec![(
+                Repo {
+                    name: "app".into(),
+                    root: "/r/app".into(),
+                    kind: RepoKind::Git,
+                },
+                vec![
+                    Worktree {
+                        path: "/r/app".into(),
+                        branch: Some("main".into()),
+                        head: "0".into(),
+                        is_main: true,
+                        locked: false,
+                        prunable: false,
+                    },
+                    Worktree {
+                        path: "/r/app-x".into(),
+                        branch: Some("x".into()),
+                        head: "0".into(),
+                        is_main: false,
+                        locked: false,
+                        prunable: false,
+                    },
+                ],
+            )]);
+            Harness::with(ws)
+        }
+
+        fn with(ws: MemoryWorkspace) -> Harness {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let ctx = egui::Context::default();
+            let backend = Arc::new(FakeBackend::default());
+            let view = WorkspaceView::new(
+                &ctx,
+                backend.clone(),
+                Arc::new(ws),
+                dir.path().join("layout.json"),
+            );
+            let mut h = Harness {
+                ctx,
+                backend,
+                view,
+                _dir: dir,
+                time: 0.0,
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !h.view.started && Instant::now() < deadline {
+                h.frame(vec![]);
+            }
+            assert!(h.view.started, "snapshot never loaded");
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                events,
+                time: Some(self.time),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let view = &mut self.view;
+            let mut out = self.ctx.run_ui(input, |ui| view.ui(ui));
+            out.textures_delta.clear();
+            out
+        }
+
+        fn click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![]);
+        }
+
+        fn cmd(&mut self, key: egui::Key, shift: bool) {
+            let modifiers = egui::Modifiers {
+                mac_cmd: true,
+                command: true,
+                shift,
+                ..Default::default()
+            };
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            self.frame(vec![]);
+        }
+
+        fn tab(&self) -> Tab {
+            let sel = self.view.layout.selected.clone().unwrap();
+            let wt = &self.view.layout.worktrees[&sel];
+            wt.tabs[wt.active].clone()
+        }
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_reach_last_worktree() {
+        let mut wts = vec![wt("/r/app", "main", true)];
+        for i in 1..40 {
+            wts.push(wt(&format!("/r/app-{i:02}"), &format!("b{i:02}"), false));
+        }
+        let ws = MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            wts,
+        )]);
+        let mut h = Harness::with(ws);
+        let over_list = egui::pos2(100.0, 300.0);
+        h.frame(vec![Event::PointerMoved(over_list)]);
+        for _ in 0..30 {
+            h.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        // Scrolled to the end: the last worktree sits right above the add-repo row, which ends
+        // where the footer (4 rows of 24) starts, above the 24 pt status line.
+        let list_bottom = 800.0 - STATUS_H - 4.0 * 24.0;
+        h.click(egui::pos2(100.0, list_bottom - 24.0 - 12.0));
+        assert_eq!(
+            h.view.layout.selected.as_deref(),
+            Some(Path::new("/r/app-39"))
+        );
+    }
+
+    #[test]
+    fn cmd_q_closes_even_with_dialog_open() {
+        let mut h = Harness::new();
+        h.view.open_add_repo();
+        h.frame(vec![]);
+        assert!(h.view.dialog.is_some());
+        let modifiers = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
+        let out = h.frame(vec![Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        let closes = out
+            .viewport_output
+            .values()
+            .any(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(closes);
+    }
+
+    #[test]
+    fn start_opens_one_shell_in_first_worktree() {
+        let h = Harness::new();
+        assert_eq!(h.view.layout.selected.as_deref(), Some(Path::new("/r/app")));
+        assert_eq!(h.backend.calls()[0], Call::Spawn("/r/app".into()));
+        assert_eq!(h.tab().leaves().len(), 1);
+    }
+
+    #[test]
+    fn split_then_typing_reaches_only_focused_pane() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::D, false);
+        let tab = h.tab();
+        assert_eq!(tab.leaves().len(), 2);
+        let focused = tab.focused_session().unwrap();
+        assert_eq!(focused, tab.leaves()[1].1);
+        h.frame(vec![Event::Text("x".into())]);
+        let writes: Vec<Call> = h
+            .backend
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::Write(..)))
+            .collect();
+        assert_eq!(writes, vec![Call::Write(focused, b"x".to_vec())]);
+        // Cmd+W closes the focused pane and kills its session.
+        h.cmd(egui::Key::W, false);
+        assert!(h.backend.calls().contains(&Call::Kill(focused)));
+        assert_eq!(h.tab().leaves().len(), 1);
+    }
+
+    #[test]
+    fn new_tab_and_worktree_switch() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::T, false);
+        let sel = h.view.layout.selected.clone().unwrap();
+        assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 2);
+        assert_eq!(h.view.layout.worktrees[&sel].active, 1);
+        let modifiers = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            alt: true,
+            ..Default::default()
+        };
+        h.frame(vec![Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        assert_eq!(
+            h.view.layout.selected.as_deref(),
+            Some(Path::new("/r/app-x"))
+        );
+        let calls = h.backend.calls();
+        assert!(calls.contains(&Call::Detach(1)) && calls.contains(&Call::Detach(2)));
+        assert!(calls.contains(&Call::Spawn("/r/app-x".into())));
+        assert!(calls.contains(&Call::Attach(3)));
+    }
+
+    #[test]
+    fn created_worktree_is_selected_with_a_shell() {
+        let mut h = Harness::new();
+        let wt = h
+            .view
+            .ws
+            .create_worktree(
+                Path::new("/r/app"),
+                &BranchSource::New {
+                    name: "feat/y".into(),
+                    base: None,
+                },
+            )
+            .unwrap();
+        h.view.pending_select = Some(wt.path.clone());
+        h.view.start_refresh();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.view.layout.selected.as_ref() != Some(&wt.path) && Instant::now() < deadline {
+            h.frame(vec![]);
+        }
+        assert_eq!(h.view.layout.selected.as_ref(), Some(&wt.path));
+        assert!(h.backend.calls().contains(&Call::Spawn(tag_of(&wt.path))));
+        assert_eq!(h.tab().leaves().len(), 1);
+    }
+
+    #[test]
+    fn dialog_blocks_shortcuts_and_typing() {
+        let mut h = Harness::new();
+        h.view.open_add_repo();
+        h.frame(vec![]);
+        h.cmd(egui::Key::T, false);
+        h.frame(vec![Event::Text("z".into())]);
+        let sel = h.view.layout.selected.clone().unwrap();
+        assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 1);
+        assert!(!h
+            .backend
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Write(..))));
+    }
+
+    #[test]
+    fn tilde_shortens_home() {
+        let home = Path::new("/Users/me");
+        assert_eq!(tilde(Path::new("/Users/me/code/x"), Some(home)), "~/code/x");
+        assert_eq!(tilde(Path::new("/Users/me"), Some(home)), "~");
+        assert_eq!(tilde(Path::new("/opt/x"), Some(home)), "/opt/x");
+    }
+
+    #[test]
+    fn common_parent_of_repos() {
+        let a = PathBuf::from("/c/code/api");
+        let b = PathBuf::from("/c/code/web");
+        let c = PathBuf::from("/c/other/x");
+        assert_eq!(
+            common_parent([a.as_path(), b.as_path()].into_iter()),
+            Some(PathBuf::from("/c/code"))
+        );
+        assert_eq!(
+            common_parent([a.as_path(), c.as_path()].into_iter()),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(common_parent(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn snapshot_reads_demo_workspace() {
+        let ws = MemoryWorkspace::demo();
+        let s = load_snapshot(&ws);
+        assert!(s.loaded);
+        assert_eq!(s.repos.len(), 2);
+        let dirty: u32 = s
+            .repos
+            .iter()
+            .flat_map(|r| &r.worktrees)
+            .filter_map(|w| w.status.as_ref())
+            .map(|st| st.dirty_files)
+            .sum();
+        assert_eq!(dirty, 3);
+        let child = &s.repos[0].worktrees[1].worktree.path;
+        assert!(s.find(child).is_some());
+    }
+}
