@@ -1,5 +1,6 @@
 #[allow(dead_code, reason = "wired in M3 Task I2")]
 mod accounts_view;
+mod daemon_link;
 mod dialogs;
 mod draw;
 #[cfg(test)]
@@ -49,6 +50,8 @@ fn main() -> eframe::Result {
     if let Err(e) = paths.ensure() {
         eprintln!("22nd: cannot create {}: {e}", paths.root.display());
     }
+    // Before the window opens, so connecting never stalls a frame.
+    let wiring = wiring::make(&args, &paths);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
@@ -62,10 +65,17 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
             theme::install_style(&cc.egui_ctx);
-            let (backend, ws) = wiring::make(&args, &paths);
+            let wiring::Wiring {
+                backend,
+                ws,
+                epoch,
+                banner,
+            } = wiring;
             let repaint = cc.egui_ctx.clone();
             backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
-            let view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
+            let mut view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
+            view.set_epoch_source(epoch);
+            view.set_banner(banner);
             Ok(Box::new(App { view }))
         }),
     )
