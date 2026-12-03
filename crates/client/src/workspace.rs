@@ -107,6 +107,11 @@ pub enum WorkspaceError {
         branch: String,
         worktree: PathBuf,
     },
+    /// A git command did not finish in time and was killed (`command` is redacted).
+    TimedOut {
+        command: String,
+        after_secs: u64,
+    },
 }
 
 impl fmt::Display for WorkspaceError {
@@ -135,6 +140,13 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "branch {branch} is also checked out in {}; nothing was deleted",
                 worktree.display()
+            ),
+            WorkspaceError::TimedOut {
+                command,
+                after_secs,
+            } => write!(
+                f,
+                "{command} did not finish within {after_secs} s and was stopped"
             ),
         }
     }

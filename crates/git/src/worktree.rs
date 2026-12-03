@@ -118,7 +118,7 @@ pub fn branches(repo: &Path) -> Result<Vec<String>, WorkspaceError> {
 }
 
 fn local_exists(repo: &Path, name: &str) -> bool {
-    cmd::git(
+    cmd::run(
         repo,
         &[
             "show-ref",
@@ -127,9 +127,7 @@ fn local_exists(repo: &Path, name: &str) -> bool {
             &format!("refs/heads/{name}"),
         ],
     )
-    .status()
-    .map(|s| s.success())
-    .unwrap_or(false)
+    .is_ok()
 }
 
 fn remote_ref(repo: &Path, name: &str) -> Result<Option<String>, WorkspaceError> {
