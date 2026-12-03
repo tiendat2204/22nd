@@ -1,0 +1,290 @@
+//! Badges: the same plates at 18 px. Solid = a live fact, hatch = unknown or absent.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use egui::{
+    Color32, FontData, FontDefinitions, FontFamily, FullOutput, Pos2, RawInput, Rect, Shape, Ui,
+};
+use twenty2nd_ui::audit::assert_portfolio_shapes;
+use twenty2nd_ui::badge::*;
+use twenty2nd_ui::fonts::with_ui_fonts;
+use twenty2nd_ui::icons::Icon;
+use twenty2nd_ui::tokens::*;
+
+const SCREEN: Rect = Rect {
+    min: Pos2::ZERO,
+    max: Pos2 {
+        x: 1000.0,
+        y: 600.0,
+    },
+};
+
+fn hex(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+fn ctx_at(ppp: f32) -> egui::Context {
+    let mut defs = FontDefinitions::empty();
+    defs.font_data.insert(
+        "plex-mono".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../app/assets/fonts/IBMPlexMono-Regular.ttf"
+        ))),
+    );
+    for family in [FontFamily::Monospace, FontFamily::Proportional] {
+        defs.families.insert(family, vec!["plex-mono".to_owned()]);
+    }
+    let ctx = egui::Context::default();
+    ctx.set_fonts(with_ui_fonts(defs));
+    twenty2nd_ui::style::apply(&ctx);
+    ctx.set_pixels_per_point(ppp);
+    ctx
+}
+
+fn run(ctx: &egui::Context, ui_fn: impl FnMut(&mut Ui)) -> FullOutput {
+    let input = RawInput {
+        screen_rect: Some(SCREEN),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, ui_fn);
+    out.textures_delta.clear();
+    out
+}
+
+/// Every badge on sheet-a, row by row.
+fn all() -> Vec<BadgeKind<'static>> {
+    use AgentState::*;
+    use BadgeKind::*;
+    vec![
+        Agent(Run),
+        Agent(Wait),
+        Agent(Idle),
+        Agent(Unknown),
+        Dirty(3),
+        Dirty(0),
+        Ahead(2),
+        Behind(1),
+        Branch("feat/rate-limit"),
+        Branch("main"),
+        AccountSelected("work"),
+        SignedIn,
+        SignedOut,
+        AccountUnknown,
+        System,
+        Upgrading,
+        Reconnecting,
+        Error("error"),
+        Error("spawn failed"),
+        Session("[22nd]"),
+        AgentCount(Run, 3),
+        AgentCount(Wait, 3),
+        AgentCount(Idle, 6),
+    ]
+}
+
+#[test]
+fn colours_by_meaning_match_readme_table() {
+    use AgentState::*;
+    use BadgeKind::*;
+    let solid = |c| BadgeFill::Solid(hex(c));
+    let table: Vec<(BadgeKind, BadgeFill, Color32, Option<Icon>)> = vec![
+        (Agent(Run), solid(0x4ade80), COLOR_BG, Some(Icon::Activity)),
+        (Agent(Wait), solid(0xfacc15), COLOR_BG, Some(Icon::BellDot)),
+        (
+            Agent(Idle),
+            solid(0x27272a),
+            COLOR_DIM,
+            Some(Icon::CircleDashed),
+        ),
+        (
+            Agent(Unknown),
+            BadgeFill::Hatch,
+            COLOR_FAINT,
+            Some(Icon::CircleHelp),
+        ),
+        (Dirty(3), solid(0x27272a), COLOR_FG, None),
+        (Dirty(0), BadgeFill::None, hex(0x52525b), None),
+        (Ahead(2), solid(0x27272a), COLOR_FG, Some(Icon::ArrowUp)),
+        (Behind(1), solid(0x27272a), COLOR_FG, Some(Icon::ArrowDown)),
+        (
+            Branch("main"),
+            solid(0x18181b),
+            COLOR_FG,
+            Some(Icon::GitBranch),
+        ),
+        (
+            AccountSelected("work"),
+            solid(0xfafafa),
+            COLOR_BG,
+            Some(Icon::Check),
+        ),
+        (SignedIn, solid(0x27272a), COLOR_FG, Some(Icon::CircleCheck)),
+        (SignedOut, BadgeFill::Hatch, COLOR_FAINT, Some(Icon::LogOut)),
+        (
+            AccountUnknown,
+            BadgeFill::Hatch,
+            COLOR_FAINT,
+            Some(Icon::CircleHelp),
+        ),
+        (System, solid(0x27272a), COLOR_DIM, Some(Icon::Monitor)),
+        (
+            Upgrading,
+            BadgeFill::Hatch,
+            COLOR_DIM,
+            Some(Icon::LoaderCircle),
+        ),
+        (Reconnecting, solid(0xfacc15), COLOR_BG, Some(Icon::Unplug)),
+        (
+            Error("error"),
+            solid(0x7f1d1d),
+            hex(0xfef2f2),
+            Some(Icon::OctagonX),
+        ),
+        (Session("[22nd]"), solid(0xfafafa), COLOR_BG, None),
+        (
+            AgentCount(Run, 3),
+            solid(0x4ade80),
+            COLOR_BG,
+            Some(Icon::Activity),
+        ),
+    ];
+    for (kind, fill, text, icon) in table {
+        let look = badge_look(&kind);
+        assert_eq!(look.fill, fill, "{kind:?} fill");
+        assert_eq!(look.text, text, "{kind:?} text");
+        assert_eq!(look.icon, icon, "{kind:?} icon");
+    }
+    assert_eq!(badge_look(&SignedIn).dot, Some(COLOR_RUNNING));
+    assert!(all()
+        .iter()
+        .filter(|k| **k != SignedIn)
+        .all(|k| badge_look(k).dot.is_none()));
+}
+
+#[test]
+fn texts_and_case() {
+    use AgentState::*;
+    use BadgeKind::*;
+    let shown = |k: BadgeKind| badge_text(&k);
+    assert_eq!(shown(Agent(Run)), "RUN");
+    assert_eq!(shown(Agent(Unknown)), "UNKNOWN");
+    assert_eq!(shown(AgentCount(Idle, 6)), "6");
+    assert_eq!(shown(Dirty(3)), "Δ3");
+    assert_eq!(shown(Dirty(0)), "Δ0");
+    assert_eq!(shown(Ahead(2)), "2");
+    assert_eq!(shown(Branch("feat/Rate")), "feat/Rate");
+    assert_eq!(shown(AccountSelected("work")), "work");
+    assert_eq!(shown(SignedIn), "SIGNED IN");
+    assert_eq!(shown(SignedOut), "SIGNED OUT");
+    assert_eq!(shown(System), "SYSTEM");
+    assert_eq!(shown(Upgrading), "upgrading…");
+    assert_eq!(shown(Reconnecting), "reconnecting…");
+    assert_eq!(shown(Error("spawn failed")), "SPAWN FAILED");
+    assert_eq!(shown(Session("[22nd]")), "[22nd]");
+}
+
+fn segments_in(out: &FullOutput, rect: Rect) -> usize {
+    fn count(shape: &Shape, rect: Rect) -> usize {
+        match shape {
+            Shape::Vec(v) => v.iter().map(|s| count(s, rect)).sum(),
+            Shape::LineSegment { points, .. } => {
+                usize::from(rect.contains(points[0]) && rect.contains(points[1]))
+            }
+            _ => 0,
+        }
+    }
+    out.shapes.iter().map(|c| count(&c.shape, rect)).sum()
+}
+
+fn rects_in(out: &FullOutput, rect: Rect) -> Vec<(Rect, Color32)> {
+    out.shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if rect.contains_rect(r.rect) => Some((r.rect, r.fill)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sheet(ui: &mut Ui) -> Vec<(BadgeKind<'static>, Rect)> {
+    let mut out = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(BADGE_SPACING, 13.0);
+        for kind in all() {
+            out.push((kind, badge(ui, kind).rect));
+        }
+    });
+    out
+}
+
+#[test]
+fn badges_render_square_and_18_tall() {
+    for ppp in [1.0, 1.5, 2.0] {
+        let ctx = ctx_at(ppp);
+        let rects = RefCell::new(Vec::new());
+        let out = run(&ctx, |ui| *rects.borrow_mut() = sheet(ui));
+        assert_portfolio_shapes(&out.shapes);
+        for (kind, rect) in rects.borrow().iter() {
+            assert_eq!(rect.height(), BADGE_HEIGHT, "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn unknown_and_absent_are_hatched_live_facts_are_solid() {
+    let ctx = ctx_at(1.0);
+    let rects = RefCell::new(Vec::new());
+    let out = run(&ctx, |ui| *rects.borrow_mut() = sheet(ui));
+    for (kind, rect) in rects.borrow().iter().copied() {
+        let hatched = segments_in(&out, rect) > 0;
+        assert_eq!(
+            hatched,
+            badge_look(&kind).fill == BadgeFill::Hatch,
+            "{kind:?}"
+        );
+        let plates = rects_in(&out, rect);
+        match badge_look(&kind).fill {
+            BadgeFill::None => assert!(plates.is_empty(), "{kind:?}"),
+            BadgeFill::Solid(c) => assert_eq!(plates[0], (rect, c), "{kind:?}"),
+            BadgeFill::Hatch => assert_eq!(plates[0], (rect, COLOR_HATCH_BASE), "{kind:?}"),
+        }
+    }
+}
+
+#[test]
+fn signed_in_shows_a_green_square() {
+    let ctx = ctx_at(1.0);
+    let rect = RefCell::new(Rect::NOTHING);
+    let out = run(&ctx, |ui| {
+        *rect.borrow_mut() = badge(ui, BadgeKind::SignedIn).rect
+    });
+    let dots: Vec<_> = rects_in(&out, *rect.borrow())
+        .into_iter()
+        .filter(|(_, c)| *c == COLOR_RUNNING)
+        .collect();
+    assert_eq!(dots.len(), 1);
+    assert_eq!(dots[0].0.size(), egui::vec2(BADGE_DOT, BADGE_DOT));
+}
+
+#[test]
+fn badge_icons_are_glyphs() {
+    let ctx = ctx_at(1.0);
+    let out = run(&ctx, |ui| {
+        sheet(ui);
+    });
+    let texts: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    for kind in all() {
+        if let Some(icon) = badge_look(&kind).icon {
+            assert!(texts.contains(&icon.to_string()), "{kind:?}");
+        }
+        assert!(texts.contains(&badge_text(&kind)), "{kind:?}");
+    }
+}
