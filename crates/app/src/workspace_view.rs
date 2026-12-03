@@ -2911,9 +2911,12 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
             Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } => match command_for(*key, *modifiers) {
+                // A held close key must not close pane after pane: only a fresh press counts.
+                Some(Command::CloseTab | Command::ClosePane) if *repeat => false,
                 Some(c) => {
                     out.push(c);
                     false
@@ -3937,6 +3940,19 @@ mod tests {
         assert!(h.view.changes.is_none(), "Cmd+W dismisses CHANGES");
         assert_eq!(h.backend.calls(), calls_before, "no pane was closed");
         assert_eq!(h.tab().leaves(), tab.leaves());
+        // Holding Cmd+W: the auto-repeat after the dismiss closes nothing either.
+        h.frame(vec![Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        assert_eq!(
+            h.backend.calls(),
+            calls_before,
+            "a key repeat closed a pane"
+        );
     }
 
     #[test]

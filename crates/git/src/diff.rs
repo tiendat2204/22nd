@@ -361,6 +361,10 @@ pub fn file_diff(wt: &Path, path: &str, staged: bool) -> Result<FileDiff, Worksp
         .trim()
         .is_empty();
     if unmerged {
+        if staged {
+            // The HEAD comparison below is the whole picture; don't show it twice.
+            return Ok(FileDiff::default());
+        }
         args.push("HEAD");
     } else if staged {
         args.push("--cached");
@@ -489,6 +493,10 @@ mod tests {
             .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
             .collect();
         assert!(text.iter().any(|t| t.starts_with("<<<<<<<")), "{text:?}");
+        assert!(
+            file_diff(w, "a.txt", true).unwrap().hunks.is_empty(),
+            "the conflict is shown once, not again as staged"
+        );
     }
 
     #[test]

@@ -411,6 +411,10 @@ impl WorkspaceView {
     /// The session with keyboard focus in the selected worktree (the one place that knows
     /// how a focused session is found).
     fn focused_session_now(&self) -> Option<SessionId> {
+        // A terminal hidden behind CHANGES or the Accounts screen is not being watched.
+        if self.changes.is_some() || self.accounts.screen_open() {
+            return None;
+        }
         self.layout
             .selected
             .as_ref()
