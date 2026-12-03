@@ -67,6 +67,9 @@ fn two_groups() -> Harness {
     let sizes: Vec<usize> = group_sessions(&h).iter().map(Vec::len).collect();
     assert_eq!(sizes, vec![2, 1]);
     assert_eq!(wt_of(&h).focused, wt_of(&h).groups()[1].id);
+    // Every shell's info has arrived (tests change their agent status).
+    let ids: Vec<SessionId> = group_sessions(&h).concat();
+    h.until(|v| ids.iter().all(|id| v.infos.contains_key(id)));
     h
 }
 
@@ -361,4 +364,94 @@ fn group_dividers_resize_and_stay_clamped() {
     drag(&mut h, egui::pos2(x, y), egui::pos2(0.0, y));
     assert!(matches!(wt_of(&h).groups,
         crate::groups::GroupNode::Split { ratio, .. } if ratio == crate::groups::MIN_RATIO));
+}
+
+/// One frame of `h` at `size`, its texture updates kept in `tex` (so the font atlas is whole
+/// when a frame is rendered).
+fn tracked(
+    h: &mut Harness,
+    tex: &mut crate::raster::Textures,
+    size: egui::Vec2,
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    h.time += 0.1;
+    let input = egui::RawInput {
+        time: Some(h.time),
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+    };
+    let view = &mut h.view;
+    let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
+    tex.apply(&out.textures_delta);
+    out.textures_delta.clear();
+    out
+}
+
+/// Render `out` (software: no window, no GPU) and save it as a PNG.
+fn save_shot(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput, path: &Path) {
+    let ppp = out.pixels_per_point;
+    let size = h.ctx.content_rect().size();
+    let prims = h.ctx.tessellate(out.shapes, ppp);
+    let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
+    let img = crate::raster::render(&prims, tex, ppp, px, crate::theme::BG);
+    crate::raster::save_png(path, &img, px).unwrap();
+}
+
+/// Screens for the report: two groups (an agent and an in-tab split on the left, a shell
+/// focused on the right), and a tab being dragged onto the right group's bottom edge.
+/// Run with `TWENTY2ND_SCREENS=<dir> cargo test -p twenty2nd group_screens -- --ignored`.
+#[test]
+#[ignore = "writes PNGs; run by hand"]
+fn group_screens() {
+    let Some(dir) = std::env::var_os("TWENTY2ND_SCREENS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = two_groups();
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    h.cmd(egui::Key::D, true);
+    h.settle();
+    let first = group_sessions(&h)[0][0];
+    let running = twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state: AgentState::Running,
+        attention: false,
+    };
+    if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
+        i.status = running;
+    }
+    h.view.infos.get_mut(&first).unwrap().status = running;
+    cmd_alt(&mut h, egui::Key::ArrowRight);
+    // From here on every frame is tracked at 2x, so the atlas is complete.
+    crate::theme::install_fonts(&h.ctx);
+    crate::theme::install_style(&h.ctx);
+    h.ctx.set_pixels_per_point(2.0);
+    let size = egui::vec2(1440.0, 900.0);
+    let mut tex = crate::raster::Textures::default();
+    let mut out = None;
+    for _ in 0..4 {
+        out = Some(tracked(&mut h, &mut tex, size, Vec::new()));
+    }
+    save_shot(&h, &tex, out.unwrap(), &dir.join("groups-two.png"));
+    // Mid-drag: the left group's second tab over the right body's bottom edge.
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    let body = body_of(&h, ids[1]);
+    let from = left[1].1.center();
+    let to = egui::pos2(body.center().x + 40.0, body.max.y - 60.0);
+    tracked(&mut h, &mut tex, size, vec![Event::PointerMoved(from)]);
+    let press = Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    tracked(&mut h, &mut tex, size, vec![press]);
+    let mut out = None;
+    for k in 1..=6 {
+        let p = from.lerp(to, k as f32 / 6.0);
+        out = Some(tracked(&mut h, &mut tex, size, vec![Event::PointerMoved(p)]));
+    }
+    save_shot(&h, &tex, out.unwrap(), &dir.join("groups-drag-to-edge.png"));
 }

@@ -16,6 +16,8 @@ mod groups;
 mod jobs;
 mod layout;
 mod panes;
+#[cfg(test)]
+mod raster;
 mod selection;
 mod shortcuts;
 mod sidebar;
