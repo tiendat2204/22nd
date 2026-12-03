@@ -55,6 +55,11 @@ impl AccountsHome {
         &self.layout
     }
 
+    /// The tool's shared config directory exists (it is set up on this machine).
+    pub fn tool_present(&self, tool: Tool) -> bool {
+        self.shared.dir(tool).exists()
+    }
+
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -176,6 +181,30 @@ impl AccountsHome {
     /// Runs the shim (never the real binary) with the owner's login-shell `PATH`.
     pub fn status(&self, tool: Tool, id: &AccountId, path_env: &OsStr) -> AccountStatus {
         check_status(&self.layout.shim(tool), tool, id, path_env, STATUS_TIMEOUT)
+    }
+
+    /// Signs the account out (the tool's own logout through the shim) and keeps the account.
+    /// Blocks up to the sign-out timeout: run it off the UI thread. `true` when it succeeded.
+    pub fn log_out(
+        &self,
+        tool: Tool,
+        id: &AccountId,
+        path_env: &OsStr,
+    ) -> Result<bool, AccountError> {
+        let _g = self.guard();
+        let reg = load_registry(&self.layout)?;
+        if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
+            return Err(AccountError::NotFound(id.clone()));
+        }
+        validate_account_path(&self.layout, tool, id)?;
+        Ok(sign_out(
+            &self.layout.shim(tool),
+            tool,
+            id,
+            path_env,
+            SIGN_OUT_TIMEOUT,
+        )
+        .is_ok())
     }
 
     pub fn remove(
