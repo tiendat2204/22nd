@@ -566,5 +566,5 @@ fn dividers_keep_every_group_a_usable_size() {
     assert_eq!(min_extent_ratio(0.5, 1000.0, 140.0), 0.5);
     // Too small to hold two: no extra limit.
     assert_eq!(min_extent_ratio(0.05, 200.0, 140.0), 0.05);
-    assert!(MIN_GROUP_W >= 140.0);
+    const { assert!(MIN_GROUP_W >= 140.0) };
 }
