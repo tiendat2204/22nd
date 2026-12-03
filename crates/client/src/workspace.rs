@@ -56,15 +56,34 @@ pub enum BranchSource {
     Existing { name: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything removing a worktree deletes besides its own tracked work: the directory goes
+/// with all it holds, so the dialog must say so.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeletePreview {
     pub path: PathBuf,
     pub branch: Option<String>,
+    /// Uncommitted tracked changes and untracked files (nested repos not included).
     pub dirty_files: u32,
     /// Commits reachable only from this worktree's branch.
     pub unpushed_commits: u32,
     /// Commit checked out when the preview was taken.
     pub head: String,
+    /// Gitignored files and folders (`.env`, build output); a folder counts once.
+    pub ignored_files: u32,
+    /// A few of them, by path relative to the worktree, for the dialog.
+    pub ignored_examples: Vec<String>,
+    /// Git repos nested inside the worktree (not submodules), deleted with it.
+    pub nested_repos: Vec<NestedRepo>,
+}
+
+/// A git repo inside a worktree, with the work of its own that deleting it loses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NestedRepo {
+    /// Relative to the worktree.
+    pub path: PathBuf,
+    pub dirty_files: u32,
+    /// Commits of its `HEAD` that no remote-tracking branch has.
+    pub unpushed_commits: u32,
 }
 
 impl DeletePreview {
@@ -514,6 +533,7 @@ impl Workspace for MemoryWorkspace {
             dirty_files: state.status.get(worktree).map_or(0, |s| s.dirty_files),
             unpushed_commits: state.unpushed.get(worktree).copied().unwrap_or(0),
             head: wt.head.clone(),
+            ..DeletePreview::default()
         })
     }
 

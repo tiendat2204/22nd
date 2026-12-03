@@ -55,6 +55,40 @@ pub fn delete_message(p: &DeletePreview, open_terminals: usize) -> Vec<String> {
         1 => lines.push("1 commit only on this branch will be lost.".to_owned()),
         m => lines.push(format!("{m} commits only on this branch will be lost.")),
     }
+    if p.ignored_files > 0 {
+        let what = match p.ignored_files {
+            1 => "1 ignored file or folder".to_owned(),
+            n => format!("{n} ignored files or folders"),
+        };
+        lines.push(match p.ignored_examples.is_empty() {
+            true => format!("{what} will be deleted."),
+            false => format!(
+                "{what} will be deleted (e.g. {}).",
+                p.ignored_examples.join(", ")
+            ),
+        });
+    }
+    for n in &p.nested_repos {
+        let mut work = Vec::new();
+        match n.dirty_files {
+            0 => {}
+            1 => work.push("1 uncommitted file".to_owned()),
+            d => work.push(format!("{d} uncommitted files")),
+        }
+        match n.unpushed_commits {
+            0 => {}
+            1 => work.push("1 commit not on any remote".to_owned()),
+            c => work.push(format!("{c} commits not on any remote")),
+        }
+        lines.push(match work.is_empty() {
+            true => format!("Nested repo {} will be deleted.", n.path.display()),
+            false => format!(
+                "Nested repo {} with {} will be deleted.",
+                n.path.display(),
+                work.join(" and ")
+            ),
+        });
+    }
     if open_terminals > 0 {
         lines.push(format!("{open_terminals} open terminal(s) will be closed."));
     }
@@ -192,18 +226,34 @@ pub const CHANGED_NOTE: &str =
     "This worktree changed since you looked (branch, commit or work that would be lost). Nothing was deleted; review the new preview.";
 
 /// Right before deleting: does a fresh preview still show what the user confirmed (same
-/// branch and commit, and no more uncommitted files or branch-only commits than the dialog
-/// said)? Fewer losses still pass, so a shrinking count never makes the dialog ask again.
+/// branch and commit, and no more uncommitted files, branch-only commits or ignored files than
+/// the dialog said, and no nested repo it did not name or with more work than it said)?
+/// Fewer losses still pass, so a shrinking count never makes the dialog ask again.
 /// `Err` carries the fresh preview to show instead.
+#[allow(
+    clippy::result_large_err,
+    reason = "called once per delete; the fresh preview is handed straight back"
+)]
 pub fn still_confirmed(
     shown: &DeletePreview,
     fresh: Result<DeletePreview, WorkspaceError>,
 ) -> Result<(), Result<DeletePreview, WorkspaceError>> {
+    let nested_within = |p: &DeletePreview| {
+        p.nested_repos.iter().all(|n| {
+            shown.nested_repos.iter().any(|s| {
+                s.path == n.path
+                    && n.dirty_files <= s.dirty_files
+                    && n.unpushed_commits <= s.unpushed_commits
+            })
+        })
+    };
     match fresh {
         Ok(p)
             if p.expect() == shown.expect()
                 && p.dirty_files <= shown.dirty_files
-                && p.unpushed_commits <= shown.unpushed_commits =>
+                && p.unpushed_commits <= shown.unpushed_commits
+                && p.ignored_files <= shown.ignored_files
+                && nested_within(&p) =>
         {
             Ok(())
         }
@@ -262,6 +312,7 @@ mod tests {
     use crate::layout::WorktreeTabs;
     use crate::panes::{Dir, Tab};
     use eframe::egui;
+    use twenty2nd_client::workspace::NestedRepo;
     use twenty2nd_client::{
         BranchSource, MemoryWorkspace, Repo, RepoKind, Worktree, WorktreeStatus,
     };
@@ -275,6 +326,7 @@ mod tests {
             dirty_files: dirty,
             unpushed_commits: unpushed,
             head: "0".into(),
+            ..DeletePreview::default()
         }
     }
 
@@ -321,6 +373,63 @@ mod tests {
         let more_commits = still_confirmed(&shown, Ok(preview(Some("b"), 2, 2)));
         assert_eq!(more_commits.unwrap_err().unwrap().unpushed_commits, 2);
         assert!(still_confirmed(&shown, Ok(preview(Some("c"), 2, 1))).is_err());
+    }
+
+    #[test]
+    fn delete_copy_names_ignored_files_and_nested_repos() {
+        let mut p = preview(Some("b"), 0, 0);
+        p.ignored_files = 3;
+        p.ignored_examples = vec![".env".into(), "target/".into()];
+        p.nested_repos = vec![
+            NestedRepo {
+                path: "scratch".into(),
+                dirty_files: 2,
+                unpushed_commits: 1,
+            },
+            NestedRepo {
+                path: "vendor/clean".into(),
+                dirty_files: 0,
+                unpushed_commits: 0,
+            },
+        ];
+        let lines = delete_message(&p, 0);
+        assert!(
+            lines.contains(
+                &"3 ignored files or folders will be deleted (e.g. .env, target/).".to_owned()
+            ),
+            "{lines:?}"
+        );
+        assert!(lines.contains(
+            &"Nested repo scratch with 2 uncommitted files and 1 commit not on any remote will be deleted."
+                .to_owned()
+        ));
+        assert!(lines.contains(&"Nested repo vendor/clean will be deleted.".to_owned()));
+    }
+
+    #[test]
+    fn delete_refused_when_ignored_files_or_nested_work_grew() {
+        let mut shown = preview(Some("b"), 0, 0);
+        shown.ignored_files = 1;
+        let mut fresh = shown.clone();
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_ok());
+        fresh.ignored_files = 2;
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_err());
+        fresh.ignored_files = 0;
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_ok());
+        let nested = |dirty, unpushed| NestedRepo {
+            path: "n".into(),
+            dirty_files: dirty,
+            unpushed_commits: unpushed,
+        };
+        // A nested repo the dialog did not mention.
+        fresh.nested_repos = vec![nested(0, 0)];
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_err());
+        shown.nested_repos = vec![nested(1, 1)];
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_ok());
+        fresh.nested_repos = vec![nested(2, 1)];
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_err());
+        fresh.nested_repos = vec![nested(1, 2)];
+        assert!(still_confirmed(&shown, Ok(fresh)).is_err());
     }
 
     #[test]

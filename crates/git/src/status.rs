@@ -20,6 +20,70 @@ pub fn status(wt: &Path) -> Result<WorktreeStatus, WorkspaceError> {
     Ok(parse_status(&out))
 }
 
+/// What `git status` says deleting the worktree loses: [`WorktreeStatus`] (nested repos not
+/// counted as dirty files), ignored paths, and the paths of nested repos.
+pub struct Losses {
+    pub status: WorktreeStatus,
+    /// Ignored files, and ignored directories once each (trailing `/`), nested repos excluded.
+    pub ignored: Vec<String>,
+    /// Untracked or ignored directories that hold a repo of their own (no trailing `/`).
+    pub nested: Vec<String>,
+}
+
+/// `git status` with ignored paths (`--ignored=matching`: an ignored directory is one entry).
+pub fn losses(wt: &Path) -> Result<Losses, WorkspaceError> {
+    let out = cmd::run(
+        wt,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )?;
+    Ok(parse_losses(&out, |dir| wt.join(dir).join(".git").exists()))
+}
+
+/// Split `git status -z --ignored=matching` output; `is_repo(dir)` tells a nested repo from
+/// a plain directory (git lists a nested repo as one untracked or ignored `dir/` entry).
+pub fn parse_losses(out: &str, is_repo: impl Fn(&str) -> bool) -> Losses {
+    let mut status = parse_status(out);
+    let mut ignored = Vec::new();
+    let mut nested = Vec::new();
+    let mut skip_next = false;
+    for rec in out.split('\0') {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if rec.starts_with("2 ") {
+            skip_next = true;
+            continue;
+        }
+        let (untracked, path) = match (rec.strip_prefix("? "), rec.strip_prefix("! ")) {
+            (Some(p), _) => (true, p),
+            (_, Some(p)) => (false, p),
+            _ => continue,
+        };
+        match path.strip_suffix('/').filter(|dir| is_repo(dir)) {
+            Some(dir) => {
+                nested.push(dir.to_owned());
+                if untracked {
+                    status.dirty_files = status.dirty_files.saturating_sub(1);
+                }
+            }
+            None if !untracked => ignored.push(path.to_owned()),
+            None => {}
+        }
+    }
+    Losses {
+        status,
+        ignored,
+        nested,
+    }
+}
+
 /// Parse `git status --porcelain=v2 --branch -z` output (NUL separated).
 pub fn parse_status(out: &str) -> WorktreeStatus {
     let mut st = WorktreeStatus::default();

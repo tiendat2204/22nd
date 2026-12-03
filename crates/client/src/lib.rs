@@ -9,6 +9,6 @@ pub mod workspace;
 pub use backend::{Backend, ConnectionState, Wakeup};
 pub use in_process::InProcessBackend;
 pub use workspace::{
-    BranchSource, DeletePreview, MemoryWorkspace, Repo, RepoKind, Workspace, WorkspaceError,
-    Worktree, WorktreeStatus,
+    BranchSource, DeletePreview, MemoryWorkspace, NestedRepo, Repo, RepoKind, Workspace,
+    WorkspaceError, Worktree, WorktreeStatus,
 };
