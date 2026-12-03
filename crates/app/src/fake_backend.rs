@@ -34,6 +34,10 @@ pub struct FakeBackend {
     pub next: Mutex<SessionId>,
     /// When set, `kill` fails (after recording the call).
     pub fail_kill: Mutex<bool>,
+    /// Per-session kill that forgets the session at once, then takes this long before it
+    /// answers (and is recorded): a second kill meanwhile hears "no such session", as from a
+    /// daemon that drops a session before its processes are gone.
+    pub kill_delay: Mutex<BTreeMap<SessionId, std::time::Duration>>,
     /// The daemon epoch the app's epoch source reports (`None`: not known yet).
     pub epoch: Mutex<Option<u64>>,
     /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
@@ -183,6 +187,16 @@ impl Backend for FakeBackend {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        let slow = lock(&self.kill_delay).get(&id).copied();
+        if let Some(d) = slow {
+            if lock(&self.infos).remove(&id).is_none() {
+                anyhow::bail!(twenty2nd_proto::no_such_session(id));
+            }
+            std::thread::sleep(d);
+            self.record(Call::Kill(id));
+            lock(&self.screens).remove(&id);
+            return Ok(());
+        }
         self.stall();
         self.record(Call::Kill(id));
         if *lock(&self.fail_kill) {

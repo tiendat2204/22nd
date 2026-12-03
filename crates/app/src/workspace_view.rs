@@ -2037,9 +2037,11 @@ impl WorkspaceView {
             }
         }
         let backend = Arc::clone(&self.scoped);
+        // On `kill_jobs`, after every pane close this view already started: a closed pane's
+        // agent may still be exiting in the worktree, and the delete must wait for it.
         *stopping = Some((
             self.epoch,
-            self.session_jobs
+            self.kill_jobs
                 .spawn(move || dialogs::stop_worktree_sessions(&*backend, live, &wt)),
         ));
         self.sessions_gen += 1;
@@ -3263,6 +3265,37 @@ mod tests {
         }
         assert!(h.view.dialog.is_none(), "delete did not finish");
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    /// Final review I4: closing a pane and then deleting its worktree must not delete while
+    /// the closed pane's agent is still being killed: the delete waits for this view's own
+    /// pending closes.
+    #[test]
+    fn delete_waits_for_pending_closes_in_the_worktree() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.cmd(egui::Key::D, false);
+        h.settle();
+        let closing = h.tab().focused_session().unwrap();
+        lock(&h.backend.kill_delay).insert(closing, Duration::from_millis(600));
+        h.cmd(egui::Key::W, false);
+        h.frame(vec![]);
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        h.view.delete_verified();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ws.worktrees(Path::new("/r/app")).unwrap().len() == 2 && Instant::now() < deadline {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+        assert!(
+            h.backend.calls().contains(&Call::Kill(closing)),
+            "worktree deleted before the closing pane's kill finished"
+        );
     }
 
     #[test]

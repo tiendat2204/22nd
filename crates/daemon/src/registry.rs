@@ -131,9 +131,22 @@ impl Subscriber {
     }
 }
 
+/// Told whether a kill was confirmed (`true`: the process tree is gone).
+type KillDone = Box<dyn FnOnce(bool) + Send>;
+
+/// A session taken out of `sessions` by a kill whose process tree is not confirmed gone yet.
+struct Terminating {
+    /// Last info, still answered by `list`.
+    info: SessionInfo,
+    /// Every kill of it so far; all get the one result.
+    waiters: Vec<KillDone>,
+}
+
 struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
+    /// Being killed: listed, and a kill waits for the running one, until confirmed gone.
+    terminating: BTreeMap<SessionId, Terminating>,
     /// Set by `freeze_all` (an upgrade takeover is handing the sessions over): spawns are
     /// refused and `list` also reports `frozen_list`.
     draining: bool,
@@ -165,6 +178,7 @@ impl Registry {
             inner: Mutex::new(Inner {
                 next_id,
                 sessions: BTreeMap::new(),
+                terminating: BTreeMap::new(),
                 draining: false,
                 spawning: 0,
                 frozen_list: Vec::new(),
@@ -212,10 +226,10 @@ impl Registry {
         inner.next_id = inner.next_id.max(id);
     }
 
-    /// No sessions and no takeover in progress.
+    /// No sessions (none being killed either) and no takeover in progress.
     pub fn is_empty(&self) -> bool {
         let inner = lock(&self.inner);
-        inner.sessions.is_empty() && !inner.draining
+        inner.sessions.is_empty() && inner.terminating.is_empty() && !inner.draining
     }
 
     pub fn contains(&self, id: SessionId) -> bool {
@@ -375,9 +389,12 @@ impl Registry {
             .filter(|s| !inner.sessions.contains_key(&s.id))
             .cloned()
             .collect();
+        let terminating: Vec<SessionInfo> =
+            inner.terminating.values().map(|t| t.info.clone()).collect();
         drop(inner);
         let mut list: Vec<SessionInfo> = entries.iter().map(|(id, e)| e.info(*id)).collect();
         list.extend(frozen);
+        list.extend(terminating);
         list.sort_by_key(|s| s.id);
         list
     }
@@ -429,7 +446,9 @@ impl Registry {
         Ok(())
     }
 
-    /// Forget the session now and kill its process tree on a background thread.
+    /// Kill the session's process tree on a background thread. The session no longer takes
+    /// input, but stays listed until its processes are confirmed gone (see
+    /// [`kill_then`](Self::kill_then)).
     ///
     /// Refused while a takeover drains the daemon: the session is frozen and on its way to the
     /// new daemon, which serves (and can kill) it once the handoff is done.
@@ -441,6 +460,11 @@ impl Registry {
     /// over: `true` when the leader and every signalled process group are gone (after a
     /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time.
     /// Not called when the kill is refused (`Err`).
+    ///
+    /// Until termination is over the session is "terminating": `list` still reports it,
+    /// `Removed` is not broadcast yet, and another kill of it (from any client) is not told
+    /// "no such session" but waits for the same result. A client deleting a worktree therefore
+    /// never sees a session as gone while its agent is still exiting.
     pub fn kill_then(
         &self,
         id: SessionId,
@@ -448,16 +472,38 @@ impl Registry {
     ) -> anyhow::Result<()> {
         let entry = {
             let mut inner = lock(&self.inner);
-            match inner.sessions.remove(&id) {
+            if let Some(t) = inner.terminating.get_mut(&id) {
+                t.waiters.push(Box::new(done));
+                return Ok(());
+            }
+            let entry = match inner.sessions.remove(&id) {
                 Some(entry) => entry,
                 None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
                     bail!("session {id} is being handed over to a new daemon; try again")
                 }
                 None => bail!(twenty2nd_proto::no_such_session(id)),
-            }
+            };
+            let info = lock(&entry.last_info)
+                .clone()
+                .unwrap_or_else(|| SessionInfo {
+                    id,
+                    tag: entry.tag.clone(),
+                    title: None,
+                    size: *lock(&entry.size),
+                    exit: None,
+                    status: Default::default(),
+                });
+            inner.terminating.insert(
+                id,
+                Terminating {
+                    info,
+                    waiters: vec![Box::new(done)],
+                },
+            );
+            entry
         };
-        self.broadcast(RegistryEvent::Removed(id));
-        std::thread::Builder::new()
+        let me = self.me.clone();
+        let spawned = std::thread::Builder::new()
             .name("22nd-kill".into())
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
@@ -466,9 +512,30 @@ impl Registry {
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
                 drop(entry);
-                done(confirmed);
-            })?;
+                if let Some(registry) = me.upgrade() {
+                    registry.finish_kill(id, confirmed);
+                }
+            });
+        if let Err(e) = spawned {
+            // The session (moved into the closure) was dropped, which SIGKILLs its child; it
+            // could not be confirmed gone.
+            self.finish_kill(id, false);
+            return Err(e.into());
+        }
         Ok(())
+    }
+
+    /// Termination of `id` is over: stop listing it, tell clients, answer every kill of it.
+    fn finish_kill(&self, id: SessionId, confirmed: bool) {
+        let waiters = lock(&self.inner)
+            .terminating
+            .remove(&id)
+            .map(|t| t.waiters)
+            .unwrap_or_default();
+        self.broadcast(RegistryEvent::Removed(id));
+        for done in waiters {
+            done(confirmed);
+        }
     }
 
     pub fn screen(&self, id: SessionId) -> Option<Screen> {
@@ -603,6 +670,54 @@ mod tests {
             matches!(unrelated.0.try_wait(), Ok(None)),
             "an unrelated process group was signalled"
         );
+    }
+
+    /// Final review I4: a session being killed stays listed (and `Removed` is not sent)
+    /// until its process tree is confirmed gone, and a second kill meanwhile waits for the
+    /// same result instead of hearing "no such session" while the agent still exits.
+    #[test]
+    fn terminating_session_stays_visible_until_gone() {
+        let reg = Registry::new(1, null_probe_factory());
+        let (events, rx_events) = mpsc::channel();
+        reg.subscribe(events);
+        let size = Size { cols: 80, rows: 24 };
+        // Ignores SIGHUP: terminating takes the whole grace period, then SIGKILL.
+        let id = reg
+            .spawn(sh("trap '' HUP; echo up; while :; do sleep 1; done"), size)
+            .unwrap();
+        let start = Instant::now();
+        while !reg
+            .screen(id)
+            .is_some_and(|s| s.cells.iter().any(|c| c.ch == 'u'))
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "shell never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (tx1, rx1) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx1.send(ok).unwrap()).unwrap();
+        assert!(
+            reg.list().iter().any(|s| s.id == id),
+            "a terminating session must stay listed"
+        );
+        let (tx2, rx2) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx2.send(ok).unwrap())
+            .expect("a second kill while terminating waits for the same result");
+        assert!(
+            !rx_events
+                .try_iter()
+                .any(|e| e == RegistryEvent::Removed(id)),
+            "Removed sent before the process tree was gone"
+        );
+        assert!(rx1.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(rx2.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(!reg.list().iter().any(|s| s.id == id));
+        assert!(rx_events
+            .try_iter()
+            .any(|e| e == RegistryEvent::Removed(id)));
+        assert!(reg.kill(id).is_err(), "gone: no such session");
     }
 
     /// Review finding I2: a client that never reads must not make its event queue grow with
