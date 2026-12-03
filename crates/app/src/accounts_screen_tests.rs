@@ -283,3 +283,13 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     assert_eq!(badge, Some(Some("—".to_owned())));
     assert_eq!(quota_account, None);
 }
+
+#[test]
+fn the_screen_passes_the_square_shape_audit() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    crate::theme::install_fonts(&h.ctx);
+    crate::theme::install_style(&h.ctx);
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+}

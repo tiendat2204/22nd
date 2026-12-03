@@ -171,11 +171,6 @@ impl AccountsView {
         };
     }
 
-    #[cfg(test)]
-    pub fn is_open(&self, tool: Tool) -> bool {
-        self.open == Some(tool)
-    }
-
     pub fn start_add(&mut self, tool: Tool) {
         self.remove = None;
         self.add = Some(AddDialog {

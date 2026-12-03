@@ -8,6 +8,7 @@
 //! next sessions poll sees the agent, so a pick made in that gap (about a second) is recorded
 //! for the wrong launch. The shim has no cheap, credential-free channel to report its choice.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use twenty2nd_accounts::{AccountId, Selection, Tool};
@@ -57,9 +58,9 @@ impl AgentAccounts {
                 continue;
             };
             live.push(id);
-            if !self.map.contains_key(&id) {
+            if let Entry::Vacant(e) = self.map.entry(id) {
                 if let Some(sel) = selection_of(tool) {
-                    self.map.insert(id, sel.into());
+                    e.insert(sel.into());
                 }
             }
         }

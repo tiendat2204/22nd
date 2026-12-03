@@ -2,10 +2,9 @@
 //! the texts the Accounts screen and the status line show. Pure functions here; nothing in
 //! this file reads credentials (the Keychain read lives in `twenty2nd-usage`).
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use twenty2nd_accounts::{AccountsHome, Tool};
@@ -38,7 +37,7 @@ impl Fetcher for LazyFetcher {
                 .source
                 .probe_user_path(|| (self.probe)())
                 .map(std::ffi::OsStr::to_os_string)
-                .unwrap_or_else(OsString::new);
+                .unwrap_or_default();
             LiveFetcher::new(self.home.layout().clone(), path)
         });
         live.fetch(target, ctl)
@@ -196,19 +195,10 @@ pub fn last_updated(entries: &[UsageEntry]) -> Option<SystemTime> {
         .max()
 }
 
-/// How long ago, for tooltips.
-pub fn age_text(t: SystemTime, now: SystemTime) -> String {
-    let s = now.duration_since(t).unwrap_or(Duration::ZERO).as_secs();
-    match s {
-        0..=59 => "just now".to_owned(),
-        60..=3599 => format!("{} min ago", s / 60),
-        _ => format!("{} h ago", s / 3600),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use twenty2nd_usage::AccountRef;
 
     fn target() -> UsageTarget {
@@ -303,13 +293,5 @@ mod tests {
             reason.starts_with("network error (last known 5h 42% at "),
             "{reason}"
         );
-    }
-
-    #[test]
-    fn age_words() {
-        let now = UNIX_EPOCH + Duration::from_secs(100_000);
-        assert_eq!(age_text(now, now), "just now");
-        assert_eq!(age_text(now - Duration::from_secs(300), now), "5 min ago");
-        assert_eq!(age_text(now - Duration::from_secs(7200), now), "2 h ago");
     }
 }
