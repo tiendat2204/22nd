@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use twenty2nd_agent::null_probe_factory;
+use twenty2nd_daemon::agent_probe::tracker_factory;
 use twenty2nd_daemon::handoff;
 use twenty2nd_daemon::server::{self, ServerConfig};
 use twenty2nd_proto::build_id::build_id;
@@ -67,7 +67,7 @@ fn main() {
         paths,
         idle_exit: idle_exit(),
         build,
-        probe_factory: null_probe_factory(),
+        probe_factory: tracker_factory(),
     };
     let result = if takeover {
         match handoff::take_over(&config.paths, &config.build) {

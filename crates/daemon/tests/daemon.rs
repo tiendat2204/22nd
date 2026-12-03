@@ -828,3 +828,86 @@ fn stalled_client_does_not_block_session() {
     });
     drop(x);
 }
+
+// ---------------------------------------------------------------------------------------
+// I1: agent status
+
+/// A fake `claude` (the probe classifies by executable name): prints dots for 2 s, rings
+/// the bell, then idles. `dir` must live under /tmp.
+fn fake_claude(dir: &std::path::Path) -> SpawnSpec {
+    let script = dir.join("claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 20 ]; do printf .; sleep 0.1; i=$((i+1)); done\nprintf '\\a'\nsleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    spec(script.to_str().unwrap(), &[], "/w")
+}
+
+fn tmp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("t22-i1-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+#[test]
+fn daemon_reports_agent_running_then_waiting() {
+    use twenty2nd_proto::{AgentKind, AgentState};
+    let dir = tmp_dir();
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(fake_claude(dir.path()), SIZE);
+    // No attach: status changes must reach clients as Info events on their own.
+    c.wait_for("Claude running", |m| match m {
+        DaemonMsg::Info { info }
+            if info.id == id
+                && info.status.agent == Some(AgentKind::Claude)
+                && info.status.state == AgentState::Running =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    c.wait_for("Claude waiting with attention", |m| match m {
+        DaemonMsg::Info { info }
+            if info.id == id
+                && info.status.state == AgentState::Waiting
+                && info.status.attention =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    let listed = c.list();
+    assert_eq!(listed[0].status.agent, Some(AgentKind::Claude));
+    assert_eq!(listed[0].status.state, AgentState::Waiting);
+}
+
+#[test]
+fn status_change_sent_once() {
+    use twenty2nd_proto::{AgentKind, AgentState};
+    let dir = tmp_dir();
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(fake_claude(dir.path()), SIZE);
+    c.wait_for("Claude waiting with attention", |m| match m {
+        DaemonMsg::Info { info }
+            if info.id == id
+                && info.status.agent == Some(AgentKind::Claude)
+                && info.status.state == AgentState::Waiting
+                && info.status.attention =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    // Stable now (script sleeps): no further Info frames for it.
+    let infos: Vec<_> = c
+        .drain(Duration::from_secs(2))
+        .into_iter()
+        .filter(|m| matches!(m, DaemonMsg::Info { info } if info.id == id))
+        .collect();
+    assert!(infos.is_empty(), "duplicate Info frames: {infos:?}");
+}
