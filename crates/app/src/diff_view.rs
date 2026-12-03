@@ -233,6 +233,15 @@ pub struct DiffView {
     ticket: Arc<AtomicU64>,
     /// Bumped on every reload so scroll states of old diffs are not reused.
     generation: u64,
+    /// False once the view is dropped: its queued jobs, on a worker the next view shares,
+    /// skip their git calls.
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for DiffView {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
 }
 
 impl DiffView {
@@ -247,7 +256,8 @@ impl DiffView {
         label: String,
         source: Arc<dyn DiffSource>,
     ) -> DiffView {
-        let files = Files::Loading(spawn_files(&jobs, &source, &wt));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let files = Files::Loading(spawn_files(&jobs, &source, &wt, &alive));
         DiffView {
             wt,
             label,
@@ -263,6 +273,7 @@ impl DiffView {
             set_diff_offset: None,
             ticket: Arc::new(AtomicU64::new(0)),
             generation: 0,
+            alive,
         }
     }
 
@@ -278,7 +289,7 @@ impl DiffView {
     /// Reload the list and the open diff.
     pub fn refresh(&mut self) {
         self.keep = self.current().map(|f| f.path.clone());
-        self.files = Files::Loading(spawn_files(&self.jobs, &self.source, &self.wt));
+        self.files = Files::Loading(spawn_files(&self.jobs, &self.source, &self.wt, &self.alive));
         self.doc = Doc::None;
         self.generation += 1;
     }
@@ -322,8 +333,9 @@ impl DiffView {
                 let path = file.path.clone();
                 let mine = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
                 let latest = Arc::clone(&self.ticket);
+                let alive = Arc::clone(&self.alive);
                 let job = self.jobs.spawn(move || {
-                    if latest.load(Ordering::SeqCst) != mine {
+                    if latest.load(Ordering::SeqCst) != mine || !alive.load(Ordering::SeqCst) {
                         return Err("superseded".to_owned());
                     }
                     source.diff(&wt, &file)
@@ -566,10 +578,21 @@ impl DiffView {
     }
 }
 
-fn spawn_files(jobs: &Jobs, source: &Arc<dyn DiffSource>, wt: &Path) -> FilesJob {
+fn spawn_files(
+    jobs: &Jobs,
+    source: &Arc<dyn DiffSource>,
+    wt: &Path,
+    alive: &Arc<std::sync::atomic::AtomicBool>,
+) -> FilesJob {
     let source = Arc::clone(source);
     let wt = wt.to_owned();
-    jobs.spawn(move || source.files(&wt))
+    let alive = Arc::clone(alive);
+    jobs.spawn(move || {
+        if !alive.load(Ordering::SeqCst) {
+            return Err("superseded".to_owned());
+        }
+        source.files(&wt)
+    })
 }
 
 /// `text` with its start replaced by `…` until it fits `max_w`.

@@ -353,3 +353,27 @@ fn a_new_daemon_epoch_forgets_every_launch_record() {
         Some(&crate::session_accounts::Launched::System)
     );
 }
+
+#[test]
+fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
+    let mut h = Harness::new();
+    h.view.run(Command::ToggleChanges);
+    assert_eq!(h.view.changes_opens, 1);
+    let first = h.view.layout.selected.clone().unwrap();
+    // Hold ⌘⌥↓: five steps, a frame each, far inside the debounce.
+    for _ in 0..5 {
+        h.view.run(Command::NextWorktree);
+        h.frame(vec![]);
+    }
+    let last = h.view.layout.selected.clone().unwrap();
+    assert_ne!(first, last);
+    assert_eq!(h.view.changes_opens, 1, "no view (thread, git run) per step");
+    assert_eq!(h.view.changes.as_ref().unwrap().worktree(), first.as_path());
+    // The selection rests: one retarget.
+    std::thread::sleep(CHANGES_DEBOUNCE + Duration::from_millis(60));
+    h.frame(vec![]);
+    assert_eq!(h.view.changes_opens, 2);
+    assert_eq!(h.view.changes.as_ref().unwrap().worktree(), last.as_path());
+    // The worker is the one made for the first view.
+    assert!(h.view.changes_jobs.is_some());
+}

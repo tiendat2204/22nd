@@ -52,6 +52,8 @@ const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
 const DETAIL_POLL: Duration = Duration::from_secs(1);
+/// How long the selection must rest before an open CHANGES view moves to it.
+const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
@@ -430,6 +432,13 @@ pub struct WorkspaceView {
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// The CHANGES view over the main column, while open.
     changes: Option<DiffView>,
+    /// The one worker every CHANGES view reads git on (made on first use).
+    changes_jobs: Option<Jobs>,
+    /// The worktree CHANGES should move to, and since when: it retargets once the selection
+    /// has rested for `CHANGES_DEBOUNCE` (stepping through worktrees reads no git).
+    changes_retarget: Option<(PathBuf, Instant)>,
+    /// Views opened so far (tests count them).
+    changes_opens: u64,
     /// The account each running agent was launched with (the status line shows it).
     agent_accounts: crate::session_accounts::AgentAccounts,
     /// Notifications and keep-awake (inert until `set_notify`).
@@ -506,6 +515,9 @@ impl WorkspaceView {
             diff: None,
             diff_job: None,
             changes: None,
+            changes_jobs: None,
+            changes_retarget: None,
+            changes_opens: 0,
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
@@ -1897,7 +1909,12 @@ impl WorkspaceView {
         }
         let (_, branch, _) = self.header_parts(&wt);
         let label = branch.unwrap_or_else(|| wt.display().to_string());
-        self.changes = Some(DiffView::open(self.jobs.sibling(), wt, label));
+        let jobs = self
+            .changes_jobs
+            .get_or_insert_with(|| self.jobs.sibling())
+            .clone();
+        self.changes_opens += 1;
+        self.changes = Some(DiffView::open(jobs, wt, label));
     }
 
     /// Draw the CHANGES view when open (true), following the selected worktree; it closes
@@ -1907,8 +1924,29 @@ impl WorkspaceView {
             return false;
         }
         if self.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
-            self.changes = None;
-            self.open_changes();
+            // Wait for the selection to rest: each step would otherwise start a git run.
+            let now = Instant::now();
+            let Some(target) = self.layout.selected.clone() else {
+                self.changes = None;
+                return false;
+            };
+            let since = match &self.changes_retarget {
+                Some((p, t)) if *p == target => *t,
+                _ => {
+                    self.changes_retarget = Some((target, now));
+                    now
+                }
+            };
+            if now.saturating_duration_since(since) >= CHANGES_DEBOUNCE {
+                self.changes_retarget = None;
+                self.changes = None;
+                self.open_changes();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(CHANGES_DEBOUNCE - now.saturating_duration_since(since));
+            }
+        } else {
+            self.changes_retarget = None;
         }
         let keys = self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
         let Some(view) = &mut self.changes else {
@@ -4596,6 +4634,9 @@ mod tests {
         h.settle();
         h.cmd(egui::Key::C, true);
         h.view.select(Path::new("/r/app-x"));
+        h.frame(vec![]);
+        // It follows once the selection has rested (see the debounce).
+        std::thread::sleep(CHANGES_DEBOUNCE + Duration::from_millis(60));
         h.frame(vec![]);
         let open = h.view.changes.as_ref().expect("still open");
         assert_eq!(open.worktree(), Path::new("/r/app-x"));
