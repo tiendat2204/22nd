@@ -8,6 +8,7 @@ mod controls;
 mod daemon_gate;
 mod daemon_link;
 mod dialogs;
+mod diff_view;
 mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
