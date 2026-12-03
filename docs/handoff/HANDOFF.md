@@ -47,3 +47,10 @@ Platform: **macOS arm64 only** (PTY via `libc`, Unix sockets, `SCM_RIGHTS`, Core
 ## Privacy note
 
 The spec (public on GitHub) lists the owner's local repo names under "Cách chủ dự án dùng Orca". Remove them if they are client names. All committed screenshots use fake names (`repo-1` ...).
+
+## Paused 2026-12-03 (owner moves to the Windows machine)
+
+- Everything is merged into `m4` and pushed. Last full run on the Mac: `cargo test --workspace` 965 passed before the last test-timing fix; daemon 81/81 after it. Clippy clean.
+- M5 ledgers, reports and the final review are copied to `docs/handoff/sdd/m5/` (`progress.md` lists merges, Codex triage and CODEX-REJECT reasons).
+- Left: owner hand-checks (see `docs/m5-report.md`); timing tests that flake only under heavy load (`slow_daemon_never_blocks_a_frame_on_spawn`, `a_settled_view_asks_for_no_repaint`) could get looser windows; merge `m4` into `main` when the owner agrees; delete merged branches/worktrees when the owner agrees.
+- On Windows you can read, plan and edit; build and tests need macOS (see the platform warning above).

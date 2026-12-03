@@ -958,7 +958,9 @@ mod tests {
     fn no_answer_for_a_session_removed_during_the_scan() {
         let reg = Registry::new(1, null_probe_factory());
         let id = session_with_history(&reg, 3000);
-        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(10))));
+        // Chunks are bounded by cells (a few hundred rows each here): make each one slow
+        // enough that the kill surely lands mid-scan.
+        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(200))));
         let (tx, rx) = mpsc::channel();
         reg.search_then(id, "foo".into(), Default::default(), move |o| {
             let _ = tx.send(o);
