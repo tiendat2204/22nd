@@ -3561,6 +3561,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "eframe",
+ "egui",
  "egui_system_font_provider",
  "serde",
  "serde_json",

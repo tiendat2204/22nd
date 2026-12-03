@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
 use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Screen, Session, Size};
+use twenty2nd_term::{Match, Screen, SearchOpts, Session, Size};
 
 use crate::backend::{Backend, ConnectionState, Wakeup};
 
@@ -245,6 +245,16 @@ impl Backend for InProcessBackend {
         // Dropping the last reference reaps the child.
         drop((e, removed));
         Ok(())
+    }
+
+    fn search(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<Vec<Match>> {
+        self.get(id).map(|e| e.session.search(query, opts))
+    }
+
+    fn scroll_to(&self, id: SessionId, line: i32) {
+        if let Some(e) = self.get(id) {
+            e.session.scroll_to(line);
+        }
     }
 
     fn screen(&self, id: SessionId) -> Option<Screen> {

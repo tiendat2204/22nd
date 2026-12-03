@@ -12,6 +12,7 @@ use twenty2nd_proto::SessionId;
 use twenty2nd_term::{encode_key, encode_paste, encode_text, Cell, Key, Mods, Rgb, Screen, Size};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
 use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
 
@@ -58,6 +59,8 @@ pub struct TerminalView {
     /// Mouse selection, anchored to the text under it; cleared by typing, a click, a resize,
     /// or once that text can no longer be followed.
     selection: Option<Anchored>,
+    /// The Cmd+F find bar, while open.
+    find: Option<FindBar>,
 }
 
 /// Text shown once the session's process has ended.
@@ -78,7 +81,19 @@ impl TerminalView {
             preedit: String::new(),
             scroll_acc: 0.0,
             selection: None,
+            find: None,
         }
+    }
+
+    /// The find bar, while open.
+    #[cfg(test)]
+    pub(crate) fn find(&self) -> Option<&FindBar> {
+        self.find.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_mut(&mut self) -> Option<&mut FindBar> {
+        self.find.as_mut()
     }
 
     #[allow(dead_code, reason = "contract API; the integration track uses it")]
@@ -91,7 +106,15 @@ impl TerminalView {
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
         let id = egui::Id::unique(("22nd-terminal", self.id));
         let response = ui.interact(rect, id, Sense::click_and_drag());
-        if focused {
+        if self.find.is_some() && (response.clicked() || response.drag_started()) {
+            if let Some(f) = &mut self.find {
+                f.terminal_clicked();
+            }
+            response.request_focus();
+        }
+        // With the find bar open its field has the keyboard (until the terminal is clicked).
+        let mut keyboard = focused && self.find.as_ref().is_none_or(FindBar::terminal_has_keys);
+        if focused && self.find.is_none() || keyboard && self.find.is_some() {
             // The terminal owns the keyboard: Tab, arrows and Escape go to the PTY, not focus moves.
             response.request_focus();
             ui.memory_mut(|m| {
@@ -142,9 +165,28 @@ impl TerminalView {
             return response;
         };
 
+        let mut find_scrolled = false;
+        if focused && ui.input_mut(|i| i.consume_key(Modifiers::MAC_CMD, egui::Key::F)) {
+            self.find.get_or_insert_with(FindBar::new).focus_field();
+            keyboard = false;
+        }
+        if let Some(find) = &mut self.find {
+            let out = find.update(ui, self.backend.as_ref(), self.id, &screen, focused);
+            if out.close {
+                self.close_find(&response);
+                keyboard = focused;
+            }
+            find_scrolled = out.scrolled;
+        }
+        if find_scrolled {
+            if let Some(s) = self.backend.screen(self.id) {
+                screen = s;
+            }
+        }
+
         self.follow_selection(&screen);
         self.track_selection(ui, &response, &screen, origin, cell, size);
-        if self.handle_input(ui, &screen, focused, response.hovered(), cell.y) {
+        if self.handle_input(ui, &screen, keyboard, response.hovered(), cell.y) {
             if let Some(s) = self.backend.screen(self.id) {
                 screen = s;
                 self.follow_selection(&screen);
@@ -159,7 +201,7 @@ impl TerminalView {
                 ),
             cell,
         );
-        if focused {
+        if keyboard {
             ui.ctx().output_mut(|o| {
                 o.ime = Some(IMEOutput {
                     purpose: IMEPurpose::Terminal,
@@ -181,6 +223,16 @@ impl TerminalView {
             bold,
         };
         renderer.backgrounds(&screen);
+        let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
+            find_bar::spans(
+                f.matches(),
+                f.current(),
+                screen.display_offset,
+                screen.size.rows,
+                screen.size.cols,
+            )
+        });
+        renderer.find_matches(&screen, &find_spans);
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
         }
@@ -202,6 +254,7 @@ impl TerminalView {
             }
         }
         renderer.glyphs(&screen, block);
+        renderer.current_match_glyphs(&screen, &find_spans);
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
         }
@@ -214,7 +267,19 @@ impl TerminalView {
                 DIM,
             );
         }
+        if let Some(find) = &mut self.find {
+            let out = find.show(ui, rect, self.backend.as_ref(), self.id, &screen);
+            if out.close {
+                self.close_find(&response);
+            }
+        }
         response
+    }
+
+    /// Close the find bar; the terminal takes the keyboard back.
+    fn close_find(&mut self, response: &egui::Response) {
+        self.find = None;
+        response.request_focus();
     }
 
     /// Keep the selection on its text as `screen` moves, or drop it.
@@ -636,6 +701,47 @@ impl Renderer<'_> {
                 let max = self.pos(span.end as usize, row as usize) + egui::vec2(0.0, self.cell.y);
                 self.painter
                     .rect_filled(Rect::from_min_max(min, max), 0.0, SURFACE);
+            }
+        }
+    }
+
+    /// Highlight behind every visible find match; the current one is a solid plate.
+    fn find_matches(&self, _screen: &Screen, spans: &[find_bar::Span]) {
+        for s in spans {
+            let min = self.pos(s.col_start as usize, s.row as usize);
+            let max = self.pos(s.col_end as usize, s.row as usize) + egui::vec2(0.0, self.cell.y);
+            let fill = if s.current {
+                twenty2nd_ui::tokens::COLOR_WAITING
+            } else {
+                twenty2nd_ui::tokens::COLOR_WAITING.gamma_multiply(0.3)
+            };
+            self.painter
+                .rect_filled(Rect::from_min_max(min, max), 0.0, fill);
+        }
+    }
+
+    /// The current match's glyphs again in `BG` so they read on the solid plate.
+    fn current_match_glyphs(&self, screen: &Screen, spans: &[find_bar::Span]) {
+        let cols = (screen.size.cols as usize).max(1);
+        for s in spans.iter().filter(|s| s.current) {
+            for col in s.col_start..s.col_end {
+                let Some(cell) = screen.cells.get(s.row as usize * cols + col as usize) else {
+                    continue;
+                };
+                if cell.ch == ' ' || cell.wide_spacer || cell.hidden {
+                    continue;
+                }
+                let style = RunStyle {
+                    fg: BG,
+                    bold: cell.bold,
+                };
+                self.draw_cell(
+                    &cluster(cell),
+                    cell.wide,
+                    col as usize,
+                    s.row as usize,
+                    style,
+                );
             }
         }
     }
