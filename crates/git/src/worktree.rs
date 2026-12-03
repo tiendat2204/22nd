@@ -254,9 +254,36 @@ pub fn delete(repo: &Path, wt: &Path, expect: &DeleteExpect) -> Result<(), Works
         }
     }
     if let Some(b) = &entry.branch {
-        cmd::run(repo, &["branch", "-D", b])?;
+        delete_branch_at(repo, b, &expect.head)?;
     }
     Ok(())
+}
+
+/// Delete local branch `branch` only while it still points at `head` (compare-and-swap via
+/// `update-ref -d`), so a commit that lands after the user confirmed is never lost. A moved
+/// branch is kept and `ChangedSinceConfirmed` returned.
+pub fn delete_branch_at(repo: &Path, branch: &str, head: &str) -> Result<(), WorkspaceError> {
+    let full = format!("refs/heads/{branch}");
+    let current = cmd::run(repo, &["rev-parse", "--verify", "-q", &full])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if current != head {
+        return Err(WorkspaceError::ChangedSinceConfirmed(PathBuf::from(full)));
+    }
+    match cmd::run(repo, &["update-ref", "-d", &full, head]) {
+        Ok(_) => {
+            // What `branch -D` also does: drop the branch's config (upstream). Best effort;
+            // fails harmlessly when there is none.
+            let section = format!("branch.{branch}");
+            let _ = cmd::run(repo, &["config", "--remove-section", &section]);
+            Ok(())
+        }
+        // Lost the race to a commit between the read and the update: the ref is kept.
+        Err(_) if cmd::run(repo, &["rev-parse", "--verify", "-q", &full]).is_ok() => {
+            Err(WorkspaceError::ChangedSinceConfirmed(PathBuf::from(full)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
