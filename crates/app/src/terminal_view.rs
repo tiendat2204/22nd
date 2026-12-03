@@ -12,7 +12,7 @@ use twenty2nd_proto::SessionId;
 use twenty2nd_term::{encode_key, encode_paste, encode_text, Cell, Key, Mods, Rgb, Screen, Size};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::selection::{row_span, selection_text, Point, Selection};
+use crate::selection::{row_span, Anchored, Point};
 use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
 
 const FONT_SIZE: f32 = 14.0;
@@ -55,8 +55,9 @@ pub struct TerminalView {
     preedit: String,
     /// Fractional wheel lines not yet applied to the scrollback.
     scroll_acc: f32,
-    /// Mouse selection in viewport cells; cleared by typing, a click or a resize.
-    selection: Option<Selection>,
+    /// Mouse selection, anchored to the text under it; cleared by typing, a click, a resize,
+    /// or once that text can no longer be followed.
+    selection: Option<Anchored>,
 }
 
 /// Text shown once the session's process has ended.
@@ -138,10 +139,12 @@ impl TerminalView {
             return response;
         };
 
-        self.track_selection(ui, &response, origin, cell, size);
+        self.follow_selection(&screen);
+        self.track_selection(ui, &response, &screen, origin, cell, size);
         if self.handle_input(ui, &screen, focused, response.hovered(), cell.y) {
             if let Some(s) = self.backend.screen(self.id) {
                 screen = s;
+                self.follow_selection(&screen);
             }
         }
 
@@ -174,8 +177,8 @@ impl TerminalView {
             bold,
         };
         renderer.backgrounds(&screen);
-        if let Some(selection) = self.selection {
-            renderer.selection(&screen, selection);
+        if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
+            renderer.selection(&screen, start, end);
         }
         // Focused pane in a focused window: filled block with the glyph in BG. Otherwise hollow.
         let block = cursor.filter(|_| window_focused && focused);
@@ -209,11 +212,19 @@ impl TerminalView {
         response
     }
 
+    /// Keep the selection on its text as `screen` moves, or drop it.
+    fn follow_selection(&mut self, screen: &Screen) {
+        if self.selection.as_mut().is_some_and(|s| !s.follow(screen)) {
+            self.selection = None;
+        }
+    }
+
     /// Press-drag-release selects cells; a click without a drag clears the selection.
     fn track_selection(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
+        screen: &Screen,
         origin: Pos2,
         cell: egui::Vec2,
         size: Size,
@@ -221,15 +232,12 @@ impl TerminalView {
         let at = |pos: Pos2| cell_at(pos, origin, cell, size);
         if response.drag_started() {
             if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
-                self.selection = Some(Selection {
-                    anchor: at(pos),
-                    head: at(pos),
-                });
+                self.selection = Some(Anchored::start(screen, at(pos)));
             }
         }
         if response.dragged() {
             if let (Some(sel), Some(pos)) = (&mut self.selection, response.interact_pointer_pos()) {
-                sel.head = at(pos);
+                sel.drag_to(screen, at(pos));
             }
         }
         if response.clicked() {
@@ -261,8 +269,8 @@ impl TerminalView {
             self.preedit = preedit;
         }
         if input.copy {
-            if let Some(sel) = self.selection {
-                let text = selection_text(screen, sel.anchor, sel.head);
+            if let Some(sel) = &self.selection {
+                let text = sel.text();
                 if !text.is_empty() {
                     ui.ctx().copy_text(text);
                 }
@@ -614,8 +622,7 @@ impl Renderer<'_> {
     }
 
     /// Square highlight behind the selected cells, drawn over the cell backgrounds.
-    fn selection(&self, screen: &Screen, selection: Selection) {
-        let (start, end) = selection.ordered();
+    fn selection(&self, screen: &Screen, start: Point, end: Point) {
         for row in start.1..=end.1.min(screen.size.rows.saturating_sub(1)) {
             if let Some(span) = row_span(start, end, row, screen.size.cols) {
                 let min = self.pos(span.start as usize, row as usize);
@@ -934,7 +941,7 @@ mod tests {
             area: Rect,
             focused: bool,
             events: Vec<Event>,
-        ) {
+        ) -> egui::FullOutput {
             let input = egui::RawInput {
                 events,
                 ..Default::default()
@@ -943,6 +950,58 @@ mod tests {
                 view.ui(ui, area, focused);
             });
             out.textures_delta.clear();
+            out
+        }
+
+        /// Text the frame put on the clipboard.
+        fn copied(out: &egui::FullOutput) -> Option<String> {
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+        }
+
+        /// `rows` (top to bottom) written into a blank 80x24 screen, cursor below them.
+        fn text_screen(rows: &[&str], display_offset: usize) -> twenty2nd_term::Screen {
+            let size = Size { cols: 80, rows: 24 };
+            let mut s = blank_screen(size);
+            for (r, text) in rows.iter().enumerate() {
+                for (c, ch) in text.chars().enumerate() {
+                    s.cells[r * 80 + c].ch = ch;
+                }
+            }
+            s.cursor = (0, rows.len() as u16);
+            s.cursor_visible = display_offset == 0;
+            s.display_offset = display_offset;
+            s
+        }
+
+        #[test]
+        fn copy_after_scrolling_takes_the_selected_text() {
+            let (backend, mut view) = setup();
+            let ctx = egui::Context::default();
+            let lines: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+            let rows: Vec<&str> = lines.iter().map(String::as_str).collect();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&rows[3..], 0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            // Select "line 4" .. "line 5" (viewport rows 1-2).
+            let screen = text_screen(&rows[3..], 0);
+            let mut sel = crate::selection::Anchored::start(&screen, (0, 1));
+            sel.drag_to(&screen, (5, 2));
+            view.selection = Some(sel);
+            // Scroll back by 3: the same text is now on rows 4-5.
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&rows, 3));
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(copied(&out).as_deref(), Some("line 4\nline 5"));
         }
 
         fn setup() -> (Arc<FakeBackend>, TerminalView) {
