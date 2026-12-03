@@ -154,6 +154,18 @@ impl AgentAccounts {
         out
     }
 
+    /// Running agents per tool whose account is not known (adopted after an app restart, or
+    /// seen before the accounts loaded): any of them may be using any account of the tool.
+    pub fn unknown_counts(&self) -> HashMap<Tool, usize> {
+        let mut out = HashMap::new();
+        for r in self.map.values() {
+            if let (Some(tool), Launched::Unknown) = (r.tool, &r.launched) {
+                *out.entry(tool).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
     pub fn get(&self, id: SessionId) -> Option<&Launched> {
         self.map.get(&id).map(|r| &r.launched)
     }
@@ -301,6 +313,39 @@ mod tests {
         let mut a = AgentAccounts::default();
         a.observe([(1, Some(Tool::Claude))], |_| None, Instant::now());
         assert_eq!(a.get(1), None);
+    }
+
+    #[test]
+    fn adopted_agents_count_as_unknown_per_tool() {
+        let mut a = AgentAccounts::default();
+        let t0 = Instant::now();
+        a.adopt([1, 2, 3]);
+        // Seen again by the first poll after the restart: tool known, account not.
+        a.observe(
+            [
+                (1, Some(Tool::Claude)),
+                (2, Some(Tool::Claude)),
+                (3, Some(Tool::Codex)),
+            ],
+            pick("side"),
+            t0,
+        );
+        let u = a.unknown_counts();
+        assert_eq!(u.get(&Tool::Claude), Some(&2));
+        assert_eq!(u.get(&Tool::Codex), Some(&1));
+        assert!(a.counts().is_empty(), "no account is known for them");
+        a.expect(4, Tool::Claude, Launched::Account(acct("work")));
+        a.observe(
+            [
+                (1, Some(Tool::Claude)),
+                (2, Some(Tool::Claude)),
+                (3, Some(Tool::Codex)),
+                (4, Some(Tool::Claude)),
+            ],
+            pick("side"),
+            t0,
+        );
+        assert_eq!(a.unknown_counts().get(&Tool::Claude), Some(&2));
     }
 
     #[test]

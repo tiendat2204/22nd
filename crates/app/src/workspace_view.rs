@@ -710,7 +710,10 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.accounts.set_agent_counts(self.agent_accounts.counts());
+        self.accounts.set_agent_counts(
+            self.agent_accounts.counts(),
+            self.agent_accounts.unknown_counts(),
+        );
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.accounts.screen_ui(ui, ui.max_rect());
