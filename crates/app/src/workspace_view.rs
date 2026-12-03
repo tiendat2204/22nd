@@ -35,6 +35,14 @@ const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
+/// While the daemon epoch is unknown, look again this often.
+const EPOCH_RETRY: Duration = Duration::from_millis(250);
+
+/// The current daemon epoch: sessions of different epochs are different sessions even when
+/// their ids are equal. `None` while it is not known (e.g. right after a reconnect).
+pub type EpochFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+type SessionsPoll = JobHandle<anyhow::Result<Vec<SessionInfo>>>;
 
 /// Repos, worktrees and their status as last read from the `Workspace`.
 #[derive(Debug, Clone, Default)]
@@ -227,6 +235,21 @@ pub struct WorkspaceView {
     removing: Option<JobHandle<WsResult<()>>>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
+    epoch_fn: EpochFn,
+    /// Epoch the layout's session ids belong to.
+    epoch: Option<u64>,
+    /// The epoch is unknown right now: no session id may be used (it could name a session
+    /// of a new daemon), so terminals, commands and spawns wait.
+    epoch_pending: bool,
+    /// `Backend::sessions` runs here, off the UI thread.
+    session_jobs: Jobs,
+    /// In-flight session list, tagged with the epoch and `sessions_gen` it was asked under.
+    sessions_poll: Option<((Option<u64>, u64), SessionsPoll)>,
+    /// Bumped whenever this view spawns, kills or forgets sessions, so an older list cannot
+    /// undo it.
+    sessions_gen: u64,
+    /// Persistent one-line warning in the status line (e.g. the daemon is unavailable).
+    banner: Option<String>,
 }
 
 impl WorkspaceView {
@@ -267,9 +290,64 @@ impl WorkspaceView {
             pending_select: None,
             removing: None,
             reveal_selected: false,
+            epoch_fn: Arc::new(|| Some(0)),
+            epoch: None,
+            epoch_pending: false,
+            session_jobs: Jobs::new(ctx.clone()),
+            sessions_poll: None,
+            sessions_gen: 0,
+            banner: None,
         };
         view.start_refresh();
         view
+    }
+
+    /// Where the daemon epoch comes from (default: a constant, as for in-process sessions).
+    pub fn set_epoch_source(&mut self, f: EpochFn) {
+        self.epoch = f();
+        self.epoch_fn = f;
+    }
+
+    pub fn set_banner(&mut self, banner: Option<String>) {
+        self.banner = banner;
+    }
+
+    /// Learn the current epoch; on a change, every session id the view holds is dead.
+    fn check_epoch(&mut self, ctx: &egui::Context) {
+        match (self.epoch_fn)() {
+            None => {
+                self.epoch_pending = true;
+                ctx.request_repaint_after(EPOCH_RETRY);
+            }
+            Some(e) => {
+                let changed = self.epoch.is_some_and(|old| old != e);
+                self.epoch = Some(e);
+                self.epoch_pending = false;
+                if changed {
+                    self.on_new_epoch();
+                }
+            }
+        }
+    }
+
+    /// A different daemon lineage: its sessions are not ours, even where ids match. Drop
+    /// every pane's session (never detach or kill them: those ids now name other sessions),
+    /// reconcile, and give the selected worktree a fresh shell.
+    fn on_new_epoch(&mut self) {
+        self.views.clear();
+        self.attached.clear();
+        self.infos.clear();
+        self.sessions_poll = None;
+        self.sessions_gen += 1;
+        layout::reconcile(&mut self.layout, &[]);
+        self.mark_changed();
+        self.infos_at = None;
+        self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
+        if let Some(sel) = self.layout.selected.clone() {
+            if self.snapshot.find(&sel).is_some() {
+                self.new_tab();
+            }
+        }
     }
 
     fn start_refresh(&mut self) {
@@ -292,6 +370,7 @@ impl WorkspaceView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        self.check_epoch(&ctx);
         self.poll_jobs();
         let focus_gained = ui.input(|i| {
             i.events
@@ -303,7 +382,7 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
-        if self.snapshot.loaded && !self.started {
+        if self.snapshot.loaded && !self.started && !self.epoch_pending {
             self.started = true;
             self.initial_selection();
         }
@@ -318,7 +397,9 @@ impl WorkspaceView {
         }
         if self.dialog.is_none() {
             for command in take_commands(ui) {
-                self.run(command);
+                if !self.epoch_pending {
+                    self.run(command);
+                }
             }
         }
 
@@ -335,7 +416,9 @@ impl WorkspaceView {
         let model = self.sidebar_model();
         self.reveal_selected = false;
         for action in sidebar::show(ui, side, &model) {
-            self.sidebar_action(action);
+            if !self.epoch_pending {
+                self.sidebar_action(action);
+            }
         }
         let bar = Rect::from_min_size(main.min, egui::vec2(main.width(), tabs::HEIGHT));
         let panes = Rect::from_min_max(egui::pos2(main.min.x, bar.max.y), main.max);
@@ -385,14 +468,33 @@ impl WorkspaceView {
         }
     }
 
+    /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames
+    /// that happen anyway) and reconcile with the answer, unless the epoch or this view's
+    /// own sessions changed while it was on its way.
     fn poll_sessions(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some((tag, h)) = &mut self.sessions_poll {
+            let tag = *tag;
+            if let Some(result) = h.try_take() {
+                self.sessions_poll = None;
+                let current = (self.epoch, self.sessions_gen);
+                if let (Ok(sessions), false) = (result, self.epoch_pending || tag != current) {
+                    self.apply_sessions(sessions, ctx);
+                }
+            }
+        }
+        if self.epoch_pending || self.sessions_poll.is_some() {
+            return;
+        }
         if self.infos_at.is_some_and(|t| now - t < SESSIONS_POLL) {
             return;
         }
         self.infos_at = Some(now);
-        let Ok(sessions) = self.backend.sessions() else {
-            return;
-        };
+        let backend = Arc::clone(&self.backend);
+        let tag = (self.epoch, self.sessions_gen);
+        self.sessions_poll = Some((tag, self.session_jobs.spawn(move || backend.sessions())));
+    }
+
+    fn apply_sessions(&mut self, sessions: Vec<SessionInfo>, ctx: &egui::Context) {
         let before = self.layout.clone();
         layout::reconcile(&mut self.layout, &sessions);
         if self.layout != before {
@@ -463,7 +565,7 @@ impl WorkspaceView {
         }
         if let Some(old) = self.layout.selected.clone() {
             for id in self.sessions_of(&old) {
-                if self.attached.remove(&id) {
+                if self.attached.remove(&id) && !self.epoch_pending {
                     self.backend.detach(id);
                 }
             }
@@ -484,7 +586,7 @@ impl WorkspaceView {
     }
 
     fn attach(&mut self, id: SessionId) {
-        if self.attached.contains(&id) {
+        if self.attached.contains(&id) || self.epoch_pending {
             return;
         }
         match self.backend.attach(id) {
@@ -496,6 +598,10 @@ impl WorkspaceView {
     }
 
     fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
+        if self.epoch_pending {
+            self.message = Some("waiting for the daemon".to_owned());
+            return None;
+        }
         let mut command = CommandSpec::login_shell();
         command.cwd = Some(wt.to_owned());
         let spec = SpawnSpec {
@@ -506,6 +612,7 @@ impl WorkspaceView {
             Ok(id) => {
                 self.attach(id);
                 self.infos_at = None;
+                self.sessions_gen += 1;
                 Some(id)
             }
             Err(e) => {
@@ -564,9 +671,13 @@ impl WorkspaceView {
     }
 
     fn kill(&mut self, id: SessionId) {
-        if let Err(e) = self.backend.kill(id) {
-            self.message = Some(format!("could not stop session {id}: {e:#}"));
+        // With the epoch unknown the id may name another daemon's session: only forget it.
+        if !self.epoch_pending {
+            if let Err(e) = self.backend.kill(id) {
+                self.message = Some(format!("could not stop session {id}: {e:#}"));
+            }
         }
+        self.sessions_gen += 1;
         self.attached.remove(&id);
         self.views.remove(&id);
         self.infos.remove(&id);
@@ -867,7 +978,11 @@ impl WorkspaceView {
             }
             None => (Vec::new(), Vec::new(), 0),
         };
-        match tabs::show(ui, rect, &names, active, &marks) {
+        let reconnecting = self.epoch_pending
+            || matches!(self.backend.connection(), ConnectionState::Reconnecting);
+        let note = reconnecting.then_some("reconnecting…");
+        match tabs::show(ui, rect, &names, active, &marks, note) {
+            _ if self.epoch_pending => {}
             Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
             Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
             Some(TabAction::New) => self.new_tab(),
@@ -877,6 +992,11 @@ impl WorkspaceView {
 
     fn panes(&mut self, ui: &mut egui::Ui, area: Rect) {
         let painter = ui.painter_at(area);
+        if self.epoch_pending {
+            // No session id is safe to draw, resize or scroll until the epoch is known.
+            empty_state(&painter, area, "reconnecting…");
+            return;
+        }
         let Some(sel) = self.layout.selected.clone() else {
             empty_state(&painter, area, "⌘O add a repo");
             return;
@@ -1217,11 +1337,8 @@ impl WorkspaceView {
         right(format!("{} run ", totals.running), DIM, &painter);
         right("●".into(), GREEN, &painter);
         match self.backend.connection() {
-            ConnectionState::Connected => {}
-            ConnectionState::Reconnecting => {
-                right("│ ".into(), FAINT, &painter);
-                right("reconnecting…".into(), YELLOW, &painter);
-            }
+            // Shown in the tab bar.
+            ConnectionState::Connected | ConnectionState::Reconnecting => {}
             ConnectionState::Lost(why) => {
                 right("│ ".into(), FAINT, &painter);
                 right(
@@ -1234,6 +1351,10 @@ impl WorkspaceView {
         if let Some(msg) = &self.message {
             right("│ ".into(), FAINT, &painter);
             right(draw::ellipsize(msg, 60), YELLOW, &painter);
+        }
+        if let Some(banner) = &self.banner {
+            right("│ ".into(), FAINT, &painter);
+            right(banner.clone(), YELLOW, &painter);
         }
     }
 }
@@ -1319,7 +1440,12 @@ impl WorkspaceView {
         else {
             return;
         };
+        if self.epoch_pending {
+            *error = Some("waiting for the daemon; try again".to_owned());
+            return;
+        }
         let expect = shown.expect();
+        self.sessions_gen += 1;
         // Sessions die first (they may hold files open in the worktree); if one cannot be
         // stopped the delete does not start.
         self.infos_at = None;
@@ -1813,7 +1939,7 @@ mod tests {
     use super::*;
     use twenty2nd_client::MemoryWorkspace;
 
-    use crate::fake_backend::{Call, FakeBackend};
+    use crate::fake_backend::{lock, Call, FakeBackend};
 
     struct Harness {
         ctx: egui::Context,
@@ -1872,8 +1998,11 @@ mod tests {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
-            let view =
+            backend.set_epoch(Some(1));
+            let epoch_of = Arc::clone(&backend);
+            let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
+            view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
             let mut h = Harness {
                 ctx,
                 backend,
@@ -2020,6 +2149,67 @@ mod tests {
         assert_eq!(preview.unwrap().branch, None);
         assert_eq!(note, Some(dialogs::CHANGED_NOTE));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn new_daemon_epoch_drops_old_sessions_and_respawns() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::D, false);
+        assert_eq!(h.tab().leaves().len(), 2);
+        let old: Vec<SessionId> = h.tab().leaves().iter().map(|(_, s)| *s).collect();
+        // The daemon died and a new one started: its ids start over, and it already runs an
+        // unrelated session whose id equals one of ours.
+        h.backend.restart_daemon();
+        h.backend.add_session(SessionInfo {
+            id: old[0],
+            tag: "/elsewhere".into(),
+            title: None,
+            size: SPAWN_SIZE,
+            exit: None,
+            status: Default::default(),
+        });
+        *lock(&h.backend.next) = old[0];
+        let mark = h.backend.calls().len();
+        // Epoch not known yet: nothing may reach the daemon under the old ids.
+        h.frame(vec![Event::Text("x".into())]);
+        h.cmd(egui::Key::W, false);
+        h.cmd(egui::Key::T, false);
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        assert_eq!(
+            h.backend.calls()[mark..],
+            [],
+            "calls while the epoch was unknown"
+        );
+        // The new epoch arrives: old handles are dropped and a fresh shell opens.
+        h.backend.set_epoch(Some(2));
+        h.frame(vec![]);
+        h.until(|v| v.layout.worktrees.contains_key(Path::new("/elsewhere")));
+        let calls = h.backend.calls()[mark..].to_vec();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
+            "{calls:?}"
+        );
+        let spawns = calls
+            .iter()
+            .filter(|c| matches!(c, Call::Spawn(t) if t == "/r/app"))
+            .count();
+        assert_eq!(spawns, 1);
+        let tab = h.tab();
+        assert_eq!(tab.leaves().len(), 1);
+        let fresh = tab.leaves()[0].1;
+        assert_ne!(
+            fresh, old[0],
+            "the other app's session must not be shown as ours"
+        );
+        h.frame(vec![Event::Text("y".into())]);
+        assert_eq!(
+            h.backend.calls().last(),
+            Some(&Call::Write(fresh, b"y".to_vec()))
+        );
     }
 
     #[test]

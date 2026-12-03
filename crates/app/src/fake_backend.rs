@@ -31,9 +31,11 @@ pub struct FakeBackend {
     pub log: CallLog,
     pub screens: Mutex<BTreeMap<SessionId, Screen>>,
     pub infos: Mutex<BTreeMap<SessionId, SessionInfo>>,
-    next: Mutex<SessionId>,
+    pub next: Mutex<SessionId>,
     /// When set, `kill` fails (after recording the call).
     pub fail_kill: Mutex<bool>,
+    /// The daemon epoch the app's epoch source reports (`None`: not known yet).
+    pub epoch: Mutex<Option<u64>>,
 }
 
 impl FakeBackend {
@@ -50,6 +52,19 @@ impl FakeBackend {
 
     pub fn add_session(&self, info: SessionInfo) {
         lock(&self.infos).insert(info.id, info);
+    }
+
+    /// Act as a freshly started daemon: every session is gone, ids start over at 1, and
+    /// the epoch becomes unknown until `set_epoch`.
+    pub fn restart_daemon(&self) {
+        lock(&self.infos).clear();
+        lock(&self.screens).clear();
+        *lock(&self.next) = 0;
+        *lock(&self.epoch) = None;
+    }
+
+    pub fn set_epoch(&self, epoch: Option<u64>) {
+        *lock(&self.epoch) = epoch;
     }
 
     fn record(&self, call: Call) {
