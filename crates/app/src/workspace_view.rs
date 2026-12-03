@@ -323,8 +323,14 @@ enum Dialog {
         busy: Option<JobHandle<WsResult<()>>>,
     },
     Close {
-        /// `None` closes the focused pane, `Some(i)` the tab at `i`.
-        tab: Option<usize>,
+        /// What was asked to close, by identity: the sessions of the tab (or the one pane)
+        /// when the band opened, so a layout that shifts meanwhile cannot redirect the Enter.
+        sessions: Vec<SessionId>,
+        /// A whole tab (false: one pane); only the caption and button differ.
+        tab: bool,
+        /// The daemon epoch those session ids belong to.
+        epoch: Option<u64>,
+        /// Agents among them when it opened: more at confirm asks again.
         agents: usize,
     },
 }
@@ -341,7 +347,7 @@ enum DialogOutcome {
     /// The worktree's terminals are stopped: forget its layout and run git.
     TerminalsStopped(Vec<SessionId>),
     Deleted,
-    CloseConfirmed(Option<usize>),
+    CloseConfirmed,
 }
 
 #[path = "notify_glue.rs"]
@@ -1436,7 +1442,12 @@ impl WorkspaceView {
         };
         let agents = self.agents_in(tab.focused_session().into_iter());
         if agents > 0 {
-            self.dialog = Some(Dialog::Close { tab: None, agents });
+            self.dialog = Some(Dialog::Close {
+                sessions: tab.focused_session().into_iter().collect(),
+                tab: false,
+                epoch: self.epoch,
+                agents,
+            });
         } else {
             self.close_pane();
         }
@@ -1460,11 +1471,59 @@ impl WorkspaceView {
         let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
-                tab: Some(i),
+                sessions: tab.leaves().into_iter().map(|(_, s)| s).collect(),
+                tab: true,
+                epoch: self.epoch,
                 agents,
             });
         } else {
             self.close_tab(Some(i));
+        }
+    }
+
+    fn layout_has_session(&self, id: SessionId) -> bool {
+        self.layout
+            .worktrees
+            .values()
+            .any(|w| w.tabs().any(|t| t.leaves().iter().any(|(_, s)| *s == id)))
+    }
+
+    /// Enter on the Close band: stop the sessions it was opened for, those still in the
+    /// layout, under the same epoch. A target that is gone (or an unknown or new epoch) does
+    /// nothing; more agents than were confirmed asks again.
+    fn close_confirmed(
+        &mut self,
+        sessions: Vec<SessionId>,
+        tab: bool,
+        epoch: Option<u64>,
+        agents: usize,
+    ) {
+        if self.refuse_while_pending() {
+            return;
+        }
+        if self.epoch != epoch {
+            self.message = Some("the daemon restarted: nothing was closed".to_owned());
+            return;
+        }
+        let live: Vec<SessionId> = sessions
+            .into_iter()
+            .filter(|id| self.layout_has_session(*id))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let now = self.agents_in(live.iter().copied());
+        if now > agents {
+            self.dialog = Some(Dialog::Close {
+                sessions: live,
+                tab,
+                epoch,
+                agents: now,
+            });
+            return;
+        }
+        for id in live {
+            self.kill(id);
         }
     }
 
@@ -2685,8 +2744,8 @@ impl WorkspaceView {
             Dialog::AddRepo { .. } => "git repo or folder".to_owned(),
             Dialog::NewWorktree { repo_name, .. } => format!("in {repo_name}"),
             Dialog::Delete { .. } => "worktree + branch".to_owned(),
-            Dialog::Close { tab: Some(_), .. } => "tab".to_owned(),
-            Dialog::Close { tab: None, .. } => "pane".to_owned(),
+            Dialog::Close { tab: true, .. } => "tab".to_owned(),
+            Dialog::Close { tab: false, .. } => "pane".to_owned(),
         };
         let spec = match &dialog {
             Dialog::AddRepo { .. } => band::BandSpec {
@@ -2862,7 +2921,7 @@ impl WorkspaceView {
                         delete_ui(ui, *terminals, preview, note, error, status, pending)
                     }
                 }
-                Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
+                Dialog::Close { tab, agents, .. } => close_ui(ui, *tab, *agents),
             }
         });
         let busy = match &dialog {
@@ -2907,8 +2966,17 @@ impl WorkspaceView {
                 }
                 self.start_refresh();
             }
-            DialogOutcome::CloseConfirmed(None) => self.close_pane(),
-            DialogOutcome::CloseConfirmed(Some(i)) => self.close_tab(Some(i)),
+            DialogOutcome::CloseConfirmed => {
+                if let Dialog::Close {
+                    sessions,
+                    tab,
+                    epoch,
+                    agents,
+                } = dialog
+                {
+                    self.close_confirmed(sessions, tab, epoch, agents);
+                }
+            }
         }
     }
 }
@@ -3247,7 +3315,7 @@ fn delete_ui(
     DialogOutcome::Keep
 }
 
-fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutcome {
+fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
     band::line(
         ui,
         Icon::CircleStop,
@@ -3260,7 +3328,7 @@ fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutco
         Foot {
             hint: "esc cancels · enter stops and closes",
             act: controls::Action::StopAgentTerminal,
-            label: Some(if tab.is_some() {
+            label: Some(if tab {
                 "stop & close tab"
             } else {
                 "stop & close pane"
@@ -3276,7 +3344,7 @@ fn close_ui(ui: &mut egui::Ui, tab: Option<usize>, agents: usize) -> DialogOutco
         return DialogOutcome::Cancel;
     }
     if act || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        return DialogOutcome::CloseConfirmed(tab);
+        return DialogOutcome::CloseConfirmed;
     }
     DialogOutcome::Keep
 }
@@ -3422,6 +3490,10 @@ mod tests {
     }
     mod notify_view_tests {
         include!("notify_glue_tests.rs");
+    }
+    /// The final-review fix wave (`fix_tests.rs`).
+    mod fix_tests {
+        include!("fix_tests.rs");
     }
     /// The quick-open launcher through the whole view (`launcher_tests.rs`).
     mod launcher_tests {
