@@ -443,17 +443,11 @@ impl Launcher {
                 self.sub = None;
             }
             take(Key::ArrowRight);
-            if take(Key::Enter) {
-                return self.sub_choice(sub, input).map(Outcome::Pick);
-            }
             return None;
         }
         if down || up {
             self.sel = step(self.sel, rows.len());
             self.reveal = true;
-        }
-        if take(Key::Enter) {
-            return rows.get(self.sel).map(|r| Outcome::Pick(pick_of(r)));
         }
         let opens = rows.get(self.sel).is_some_and(|r| r.tool.is_some());
         if opens && self.caret_at_end(ctx) && take(Key::ArrowRight) {
@@ -483,6 +477,7 @@ impl Launcher {
         let mut clicked: Option<usize> = None;
         let mut chevron: Option<usize> = None;
         let mut hovered: Option<usize> = None;
+        let mut enter: Option<Pick> = None;
         let mut row_rects: Vec<Rect> = Vec::new();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
 
@@ -522,6 +517,17 @@ impl Launcher {
                     self.reveal = true;
                 }
                 self.sel = self.sel.min(rows.len().saturating_sub(1));
+                // Enter acts on what is listed now: the same frame's typing is already in
+                // the query and the rows are ranked for it.
+                if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                {
+                    enter = match self.sub {
+                        Some(sub) => self.sub_choice(sub, input),
+                        None => rows.get(self.sel).map(pick_of),
+                    };
+                }
                 egui::ScrollArea::vertical()
                     .max_height(list_h)
                     .auto_shrink([false, true])
@@ -584,6 +590,9 @@ impl Launcher {
             });
         self.popup = area.inner;
         self.reveal = false;
+        if let Some(pick) = enter {
+            return Some(Outcome::Pick(pick));
+        }
 
         // Pointer: hover follows the mouse (and opens an agent row's submenu), `›` opens it.
         if let Some(i) = hovered {

@@ -298,3 +298,33 @@ fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
     );
     assert_eq!(wait_writes(&mut h, 1).len(), 1, "nothing was typed again");
 }
+
+#[test]
+fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
+    let mut h = Harness::new();
+    h.cmd(egui::Key::K, false);
+    h.frame(vec![Event::Text("close pane".into())]);
+    h.frame(vec![]);
+    assert_eq!(
+        h.view.launcher.as_ref().unwrap().query(),
+        "close pane"
+    );
+    // `z` and Enter arrive together: "close panez" matches nothing, so Enter runs nothing.
+    let sel = h.view.layout.selected.clone().unwrap();
+    let before = h.view.layout.worktrees[&sel].tabs().count();
+    h.frame(vec![
+        Event::Text("z".into()),
+        Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![]);
+    assert!(h.view.launcher.is_some(), "nothing was picked");
+    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), before);
+    assert!(kills(&h).is_empty());
+    assert_eq!(h.view.launcher.as_ref().unwrap().query(), "close panez");
+}
