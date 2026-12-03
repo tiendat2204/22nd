@@ -626,6 +626,8 @@ impl WorkspaceView {
         self.typing.clear();
         // Kills under the old epoch: whatever they report is about another lineage.
         self.closing.clear();
+        // Another lineage reuses ids: no launch record may carry over to a new session.
+        self.agent_accounts = Default::default();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
         self.layout.epoch = self.epoch;

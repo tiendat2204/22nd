@@ -328,3 +328,28 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
     assert!(kills(&h).is_empty());
     assert_eq!(h.view.launcher.as_ref().unwrap().query(), "close panez");
 }
+
+#[test]
+fn a_new_daemon_epoch_forgets_every_launch_record() {
+    let mut h = Harness::new();
+    h.view.agent_accounts.adopt([5]);
+    h.view
+        .agent_accounts
+        .expect(6, Tool::Claude, crate::session_accounts::Launched::Account(account("old")));
+    assert!(h.view.agent_accounts.get(5).is_some());
+    h.backend.restart_daemon();
+    h.backend.set_epoch(Some(2));
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.view.epoch, Some(2));
+    assert!(h.view.agent_accounts.get(5).is_none());
+    // A new session reusing id 6 with the same tool starts from the picker, not the old record.
+    h.view
+        .agent_accounts
+        .observe([(6, Some(Tool::Claude))], |_| Some(Selection::System), Instant::now());
+    assert_eq!(
+        h.view.agent_accounts.get(6),
+        Some(&crate::session_accounts::Launched::System)
+    );
+}
