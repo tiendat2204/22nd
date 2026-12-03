@@ -405,10 +405,7 @@ impl Registry {
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
-                if let Some(pid) = entry.session.pid() {
-                    let fg = entry.session.foreground_pgid();
-                    kill::terminate_while(pid, fg, KILL_GRACE, || entry.session.exited().is_none());
-                }
+                kill::terminate(&entry.session, KILL_GRACE);
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
                 drop(entry);
@@ -435,6 +432,9 @@ impl Registry {
         let info = e.info(id);
         if info.exit.is_some() {
             e.log_exit_once(id);
+            // Keep following the exited leader's group, so a later kill knows whether that
+            // pgid is still this session's (see `Session::leader_group_owned`).
+            e.session.leader_group_owned();
         }
         let changed = {
             let mut last = lock(&e.last_info);
@@ -489,6 +489,62 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    /// Follow-up A: killing a session whose leader was reaped long ago must not signal the
+    /// saved pid's group: that pid may since name an unrelated process group. Simulated by
+    /// standing in an unrelated group's pgid for the reaped leader's pid.
+    #[test]
+    fn kill_after_reap_never_signals_reused_pid() {
+        use std::os::unix::process::CommandExt;
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut unrelated = Reap(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let reused = unrelated.0.id() as i32;
+
+        let session = Session::spawn(sh("exit 0").command, Size { cols: 80, rows: 24 }).unwrap();
+        let start = Instant::now();
+        while session.exited().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "leader never exited"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!session.leader_group_owned());
+        // The session as `kill` sees it, but with the reaped leader's pid now reused.
+        struct Reused<'a>(&'a Session, i32);
+        impl kill::KillTarget for Reused<'_> {
+            fn leader_pid(&self) -> Option<i32> {
+                Some(self.1)
+            }
+            fn leader_group_owned(&self) -> bool {
+                self.0.leader_group_owned()
+            }
+            fn foreground_pgid(&self) -> Option<i32> {
+                self.0.foreground_pgid()
+            }
+            fn leader_alive(&self) -> bool {
+                self.0.exited().is_none()
+            }
+        }
+        kill::terminate(&Reused(&session, reused), Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            matches!(unrelated.0.try_wait(), Ok(None)),
+            "an unrelated process group was signalled"
+        );
     }
 
     /// Review finding I2: a client that never reads must not make its event queue grow with

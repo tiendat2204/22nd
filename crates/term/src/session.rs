@@ -407,6 +407,12 @@ fn try_reap(pid: i32) -> Reap {
     }
 }
 
+/// The process group still has members (zombies count). While it has any, its pgid cannot
+/// be handed to another process.
+fn group_exists(pgid: i32) -> bool {
+    pgid > 1 && process_exists(-pgid)
+}
+
 fn process_exists(pid: i32) -> bool {
     // SAFETY: signal 0 performs only the existence and permission check.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -454,6 +460,9 @@ pub struct Session {
     /// failed handover): it is reaped with `waitpid` and its exit code is known.
     own_child: bool,
     exit: Mutex<Option<Exit>>,
+    /// Cleared once the leader's process group was seen empty after the leader exited: from
+    /// then on its pgid may name an unrelated group. See [`Session::leader_group_owned`].
+    leader_group_kept: AtomicBool,
     /// Set by the reader when the master reports EOF or an error (all slave ends closed).
     hung_up: Arc<AtomicBool>,
     threads: Option<Threads>,
@@ -723,6 +732,7 @@ impl Session {
             pid,
             adopted: false,
             own_child: false,
+            leader_group_kept: AtomicBool::new(exit.is_none() || pid.is_some_and(group_exists)),
             exit: Mutex::new(exit),
             hung_up,
             threads: Some(Threads {
@@ -778,6 +788,7 @@ impl Session {
     /// it is reported once the PTY hangs up or the pid is gone.
     pub fn exited(&self) -> Option<Exit> {
         let mut exit = lock(&self.exit);
+        let was_running = exit.is_none();
         if exit.is_none() {
             if let Some(child) = lock(&self.child).as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
@@ -799,7 +810,33 @@ impl Session {
                 }
             }
         }
+        if was_running && exit.is_some() {
+            // Right after the leader was reaped (or seen gone) its pid is not reused yet: if
+            // its group is already empty, it is never ours again.
+            if !self.pid.is_some_and(group_exists) {
+                self.leader_group_kept.store(false, Ordering::Release);
+            }
+        }
         *exit
+    }
+
+    /// Whether the leader's own process group (pgid = its pid) is still known to be this
+    /// session's, so it may be signalled: the leader has not been reaped yet, or its group has
+    /// had members at every check since. A pgid cannot be reused while its group has members,
+    /// so this holds as long as checks come often (the daemon checks every tick), far more
+    /// often than pids wrap around. Once the group is seen empty it is never owned again.
+    pub fn leader_group_owned(&self) -> bool {
+        let Some(pid) = self.pid else {
+            return false;
+        };
+        if self.exited().is_none() {
+            return true;
+        }
+        if self.leader_group_kept.load(Ordering::Acquire) && group_exists(pid) {
+            return true;
+        }
+        self.leader_group_kept.store(false, Ordering::Release);
+        false
     }
 
     /// The child's process id.
