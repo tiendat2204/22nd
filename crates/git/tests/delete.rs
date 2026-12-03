@@ -317,8 +317,8 @@ fn delete_preview_counts_ignored_files_and_nested_repos() {
     let p = worktree::delete_preview(&w).unwrap();
     // `new.txt` only: nested repos are reported on their own, not as one untracked file.
     assert_eq!(p.dirty_files, 1);
-    // `.env` and `target/` (an ignored directory counts once).
-    assert_eq!(p.ignored_files, 2);
+    // `.env` is a file; `target/` is one folder (its contents are not walked).
+    assert_eq!((p.ignored_files, p.ignored_folders), (1, 1));
     assert!(p.ignored_examples.contains(&".env".to_owned()));
     let nested: Vec<_> = p
         .nested_repos

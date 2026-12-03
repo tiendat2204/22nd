@@ -235,10 +235,15 @@ pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
         dirty_files: st.dirty_files,
         unpushed_commits,
         head,
-        ignored_files: u32::try_from(found.ignored.len()).unwrap_or(u32::MAX),
+        ignored_files: count_u32(found.ignored.iter().filter(|p| !p.ends_with('/'))),
+        ignored_folders: count_u32(found.ignored.iter().filter(|p| p.ends_with('/'))),
         ignored_examples: found.ignored.into_iter().take(IGNORED_EXAMPLES).collect(),
         nested_repos,
     })
+}
+
+fn count_u32<T>(it: impl Iterator<Item = T>) -> u32 {
+    u32::try_from(it.count()).unwrap_or(u32::MAX)
 }
 
 /// The work of its own a repo nested at `wt/dir` would lose: uncommitted files, and commits

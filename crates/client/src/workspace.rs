@@ -68,8 +68,12 @@ pub struct DeletePreview {
     pub unpushed_commits: u32,
     /// Commit checked out when the preview was taken.
     pub head: String,
-    /// Gitignored files and folders (`.env`, build output); a folder counts once.
+    /// Gitignored files (`.env`), not counting what is inside ignored folders.
     pub ignored_files: u32,
+    /// Gitignored folders (`target/`, `node_modules/`), deleted with everything in them.
+    /// Only the folders are counted: their contents are never walked (they can be huge), so
+    /// a delete re-check notices a new ignored folder but not growth inside one.
+    pub ignored_folders: u32,
     /// A few of them, by path relative to the worktree, for the dialog.
     pub ignored_examples: Vec<String>,
     /// Git repos nested inside the worktree (not submodules), deleted with it.

@@ -55,11 +55,21 @@ pub fn delete_message(p: &DeletePreview, open_terminals: usize) -> Vec<String> {
         1 => lines.push("1 commit only on this branch will be lost.".to_owned()),
         m => lines.push(format!("{m} commits only on this branch will be lost.")),
     }
-    if p.ignored_files > 0 {
-        let what = match p.ignored_files {
-            1 => "1 ignored file or folder".to_owned(),
-            n => format!("{n} ignored files or folders"),
-        };
+    let files = match p.ignored_files {
+        0 => None,
+        1 => Some("1 ignored file".to_owned()),
+        n => Some(format!("{n} ignored files")),
+    };
+    let folders = match p.ignored_folders {
+        0 => None,
+        1 => Some("1 ignored folder (with everything in it)".to_owned()),
+        n => Some(format!("{n} ignored folders (with everything in them)")),
+    };
+    let ignored = match (files, folders) {
+        (Some(f), Some(d)) => Some(format!("{f} and {d}")),
+        (one, other) => one.or(other),
+    };
+    if let Some(what) = ignored {
         lines.push(match p.ignored_examples.is_empty() {
             true => format!("{what} will be deleted."),
             false => format!(
@@ -226,8 +236,9 @@ pub const CHANGED_NOTE: &str =
     "This worktree changed since you looked (branch, commit or work that would be lost). Nothing was deleted; review the new preview.";
 
 /// Right before deleting: does a fresh preview still show what the user confirmed (same
-/// branch and commit, and no more uncommitted files, branch-only commits or ignored files than
-/// the dialog said, and no nested repo it did not name or with more work than it said)?
+/// branch and commit, and no more uncommitted files, branch-only commits, ignored files or
+/// ignored folders than the dialog said (entries only: what grows inside an ignored folder is
+/// not compared, as its contents are never walked), and no nested repo it did not name or with more work than it said)?
 /// Fewer losses still pass, so a shrinking count never makes the dialog ask again.
 /// `Err` carries the fresh preview to show instead.
 #[allow(
@@ -253,6 +264,7 @@ pub fn still_confirmed(
                 && p.dirty_files <= shown.dirty_files
                 && p.unpushed_commits <= shown.unpushed_commits
                 && p.ignored_files <= shown.ignored_files
+                && p.ignored_folders <= shown.ignored_folders
                 && nested_within(&p) =>
         {
             Ok(())
@@ -379,6 +391,7 @@ mod tests {
     fn delete_copy_names_ignored_files_and_nested_repos() {
         let mut p = preview(Some("b"), 0, 0);
         p.ignored_files = 3;
+        p.ignored_folders = 2;
         p.ignored_examples = vec![".env".into(), "target/".into()];
         p.nested_repos = vec![
             NestedRepo {
@@ -393,9 +406,13 @@ mod tests {
             },
         ];
         let lines = delete_message(&p, 0);
+        let mut one = preview(Some("b"), 0, 0);
+        one.ignored_folders = 1;
+        assert!(delete_message(&one, 0)
+            .contains(&"1 ignored folder (with everything in it) will be deleted.".to_owned()));
         assert!(
             lines.contains(
-                &"3 ignored files or folders will be deleted (e.g. .env, target/).".to_owned()
+                &"3 ignored files and 2 ignored folders (with everything in them) will be deleted (e.g. .env, target/).".to_owned()
             ),
             "{lines:?}"
         );
@@ -416,6 +433,10 @@ mod tests {
         assert!(still_confirmed(&shown, Ok(fresh.clone())).is_err());
         fresh.ignored_files = 0;
         assert!(still_confirmed(&shown, Ok(fresh.clone())).is_ok());
+        // A new ignored folder; growth inside an existing one is not compared (no walk).
+        fresh.ignored_folders = 1;
+        assert!(still_confirmed(&shown, Ok(fresh.clone())).is_err());
+        fresh.ignored_folders = 0;
         let nested = |dirty, unpushed| NestedRepo {
             path: "n".into(),
             dirty_files: dirty,
