@@ -20,6 +20,7 @@ use crate::band;
 use crate::chrome;
 use crate::controls;
 use crate::dialogs;
+use crate::diff_view::{DiffView, Outcome};
 use crate::draw::{self, mono, spans, UI};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
@@ -335,6 +336,9 @@ enum DialogOutcome {
     CloseConfirmed(Option<usize>),
 }
 
+#[path = "notify_glue.rs"]
+pub mod notify_glue;
+
 pub struct WorkspaceView {
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
@@ -410,6 +414,12 @@ pub struct WorkspaceView {
     /// Diff stat of a worktree with a visible agent info column, and when it was read.
     diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
+    /// The CHANGES view over the main column, while open.
+    changes: Option<DiffView>,
+    /// The account each running agent was launched with (the status line shows it).
+    agent_accounts: crate::session_accounts::AgentAccounts,
+    /// Notifications and keep-awake (inert until `set_notify`).
+    notify: notify_glue::NotifyGlue,
 }
 
 impl WorkspaceView {
@@ -476,8 +486,19 @@ impl WorkspaceView {
             accounts: AccountsPanel::disabled(),
             diff: None,
             diff_job: None,
+            changes: None,
+            agent_accounts: Default::default(),
+            notify: notify_glue::NotifyGlue::inert(),
         };
         view.start_refresh();
+        // Agents already running were launched before this run: their account is unknown.
+        let running: Vec<SessionId> = view
+            .infos
+            .values()
+            .filter(|i| i.status.agent.is_some())
+            .map(|i| i.id)
+            .collect();
+        view.agent_accounts.adopt(running);
         view
     }
 
@@ -636,6 +657,7 @@ impl WorkspaceView {
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
         self.poll_details(now);
+        self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
         if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
@@ -649,6 +671,14 @@ impl WorkspaceView {
             })
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // The Accounts screen replaces the whole window until Esc / back.
+        if self.accounts.screen_open() {
+            self.accounts.screen_ui(ui, ui.max_rect());
+            // Esc / back closed it: draw the workspace in this same frame (no blank frame).
+            if self.accounts.screen_open() {
+                return;
+            }
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             for command in take_commands(ui) {
@@ -677,7 +707,9 @@ impl WorkspaceView {
             .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let panes = frame.main;
         self.panes_area = panes;
-        self.groups_ui(ui, frame.tabbar, panes);
+        if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
+            self.groups_ui(ui, frame.tabbar, panes);
+        }
         self.status_line(ui, frame.status, &model);
         chrome::sidebar_marks(ui.painter(), &frame);
         self.dialog_ui(&ctx);
@@ -729,24 +761,32 @@ impl WorkspaceView {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            self.login_tab(tool, id);
+            // An accepted login closes the Accounts screen so its prompts are visible; a
+            // refusal leaves the screen up with the reason.
+            match self.login_tab(tool, id) {
+                Ok(()) => {
+                    self.accounts.login_started();
+                    self.changes = None; // the login tab's prompts must be visible
+                }
+                Err(why) => {
+                    self.message = Some(why.clone());
+                    self.accounts.login_failed(why);
+                }
+            }
         }
     }
 
     /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
     /// account's login command.
-    fn login_tab(&mut self, tool: Tool, id: AccountId) {
+    fn login_tab(&mut self, tool: Tool, id: AccountId) -> Result<(), String> {
         if self.epoch_pending {
-            self.message = Some("waiting for the daemon".to_owned());
-            return;
+            return Err("waiting for the daemon".to_owned());
         }
         if self.accounts.source().installed_home().is_none() {
-            self.message = Some(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
-            return;
+            return Err(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
         }
         let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
-            self.message = Some("no folder to open the login tab in".to_owned());
-            return;
+            return Err("no folder to open the login tab in".to_owned());
         };
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
@@ -767,6 +807,7 @@ impl WorkspaceView {
         if self.layout.selected.as_deref() != Some(cwd.as_path()) {
             self.select(&cwd);
         }
+        Ok(())
     }
 
     /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames
@@ -860,6 +901,18 @@ impl WorkspaceView {
             self.mark_changed();
         }
         self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
+        let accounts = &self.accounts;
+        self.agent_accounts.observe(
+            self.infos.values().map(|i| {
+                let tool = i.status.agent.map(|a| match a {
+                    AgentKind::Claude => Tool::Claude,
+                    AgentKind::Codex => Tool::Codex,
+                });
+                (i.id, tool)
+            }),
+            |tool| accounts.selection_of(tool),
+            Instant::now(),
+        );
         let infos = &self.infos;
         self.views.retain(|id, _| infos.contains_key(id));
         self.details.retain(|id, _| infos.contains_key(id));
@@ -1452,6 +1505,23 @@ impl WorkspaceView {
     }
 
     fn run(&mut self, command: Command) {
+        // CHANGES hides the panes: a close shortcut only dismisses it (never closes a pane
+        // the user cannot see), and other pane commands reveal the panes they act on.
+        if self.changes.is_some() {
+            match command {
+                Command::CloseTab | Command::ClosePane => {
+                    self.changes = None;
+                    return;
+                }
+                Command::ToggleChanges
+                | Command::NextWorktree
+                | Command::PrevWorktree
+                | Command::AddRepo
+                | Command::NewWorktree
+                | Command::OpenAccounts => {}
+                _ => self.changes = None,
+            }
+        }
         match command {
             Command::NewTab => self.new_tab(),
             Command::CloseTab => self.request_close_tab(None),
@@ -1482,6 +1552,9 @@ impl WorkspaceView {
             Command::NextWorktree => self.step_worktree(1),
             Command::PrevWorktree => self.step_worktree(-1),
             Command::AddRepo => self.open_add_repo(),
+            Command::ToggleChanges if self.changes.is_some() => self.changes = None,
+            Command::ToggleChanges => self.open_changes(),
+            Command::OpenAccounts => self.accounts.open_screen(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -1503,6 +1576,39 @@ impl WorkspaceView {
         }
     }
 
+    /// Show the changes of the selected worktree over the main column.
+    fn open_changes(&mut self) {
+        let Some(wt) = self.layout.selected.clone() else {
+            return;
+        };
+        if self.changes.as_ref().map(DiffView::worktree) == Some(wt.as_path()) {
+            return;
+        }
+        let (_, branch, _) = self.header_parts(&wt);
+        let label = branch.unwrap_or_else(|| wt.display().to_string());
+        self.changes = Some(DiffView::open(self.jobs.sibling(), wt, label));
+    }
+
+    /// Draw the CHANGES view when open (true), following the selected worktree; it closes
+    /// on Esc or its back button and drops its buffers.
+    fn changes_ui(&mut self, ui: &mut egui::Ui, rect: Rect) -> bool {
+        if self.changes.is_none() {
+            return false;
+        }
+        if self.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
+            self.changes = None;
+            self.open_changes();
+        }
+        let keys = self.dialog.is_none() && !self.accounts.has_dialog();
+        let Some(view) = &mut self.changes else {
+            return false;
+        };
+        if view.ui(ui, rect, keys) == Outcome::Close {
+            self.changes = None;
+        }
+        true
+    }
+
     fn sidebar_action(&mut self, action: SidebarAction) {
         match action {
             SidebarAction::Select(path) => self.select(&path),
@@ -1516,6 +1622,10 @@ impl WorkspaceView {
             }
             SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
             SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
+            SidebarAction::OpenChanges(path) => {
+                self.select(&path);
+                self.open_changes();
+            }
             SidebarAction::RemoveRepo(root) => {
                 let ws = Arc::clone(&self.ws);
                 self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
@@ -1550,6 +1660,7 @@ impl WorkspaceView {
                 state,
                 attention,
                 selected: selected == Some(path),
+                unread: self.notify.has_unread(&tag_of(path)),
                 deletable,
             }
         };
@@ -2029,14 +2140,8 @@ impl WorkspaceView {
                 .map(|w| status_line::changed_text(w.dirty_files));
         }
         f.sync = wt.filter(|w| w.has_upstream).map(|w| (w.ahead, w.behind));
-        let session = self
-            .layout
-            .worktrees
-            .get(sel)
-            .and_then(|w| w.active_tab())
-            .and_then(|t| t.focused_session())
-            .filter(|s| !is_provisional(*s));
-        let Some(id) = session else {
+        // The focused group's active tab's focused pane.
+        let Some(id) = self.focused_session_now() else {
             return f;
         };
         if let Some(info) = self.infos.get(&id) {
@@ -2050,17 +2155,8 @@ impl WorkspaceView {
                     AgentKind::Codex => ("codex", Tool::Codex),
                 };
                 f.agent = Some(name);
-                f.account = self
-                    .accounts
-                    .states()
-                    .into_iter()
-                    .find(|s| s.tool == tool)
-                    .map(|s| match &s.selection {
-                        twenty2nd_accounts::Selection::System => None,
-                        twenty2nd_accounts::Selection::Account(_) => {
-                            Some(crate::accounts_view::selected_label(&s))
-                        }
-                    });
+                // The account the agent was launched with, not the picker's current one.
+                (f.account, f.account_ref) = self.launched_account(tool, id);
             }
         }
         // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
@@ -2070,6 +2166,35 @@ impl WorkspaceView {
             f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
         }
         f
+    }
+
+    /// The status-line account fact and the quota account of the agent running in session
+    /// `id`: what it was launched with, or `—` when that cannot be established.
+    fn launched_account(
+        &self,
+        tool: Tool,
+        id: SessionId,
+    ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
+        use crate::session_accounts::Launched;
+        match self.agent_accounts.get(id) {
+            // Not recorded: the accounts are off, or not loaded yet. No badge.
+            None => (None, None),
+            Some(Launched::Unknown) => (Some(Some("—".to_owned())), None),
+            Some(Launched::System) => (Some(None), Some(twenty2nd_usage::AccountRef::System)),
+            Some(Launched::Account(a)) => {
+                let label = self
+                    .accounts
+                    .states()
+                    .into_iter()
+                    .find(|s| s.tool == tool)
+                    .and_then(|s| s.accounts.into_iter().find(|x| &x.id == a))
+                    .map_or_else(|| a.to_string(), |x| x.label);
+                (
+                    Some(Some(label)),
+                    Some(twenty2nd_usage::AccountRef::Account(a.clone())),
+                )
+            }
+        }
     }
 
     fn status_model(&self, model: &SidebarModel) -> StatusModel {
@@ -2128,7 +2253,13 @@ impl WorkspaceView {
             self.want_diff(ui, &sel);
         }
         let mut m = self.status_model(model);
+        m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
+        m.quota = self.accounts.status_quota(match m.focus.agent {
+            Some("claude") => Some((Tool::Claude, m.focus.account_ref.clone())),
+            Some("codex") => Some((Tool::Codex, m.focus.account_ref.clone())),
+            _ => None,
+        });
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -2140,7 +2271,11 @@ impl WorkspaceView {
             };
             ui.ctx().request_repaint_after(Duration::from_secs(wait));
         }
-        status_line::status_line(ui, rect, &m);
+        let (diff_clicked, actions) = status_line::status_line(ui, rect, &m);
+        self.notify_status_actions(&actions);
+        if diff_clicked {
+            self.open_changes();
+        }
     }
 }
 
@@ -3040,6 +3175,9 @@ mod tests {
     /// M5 tab groups through the whole view (`group_tests.rs`; needs this module's harness).
     mod group_tests {
         include!("group_tests.rs");
+    }
+    mod notify_view_tests {
+        include!("notify_glue_tests.rs");
     }
     use twenty2nd_client::MemoryWorkspace;
 
@@ -4000,6 +4138,59 @@ mod tests {
     }
 
     #[test]
+    fn changes_view_opens_over_the_panes_and_esc_closes_it() {
+        let mut h = Harness::new();
+        h.settle();
+        let calls_before = h.backend.calls();
+        let tab = h.tab();
+        assert!(h.view.changes.is_none());
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some(), "Cmd+Shift+C opens CHANGES");
+        h.frame(vec![]);
+        h.frame(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(h.view.changes.is_none(), "Esc closes it");
+        // Sessions were neither killed nor re-spawned, and the tab is as it was.
+        assert_eq!(h.backend.calls(), calls_before);
+        assert_eq!(h.tab().leaves(), tab.leaves());
+        // Cmd+Shift+C toggles.
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some());
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_none());
+    }
+
+    #[test]
+    fn close_shortcuts_only_dismiss_changes_never_the_hidden_pane() {
+        let mut h = Harness::new();
+        h.settle();
+        let calls_before = h.backend.calls();
+        let tab = h.tab();
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some());
+        h.cmd(egui::Key::W, false);
+        assert!(h.view.changes.is_none(), "Cmd+W dismisses CHANGES");
+        assert_eq!(h.backend.calls(), calls_before, "no pane was closed");
+        assert_eq!(h.tab().leaves(), tab.leaves());
+    }
+
+    #[test]
+    fn changes_view_follows_the_selected_worktree() {
+        let mut h = Harness::new();
+        h.settle();
+        h.cmd(egui::Key::C, true);
+        h.view.select(Path::new("/r/app-x"));
+        h.frame(vec![]);
+        let open = h.view.changes.as_ref().expect("still open");
+        assert_eq!(open.worktree(), Path::new("/r/app-x"));
+    }
+
+    #[test]
     fn new_tab_and_worktree_switch() {
         let mut h = Harness::new();
         h.cmd(egui::Key::T, false);
@@ -4320,47 +4511,6 @@ mod tests {
     }
 
     #[test]
-    fn clicking_log_in_in_the_sidebar_types_the_login_command() {
-        let (_dir, home) = temp_accounts();
-        home.install().unwrap();
-        home.add(Tool::Claude, "Work", 0).unwrap();
-        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while h
-            .view
-            .accounts
-            .states()
-            .iter()
-            .all(|s| s.accounts.is_empty())
-            && Instant::now() < deadline
-        {
-            h.frame(vec![]);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        h.view.accounts.toggle(Tool::Claude);
-        let mut found = false;
-        // Log in sits at the right of the account's status line, left of remove (restyle R4).
-        for y in (400..800).rev().step_by(4) {
-            h.click(egui::pos2(185.0, y as f32));
-            if !h.view.accounts.is_open(Tool::Claude) {
-                h.view.accounts.toggle(Tool::Claude);
-            }
-            if h.backend.calls().iter().any(|c| {
-                matches!(c, Call::Write(_, b)
-                if b == b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r")
-            }) {
-                found = true;
-                break;
-            }
-            let deadline = Instant::now() + Duration::from_millis(50);
-            while Instant::now() < deadline {
-                h.frame(vec![]);
-            }
-        }
-        assert!(found, "no click on the picker logged in");
-    }
-
-    #[test]
     fn a_panicked_accounts_install_still_opens_a_plain_shell() {
         let (_dir, home) = temp_accounts();
         let startup = crate::accounts_panel::Startup {
@@ -4473,5 +4623,10 @@ mod tests {
         h.backend.restart_daemon();
         h.frame(vec![]);
         assert!(h.view.session_detail(id).is_none());
+    }
+
+    /// The Accounts screen, the quota switches and the per-session account.
+    mod accounts_screen_tests {
+        include!("accounts_screen_tests.rs");
     }
 }

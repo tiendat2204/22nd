@@ -15,7 +15,9 @@ use twenty2nd_accounts::runner::login_shell_path;
 use twenty2nd_accounts::{
     Account, AccountError, AccountId, AccountStatus, AccountsHome, Selection, Tool,
 };
+use twenty2nd_usage::{AccountRef, UsageService, UsageTarget};
 
+use crate::accounts_screen::{self, ScreenEvent, ScreenModel, UsageModel};
 use crate::accounts_view::{AccountAction, AccountsView, ToolState};
 use crate::jobs::{JobHandle, JobPoll, Jobs};
 use crate::wiring::ShellEnvSource;
@@ -65,7 +67,8 @@ impl Default for Startup {
 /// Diverged entries per account, and per-account sync problems.
 type Synced = Result<(Diverged, Vec<String>), String>;
 type Diverged = HashMap<(Tool, AccountId), Vec<String>>;
-type Loaded = Result<Vec<(Tool, Vec<Account>, Selection)>, String>;
+/// Per tool: accounts and selection; plus the tools set up on this machine.
+type Loaded = Result<(Vec<(Tool, Vec<Account>, Selection)>, Vec<Tool>), String>;
 
 /// A finished accounts job.
 enum Done {
@@ -74,6 +77,7 @@ enum Done {
     Added(Tool, Result<Account, String>),
     Removed(Tool, AccountId, Result<bool, String>),
     Relinked(Tool, AccountId, String, Result<(), String>),
+    LoggedOut(Tool, Result<bool, String>),
 }
 
 struct Op {
@@ -109,6 +113,19 @@ pub struct AccountsPanel {
     logins: Vec<(Tool, AccountId)>,
     /// Height the section took last frame (the sidebar reserves it).
     height: f32,
+    /// Tools set up on this machine (the Accounts screen lists only these).
+    installed: Vec<Tool>,
+    /// Tools whose binary is on the owner's login `PATH`.
+    on_path: Vec<Tool>,
+    path_job: Option<JobHandle<Vec<Tool>>>,
+    /// The quota service, when the app started one.
+    usage: Option<Arc<UsageService>>,
+    /// What the service was last told to poll.
+    targets: Vec<UsageTarget>,
+    /// The full-window Accounts screen is open.
+    screen_open: bool,
+    /// Why the last login could not start, shown on the screen.
+    problem: Option<String>,
 }
 
 fn now_unix() -> u64 {
@@ -117,14 +134,31 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// `name` is an executable file in one of the directories of `path`.
+fn on_path(path: &OsStr, name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).any(|dir| {
+        std::fs::metadata(dir.join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
 fn load(home: &AccountsHome) -> Loaded {
-    Tool::ALL
+    let tools: Vec<_> = Tool::ALL
         .iter()
         .map(|&tool| {
             let accounts = home.accounts(tool).map_err(|e| format!("accounts: {e}"))?;
             Ok((tool, accounts, home.selection(tool)))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    let installed = tools
+        .iter()
+        .filter(|(tool, accounts, _): &&(Tool, Vec<Account>, Selection)| {
+            !accounts.is_empty() || home.tool_present(*tool)
+        })
+        .map(|(tool, ..)| *tool)
+        .collect();
+    Ok((tools, installed))
 }
 
 impl AccountsPanel {
@@ -150,6 +184,13 @@ impl AccountsPanel {
             status_again: false,
             logins: Vec::new(),
             height: 0.0,
+            installed: Vec::new(),
+            on_path: Vec::new(),
+            path_job: None,
+            usage: None,
+            targets: Vec::new(),
+            screen_open: false,
+            problem: None,
         }
     }
 
@@ -211,8 +252,14 @@ impl AccountsPanel {
         }));
         let s = self.source.clone();
         let probe = Arc::clone(&self.probe);
-        drop(status_jobs.spawn(move || {
-            s.probe_user_path(|| probe());
+        // The tools whose binary is on the login `PATH` count as installed even when their
+        // config directory does not exist yet (an account can still be added).
+        self.path_job = Some(status_jobs.spawn(move || {
+            let path = s.probe_user_path(|| probe());
+            Tool::ALL
+                .into_iter()
+                .filter(|t| path.is_some_and(|p| on_path(p, t.name())))
+                .collect()
         }));
         self.reload();
     }
@@ -263,11 +310,6 @@ impl AccountsPanel {
         self.view.toggle(tool);
     }
 
-    #[cfg(test)]
-    pub fn is_open(&self, tool: Tool) -> bool {
-        self.view.is_open(tool)
-    }
-
     /// The add or remove band is open: it takes the keyboard.
     pub fn has_dialog(&self) -> bool {
         self.view.has_dialog()
@@ -297,6 +339,7 @@ impl AccountsPanel {
                         .iter()
                         .filter_map(|(k, v)| of_tool(k).map(|id| (id, v.clone())))
                         .collect(),
+                    installed: self.is_installed(*tool),
                 }
             })
             .collect()
@@ -374,7 +417,21 @@ impl AccountsPanel {
         match action {
             AccountAction::LogIn(tool, id) => self.logins.push((tool, id)),
             AccountAction::Refresh => self.refresh_statuses(),
+            AccountAction::Manage => self.open_screen(),
             _ if !self.available() => {}
+            AccountAction::LogOut(tool, id) => {
+                let busy = format!("signing out {}…", self.label_of(tool, &id));
+                let source = self.source.clone();
+                let probe = Arc::clone(&self.probe);
+                self.run(busy, move |home| {
+                    let path = source
+                        .probe_user_path(|| probe())
+                        .map(OsStr::to_os_string)
+                        .unwrap_or_default();
+                    let r = home.log_out(tool, &id, &path);
+                    Done::LoggedOut(tool, r.map_err(|e| e.to_string()))
+                });
+            }
             AccountAction::Select(tool, sel) => {
                 let name = match &sel {
                     Selection::System => "system".to_owned(),
@@ -449,6 +506,18 @@ impl AccountsPanel {
 
     /// Collect finished jobs; call once per frame.
     pub fn poll(&mut self) {
+        if let Some(h) = &mut self.path_job {
+            let found = match h.poll() {
+                JobPoll::Pending => None,
+                JobPoll::Ready(tools) => Some(tools),
+                JobPoll::Gone => Some(Vec::new()),
+            };
+            if let Some(tools) = found {
+                self.path_job = None;
+                self.on_path = tools;
+                self.sync_usage_targets();
+            }
+        }
         if let Some(h) = &mut self.install {
             match h.poll() {
                 JobPoll::Pending => {}
@@ -528,6 +597,7 @@ impl AccountsPanel {
                         *st = AccountStatus::Unknown;
                     }
                 }
+                self.sync_usage_targets();
                 if std::mem::take(&mut self.status_again) {
                     self.refresh_statuses();
                 }
@@ -537,7 +607,8 @@ impl AccountsPanel {
 
     fn finish(&mut self, done: Done) {
         match done {
-            Done::Loaded(Ok(loaded)) => {
+            Done::Loaded(Ok((loaded, installed))) => {
+                self.installed = installed;
                 let first = self.loaded.is_empty();
                 let keys: Vec<(Tool, AccountId)> = loaded
                     .iter()
@@ -547,6 +618,7 @@ impl AccountsPanel {
                 self.diverged.retain(|k, _| keys.contains(k));
                 let unknown = keys.iter().any(|k| !self.statuses.contains_key(k));
                 self.loaded = loaded;
+                self.sync_usage_targets();
                 if first || unknown {
                     self.refresh_statuses();
                 }
@@ -576,6 +648,16 @@ impl AccountsPanel {
                 self.diverged.remove(&(tool, id));
                 self.reload();
             }
+            Done::LoggedOut(tool, result) => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .messages
+                        .push(format!("{}: sign-out did not finish", tool.name())),
+                    Err(e) => self.messages.push(format!("log out {}: {e}", tool.name())),
+                }
+                self.refresh_statuses();
+            }
             Done::Relinked(tool, id, name, Ok(())) => {
                 let key = (tool, id);
                 if let Some(names) = self.diverged.get_mut(&key) {
@@ -590,6 +672,191 @@ impl AccountsPanel {
             | Done::Relinked(tool, _, _, Err(e)) => {
                 self.messages.push(format!("{} account: {e}", tool.name()));
                 self.reload();
+            }
+        }
+    }
+
+    /// The quota service (the app starts one; tests pass a fake fetcher).
+    pub fn set_usage(&mut self, usage: Arc<UsageService>) {
+        self.usage = Some(usage);
+        self.targets.clear();
+        self.sync_usage_targets();
+    }
+
+    /// What the service should poll: the system login and every account not known to be
+    /// signed out, per tool set up on this machine.
+    fn wanted_targets(&self) -> Vec<UsageTarget> {
+        let mut out = Vec::new();
+        for (tool, accounts, _) in &self.loaded {
+            if !self.is_installed(*tool) {
+                continue;
+            }
+            out.push(UsageTarget {
+                tool: *tool,
+                account: AccountRef::System,
+            });
+            for a in accounts {
+                if self.statuses.get(&(*tool, a.id.clone())) == Some(&AccountStatus::SignedOut) {
+                    continue;
+                }
+                out.push(UsageTarget {
+                    tool: *tool,
+                    account: AccountRef::Account(a.id.clone()),
+                });
+            }
+        }
+        out
+    }
+
+    /// Tell the service about the accounts, only when the list changed.
+    fn sync_usage_targets(&mut self) {
+        let Some(usage) = &self.usage else {
+            return;
+        };
+        let wanted = self.wanted_targets();
+        if wanted != self.targets {
+            usage.set_targets(wanted.clone());
+            self.targets = wanted;
+        }
+    }
+
+    /// The status-line quota: the tightest window of the account the owner uses for `tool`
+    /// (`None`: the first installed tool with a report). Nothing while quota is off or unknown.
+    pub fn status_quota(
+        &self,
+        focus: Option<(Tool, Option<AccountRef>)>,
+    ) -> Option<crate::quota::StatusQuota> {
+        let usage = self.usage.as_ref()?;
+        let candidates: Vec<(Tool, Option<AccountRef>)> = match focus {
+            // An agent runs in the focused pane: its own account. When that account is not
+            // known (an adopted agent) there is no quota: the picker's choice is not it.
+            Some((_, None)) => return None,
+            Some(f) => vec![f],
+            None => Tool::ALL
+                .into_iter()
+                .filter(|t| self.is_installed(*t))
+                .map(|t| (t, None))
+                .collect(),
+        };
+        candidates.into_iter().find_map(|(tool, account)| {
+            let account = match account {
+                Some(a) => a,
+                None => match self.selection_of(tool)? {
+                    Selection::System => AccountRef::System,
+                    Selection::Account(id) => AccountRef::Account(id),
+                },
+            };
+            let entry = usage.entry(&UsageTarget { tool, account })?;
+            crate::quota::status_quota(entry.latest.as_ref()?)
+        })
+    }
+
+    /// The tool is set up here: config dir or accounts, or its binary is on the login `PATH`.
+    fn is_installed(&self, tool: Tool) -> bool {
+        self.installed.contains(&tool) || self.on_path.contains(&tool)
+    }
+
+    /// The picker's current choice for `tool` (`None` until the accounts are loaded).
+    pub fn selection_of(&self, tool: Tool) -> Option<Selection> {
+        self.loaded
+            .iter()
+            .find(|(t, ..)| *t == tool)
+            .map(|(_, _, s)| s.clone())
+    }
+
+    #[cfg(test)]
+    pub fn usage_for_test(&self) -> &Arc<UsageService> {
+        self.usage.as_ref().unwrap()
+    }
+
+    pub fn screen_open(&self) -> bool {
+        self.screen_open
+    }
+
+    pub fn open_screen(&mut self) {
+        self.screen_open = true;
+        self.problem = None;
+    }
+
+    /// A login tab could not be started: the screen stays open and says why.
+    pub fn login_failed(&mut self, why: String) {
+        self.problem = Some(why);
+    }
+
+    /// A login tab was started: the screen has done its job, show the terminal.
+    pub fn login_started(&mut self) {
+        self.close_screen();
+    }
+
+    pub fn close_screen(&mut self) {
+        self.screen_open = false;
+        self.view.cancel();
+    }
+
+    /// Draw the Accounts screen over `rect` (the whole window) and run what was asked. Esc
+    /// closes an open add / remove band first, then the screen.
+    pub fn screen_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc {
+            if self.view.has_dialog() {
+                self.view.cancel();
+            } else {
+                self.close_screen();
+                return;
+            }
+        }
+        let states: Vec<ToolState> = self.states().into_iter().filter(|s| s.installed).collect();
+        let usage = self.usage.as_ref().map(|u| {
+            let settings = u.settings();
+            UsageModel {
+                entries: u.snapshot(),
+                enabled: settings.enabled,
+                claude_keychain: settings.claude_keychain,
+            }
+        });
+        let busy = self.busy().map(str::to_owned);
+        let model = ScreenModel {
+            tools: &states,
+            usage: usage.as_ref(),
+            busy: busy.as_deref(),
+            banner: self.banner.as_deref(),
+            problem: self.problem.as_deref(),
+            now: std::time::SystemTime::now(),
+        };
+        let events = accounts_screen::show(ui, rect, &model);
+        for event in events {
+            self.screen_event(event);
+        }
+        // The bands dock at the bottom of the window and dim what is behind them.
+        let ctx = ui.ctx().clone();
+        self.dialog_ui(&ctx, rect);
+    }
+
+    fn screen_event(&mut self, event: ScreenEvent) {
+        match event {
+            ScreenEvent::Back => self.close_screen(),
+            ScreenEvent::Action(a) => self.act(a),
+            ScreenEvent::Add(tool) => self.view.start_add(tool),
+            ScreenEvent::AskRemove(account) => self.view.start_remove(account),
+            ScreenEvent::RefreshQuota => {
+                if let Some(u) = &self.usage {
+                    u.refresh_all();
+                }
+                self.refresh_statuses();
+            }
+            ScreenEvent::SetEnabled(on) => {
+                if let Some(u) = &self.usage {
+                    if let Err(e) = u.set_enabled(on) {
+                        self.messages.push(format!("usage quota setting: {e}"));
+                    }
+                }
+            }
+            ScreenEvent::SetClaudeKeychain(on) => {
+                if let Some(u) = &self.usage {
+                    if let Err(e) = u.set_claude_keychain(on) {
+                        self.messages.push(format!("usage quota setting: {e}"));
+                    }
+                }
             }
         }
     }
@@ -961,5 +1228,44 @@ mod tests {
         p.act(AccountAction::Refresh);
         assert!(!p.idle());
         wait_idle(&mut p);
+    }
+
+    #[test]
+    fn a_tool_on_the_login_path_counts_as_installed_without_its_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Neither `~/.claude` nor `~/.codex` exists; only `codex` is on the login PATH.
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("codex");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A file that is not executable does not count.
+        std::fs::write(bin.join("claude"), "").unwrap();
+        let home = Arc::new(AccountsHome::new(
+            dir.path().join("root"),
+            SharedDirs::from_home(&dir.path().join("home")),
+        ));
+        let path = bin.into_os_string();
+        let mut p = AccountsPanel::start(
+            &egui::Context::default(),
+            home,
+            Arc::new(move || Some(path.clone())),
+        );
+        settle(&mut p);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.path_job.is_some() && Instant::now() < deadline {
+            p.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_idle(&mut p);
+        let installed: Vec<Tool> = p
+            .states()
+            .into_iter()
+            .filter(|s| s.installed)
+            .map(|s| s.tool)
+            .collect();
+        assert_eq!(installed, vec![Tool::Codex]);
     }
 }

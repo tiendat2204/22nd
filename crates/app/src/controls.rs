@@ -31,8 +31,16 @@ pub enum Action {
     AddAccountRow,
     LogInInline,
     RefreshInline,
-    /// Opens account management (the inline picker until the Accounts view lands).
+    /// Opens the Accounts screen.
     ManageAccounts,
+    /// Accounts screen: make this the default account of its tool.
+    SetDefault,
+    /// Accounts screen: sign the account out (keeps the account).
+    LogOutInline,
+    /// Accounts screen: leave for the workspace.
+    BackFromScreen,
+    /// Accounts screen: ask for fresh quota numbers.
+    RefreshQuota,
     // ghost·danger: inline remove
     RemoveAccountInline,
     // icon-only
@@ -69,6 +77,10 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::LogInInline => (V::Ghost, Icon::LogIn, "log in"),
         A::RefreshInline => (V::Ghost, Icon::RefreshCw, "refresh"),
         A::ManageAccounts => (V::Ghost, Icon::UserRound, "manage"),
+        A::SetDefault => (V::Ghost, Icon::Check, "set default"),
+        A::LogOutInline => (V::Ghost, Icon::LogOut, "log out"),
+        A::BackFromScreen => (V::Secondary, Icon::CornerDownLeft, "back"),
+        A::RefreshQuota => (V::Secondary, Icon::RefreshCw, "refresh"),
         A::RemoveAccountInline => (V::GhostDanger, Icon::UserX, "remove"),
         A::SplitRight => (V::IconOnly, Icon::Columns2, "split right"),
         A::SplitDown => (V::IconOnly, Icon::Rows2, "split down"),

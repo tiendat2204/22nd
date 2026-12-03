@@ -520,3 +520,101 @@ fn live_fetcher_end_to_end_leaks_nothing() {
     svc.shutdown();
     assert_tree_clean(&root);
 }
+
+/// A removed account that comes back (maybe as another login) shows no stale quota.
+#[test]
+fn dropped_target_forgets_cached_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Codex, "work");
+    let f = Arc::new(Counting::default());
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    wait_until("first report", Duration::from_secs(5), || {
+        svc.entry(&a).is_some_and(|e| e.latest.is_some())
+    });
+    svc.set_targets(vec![]);
+    svc.set_targets(vec![a.clone()]);
+    let e = svc.entry(&a).expect("target is active again");
+    assert!(
+        e.latest.is_none() && e.last_ok.is_none(),
+        "stale quota kept"
+    );
+}
+
+/// Blocks each fetch until released, so a test can act while the fetch is in flight.
+struct Gated {
+    go: Mutex<mpsc::Receiver<()>>,
+    status: UsageStatus,
+    calls: std::sync::atomic::AtomicU32,
+}
+
+impl Fetcher for Gated {
+    fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.go.lock().unwrap().recv();
+        let mut r = Counting::default().fetch(t, _ctl);
+        r.status = self.status.clone();
+        r
+    }
+}
+
+/// A fetch started before the account was dropped and re-added never publishes its report.
+#[test]
+fn in_flight_result_of_an_old_login_is_not_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Codex, "work");
+    let (tx, rx) = mpsc::channel();
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        Arc::new(Gated {
+            go: Mutex::new(rx),
+            status: UsageStatus::Ok,
+            calls: Default::default(),
+        }),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    std::thread::sleep(Duration::from_millis(100)); // fetch is now blocked in flight
+    svc.set_targets(vec![]);
+    svc.set_targets(vec![a.clone()]);
+    tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let e = svc.entry(&a).expect("active");
+    assert!(
+        e.latest.is_none() && e.last_ok.is_none(),
+        "old login's quota published"
+    );
+}
+
+/// A refresh queued while a Claude fetch is in flight does not survive that fetch's 429.
+#[test]
+fn rate_limit_beats_a_refresh_queued_during_the_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Claude, "work");
+    let (tx, rx) = mpsc::channel();
+    let f = Arc::new(Gated {
+        go: Mutex::new(rx),
+        status: UsageStatus::Unknown("rate limited".into()),
+        calls: Default::default(),
+    });
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    std::thread::sleep(Duration::from_millis(100));
+    svc.refresh(&a); // queued while in flight
+    tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "refetched during the 429 cooldown"
+    );
+    drop(tx);
+}

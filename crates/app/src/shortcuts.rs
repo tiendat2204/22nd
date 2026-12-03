@@ -24,6 +24,10 @@ pub enum Command {
     /// Focus the next / previous tab group (reading order).
     FocusNextGroup,
     FocusPrevGroup,
+    /// Show or hide the changed files and diff of the selected worktree.
+    ToggleChanges,
+    /// Open the Accounts screen (macOS settings shortcut).
+    OpenAccounts,
 }
 
 /// The app command bound to `key` with modifiers `m`, if any.
@@ -69,6 +73,8 @@ pub fn command_for(key: Key, m: Modifiers) -> Option<Command> {
         (Key::Backslash, false) => Command::SplitGroupRight,
         // With Shift held the layout may report `|` instead.
         (Key::Backslash | Key::Pipe, true) => Command::SplitGroupDown,
+        (Key::C, true) => Command::ToggleChanges,
+        (Key::Comma, false) => Command::OpenAccounts,
         (k, false) => Command::SelectTab(digit(k)?),
         _ => return None,
     };
@@ -201,6 +207,8 @@ mod tests {
             Key::D,
             Key::O,
             Key::N,
+            Key::C,
+            Key::Comma,
             Key::Backslash,
             Key::OpenBracket,
             Key::CloseBracket,
@@ -220,6 +228,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cmd_shift_c_toggles_changes() {
+        assert_eq!(
+            command_for(Key::C, cmd_shift()),
+            Some(Command::ToggleChanges)
+        );
+        assert_eq!(command_for(Key::C, cmd()), None);
+    }
+
+    #[test]
+    fn cmd_comma_opens_accounts() {
+        assert_eq!(command_for(Key::Comma, cmd()), Some(Command::OpenAccounts));
+        assert_eq!(command_for(Key::Comma, cmd_shift()), None);
+        assert_eq!(command_for(Key::Comma, Modifiers::NONE), None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod accounts_panel;
+mod accounts_screen;
 mod accounts_view;
 mod band;
 mod bundle_paths;
@@ -7,6 +8,7 @@ mod controls;
 mod daemon_gate;
 mod daemon_link;
 mod dialogs;
+mod diff_view;
 mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
@@ -16,9 +18,11 @@ mod groups;
 mod jobs;
 mod layout;
 mod panes;
+mod quota;
 #[cfg(test)]
 mod raster;
 mod selection;
+mod session_accounts;
 mod shortcuts;
 mod sidebar;
 mod status_line;
@@ -68,12 +72,19 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
     let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
+    view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
     if let Some(home) = wiring::accounts(paths) {
-        view.set_accounts(accounts_panel::AccountsPanel::start(
+        let probe = accounts_panel::login_path_probe();
+        let mut panel = accounts_panel::AccountsPanel::start(ctx, Arc::clone(&home), probe.clone());
+        // One quota thread for the whole run; it repaints the UI only when a report lands.
+        panel.set_usage(quota::start_service(
             ctx,
+            paths.root.clone(),
             home,
-            accounts_panel::login_path_probe(),
+            panel.source().clone(),
+            probe,
         ));
+        view.set_accounts(panel);
     }
     view
 }

@@ -2,7 +2,7 @@
 //! lives here now).
 //!
 //! Left: the `[22nd]` session plate, the selected worktree (`repo:branch`) and the tab list.
-//! Right, left to right: a reserved slot for a future usage-quota segment, the focused pane's
+//! Right, left to right: the usage-quota segment (`CLAUDE 5h 42%`), the focused pane's
 //! facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE counts,
 //! notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
 //! priority first ([`keep_by_priority`]); the tab list on the left goes before any of them.
@@ -37,6 +37,8 @@ pub struct Focus {
     pub state: Option<AgentState>,
     /// `Some(None)`: the system login; `Some(Some(label))`: a 22nd account.
     pub account: Option<Option<String>>,
+    /// The same account for the quota segment (`None`: unknown, no quota shown).
+    pub account_ref: Option<twenty2nd_usage::AccountRef>,
     pub branch: Option<String>,
     /// `+48 −0 · 3 files`, or `3 changed` ([`changed_text`]) while there is no diffstat.
     pub diff: Option<String>,
@@ -59,6 +61,30 @@ pub struct StatusModel {
     pub ptys: usize,
     pub clock: String,
     pub notices: Vec<Notice>,
+    /// The tightest quota window of the active account (`CLAUDE 5h 42%`); `None` shows nothing.
+    pub quota: Option<crate::quota::StatusQuota>,
+    /// The notification / keep-awake chip; `None` hides it.
+    pub notify: Option<NotifyChip>,
+}
+
+/// State behind the chip and its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotifyChip {
+    /// The power assertion is held right now.
+    pub held: bool,
+    pub keep_awake: bool,
+    pub notifications: bool,
+    pub claude: bool,
+    pub codex: bool,
+}
+
+/// A click in the chip's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusAction {
+    KeepAwake,
+    Notifications,
+    Claude,
+    Codex,
 }
 
 /// One item of a segment, left to right.
@@ -67,6 +93,8 @@ pub enum Part<'a> {
     Badge(BadgeKind<'a>),
     Text(Cow<'a, str>, Color32),
     Icon(Icon, Color32),
+    /// A clickable chip that opens the notification menu.
+    Chip(Cow<'a, str>, Color32),
 }
 
 /// A unit the right-hand group keeps or drops as a whole.
@@ -90,6 +118,8 @@ pub mod prio {
     pub const PTY: u8 = 60;
     pub const BRANCH: u8 = 55;
     pub const DIFF: u8 = 50;
+    pub const QUOTA: u8 = 47;
+    pub const NOTIFY: u8 = 46;
     pub const ACCOUNT: u8 = 45;
     pub const UPTIME: u8 = 40;
     pub const SYNC: u8 = 38;
@@ -111,8 +141,32 @@ fn seg(priority: u8, sep_before: bool, parts: Vec<Part<'_>>) -> Segment<'_> {
 pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     let f = &m.focus;
     let mut out = Vec::new();
-    // SLOT: a usage-quota segment (Claude / Codex %) goes here, first in the group, once
-    // the data exists. Nothing is drawn for it yet.
+    if let Some(q) = &m.quota {
+        let color = if q.pct >= crate::quota::DANGER_PCT {
+            twenty2nd_ui::tokens::COLOR_DANGER
+        } else if q.pct >= crate::quota::WARN_PCT {
+            YELLOW
+        } else {
+            DIM
+        };
+        out.push(seg(
+            prio::QUOTA,
+            false,
+            vec![Part::Text(Cow::Borrowed(q.text.as_str()), color)],
+        ));
+    }
+    if let Some(n) = &m.notify {
+        let (label, color) = if n.held {
+            ("AWAKE", crate::theme::GREEN)
+        } else {
+            ("NOTIFY", DIM)
+        };
+        out.push(seg(
+            prio::NOTIFY,
+            false,
+            vec![Part::Chip(Cow::Borrowed(label), color)],
+        ));
+    }
     if let Some(agent) = f.agent {
         out.push(seg(
             prio::AGENT,
@@ -289,6 +343,12 @@ pub fn local_time() -> (u32, u32, u32) {
     local::hms(now_unix() as i64)
 }
 
+/// `HH:MM` local time of a Unix time.
+pub fn clock_of(unix: u64) -> String {
+    let (h, m, _) = local::hms(unix as i64);
+    clock_text(h, m)
+}
+
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -355,7 +415,7 @@ const ICON_W: f32 = 13.0;
 fn part_width(painter: &Painter, p: &Part) -> f32 {
     match p {
         Part::Badge(kind) => badge_width(painter, kind),
-        Part::Text(s, _) => text_width(painter, s),
+        Part::Text(s, _) | Part::Chip(s, _) => text_width(painter, s),
         Part::Icon(..) => ICON_W,
     }
 }
@@ -379,12 +439,20 @@ fn text(ui: &mut egui::Ui, s: &str, color: Color32) {
     ui.painter().galley(rect.min, galley, color);
 }
 
-fn part(ui: &mut egui::Ui, p: &Part) {
+fn part(ui: &mut egui::Ui, p: &Part) -> Option<egui::Response> {
     match p {
         Part::Badge(kind) => {
             badge(ui, *kind);
         }
         Part::Text(s, c) => text(ui, s, *c),
+        Part::Chip(s, c) => {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(s.to_string(), fonts::status(), *c);
+            let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+            ui.painter().galley(rect.min, galley, *c);
+            return Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
         Part::Icon(icon, c) => {
             let galley = ui
                 .painter()
@@ -394,6 +462,7 @@ fn part(ui: &mut egui::Ui, p: &Part) {
             ui.painter().galley(rect.min, galley, *c);
         }
     }
+    None
 }
 
 fn sep(ui: &mut egui::Ui) {
@@ -402,8 +471,11 @@ fn sep(ui: &mut egui::Ui) {
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
 }
 
-/// Draw the status line into `rect`.
-pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
+/// Draw the status line into `rect`; true when the diff fact was clicked, and the chip
+/// menu's clicks.
+pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec<StatusAction>) {
+    let mut actions = Vec::new();
+    let mut diff_clicked = false;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
     hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
@@ -460,8 +532,23 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
         .filter_map(|(s, k)| k.then_some(s))
         .collect();
     for (i, s) in kept.iter().enumerate().rev() {
-        for p in s.parts.iter().rev() {
-            part(&mut right, p);
+        let drawn = right.scope(|right| {
+            for p in s.parts.iter().rev() {
+                if let (Some(resp), Some(n)) = (part(right, p), &m.notify) {
+                    chip_menu(&resp, n, &mut actions);
+                }
+            }
+        });
+        if s.priority == prio::DIFF {
+            let r = right.interact(
+                drawn.response.rect,
+                right.scope_id().with("diff"),
+                Sense::click(),
+            );
+            diff_clicked = r
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show changes")
+                .clicked();
         }
         if s.sep_before && i > 0 {
             sep(&mut right);
@@ -494,6 +581,33 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
             text(&mut left, &list, FAINT);
         }
     }
+    (diff_clicked, actions)
+}
+
+/// The chip's menu: one checkbox per setting, opened by a click.
+fn chip_menu(resp: &egui::Response, n: &NotifyChip, actions: &mut Vec<StatusAction>) {
+    egui::Popup::menu(resp).show(|ui| {
+        let items = [
+            (
+                "Keep awake while agents run",
+                n.keep_awake,
+                StatusAction::KeepAwake,
+            ),
+            (
+                "Notifications",
+                n.notifications,
+                StatusAction::Notifications,
+            ),
+            ("Claude", n.claude, StatusAction::Claude),
+            ("Codex", n.codex, StatusAction::Codex),
+        ];
+        for (label, on, action) in items {
+            let mut v = on;
+            if ui.checkbox(&mut v, label).changed() {
+                actions.push(action);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -510,6 +624,7 @@ mod tests {
                         Part::Badge(k) => format!("[{}]", twenty2nd_ui::badge::badge_text(k)),
                         Part::Text(s, _) => s.to_string(),
                         Part::Icon(..) => "!".to_owned(),
+                        Part::Chip(s, _) => format!("<{s}>"),
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -534,7 +649,22 @@ mod tests {
             ptys: 14,
             clock: clock_text(9, 44),
             notices: Vec::new(),
+            quota: None,
+            notify: None,
         }
+    }
+
+    #[test]
+    fn notify_chip_shows_awake_only_while_held() {
+        let mut m = mockup();
+        assert!(!flat(&segments(&m)).contains('<'));
+        m.notify = Some(NotifyChip::default());
+        assert!(flat(&segments(&m)).contains("<NOTIFY>"));
+        m.notify = Some(NotifyChip {
+            held: true,
+            ..NotifyChip::default()
+        });
+        assert!(flat(&segments(&m)).contains("<AWAKE>"));
     }
 
     fn focused() -> Focus {
@@ -542,6 +672,7 @@ mod tests {
             agent: Some("claude"),
             state: Some(AgentState::Run),
             account: Some(Some("work".into())),
+            account_ref: None,
             branch: Some("feat/rate-limit".into()),
             diff: Some(diff_text(48, 0, 3)),
             sync: None,
@@ -601,6 +732,41 @@ mod tests {
         ] {
             assert!(segs.iter().all(|s| s.priority != p), "{p}");
         }
+    }
+
+    #[test]
+    fn quota_segment_comes_first_and_only_with_data() {
+        let mut m = mockup();
+        assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
+        m.quota = Some(crate::quota::StatusQuota {
+            text: "CLAUDE 5h 42%".into(),
+            pct: 42,
+        });
+        let segs = segments(&m);
+        assert_eq!(segs[0].priority, prio::QUOTA);
+        assert!(flat(&segs).starts_with("CLAUDE 5h 42% "));
+        assert_eq!(segs[0].parts, vec![Part::Text("CLAUDE 5h 42%".into(), DIM)]);
+        // A window near its limit turns yellow.
+        m.quota = Some(crate::quota::StatusQuota {
+            text: "CLAUDE week 91%".into(),
+            pct: 91,
+        });
+        assert_eq!(
+            segments(&m)[0].parts,
+            vec![Part::Text("CLAUDE week 91%".into(), YELLOW)]
+        );
+        // And red at the screen bars' danger level.
+        m.quota = Some(crate::quota::StatusQuota {
+            text: "CLAUDE 5h 97%".into(),
+            pct: 97,
+        });
+        assert_eq!(
+            segments(&m)[0].parts,
+            vec![Part::Text(
+                "CLAUDE 5h 97%".into(),
+                twenty2nd_ui::tokens::COLOR_DANGER
+            )]
+        );
     }
 
     #[test]

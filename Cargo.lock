@@ -3570,9 +3570,11 @@ dependencies = [
  "twenty2nd-agent",
  "twenty2nd-client",
  "twenty2nd-git",
+ "twenty2nd-notify",
  "twenty2nd-proto",
  "twenty2nd-term",
  "twenty2nd-ui",
+ "twenty2nd-usage",
  "unicode-normalization",
  "winit",
 ]

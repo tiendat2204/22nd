@@ -36,6 +36,11 @@ impl Jobs {
         Jobs { tx, ctx }
     }
 
+    /// A new worker of its own on the same context; it ends when the returned `Jobs` is dropped.
+    pub fn sibling(&self) -> Jobs {
+        Jobs::new(self.ctx.clone())
+    }
+
     pub fn spawn<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> JobHandle<T> {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();

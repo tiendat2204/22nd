@@ -253,11 +253,13 @@ fn nested_repo(wt: &Path, dir: &str) -> Result<NestedRepo, WorkspaceError> {
     let path = wt.join(dir);
     let dirty_files = status(&path)?.dirty_files;
     let has_head = cmd::run(&path, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
-    let unpushed_commits = if has_head {
-        count(&path, &["HEAD", "--branches", "--not", "--remotes"])?
-    } else {
-        0
-    };
+    // Every local branch counts, even when the checkout itself is on an unborn branch.
+    let mut revs = vec!["--branches"];
+    if has_head {
+        revs.push("HEAD");
+    }
+    revs.extend(["--not", "--remotes"]);
+    let unpushed_commits = count(&path, &revs)?;
     Ok(NestedRepo {
         path: PathBuf::from(dir),
         dirty_files,

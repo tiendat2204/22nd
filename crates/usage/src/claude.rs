@@ -113,8 +113,24 @@ fn window(v: &Value, label: &str) -> Option<Window> {
 pub(crate) fn extract_access_token(item: &[u8]) -> Option<SecretBuf> {
     const OUTER: &[u8] = b"\"claudeAiOauth\"";
     const KEY: &[u8] = b"\"accessToken\"";
-    let outer = find(item, OUTER, 0)?;
-    let key = find(item, KEY, outer + OUTER.len())?;
+    // Both keys must be direct members: `claudeAiOauth` of the root object, and
+    // `accessToken` of `claudeAiOauth`.
+    let root = skip_ws(item, 0);
+    if item.get(root) != Some(&b'{') {
+        return None;
+    }
+    let outer = member_key(item, root, OUTER)?;
+    // `claudeAiOauth` must be an object, and the key is looked up only among its own
+    // top-level members: never in a later sibling or a nested object.
+    let mut i = skip_ws(item, outer + OUTER.len());
+    if item.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_ws(item, i + 1);
+    if item.get(i) != Some(&b'{') {
+        return None;
+    }
+    let key = member_key(item, i, KEY)?;
     let mut i = skip_ws(item, key + KEY.len());
     if item.get(i) != Some(&b':') {
         return None;
@@ -137,11 +153,49 @@ pub(crate) fn extract_access_token(item: &[u8]) -> Option<SecretBuf> {
     Some(out)
 }
 
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    hay.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| i + from)
+/// Position of `key` (quoted) as a direct member key of the object opening at `open`.
+/// Walks strings (with escapes) and nesting without copying anything.
+fn member_key(b: &[u8], open: usize, key: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut expect_key = false;
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                expect_key = b[i] == b'{' && depth == 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            b',' => expect_key = depth == 1,
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return None;
+                }
+                if depth == 1 && expect_key {
+                    if &b[start..=i] == key {
+                        return Some(start);
+                    }
+                    expect_key = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -349,6 +403,12 @@ mod tests {
     }
 
     #[test]
+    fn token_after_other_members() {
+        let item = br#"{"other":{"accessToken":"no","claudeAiOauth":{"accessToken":"no"}},"claudeAiOauth":{"scopes":["a","b"],"x":{"accessToken":"no"},"accessToken":"yes-1"}}"#;
+        assert_eq!(extract_access_token(item).unwrap().as_bytes(), b"yes-1");
+    }
+
+    #[test]
     fn refuses_odd_items() {
         for item in [
             &br#"{"accessToken":"x"}"#[..],
@@ -357,6 +417,12 @@ mod tests {
             br#"{"claudeAiOauth":{"accessToken":"a b"}}"#,
             br#"{"claudeAiOauth":{"accessToken":12}}"#,
             br#"{"claudeAiOauth":{"accessToken":"unterminated"#,
+            br#"{"claudeAiOauth":null,"other":{"accessToken":"stolen"}}"#,
+            br#"{"claudeAiOauth":{"refreshToken":"r"},"other":{"accessToken":"stolen"}}"#,
+            br#"{"claudeAiOauth":{"nested":{"accessToken":"deep"}}}"#,
+            br#"{"other":{"claudeAiOauth":{"accessToken":"wrong"}}}"#,
+            br#"["claudeAiOauth",{"accessToken":"wrong"}]"#,
+            br#"{"claudeAiOauth":{"note":"\"accessToken\":\"x\""}}"#,
             b"",
         ] {
             assert!(extract_access_token(item).is_none());
