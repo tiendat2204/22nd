@@ -1,0 +1,21 @@
+[package]
+name = "twenty2nd-usage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_usage"
+
+[dependencies]
+twenty2nd-accounts = { path = "../accounts" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Already in the workspace (agent/client/daemon): process groups, waitid, poll.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

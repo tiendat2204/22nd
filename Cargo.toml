@@ -11,6 +11,7 @@ members = [
     "crates/ui",
     "crates/accounts",
     "crates/notify",
+    "crates/usage",
 ]
 
 [workspace.lints.cargo]
