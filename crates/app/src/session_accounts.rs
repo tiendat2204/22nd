@@ -61,6 +61,9 @@ impl Record {
 #[derive(Debug, Default)]
 pub struct AgentAccounts {
     map: HashMap<SessionId, Record>,
+    /// Launches 22nd started on purpose (the launcher typed the agent's command into a new
+    /// shell): the account it ran with, used when that agent is first seen in the session.
+    expected: HashMap<SessionId, (Tool, Launched)>,
 }
 
 impl AgentAccounts {
@@ -69,6 +72,13 @@ impl AgentAccounts {
         for id in running {
             self.map.insert(id, Record::new(Launched::Unknown, None));
         }
+    }
+
+    /// 22nd started `tool` in `session` with `launched` (the account it was told to use, or
+    /// the selection at that moment). The agent's first sighting there is recorded as this,
+    /// not as whatever the picker says by then. A different agent in the session ignores it.
+    pub fn expect(&mut self, session: SessionId, tool: Tool, launched: Launched) {
+        self.expected.insert(session, (tool, launched));
     }
 
     /// One poll of the sessions at `now`: `(session, agent tool or none)`. An agent seen for
@@ -105,11 +115,16 @@ impl AgentAccounts {
                         }
                     }
                 }
-                (Some(tool), Entry::Vacant(e)) => {
-                    if let Some(sel) = selection_of(tool) {
-                        e.insert(Record::new(sel.into(), Some(tool)));
+                (Some(tool), Entry::Vacant(e)) => match self.expected.remove(&id) {
+                    Some((t, launched)) if t == tool => {
+                        e.insert(Record::new(launched, Some(tool)));
                     }
-                }
+                    _ => {
+                        if let Some(sel) = selection_of(tool) {
+                            e.insert(Record::new(sel.into(), Some(tool)));
+                        }
+                    }
+                },
                 (None, Entry::Occupied(mut e)) => {
                     let r = e.get_mut();
                     r.absent += 1;
@@ -124,6 +139,7 @@ impl AgentAccounts {
             }
         }
         self.map.retain(|id, _| live.contains(id));
+        self.expected.retain(|id, _| live.contains(id));
     }
 
     pub fn get(&self, id: SessionId) -> Option<&Launched> {
@@ -273,5 +289,28 @@ mod tests {
         let mut a = AgentAccounts::default();
         a.observe([(1, Some(Tool::Claude))], |_| None, Instant::now());
         assert_eq!(a.get(1), None);
+    }
+
+    #[test]
+    fn an_expected_launch_beats_the_pickers_choice() {
+        let mut a = AgentAccounts::default();
+        let t0 = Instant::now();
+        a.expect(7, Tool::Claude, Launched::Account(acct("work")));
+        // Not an agent yet: the expectation waits.
+        a.observe([(7, None)], pick("side"), t0);
+        assert_eq!(a.get(7), None);
+        a.observe([(7, Some(Tool::Claude))], pick("side"), t0);
+        assert_eq!(a.get(7), Some(&Launched::Account(acct("work"))));
+        // Spent: it is not applied twice, and another tool's sighting ignores it.
+        let mut b = AgentAccounts::default();
+        b.expect(8, Tool::Claude, Launched::System);
+        b.observe([(8, Some(Tool::Codex))], pick("side"), t0);
+        assert_eq!(b.get(8), Some(&Launched::Account(acct("side"))));
+        // A session that vanished forgets it.
+        let mut c = AgentAccounts::default();
+        c.expect(9, Tool::Claude, Launched::System);
+        c.observe([], pick("side"), t0);
+        c.observe([(9, Some(Tool::Claude))], pick("side"), t0);
+        assert_eq!(c.get(9), Some(&Launched::Account(acct("side"))));
     }
 }

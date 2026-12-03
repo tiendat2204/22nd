@@ -167,6 +167,15 @@ impl TabBarOptions {
     fn rects_id(&self) -> egui::Id {
         self.id_salt.with("visible")
     }
+
+    fn new_plate_id(&self) -> egui::Id {
+        self.id_salt.with("new-plate")
+    }
+}
+
+/// Where this bar's `+` plate was drawn last frame (what the launcher hangs under).
+pub fn new_plate(ctx: &egui::Context, opts: &TabBarOptions) -> Option<Rect> {
+    ctx.data(|d| d.get_temp(opts.new_plate_id()))
 }
 
 /// The tabs this bar showed last frame (index, visible rect), for drop targeting.
@@ -488,9 +497,11 @@ pub fn show(
     ui.data_mut(|d| d.insert_temp(opts.rects_id(), visible));
     let after_tabs = plan.new.map_or(plan.viewport.max.x, |n| n.min.x);
     if let Some(new) = plan.new {
+        let at = new.shrink2(vec2(CELL_PAD, 0.0));
+        ui.data_mut(|d| d.insert_temp(opts.new_plate_id(), at));
         let clicked = controls::in_rect(ui, new.shrink2(vec2(CELL_PAD, 0.0)), false, |ui| {
             controls::button(ui, Action::NewTab, false)
-                .on_hover_text("New tab (⌘T)")
+                .on_hover_text("Open (⌘T): new tab, tabs, worktrees, commands")
                 .clicked()
         });
         if clicked {
