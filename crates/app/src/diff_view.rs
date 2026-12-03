@@ -898,6 +898,10 @@ mod tests {
     fn git(d: &Path, args: &[&str]) {
         let st = Command::new("git")
             .current_dir(d)
+            .envs([
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ])
             .args([
                 "-c",
                 "user.name=t",

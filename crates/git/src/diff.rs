@@ -421,8 +421,12 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    use crate::cmd::isolate;
+
     fn git(d: &Path, args: &[&str]) {
-        let st = Command::new("git")
+        let mut c = Command::new("git");
+        isolate(&mut c);
+        let st = c
             .current_dir(d)
             .args([
                 "-c",
@@ -459,6 +463,35 @@ mod tests {
             .unwrap_or_else(|| panic!("{p} missing in {v:?}"))
     }
 
+    /// Final review M3: neither this helper nor the library's own git calls read the owner's
+    /// global or system config while testing.
+    #[test]
+    fn tests_never_read_the_owners_git_config() {
+        let d = repo();
+        for c in [
+            {
+                let mut c = Command::new("git");
+                isolate(&mut c);
+                c
+            },
+            cmd::git(d.path(), &[]),
+        ] {
+            let mut c = c;
+            let out = c
+                .current_dir(d.path())
+                .args(["config", "--list", "--show-scope"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                assert!(
+                    line.starts_with("local\t"),
+                    "config outside the repo: {line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn conflicted_file_shows_its_markers() {
         let d = repo();
@@ -472,7 +505,9 @@ mod tests {
         git(w, &["checkout", "-q", "main"]);
         put(w, "a.txt", "ours\n");
         git(w, &["commit", "-qam", "ours"]);
-        let st = Command::new("git")
+        let mut c = Command::new("git");
+        isolate(&mut c);
+        let st = c
             .current_dir(w)
             .args([
                 "-c",

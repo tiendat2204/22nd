@@ -5,7 +5,25 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use twenty2nd_git::cmd;
 
+/// Git run by these tests, through the helpers below or the library, must not read the
+/// owner's global or system config (hooks, signing, templates, fsmonitor) nor
+/// `~/.config/git`: point the whole test process at an empty `HOME` and no global or system
+/// config, once, before the first git runs (every test that runs git calls `tmp` or `sh`
+/// first; Rust's env lock orders this against `Command::spawn` elsewhere).
+pub fn isolate_git() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-test-home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::remove_var("XDG_CONFIG_HOME");
+    });
+}
+
 pub fn tmp() -> TempDir {
+    isolate_git();
     tempfile::Builder::new()
         .prefix("t22-")
         .tempdir_in("/tmp")
@@ -13,7 +31,12 @@ pub fn tmp() -> TempDir {
 }
 
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
-    let out = cmd::git(cwd, args).output().unwrap();
+    isolate_git();
+    let out = cmd::git(cwd, args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",

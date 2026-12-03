@@ -72,7 +72,26 @@ pub fn git(cwd: &Path, args: &[&str]) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .stdin(Stdio::null());
+    #[cfg(test)]
+    isolate(&mut c);
     c
+}
+
+/// Unit tests only: git must not read the owner's global or system config (hooks, signing,
+/// templates, fsmonitor) nor `~/.config/git` (ignore, attributes), so `HOME` points at an
+/// empty test dir. Integration tests set the same variables process-wide (`tests/common`).
+#[cfg(test)]
+pub(crate) fn isolate(c: &mut Command) {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        let d = std::env::temp_dir().join("22nd-git-test-home");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    });
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME");
 }
 
 fn describe(args: &[&str]) -> String {
