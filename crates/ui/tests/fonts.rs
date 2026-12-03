@@ -50,15 +50,18 @@ fn families_registered() {
 
 #[test]
 fn doto_and_semibold_first_in_chain() {
-    let base = FontDefinitions::default();
-    let mono = base.families[&FontFamily::Monospace].clone();
-    let defs = with_ui_fonts(base);
+    let defs = with_ui_fonts(app_like_defs());
+    let lucide = twenty2nd_ui::fonts::LUCIDE;
+    let mono = defs.families[&FontFamily::Monospace].clone();
+    assert_eq!(mono[1], lucide, "icons are the first fallback");
+    let text_mono: Vec<_> = mono.iter().filter(|n| *n != lucide).collect();
     for name in [DOTO, SEMIBOLD] {
         let chain = &defs.families[&FontFamily::Name(name.into())];
         assert_eq!(chain[0], name);
+        assert_eq!(chain[1], lucide, "{name}: icons are the first fallback");
         assert_eq!(
-            chain[1..],
-            mono[..],
+            chain[2..].iter().collect::<Vec<_>>(),
+            text_mono,
             "{name} falls back to the Monospace chain"
         );
         assert!(defs.font_data.contains_key(name));
