@@ -557,3 +557,14 @@ fn a_missing_shim_cancels_the_launch_and_records_nothing() {
         .iter()
         .all(|c| !matches!(c, Call::Write(..))));
 }
+
+#[test]
+fn dividers_keep_every_group_a_usable_size() {
+    // 1000 pt wide: a drag to the far left stops at 140 pt, the far right at 860.
+    assert_eq!(min_extent_ratio(0.0, 1000.0, 140.0), 0.14);
+    assert_eq!(min_extent_ratio(1.0, 1000.0, 140.0), 0.86);
+    assert_eq!(min_extent_ratio(0.5, 1000.0, 140.0), 0.5);
+    // Too small to hold two: no extra limit.
+    assert_eq!(min_extent_ratio(0.05, 200.0, 140.0), 0.05);
+    assert!(MIN_GROUP_W >= 140.0);
+}

@@ -47,6 +47,8 @@ const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
 /// Smallest pane a split may create (about 20 columns by 4 rows plus the header).
 const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
 /// Smallest tab group a group split may create: a minimum pane under a tab bar.
+/// Narrowest a group may be dragged to: its bar keeps `…` and a slice of the active tab.
+const MIN_GROUP_W: f32 = 140.0;
 const MIN_GROUP: egui::Vec2 = egui::vec2(MIN_PANE.x, group_view::BAR_H + MIN_PANE.y);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
@@ -2247,7 +2249,14 @@ impl WorkspaceView {
         for (path, div, dir) in wt.dividers(column) {
             painter.rect_filled(div, 0.0, HAIRLINE);
             let id = egui::Id::unique(("22nd-group-divider", &path));
-            if let Some(ratio) = divider_drag(ui, div, dir, id, wt.split_area(&path, column)) {
+            let area = wt.split_area(&path, column);
+            if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
+                // A group never shrinks below a usable size: its bar keeps `…` and a tab.
+                let ratio = match (dir, area) {
+                    (Dir::Right, Some(a)) => min_extent_ratio(ratio, a.width(), MIN_GROUP_W),
+                    (Dir::Down, Some(a)) => min_extent_ratio(ratio, a.height(), MIN_GROUP.y),
+                    _ => ratio,
+                };
                 if let Some(w) = self.selected_tabs_mut() {
                     w.set_ratio(&path, ratio);
                 }
@@ -3474,6 +3483,15 @@ fn dir_name(path: &Path) -> String {
 
 /// A divider's drag strip: the resize cursor on hover, and while dragged the ratio of the
 /// pointer's place in `split` (the area the divider cuts).
+/// `ratio` kept so that neither side of a split `extent` long is under `min` (no limit when
+/// `extent` cannot hold two of them).
+fn min_extent_ratio(ratio: f32, extent: f32, min: f32) -> f32 {
+    if extent < 2.0 * min {
+        return ratio;
+    }
+    ratio.clamp(min / extent, 1.0 - min / extent)
+}
+
 fn divider_drag(
     ui: &egui::Ui,
     div: Rect,

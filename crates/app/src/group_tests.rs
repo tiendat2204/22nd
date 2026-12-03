@@ -360,10 +360,14 @@ fn group_dividers_resize_and_stay_clamped() {
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let x = (body_of(&h, ids[0]).max.x + body_of(&h, ids[1]).min.x) / 2.0;
     let y = body_of(&h, ids[0]).center().y;
-    // Far past the left edge: the ratio stops at the minimum.
+    // Far past the left edge: the group stops at its minimum width (140 pt), never narrower
+    // than the ratio floor either.
     drag(&mut h, egui::pos2(x, y), egui::pos2(0.0, y));
     assert!(matches!(wt_of(&h).groups,
-        crate::groups::GroupNode::Split { ratio, .. } if ratio == crate::groups::MIN_RATIO));
+        crate::groups::GroupNode::Split { ratio, .. } if ratio >= crate::groups::MIN_RATIO));
+    h.frame(vec![]);
+    let w = body_of(&h, ids[0]).width();
+    assert!((139.0..150.0).contains(&w), "left group is {w} pt wide");
 }
 
 /// One frame of `h` at `size`, its texture updates kept in `tex` (so the font atlas is whole
