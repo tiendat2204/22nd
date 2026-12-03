@@ -2337,7 +2337,7 @@ impl WorkspaceView {
             let keyboard =
                 self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
             let resp = view.ui(ui, term_rect, focused && keyboard);
-            if !focused && (resp.clicked() || resp.drag_started()) {
+            if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
             }
         }

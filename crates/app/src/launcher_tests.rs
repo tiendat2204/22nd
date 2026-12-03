@@ -77,7 +77,7 @@ fn set_title(h: &mut Harness, id: SessionId, title: &str) {
     }
 }
 
-fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
+pub(super) fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
     h.press(
         key,
         egui::Modifiers {

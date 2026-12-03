@@ -380,3 +380,41 @@ fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
     // The worker is the one made for the first view.
     assert!(h.view.changes_jobs.is_some());
 }
+
+#[test]
+fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
+    let mut h = Harness::new();
+    h.view.run(Command::SplitGroupRight);
+    h.settle();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let right = h.view.layout.worktrees[&sel].focused;
+    // ⌘F in the right group, then the focus moves to the left one.
+    h.cmd(egui::Key::F, false);
+    h.frame(vec![]);
+    super::launcher_tests::cmd_alt_key(&mut h, egui::Key::ArrowLeft);
+    let left = h.view.layout.worktrees[&sel].focused;
+    assert_ne!(left, right);
+    h.frame(vec![]);
+    // The right group's find field is clicked.
+    let body = h
+        .view
+        .group_bodies
+        .iter()
+        .find(|(g, _)| *g == right)
+        .map(|(_, r)| *r)
+        .unwrap();
+    let at = egui::pos2(body.max.x - 400.0 - 8.0 + 40.0, body.min.y + PANE_HEAD_H + 8.0 + 21.0);
+    h.click(at);
+    assert_eq!(
+        h.view.layout.worktrees[&sel].focused,
+        right,
+        "the pane of the clicked bar took the focus"
+    );
+    // Its field has the keys: typing lands in the query, not in a PTY.
+    let mark = h.backend.calls().len();
+    h.frame(vec![Event::Text("zq".into())]);
+    h.frame(vec![]);
+    assert!(!h.backend.calls()[mark..]
+        .iter()
+        .any(|c| matches!(c, Call::Write(..))));
+}
