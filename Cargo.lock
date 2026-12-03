@@ -3661,6 +3661,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-usage"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-accounts",
+]
+
+[[package]]
 name = "type-map"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
