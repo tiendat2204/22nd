@@ -236,8 +236,11 @@ pub enum DaemonMsg {
         detail: Option<SessionDetail>,
     },
     /// Answer to `Search`: at most 1000 matches, top to bottom, in live-screen lines (stale
-    /// after output). `history` is the scrollback size when the search started: `line +
-    /// history` is a position that output does not move.
+    /// after output). `history` is the count of rows ever scrolled into the session's history
+    /// when the search started, mod 2^32 (daemons before this change sent the
+    /// scrollback size, the same value until the scrollback is full; the field kept its name
+    /// and type): `line + history` is a position that output does not move, also once the
+    /// scrollback is full.
     Matches {
         req: u32,
         session: SessionId,

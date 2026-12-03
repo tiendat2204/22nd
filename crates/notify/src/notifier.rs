@@ -78,18 +78,31 @@ pub fn script(n: &Notification) -> String {
 /// Kill osascript if it has not finished after this long.
 pub const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The system `osascript`, by absolute path so `PATH` cannot substitute another program.
+pub const OSASCRIPT: &str = "/usr/bin/osascript";
+
+/// The `osascript -e <script>` command for `n`, without a shell.
+pub fn command(n: &Notification) -> Command {
+    let mut c = Command::new(OSASCRIPT);
+    c.arg("-e")
+        .arg(script(n))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
 /// Posts via `osascript -e`; no shell is involved. Blocks up to [`OSASCRIPT_TIMEOUT`].
+///
+/// macOS attributes a `display notification` banner to the process that ran the script, so
+/// it shows (and a click on it opens) Script Editor, not 22nd. Avoiding that needs the
+/// UserNotifications framework from 22nd's own signed app bundle, which this crate does not
+/// do; a click on a banner therefore opens Script Editor.
 pub struct OsascriptNotifier;
 
 impl Notifier for OsascriptNotifier {
     fn notify(&self, n: &Notification) -> io::Result<()> {
-        let mut child = Command::new("osascript")
-            .arg("-e")
-            .arg(script(n))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = command(n).spawn()?;
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
@@ -138,6 +151,17 @@ mod tests {
             body: body.into(),
             reason: Reason::Waiting,
         }
+    }
+
+    /// Final review S15: osascript runs by absolute path, with the script as one argument.
+    #[test]
+    fn runs_the_system_osascript_by_path() {
+        let c = command(&n("t", "b"));
+        assert_eq!(c.get_program(), "/usr/bin/osascript");
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-e");
+        assert_eq!(args[1].to_str().unwrap(), script(&n("t", "b")));
     }
 
     #[test]

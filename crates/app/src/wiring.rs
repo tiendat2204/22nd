@@ -233,7 +233,7 @@ pub struct ShellEnvSource(Option<Arc<SourceInner>>);
 struct SourceInner {
     home: Arc<AccountsHome>,
     installed: AtomicBool,
-    /// The owner's login-shell `PATH`, read at most once per run (`None` inside: not found).
+    /// The owner's login-shell `PATH`, once read (a failed read is not kept: tried again).
     user_path: OnceLock<Option<OsString>>,
 }
 
@@ -269,9 +269,15 @@ impl ShellEnvSource {
         self.0.as_ref()?.user_path.get()?.as_deref()
     }
 
-    /// Reads the login `PATH` with `probe` the first time (blocking: call off the UI thread).
+    /// Reads the login `PATH` with `probe` until a read succeeds (blocking: call off the UI
+    /// thread). A failed read is not cached, so a later call probes again.
     pub fn probe_user_path(&self, probe: impl FnOnce() -> Option<OsString>) -> Option<&OsStr> {
-        self.0.as_ref()?.user_path.get_or_init(probe).as_deref()
+        let cell = &self.0.as_ref()?.user_path;
+        if let Some(found) = cell.get() {
+            return found.as_deref();
+        }
+        let found = probe()?;
+        cell.get_or_init(|| Some(found)).as_deref()
     }
 
     /// A login shell in `cwd` for any spawn site (see [`shell_spec`]).
@@ -409,6 +415,8 @@ mod tests {
         assert!(has_shims(&source.spec(dir.path())));
         assert!(!has_shims(&ShellEnvSource::default().spec(dir.path())));
         assert_eq!(source.user_path(), None);
+        // A failed probe is not kept (final review S13): the next call probes again.
+        assert_eq!(source.probe_user_path(|| None), None);
         let probed = source.probe_user_path(|| Some("/p/bin".into()));
         assert_eq!(probed, Some(OsStr::new("/p/bin")));
         // Read once per run: a later probe is not called.

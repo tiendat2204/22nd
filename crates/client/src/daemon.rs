@@ -224,7 +224,13 @@ type CachedDetail = (u64, Instant, Option<SessionDetail>);
 struct SearchSlot {
     req: u32,
     result: Option<SearchResult>,
+    /// When the request went out; no answer by `SEARCH_TIMEOUT` ends the wait.
+    sent: Instant,
 }
+
+/// How long a search waits for the daemon's answer before it is `Lost` (the daemon may never
+/// answer: a takeover rolled back, or another client's request replaced it).
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Shared {
     paths: Paths,
@@ -878,7 +884,14 @@ impl EpochScoped<'_> {
     /// the request could not be sent (not connected, unknown session, other epoch).
     pub fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
-        lock(&self.shared.searches).insert(id, SearchSlot { req, result: None });
+        lock(&self.shared.searches).insert(
+            id,
+            SearchSlot {
+                req,
+                result: None,
+                sent: Instant::now(),
+            },
+        );
         let sent = self.shared.send_session(
             id,
             self.epoch,
@@ -905,7 +918,11 @@ impl EpochScoped<'_> {
                     let slot = searches.remove(&id).and_then(|s| s.result);
                     slot.map_or(SearchPoll::Lost, SearchPoll::Ready)
                 }
-                None => SearchPoll::Pending,
+                None if s.sent.elapsed() < SEARCH_TIMEOUT => SearchPoll::Pending,
+                None => {
+                    searches.remove(&id);
+                    SearchPoll::Lost
+                }
             },
             _ => SearchPoll::Lost,
         }
@@ -1264,6 +1281,26 @@ mod tests {
         let third = scoped.search_start(7, "c", opts).unwrap();
         lock(&shared.searches).clear();
         assert_eq!(scoped.search_poll(7, third), SearchPoll::Lost);
+    }
+
+    /// Final review S7/S8: a search the daemon never answers (lost in a takeover rollback, or
+    /// replaced by another client's request) ends as `Lost` after `SEARCH_TIMEOUT`.
+    #[test]
+    fn client_search_times_out() {
+        let (conn, mut daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        let ticket = scoped.search_start(7, "a", SearchOpts::default()).unwrap();
+        let _ = read_frame::<ClientMsg>(&mut daemon, MAX_FRAME).unwrap();
+        assert_eq!(scoped.search_poll(7, ticket), SearchPoll::Pending);
+        lock(&shared.searches).get_mut(&7).unwrap().sent =
+            Instant::now() - SEARCH_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(scoped.search_poll(7, ticket), SearchPoll::Lost);
+        assert!(lock(&shared.searches).is_empty(), "the wait is over");
     }
 
     /// P1: two `detail` calls within a second send one `Detail` frame; the answer carries

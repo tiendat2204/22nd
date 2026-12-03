@@ -1,7 +1,9 @@
 //! Background poller: one thread, at most one fetch at a time, each target polled at most
 //! once per `poll_interval` (default 15 min), never twice within `min_spacing` (60 s), failures
-//! backed off from `retry_min` doubling up to the interval (Claude 429/401: the full interval).
-//! A manual refresh is ignored while a target is backing off. The UI reads cached reports
+//! backed off from `retry_min` doubling up to the interval (Claude 429/401 and a Keychain
+//! timeout: the full interval). A Keychain prompt the user denied pauses that account until a
+//! manual refresh (no prompt per poll). A manual refresh is ignored while a target is backing
+//! off. The UI reads cached reports
 //! with [`UsageService::snapshot`], which only takes a short lock (never held during a fetch).
 //!
 //! The kill switches live in `<data root>/usage/settings.json` (`{"enabled", "claude_keychain"}`,
@@ -170,6 +172,9 @@ struct Slot {
     next_due: Option<Instant>,
     last_attempt: Option<Instant>,
     failures: u32,
+    /// The Keychain refused access (the user denied the prompt): not fetched again until a
+    /// manual refresh.
+    paused: bool,
     /// Bumped each time the target is dropped: a fetch started under an older generation
     /// may belong to a previous login and never publishes its report.
     generation: u64,
@@ -281,6 +286,7 @@ impl UsageService {
         if let Some(slot) = st.slots.get_mut(target) {
             if !slot.backing_off(now) {
                 slot.next_due = Some(now);
+                slot.paused = false;
             }
         }
         drop(st);
@@ -294,6 +300,7 @@ impl UsageService {
         for slot in st.slots.values_mut() {
             if !slot.backing_off(now) {
                 slot.next_due = Some(now);
+                slot.paused = false;
             }
         }
         drop(st);
@@ -386,6 +393,9 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
             let Some(slot) = st.slots.get(t) else {
                 continue;
             };
+            if slot.paused {
+                continue;
+            }
             let mut at = slot.next_due.unwrap_or(now);
             if let Some(last) = slot.last_attempt {
                 at = at.max(last + config.min_spacing);
@@ -466,6 +476,11 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
             // always wins over it.
             slot.next_due = Some(finished + delay);
         }
+        if denied(&report) {
+            // Asking again would prompt again: wait for the user to ask (a manual refresh).
+            slot.paused = true;
+            slot.next_due = None;
+        }
         if !publish {
             continue;
         }
@@ -479,11 +494,19 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
     }
 }
 
+/// The Keychain refused a Claude read (the user denied or cancelled its prompt).
+fn denied(report: &UsageReport) -> bool {
+    report.tool == Tool::Claude
+        && matches!(&report.status, UsageStatus::Unknown(r) if r == "keychain access denied")
+}
+
 /// `retry_min * 2^failures`, capped at the poll interval. Claude 429/401 wait the full
-/// interval: the endpoint punishes polling with long rate limits.
+/// interval: the endpoint punishes polling with long rate limits. So does a Keychain timeout:
+/// a prompt may be waiting for the user, and must not come back sooner.
 fn backoff(config: &ServiceConfig, failures: u32, report: &UsageReport) -> Duration {
     if report.tool == Tool::Claude
-        && matches!(&report.status, UsageStatus::Unknown(r) if r == "rate limited" || r == "unauthorized")
+        && matches!(&report.status, UsageStatus::Unknown(r)
+            if r == "rate limited" || r == "unauthorized" || r == "keychain timeout")
     {
         return config.poll_interval;
     }

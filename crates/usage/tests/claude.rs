@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use twenty2nd_usage::claude::{keychain_service, ClaudeFetcher, USAGE_URL};
+use twenty2nd_usage::claude::{keychain_service, ClaudeFetcher, ProxyEnv, USAGE_URL};
 use twenty2nd_usage::{AccountId, AccountRef, FetchControl, Tool, UsageStatus};
 
 const BODY: &str = r#"{"five_hour":{"utilization":36,"resets_at":"2030-01-01T00:00:00Z"},
@@ -46,6 +46,7 @@ fn fetcher(security: &Path, curl: &Path) -> ClaudeFetcher {
         curl: curl.to_path_buf(),
         keychain_timeout: Duration::from_secs(5),
         http_timeout: Duration::from_secs(5),
+        proxy_env: Default::default(),
     }
 }
 
@@ -201,6 +202,82 @@ fn keychain_failures_are_unknown() {
         !e.log.join("curl.args").exists(),
         "curl never ran without a token"
     );
+}
+
+/// Final review S11: only "item not found" (exit 44) means no credentials; a prompt the user
+/// denied or cancelled reads "keychain access denied" (the service then stops asking).
+#[test]
+fn keychain_denial_is_not_missing_credentials() {
+    let e = env();
+    let curl = fake_curl(&e.bin, &e.log, BODY, 200);
+    for (code, want) in [
+        (44, "no credentials"),
+        (128, "keychain access denied"),
+        (51, "keychain access denied"),
+        (36, "keychain access denied"),
+        (1, "keychain error"),
+    ] {
+        let sec = script(&e.bin, "security", &format!("exit {code}\n"));
+        let r = fetcher(&sec, &curl).fetch(&account(), None, &ctl());
+        assert_eq!(r.status, UsageStatus::Unknown(want.into()), "exit {code}");
+        check_clean(&e, &r);
+    }
+}
+
+/// Final review S12: curl gets the HTTPS proxy variables (and only those) from the app's
+/// environment, so the quota loads behind a proxy; never ALL_PROXY, HTTP_PROXY or a curlrc.
+#[test]
+fn curl_gets_only_the_https_proxy_variables() {
+    let e = env();
+    let sec = fake_security(&e.bin, &e.log);
+    let curl = script(
+        &e.bin,
+        "curl",
+        &format!(
+            "env > '{log}/curl.env'\ncat >/dev/null\ncat '{body}'\nprintf '\\n200'\n",
+            log = e.log.display(),
+            body = {
+                let b = e.log.join("body");
+                fs::write(&b, BODY).unwrap();
+                b
+            }
+            .display()
+        ),
+    );
+    let vars = [
+        ("HTTPS_PROXY", "http://proxy.example:3128"),
+        ("https_proxy", "http://proxy.example:3129"),
+        ("NO_PROXY", "localhost"),
+        ("no_proxy", "127.0.0.1"),
+        ("ALL_PROXY", "socks5://evil.example"),
+        ("all_proxy", "socks5://evil.example"),
+        ("HTTP_PROXY", "http://plain.example"),
+        ("http_proxy", "http://plain.example"),
+        ("CURL_HOME", "/tmp/nope"),
+        ("SSL_CERT_FILE", "/tmp/nope"),
+    ];
+    let mut f = fetcher(&sec, &curl);
+    f.proxy_env = ProxyEnv::from_vars(vars.iter().map(|(k, v)| (k.into(), v.into())));
+    assert!(
+        !format!("{f:?}").contains("proxy.example"),
+        "Debug shows names only"
+    );
+    let r = f.fetch(&account(), None, &ctl());
+    assert_eq!(r.status, UsageStatus::Ok, "{r:?}");
+    let env = fs::read_to_string(e.log.join("curl.env")).unwrap();
+    for (k, v) in &vars[..4] {
+        assert!(
+            env.lines().any(|l| l == format!("{k}={v}")),
+            "{k} missing: {env}"
+        );
+    }
+    for (k, _) in &vars[4..] {
+        assert!(
+            !env.lines().any(|l| l.starts_with(&format!("{k}="))),
+            "{k} passed: {env}"
+        );
+    }
+    check_clean(&e, &r);
 }
 
 #[test]

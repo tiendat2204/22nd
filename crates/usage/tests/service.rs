@@ -355,6 +355,74 @@ fn refresh_is_ignored_while_backing_off_after_429() {
     assert_eq!(svc.entry(&a).unwrap(), before, "state unchanged");
 }
 
+/// Final review S11: after a denied Keychain prompt the account is not fetched again on its
+/// own (no prompt every poll interval); a manual refresh asks once more.
+#[test]
+fn keychain_denial_pauses_until_a_manual_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Claude, "a");
+    let b = target(Tool::Claude, "b");
+    struct Denied(Mutex<HashMap<UsageTarget, u32>>);
+    impl Fetcher for Denied {
+        fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+            *self.0.lock().unwrap().entry(t.clone()).or_default() += 1;
+            UsageReport::unknown(t, "keychain access denied")
+        }
+    }
+    let f = Arc::new(Denied(Mutex::default()));
+    let count = |t: &UsageTarget| f.0.lock().unwrap().get(t).copied().unwrap_or(0);
+    // A short interval and retry: without the pause it would be asked again many times.
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_millis(50)),
+    );
+    svc.set_targets(vec![a.clone(), b.clone()]);
+    wait_until("first fetches", Duration::from_secs(5), || {
+        count(&a) == 1 && count(&b) == 1
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!((count(&a), count(&b)), (1, 1), "asked again after a denial");
+    assert_eq!(
+        svc.entry(&a).unwrap().latest.unwrap().status,
+        UsageStatus::Unknown("keychain access denied".into())
+    );
+    svc.refresh(&a);
+    wait_until("manual refresh", Duration::from_secs(5), || count(&a) == 2);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!((count(&a), count(&b)), (2, 1), "one refresh, one more ask");
+    svc.refresh_all();
+    wait_until("refresh all", Duration::from_secs(5), || {
+        count(&a) == 3 && count(&b) == 2
+    });
+}
+
+/// Final review S11: a Keychain timeout (a prompt left unanswered) waits the full interval.
+#[test]
+fn keychain_timeout_waits_the_full_interval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Claude, "a");
+    struct Slow(Mutex<u32>);
+    impl Fetcher for Slow {
+        fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+            *self.0.lock().unwrap() += 1;
+            UsageReport::unknown(t, "keychain timeout")
+        }
+    }
+    let f = Arc::new(Slow(Mutex::new(0)));
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    wait_until("first fetch", Duration::from_secs(5), || {
+        *f.0.lock().unwrap() == 1
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(*f.0.lock().unwrap(), 1, "retried before the interval");
+}
+
 #[test]
 fn refresh_respects_min_spacing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -403,6 +471,7 @@ fn switching_off_kills_an_in_flight_keychain_read() {
         curl: fake_curl(&bin, &log, "{}", 200),
         keychain_timeout: Duration::from_secs(60),
         http_timeout: Duration::from_secs(5),
+        proxy_env: Default::default(),
     };
     let svc = UsageService::start(
         root.clone(),
@@ -489,6 +558,7 @@ fn live_fetcher_end_to_end_leaks_nothing() {
         curl: fake_curl(&bin, &log, "{\"five_hour\":{\"utilization\":36}}", 200),
         keychain_timeout: Duration::from_secs(5),
         http_timeout: Duration::from_secs(5),
+        proxy_env: Default::default(),
     };
     let svc = UsageService::start(
         root.clone(),

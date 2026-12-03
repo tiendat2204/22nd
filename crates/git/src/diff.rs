@@ -58,8 +58,7 @@ pub const MAX_DIFF_LINES: usize = 20_000;
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cmd;
 
@@ -274,73 +273,46 @@ fn parse_unified(text: &str, mut truncated: bool) -> FileDiff {
 }
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_STDERR: u64 = 4096;
 
 /// Run git, reading at most `MAX_DIFF_BYTES`; `(output, truncated)`. Killed after
 /// `GIT_TIMEOUT`. Exit status 1 is accepted (`diff --no-index` reports differences that way).
 fn capped(wt: &Path, args: &[&str]) -> Result<(String, bool), WorkspaceError> {
+    capped_within(wt, args, GIT_TIMEOUT)
+}
+
+/// [`capped`] with an explicit bound; the process group, kill and reader handling are
+/// [`cmd::run_capture`]'s.
+fn capped_within(
+    wt: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(String, bool), WorkspaceError> {
     let describe = || cmd::redact(&format!("git {}", args.join(" ")));
-    let mut child = cmd::git(wt, args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err.by_ref().take(MAX_STDERR).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut err, &mut std::io::sink());
-        buf
-    });
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let r = out
-            .by_ref()
-            .take(MAX_DIFF_BYTES as u64 + 1)
-            .read_to_end(&mut buf);
-        let _ = tx.send(r.map(|_| buf));
-    });
-    let read = rx.recv_timeout(GIT_TIMEOUT);
-    let mut buf = match read {
-        Ok(r) => r?,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+    let c = match cmd::run_capture(wt, args, timeout, MAX_DIFF_BYTES) {
+        Ok(c) => c,
+        Err(WorkspaceError::TimedOut { .. }) => {
             return Err(WorkspaceError::Git {
                 command: describe(),
                 stderr: "timed out".into(),
-            });
+            })
         }
+        Err(e) => return Err(e),
     };
-    let truncated = buf.len() > MAX_DIFF_BYTES;
-    if truncated {
-        let _ = child.kill();
-        buf.truncate(MAX_DIFF_BYTES);
+    let mut buf = c.stdout;
+    if c.truncated {
         // Drop the partial last line.
         if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
             buf.truncate(i + 1);
         }
-    }
-    let status = loop {
-        match child.try_wait()? {
-            Some(st) => break st,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            None => std::thread::sleep(Duration::from_millis(5)),
-        }
-    };
-    if !truncated && !matches!(status.code(), Some(0 | 1)) {
-        let stderr = err_thread.join().unwrap_or_default();
+    } else if !matches!(c.status.code(), Some(0 | 1)) {
         return Err(WorkspaceError::Git {
             command: describe(),
-            stderr: cmd::redact(&String::from_utf8_lossy(&stderr)),
+            stderr: cmd::redact(&String::from_utf8_lossy(
+                &c.stderr[..c.stderr.len().min(4096)],
+            )),
         });
     }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+    Ok((String::from_utf8_lossy(&buf).into_owned(), c.truncated))
 }
 
 /// Read-only diff of one file: `staged` compares index to `HEAD`, otherwise working tree to
@@ -421,8 +393,13 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    use crate::cmd::isolate;
+    use std::time::Instant;
+
     fn git(d: &Path, args: &[&str]) {
-        let st = Command::new("git")
+        let mut c = Command::new("git");
+        isolate(&mut c);
+        let st = c
             .current_dir(d)
             .args([
                 "-c",
@@ -459,6 +436,89 @@ mod tests {
             .unwrap_or_else(|| panic!("{p} missing in {v:?}"))
     }
 
+    /// Final review M3: neither this helper nor the library's own git calls read the owner's
+    /// global or system config while testing.
+    #[test]
+    fn tests_never_read_the_owners_git_config() {
+        let d = repo();
+        for c in [
+            {
+                let mut c = Command::new("git");
+                isolate(&mut c);
+                c
+            },
+            cmd::git(d.path(), &[]),
+        ] {
+            let mut c = c;
+            let out = c
+                .current_dir(d.path())
+                .args(["config", "--list", "--show-scope"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                assert!(
+                    line.starts_with("local\t"),
+                    "config outside the repo: {line}"
+                );
+            }
+        }
+    }
+
+    /// Final review S16: a git that hangs is killed with its whole process group (hooks,
+    /// aliases, filters it started), and a grandchild holding stdout after git finished does
+    /// not turn a good result into "timed out".
+    #[test]
+    fn capped_kills_the_group_and_survives_held_pipes() {
+        let d = repo();
+        let w = d.path();
+        let marker = w.join("still-running");
+        let alias = format!("alias.hang=!sleep 3; touch {}", marker.display());
+        let start = Instant::now();
+        let r = capped_within(w, &["-c", &alias, "hang"], Duration::from_millis(300));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        match r {
+            Err(WorkspaceError::Git { stderr, .. }) => assert_eq!(stderr, "timed out"),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+
+        let alias = "alias.bg=!(sleep 4) & echo hi";
+        let start = Instant::now();
+        let (text, truncated) =
+            capped_within(w, &["-c", alias, "bg"], Duration::from_secs(1)).unwrap();
+        assert_eq!((text.trim(), truncated), ("hi", false));
+        assert!(
+            start.elapsed() < Duration::from_millis(3500),
+            "{:?}",
+            start.elapsed()
+        );
+
+        std::thread::sleep(Duration::from_millis(3000));
+        assert!(!marker.exists(), "the hung git's children were not killed");
+    }
+
+    /// Output over the cap is cut at a line end and reported truncated; git is stopped.
+    #[test]
+    fn capped_truncates_large_output() {
+        let d = repo();
+        let alias = "alias.big=!yes 0123456789abcdef";
+        let start = Instant::now();
+        let (text, truncated) =
+            capped_within(d.path(), &["-c", alias, "big"], Duration::from_secs(5)).unwrap();
+        assert!(truncated);
+        assert!(text.len() <= MAX_DIFF_BYTES && text.len() > MAX_DIFF_BYTES - 100);
+        assert!(text.ends_with('\n'));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
     #[test]
     fn conflicted_file_shows_its_markers() {
         let d = repo();
@@ -472,7 +532,9 @@ mod tests {
         git(w, &["checkout", "-q", "main"]);
         put(w, "a.txt", "ours\n");
         git(w, &["commit", "-qam", "ours"]);
-        let st = Command::new("git")
+        let mut c = Command::new("git");
+        isolate(&mut c);
+        let st = c
             .current_dir(w)
             .args([
                 "-c",

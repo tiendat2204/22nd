@@ -25,6 +25,50 @@ fn git_env_disables_optional_locks_and_prompts() {
     assert!(has("GIT_PAGER", "cat"));
 }
 
+/// Final review M3: git run by these tests (the helpers and the library alike) never reads
+/// the owner's global or system config: no hooks, signing, templates or fsmonitor from it.
+#[test]
+fn tests_never_read_the_owners_git_config() {
+    let t = tmp();
+    let repo = t.path().join("r");
+    init_repo(&repo);
+    let out = cmd::git(
+        &repo,
+        &["config", "--list", "--show-origin", "--show-scope"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success());
+    let list = String::from_utf8_lossy(&out.stdout);
+    for line in list.lines() {
+        assert!(
+            line.starts_with("local\t"),
+            "config outside the test repo: {line}"
+        );
+    }
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        !home.is_empty() && dirs_home() != Some(home.clone()),
+        "HOME must be a test dir, not the owner's: {home}"
+    );
+}
+
+/// The owner's home as the account database has it (not `$HOME`).
+fn dirs_home() -> Option<String> {
+    // SAFETY: getpwuid returns a pointer into static storage or null; read at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr((*pw).pw_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 #[test]
 fn git_error_redacts_url_credentials() {
     assert_eq!(
