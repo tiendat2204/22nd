@@ -243,6 +243,34 @@ fn handle(
             .scroll(session, lines)
             .err()
             .map(|e| error(None, e)),
+        ClientMsg::Search {
+            req,
+            session,
+            query,
+            case_sensitive,
+        } => {
+            let out = Arc::clone(shared);
+            registry
+                .search_then(
+                    session,
+                    query,
+                    twenty2nd_term::SearchOpts { case_sensitive },
+                    move |matches, history| {
+                        out.send(&DaemonMsg::Matches {
+                            req,
+                            session,
+                            matches,
+                            history,
+                        });
+                    },
+                )
+                .err()
+                .map(|e| error(Some(req), e))
+        }
+        ClientMsg::ScrollTo { session, line } => registry
+            .scroll_to(session, line)
+            .err()
+            .map(|e| error(None, e)),
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
         // Answered from the kill thread once the process tree is gone (or could not be
         // confirmed gone): the app deletes the worktree only after `Killed`.

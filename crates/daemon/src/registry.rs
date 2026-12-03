@@ -440,6 +440,38 @@ impl Registry {
         twenty2nd_agent::proc_start::foreground_detail(e.session.foreground_pgid()?)
     }
 
+    /// Search the session's scrollback and screen on a short-lived thread (chunked, so the PTY
+    /// reader and other sessions keep going), then `done(matches, history)` there. `Err` for an
+    /// unknown session; a panicking search answers with no matches.
+    pub fn search_then(
+        &self,
+        id: SessionId,
+        query: String,
+        opts: twenty2nd_term::SearchOpts,
+        done: impl FnOnce(Vec<twenty2nd_term::Match>, u32) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let entry = self.entry(id)?;
+        std::thread::Builder::new()
+            .name("22nd-search".into())
+            .spawn(move || {
+                let history = entry.session.history_size().min(u32::MAX as usize) as u32;
+                let found = crate::server::survive("search", || entry.session.search(&query, opts))
+                    .unwrap_or_default();
+                // Release the session before the (possibly slow) reply: a takeover waits for it.
+                drop(entry);
+                done(found, history);
+            })
+            .map(drop)
+            .map_err(|e| anyhow!("spawn search thread: {e}"))
+    }
+
+    /// Scroll the viewport so the live-relative `line` is visible.
+    pub fn scroll_to(&self, id: SessionId, line: i32) -> anyhow::Result<()> {
+        self.entry(id)?.session.scroll_to(line);
+        self.broadcast(RegistryEvent::Dirty(id));
+        Ok(())
+    }
+
     pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
         self.entry(id)?.session.scroll(lines);
         self.broadcast(RegistryEvent::Dirty(id));

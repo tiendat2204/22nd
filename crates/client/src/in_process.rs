@@ -1,15 +1,16 @@
 //! `Backend` that owns sessions in the app process (no daemon): terminals close with the app.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
 use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Match, Screen, SearchOpts, Session, Size};
+use twenty2nd_term::{Screen, SearchOpts, Session, Size};
 
-use crate::backend::{Backend, ConnectionState, Wakeup};
+use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -24,6 +25,8 @@ struct Entry {
     probe: Probe,
     /// Status as of the ticker's last poll; a difference wakes the UI.
     last_status: Mutex<AgentStatus>,
+    /// The newest search's ticket and result, until polled.
+    search: Mutex<Option<(u64, SearchResult)>>,
 }
 
 impl Entry {
@@ -65,6 +68,7 @@ struct Shared {
     inner: Mutex<Inner>,
     probe_factory: ProbeFactory,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
+    next_ticket: AtomicU64,
 }
 
 fn fire(wakeup: &Mutex<Option<Wakeup>>) {
@@ -140,6 +144,7 @@ impl InProcessBackend {
                 }),
                 probe_factory: f,
                 wakeup: Arc::new(Mutex::new(None)),
+                next_ticket: AtomicU64::new(1),
             }),
         }
     }
@@ -180,6 +185,7 @@ impl Backend for InProcessBackend {
             size: Mutex::new(size),
             probe,
             last_status: Mutex::new(initial),
+            search: Mutex::new(None),
         });
         let mut inner = self.inner();
         let id = inner.next_id;
@@ -247,14 +253,40 @@ impl Backend for InProcessBackend {
         Ok(())
     }
 
-    fn search(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<Vec<Match>> {
-        self.get(id).map(|e| e.session.search(query, opts))
+    fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
+        let e = self.get(id)?;
+        // Answered at once, on the caller's thread (no daemon to ask).
+        let history = e.session.history_size().min(u32::MAX as usize) as u32;
+        let result = SearchResult {
+            matches: e.session.search(query, opts),
+            history,
+        };
+        let ticket = self.shared.next_ticket.fetch_add(1, Ordering::Relaxed);
+        *lock(&e.search) = Some((ticket, result));
+        Some(ticket)
     }
 
-    fn scroll_to(&self, id: SessionId, line: i32) {
-        if let Some(e) = self.get(id) {
-            e.session.scroll_to(line);
+    fn search_poll(&self, id: SessionId, ticket: u64) -> SearchPoll {
+        let Some(e) = self.get(id) else {
+            return SearchPoll::Lost;
+        };
+        let mut slot = lock(&e.search);
+        match slot.take() {
+            Some((t, result)) if t == ticket => SearchPoll::Ready(result),
+            other => {
+                *slot = other;
+                SearchPoll::Lost
+            }
         }
+    }
+
+    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+        let Some(e) = self.get(id) else {
+            return false;
+        };
+        let before = e.session.screen().display_offset;
+        e.session.scroll_to(line);
+        e.session.screen().display_offset != before
     }
 
     fn screen(&self, id: SessionId) -> Option<Screen> {

@@ -6,7 +6,7 @@ pub mod daemon;
 pub mod in_process;
 pub mod workspace;
 
-pub use backend::{Backend, ConnectionState, Wakeup};
+pub use backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 pub use in_process::InProcessBackend;
 pub use workspace::{
     BranchSource, DeletePreview, MemoryWorkspace, NestedRepo, Repo, RepoKind, Workspace,
