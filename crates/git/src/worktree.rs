@@ -228,15 +228,22 @@ pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
 /// worktree to another branch since the preview, and that branch must not be deleted.
 pub fn delete(repo: &Path, wt: &Path, expect: &DeleteExpect) -> Result<(), WorkspaceError> {
     let canon = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
-    let entry = list(repo)?
-        .into_iter()
+    let all = list(repo)?;
+    let entry = all
+        .iter()
         .find(|w| w.path == canon || w.path == wt)
+        .cloned()
         .ok_or_else(|| WorkspaceError::NotFound(wt.to_owned()))?;
     if entry.is_main {
         return Err(WorkspaceError::MainWorktree(wt.to_owned()));
     }
     if entry.branch != expect.branch || entry.head != expect.head {
         return Err(WorkspaceError::ChangedSinceConfirmed(wt.to_owned()));
+    }
+    // `update-ref -d` below bypasses git's own refusal to delete a branch that another
+    // worktree has checked out, so refuse here, before anything is removed.
+    if let Some(b) = &entry.branch {
+        checked_out_elsewhere(&all, b, &entry.path)?;
     }
     let p = entry.path.to_string_lossy().into_owned();
     match cmd::run(repo, &["worktree", "remove", "--force", "--force", &p]) {
@@ -259,9 +266,28 @@ pub fn delete(repo: &Path, wt: &Path, expect: &DeleteExpect) -> Result<(), Works
     Ok(())
 }
 
+/// `Err(BranchCheckedOutElsewhere)` when a worktree other than `except` has `branch` checked out.
+fn checked_out_elsewhere(
+    all: &[Worktree],
+    branch: &str,
+    except: &Path,
+) -> Result<(), WorkspaceError> {
+    match all
+        .iter()
+        .find(|w| w.path != except && w.branch.as_deref() == Some(branch))
+    {
+        Some(w) => Err(WorkspaceError::BranchCheckedOutElsewhere {
+            branch: branch.to_owned(),
+            worktree: w.path.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Delete local branch `branch` only while it still points at `head` (compare-and-swap via
 /// `update-ref -d`), so a commit that lands after the user confirmed is never lost. A moved
-/// branch is kept and `ChangedSinceConfirmed` returned.
+/// branch is kept and `ChangedSinceConfirmed` returned; a branch any worktree has checked out
+/// is kept and `BranchCheckedOutElsewhere` returned.
 pub fn delete_branch_at(repo: &Path, branch: &str, head: &str) -> Result<(), WorkspaceError> {
     let full = format!("refs/heads/{branch}");
     let current = cmd::run(repo, &["rev-parse", "--verify", "-q", &full])
@@ -270,6 +296,8 @@ pub fn delete_branch_at(repo: &Path, branch: &str, head: &str) -> Result<(), Wor
     if current != head {
         return Err(WorkspaceError::ChangedSinceConfirmed(PathBuf::from(full)));
     }
+    // Re-checked right before the delete: a worktree may have checked the branch out since.
+    checked_out_elsewhere(&list(repo)?, branch, Path::new(""))?;
     match cmd::run(repo, &["update-ref", "-d", &full, head]) {
         Ok(_) => {
             // What `branch -D` also does: drop the branch's config (upstream). Best effort;
