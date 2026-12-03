@@ -755,7 +755,10 @@ impl WorkspaceView {
             // An accepted login closes the Accounts screen so its prompts are visible; a
             // refusal leaves the screen up with the reason.
             match self.login_tab(tool, id) {
-                Ok(()) => self.accounts.login_started(),
+                Ok(()) => {
+                    self.accounts.login_started();
+                    self.changes = None; // the login tab's prompts must be visible
+                }
                 Err(why) => {
                     self.message = Some(why.clone());
                     self.accounts.login_failed(why);
@@ -1410,6 +1413,23 @@ impl WorkspaceView {
     }
 
     fn run(&mut self, command: Command) {
+        // CHANGES hides the panes: a close shortcut only dismisses it (never closes a pane
+        // the user cannot see), and other pane commands reveal the panes they act on.
+        if self.changes.is_some() {
+            match command {
+                Command::CloseTab | Command::ClosePane => {
+                    self.changes = None;
+                    return;
+                }
+                Command::ToggleChanges
+                | Command::NextWorktree
+                | Command::PrevWorktree
+                | Command::AddRepo
+                | Command::NewWorktree
+                | Command::OpenAccounts => {}
+                _ => self.changes = None,
+            }
+        }
         match command {
             Command::NewTab => self.new_tab(),
             Command::CloseTab => self.request_close_tab(None),
@@ -3903,6 +3923,20 @@ mod tests {
         assert!(h.view.changes.is_some());
         h.cmd(egui::Key::C, true);
         assert!(h.view.changes.is_none());
+    }
+
+    #[test]
+    fn close_shortcuts_only_dismiss_changes_never_the_hidden_pane() {
+        let mut h = Harness::new();
+        h.settle();
+        let calls_before = h.backend.calls();
+        let tab = h.tab();
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some());
+        h.cmd(egui::Key::W, false);
+        assert!(h.view.changes.is_none(), "Cmd+W dismisses CHANGES");
+        assert_eq!(h.backend.calls(), calls_before, "no pane was closed");
+        assert_eq!(h.tab().leaves(), tab.leaves());
     }
 
     #[test]

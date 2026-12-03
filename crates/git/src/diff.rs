@@ -355,7 +355,14 @@ pub fn file_diff(wt: &Path, path: &str, staged: bool) -> Result<FileDiff, Worksp
         "-U3",
     ];
     let mut args: Vec<&str> = base.to_vec();
-    if staged {
+    // An unmerged path only has a combined (`diff --cc`) diff, which the hunk parser can't
+    // read: show the working file (with its conflict markers) against HEAD instead.
+    let unmerged = !cmd::run(wt, &["--literal-pathspecs", "ls-files", "-u", "--", path])?
+        .trim()
+        .is_empty();
+    if unmerged {
+        args.push("HEAD");
+    } else if staged {
         args.push("--cached");
     }
     // A staged rename is only recognised when the old path is in the pathspec too.
@@ -446,6 +453,42 @@ mod tests {
         v.iter()
             .find(|f| f.path == p)
             .unwrap_or_else(|| panic!("{p} missing in {v:?}"))
+    }
+
+    #[test]
+    fn conflicted_file_shows_its_markers() {
+        let d = repo();
+        let w = d.path();
+        put(w, "a.txt", "base\n");
+        git(w, &["add", "."]);
+        git(w, &["commit", "-qm", "base"]);
+        git(w, &["checkout", "-qb", "other"]);
+        put(w, "a.txt", "theirs\n");
+        git(w, &["commit", "-qam", "theirs"]);
+        git(w, &["checkout", "-q", "main"]);
+        put(w, "a.txt", "ours\n");
+        git(w, &["commit", "-qam", "ours"]);
+        let st = Command::new("git")
+            .current_dir(w)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "other",
+            ])
+            .status()
+            .unwrap();
+        assert!(!st.success(), "merge must conflict");
+        let diff = file_diff(w, "a.txt", false).unwrap();
+        let text: Vec<&str> = diff
+            .hunks
+            .iter()
+            .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+            .collect();
+        assert!(text.iter().any(|t| t.starts_with("<<<<<<<")), "{text:?}");
     }
 
     #[test]
