@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Key, Layout, Modifiers, Rect, Sense, Ui, UiBuilder,
 };
-use twenty2nd_client::Backend;
+use twenty2nd_client::{Backend, SearchPoll, SearchResult};
 use twenty2nd_proto::SessionId;
 use twenty2nd_term::{Match, Screen, SearchOpts};
 use twenty2nd_ui::fonts;
@@ -26,6 +26,9 @@ use crate::theme::PANEL;
 
 /// Quiet time after a query change or new output before searching again, in seconds.
 pub const DEBOUNCE: f64 = 0.15;
+/// Under continuous output the debounce would never fire: search at least this often, in
+/// seconds.
+pub const MAX_WAIT: f64 = 1.0;
 /// The backend returns at most this many matches; hitting it shows "1000+".
 pub const CAP: usize = 1000;
 
@@ -47,17 +50,32 @@ pub struct Outcome {
     pub scrolled: bool,
 }
 
+/// A search the backend is still answering.
+struct Inflight {
+    ticket: u64,
+    /// The query changed: select the match nearest the live screen and scroll to it.
+    fresh: bool,
+}
+
 pub struct FindBar {
     pub query: String,
     pub case_sensitive: bool,
     matches: Vec<Match>,
     current: Option<usize>,
-    /// Query and case flag the current `matches` answer.
-    searched: (String, bool),
+    /// Scrollback rows when `matches` were found (0 for the visible-only fallback).
+    history: u32,
+    /// Query and case flag last sent to the backend.
+    requested: (String, bool),
+    inflight: Option<Inflight>,
+    /// The backend cannot search the scrollback: `matches` cover the visible screen only.
+    visible_only: bool,
+    /// Hash of the screen last frame (see [`fingerprint`]).
+    seen: (String, bool, Option<u64>),
     /// Hash of the screen the current `matches` were found on.
-    fingerprint: u64,
-    /// Time (egui seconds) a re-search became due, while one is waiting out the debounce.
-    pending_since: Option<f64>,
+    fingerprint: Option<u64>,
+    /// When the pending re-search first / most recently became due (egui seconds).
+    pending_first: Option<f64>,
+    pending_last: f64,
     /// The field should take focus on its next draw.
     want_focus: bool,
     /// The user clicked the terminal: it types into the PTY again while the bar stays open.
@@ -77,9 +95,14 @@ impl FindBar {
             case_sensitive: false,
             matches: Vec::new(),
             current: None,
-            searched: (String::new(), false),
-            fingerprint: 0,
-            pending_since: None,
+            history: 0,
+            requested: (String::new(), false),
+            inflight: None,
+            visible_only: false,
+            seen: (String::new(), false, None),
+            fingerprint: None,
+            pending_first: None,
+            pending_last: 0.0,
             want_focus: true,
             terminal_typing: false,
         }
@@ -110,9 +133,32 @@ impl FindBar {
         self.terminal_typing
     }
 
-    /// "3/41", "0 results", "1000+" (capped) or nothing for an empty query.
+    /// "3/41", "0 results", "1000+" (capped), "…" while the first answer is awaited; nothing
+    /// for an empty query. A trailing `*` marks a visible-screen-only search.
     pub fn counter(&self) -> String {
-        counter_text(&self.searched.0, self.matches.len(), self.current)
+        if self.query.is_empty() {
+            return String::new();
+        }
+        if self.inflight.as_ref().is_some_and(|i| i.fresh) {
+            return "…".to_owned();
+        }
+        let text = counter_text(&self.requested.0, self.matches.len(), self.current);
+        if self.visible_only && !self.matches.is_empty() {
+            format!("{text}*")
+        } else {
+            text
+        }
+    }
+
+    /// The query or case flag differs from what was last searched.
+    fn query_stale(&self) -> bool {
+        self.requested != (self.query.clone(), self.case_sensitive)
+    }
+
+    /// Position of the current match that output does not move.
+    fn anchor(&self) -> Option<i64> {
+        let m = self.matches.get(self.current?)?;
+        Some(i64::from(m.line) + i64::from(self.history))
     }
 
     fn step(&mut self, forward: bool) {
@@ -128,41 +174,97 @@ impl FindBar {
         });
     }
 
+    /// Scroll to the current match; `true` when the viewport was asked to move.
     fn scroll_to_current(&self, backend: &dyn Backend, id: SessionId) -> bool {
-        match self.current.and_then(|c| self.matches.get(c)) {
-            Some(m) => {
-                backend.scroll_to(id, m.line);
-                true
-            }
-            None => false,
-        }
+        self.current
+            .and_then(|c| self.matches.get(c))
+            .is_some_and(|m| backend.scroll_to(id, m.line))
     }
 
-    /// Search now. `fresh` (the query changed) starts at the match nearest the live screen;
-    /// otherwise the match keeps its place counted from the newest.
-    fn research(&mut self, backend: &dyn Backend, id: SessionId, screen: &Screen, fresh: bool) {
+    /// Ask for a search of the current query. `fresh`: the query changed. The answer is
+    /// applied now (visible-only fallback, in-process) or by a later `update`.
+    fn begin_search(&mut self, backend: &dyn Backend, id: SessionId, screen: &Screen, fresh: bool) {
         let opts = SearchOpts {
             case_sensitive: self.case_sensitive,
         };
-        let from_end = self
-            .current
-            .map(|c| self.matches.len().saturating_sub(c + 1));
-        self.matches = if self.query.is_empty() {
-            Vec::new()
-        } else {
-            backend
-                .search(id, &self.query, opts)
-                .unwrap_or_else(|| search_screen(screen, &self.query, opts))
-        };
-        self.searched = (self.query.clone(), self.case_sensitive);
-        self.fingerprint = fingerprint(screen);
-        self.pending_since = None;
+        self.requested = (self.query.clone(), self.case_sensitive);
+        self.pending_first = None;
+        self.inflight = None;
+        if self.query.is_empty() {
+            self.apply(SearchResult::default(), true);
+            self.fingerprint = fingerprint(screen, self.visible_only);
+            return;
+        }
+        match backend.search_start(id, &self.query, opts) {
+            Some(ticket) => {
+                self.visible_only = false;
+                self.fingerprint = fingerprint(screen, false);
+                self.inflight = Some(Inflight { ticket, fresh });
+            }
+            None => {
+                self.visible_only = true;
+                let result = SearchResult {
+                    matches: search_screen(screen, &self.query, opts),
+                    history: 0,
+                };
+                self.fingerprint = fingerprint(screen, true);
+                self.apply(result, fresh);
+            }
+        }
+    }
+
+    /// Take a search result. A fresh one selects the match nearest the live screen; a refresh
+    /// keeps the selection on the same text (its absolute position) however much output moved
+    /// the live-relative lines.
+    fn apply(&mut self, result: SearchResult, fresh: bool) {
+        let anchor = if fresh { None } else { self.anchor() };
+        self.matches = result.matches;
+        self.history = result.history;
         let n = self.matches.len();
-        self.current = match (n, from_end) {
+        self.current = match (n, anchor) {
             (0, _) => None,
-            (_, Some(e)) if !fresh => Some(n - 1 - e.min(n - 1)),
+            (_, Some(a)) => (0..n).min_by_key(|&i| {
+                let abs = i64::from(self.matches[i].line) + i64::from(self.history);
+                (abs - a).abs()
+            }),
             _ => Some(n - 1),
         };
+    }
+
+    /// Collect the backend's answer to the search in flight. Returns whether the viewport
+    /// scrolled (a fresh search scrolls to its first match).
+    fn poll(&mut self, backend: &dyn Backend, id: SessionId) -> bool {
+        let Some(inflight) = &self.inflight else {
+            return false;
+        };
+        let (ticket, fresh) = (inflight.ticket, inflight.fresh);
+        let result = match backend.search_poll(id, ticket) {
+            SearchPoll::Pending => return false,
+            SearchPoll::Ready(r) => r,
+            // Replaced or lost: no matches rather than waiting forever (the next change of
+            // the query or screen asks again).
+            SearchPoll::Lost => SearchResult::default(),
+        };
+        self.inflight = None;
+        self.apply(result, fresh);
+        fresh && self.scroll_to_current(backend, id)
+    }
+
+    /// Next/previous match. While the typed query has not been searched yet this starts that
+    /// search (which then selects its first match) instead.
+    fn navigate(
+        &mut self,
+        forward: bool,
+        backend: &dyn Backend,
+        id: SessionId,
+        screen: &Screen,
+    ) -> bool {
+        if self.query_stale() {
+            self.begin_search(backend, id, screen, true);
+            return self.poll(backend, id);
+        }
+        self.step(forward);
+        self.scroll_to_current(backend, id)
     }
 
     /// Keys, debounce and search for this frame; runs before the terminal handles input.
@@ -204,32 +306,40 @@ impl FindBar {
             return out;
         }
 
-        let fp = fingerprint(screen);
-        let stale = self.searched != (self.query.clone(), self.case_sensitive);
-        if (stale || fp != self.fingerprint) && self.pending_since.is_none() {
-            self.pending_since = Some(now);
+        out.scrolled |= self.poll(backend, id);
+        if let Some(forward) = nav {
+            out.scrolled |= self.navigate(forward, backend, id, screen);
         }
-        let due = self.pending_since.is_some_and(|t| now - t >= DEBOUNCE);
-        let mut fresh = false;
-        if due || (nav.is_some() && self.pending_since.is_some()) {
-            self.research(backend, id, screen, stale);
-            fresh = stale;
-            out.scrolled |= stale && self.scroll_to_current(backend, id);
-        } else if let Some(t) = self.pending_since {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(
-                    (DEBOUNCE - (now - t)).max(0.0),
-                ));
+
+        // Real debounce: every change (typing, output) restarts the quiet period, but a search
+        // never waits longer than MAX_WAIT since the first unsearched change.
+        let fp = fingerprint(screen, self.visible_only).or(self.fingerprint);
+        let sig = (self.query.clone(), self.case_sensitive, fp);
+        if sig != self.seen {
+            self.seen = sig;
+            self.pending_last = now;
+            self.pending_first.get_or_insert(now);
         }
-        // A search just started on the match nearest the live screen: show that one.
-        if let Some(forward) = nav.filter(|_| !fresh) {
-            self.step(forward);
-            out.scrolled |= self.scroll_to_current(backend, id);
+        let dirty = self.query_stale() || fp != self.fingerprint;
+        if dirty {
+            let first = *self.pending_first.get_or_insert(now);
+            if now - self.pending_last >= DEBOUNCE || now - first >= MAX_WAIT {
+                let fresh = self.query_stale();
+                self.begin_search(backend, id, screen, fresh);
+                out.scrolled |= self.poll(backend, id);
+            } else {
+                let wait = (DEBOUNCE - (now - self.pending_last)).min(MAX_WAIT - (now - first));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0)));
+            }
+        } else {
+            self.pending_first = None;
         }
         if out.scrolled {
             // The scrolled screen is what the matches were found on.
             if let Some(s) = backend.screen(id) {
-                self.fingerprint = fingerprint(&s);
+                self.fingerprint = fingerprint(&s, self.visible_only);
+                self.seen.2 = self.fingerprint;
             }
         }
         out
@@ -313,7 +423,7 @@ impl FindBar {
 
         let counter = self.counter();
         let (rect, _) = row.allocate_exact_size(vec2(COUNTER_W, CELL_H), Sense::hover());
-        let color = if self.matches.is_empty() && !self.searched.0.is_empty() {
+        let color = if self.matches.is_empty() && !self.requested.0.is_empty() {
             COLOR_FAINT
         } else {
             COLOR_DIM
@@ -337,15 +447,7 @@ impl FindBar {
         let next = icon(&mut row, Icon::ArrowDown, "next match");
         out.close = icon(&mut row, Icon::X, "close find");
         if prev || next {
-            let fresh = self.pending_since.is_some() && {
-                let stale = self.searched != (self.query.clone(), self.case_sensitive);
-                self.research(backend, id, screen, stale);
-                stale
-            };
-            if !fresh {
-                self.step(next);
-            }
-            out.scrolled = self.scroll_to_current(backend, id);
+            out.scrolled = self.navigate(next, backend, id, screen);
         }
         if repaint || out.scrolled {
             // The next frame schedules the debounced search / draws the scrolled screen.
@@ -368,16 +470,26 @@ pub fn counter_text(query: &str, n: usize, current: Option<usize>) -> String {
     }
 }
 
-fn fingerprint(screen: &Screen) -> u64 {
+/// Hash of what shows on `screen`, to notice output while the bar is open. A full-buffer
+/// search keeps its lines valid while the user scrolls, so scrolling must not look like
+/// output: the offset is not hashed, and a scrolled-back view reports `None` (unchanged until
+/// it is back at the live screen). The visible-only fallback searches what is shown, so there
+/// the offset counts.
+fn fingerprint(screen: &Screen, visible_only: bool) -> Option<u64> {
+    if !visible_only && screen.display_offset > 0 {
+        return None;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    screen.display_offset.hash(&mut h);
+    if visible_only {
+        screen.display_offset.hash(&mut h);
+    }
     screen.size.cols.hash(&mut h);
     screen.size.rows.hash(&mut h);
     for c in &screen.cells {
         c.ch.hash(&mut h);
         c.zerowidth.hash(&mut h);
     }
-    h.finish()
+    Some(h.finish())
 }
 
 /// A run of highlighted cells on one viewport row.
@@ -528,11 +640,12 @@ mod raster;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use eframe::egui::{Event, ImeEvent, Shape};
-    use twenty2nd_client::{ConnectionState, Wakeup};
+    use std::sync::Mutex;
+    use twenty2nd_client::{ConnectionState, SearchPoll, SearchResult, Wakeup};
     use twenty2nd_proto::{SessionDetail, SessionInfo, SpawnSpec};
     use twenty2nd_term::Size;
 
@@ -542,13 +655,20 @@ mod tests {
 
     const SESSION: SessionId = 7;
 
-    /// The fake plus a counted `search` (the scrollback, when `scrollback` is set) and a log
-    /// of `scroll_to`.
+    /// The fake plus an async `search_start`/`search_poll` (canned `scrollback` matches, or
+    /// the visible screen's), counted, and a log of `scroll_to`. `plain` makes it a backend
+    /// that cannot search the scrollback.
     struct Probe {
         inner: Arc<FakeBackend>,
         searches: AtomicUsize,
-        scrollback: Option<Vec<Match>>,
-        scrolled_to: std::sync::Mutex<Vec<i32>>,
+        scrollback: Mutex<Option<Vec<Match>>>,
+        history: AtomicU32,
+        plain: bool,
+        /// While set, `search_poll` stays pending.
+        hold: AtomicBool,
+        ticket: AtomicU64,
+        ready: Mutex<Option<(u64, SearchResult)>>,
+        scrolled_to: Mutex<Vec<i32>>,
     }
 
     impl twenty2nd_client::Backend for Probe {
@@ -576,12 +696,35 @@ mod tests {
         fn kill(&self, id: SessionId) -> anyhow::Result<()> {
             self.inner.kill(id)
         }
-        fn search(&self, _: SessionId, _: &str, _: SearchOpts) -> Option<Vec<Match>> {
+        fn search_start(&self, id: SessionId, q: &str, opts: SearchOpts) -> Option<u64> {
+            if self.plain {
+                return None;
+            }
             self.searches.fetch_add(1, Ordering::SeqCst);
-            self.scrollback.clone()
+            let matches = lock(&self.scrollback)
+                .clone()
+                .unwrap_or_else(|| search_screen(&self.inner.screen(id).unwrap(), q, opts));
+            let ticket = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
+            let history = self.history.load(Ordering::SeqCst);
+            *lock(&self.ready) = Some((ticket, SearchResult { matches, history }));
+            Some(ticket)
         }
-        fn scroll_to(&self, _: SessionId, line: i32) {
+        fn search_poll(&self, _: SessionId, ticket: u64) -> SearchPoll {
+            if self.hold.load(Ordering::SeqCst) {
+                return SearchPoll::Pending;
+            }
+            let mut ready = lock(&self.ready);
+            match ready.take() {
+                Some((t, r)) if t == ticket => SearchPoll::Ready(r),
+                other => {
+                    *ready = other;
+                    SearchPoll::Lost
+                }
+            }
+        }
+        fn scroll_to(&self, _: SessionId, line: i32) -> bool {
             lock(&self.scrolled_to).push(line);
+            true
         }
         fn screen(&self, id: SessionId) -> Option<Screen> {
             self.inner.screen(id)
@@ -617,12 +760,21 @@ mod tests {
     }
 
     fn rig(rows: &[&str], scrollback: Option<Vec<Match>>) -> Rig {
+        rig_with(rows, scrollback, false)
+    }
+
+    fn rig_with(rows: &[&str], scrollback: Option<Vec<Match>>, plain: bool) -> Rig {
         let inner = Arc::new(FakeBackend::default());
         put(&inner, rows);
         let probe = Arc::new(Probe {
             inner,
             searches: AtomicUsize::new(0),
-            scrollback,
+            scrollback: Mutex::new(scrollback),
+            history: AtomicU32::new(0),
+            plain,
+            hold: AtomicBool::new(false),
+            ticket: AtomicU64::new(0),
+            ready: Mutex::new(None),
             scrolled_to: Default::default(),
         });
         let view = TerminalView::new(probe.clone(), SESSION);
@@ -850,7 +1002,11 @@ mod tests {
         assert_eq!(r.counter(), "1/1");
         put(&r.probe.inner, &["bar bar", "bar"]);
         r.wait(0.4);
-        assert_eq!(r.counter(), "3/3");
+        assert_eq!(
+            r.counter(),
+            "1/3",
+            "3 matches now; the selection keeps its match"
+        );
     }
 
     #[test]
@@ -977,6 +1133,137 @@ mod tests {
     }
 
     use super::raster;
+
+    fn hit(line: i32) -> Match {
+        Match {
+            line,
+            col_start: 0,
+            col_end: 3,
+            end_line: line,
+        }
+    }
+
+    #[test]
+    fn counter_shows_an_ellipsis_until_the_reply_arrives() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        r.probe.hold.store(true, Ordering::SeqCst);
+        r.type_query("foo");
+        assert_eq!(r.counter(), "…");
+        r.probe.hold.store(false, Ordering::SeqCst);
+        r.wait(0.1);
+        assert_eq!(r.counter(), "3/3");
+    }
+
+    #[test]
+    fn a_visible_only_backend_is_marked() {
+        let mut r = rig_with(GRID, None, true);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.counter(), "3/3*");
+    }
+
+    #[test]
+    fn continuous_output_searches_at_most_once_per_max_wait() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        r.type_query("foo");
+        let before = r.probe.searches.load(Ordering::SeqCst);
+        let start = r.time;
+        let mut n = 0;
+        while r.time - start < 2.5 {
+            n += 1;
+            let row = format!("foo {n}");
+            put(&r.probe.inner, &[row.as_str()]);
+            r.frame(vec![]);
+        }
+        let during = r.probe.searches.load(Ordering::SeqCst) - before;
+        assert!(
+            (1..=3).contains(&during),
+            "{during} searches in 2.5 s of output"
+        );
+    }
+
+    #[test]
+    fn scrolling_does_not_search_again() {
+        let mut r = rig(GRID, None);
+        r.cmd_f();
+        r.type_query("foo");
+        let before = r.probe.searches.load(Ordering::SeqCst);
+        let mut s = r.probe.inner.screen(SESSION).unwrap();
+        s.display_offset = 5;
+        s.cells[0].ch = 'z';
+        lock(&r.probe.inner.screens).insert(SESSION, s);
+        r.wait(0.5);
+        assert_eq!(r.probe.searches.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn the_current_match_stays_on_its_text_as_output_scrolls_it() {
+        let mut r = rig(GRID, Some(vec![hit(-40), hit(-10), hit(2)]));
+        r.probe.history.store(100, Ordering::SeqCst);
+        r.cmd_f();
+        r.type_query("foo");
+        r.press(egui::Key::Enter, Modifiers::SHIFT);
+        assert_eq!(r.counter(), "2/3");
+        // Five lines of output: the same texts, five lines higher, history five rows longer.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-45), hit(-15), hit(-3)]);
+        r.probe.history.store(105, Ordering::SeqCst);
+        put(&r.probe.inner, &["foo", "new output"]);
+        r.wait(0.4);
+        assert_eq!(r.counter(), "2/3", "selection followed its text");
+        // The first match fell off the scrollback limit: the selection keeps its text.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-16), hit(-4)]);
+        put(&r.probe.inner, &["foo", "more output"]);
+        r.wait(0.4);
+        assert_eq!(r.counter(), "1/2");
+    }
+
+    #[test]
+    fn scroll_reports_whether_it_moved() {
+        struct Still;
+        impl twenty2nd_client::Backend for Still {
+            fn spawn(&self, _: SpawnSpec, _: Size) -> anyhow::Result<SessionId> {
+                unreachable!()
+            }
+            fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+                unreachable!()
+            }
+            fn attach(&self, _: SessionId) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn detach(&self, _: SessionId) {}
+            fn write(&self, _: SessionId, _: &[u8]) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn resize(&self, _: SessionId, _: Size) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn scroll(&self, _: SessionId, _: i32) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn kill(&self, _: SessionId) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn screen(&self, _: SessionId) -> Option<Screen> {
+                None
+            }
+            fn info(&self, _: SessionId) -> Option<SessionInfo> {
+                None
+            }
+            fn connection(&self) -> ConnectionState {
+                ConnectionState::Connected
+            }
+            fn set_wakeup(&self, _: Wakeup) {}
+        }
+        let mut bar = FindBar::new();
+        bar.matches = vec![hit(-3)];
+        bar.current = Some(0);
+        assert!(
+            !bar.scroll_to_current(&Still, SESSION),
+            "default backend cannot scroll"
+        );
+    }
 
     /// Writes `find-*.png` into `$FIND_SCREENSHOT_DIR` (skipped when unset).
     #[test]

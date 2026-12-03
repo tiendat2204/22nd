@@ -354,7 +354,7 @@ fn welcome_reports_protocol_and_build() {
             build,
             pid,
         } => {
-            assert_eq!(protocol, 4);
+            assert_eq!(protocol, 5);
             assert!(!build.is_empty());
             assert_eq!(pid, d.pid());
         }
@@ -436,7 +436,7 @@ fn protocol_mismatch_is_rejected() {
         DaemonMsg::Error { req, message } => {
             assert_eq!(req, None);
             assert!(message.contains("protocol mismatch"), "{message}");
-            assert!(message.contains("daemon 4, client 999"), "{message}");
+            assert!(message.contains("daemon 5, client 999"), "{message}");
         }
         other => panic!("expected Error, got {other:?}"),
     }
