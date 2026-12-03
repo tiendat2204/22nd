@@ -18,7 +18,7 @@ use twenty2nd_term::Size;
 use crate::accounts_panel::{self, AccountsPanel};
 use crate::dialogs;
 use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
-use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
 use crate::shortcuts::{command_for, Command};
@@ -96,6 +96,14 @@ const TYPE_WAIT: Duration = Duration::from_secs(3);
 /// The shell has printed something (the screen is not blank any more).
 fn has_output(screen: &twenty2nd_term::Screen) -> bool {
     screen.cells.iter().any(|c| c.ch != ' ')
+}
+
+/// A session being killed off the UI thread (a daemon kill waits for its acknowledgement);
+/// its pane stays until the kill is confirmed.
+struct Closing {
+    id: SessionId,
+    epoch: Option<u64>,
+    job: JobHandle<anyhow::Result<()>>,
 }
 
 /// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
@@ -346,6 +354,10 @@ pub struct WorkspaceView {
     next_placeholder: SessionId,
     /// Login commands waiting for their shell's prompt.
     typing: Vec<PendingTyping>,
+    /// Kills run here, one after another, so a slow or refused kill never stalls a frame,
+    /// a spawn or the sessions poll.
+    kill_jobs: Jobs,
+    closing: Vec<Closing>,
     type_wait: Duration,
     /// Claude/Codex accounts: the shell env every spawn gets, and the picker.
     accounts: AccountsPanel,
@@ -402,6 +414,8 @@ impl WorkspaceView {
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
             typing: Vec::new(),
+            kill_jobs: Jobs::new(ctx.clone()),
+            closing: Vec::new(),
             type_wait: TYPE_WAIT,
             accounts: AccountsPanel::disabled(),
         };
@@ -468,6 +482,8 @@ impl WorkspaceView {
         // exists in the new one as an orphan tab.
         self.pending_spawns.clear();
         self.typing.clear();
+        // Kills under the old epoch: whatever they report is about another lineage.
+        self.closing.clear();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
         self.mark_changed();
@@ -502,6 +518,7 @@ impl WorkspaceView {
         let ctx = ui.ctx().clone();
         self.check_epoch(&ctx);
         self.poll_spawns();
+        self.poll_closing();
         self.poll_typing(&ctx);
         self.poll_jobs();
         self.poll_accounts();
@@ -865,14 +882,12 @@ impl WorkspaceView {
                                 deadline: Instant::now() + self.type_wait,
                             });
                         }
-                    } else if let Err(e) = self.scoped.kill(id) {
-                        self.message = Some(format!("could not stop session {id}: {e:#}"));
+                    } else {
+                        self.stop_session(id);
                     }
                 }
                 // The pane was closed meanwhile: the shell is not wanted.
-                Ok(Spawned { id, .. }) if cancelled && !stale => {
-                    let _ = self.scoped.kill(id);
-                }
+                Ok(Spawned { id, .. }) if cancelled && !stale => self.stop_session(id),
                 // Another epoch now: the id may not be ours; the poll adopts it if it is.
                 Ok(_) => self.forget_pane(placeholder),
                 Err(e) => {
@@ -974,8 +989,10 @@ impl WorkspaceView {
         self.mark_changed();
     }
 
-    /// Callers check `epoch_pending` first: with the epoch unknown an id may name another
-    /// daemon's session. Kill is send-only on the daemon client.
+    /// Close the pane showing `id` and stop its session. Callers check `epoch_pending` first:
+    /// with the epoch unknown an id may name another daemon's session. A shell still starting
+    /// is cancelled and its pane goes at once; a running session is killed off the UI thread
+    /// and its pane goes only once the kill is confirmed (`poll_closing`).
     fn kill(&mut self, id: SessionId) {
         if is_provisional(id) {
             for p in self
@@ -985,14 +1002,68 @@ impl WorkspaceView {
             {
                 p.cancelled = true;
             }
-        } else if let Err(e) = self.scoped.kill(id) {
-            self.message = Some(format!("could not stop session {id}: {e:#}"));
+            self.forget_pane(id);
+            self.sessions_gen += 1;
+        } else {
+            self.stop_session(id);
         }
+    }
+
+    /// Kill `id` on `kill_jobs` (once, however often it is asked).
+    fn stop_session(&mut self, id: SessionId) {
+        if self.closing.iter().any(|c| c.id == id) {
+            return;
+        }
+        let backend = Arc::clone(&self.scoped);
+        let job = self.kill_jobs.spawn(move || backend.kill(id));
+        self.closing.push(Closing {
+            id,
+            epoch: self.epoch,
+            job,
+        });
         self.sessions_gen += 1;
         self.typing.retain(|t| t.id != id);
-        self.attached.remove(&id);
-        self.views.remove(&id);
-        self.infos.remove(&id);
+    }
+
+    /// Finish kills: a confirmed one drops the session's pane; a refused or unanswered one
+    /// keeps it (the program may still be running) and says so.
+    fn poll_closing(&mut self) {
+        let mut done = Vec::new();
+        self.closing.retain_mut(|c| match c.job.poll() {
+            JobPoll::Pending => true,
+            JobPoll::Ready(r) => {
+                done.push((c.id, c.epoch, r));
+                false
+            }
+            JobPoll::Gone => {
+                done.push((
+                    c.id,
+                    c.epoch,
+                    Err(anyhow::anyhow!("the kill did not finish")),
+                ));
+                false
+            }
+        });
+        for (id, epoch, result) in done {
+            if epoch != self.epoch {
+                continue;
+            }
+            self.sessions_gen += 1;
+            self.infos_at = None;
+            match result {
+                Ok(()) => {
+                    self.forget_pane(id);
+                    self.attached.remove(&id);
+                    self.views.remove(&id);
+                    self.infos.remove(&id);
+                }
+                Err(e) => {
+                    self.message = Some(format!(
+                        "could not stop session {id}; it may still be running: {e:#}"
+                    ));
+                }
+            }
+        }
     }
 
     fn agents_in(&self, sessions: impl Iterator<Item = SessionId>) -> usize {
@@ -1063,16 +1134,10 @@ impl WorkspaceView {
         let Some(tab) = wt.tabs.get_mut(active) else {
             return;
         };
-        let focused = tab.focused;
-        let Some(closed) = tab.close(focused) else {
+        let Some(session) = tab.focused_session() else {
             return;
         };
-        if closed.tab_now_empty {
-            wt.tabs.remove(active);
-            wt.active = wt.active.min(wt.tabs.len().saturating_sub(1));
-        }
-        self.kill(closed.session);
-        self.mark_changed();
+        self.kill(session);
     }
 
     fn close_tab(&mut self, index: Option<usize>) {
@@ -1086,17 +1151,13 @@ impl WorkspaceView {
             return;
         };
         let i = index.unwrap_or(wt.active);
-        if i >= wt.tabs.len() {
+        let Some(tab) = wt.tabs.get(i) else {
             return;
-        }
-        let tab = wt.tabs.remove(i);
-        if wt.active > i || wt.active >= wt.tabs.len() {
-            wt.active = wt.active.saturating_sub(1);
-        }
+        };
+        // Each pane goes once its session is stopped; the tab goes with its last pane.
         for (_, id) in tab.leaves() {
             self.kill(id);
         }
-        self.mark_changed();
     }
 
     fn step_tab(&mut self, by: isize) {
@@ -2853,6 +2914,50 @@ mod tests {
         }
         assert!(h.view.dialog.is_none(), "delete did not finish");
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn slow_kill_never_blocks_a_frame_and_the_pane_goes_once_killed() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::D, false);
+        h.settle();
+        assert_eq!(h.tab().leaves().len(), 2);
+        let focused = h.tab().focused_session().unwrap();
+        *lock(&h.backend.delay) = Duration::from_secs(1);
+        prompt(|| h.cmd(egui::Key::W, false));
+        prompt(|| h.frame(vec![]));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while h.tab().leaves().len() == 2 && Instant::now() < deadline {
+            prompt(|| h.frame(vec![]));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.tab().leaves().len(), 1);
+        assert!(h.backend.calls().contains(&Call::Kill(focused)));
+    }
+
+    #[test]
+    fn refused_kill_keeps_the_pane_and_says_so() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::D, false);
+        h.settle();
+        let focused = h.tab().focused_session().unwrap();
+        *lock(&h.backend.fail_kill) = true;
+        h.cmd(egui::Key::W, false);
+        h.until(|v| v.message.is_some());
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        assert!(h.backend.calls().contains(&Call::Kill(focused)));
+        assert_eq!(
+            h.tab().leaves().len(),
+            2,
+            "pane of a live session was dropped"
+        );
+        assert!(h
+            .view
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("may still be running")));
     }
 
     #[test]
