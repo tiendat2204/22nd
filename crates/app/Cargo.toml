@@ -17,6 +17,8 @@ twenty2nd-agent = { path = "../agent" }
 twenty2nd-ui = { path = "../ui" }
 twenty2nd-accounts = { path = "../accounts" }
 eframe = "0.38"
+# Only for `EventLoopBuilderExtMacOS::with_default_menu` (same winit eframe uses).
+winit = { version = "0.30", default-features = false }
 anyhow = "1"
 unicode-normalization = "0.1"
 serde = { version = "1.0", features = ["derive"] }

@@ -109,13 +109,20 @@ fn main() -> eframe::Result {
     }
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
+    if !startup.keeps_default_menu() {
+        // Terminals may live in this process: the menu's Quit would exit without asking.
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        }));
+    }
     eframe::run_native(
         "22nd",
         options,

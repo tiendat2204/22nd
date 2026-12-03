@@ -3573,6 +3573,7 @@ dependencies = [
  "twenty2nd-term",
  "twenty2nd-ui",
  "unicode-normalization",
+ "winit",
 ]
 
 [[package]]

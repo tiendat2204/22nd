@@ -101,6 +101,18 @@ pub enum Startup {
     },
 }
 
+impl Startup {
+    /// Whether winit's default macOS menu may stay. Its "Quit" item (and its Cmd+Q key
+    /// equivalent, which the menu takes before the window sees the key) calls
+    /// `-[NSApp terminate:]`, which exits without `close_requested`, so it would bypass the
+    /// quit confirmation of in-process terminals. Kept only when the daemon is wired: then
+    /// quitting loses nothing. Without it, Cmd+Q reaches the app as a key and goes through
+    /// `ViewportCommand::Close`, which the confirmation can cancel.
+    pub fn keeps_default_menu(&self) -> bool {
+        matches!(self, Startup::Ready(w) if !w.in_process)
+    }
+}
+
 /// Default: the daemon (launched on demand) and the git workspace. `--in-process` keeps
 /// terminals in the app. If the daemon cannot be used, `Failed`: the app shows the error and
 /// lets the owner retry or (only when no daemon runs) choose to run without one. Blocks for
@@ -432,7 +444,10 @@ mod tests {
         let (dir, paths) = temp_paths();
         // No daemon runs and the binary to launch does not exist.
         let exe = Ok(dir.path().join("no-such-daemon"));
-        match make_with(&Args::default(), &paths, exe) {
+        let startup = make_with(&Args::default(), &paths, exe);
+        // The gate may still lead to in-process terminals.
+        assert!(!startup.keeps_default_menu());
+        match startup {
             Startup::Failed { failure, .. } => {
                 assert_eq!(failure.kind, FailureKind::Unreachable);
                 assert!(!failure.message.is_empty());
@@ -470,7 +485,12 @@ mod tests {
     fn in_process_is_explicit_and_marked() {
         let (_dir, paths) = temp_paths();
         let args = Args { in_process: true };
-        match make_with(&args, &paths, Err(std::io::ErrorKind::NotFound.into())) {
+        let startup = make_with(&args, &paths, Err(std::io::ErrorKind::NotFound.into()));
+        assert!(
+            !startup.keeps_default_menu(),
+            "menu Quit would skip the confirmation"
+        );
+        match startup {
             Startup::Ready(w) => {
                 assert!(w.in_process);
                 assert_eq!(w.banner.as_deref(), Some(IN_PROCESS_BANNER));
