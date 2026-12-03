@@ -432,8 +432,8 @@ pub fn show(
     };
     // Close Group and the splits stay reachable on a narrow bar: icon plates without their
     // hints, then one `…` menu.
-    let (mode, tools_w) = tools_mode(rect.width(), new_w, tools.len(), hints_w)
-        .map_or((ToolsMode::Full, 0.0), |(m, w)| (m, w));
+    let (mode, tools_w) =
+        tools_mode(rect.width(), new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0));
     let plan = Plan::new(rect, &natural, tools_w, opts);
 
     // Scroll state: the offset, and what was active when it last followed the active tab.
