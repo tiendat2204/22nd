@@ -9,7 +9,7 @@
 use egui::epaint::{ClippedShape, ColorMode, CornerRadius, Shape};
 use egui::{Color32, Pos2, Rect, Stroke};
 
-use crate::tokens::COLOR_RULE;
+use crate::tokens::{COLOR_BUSY_STRIPE, COLOR_HATCH, COLOR_RULE};
 
 /// A shape the portfolio design language forbids.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,11 +72,19 @@ fn visit(shape: &Shape, found: &mut Vec<Violation>, segments: &mut Vec<[Pos2; 2]
                 }
             }
         }
-        Shape::LineSegment { points, stroke } if stroke.width > 0.0 && points[0] != points[1] => {
+        Shape::LineSegment { points, stroke }
+            if stroke.width > 0.0 && points[0] != points[1] && !is_pattern(stroke.color) =>
+        {
             segments.push(*points);
         }
         _ => {}
     }
+}
+
+/// Hatch and busy-stripe diagonals are area fills: hatched plates side by side line up into
+/// equal pieces on one diagonal, which is not a dashed frame.
+fn is_pattern(color: Color32) -> bool {
+    color == COLOR_HATCH || color == COLOR_BUSY_STRIPE
 }
 
 /// No frame, or the rule hairline: `COLOR_RULE`, at most 1.5 points (one hair up to 1.5x).
@@ -322,6 +330,29 @@ mod tests {
             Shape::line_segment([pos2(x, 0.5), pos2(x + 10.0, 0.5)], Stroke::new(1.0, FG))
         });
         assert!(audit(&clipped(contiguous)).is_empty());
+    }
+
+    #[test]
+    fn hatched_plates_in_a_row_are_not_dashes() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for i in 0..8 {
+                let x = i as f32 * 40.0;
+                let rect = Rect::from_min_max(pos2(x, 0.0), pos2(x + 30.0, 26.0));
+                crate::paint::hatch(ui.painter(), rect);
+                crate::paint::stripes(ui.painter(), rect, 10.0, 2.0, COLOR_BUSY_STRIPE);
+            }
+        });
+        out.textures_delta.clear();
+        assert_portfolio_shapes(&out.shapes);
+        // The same pieces in any other colour are still a dashed line.
+        let dashes = Shape::dashed_line(
+            &[pos2(0.0, 200.0), pos2(200.0, 0.0)],
+            Stroke::new(1.0, FG),
+            6.0,
+            4.0,
+        );
+        assert_eq!(audit(&clipped(dashes)), vec![Violation::Dashed]);
     }
 
     #[test]

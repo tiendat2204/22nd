@@ -10,6 +10,7 @@ pub mod audit;
 pub mod fonts;
 pub mod icons;
 pub mod paint;
+pub mod plate;
 pub mod style;
 pub mod tokens_schema;
 pub mod widgets;

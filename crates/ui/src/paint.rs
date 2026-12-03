@@ -100,6 +100,55 @@ pub fn plus_mark(painter: &Painter, center: Pos2, color: Color32) {
     }
 }
 
+/// An `arm`-long `+` mark at `center`, both strokes snapped to whole pixels.
+pub fn plus_mark_sized(painter: &Painter, center: Pos2, arm: f32, color: Color32) {
+    let ppp = ppp(painter);
+    let center = pos2(snap(center.x, ppp), snap(center.y, ppp));
+    let stroke = Stroke::new(hair_width(ppp), color);
+    for points in mark_segments(center, arm) {
+        painter.line_segment(points, stroke);
+    }
+}
+
+/// Centres of four marks `out` points diagonally outside each corner of `rect`
+/// (top-left, top-right, bottom-left, bottom-right).
+pub fn outside_mark_centers(rect: Rect, out: f32) -> [Pos2; 4] {
+    [
+        pos2(rect.min.x - out, rect.min.y - out),
+        pos2(rect.max.x + out, rect.min.y - out),
+        pos2(rect.min.x - out, rect.max.y + out),
+        pos2(rect.max.x + out, rect.max.y + out),
+    ]
+}
+
+/// The plates' focus: `arm`-long `+` crosses `out` points outside each corner of `rect`, never
+/// touching it (no outline ring).
+pub fn corner_marks_outside(painter: &Painter, rect: Rect, arm: f32, out: f32, color: Color32) {
+    for center in outside_mark_centers(rect, out) {
+        plus_mark_sized(painter, center, arm, color);
+    }
+}
+
+/// Rising diagonal stripes `width` points wide every `pitch` (in `x + y`) in `color`, clipped to
+/// `rect` (the busy plate's dark stripes).
+pub fn stripes(painter: &Painter, rect: Rect, pitch: f32, width: f32, color: Color32) {
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(width, color);
+    clipped.extend(
+        hatch_segments(rect, pitch)
+            .into_iter()
+            .map(|points| Shape::LineSegment { points, stroke }),
+    );
+}
+
+/// [`hatch`] clipped to `rect`, so the hairlines' half pixels stay inside it.
+pub fn hatch_clipped(painter: &Painter, rect: Rect) {
+    hatch(
+        &painter.with_clip_rect(rect.intersect(painter.clip_rect())),
+        rect,
+    );
+}
+
 /// `+` marks on the four corners of `rect` (keyboard focus, sidebar joints).
 pub fn corner_marks(painter: &Painter, rect: Rect, color: Color32) {
     for corner in [
@@ -197,6 +246,20 @@ mod tests {
                 [pos2(304.0, 30.5), pos2(304.0, 41.5)],
             ]
         );
+    }
+
+    #[test]
+    fn outside_marks_clear_the_rect() {
+        let rect = Rect::from_min_max(pos2(10.0, 20.0), pos2(110.0, 46.0));
+        let [tl, tr, bl, br] = outside_mark_centers(rect, 3.5);
+        assert_eq!(tl, pos2(6.5, 16.5));
+        assert_eq!(tr, pos2(113.5, 16.5));
+        assert_eq!(bl, pos2(6.5, 49.5));
+        assert_eq!(br, pos2(113.5, 49.5));
+        // A 7 px cross 3.5 px out ends exactly on the corner's row and column.
+        for [a, b] in mark_segments(tl, 7.0) {
+            assert!(a.x <= rect.min.x && b.x <= rect.min.x && a.y <= rect.min.y);
+        }
     }
 
     #[test]

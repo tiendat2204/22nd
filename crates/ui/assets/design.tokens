@@ -78,7 +78,7 @@ plate.sm_icon = 12                # .btn.sm .ic font-size
 plate.sm_label_size = 10.5        # .btn.sm font-size
 plate.sm_icon_only = 22           # .v-icon.sm width
 plate.mark_arm = 7                # .cm focus cross 7 px
-plate.mark_out = 4                # .cm cross centre 4 px outside each corner
+plate.mark_out = 3.5              # .cm 7 px cross box just outside each corner: centre 3.5 px out, lines 4 px out
 plate.stripe_width = 2            # .btn.busy stripe 2px
 plate.stripe_pitch = 10           # .btn.busy 7 px along 135deg = 9.9 in x + y; 10 keeps the hatch grid
 badge.height = 18                 # .tag height
