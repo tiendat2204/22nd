@@ -18,6 +18,8 @@ pub enum Command {
     PrevWorktree,
     AddRepo,
     NewWorktree,
+    /// Open the Accounts screen (macOS settings shortcut).
+    OpenAccounts,
 }
 
 /// The app command bound to `key` with modifiers `m`, if any.
@@ -58,6 +60,7 @@ pub fn command_for(key: Key, m: Modifiers) -> Option<Command> {
         (Key::OpenBracket | Key::OpenCurlyBracket, true) => Command::PrevTab,
         (Key::O, false) => Command::AddRepo,
         (Key::N, false) => Command::NewWorktree,
+        (Key::Comma, false) => Command::OpenAccounts,
         (k, false) => Command::SelectTab(digit(k)?),
         _ => return None,
     };
@@ -149,6 +152,13 @@ mod tests {
         assert_eq!(command_for(Key::ArrowDown, cmd()), None);
         assert_eq!(command_for(Key::O, cmd()), Some(Command::AddRepo));
         assert_eq!(command_for(Key::N, cmd()), Some(Command::NewWorktree));
+    }
+
+    #[test]
+    fn cmd_comma_opens_accounts() {
+        assert_eq!(command_for(Key::Comma, cmd()), Some(Command::OpenAccounts));
+        assert_eq!(command_for(Key::Comma, cmd_shift()), None);
+        assert_eq!(command_for(Key::Comma, Modifiers::NONE), None);
     }
 
     #[test]

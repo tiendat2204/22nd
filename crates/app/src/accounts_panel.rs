@@ -15,7 +15,9 @@ use twenty2nd_accounts::runner::login_shell_path;
 use twenty2nd_accounts::{
     Account, AccountError, AccountId, AccountStatus, AccountsHome, Selection, Tool,
 };
+use twenty2nd_usage::{AccountRef, UsageService, UsageTarget};
 
+use crate::accounts_screen::{self, ScreenEvent, ScreenModel, UsageModel};
 use crate::accounts_view::{AccountAction, AccountsView, ToolState};
 use crate::jobs::{JobHandle, JobPoll, Jobs};
 use crate::wiring::ShellEnvSource;
@@ -65,7 +67,8 @@ impl Default for Startup {
 /// Diverged entries per account, and per-account sync problems.
 type Synced = Result<(Diverged, Vec<String>), String>;
 type Diverged = HashMap<(Tool, AccountId), Vec<String>>;
-type Loaded = Result<Vec<(Tool, Vec<Account>, Selection)>, String>;
+/// Per tool: accounts and selection; plus the tools set up on this machine.
+type Loaded = Result<(Vec<(Tool, Vec<Account>, Selection)>, Vec<Tool>), String>;
 
 /// A finished accounts job.
 enum Done {
@@ -74,6 +77,7 @@ enum Done {
     Added(Tool, Result<Account, String>),
     Removed(Tool, AccountId, Result<bool, String>),
     Relinked(Tool, AccountId, String, Result<(), String>),
+    LoggedOut(Tool, Result<bool, String>),
 }
 
 struct Op {
@@ -109,6 +113,14 @@ pub struct AccountsPanel {
     logins: Vec<(Tool, AccountId)>,
     /// Height the section took last frame (the sidebar reserves it).
     height: f32,
+    /// Tools set up on this machine (the Accounts screen lists only these).
+    installed: Vec<Tool>,
+    /// The quota service, when the app started one.
+    usage: Option<Arc<UsageService>>,
+    /// What the service was last told to poll.
+    targets: Vec<UsageTarget>,
+    /// The full-window Accounts screen is open.
+    screen_open: bool,
 }
 
 fn now_unix() -> u64 {
@@ -118,13 +130,21 @@ fn now_unix() -> u64 {
 }
 
 fn load(home: &AccountsHome) -> Loaded {
-    Tool::ALL
+    let tools: Vec<_> = Tool::ALL
         .iter()
         .map(|&tool| {
             let accounts = home.accounts(tool).map_err(|e| format!("accounts: {e}"))?;
             Ok((tool, accounts, home.selection(tool)))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    let installed = tools
+        .iter()
+        .filter(|(tool, accounts, _): &&(Tool, Vec<Account>, Selection)| {
+            !accounts.is_empty() || home.tool_present(*tool)
+        })
+        .map(|(tool, ..)| *tool)
+        .collect();
+    Ok((tools, installed))
 }
 
 impl AccountsPanel {
@@ -150,6 +170,10 @@ impl AccountsPanel {
             status_again: false,
             logins: Vec::new(),
             height: 0.0,
+            installed: Vec::new(),
+            usage: None,
+            targets: Vec::new(),
+            screen_open: false,
         }
     }
 
@@ -297,6 +321,7 @@ impl AccountsPanel {
                         .iter()
                         .filter_map(|(k, v)| of_tool(k).map(|id| (id, v.clone())))
                         .collect(),
+                    installed: self.installed.contains(tool),
                 }
             })
             .collect()
@@ -374,7 +399,21 @@ impl AccountsPanel {
         match action {
             AccountAction::LogIn(tool, id) => self.logins.push((tool, id)),
             AccountAction::Refresh => self.refresh_statuses(),
+            AccountAction::Manage => self.open_screen(),
             _ if !self.available() => {}
+            AccountAction::LogOut(tool, id) => {
+                let busy = format!("signing out {}…", self.label_of(tool, &id));
+                let source = self.source.clone();
+                let probe = Arc::clone(&self.probe);
+                self.run(busy, move |home| {
+                    let path = source
+                        .probe_user_path(|| probe())
+                        .map(OsStr::to_os_string)
+                        .unwrap_or_default();
+                    let r = home.log_out(tool, &id, &path);
+                    Done::LoggedOut(tool, r.map_err(|e| e.to_string()))
+                });
+            }
             AccountAction::Select(tool, sel) => {
                 let name = match &sel {
                     Selection::System => "system".to_owned(),
@@ -528,6 +567,7 @@ impl AccountsPanel {
                         *st = AccountStatus::Unknown;
                     }
                 }
+                self.sync_usage_targets();
                 if std::mem::take(&mut self.status_again) {
                     self.refresh_statuses();
                 }
@@ -537,7 +577,8 @@ impl AccountsPanel {
 
     fn finish(&mut self, done: Done) {
         match done {
-            Done::Loaded(Ok(loaded)) => {
+            Done::Loaded(Ok((loaded, installed))) => {
+                self.installed = installed;
                 let first = self.loaded.is_empty();
                 let keys: Vec<(Tool, AccountId)> = loaded
                     .iter()
@@ -547,6 +588,7 @@ impl AccountsPanel {
                 self.diverged.retain(|k, _| keys.contains(k));
                 let unknown = keys.iter().any(|k| !self.statuses.contains_key(k));
                 self.loaded = loaded;
+                self.sync_usage_targets();
                 if first || unknown {
                     self.refresh_statuses();
                 }
@@ -576,6 +618,16 @@ impl AccountsPanel {
                 self.diverged.remove(&(tool, id));
                 self.reload();
             }
+            Done::LoggedOut(tool, result) => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .messages
+                        .push(format!("{}: sign-out did not finish", tool.name())),
+                    Err(e) => self.messages.push(format!("log out {}: {e}", tool.name())),
+                }
+                self.refresh_statuses();
+            }
             Done::Relinked(tool, id, name, Ok(())) => {
                 let key = (tool, id);
                 if let Some(names) = self.diverged.get_mut(&key) {
@@ -590,6 +642,168 @@ impl AccountsPanel {
             | Done::Relinked(tool, _, _, Err(e)) => {
                 self.messages.push(format!("{} account: {e}", tool.name()));
                 self.reload();
+            }
+        }
+    }
+
+    /// The quota service (the app starts one; tests pass a fake fetcher).
+    pub fn set_usage(&mut self, usage: Arc<UsageService>) {
+        self.usage = Some(usage);
+        self.targets.clear();
+        self.sync_usage_targets();
+    }
+
+    /// What the service should poll: the system login and every account not known to be
+    /// signed out, per tool set up on this machine.
+    fn wanted_targets(&self) -> Vec<UsageTarget> {
+        let mut out = Vec::new();
+        for (tool, accounts, _) in &self.loaded {
+            if !self.installed.contains(tool) {
+                continue;
+            }
+            out.push(UsageTarget {
+                tool: *tool,
+                account: AccountRef::System,
+            });
+            for a in accounts {
+                if self.statuses.get(&(*tool, a.id.clone())) == Some(&AccountStatus::SignedOut) {
+                    continue;
+                }
+                out.push(UsageTarget {
+                    tool: *tool,
+                    account: AccountRef::Account(a.id.clone()),
+                });
+            }
+        }
+        out
+    }
+
+    /// Tell the service about the accounts, only when the list changed.
+    fn sync_usage_targets(&mut self) {
+        let Some(usage) = &self.usage else {
+            return;
+        };
+        let wanted = self.wanted_targets();
+        if wanted != self.targets {
+            usage.set_targets(wanted.clone());
+            self.targets = wanted;
+        }
+    }
+
+    /// The status-line quota: the tightest window of the account the owner uses for `tool`
+    /// (`None`: the first installed tool with a report). Nothing while quota is off or unknown.
+    pub fn status_quota(
+        &self,
+        focus: Option<(Tool, Option<AccountRef>)>,
+    ) -> Option<crate::quota::StatusQuota> {
+        let usage = self.usage.as_ref()?;
+        let candidates: Vec<(Tool, Option<AccountRef>)> = match focus {
+            // An agent runs in the focused pane: its own account, or nothing when unknown.
+            Some(f) => vec![f],
+            None => self.installed.iter().map(|t| (*t, None)).collect(),
+        };
+        candidates.into_iter().find_map(|(tool, account)| {
+            let account = match account {
+                Some(a) => a,
+                None => match self.selection_of(tool)? {
+                    Selection::System => AccountRef::System,
+                    Selection::Account(id) => AccountRef::Account(id),
+                },
+            };
+            let entry = usage.entry(&UsageTarget { tool, account })?;
+            crate::quota::status_quota(entry.latest.as_ref()?)
+        })
+    }
+
+    /// The picker's current choice for `tool` (`None` until the accounts are loaded).
+    pub fn selection_of(&self, tool: Tool) -> Option<Selection> {
+        self.loaded
+            .iter()
+            .find(|(t, ..)| *t == tool)
+            .map(|(_, _, s)| s.clone())
+    }
+
+    #[cfg(test)]
+    pub fn usage_for_test(&self) -> &Arc<UsageService> {
+        self.usage.as_ref().unwrap()
+    }
+
+    pub fn screen_open(&self) -> bool {
+        self.screen_open
+    }
+
+    pub fn open_screen(&mut self) {
+        self.screen_open = true;
+    }
+
+    pub fn close_screen(&mut self) {
+        self.screen_open = false;
+        self.view.cancel();
+    }
+
+    /// Draw the Accounts screen over `rect` (the whole window) and run what was asked. Esc
+    /// closes an open add / remove band first, then the screen.
+    pub fn screen_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc {
+            if self.view.has_dialog() {
+                self.view.cancel();
+            } else {
+                self.close_screen();
+                return;
+            }
+        }
+        let states: Vec<ToolState> = self.states().into_iter().filter(|s| s.installed).collect();
+        let usage = self.usage.as_ref().map(|u| {
+            let settings = u.settings();
+            UsageModel {
+                entries: u.snapshot(),
+                enabled: settings.enabled,
+                claude_keychain: settings.claude_keychain,
+            }
+        });
+        let busy = self.busy().map(str::to_owned);
+        let model = ScreenModel {
+            tools: &states,
+            usage: usage.as_ref(),
+            busy: busy.as_deref(),
+            banner: self.banner.as_deref(),
+            now: std::time::SystemTime::now(),
+        };
+        let events = accounts_screen::show(ui, rect, &model);
+        for event in events {
+            self.screen_event(event);
+        }
+        // The bands dock at the bottom of the window and dim what is behind them.
+        let ctx = ui.ctx().clone();
+        self.dialog_ui(&ctx, rect);
+    }
+
+    fn screen_event(&mut self, event: ScreenEvent) {
+        match event {
+            ScreenEvent::Back => self.close_screen(),
+            ScreenEvent::Action(a) => self.act(a),
+            ScreenEvent::Add(tool) => self.view.start_add(tool),
+            ScreenEvent::AskRemove(account) => self.view.start_remove(account),
+            ScreenEvent::RefreshQuota => {
+                if let Some(u) = &self.usage {
+                    u.refresh_all();
+                }
+                self.refresh_statuses();
+            }
+            ScreenEvent::SetEnabled(on) => {
+                if let Some(u) = &self.usage {
+                    if let Err(e) = u.set_enabled(on) {
+                        self.messages.push(format!("usage quota setting: {e}"));
+                    }
+                }
+            }
+            ScreenEvent::SetClaudeKeychain(on) => {
+                if let Some(u) = &self.usage {
+                    if let Err(e) = u.set_claude_keychain(on) {
+                        self.messages.push(format!("usage quota setting: {e}"));
+                    }
+                }
             }
         }
     }

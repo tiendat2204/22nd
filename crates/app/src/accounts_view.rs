@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, Key, Rect, RichText, Sense};
+use eframe::egui::{self, Color32, Key, Rect, Sense};
 use twenty2nd_accounts::store::validate_label;
 use twenty2nd_accounts::{Account, AccountError, AccountId, AccountStatus, Selection, Tool};
 use twenty2nd_ui::badge::{badge, BadgeKind};
@@ -26,7 +26,11 @@ pub enum AccountAction {
     LogIn(Tool, AccountId),
     Remove(Tool, AccountId),
     Relink(Tool, AccountId, String),
+    /// Sign the account out, keep it (Accounts screen).
+    LogOut(Tool, AccountId),
     Refresh,
+    /// Open the Accounts screen.
+    Manage,
 }
 
 /// Everything the view needs to draw one tool.
@@ -37,6 +41,8 @@ pub struct ToolState {
     pub selection: Selection,
     pub statuses: HashMap<AccountId, AccountStatus>,
     pub diverged: HashMap<AccountId, Vec<String>>,
+    /// The tool is set up on this machine (its shared folder exists, or it has accounts).
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,11 +256,7 @@ impl AccountsView {
             actions.push(AccountAction::Refresh);
         }
         if manage_clicked {
-            // Until the full-screen Accounts view lands, "manage" opens the inline picker.
-            self.open = match self.open {
-                Some(_) => None,
-                None => states.first().map(|s| s.tool),
-            };
+            actions.push(AccountAction::Manage);
         }
         rule(ui.painter(), head, RULE2);
         if let Some(busy) = &self.busy {
@@ -348,30 +350,6 @@ impl AccountsView {
         for row in picker_rows(state) {
             self.row_ui(ui, state, &row, actions);
         }
-        // Add account, with the MCP note for claude.
-        let (r, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), ADD_H), Sense::hover());
-        let mut add = false;
-        controls::in_rect(ui, r.shrink2(egui::vec2(PAD, 0.0)), false, |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            add = controls::button(ui, Action::AddAccountRow, true).clicked();
-            if state.tool == Tool::Claude {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "MCP servers: add with the system account; 22nd copies them.",
-                        )
-                        .font(mono(10.5))
-                        .color(FAINT),
-                    )
-                    .wrap()
-                    .selectable(false),
-                );
-            }
-        });
-        if add {
-            self.start_add(state.tool);
-        }
         let bottom = ui.cursor().min.y;
         let full = Rect::from_min_max(
             egui::pos2(ui.max_rect().min.x, top),
@@ -394,7 +372,6 @@ impl AccountsView {
             Selection::System => None,
         };
         let status = id.as_ref().and_then(|id| state.statuses.get(id));
-        let signed_out = matches!(status, Some(AccountStatus::SignedOut));
         let (r, resp) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, row_name(row)));
@@ -426,12 +403,8 @@ impl AccountsView {
             egui::pos2(r.min.x + PAD + 22.0, r.min.y),
             egui::pos2(r.max.x - 10.0, r.max.y),
         );
-        let mut log_in = false;
         let right_min = controls::in_rect(ui, right, true, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if signed_out {
-                log_in = controls::button(ui, Action::LogIn, true).clicked();
-            }
             match &id {
                 None => badge(ui, BadgeKind::System),
                 Some(_) => badge(ui, controls::account_badge(status)),
@@ -468,98 +441,11 @@ impl AccountsView {
             }
         }
         rule(ui.painter(), r, RULE2);
-        if log_in {
-            if let Some(id) = &id {
-                actions.push(AccountAction::LogIn(state.tool, id.clone()));
-            }
-        } else if resp
+        if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
             actions.push(AccountAction::Select(state.tool, row.select.clone()));
-        }
-        let Some(id) = id else {
-            return;
-        };
-        // Sub row: e-mail or status, then log in (inline) and remove.
-        let (sub, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), SUB_H), Sense::hover());
-        let mut remove = false;
-        let mut again = false;
-        let buttons = controls::in_rect(ui, sub.shrink2(egui::vec2(6.0, 0.0)), true, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            remove = controls::button(ui, Action::RemoveAccountInline, true).clicked();
-            if !signed_out {
-                again = controls::button(ui, Action::LogInInline, true).clicked();
-            }
-            ui.min_rect().min.x
-        });
-        if !row.detail.is_empty() {
-            let detail = crate::sidebar::fit(
-                ui.painter(),
-                &row.detail,
-                mono(10.5),
-                buttons - sub.min.x - 36.0 - 8.0,
-            );
-            ui.painter().text(
-                egui::pos2(sub.min.x + 36.0, sub.center().y),
-                egui::Align2::LEFT_CENTER,
-                detail,
-                mono(10.5),
-                row.detail_color,
-            );
-        }
-        rule(ui.painter(), sub, RULE2);
-        if again {
-            actions.push(AccountAction::LogIn(state.tool, id.clone()));
-        }
-        if remove {
-            if let Some(a) = state.accounts.iter().find(|a| a.id == id) {
-                self.start_remove(a.clone());
-            }
-        }
-        for name in state.diverged.get(&id).into_iter().flatten() {
-            let top = ui.cursor().min.y;
-            let mut reshare = false;
-            ui.horizontal(|ui| {
-                ui.add_space(PAD);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let w = ui.available_width() - 10.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(w, 0.0),
-                    egui::Layout::left_to_right(egui::Align::Min),
-                    |ui| {
-                        ui.add_space(0.0);
-                        ui.label(
-                            RichText::new(Icon::TriangleAlert.to_string())
-                                .font(fonts::icon(13.0))
-                                .color(YELLOW),
-                        );
-                        let text_w = (ui.available_width() - 100.0).max(60.0);
-                        ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(diverged_text(name))
-                                        .font(mono(11.5))
-                                        .color(YELLOW),
-                                )
-                                .wrap()
-                                .selectable(false),
-                            );
-                        });
-                        reshare = controls::button(ui, Action::Reshare, true).clicked();
-                    },
-                );
-            });
-            ui.add_space(8.0);
-            let r = Rect::from_min_max(
-                egui::pos2(ui.max_rect().min.x, top),
-                egui::pos2(ui.max_rect().max.x, ui.cursor().min.y),
-            );
-            rule(ui.painter(), r, RULE2);
-            if reshare {
-                actions.push(AccountAction::Relink(state.tool, id.clone(), name.clone()));
-            }
         }
     }
 
@@ -670,8 +556,6 @@ const PAD: f32 = 14.0;
 const HEAD_H: f32 = 30.0;
 const TOOL_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
-const SUB_H: f32 = 26.0;
-const ADD_H: f32 = 44.0;
 
 /// Spec-sheet caption (CAPS, tracked, faint).
 fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
@@ -710,6 +594,7 @@ mod tests {
             selection: sel,
             statuses: HashMap::new(),
             diverged: HashMap::new(),
+            installed: true,
         }
     }
 
@@ -902,37 +787,36 @@ mod tests {
         out
     }
 
+    /// The sidebar picker only selects: management lives on the Accounts screen.
     #[test]
-    fn rows_and_text_buttons_take_clicks() {
+    fn picker_rows_select_and_never_manage() {
         let ctx = egui::Context::default();
         let mut v = AccountsView::new();
         v.toggle(Tool::Claude);
         let states = [state(Tool::Claude, Selection::System)];
         let a = AccountId::parse("a").unwrap();
-        let (mut selected, mut logged_in) = (false, false);
+        let mut selected = false;
         for y in (20..260).step_by(3) {
-            let at = |x: f32| egui::pos2(x, y as f32);
-            for act in click_at(&ctx, &mut v, &states, at(40.0)) {
-                selected |=
-                    act == AccountAction::Select(Tool::Claude, Selection::Account(a.clone()));
-            }
-            // Log in sits at the right of the account's row (restyle R4).
-            for x in (150..300).step_by(10) {
-                if logged_in {
-                    break;
-                }
-                for act in click_at(&ctx, &mut v, &states, at(x as f32)) {
-                    logged_in |= act == AccountAction::LogIn(Tool::Claude, a.clone());
+            for x in (20..290).step_by(15) {
+                for act in click_at(&ctx, &mut v, &states, egui::pos2(x as f32, y as f32)) {
+                    selected |=
+                        act == AccountAction::Select(Tool::Claude, Selection::Account(a.clone()));
+                    assert!(
+                        matches!(
+                            act,
+                            AccountAction::Select(..)
+                                | AccountAction::Manage
+                                | AccountAction::Refresh
+                        ),
+                        "management action {act:?} in the sidebar"
+                    );
                 }
                 if v.open.is_none() {
                     v.toggle(Tool::Claude);
                 }
             }
-            if v.open.is_none() {
-                v.toggle(Tool::Claude);
-            }
         }
         assert!(selected, "no row selects account a");
-        assert!(logged_in, "no log in button for account a");
+        assert!(!v.has_dialog(), "the sidebar opens no add/remove band");
     }
 }
