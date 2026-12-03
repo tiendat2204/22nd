@@ -3565,6 +3565,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
  "twenty2nd-git",

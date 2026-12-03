@@ -1,3 +1,5 @@
+#[allow(dead_code, reason = "wired in M3 Task I2")]
+mod accounts_view;
 mod dialogs;
 mod draw;
 #[cfg(test)]
