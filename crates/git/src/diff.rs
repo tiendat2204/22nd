@@ -351,6 +351,7 @@ pub fn file_diff(wt: &Path, path: &str, staged: bool) -> Result<FileDiff, Worksp
         "diff",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "-U3",
     ];
     let mut args: Vec<&str> = base.to_vec();
@@ -390,6 +391,7 @@ pub fn file_diff(wt: &Path, path: &str, staged: bool) -> Result<FileDiff, Worksp
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-U3",
                 "--no-index",
                 "--",

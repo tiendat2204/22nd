@@ -247,14 +247,14 @@ fn count_u32<T>(it: impl Iterator<Item = T>) -> u32 {
 }
 
 /// The work of its own a repo nested at `wt/dir` would lose: uncommitted files, and commits
-/// of its `HEAD` no remote-tracking branch has (all of them when it has no remote). A repo
+/// of its `HEAD` or any local branch that no remote-tracking branch has (all of them when it has no remote). A repo
 /// without commits yet has none.
 fn nested_repo(wt: &Path, dir: &str) -> Result<NestedRepo, WorkspaceError> {
     let path = wt.join(dir);
     let dirty_files = status(&path)?.dirty_files;
     let has_head = cmd::run(&path, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
     let unpushed_commits = if has_head {
-        count(&path, &["HEAD", "--not", "--remotes"])?
+        count(&path, &["HEAD", "--branches", "--not", "--remotes"])?
     } else {
         0
     };

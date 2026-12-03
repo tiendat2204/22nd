@@ -171,19 +171,11 @@ fn connect_with(
     }
 }
 
-/// A daemon is alive when it answered and refused us, or when its socket still accepts:
-/// then running terminals next to it is never offered.
+/// A daemon is alive when its socket still accepts (it answered and refused us, or it hangs):
+/// then running terminals next to it is never offered. A failed launch with no socket
+/// listening is unreachable, whatever the launch error was.
 fn classify(paths: &Paths, e: &anyhow::Error) -> DaemonFailure {
-    let absent = e
-        .chain()
-        .filter_map(|c| c.downcast_ref::<std::io::Error>())
-        .any(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            )
-        });
-    let alive = !absent || UnixStream::connect(paths.socket()).is_ok();
+    let alive = UnixStream::connect(paths.socket()).is_ok();
     DaemonFailure {
         kind: if alive {
             FailureKind::Refused
