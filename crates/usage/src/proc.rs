@@ -168,6 +168,9 @@ pub(crate) fn run(
         let _ = tx.send((buf, fit));
     });
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(RunError::Cancelled); // switched off while spawning: nothing handed over
+    }
     if let (Some(bytes), Some(mut stdin)) = (input, guard.child().stdin.take()) {
         // Small inputs fit the pipe buffer; a child that exits early just closes it.
         let _ = stdin.write_all(bytes);
