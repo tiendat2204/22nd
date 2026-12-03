@@ -17,6 +17,27 @@ color.running = #4ade80           # ui-2 :root --run (also the prompt's arrow)
 color.waiting = #facc15           # ui-2 :root --wait (also the prompt's dirty mark)
 color.destructive = #7f1d1d       # portfolio --destructive (Delete hover)
 
+# Component system, direction A "filled spec plates" (docs/design/m4/components/sheet-a.html)
+color.danger = #f87171            # sheet-a --danger (ghost-danger text)
+color.g3 = #3f3f46                # sheet-a --g3 (disabled ghost text)
+color.g5 = #52525b                # sheet-a --g5 (disabled plate text, Δ0)
+color.hatch_base = #0f0f11        # sheet-a hatched plate base (var(--hatch), #0f0f11)
+color.destructive_fg = #fef2f2    # sheet-a .v-destructive text
+color.destructive_hover = #991b1b # sheet-a .v-destructive.hover
+color.destructive_pressed = #450a0a    # sheet-a .v-destructive.pressed (+ its key rule)
+color.destructive_pressed_fg = #fca5a5 # sheet-a .v-destructive.pressed text
+color.danger_hover = #2a0f0f      # sheet-a .v-gdanger.hover
+color.primary_hover = #d4d4d8     # sheet-a .v-primary.hover
+color.primary_pressed = #a1a1aa   # sheet-a .v-primary.pressed
+color.secondary_hover = #3f3f46   # sheet-a .v-secondary.hover (+ its key rule)
+color.secondary_pressed = #18181b # sheet-a .v-secondary.pressed
+color.running_hover = #86efac     # sheet-a .v-success.hover
+color.running_pressed = #16a34a   # sheet-a .v-success.pressed
+color.waiting_hover = #fde047     # sheet-a .v-warning.hover
+color.waiting_pressed = #ca8a04   # sheet-a .v-warning.pressed
+color.key_rule = #09090b38        # sheet-a .btn .k border-left rgba(9,9,11,.22)
+color.busy_stripe = #09090b4d     # sheet-a .btn.busy stripes rgba(9,9,11,.30)
+
 # Type
 font.body_size = 12.5             # ui-2 html, body font size
 font.body_line = 20               # ui-2 html, body line height
@@ -37,6 +58,41 @@ font.side_title_tracking = 0.52   # ui-1 .shead WORKTREES letter-spacing .02em
 hatch.pitch = 10                  # ui-2 --hatch repeating-linear-gradient(135deg ...) / 10px 10px
 mark.arm = 11                     # ui-1 .x plus mark size
 mark.stroke = 1                   # ui-1 .x plus mark stroke
+
+# Plates (buttons) and badges, sheet-a.html .btn / .tag
+plate.height = 26                 # .btn height
+plate.pad = 9                     # .btn padding 0 9px
+plate.gap = 7                     # .btn gap (icon, label, key)
+plate.icon = 13                   # .btn .ic font-size
+plate.label_size = 11             # .btn font 600 11px, uppercase
+plate.tracking = 0.66             # .btn letter-spacing .06em
+plate.key_gap = 3                 # .btn .k margin-left (after the gap)
+plate.key_pad = 8                 # .btn .k padding-left (after its 1 px rule)
+plate.key_alpha = 0.75            # .btn .k opacity
+plate.icon_only = 26              # .v-icon width
+plate.icon_only_glyph = 14        # .v-icon .ic font-size
+plate.sm_height = 22              # .btn.sm height
+plate.sm_pad = 8                  # .btn.sm padding
+plate.sm_gap = 6                  # .btn.sm gap
+plate.sm_icon = 12                # .btn.sm .ic font-size
+plate.sm_label_size = 10.5        # .btn.sm font-size
+plate.sm_icon_only = 22           # .v-icon.sm width
+plate.mark_arm = 7                # .cm focus cross 7 px
+plate.mark_out = 4                # .cm cross centre 4 px outside each corner
+plate.stripe_width = 2            # .btn.busy stripe 2px
+plate.stripe_pitch = 10           # .btn.busy 7 px along 135deg = 9.9 in x + y; 10 keeps the hatch grid
+badge.height = 18                 # .tag height
+badge.pad = 6                     # .tag padding 0 6px
+badge.gap = 5                     # .tag gap
+badge.icon = 11                   # .tag .ic font-size
+badge.label_size = 10             # .tag font 600 10px, uppercase
+badge.tracking = 0.8              # .tag letter-spacing .08em
+badge.num_size = 11               # .t-num / .t-busy / .t-warn font-size (500, no caps)
+badge.text_size = 11.5            # .t-branch / .t-sel font-size (no caps)
+badge.session_size = 12           # .t-sess font-size
+badge.dot = 6                     # .t-in .dot (signed-in square)
+badge.spacing = 6                 # .bd td.x span.tag margin-right
+icon.baseline = 0.08              # README: Lucide FontTweak y_offset_factor (glyphs down onto the cap band)
 
 # Layout
 layout.sidebar_width = 300        # ui-2 .win grid-template-columns

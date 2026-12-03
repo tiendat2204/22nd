@@ -22,6 +22,11 @@ const TRACKING: Kind = Kind::Number {
     min: 0.0,
     max: 10.0,
 };
+/// An opacity, or a fraction of the font size.
+const FRACTION: Kind = Kind::Number {
+    min: -1.0,
+    max: 1.0,
+};
 /// A hatch pitch of zero would never advance.
 const PITCH: Kind = Kind::Number {
     min: 1.0,
@@ -42,6 +47,25 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("color.running", Kind::Color),
     ("color.waiting", Kind::Color),
     ("color.destructive", Kind::Color),
+    ("color.danger", Kind::Color),
+    ("color.g3", Kind::Color),
+    ("color.g5", Kind::Color),
+    ("color.hatch_base", Kind::Color),
+    ("color.destructive_fg", Kind::Color),
+    ("color.destructive_hover", Kind::Color),
+    ("color.destructive_pressed", Kind::Color),
+    ("color.destructive_pressed_fg", Kind::Color),
+    ("color.danger_hover", Kind::Color),
+    ("color.primary_hover", Kind::Color),
+    ("color.primary_pressed", Kind::Color),
+    ("color.secondary_hover", Kind::Color),
+    ("color.secondary_pressed", Kind::Color),
+    ("color.running_hover", Kind::Color),
+    ("color.running_pressed", Kind::Color),
+    ("color.waiting_hover", Kind::Color),
+    ("color.waiting_pressed", Kind::Color),
+    ("color.key_rule", Kind::Color),
+    ("color.busy_stripe", Kind::Color),
     ("font.body_size", SIZE),
     ("font.body_line", SIZE),
     ("font.term_size", SIZE),
@@ -59,6 +83,39 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("hatch.pitch", PITCH),
     ("mark.arm", SIZE),
     ("mark.stroke", SIZE),
+    ("plate.height", SIZE),
+    ("plate.pad", SIZE),
+    ("plate.gap", SIZE),
+    ("plate.icon", SIZE),
+    ("plate.label_size", SIZE),
+    ("plate.tracking", TRACKING),
+    ("plate.key_gap", SIZE),
+    ("plate.key_pad", SIZE),
+    ("plate.key_alpha", FRACTION),
+    ("plate.icon_only", SIZE),
+    ("plate.icon_only_glyph", SIZE),
+    ("plate.sm_height", SIZE),
+    ("plate.sm_pad", SIZE),
+    ("plate.sm_gap", SIZE),
+    ("plate.sm_icon", SIZE),
+    ("plate.sm_label_size", SIZE),
+    ("plate.sm_icon_only", SIZE),
+    ("plate.mark_arm", SIZE),
+    ("plate.mark_out", SIZE),
+    ("plate.stripe_width", SIZE),
+    ("plate.stripe_pitch", PITCH),
+    ("badge.height", SIZE),
+    ("badge.pad", SIZE),
+    ("badge.gap", SIZE),
+    ("badge.icon", SIZE),
+    ("badge.label_size", SIZE),
+    ("badge.tracking", TRACKING),
+    ("badge.num_size", SIZE),
+    ("badge.text_size", SIZE),
+    ("badge.session_size", SIZE),
+    ("badge.dot", SIZE),
+    ("badge.spacing", SIZE),
+    ("icon.baseline", FRACTION),
     ("layout.sidebar_width", SIZE),
     ("layout.title_height", SIZE),
     ("layout.status_height", SIZE),
@@ -262,6 +319,32 @@ mod tests {
             Value::Color([0x14, 0x14, 0x16, 0xff])
         );
         assert_eq!(get(&tokens, "layout.sidebar_width"), Value::Number(300.0));
+    }
+
+    #[test]
+    fn component_tokens_parse() {
+        let tokens = parse(SHIPPED).unwrap();
+        assert_eq!(
+            get(&tokens, "color.danger"),
+            Value::Color([0xf8, 0x71, 0x71, 0xff])
+        );
+        // Key-plate rule: bg at 22 % ink.
+        assert_eq!(
+            get(&tokens, "color.key_rule"),
+            Value::Color([0x09, 0x09, 0x0b, 0x38])
+        );
+        assert_eq!(get(&tokens, "plate.height"), Value::Number(26.0));
+        assert_eq!(get(&tokens, "badge.height"), Value::Number(18.0));
+        assert_eq!(get(&tokens, "icon.baseline"), Value::Number(0.08));
+    }
+
+    #[test]
+    fn fraction_out_of_range_rejected() {
+        let src = shipped_with("plate.key_alpha", Some("plate.key_alpha = 1.5"));
+        assert!(matches!(
+            parse(&src),
+            Err(TokenError::BadValue { key, .. }) if key == "plate.key_alpha"
+        ));
     }
 
     #[test]
