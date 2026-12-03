@@ -5,11 +5,12 @@
 //! scheduled with `request_repaint_after`, never a continuous repaint. Delivery
 //! (`osascript`, which can block for seconds) runs on one long-lived worker thread.
 
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use twenty2nd_notify::{
@@ -51,6 +52,7 @@ impl PowerBackend for DynPower {
 }
 
 /// One session as the glue needs it.
+#[derive(Clone, PartialEq)]
 pub struct SessionFacts {
     pub id: SessionId,
     pub worktree: String,
@@ -58,10 +60,117 @@ pub struct SessionFacts {
     pub status: AgentStatus,
 }
 
+/// Most notifications waiting for the worker; more are dropped.
+const QUEUE_CAP: usize = 8;
+/// A notification older than this when the worker reaches it is dropped (stale).
+const STALE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<(Instant, Notification)>,
+    /// The latest settings to write; older unsaved values are overwritten.
+    save: Option<(PathBuf, NotifyConfig)>,
+    closed: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+}
+
+/// One long-lived worker for everything that may block: `osascript` and settings writes.
+/// The queue is bounded and never blocks the producer.
+pub struct Delivery {
+    shared: Arc<Shared>,
+}
+
+impl Delivery {
+    fn start(notifier: Box<dyn Notifier + Send>) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("22nd-notify".into())
+            .spawn(move || Self::run(&worker, &*notifier));
+        if let Err(e) = spawned {
+            eprintln!("22nd: notification worker did not start: {e}");
+        }
+        Delivery { shared }
+    }
+
+    fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Queue> {
+        shared.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run(shared: &Shared, notifier: &dyn Notifier) {
+        loop {
+            let (save, item) = {
+                let mut q = Self::lock(shared);
+                while q.items.is_empty() && q.save.is_none() && !q.closed {
+                    q = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                let save = q.save.take();
+                // On close, a pending save is still written; queued notifications are not.
+                let item = if q.closed { None } else { q.items.pop_front() };
+                if save.is_none() && item.is_none() {
+                    return;
+                }
+                (save, item)
+            };
+            if let Some((root, cfg)) = save {
+                if let Err(e) = cfg.save(&root) {
+                    eprintln!("22nd: saving notify settings failed: {e}");
+                }
+            }
+            if let Some((at, n)) = item {
+                if Instant::now().saturating_duration_since(at) > STALE {
+                    continue;
+                }
+                if let Err(e) = notifier.notify(&n) {
+                    eprintln!("22nd: notification failed: {e}");
+                }
+            }
+        }
+    }
+
+    /// Queue `n` (enqueued at `at`). A queued notification of the same session is replaced;
+    /// when the queue is full, `n` is dropped.
+    pub fn push(&self, at: Instant, n: Notification) {
+        let mut q = Self::lock(&self.shared);
+        if let Some(slot) = q.items.iter_mut().find(|(_, o)| o.session == n.session) {
+            *slot = (at, n);
+        } else if q.items.len() < QUEUE_CAP {
+            q.items.push_back((at, n));
+        } else {
+            return;
+        }
+        drop(q);
+        self.shared.wake.notify_one();
+    }
+
+    /// Write `cfg` to `root` on the worker; a newer call before the write replaces it.
+    fn save(&self, root: PathBuf, cfg: NotifyConfig) {
+        Self::lock(&self.shared).save = Some((root, cfg));
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        Self::lock(&self.shared).closed = true;
+        self.shared.wake.notify_all();
+    }
+}
+
 pub struct NotifyGlue {
+    delivery: Delivery,
+    /// Sessions as last built from the view, and what they were built under.
+    facts: Vec<SessionFacts>,
+    facts_key: Option<u64>,
     policy: Policy,
     keep: KeepAwake<DynPower>,
-    tx: Sender<Notification>,
     /// Where `notify.json` lives; `None` never saves.
     root: Option<PathBuf>,
     seen: HashMap<SessionId, AgentStatus>,
@@ -95,29 +204,59 @@ impl NotifyGlue {
         notifier: Box<dyn Notifier + Send>,
         power: Box<dyn PowerBackend + Send>,
     ) -> Self {
-        let (tx, rx) = channel::<Notification>();
-        let worker = std::thread::Builder::new()
-            .name("22nd-notify".into())
-            .spawn(move || {
-                // Ends when the glue (the only sender) is dropped.
-                for n in rx {
-                    if let Err(e) = notifier.notify(&n) {
-                        eprintln!("22nd: notification failed: {e}");
-                    }
-                }
-            });
-        if let Err(e) = worker {
-            eprintln!("22nd: notification worker did not start: {e}");
-        }
+        let delivery = Delivery::start(notifier);
         let keep = KeepAwake::new(DynPower(power), config.keep_awake);
         NotifyGlue {
             policy: Policy::new(config),
             keep,
-            tx,
+            delivery,
+            facts: Vec::new(),
+            facts_key: None,
             root,
             seen: HashMap::new(),
             last_ctx: None,
         }
+    }
+
+    /// True when the cached facts still describe `sessions` under `key` (no allocation).
+    fn facts_current<'a>(
+        &self,
+        key: u64,
+        mut sessions: impl ExactSizeIterator<Item = (SessionId, &'a str, &'a AgentStatus)>,
+    ) -> bool {
+        self.facts_key == Some(key)
+            && self.facts.len() == sessions.len()
+            && self.facts.iter().all(|f| {
+                sessions
+                    .next()
+                    .is_some_and(|(id, tag, st)| f.id == id && f.worktree == tag && f.status == *st)
+            })
+    }
+
+    fn set_facts(&mut self, key: u64, facts: Vec<SessionFacts>) {
+        self.facts_key = Some(key);
+        self.facts = facts;
+    }
+
+    /// `tick` over the cached facts.
+    fn tick_cached(
+        &mut self,
+        egui_ctx: &egui::Context,
+        now: Instant,
+        focused_session: Option<SessionId>,
+        selected: Option<&str>,
+        window_focused: bool,
+    ) {
+        let facts = std::mem::take(&mut self.facts);
+        self.tick(
+            egui_ctx,
+            now,
+            &facts,
+            focused_session,
+            selected,
+            window_focused,
+        );
+        self.facts = facts;
     }
 
     pub fn has_unread(&self, worktree: &str) -> bool {
@@ -140,9 +279,8 @@ impl NotifyGlue {
         f(&mut self.policy.config);
         self.keep.set_enabled(self.policy.config.keep_awake);
         if let Some(root) = &self.root {
-            if let Err(e) = self.policy.config.save(root) {
-                eprintln!("22nd: saving notify settings failed: {e}");
-            }
+            // Written by the worker, off the UI thread; rapid toggles keep the latest.
+            self.delivery.save(root.clone(), self.policy.config.clone());
         }
     }
 
@@ -218,8 +356,7 @@ impl NotifyGlue {
         }
         self.last_ctx = Some(ctx);
         for n in out {
-            // The worker only goes away with `self`; a failed send loses nothing else.
-            let _ = self.tx.send(n);
+            self.delivery.push(now, n);
         }
         if let Some(d) = self.policy.next_deadline(ctx) {
             egui_ctx.request_repaint_after(d.saturating_duration_since(now));
@@ -234,28 +371,53 @@ impl WorkspaceView {
 
     /// Feed `notify` from the sessions, the focused pane and the window focus.
     pub(super) fn notify_tick(&mut self, ctx: &egui::Context, now: Instant) {
-        // Unknown focus counts as focused: no notification for a window we cannot judge.
+        // Windowing on macOS always reports focus; when it is unknown (a headless run, a
+        // platform without it) we count the window as focused. Silence beats spamming
+        // notifications for a window we cannot judge.
         let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        let sessions: Vec<SessionFacts> = self
-            .infos
-            .values()
-            .map(|i| SessionFacts {
-                id: i.id,
-                worktree: i.tag.clone(),
-                label: self.worktree_label(&i.tag),
-                status: i.status,
-            })
-            .collect();
-        let selected = self.layout.selected.clone();
-        let focused = selected
+        // Labels depend on the snapshot, so a changed snapshot also rebuilds the facts.
+        let key = (self.snapshot.loaded as u64) << 40
+            ^ (self.snapshot.repos.len() as u64) << 20
+            ^ self
+                .snapshot
+                .repos
+                .iter()
+                .map(|r| r.worktrees.len() as u64)
+                .sum::<u64>();
+        if !self.notify.facts_current(
+            key,
+            self.infos
+                .values()
+                .map(|i| (i.id, i.tag.as_str(), &i.status)),
+        ) {
+            let facts = self
+                .infos
+                .values()
+                .map(|i| SessionFacts {
+                    id: i.id,
+                    worktree: i.tag.clone(),
+                    label: self.worktree_label(&i.tag),
+                    status: i.status,
+                })
+                .collect();
+            self.notify.set_facts(key, facts);
+        }
+        let focused = self.focused_session_now();
+        let selected = self.layout.selected.as_deref().map(tag_of);
+        self.notify
+            .tick_cached(ctx, now, focused, selected.as_deref(), window);
+    }
+
+    /// The session with keyboard focus in the selected worktree (the one place that knows
+    /// how a focused session is found).
+    fn focused_session_now(&self) -> Option<SessionId> {
+        self.layout
+            .selected
             .as_ref()
             .and_then(|s| self.layout.worktrees.get(s))
             .and_then(|w| w.tabs.get(w.active))
             .and_then(|t| t.focused_session())
-            .filter(|s| !is_provisional(*s));
-        let selected = selected.as_deref().map(tag_of);
-        self.notify
-            .tick(ctx, now, &sessions, focused, selected.as_deref(), window);
+            .filter(|s| !is_provisional(*s))
     }
 
     /// The worktree's branch, or its directory name.
@@ -504,5 +666,131 @@ mod tests {
         r.glue.update_config(|c| c.keep_awake = false);
         assert!(!r.power.load(Ordering::SeqCst));
         assert!(!r.glue.chip().keep_awake);
+    }
+
+    /// Blocks every notification until `open` is set.
+    struct Gate {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        sent: Arc<Mutex<Vec<Notification>>>,
+    }
+
+    impl Notifier for Gate {
+        fn notify(&self, n: &Notification) -> io::Result<()> {
+            let (m, cv) = &*self.open;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            self.sent.lock().unwrap().push(n.clone());
+            Ok(())
+        }
+    }
+
+    fn note(session: SessionId, body: &str) -> Notification {
+        Notification {
+            session,
+            worktree: "/w".into(),
+            title: "t".into(),
+            body: body.into(),
+            reason: twenty2nd_notify::Reason::Waiting,
+        }
+    }
+
+    #[test]
+    fn delivery_is_bounded_coalesced_and_never_blocks_the_producer() {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let d = Delivery::start(Box::new(Gate {
+            open: Arc::clone(&open),
+            sent: Arc::clone(&sent),
+        }));
+        let now = Instant::now();
+        let t = Instant::now();
+        // The worker takes session 0 and blocks inside the notifier.
+        d.push(now, note(0, "first"));
+        std::thread::sleep(Duration::from_millis(50));
+        for s in 1..=30 {
+            d.push(now, note(s, "x"));
+        }
+        // Same session replaces the queued one.
+        d.push(now, note(1, "newer"));
+        assert!(t.elapsed() < Duration::from_secs(1), "producer blocked");
+        assert_eq!(Delivery::lock(&d.shared).items.len(), QUEUE_CAP);
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        let end = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().len() < 1 + QUEUE_CAP && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(got.len(), 1 + QUEUE_CAP);
+        assert!(got.iter().any(|n| n.body == "newer"));
+        assert_eq!(got.iter().filter(|n| n.session == 1).count(), 1);
+    }
+
+    #[test]
+    fn stale_notifications_are_dropped() {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let d = Delivery::start(Box::new(Gate {
+            open: Arc::clone(&open),
+            sent: Arc::clone(&sent),
+        }));
+        let old = Instant::now()
+            .checked_sub(STALE + Duration::from_secs(5))
+            .expect("monotonic clock far enough from its origin");
+        d.push(Instant::now(), note(0, "blocker"));
+        std::thread::sleep(Duration::from_millis(50));
+        d.push(old, note(1, "stale"));
+        d.push(Instant::now(), note(2, "fresh"));
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        let end = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().len() < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let bodies: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| n.body.clone())
+            .collect();
+        assert_eq!(bodies, ["blocker", "fresh"]);
+    }
+
+    #[test]
+    fn config_saves_off_thread_and_keeps_the_latest() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let mut r = rig();
+        r.glue.root = Some(dir.path().to_owned());
+        r.glue.update_config(|c| c.notify_codex = false);
+        r.glue.update_config(|c| c.notify_claude = false);
+        drop(r.glue); // flushes the pending save
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut cfg = NotifyConfig::load(dir.path());
+        while cfg.notify_claude && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            cfg = NotifyConfig::load(dir.path());
+        }
+        assert!(!cfg.notify_claude && !cfg.notify_codex);
+    }
+
+    #[test]
+    fn cached_facts_match_only_while_unchanged() {
+        let mut r = rig();
+        let f = facts(AgentState::Running, false);
+        r.glue.set_facts(1, f.clone());
+        let same = |g: &NotifyGlue, key, f: &[SessionFacts]| {
+            g.facts_current(
+                key,
+                f.iter().map(|x| (x.id, x.worktree.as_str(), &x.status)),
+            )
+        };
+        assert!(same(&r.glue, 1, &f));
+        assert!(!same(&r.glue, 2, &f));
+        let g = facts(AgentState::Waiting, false);
+        assert!(!same(&r.glue, 1, &g));
+        assert!(!same(&r.glue, 1, &[]));
     }
 }
