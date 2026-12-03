@@ -4,6 +4,7 @@
 
 pub mod detector;
 pub mod probe;
+pub mod proc_start;
 
 use std::sync::Arc;
 use std::time::Instant;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
-use twenty2nd_proto::{AgentStatus, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Session, Size};
 
 use crate::backend::{Backend, ConnectionState, Wakeup};
@@ -256,6 +256,14 @@ impl Backend for InProcessBackend {
 
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
         self.get(id).map(|e| e.info(id))
+    }
+
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        let e = self.get(id)?;
+        if e.session.exited().is_some() {
+            return None;
+        }
+        twenty2nd_agent::proc_start::foreground_detail(e.session.foreground_pgid()?)
     }
 
     fn connection(&self) -> ConnectionState {

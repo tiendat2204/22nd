@@ -30,7 +30,7 @@ use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
-    apply, ClientMsg, DaemonMsg, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION,
+    apply, ClientMsg, DaemonMsg, SessionDetail, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION,
 };
 use twenty2nd_term::{Screen, Size};
 
@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A kill is answered once the process tree is gone: up to the daemon's 1 s SIGHUP grace plus
 /// 2 s to confirm a SIGKILL, with margin.
 const KILL_TIMEOUT: Duration = Duration::from_secs(8);
+/// A session's `Detail` answer is reused this long: one request per pane per second at most.
+const DETAIL_TTL: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_RETRY: Duration = Duration::from_millis(50);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -215,6 +217,9 @@ fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Res
     Ok(())
 }
 
+/// (epoch asked in, when, answer)
+type CachedDetail = (u64, Instant, Option<SessionDetail>);
+
 struct Shared {
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
@@ -232,6 +237,11 @@ struct Shared {
     closed: AtomicBool,
     /// Set by `connect_upgrading` when it kept a daemon of another build.
     upgrade_warning: Mutex<Option<String>>,
+    /// Last `Detail` answer per session: (epoch asked in, when, answer).
+    detail_cache: Mutex<HashMap<SessionId, CachedDetail>>,
+    /// Test hook: number of `Detail` requests written.
+    #[cfg(test)]
+    detail_sent: AtomicU32,
     /// Test hook: runs in `send_session` after a kill request was written (under the writer
     /// lock).
     #[cfg(test)]
@@ -369,7 +379,9 @@ impl Shared {
                 }
                 self.wake();
             }
-            DaemonMsg::Spawned { req, .. } | DaemonMsg::Sessions { req, .. } => {
+            DaemonMsg::Spawned { req, .. }
+            | DaemonMsg::Sessions { req, .. }
+            | DaemonMsg::Detail { req, .. } => {
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
                 }
@@ -558,6 +570,9 @@ impl DaemonClient {
             }),
             closed: AtomicBool::new(false),
             upgrade_warning: Mutex::new(None),
+            detail_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            detail_sent: AtomicU32::new(0),
             #[cfg(test)]
             after_kill_write: Mutex::new(None),
         });
@@ -824,6 +839,41 @@ impl EpochScoped<'_> {
         )
     }
 
+    /// The session's foreground program (basename), pid and start time. Blocks for the
+    /// daemon's answer (up to 5 s), so call it off the UI thread. Cached for one second per
+    /// session. `None` for an unknown or exited session, another epoch, or no answer.
+    pub fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        let current = lock(&self.shared.welcome).epoch;
+        let epoch = self.epoch.unwrap_or(current);
+        if let Some((e, at, d)) = lock(&self.shared.detail_cache).get(&id) {
+            if *e == epoch && at.elapsed() < DETAIL_TTL {
+                return d.clone();
+            }
+        }
+        let (req, rx) = self.shared.new_request();
+        let sent = self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Other,
+            &ClientMsg::Detail { req, session: id },
+        );
+        if sent.is_err() {
+            lock(&self.shared.pending).remove(&req);
+            return None;
+        }
+        #[cfg(test)]
+        self.shared.detail_sent.fetch_add(1, Ordering::SeqCst);
+        let detail = match self.shared.reply(req, &rx, REQUEST_TIMEOUT, None) {
+            Ok(DaemonMsg::Detail { detail, .. }) => detail,
+            _ => None,
+        };
+        // An answer is only filed under the epoch it was asked in.
+        if lock(&self.shared.welcome).epoch == epoch {
+            lock(&self.shared.detail_cache).insert(id, (epoch, Instant::now(), detail.clone()));
+        }
+        detail
+    }
+
     /// Kill the session's process tree and forget the session. `Ok` only once the daemon
     /// acknowledged the kill, which it does when the whole process tree is gone; `Err` when it
     /// refused it (e.g. the session is being handed over to a new daemon), could not confirm
@@ -931,6 +981,10 @@ impl Backend for DaemonClient {
         lock(&self.shared.infos).get(&id).cloned()
     }
 
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        self.unscoped().detail(id)
+    }
+
     fn connection(&self) -> ConnectionState {
         lock(&self.shared.state).clone()
     }
@@ -976,6 +1030,8 @@ mod tests {
             }),
             closed: AtomicBool::new(false),
             upgrade_warning: Mutex::new(None),
+            detail_cache: Mutex::new(HashMap::new()),
+            detail_sent: AtomicU32::new(0),
             after_kill_write: Mutex::new(None),
         })
     }
@@ -1038,6 +1094,51 @@ mod tests {
             Some("new".to_owned()),
             "the old epoch's kill removed the new epoch's session"
         );
+    }
+
+    /// P1: two `detail` calls within a second send one `Detail` frame; the answer carries
+    /// the daemon's data, and a wrong epoch asks nothing.
+    #[test]
+    fn client_detail_is_cached() {
+        let (conn, daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let det = SessionDetail {
+            fg_pid: 42,
+            fg_name: "claude".into(),
+            fg_started_unix: 1_000,
+        };
+        let fake = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let det = det.clone();
+            move || {
+                let mut daemon = daemon;
+                let ClientMsg::Detail { req, session } =
+                    read_frame::<ClientMsg>(&mut daemon, MAX_FRAME).expect("Detail")
+                else {
+                    panic!("expected Detail");
+                };
+                assert_eq!(session, 7);
+                shared.dispatch(DaemonMsg::Detail {
+                    req,
+                    detail: Some(det),
+                });
+            }
+        });
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        assert_eq!(scoped.detail(7), Some(det.clone()));
+        assert_eq!(scoped.detail(7), Some(det));
+        fake.join().unwrap();
+        assert_eq!(shared.detail_sent.load(Ordering::SeqCst), 1);
+        let other = EpochScoped {
+            shared: &shared,
+            epoch: Some(9),
+        };
+        assert_eq!(other.detail(7), None);
+        assert_eq!(shared.detail_sent.load(Ordering::SeqCst), 1);
     }
 
     /// Hardening H2: a kill succeeds only when the daemon acknowledges it; a refusal (here:

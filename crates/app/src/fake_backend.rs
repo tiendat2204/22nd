@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use twenty2nd_client::{Backend, ConnectionState, Wakeup};
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Size};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub struct FakeBackend {
     pub prompt_on_spawn: Mutex<bool>,
     /// Every spawn's full spec, in order.
     pub specs: Mutex<Vec<SpawnSpec>>,
+    /// What `detail` answers per session.
+    pub details: Mutex<BTreeMap<SessionId, SessionDetail>>,
+    /// The thread of every `detail` call, in order.
+    pub detail_threads: Mutex<Vec<std::thread::ThreadId>>,
 }
 
 impl FakeBackend {
@@ -197,6 +201,11 @@ impl Backend for FakeBackend {
         lock(&self.infos).get(&id).cloned()
     }
 
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        lock(&self.detail_threads).push(std::thread::current().id());
+        lock(&self.details).get(&id).cloned()
+    }
+
     fn connection(&self) -> ConnectionState {
         ConnectionState::Connected
     }
@@ -276,6 +285,11 @@ impl Backend for ScopedFake {
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
         self.check().ok()?;
         self.inner.info(id)
+    }
+
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        self.check().ok()?;
+        self.inner.detail(id)
     }
 
     fn connection(&self) -> ConnectionState {

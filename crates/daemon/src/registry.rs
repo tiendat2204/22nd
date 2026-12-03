@@ -413,6 +413,16 @@ impl Registry {
         Ok(())
     }
 
+    /// The session's foreground process (basename, pid, start time) from the process table.
+    /// `None` for an unknown or exited session. Reads no argv.
+    pub fn detail(&self, id: SessionId) -> Option<twenty2nd_proto::SessionDetail> {
+        let e = self.get(id)?;
+        if e.session.exited().is_some() {
+            return None;
+        }
+        twenty2nd_agent::proc_start::foreground_detail(e.session.foreground_pgid()?)
+    }
+
     pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
         self.entry(id)?.session.scroll(lines);
         self.broadcast(RegistryEvent::Dirty(id));

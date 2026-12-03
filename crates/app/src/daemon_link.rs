@@ -12,7 +12,7 @@ use anyhow::bail;
 use twenty2nd_client::daemon::DaemonClient;
 use twenty2nd_client::{Backend, ConnectionState, Wakeup};
 use twenty2nd_proto::paths::Paths;
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Size};
 
 /// First wait before reaching the daemon again after the client gave up; doubles per failed
@@ -286,6 +286,10 @@ impl Backend for ScopedLink {
         self.on_epoch(&client).then(|| client.info(id)).flatten()
     }
 
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        self.link.inner.client().scoped(self.epoch).detail(id)
+    }
+
     fn connection(&self) -> ConnectionState {
         self.link.connection()
     }
@@ -340,6 +344,10 @@ impl Backend for DaemonLink {
 
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
         self.inner.client().info(id)
+    }
+
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        self.inner.client().detail(id)
     }
 
     fn connection(&self) -> ConnectionState {

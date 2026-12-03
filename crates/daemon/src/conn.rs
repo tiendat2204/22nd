@@ -230,6 +230,10 @@ fn handle(
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
         // Answered from the kill thread once the process tree is gone (or could not be
         // confirmed gone): the app deletes the worktree only after `Killed`.
+        ClientMsg::Detail { req, session } => Some(DaemonMsg::Detail {
+            req,
+            detail: registry.detail(session),
+        }),
         ClientMsg::KillReq { req, session } => {
             let out = Arc::clone(shared);
             registry

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Size};
 
 /// Called on any screen or info change, from a background thread. Must not block.
@@ -31,6 +31,11 @@ pub trait Backend: Send + Sync {
     /// Latest mirrored screen.
     fn screen(&self, id: SessionId) -> Option<Screen>;
     fn info(&self, id: SessionId) -> Option<SessionInfo>;
+    /// The session's foreground program (basename only), pid and start time, from the process
+    /// table. May block on the daemon: call it off the UI thread. `None` when unknown.
+    fn detail(&self, _id: SessionId) -> Option<SessionDetail> {
+        None
+    }
     fn connection(&self) -> ConnectionState;
     /// Called on any screen or info change.
     fn set_wakeup(&self, f: Wakeup);
