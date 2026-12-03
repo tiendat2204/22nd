@@ -580,10 +580,11 @@ impl DaemonClient {
     /// signalling it, and wait (up to 10 s) until a daemon of the new build answers. Other
     /// clients of the old daemon reconnect on their own and keep their mirrors.
     ///
-    /// When the upgrade does not happen (another upgrade holds the daemon busy, or it cannot
-    /// be taken over) but the old daemon is still connected, that client is returned, with
-    /// [`upgrade_warning`](Self::upgrade_warning) set, rather than an error: 500 ms after the
-    /// takeover daemon exited (time for a concurrent upgrade to land), or after the 10 s.
+    /// When the upgrade does not happen (the takeover daemon cannot be launched, another
+    /// upgrade holds the daemon busy, or it cannot be taken over) but the old daemon is still
+    /// connected, that client is returned, with [`upgrade_warning`](Self::upgrade_warning)
+    /// set, rather than an error: at once when the launch fails, 500 ms after the takeover
+    /// daemon exited (time for a concurrent upgrade to land), or after the 10 s.
     pub fn connect_upgrading(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
         let want = build_id(daemon_exe)
             .with_context(|| format!("build id of {}", daemon_exe.display()))?;
@@ -595,7 +596,19 @@ impl DaemonClient {
             // A daemon answered but refused us: it still accepts a takeover.
             Err(_) => None,
         };
-        let exited = launch(paths, daemon_exe, &["--takeover"])?;
+        let exited = match launch(paths, daemon_exe, &["--takeover"]) {
+            Ok(exited) => exited,
+            // Could not even start the takeover daemon (log not openable, exe not runnable):
+            // the running daemon is untouched, keep using it.
+            Err(e) => {
+                return match current {
+                    Some(client) if client.connection() == ConnectionState::Connected => {
+                        Ok(client.keep_old_daemon(paths, &format!("{e:#}")))
+                    }
+                    _ => Err(e.context("daemon upgrade failed")),
+                };
+            }
+        };
         let deadline = Instant::now() + UPGRADE_TIMEOUT;
         let mut gave_up_at: Option<Instant> = None;
         let failed = |why: &str| {
@@ -647,14 +660,9 @@ impl DaemonClient {
                     } else {
                         "no daemon of the new build answered within 10 s"
                     };
-                    let warning = format!(
-                        "daemon upgrade failed: {why} (see {}); still using the running daemon (build {})",
-                        paths.daemon_log().display(),
-                        client.daemon_build()
-                    );
-                    eprintln!("22nd: {warning}");
-                    *lock(&client.shared.upgrade_warning) = Some(warning);
-                    return current.ok_or_else(|| failed("no client"));
+                    return current
+                        .map(|c| c.keep_old_daemon(paths, why))
+                        .ok_or_else(|| failed("no client"));
                 }
                 std::thread::sleep(UPGRADE_POLL);
                 continue;
@@ -675,6 +683,19 @@ impl DaemonClient {
             }
             std::thread::sleep(UPGRADE_POLL);
         }
+    }
+
+    /// The upgrade did not happen: keep this client of the running daemon, with
+    /// [`upgrade_warning`](Self::upgrade_warning) saying `why`.
+    fn keep_old_daemon(self, paths: &Paths, why: &str) -> DaemonClient {
+        let warning = format!(
+            "daemon upgrade failed: {why} (see {}); still using the running daemon (build {})",
+            paths.daemon_log().display(),
+            self.daemon_build()
+        );
+        eprintln!("22nd: {warning}");
+        *lock(&self.shared.upgrade_warning) = Some(warning);
+        self
     }
 
     /// Why [`connect_upgrading`](Self::connect_upgrading) kept a daemon of another build

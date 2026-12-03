@@ -1406,3 +1406,48 @@ fn takeover_nudge_keeps_alt_screen_bottom_row() {
     let info = c.list().into_iter().find(|s| s.id == id).expect("listed");
     assert_eq!(info.size, SIZE);
 }
+
+/// Hardening H4: when the takeover daemon cannot even be launched, the healthy connection to
+/// the running daemon is kept (with a warning) instead of being dropped for an error.
+fn launch_failure_keeps_the_old_daemon(break_launch: impl FnOnce(&Paths, &Path)) {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(first.daemon_pid());
+    let id = first.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    drop(first);
+
+    break_launch(&paths, &b);
+    let client =
+        DaemonClient::connect_upgrading(&paths, &b).expect("a usable client, not an error");
+    pids.0.push(client.daemon_pid());
+    assert_eq!(client.daemon_build(), build_id(&a).unwrap());
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    let warning = client
+        .upgrade_warning()
+        .expect("the caller learns the upgrade failed");
+    assert!(warning.contains("upgrade failed"), "{warning}");
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    kill_sessions(&client);
+}
+
+#[test]
+fn takeover_spawn_failure_returns_usable_client() {
+    use std::os::unix::fs::PermissionsExt;
+    launch_failure_keeps_the_old_daemon(|_, b| {
+        // Still a file with a build id, but it cannot be executed.
+        std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o644)).unwrap();
+    });
+}
+
+#[test]
+fn takeover_log_open_failure_returns_usable_client() {
+    launch_failure_keeps_the_old_daemon(|paths, _| {
+        // The running daemon keeps its open log; a new one cannot open the path.
+        std::fs::remove_file(paths.daemon_log()).unwrap();
+        std::fs::create_dir(paths.daemon_log()).unwrap();
+    });
+}
