@@ -107,6 +107,10 @@ fn screen_has(scr: &Screen, needle: &str) -> bool {
 }
 
 fn start_daemon(paths: &Paths) -> Child {
+    start_daemon_in(paths)
+}
+
+fn start_daemon_in(paths: &Paths) -> Child {
     let child = Command::new(exe())
         .env("TWENTY2ND_HOME", &paths.root)
         .stdin(Stdio::null())
@@ -315,4 +319,47 @@ fn client_clamps_sizes_like_the_daemon() {
             .is_some_and(|s| s.size == Size { cols: 2, rows: 1 })
     });
     kill_sessions(&client);
+}
+
+#[test]
+fn epoch_change_drops_mirrors() {
+    let (_dir, paths) = temp_home();
+    let mut old = start_daemon(&paths);
+    let client = DaemonClient::connect(&paths).expect("connect");
+    let id = client.spawn(sh("echo OLD; sleep 30"), SIZE).unwrap();
+    client.attach(id).unwrap();
+    wait_until("OLD", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| screen_has(&s, "OLD"))
+    });
+
+    // A new daemon (new epoch) that has its own session with the same id, prepared on a
+    // separate home so the client cannot reach it before it is ready.
+    let (_dir2, other) = temp_home();
+    let mut new = start_daemon_in(&other);
+    let helper = DaemonClient::connect(&other).expect("helper");
+    let new_id = helper.spawn(sh("echo NEW; sleep 30"), SIZE).unwrap();
+    assert_eq!(new_id, id, "both daemons hand out the same first id");
+
+    old.kill().unwrap();
+    old.wait().unwrap();
+    // Point the client's socket path at the new daemon.
+    std::fs::rename(other.socket(), paths.socket()).expect("move socket");
+    wait_until("Connected to the new daemon", TIMEOUT, || {
+        client.connection() == ConnectionState::Connected && client.daemon_pid() == new.id()
+    });
+    // The session with this id is a different one: it must not stay attached.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        client.screen(id).is_none(),
+        "mirror survived an epoch change"
+    );
+    assert_eq!(
+        client.info(id).map(|i| i.id),
+        Some(id),
+        "infos come from the new list"
+    );
+
+    kill_sessions(&helper);
+    let _ = new.kill();
+    let _ = new.wait();
 }

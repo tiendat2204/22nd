@@ -41,7 +41,7 @@ fn reject(stream: &mut UnixStream, message: String) {
 
 /// Read `Hello` and answer `Welcome`; `false` (after an `Error`) when the peer is not a
 /// compatible client.
-fn handshake(stream: &mut UnixStream, build: &str) -> Result<bool, FrameError> {
+fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<bool, FrameError> {
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
     match first {
@@ -71,6 +71,7 @@ fn handshake(stream: &mut UnixStream, build: &str) -> Result<bool, FrameError> {
             pid: std::process::id(),
         },
     )?;
+    write_frame(stream, &DaemonMsg::Epoch { epoch })?;
     Ok(true)
 }
 
@@ -109,8 +110,8 @@ impl Shared {
 }
 
 /// Serve one connection until the peer goes away.
-pub fn serve(mut stream: UnixStream, registry: Arc<Registry>, build: &str) {
-    if !matches!(handshake(&mut stream, build), Ok(true)) {
+pub fn serve(mut stream: UnixStream, registry: Arc<Registry>, build: &str, epoch: u64) {
+    if !matches!(handshake(&mut stream, build, epoch), Ok(true)) {
         return;
     }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));

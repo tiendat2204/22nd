@@ -354,12 +354,77 @@ fn welcome_reports_protocol_and_build() {
             build,
             pid,
         } => {
-            assert_eq!(protocol, 1);
+            assert_eq!(protocol, 2);
             assert!(!build.is_empty());
             assert_eq!(pid, d.pid());
         }
         other => panic!("expected Welcome, got {other:?}"),
     }
+    let epoch = |s: &mut UnixStream| match read_frame::<DaemonMsg>(s, MAX_FRAME).expect("epoch") {
+        DaemonMsg::Epoch { epoch } => epoch,
+        other => panic!("expected Epoch after Welcome, got {other:?}"),
+    };
+    let first = epoch(&mut s);
+    // Every connection to the same daemon sees the same epoch.
+    let mut again = raw_hello(&d.paths(), PROTOCOL_VERSION);
+    let _welcome = read_frame::<DaemonMsg>(&mut again, MAX_FRAME).expect("welcome");
+    assert_eq!(epoch(&mut again), first);
+}
+
+#[test]
+fn idle_exit_is_cancelled_by_a_late_client() {
+    let home = temp_home();
+    let paths = Paths {
+        root: home.path().to_path_buf(),
+    };
+    let mut child = daemon_cmd(home.path())
+        .env("TWENTY2ND_IDLE_EXIT_SECS", "1")
+        .spawn()
+        .expect("spawn");
+    let start = Instant::now();
+    while !paths.socket().exists() {
+        assert!(start.elapsed() < TIMEOUT, "socket never came up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A second name for the same listening socket, so we can still reach the daemon after it
+    // removed `daemon.sock` to start its idle exit.
+    let alt = paths.root.join("alt.sock");
+    std::fs::hard_link(paths.socket(), &alt).expect("link socket");
+    while paths.socket().exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("daemon exited before removing its socket: {status}");
+        }
+        assert!(start.elapsed() < TIMEOUT, "idle exit never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut s = UnixStream::connect(&alt).expect("connect during idle exit");
+    write_frame(
+        &mut s,
+        &ClientMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame::<DaemonMsg>(&mut s, MAX_FRAME),
+        Ok(DaemonMsg::Welcome { .. })
+    ));
+    // The daemon noticed us, cancelled the exit and serves on daemon.sock again.
+    let start = Instant::now();
+    while UnixStream::connect(paths.socket()).is_err() {
+        assert!(start.elapsed() < TIMEOUT, "socket never rebound");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.try_wait().unwrap().is_none(), "daemon exited");
+    drop(s);
+    // With the client gone it exits for idleness after all.
+    let status = wait_exit(&mut child, Duration::from_secs(4));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(status.map(|s| s.code()), Some(Some(0)));
 }
 
 #[test]
@@ -371,7 +436,7 @@ fn protocol_mismatch_is_rejected() {
         DaemonMsg::Error { req, message } => {
             assert_eq!(req, None);
             assert!(message.contains("protocol mismatch"), "{message}");
-            assert!(message.contains("daemon 1, client 999"), "{message}");
+            assert!(message.contains("daemon 2, client 999"), "{message}");
         }
         other => panic!("expected Error, got {other:?}"),
     }

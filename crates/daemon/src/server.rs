@@ -95,6 +95,7 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
         );
     }
     let registry = Registry::new(1, probe_factory);
+    let epoch = new_epoch();
     let clients = Arc::new(AtomicUsize::new(0));
     let serve = || -> anyhow::Result<()> {
         let listener = bind(&socket)?;
@@ -104,7 +105,7 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
                 let clients = Arc::clone(&clients);
                 let registry = Arc::clone(&registry);
                 let build = build.clone();
-                move || accept_loop(listener, registry, clients, build)
+                move || accept_loop(listener, registry, clients, build, epoch)
             })
             .context("spawn accept thread")?;
         log(format_args!("listening"));
@@ -143,6 +144,13 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A random, non-zero id for this daemon's sessions (see `DaemonMsg::Epoch`).
+fn new_epoch() -> u64 {
+    // SAFETY: arc4random takes no arguments and cannot fail.
+    let (hi, lo) = unsafe { (libc::arc4random(), libc::arc4random()) };
+    ((u64::from(hi) << 32) | u64::from(lo)).max(1)
+}
+
 /// Bind the socket (replacing any stale file: the caller holds the lock) with mode 0600.
 fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
     match std::fs::remove_file(socket) {
@@ -162,6 +170,7 @@ fn accept_loop(
     registry: Arc<Registry>,
     clients: Arc<AtomicUsize>,
     build: String,
+    epoch: u64,
 ) {
     for stream in listener.incoming() {
         let stream = match stream {
@@ -183,7 +192,7 @@ fn accept_loop(
             .name("22nd-conn".into())
             .spawn(move || {
                 let _guard = guard;
-                conn::serve(stream, registry, &build);
+                conn::serve(stream, registry, &build, epoch);
             });
         if let Err(e) = spawned {
             log(format_args!("spawn connection thread: {e}"));

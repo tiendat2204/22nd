@@ -53,6 +53,8 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Welcome {
     build: String,
     pid: u32,
+    /// `DaemonMsg::Epoch`; 0 before the first connection.
+    epoch: u64,
 }
 
 /// Connect and say `Hello`; returns the stream (no read timeout) and the daemon's `Welcome`.
@@ -71,8 +73,12 @@ fn handshake(paths: &Paths) -> anyhow::Result<(UnixStream, Welcome)> {
     )?;
     match read_frame::<DaemonMsg>(&mut stream, MAX_FRAME)? {
         DaemonMsg::Welcome { build, pid, .. } => {
+            let epoch = match read_frame::<DaemonMsg>(&mut stream, MAX_FRAME)? {
+                DaemonMsg::Epoch { epoch } => epoch,
+                _ => bail!("daemon sent no epoch after Welcome"),
+            };
             stream.set_read_timeout(None)?;
-            Ok((stream, Welcome { build, pid }))
+            Ok((stream, Welcome { build, pid, epoch }))
         }
         DaemonMsg::Error { message, .. } => bail!("daemon refused connection: {message}"),
         _ => bail!("daemon sent an unexpected first frame"),
@@ -242,7 +248,7 @@ impl Shared {
     /// Handle one frame from the daemon.
     fn dispatch(&self, msg: DaemonMsg) {
         match msg {
-            DaemonMsg::Welcome { .. } => {}
+            DaemonMsg::Welcome { .. } | DaemonMsg::Epoch { .. } => {}
             DaemonMsg::Spawned { req, .. } | DaemonMsg::Sessions { req, .. } => {
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
@@ -292,7 +298,12 @@ impl Shared {
     fn resync(&self, stream: UnixStream, welcome: Welcome) -> anyhow::Result<UnixStream> {
         let mut reader = stream.try_clone()?;
         reader.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-        *lock(&self.welcome) = welcome;
+        let previous = std::mem::replace(&mut *lock(&self.welcome), welcome).epoch;
+        if previous != 0 && previous != lock(&self.welcome).epoch {
+            // A different daemon lineage: its session ids name other sessions. Forget all.
+            lock(&self.mirrors).clear();
+            lock(&self.infos).clear();
+        }
         *lock(&self.writer) = Some(stream);
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         self.send(&ClientMsg::List { req })?;
@@ -409,6 +420,7 @@ impl DaemonClient {
             welcome: Mutex::new(Welcome {
                 build: String::new(),
                 pid: 0,
+                epoch: 0,
             }),
             closed: AtomicBool::new(false),
         });
