@@ -508,7 +508,10 @@ impl Registry {
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
-                let confirmed = kill::terminate(&entry.session, KILL_GRACE);
+                // A panic must still answer every waiter (as not confirmed).
+                let confirmed =
+                    crate::server::survive("kill", || kill::terminate(&entry.session, KILL_GRACE))
+                        .unwrap_or(false);
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
                 drop(entry);
