@@ -142,6 +142,43 @@ struct Terminating {
     waiters: Vec<KillDone>,
 }
 
+/// How a scrollback search ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SearchOutcome {
+    /// Matches (top to bottom, capped) and the scrollback size their lines are relative to.
+    Found(Vec<twenty2nd_term::Match>, u32),
+    /// Abandoned because a takeover is draining the daemon; the client should hear that.
+    Interrupted,
+}
+
+type SearchDone = Box<dyn FnOnce(SearchOutcome) + Send>;
+
+struct SearchJob {
+    query: String,
+    opts: twenty2nd_term::SearchOpts,
+    done: SearchDone,
+}
+
+/// One session's search state: a single worker thread at most; a newer request replaces the
+/// one waiting (and makes the running scan stop at its next chunk).
+#[derive(Default)]
+struct SearchSlot {
+    /// Bumped by every request; a scan is current only while it holds the latest.
+    gen: u64,
+    running: bool,
+    pending: Option<(u64, SearchJob)>,
+}
+
+#[derive(Default)]
+struct Searches {
+    slots: HashMap<SessionId, SearchSlot>,
+    /// Worker threads alive.
+    threads: usize,
+}
+
+/// Searches running at once over all sessions; more are refused with an error.
+const MAX_SEARCH_THREADS: usize = 4;
+
 struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
@@ -161,6 +198,10 @@ pub struct Registry {
     inner: Mutex<Inner>,
     subscribers: Mutex<Vec<Subscriber>>,
     probe_factory: ProbeFactory,
+    searches: Mutex<Searches>,
+    /// Test hook: runs before every search chunk.
+    #[cfg(test)]
+    search_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn basename(program: &str) -> String {
@@ -185,6 +226,9 @@ impl Registry {
             }),
             subscribers: Mutex::new(Vec::new()),
             probe_factory,
+            searches: Mutex::default(),
+            #[cfg(test)]
+            search_hook: Mutex::new(None),
         })
     }
 
@@ -440,6 +484,123 @@ impl Registry {
         twenty2nd_agent::proc_start::foreground_detail(e.session.foreground_pgid()?)
     }
 
+    /// Search the session's scrollback and screen on a worker thread (chunked, so the PTY
+    /// reader and other sessions keep going), then `done` there. `Err` for an unknown session
+    /// or when [`MAX_SEARCH_THREADS`] searches are already running.
+    ///
+    /// At most one search runs per session: a newer request for it replaces any waiting one
+    /// and stops the running scan at its next chunk; the replaced requests are dropped without
+    /// an answer (the client only wants the newest). `done` is also not called when the session
+    /// was removed meanwhile. A takeover (`freeze_all`) stops every scan at its next chunk and
+    /// they answer [`SearchOutcome::Interrupted`], so a search never delays the handoff by more
+    /// than one chunk.
+    pub fn search_then(
+        &self,
+        id: SessionId,
+        query: String,
+        opts: twenty2nd_term::SearchOpts,
+        done: impl FnOnce(SearchOutcome) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let entry = self.entry(id)?;
+        let job = SearchJob {
+            query,
+            opts,
+            done: Box::new(done),
+        };
+        let mut st = lock(&self.searches);
+        let threads = st.threads;
+        let slot = st.slots.entry(id).or_default();
+        if !slot.running && threads >= MAX_SEARCH_THREADS {
+            if slot.pending.is_none() {
+                st.slots.remove(&id);
+            }
+            bail!("too many searches running; try again");
+        }
+        slot.gen += 1;
+        let gen = slot.gen;
+        if slot.running {
+            slot.pending = Some((gen, job));
+            return Ok(());
+        }
+        slot.running = true;
+        st.threads += 1;
+        drop(st);
+        let me = self.me.clone();
+        let spawned = std::thread::Builder::new()
+            .name("22nd-search".into())
+            .spawn(move || {
+                drop(entry);
+                if let Some(registry) = me.upgrade() {
+                    registry.search_worker(id, gen, job);
+                }
+            });
+        if let Err(e) = spawned {
+            let mut st = lock(&self.searches);
+            st.threads -= 1;
+            st.slots.remove(&id);
+            bail!("spawn search thread: {e}");
+        }
+        Ok(())
+    }
+
+    /// Run `first`, then whatever was requested meanwhile, until nothing waits.
+    fn search_worker(&self, id: SessionId, gen: u64, first: SearchJob) {
+        let mut next = Some((gen, first));
+        while let Some((gen, job)) = next.take() {
+            let outcome =
+                crate::server::survive("search", || self.run_search(id, gen, &job)).unwrap_or(None);
+            if let Some(outcome) = outcome {
+                (job.done)(outcome);
+            }
+            let mut st = lock(&self.searches);
+            let slot = st.slots.entry(id).or_default();
+            next = slot.pending.take();
+            if next.is_none() {
+                slot.running = false;
+                st.slots.remove(&id);
+                st.threads -= 1;
+            }
+        }
+    }
+
+    /// One scan. `None`: nothing to answer (replaced by a newer request, or the session is
+    /// gone).
+    fn run_search(&self, id: SessionId, gen: u64, job: &SearchJob) -> Option<SearchOutcome> {
+        let current = || {
+            lock(&self.searches)
+                .slots
+                .get(&id)
+                .is_some_and(|s| s.gen == gen)
+        };
+        let entry = self.get(id)?;
+        let stop = || {
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.search_hook).clone() {
+                hook();
+            }
+            !current() || lock(&self.inner).draining || !self.contains(id)
+        };
+        let found = entry.session.search_until(&job.query, job.opts, &stop);
+        // Release the session before answering: a takeover waits for the last holder.
+        drop(entry);
+        match found {
+            Some((matches, history)) if current() && self.contains(id) => Some(
+                SearchOutcome::Found(matches, history.min(u32::MAX as usize) as u32),
+            ),
+            Some(_) => None,
+            // A takeover takes the session out of the registry, so check it first.
+            None if lock(&self.inner).draining && current() => Some(SearchOutcome::Interrupted),
+            None => None,
+        }
+    }
+
+    /// Scroll the viewport so the live-relative `line` is visible.
+    pub fn scroll_to(&self, id: SessionId, line: i32) -> anyhow::Result<()> {
+        self.entry(id)?.session.scroll_to(line);
+        self.broadcast(RegistryEvent::Dirty(id));
+        Ok(())
+    }
+
     pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
         self.entry(id)?.session.scroll(lines);
         self.broadcast(RegistryEvent::Dirty(id));
@@ -614,6 +775,7 @@ fn unwrap_entry(mut entry: Arc<Entry>) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use twenty2nd_agent::null_probe_factory;
     use twenty2nd_term::CommandSpec;
@@ -629,6 +791,140 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    /// A session with `lines` rows of scrollback.
+    fn session_with_history(reg: &Registry, lines: usize) -> SessionId {
+        let id = reg
+            .spawn(
+                sh(&format!(
+                    "for i in $(seq 1 {lines}); do echo \"row $i foo\"; done; sleep 30"
+                )),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            let (tx, rx) = mpsc::channel();
+            reg.search_then(id, format!("row {lines} "), Default::default(), move |o| {
+                let _ = tx.send(o);
+            })
+            .unwrap();
+            if let Ok(SearchOutcome::Found(m, _)) = rx.recv_timeout(Duration::from_secs(5)) {
+                if !m.is_empty() {
+                    return id;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Review 1: fifty rapid searches of one session run on one thread, and only the last is
+    /// answered.
+    #[test]
+    fn rapid_searches_run_one_at_a_time_and_only_the_last_answers() {
+        let reg = Registry::new(1, null_probe_factory());
+        let id = session_with_history(&reg, 3000);
+        // Slow every chunk so the scan outlives the burst; record how many threads ran.
+        let peak = Arc::new(AtomicUsize::new(0));
+        *lock(&reg.search_hook) = Some(Arc::new({
+            let reg = Arc::downgrade(&reg);
+            let peak = Arc::clone(&peak);
+            move || {
+                if let Some(reg) = reg.upgrade() {
+                    peak.fetch_max(lock(&reg.searches).threads, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        let (tx, rx) = mpsc::channel();
+        for n in 0..50u32 {
+            let tx = tx.clone();
+            reg.search_then(id, "foo".into(), Default::default(), move |o| {
+                let _ = tx.send((n, o));
+            })
+            .unwrap();
+        }
+        let (n, outcome) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(n, 49, "the newest answered");
+        assert!(matches!(outcome, SearchOutcome::Found(..)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(rx.try_recv().is_err(), "an older search answered too");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "one search thread");
+        assert_eq!(lock(&reg.searches).threads, 0, "worker exited");
+        reg.kill(id).unwrap();
+    }
+
+    #[test]
+    fn searches_over_the_cap_are_refused() {
+        let reg = Registry::new(1, null_probe_factory());
+        let ids: Vec<_> = (0..=MAX_SEARCH_THREADS)
+            .map(|_| session_with_history(&reg, 300))
+            .collect();
+        let gate = Arc::new(AtomicBool::new(true));
+        *lock(&reg.search_hook) = Some(Arc::new({
+            let gate = Arc::clone(&gate);
+            move || {
+                while gate.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }));
+        let mut results = Vec::new();
+        for id in &ids {
+            results.push(reg.search_then(*id, "foo".into(), Default::default(), |_| {}));
+        }
+        gate.store(false, Ordering::SeqCst);
+        assert!(results[..MAX_SEARCH_THREADS].iter().all(Result::is_ok));
+        assert!(results[MAX_SEARCH_THREADS].is_err(), "fifth refused");
+        for id in ids {
+            reg.kill(id).unwrap();
+        }
+    }
+
+    /// Review 2: a takeover is not held up by a long scan; the search answers `Interrupted`.
+    #[test]
+    fn a_takeover_interrupts_a_running_search() {
+        let reg = Registry::new(1, null_probe_factory());
+        let id = session_with_history(&reg, 3000);
+        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(20))));
+        let (tx, rx) = mpsc::channel();
+        reg.search_then(id, "foo".into(), Default::default(), move |o| {
+            let _ = tx.send(o);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        let frozen = reg.freeze_all();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "freeze waited {:?} for the scan",
+            t.elapsed()
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SearchOutcome::Interrupted
+        );
+        for (_, f) in frozen {
+            drop(Session::adopt(f));
+        }
+    }
+
+    /// Review 4: a session removed during the scan gets no answer.
+    #[test]
+    fn no_answer_for_a_session_removed_during_the_scan() {
+        let reg = Registry::new(1, null_probe_factory());
+        let id = session_with_history(&reg, 3000);
+        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(10))));
+        let (tx, rx) = mpsc::channel();
+        reg.search_then(id, "foo".into(), Default::default(), move |o| {
+            let _ = tx.send(o);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        reg.kill(id).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
     }
 
     /// Follow-up A: killing a session whose leader was reaped long ago must not signal the

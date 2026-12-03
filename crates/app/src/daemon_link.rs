@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use anyhow::bail;
 use twenty2nd_client::daemon::DaemonClient;
-use twenty2nd_client::{Backend, ConnectionState, Wakeup};
+use twenty2nd_client::{Backend, ConnectionState, SearchPoll, Wakeup};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Screen, SearchOpts, Size};
 
 /// First wait before reaching the daemon again after the client gave up; doubles per failed
 /// attempt up to `RETRY_MAX`.
@@ -290,6 +290,30 @@ impl Backend for ScopedLink {
         self.link.inner.client().scoped(self.epoch).detail(id)
     }
 
+    fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
+        self.link
+            .inner
+            .client()
+            .scoped(self.epoch)
+            .search_start(id, query, opts)
+    }
+
+    fn search_poll(&self, id: SessionId, ticket: u64) -> SearchPoll {
+        self.link
+            .inner
+            .client()
+            .scoped(self.epoch)
+            .search_poll(id, ticket)
+    }
+
+    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+        self.link
+            .inner
+            .client()
+            .scoped(self.epoch)
+            .scroll_to(id, line)
+    }
+
     fn connection(&self) -> ConnectionState {
         self.link.connection()
     }
@@ -348,6 +372,18 @@ impl Backend for DaemonLink {
 
     fn detail(&self, id: SessionId) -> Option<SessionDetail> {
         self.inner.client().detail(id)
+    }
+
+    fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
+        self.inner.client().search_start(id, query, opts)
+    }
+
+    fn search_poll(&self, id: SessionId, ticket: u64) -> SearchPoll {
+        self.inner.client().search_poll(id, ticket)
+    }
+
+    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+        self.inner.client().scroll_to(id, line)
     }
 
     fn connection(&self) -> ConnectionState {

@@ -32,9 +32,9 @@ use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
     apply, ClientMsg, DaemonMsg, SessionDetail, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION,
 };
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Screen, SearchOpts, Size};
 
-use crate::backend::{Backend, ConnectionState, Wakeup};
+use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A kill is answered once the process tree is gone: up to the daemon's 1 s SIGHUP grace plus
@@ -220,6 +220,12 @@ fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Res
 /// (epoch asked in, when, answer)
 type CachedDetail = (u64, Instant, Option<SessionDetail>);
 
+/// The newest search of one session: its request id and, once the daemon answered, the result.
+struct SearchSlot {
+    req: u32,
+    result: Option<SearchResult>,
+}
+
 struct Shared {
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
@@ -237,6 +243,8 @@ struct Shared {
     closed: AtomicBool,
     /// Set by `connect_upgrading` when it kept a daemon of another build.
     upgrade_warning: Mutex<Option<String>>,
+    /// Newest search per session; an answer to an older request id is dropped.
+    searches: Mutex<HashMap<SessionId, SearchSlot>>,
     /// Last `Detail` answer per session: (epoch asked in, when, answer).
     detail_cache: Mutex<HashMap<SessionId, CachedDetail>>,
     /// Test hook: number of `Detail` requests written.
@@ -372,6 +380,7 @@ impl Shared {
             DaemonMsg::Welcome { .. } | DaemonMsg::Epoch { .. } => {}
             DaemonMsg::Killed { req, session } => {
                 // Forgotten here, on the connection the kill went out on (see `send_session`).
+                lock(&self.searches).remove(&session);
                 lock(&self.infos).remove(&session);
                 lock(&self.mirrors).remove(&session);
                 if let Some(tx) = lock(&self.pending).remove(&req) {
@@ -386,7 +395,29 @@ impl Shared {
                     let _ = tx.send(msg);
                 }
             }
+            DaemonMsg::Matches {
+                req,
+                session,
+                matches,
+                history,
+            } => {
+                if let Some(slot) = lock(&self.searches)
+                    .get_mut(&session)
+                    .filter(|s| s.req == req)
+                {
+                    slot.result = Some(SearchResult { matches, history });
+                    self.wake();
+                }
+            }
             DaemonMsg::Error { req: Some(req), .. } => {
+                // A refused search ends with no matches rather than waiting forever.
+                if let Some(slot) = lock(&self.searches)
+                    .values_mut()
+                    .find(|s| s.req == req && s.result.is_none())
+                {
+                    slot.result = Some(SearchResult::default());
+                    self.wake();
+                }
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
                 }
@@ -417,6 +448,7 @@ impl Shared {
                 self.wake();
             }
             DaemonMsg::Removed { session } => {
+                lock(&self.searches).remove(&session);
                 lock(&self.infos).remove(&session);
                 lock(&self.mirrors).remove(&session);
                 self.wake();
@@ -466,6 +498,7 @@ impl Shared {
         }
         // Fail in-flight requests at once.
         lock(&self.pending).clear();
+        lock(&self.searches).clear();
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
@@ -570,6 +603,7 @@ impl DaemonClient {
             }),
             closed: AtomicBool::new(false),
             upgrade_warning: Mutex::new(None),
+            searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             detail_sent: AtomicU32::new(0),
@@ -839,6 +873,55 @@ impl EpochScoped<'_> {
         )
     }
 
+    /// Ask the daemon to search the session; the answer is read with
+    /// [`search_poll`](Self::search_poll). Replaces this session's earlier search. `None` when
+    /// the request could not be sent (not connected, unknown session, other epoch).
+    pub fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
+        let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
+        lock(&self.shared.searches).insert(id, SearchSlot { req, result: None });
+        let sent = self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Other,
+            &ClientMsg::Search {
+                req,
+                session: id,
+                query: query.to_owned(),
+                case_sensitive: opts.case_sensitive,
+            },
+        );
+        if sent.is_err() {
+            lock(&self.shared.searches).remove(&id);
+            return None;
+        }
+        Some(u64::from(req))
+    }
+
+    pub fn search_poll(&self, id: SessionId, ticket: u64) -> SearchPoll {
+        let mut searches = lock(&self.shared.searches);
+        match searches.get(&id) {
+            Some(s) if u64::from(s.req) == ticket => match &s.result {
+                Some(_) => {
+                    let slot = searches.remove(&id).and_then(|s| s.result);
+                    slot.map_or(SearchPoll::Lost, SearchPoll::Ready)
+                }
+                None => SearchPoll::Pending,
+            },
+            _ => SearchPoll::Lost,
+        }
+    }
+
+    pub fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+        self.shared
+            .send_session(
+                id,
+                self.epoch,
+                SessionCommand::Other,
+                &ClientMsg::ScrollTo { session: id, line },
+            )
+            .is_ok()
+    }
+
     /// The session's foreground program (basename), pid and start time. Blocks for the
     /// daemon's answer (up to 5 s), so call it off the UI thread. Cached for one second per
     /// session. `None` for an unknown or exited session, another epoch, or no answer.
@@ -985,6 +1068,18 @@ impl Backend for DaemonClient {
         self.unscoped().detail(id)
     }
 
+    fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
+        self.unscoped().search_start(id, query, opts)
+    }
+
+    fn search_poll(&self, id: SessionId, ticket: u64) -> SearchPoll {
+        self.unscoped().search_poll(id, ticket)
+    }
+
+    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+        self.unscoped().scroll_to(id, line)
+    }
+
     fn connection(&self) -> ConnectionState {
         lock(&self.shared.state).clone()
     }
@@ -997,6 +1092,7 @@ impl Backend for DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twenty2nd_term::Match;
 
     fn info(id: SessionId, tag: &str) -> SessionInfo {
         SessionInfo {
@@ -1030,6 +1126,7 @@ mod tests {
             }),
             closed: AtomicBool::new(false),
             upgrade_warning: Mutex::new(None),
+            searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             detail_sent: AtomicU32::new(0),
             after_kill_write: Mutex::new(None),
@@ -1094,6 +1191,79 @@ mod tests {
             Some("new".to_owned()),
             "the old epoch's kill removed the new epoch's session"
         );
+    }
+
+    /// Search is asynchronous: pending until the daemon's answer; an answer to an older request
+    /// id is dropped; a connection loss ends the wait.
+    #[test]
+    fn client_search_drops_stale_answers() {
+        let (conn, mut daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        let opts = SearchOpts::default();
+        let first = scoped.search_start(7, "a", opts).unwrap();
+        let second = scoped.search_start(7, "b", opts).unwrap();
+        assert_ne!(first, second);
+        let mut reqs = Vec::new();
+        for _ in 0..2 {
+            let ClientMsg::Search { req, session, .. } =
+                read_frame::<ClientMsg>(&mut daemon, MAX_FRAME).expect("Search")
+            else {
+                panic!("expected Search");
+            };
+            assert_eq!(session, 7);
+            reqs.push(req);
+        }
+        let hit = Match {
+            line: -3,
+            col_start: 0,
+            col_end: 1,
+            end_line: -3,
+        };
+        let answer = |req| DaemonMsg::Matches {
+            req,
+            session: 7,
+            matches: vec![hit],
+            history: 50,
+        };
+        assert_eq!(scoped.search_poll(7, second), SearchPoll::Pending);
+        // The first search's late answer is ignored; its ticket is lost.
+        shared.dispatch(answer(reqs[0]));
+        assert_eq!(scoped.search_poll(7, second), SearchPoll::Pending);
+        assert_eq!(scoped.search_poll(7, first), SearchPoll::Lost);
+        shared.dispatch(answer(reqs[1]));
+        assert_eq!(
+            scoped.search_poll(7, second),
+            SearchPoll::Ready(SearchResult {
+                matches: vec![hit],
+                history: 50
+            })
+        );
+        assert_eq!(
+            scoped.search_poll(7, second),
+            SearchPoll::Lost,
+            "taken once"
+        );
+        // Removing the session clears the wait; a search that cannot be sent is not started.
+        let fourth = scoped.search_start(7, "d", opts).unwrap();
+        let _ = read_frame::<ClientMsg>(&mut daemon, MAX_FRAME).unwrap();
+        shared.dispatch(DaemonMsg::Removed { session: 7 });
+        assert_eq!(scoped.search_poll(7, fourth), SearchPoll::Lost);
+        assert!(lock(&shared.searches).is_empty());
+        assert_eq!(
+            scoped.search_start(7, "e", opts),
+            None,
+            "session unknown now"
+        );
+        // A lost connection clears the wait.
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let third = scoped.search_start(7, "c", opts).unwrap();
+        lock(&shared.searches).clear();
+        assert_eq!(scoped.search_poll(7, third), SearchPoll::Lost);
     }
 
     /// P1: two `detail` calls within a second send one `Detail` frame; the answer carries

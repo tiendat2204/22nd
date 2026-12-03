@@ -25,7 +25,7 @@ pub struct SearchOpts {
 /// One hit, in the coordinates of the live screen at search time: 0 is the first visible row of
 /// the live screen and history is negative. Lines shift as new output arrives, so a `Match` is
 /// stale after any output and callers should search again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Match {
     pub line: i32,
     pub col_start: u16,
@@ -202,7 +202,22 @@ fn match_line(hay: &[Ch], needle: &[char], out: &mut Vec<Match>) {
 /// Search the whole grid; matches are returned top to bottom, capped at `MAX_MATCHES` keeping
 /// those nearest the live screen.
 pub(crate) fn search_term<T>(term: &Mutex<Term<T>>, query: &str, opts: SearchOpts) -> Vec<Match> {
-    search_chunked(term, query, opts, CHUNK_ROWS)
+    search_chunked(term, query, opts, CHUNK_ROWS, &|| false)
+        .map(|(m, _)| m)
+        .unwrap_or_default()
+}
+
+/// [`search_term`] that asks `cancelled` before every chunk (`None` once it says yes) and also
+/// returns the scrollback size the lines are relative to: sampled under the same lock as the
+/// first chunk, with later chunks converted to it (output between chunks moves history, not
+/// the text), so `line + history` is consistent for every match.
+pub(crate) fn search_term_until<T>(
+    term: &Mutex<Term<T>>,
+    query: &str,
+    opts: SearchOpts,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<Match>, usize)> {
+    search_chunked(term, query, opts, CHUNK_ROWS, cancelled)
 }
 
 fn search_chunked<T>(
@@ -210,21 +225,46 @@ fn search_chunked<T>(
     query: &str,
     opts: SearchOpts,
     chunk_rows: usize,
-) -> Vec<Match> {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<Match>, usize)> {
     let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
     if needle.is_empty() {
-        return Vec::new();
+        return Some((Vec::new(), lock(term).grid().history_size()));
     }
     // Chunks newest first; each holds its matches top to bottom.
     let mut chunks: Vec<Vec<Match>> = Vec::new();
     let mut total = 0;
     let mut end = Some(i32::MAX);
+    // History when the first chunk was copied; `prev` is the history `end` is relative to.
+    let mut base: Option<usize> = None;
+    let mut prev = 0usize;
     while let Some(e) = end {
-        let (lines, next) = copy_chunk(&lock(term), e, chunk_rows.max(1));
+        if cancelled() {
+            return None;
+        }
+        let (lines, next, history) = {
+            let guard = lock(term);
+            let history = guard.grid().history_size();
+            // Rows pushed into history since the last chunk moved `end` up by as much.
+            let e = if e == i32::MAX {
+                e
+            } else {
+                e + prev as i32 - history as i32
+            };
+            let (lines, next) = copy_chunk(&guard, e, chunk_rows.max(1));
+            (lines, next, history)
+        };
+        prev = history;
+        let first_history = *base.get_or_insert(history);
         end = next;
+        let delta = history as i32 - first_history as i32;
         let mut found = Vec::new();
         for raw in &lines {
             match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
+        }
+        for m in &mut found {
+            m.line += delta;
+            m.end_line += delta;
         }
         total += found.len();
         chunks.push(found);
@@ -235,7 +275,7 @@ fn search_chunked<T>(
     let mut out: Vec<Match> = chunks.into_iter().rev().flatten().collect();
     // Drop the oldest excess.
     out.drain(..out.len().saturating_sub(MAX_MATCHES));
-    out
+    Some((out, base.unwrap_or(prev)))
 }
 
 /// Scroll so `line` is on screen; when it was not, put it in the middle row.
@@ -409,15 +449,41 @@ mod tests {
     fn wrapped_match_on_chunk_boundary_is_found() {
         let text = "abcdefghijKLMNOPQRST\r\n".repeat(30);
         let t = feed(&text, 10, 8);
-        let all = search_chunked(&t, "ijKLMN", o(true), 10_000);
+        let all = search_chunked(&t, "ijKLMN", o(true), 10_000, &|| false)
+            .unwrap()
+            .0;
         assert_eq!(all.len(), 30);
         for rows in 1..=9 {
             assert_eq!(
-                search_chunked(&t, "ijKLMN", o(true), rows),
+                search_chunked(&t, "ijKLMN", o(true), rows, &|| false)
+                    .unwrap()
+                    .0,
                 all,
                 "rows={rows}"
             );
         }
+    }
+
+    #[test]
+    fn cancelled_search_stops_between_chunks() {
+        let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
+        let t = feed(&text, 40, 10);
+        let checks = std::cell::Cell::new(0);
+        let r = search_chunked(&t, "foo", o(true), 10, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 3
+        });
+        assert!(r.is_none());
+        assert_eq!(checks.get(), 4, "asked before every chunk, stopped at once");
+    }
+
+    #[test]
+    fn history_is_reported_with_the_lines() {
+        let text: String = (0..100).map(|i| format!("foo {i}\r\n")).collect();
+        let t = feed(&text, 40, 10);
+        let (m, history) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
+        assert_eq!(history, lock(&t).grid().history_size());
+        assert!(m.iter().all(|m| m.line + history as i32 >= 0));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Match, Screen, SearchOpts, Size};
 
 /// Called on any screen or info change, from a background thread. Must not block.
 pub type Wakeup = Arc<dyn Fn() + Send + Sync>;
@@ -14,6 +14,23 @@ pub enum ConnectionState {
     Reconnecting,
     /// Gave up reconnecting; the string says why.
     Lost(String),
+}
+
+/// Matches of one search, in live-screen lines as of when the search ran.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchResult {
+    /// At most 1000, top to bottom.
+    pub matches: Vec<Match>,
+    /// Scrollback rows at search time: `line + history` is a position output does not move.
+    pub history: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchPoll {
+    Pending,
+    Ready(SearchResult),
+    /// Replaced by a newer search, or the connection was lost.
+    Lost,
 }
 
 /// Owner of terminal sessions: in-process (`InProcessBackend`) or the daemon (`DaemonClient`).
@@ -32,6 +49,23 @@ pub trait Backend: Send + Sync {
     /// when that could not be confirmed (or the kill was refused): it may still be running.
     /// Blocks until then (a few seconds at most); never call it on the UI thread.
     fn kill(&self, id: SessionId) -> anyhow::Result<()>;
+    /// Start a search of the session's scrollback and screen; the answer comes from
+    /// [`search_poll`](Self::search_poll) with the returned ticket. Only the newest search per
+    /// session is answered: starting another drops the older one. `None` when this backend
+    /// cannot search the scrollback (the caller searches the visible [`Screen`] itself).
+    fn search_start(&self, _id: SessionId, _query: &str, _opts: SearchOpts) -> Option<u64> {
+        None
+    }
+    /// The answer to search `ticket`, once. [`SearchPoll::Lost`] when it will never come (a
+    /// newer search replaced it, or the connection was lost).
+    fn search_poll(&self, _id: SessionId, _ticket: u64) -> SearchPoll {
+        SearchPoll::Lost
+    }
+    /// Scroll so that `line` (a [`Match::line`]) is visible. `true` when the viewport was
+    /// asked to move; `false` when it was already visible or the backend cannot scroll to it.
+    fn scroll_to(&self, _id: SessionId, _line: i32) -> bool {
+        false
+    }
     /// Latest mirrored screen.
     fn screen(&self, id: SessionId) -> Option<Screen>;
     fn info(&self, id: SessionId) -> Option<SessionInfo>;

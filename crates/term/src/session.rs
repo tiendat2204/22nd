@@ -849,6 +849,24 @@ impl Session {
         search::search_term(&self.term, query, opts)
     }
 
+    /// [`search`](Self::search) that asks `cancelled` before every chunk (`None` once it says
+    /// yes). Also returns the scrollback size the match lines are relative to, sampled with the
+    /// first chunk, so `line + history` positions are consistent.
+    pub fn search_until(
+        &self,
+        query: &str,
+        opts: SearchOpts,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Vec<Match>, usize)> {
+        search::search_term_until(&self.term, query, opts, cancelled)
+    }
+
+    /// Rows of scrollback above the live screen. A match's absolute position is its line plus
+    /// this at search time, which output does not change (see [`Match`]).
+    pub fn history_size(&self) -> usize {
+        lock(&self.term).grid().history_size()
+    }
+
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
         search::scroll_term_to(&mut lock(&self.term), line);
