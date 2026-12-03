@@ -170,6 +170,9 @@ struct Slot {
     next_due: Option<Instant>,
     last_attempt: Option<Instant>,
     failures: u32,
+    /// Bumped each time the target is dropped: a fetch started under an older generation
+    /// may belong to a previous login and never publishes its report.
+    generation: u64,
 }
 
 struct State {
@@ -253,6 +256,15 @@ impl UsageService {
     /// schedule and backoff, so dropping and re-adding an account cannot bypass a 429.
     pub fn set_targets(&self, targets: Vec<UsageTarget>) {
         let mut st = self.shared.lock();
+        // A dropped account may come back as a different login under the same id: its
+        // cached reports go, its schedule and backoff stay.
+        for (t, slot) in st.slots.iter_mut() {
+            if !targets.contains(t) {
+                slot.latest = None;
+                slot.last_ok = None;
+                slot.generation += 1;
+            }
+        }
         for t in &targets {
             st.slots.entry(t.clone()).or_default();
         }
@@ -397,6 +409,7 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
             continue;
         };
 
+        let started_gen = st.slots.get(&target).map_or(0, |s| s.generation);
         if let Some(slot) = st.slots.get_mut(&target) {
             slot.last_attempt = Some(now);
             // Provisional: if the fetch outlives a refresh, the refresh is not lost.
@@ -418,8 +431,11 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
         st.in_flight = None;
 
         let Some(slot) = st.slots.get_mut(&target) else {
-            continue; // target dropped while fetching
+            continue;
         };
+        // Dropped (and maybe re-added as another login) while fetching: the schedule and any
+        // backoff below still apply, but the report is not published.
+        let publish = slot.generation == started_gen;
         if report.status == UsageStatus::Disabled {
             // Stopped by a switch: not a result, not a failure. Due again once allowed
             // (still subject to min_spacing).
@@ -433,7 +449,9 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
         let delay = match report.status {
             UsageStatus::Ok => {
                 slot.failures = 0;
-                slot.last_ok = Some(report.clone());
+                if publish {
+                    slot.last_ok = Some(report.clone());
+                }
                 config.poll_interval
             }
             _ => {
@@ -442,8 +460,14 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
                 d
             }
         };
-        if !refreshed {
+        let ok = report.status == UsageStatus::Ok;
+        if !refreshed || !ok {
+            // A refresh queued during the fetch survives a success; a failure's backoff
+            // always wins over it.
             slot.next_due = Some(finished + delay);
+        }
+        if !publish {
+            continue;
         }
         slot.latest = Some(report);
         let notify = st.on_update.clone();

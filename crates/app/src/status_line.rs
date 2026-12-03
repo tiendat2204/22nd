@@ -471,9 +471,11 @@ fn sep(ui: &mut egui::Ui) {
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
 }
 
-/// Draw the status line into `rect`.
-pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> Vec<StatusAction> {
+/// Draw the status line into `rect`; true when the diff fact was clicked, and the chip
+/// menu's clicks.
+pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec<StatusAction>) {
     let mut actions = Vec::new();
+    let mut diff_clicked = false;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
     hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
@@ -530,10 +532,23 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> Vec<Status
         .filter_map(|(s, k)| k.then_some(s))
         .collect();
     for (i, s) in kept.iter().enumerate().rev() {
-        for p in s.parts.iter().rev() {
-            if let (Some(resp), Some(n)) = (part(&mut right, p), &m.notify) {
-                chip_menu(&resp, n, &mut actions);
+        let drawn = right.scope(|right| {
+            for p in s.parts.iter().rev() {
+                if let (Some(resp), Some(n)) = (part(right, p), &m.notify) {
+                    chip_menu(&resp, n, &mut actions);
+                }
             }
+        });
+        if s.priority == prio::DIFF {
+            let r = right.interact(
+                drawn.response.rect,
+                right.scope_id().with("diff"),
+                Sense::click(),
+            );
+            diff_clicked = r
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show changes")
+                .clicked();
         }
         if s.sep_before && i > 0 {
             sep(&mut right);
@@ -566,7 +581,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> Vec<Status
             text(&mut left, &list, FAINT);
         }
     }
-    actions
+    (diff_clicked, actions)
 }
 
 /// The chip's menu: one checkbox per setting, opened by a click.

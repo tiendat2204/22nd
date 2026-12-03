@@ -20,6 +20,7 @@ use crate::band;
 use crate::chrome;
 use crate::controls;
 use crate::dialogs;
+use crate::diff_view::{DiffView, Outcome};
 use crate::draw::{self, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::layout::{self, LayoutFile};
@@ -405,6 +406,8 @@ pub struct WorkspaceView {
     /// Diff stat of a worktree with a visible agent info column, and when it was read.
     diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
+    /// The CHANGES view over the main column, while open.
+    changes: Option<DiffView>,
     /// The account each running agent was launched with (the status line shows it).
     agent_accounts: crate::session_accounts::AgentAccounts,
     /// Notifications and keep-awake (inert until `set_notify`).
@@ -473,6 +476,7 @@ impl WorkspaceView {
             accounts: AccountsPanel::disabled(),
             diff: None,
             diff_job: None,
+            changes: None,
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
         };
@@ -693,8 +697,10 @@ impl WorkspaceView {
             .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let panes = frame.main;
         self.panes_area = panes;
-        self.tab_bar(ui, frame.tabbar);
-        self.panes(ui, panes);
+        if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
+            self.tab_bar(ui, frame.tabbar);
+            self.panes(ui, panes);
+        }
         self.status_line(ui, frame.status, &model);
         chrome::sidebar_marks(ui.painter(), &frame);
         self.dialog_ui(&ctx);
@@ -746,24 +752,29 @@ impl WorkspaceView {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            self.login_tab(tool, id);
+            // An accepted login closes the Accounts screen so its prompts are visible; a
+            // refusal leaves the screen up with the reason.
+            match self.login_tab(tool, id) {
+                Ok(()) => self.accounts.login_started(),
+                Err(why) => {
+                    self.message = Some(why.clone());
+                    self.accounts.login_failed(why);
+                }
+            }
         }
     }
 
     /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
     /// account's login command.
-    fn login_tab(&mut self, tool: Tool, id: AccountId) {
+    fn login_tab(&mut self, tool: Tool, id: AccountId) -> Result<(), String> {
         if self.epoch_pending {
-            self.message = Some("waiting for the daemon".to_owned());
-            return;
+            return Err("waiting for the daemon".to_owned());
         }
         if self.accounts.source().installed_home().is_none() {
-            self.message = Some(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
-            return;
+            return Err(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
         }
         let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
-            self.message = Some("no folder to open the login tab in".to_owned());
-            return;
+            return Err("no folder to open the login tab in".to_owned());
         };
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
@@ -782,6 +793,7 @@ impl WorkspaceView {
         if self.layout.selected.as_deref() != Some(cwd.as_path()) {
             self.select(&cwd);
         }
+        Ok(())
     }
 
     /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames
@@ -1427,6 +1439,8 @@ impl WorkspaceView {
             Command::NextWorktree => self.step_worktree(1),
             Command::PrevWorktree => self.step_worktree(-1),
             Command::AddRepo => self.open_add_repo(),
+            Command::ToggleChanges if self.changes.is_some() => self.changes = None,
+            Command::ToggleChanges => self.open_changes(),
             Command::OpenAccounts => self.accounts.open_screen(),
             Command::NewWorktree => {
                 let repo = self
@@ -1449,6 +1463,39 @@ impl WorkspaceView {
         }
     }
 
+    /// Show the changes of the selected worktree over the main column.
+    fn open_changes(&mut self) {
+        let Some(wt) = self.layout.selected.clone() else {
+            return;
+        };
+        if self.changes.as_ref().map(DiffView::worktree) == Some(wt.as_path()) {
+            return;
+        }
+        let (_, branch, _) = self.header_parts(&wt);
+        let label = branch.unwrap_or_else(|| wt.display().to_string());
+        self.changes = Some(DiffView::open(self.jobs.sibling(), wt, label));
+    }
+
+    /// Draw the CHANGES view when open (true), following the selected worktree; it closes
+    /// on Esc or its back button and drops its buffers.
+    fn changes_ui(&mut self, ui: &mut egui::Ui, rect: Rect) -> bool {
+        if self.changes.is_none() {
+            return false;
+        }
+        if self.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
+            self.changes = None;
+            self.open_changes();
+        }
+        let keys = self.dialog.is_none() && !self.accounts.has_dialog();
+        let Some(view) = &mut self.changes else {
+            return false;
+        };
+        if view.ui(ui, rect, keys) == Outcome::Close {
+            self.changes = None;
+        }
+        true
+    }
+
     fn sidebar_action(&mut self, action: SidebarAction) {
         match action {
             SidebarAction::Select(path) => self.select(&path),
@@ -1462,6 +1509,10 @@ impl WorkspaceView {
             }
             SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
             SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
+            SidebarAction::OpenChanges(path) => {
+                self.select(&path);
+                self.open_changes();
+            }
             SidebarAction::RemoveRepo(root) => {
                 let ws = Arc::clone(&self.ws);
                 self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
@@ -1993,8 +2044,11 @@ impl WorkspaceView {
             };
             ui.ctx().request_repaint_after(Duration::from_secs(wait));
         }
-        let actions = status_line::status_line(ui, rect, &m);
+        let (diff_clicked, actions) = status_line::status_line(ui, rect, &m);
         self.notify_status_actions(&actions);
+        if diff_clicked {
+            self.open_changes();
+        }
     }
 }
 
@@ -3821,6 +3875,45 @@ mod tests {
             wt.tabs[wt.active].leaves().len() == 1
         });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
+    }
+
+    #[test]
+    fn changes_view_opens_over_the_panes_and_esc_closes_it() {
+        let mut h = Harness::new();
+        h.settle();
+        let calls_before = h.backend.calls();
+        let tab = h.tab();
+        assert!(h.view.changes.is_none());
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some(), "Cmd+Shift+C opens CHANGES");
+        h.frame(vec![]);
+        h.frame(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(h.view.changes.is_none(), "Esc closes it");
+        // Sessions were neither killed nor re-spawned, and the tab is as it was.
+        assert_eq!(h.backend.calls(), calls_before);
+        assert_eq!(h.tab().leaves(), tab.leaves());
+        // Cmd+Shift+C toggles.
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_some());
+        h.cmd(egui::Key::C, true);
+        assert!(h.view.changes.is_none());
+    }
+
+    #[test]
+    fn changes_view_follows_the_selected_worktree() {
+        let mut h = Harness::new();
+        h.settle();
+        h.cmd(egui::Key::C, true);
+        h.view.select(Path::new("/r/app-x"));
+        h.frame(vec![]);
+        let open = h.view.changes.as_ref().expect("still open");
+        assert_eq!(open.worktree(), Path::new("/r/app-x"));
     }
 
     #[test]
