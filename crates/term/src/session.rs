@@ -18,6 +18,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 
 use crate::screen::{self, Screen, Size};
+use crate::search::{self, Match, SearchOpts};
 use crate::state;
 
 /// What to run inside the PTY.
@@ -832,6 +833,16 @@ impl Session {
     /// Scroll the viewport through history; positive moves up (older output).
     pub fn scroll(&self, lines: i32) {
         lock(&self.term).scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Search the visible screen and scrollback; see [`crate::search`].
+    pub fn search(&self, query: &str, opts: SearchOpts) -> Vec<Match> {
+        search::search_term(&lock(&self.term), query, opts)
+    }
+
+    /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
+    pub fn scroll_to(&self, line: i32) {
+        search::scroll_term_to(&mut lock(&self.term), line);
     }
 
     /// How the child ended, once it has exited. For an adopted session the code is `None`:
