@@ -170,17 +170,43 @@ pub fn delete_worktree_flow(
 
 /// Note shown when the worktree changed between the preview the user saw and the delete.
 pub const CHANGED_NOTE: &str =
-    "This worktree changed since you looked (branch or commit). Nothing was deleted; review the new preview.";
+    "This worktree changed since you looked (branch, commit or work that would be lost). Nothing was deleted; review the new preview.";
 
-/// Right before deleting: does a fresh preview still show what the user confirmed? `Err`
-/// carries the fresh preview to show instead.
+/// Right before deleting: does a fresh preview still show what the user confirmed (same
+/// branch and commit, and no more uncommitted files or branch-only commits than the dialog
+/// said)? Fewer losses still pass, so a shrinking count never makes the dialog ask again.
+/// `Err` carries the fresh preview to show instead.
 pub fn still_confirmed(
     shown: &DeletePreview,
     fresh: Result<DeletePreview, WorkspaceError>,
 ) -> Result<(), Result<DeletePreview, WorkspaceError>> {
     match fresh {
-        Ok(p) if p.expect() == shown.expect() => Ok(()),
+        Ok(p)
+            if p.expect() == shown.expect()
+                && p.dirty_files <= shown.dirty_files
+                && p.unpushed_commits <= shown.unpushed_commits =>
+        {
+            Ok(())
+        }
         other => Err(other),
+    }
+}
+
+/// The git half of a delete, run on the job thread once the worktree's terminals are
+/// stopped: check once more that nothing beyond what the user confirmed would be lost (the
+/// stopped terminals may have written files or committed), then delete with the confirmed
+/// branch and commit, which git checks again itself. A grown loss is `ChangedSinceConfirmed`
+/// and nothing is deleted.
+pub fn delete_if_still_confirmed(
+    ws: &dyn Workspace,
+    repo: &Path,
+    wt: &Path,
+    shown: &DeletePreview,
+) -> Result<(), WorkspaceError> {
+    match still_confirmed(shown, ws.delete_preview(wt)) {
+        Ok(()) => ws.delete_worktree(repo, wt, &shown.expect()),
+        Err(Err(e)) => Err(e),
+        Err(Ok(_)) => Err(WorkspaceError::ChangedSinceConfirmed(wt.to_owned())),
     }
 }
 
@@ -239,6 +265,19 @@ mod tests {
         assert!(lines.contains(&"1 uncommitted file will be lost.".to_owned()));
         assert!(lines.contains(&"1 commit only on this branch will be lost.".to_owned()));
         assert!(lines.contains(&"2 open terminal(s) will be closed.".to_owned()));
+    }
+
+    #[test]
+    fn delete_refused_only_when_losses_grew() {
+        let shown = preview(Some("b"), 2, 1);
+        assert!(still_confirmed(&shown, Ok(preview(Some("b"), 2, 1))).is_ok());
+        // Fewer losses than confirmed: going ahead loses less than the dialog said.
+        assert!(still_confirmed(&shown, Ok(preview(Some("b"), 1, 0))).is_ok());
+        let more_files = still_confirmed(&shown, Ok(preview(Some("b"), 3, 1)));
+        assert_eq!(more_files.unwrap_err().unwrap().dirty_files, 3);
+        let more_commits = still_confirmed(&shown, Ok(preview(Some("b"), 2, 2)));
+        assert_eq!(more_commits.unwrap_err().unwrap().unpushed_commits, 2);
+        assert!(still_confirmed(&shown, Ok(preview(Some("c"), 2, 1))).is_err());
     }
 
     #[test]

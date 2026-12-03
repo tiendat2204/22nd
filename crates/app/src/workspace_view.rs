@@ -1834,7 +1834,7 @@ impl WorkspaceView {
         else {
             return;
         };
-        let expect = shown.expect();
+        let shown = shown.clone();
         for id in ids {
             self.attached.remove(&id);
             self.views.remove(&id);
@@ -1848,7 +1848,7 @@ impl WorkspaceView {
         let (repo, wt) = (repo.clone(), worktree.clone());
         *busy = Some(
             self.jobs
-                .spawn(move || ws.delete_worktree(&repo, &wt, &expect)),
+                .spawn(move || dialogs::delete_if_still_confirmed(&*ws, &repo, &wt, &shown)),
         );
     }
 
@@ -2590,6 +2590,61 @@ mod tests {
         h.view.confirm_delete();
         h.until(|v| v.dialog.is_none());
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    fn dirty(n: u32) -> WorktreeStatus {
+        WorktreeStatus {
+            branch: Some("x".into()),
+            dirty_files: n,
+            ..WorktreeStatus::default()
+        }
+    }
+
+    #[test]
+    fn delete_refused_when_more_files_would_be_lost() {
+        let ws = memory_ws();
+        ws.set_status(Path::new("/r/app-x"), dirty(2));
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // An agent writes a third file while the dialog is open.
+        ws.set_status(Path::new("/r/app-x"), dirty(3));
+        h.view.confirm_delete();
+        h.until(|v| delete_dialog(v).is_some_and(|(_, _, idle)| idle));
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        assert_eq!(preview.unwrap().dirty_files, 3);
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+        // Confirming the new count deletes (no livelock on an unchanged count).
+        h.view.confirm_delete();
+        h.until(|v| v.dialog.is_none());
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_rechecks_losses_after_stopping_terminals() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // The first re-check passed; the terminal writes a file and commits as it is stopped.
+        ws.set_status(Path::new("/r/app-x"), dirty(1));
+        ws.set_unpushed(Path::new("/r/app-x"), 1);
+        h.view.delete_verified();
+        h.until(|v| {
+            delete_dialog(v).is_some_and(|(p, n, idle)| p.is_some() && n.is_some() && idle)
+        });
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        let preview = preview.unwrap();
+        assert_eq!((preview.dirty_files, preview.unpushed_commits), (1, 1));
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
     #[test]
