@@ -455,3 +455,81 @@ fn group_screens() {
     }
     save_shot(&h, &tex, out.unwrap(), &dir.join("groups-drag-to-edge.png"));
 }
+
+#[test]
+fn dropping_a_tab_on_its_own_body_does_nothing() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    let before = h.view.layout.clone();
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    let to = body_of(&h, ids[0]).center();
+    // No drop zone over its own group's middle either.
+    let from = left[0].1.center();
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let mut out = None;
+    for k in 1..=6 {
+        out = Some(h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]));
+    }
+    assert!(!out.unwrap().shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+    h.frame(vec![Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frame(vec![]);
+    assert_eq!(h.view.layout.worktrees, before.worktrees);
+}
+
+#[test]
+fn dropping_a_tab_on_its_own_slot_writes_nothing() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    h.view.save_now();
+    let before = h.view.layout.clone();
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    // Tab 0 a little right of its centre: slot 1, right after itself.
+    let from = left[0].1.center();
+    drag(&mut h, from, left[1].1.min + egui::vec2(10.0, 10.0));
+    assert_eq!(h.view.layout.worktrees, before.worktrees);
+    assert!(h.view.changed_at.is_none(), "no layout write for a no-op drop");
+}
+
+#[test]
+fn split_group_on_a_worktree_without_tabs_opens_one_group() {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    let sel = h.view.layout.selected.clone().unwrap();
+    // Its shell is gone too, so no poll adopts it back before the split.
+    for id in group_sessions(&h).concat() {
+        lock(&h.backend.infos).remove(&id);
+        h.view.infos.remove(&id);
+    }
+    h.view.layout.worktrees.remove(&sel);
+    h.cmd(egui::Key::Backslash, false);
+    h.settle();
+    let wt = &h.view.layout.worktrees[&sel];
+    assert_eq!(wt.group_count(), 1);
+    assert_eq!(wt.tabs().count(), 1);
+}
+
+#[test]
+fn notification_focus_is_the_focused_groups_pane() {
+    let mut h = two_groups();
+    let s = group_sessions(&h);
+    assert_eq!(h.view.focused_session_now(), Some(s[1][0]));
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    let left = wt_of(&h).active_tab().unwrap().focused_session();
+    assert!(s[0].contains(&left.unwrap()));
+    assert_eq!(h.view.focused_session_now(), left);
+}

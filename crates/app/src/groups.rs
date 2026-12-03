@@ -5,7 +5,10 @@
 use eframe::egui::{self, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::panes::{split_rect, Dir, PaneId, Tab};
+use std::collections::BTreeSet;
+
+use crate::panes::{split_rect, Dir, Node, PaneId, Tab};
+use twenty2nd_proto::SessionId;
 
 /// Split ratios stay inside this range (as pane splits do).
 pub const MIN_RATIO: f32 = 0.1;
@@ -290,6 +293,59 @@ impl WorktreeTabs {
         self.fix_focus();
     }
 
+    /// Make pane ids and sessions unique across everything `panes` / `sessions` have seen
+    /// (shared over all worktrees of a file): a repeated pane id gets `alloc()`'s fresh one, a
+    /// leaf repeating a session goes (and its tab, when it was the tab's last pane). True
+    /// when anything changed.
+    pub fn dedupe(
+        &mut self,
+        panes: &mut BTreeSet<PaneId>,
+        sessions: &mut BTreeSet<SessionId>,
+        alloc: &mut dyn FnMut() -> PaneId,
+    ) -> bool {
+        fn leaves_mut(node: &mut Node, f: &mut dyn FnMut(&mut PaneId)) {
+            match node {
+                Node::Leaf { pane, .. } => f(pane),
+                Node::Split { a, b, .. } => {
+                    leaves_mut(a, f);
+                    leaves_mut(b, f);
+                }
+            }
+        }
+        let mut changed = false;
+        self.retain_tabs(|tab| {
+            for (pane, session) in tab.leaves() {
+                if !sessions.insert(session) {
+                    changed = true;
+                    if tab.close(pane).is_some_and(|c| c.tab_now_empty) {
+                        return false;
+                    }
+                }
+            }
+            // In reading order: a pane id seen before (in this tab or anywhere) is renamed.
+            let mut renamed = Vec::new();
+            leaves_mut(&mut tab.root, &mut |pane| {
+                if !panes.insert(*pane) {
+                    let new = alloc();
+                    panes.insert(new);
+                    renamed.push((*pane, new));
+                    *pane = new;
+                }
+            });
+            changed |= !renamed.is_empty();
+            let leaves = tab.leaves();
+            if !leaves.iter().any(|(p, _)| *p == tab.focused) {
+                tab.focused = renamed
+                    .iter()
+                    .find(|(old, _)| *old == tab.focused)
+                    .map_or(leaves[0].0, |(_, new)| *new);
+                changed = true;
+            }
+            true
+        });
+        changed
+    }
+
     fn fix_focus(&mut self) {
         if self.group(self.focused).is_none() {
             self.focused = self.groups.first();
@@ -546,10 +602,14 @@ impl WorktreeTabs {
 
     /// Move tab `index` of group `from` to position `at` of group `to` (`at` counts the
     /// destination's tabs before the move; past the end appends). Within one group this
-    /// reorders. The moved tab becomes active and its group focused; an emptied source
+    /// reorders; a drop on its own slot is refused (false, nothing changes). The moved tab becomes active and its group focused; an emptied source
     /// group collapses.
     pub fn move_tab(&mut self, from: GroupId, index: usize, to: GroupId, at: usize) -> bool {
         if self.group(to).is_none() || self.group(from).is_none_or(|g| index >= g.tabs.len()) {
+            return false;
+        }
+        // Its own slot (just before or just after itself): nothing moves.
+        if from == to && (at == index || at == index + 1) {
             return false;
         }
         let Some(tab) = self.take_tab(from, index) else {
@@ -767,10 +827,56 @@ mod tests {
         // Tab 3 (now index 1) dropped before tab 2.
         assert!(wt.move_tab(GroupId(1), 1, GroupId(1), 0));
         assert_eq!(shape(&wt), vec![vec![30, 20, 10]]);
-        // Dropped on its own slot: no change.
-        assert!(wt.move_tab(GroupId(1), 1, GroupId(1), 1));
-        assert!(wt.move_tab(GroupId(1), 1, GroupId(1), 2));
-        assert_eq!(shape(&wt), vec![vec![30, 20, 10]]);
+        // Dropped on its own slot (before or right after itself): refused, nothing changes,
+        // not even the active tab or the focus.
+        let before = wt.clone();
+        assert!(!wt.move_tab(GroupId(1), 1, GroupId(1), 1));
+        assert!(!wt.move_tab(GroupId(1), 1, GroupId(1), 2));
+        assert_eq!(wt, before);
+        let mut two = two();
+        two.focused = GroupId(2);
+        let before = two.clone();
+        assert!(!two.move_tab(GroupId(1), 2, GroupId(1), 3));
+        assert_eq!(two, before);
+    }
+
+    /// A file where a pane id or a session shows up twice (hand edits, an old bug): the
+    /// second pane gets a fresh id, the second leaf showing a session goes (its tab too, when
+    /// that was its only pane), and focus never points at a pane the tab lacks.
+    #[test]
+    fn dedupe_reallocates_panes_and_drops_repeated_sessions() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut split = Tab::new(PaneId(1), 10);
+        assert!(split.split(Dir::Right, PaneId(2), 20, area, egui::vec2(10.0, 10.0)));
+        // Pane 1 again (session 30), and session 20 again (pane 4) as a tab of its own.
+        let mut wt = WorktreeTabs::single(
+            vec![split, Tab::new(PaneId(1), 30), Tab::new(PaneId(4), 20)],
+            0,
+        );
+        let mut panes = std::collections::BTreeSet::new();
+        let mut sessions = std::collections::BTreeSet::new();
+        let mut next = 100;
+        let changed = wt.dedupe(&mut panes, &mut sessions, &mut || {
+            next += 1;
+            PaneId(next)
+        });
+        assert!(changed);
+        let tabs: Vec<Vec<(PaneId, u64)>> = wt.tabs().map(|t| t.leaves()).collect();
+        assert_eq!(
+            tabs,
+            vec![
+                vec![(PaneId(1), 10), (PaneId(2), 20)],
+                vec![(PaneId(101), 30)],
+            ]
+        );
+        assert!(wt
+            .tabs()
+            .all(|t| t.leaves().iter().any(|(p, _)| *p == t.focused)));
+        // Ids seen across worktrees count too; a clean entry is left alone.
+        let mut other = WorktreeTabs::single(vec![Tab::new(PaneId(7), 70)], 0);
+        let before = other.clone();
+        assert!(!other.dedupe(&mut panes, &mut sessions, &mut || PaneId(999)));
+        assert_eq!(other, before);
     }
 
     #[test]

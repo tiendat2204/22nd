@@ -47,6 +47,16 @@ pub enum Drop {
     Insert { group: GroupId, slot: usize },
     /// Into a new group on `side` of `group`.
     Split { group: GroupId, side: Side },
+    /// The middle of `group`'s body: to the end of that group (nothing, for its own group).
+    Join { group: GroupId },
+}
+
+impl Drop {
+    /// Whether dropping a tab of group `from` here would change nothing (a body's middle of
+    /// its own group). Own-slot bar drops are refused by the model instead.
+    pub fn is_noop_for(self, from: GroupId) -> bool {
+        matches!(self, Drop::Join { group } if group == from)
+    }
 }
 
 /// The drop target under `pos`, if any.
@@ -76,10 +86,7 @@ pub fn drop_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
             return Some(if d < EDGE {
                 Drop::Split { group: g.id, side }
             } else {
-                Drop::Insert {
-                    group: g.id,
-                    slot: g.count,
-                }
+                Drop::Join { group: g.id }
             });
         }
     }
@@ -88,7 +95,7 @@ pub fn drop_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
 
 /// The area the overlay marks for `drop`: the half of the body a split gives the new group,
 /// the whole body for joining a group's end from its body, an insertion mark in a bar.
-pub fn drop_zone(drop: Drop, groups: &[GroupGeom], from_bar: bool) -> Option<Rect> {
+pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
     match drop {
         Drop::Split { group, side } => {
             let b = groups.iter().find(|g| g.id == group)?.body;
@@ -102,17 +109,14 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom], from_bar: bool) -> Option<Rec
         }
         Drop::Insert { group, slot } => {
             let g = groups.iter().find(|g| g.id == group)?;
-            if from_bar {
-                let x = tabs::slot_x(&g.tabs, slot, g.bar);
-                let x = x.clamp(g.bar.min.x, g.bar.max.x - MARK_W);
-                Some(Rect::from_min_size(
-                    pos2(x, g.bar.min.y),
-                    vec2(MARK_W, g.bar.height()),
-                ))
-            } else {
-                Some(g.body)
-            }
+            let x = tabs::slot_x(&g.tabs, slot, g.bar);
+            let x = x.clamp(g.bar.min.x, g.bar.max.x - MARK_W);
+            Some(Rect::from_min_size(
+                pos2(x, g.bar.min.y),
+                vec2(MARK_W, g.bar.height()),
+            ))
         }
+        Drop::Join { group } => Some(groups.iter().find(|g| g.id == group)?.body),
     }
 }
 
@@ -261,14 +265,16 @@ mod tests {
                 side: Side::Bottom
             })
         );
-        assert_eq!(
-            at(750.0, 300.0),
-            Some(Drop::Insert {
-                group: GroupId(2),
-                slot: 1
-            })
-        );
+        assert_eq!(at(750.0, 300.0), Some(Drop::Join { group: GroupId(2) }));
         assert_eq!(at(750.0, 700.0), None);
+        // The middle of a tab's own group changes nothing; another group's middle does.
+        assert!(Drop::Join { group: GroupId(2) }.is_noop_for(GroupId(2)));
+        assert!(!Drop::Join { group: GroupId(2) }.is_noop_for(GroupId(1)));
+        assert!(!Drop::Split {
+            group: GroupId(2),
+            side: Side::Left
+        }
+        .is_noop_for(GroupId(2)));
     }
 
     #[test]
@@ -281,7 +287,6 @@ mod tests {
                 side: Side::Left,
             },
             &g,
-            false,
         )
         .unwrap();
         assert_eq!(left.min, body.min);
@@ -292,7 +297,6 @@ mod tests {
                 side: Side::Bottom,
             },
             &g,
-            false,
         )
         .unwrap();
         assert_eq!(bottom.max, g[1].body.max);
@@ -302,7 +306,6 @@ mod tests {
                 slot: 1,
             },
             &g,
-            true,
         )
         .unwrap();
         assert_eq!((mark.min.x, mark.width()), (100.0, MARK_W));
@@ -312,19 +315,11 @@ mod tests {
                 slot: 3,
             },
             &g,
-            true,
         )
         .unwrap();
         assert_eq!(end.min.x, 300.0);
         assert_eq!(
-            drop_zone(
-                Drop::Insert {
-                    group: GroupId(2),
-                    slot: 1
-                },
-                &g,
-                false
-            ),
+            drop_zone(Drop::Join { group: GroupId(2) }, &g),
             Some(g[1].body)
         );
     }

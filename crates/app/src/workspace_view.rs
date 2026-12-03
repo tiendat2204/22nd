@@ -1240,9 +1240,9 @@ impl WorkspaceView {
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
-        let Some(wt) = self.layout.worktrees.get(&sel) else {
-            return;
-        };
+        // No layout yet (as for ⌘T): start with one empty group, which the split fills and
+        // which then collapses into the new one.
+        let wt = self.layout.worktrees.entry(sel.clone()).or_default();
         let target = wt.focused;
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
@@ -1868,12 +1868,20 @@ impl WorkspaceView {
         let Some(pos) = ctx.pointer_latest_pos() else {
             return;
         };
-        let target = group_view::drop_target(pos, geoms);
+        // Over its own group's middle a drop does nothing, so nothing is marked there.
+        let from = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.locate_pane(PaneId(drag.key)))
+            .map(|(g, _)| g);
+        let target = group_view::drop_target(pos, geoms)
+            .filter(|t| from.is_none_or(|from| !t.is_noop_for(from)));
         if !ctx.input(|i| i.pointer.any_released()) {
             if let Some(t) = target {
-                let in_bar = geoms.iter().any(|g| g.bar.contains(pos));
-                if let Some(zone) = group_view::drop_zone(t, geoms, in_bar) {
-                    let mark = in_bar && matches!(t, TabDrop::Insert { .. });
+                if let Some(zone) = group_view::drop_zone(t, geoms) {
+                    let mark = matches!(t, TabDrop::Insert { .. });
                     group_view::paint_drop(ctx, zone, mark, pos, &drag.label);
                 }
             }
@@ -1897,6 +1905,8 @@ impl WorkspaceView {
         };
         let moved = match target {
             TabDrop::Insert { group, slot } => wt.move_tab(from, index, group, slot),
+            TabDrop::Join { group } if group == from => false,
+            TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
             TabDrop::Split { group, side } => wt
                 .move_tab_to_new_group(from, index, group, side, area, MIN_GROUP)
                 .is_some(),
