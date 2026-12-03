@@ -1,0 +1,331 @@
+//! Tab group geometry and drag-and-drop targeting: each group is a tab bar over a body;
+//! a dragged tab lands in a bar (at a slot), in a body's middle (end of that group), or on a
+//! body's edge (a new group on that side). Pure functions plus the overlay painter.
+
+use eframe::egui::{self, pos2, vec2, Align2, Order, Painter, Pos2, Rect};
+use twenty2nd_ui::fonts;
+use twenty2nd_ui::paint::corner_marks;
+use twenty2nd_ui::tokens::{COLOR_DROP_ZONE, LAYOUT_TITLE_HEIGHT};
+
+use crate::groups::{GroupId, Side};
+use crate::tabs;
+use crate::theme::{FG, SURFACE};
+
+/// Height of a group's tab bar (the title row's height, so one group looks as before).
+pub const BAR_H: f32 = LAYOUT_TITLE_HEIGHT;
+/// Share of a body's width / height, from each edge, that splits instead of joining.
+pub const EDGE: f32 = 0.25;
+/// Width of the insertion mark in a bar.
+const MARK_W: f32 = 2.0;
+/// Padding either side of the ghost's label.
+const GHOST_PAD: f32 = 8.0;
+
+/// A group's bar and body in `rect`.
+pub fn bar_and_body(rect: Rect) -> (Rect, Rect) {
+    let split = (rect.min.y + BAR_H).min(rect.max.y);
+    (
+        Rect::from_min_max(rect.min, pos2(rect.max.x, split)),
+        Rect::from_min_max(pos2(rect.min.x, split), rect.max),
+    )
+}
+
+/// One group on screen, as the drop targeting needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupGeom {
+    pub id: GroupId,
+    pub bar: Rect,
+    pub body: Rect,
+    /// Tabs the bar shows: (index, visible rect).
+    pub tabs: Vec<(usize, Rect)>,
+    pub count: usize,
+}
+
+/// Where a dragged tab would land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drop {
+    /// Into `group` at `slot`.
+    Insert { group: GroupId, slot: usize },
+    /// Into a new group on `side` of `group`.
+    Split { group: GroupId, side: Side },
+}
+
+/// The drop target under `pos`, if any.
+pub fn drop_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
+    for g in groups {
+        if g.bar.contains(pos) {
+            return Some(Drop::Insert {
+                group: g.id,
+                slot: tabs::drop_slot(&g.tabs, g.count, pos.x),
+            });
+        }
+        if g.body.contains(pos) {
+            let b = g.body;
+            let fx = (pos.x - b.min.x) / b.width().max(1.0);
+            let fy = (pos.y - b.min.y) / b.height().max(1.0);
+            // The nearest edge, if within `EDGE` of it.
+            let edges = [
+                (fx, Side::Left),
+                (1.0 - fx, Side::Right),
+                (fy, Side::Top),
+                (1.0 - fy, Side::Bottom),
+            ];
+            let (d, side) = edges
+                .into_iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("four edges");
+            return Some(if d < EDGE {
+                Drop::Split { group: g.id, side }
+            } else {
+                Drop::Insert {
+                    group: g.id,
+                    slot: g.count,
+                }
+            });
+        }
+    }
+    None
+}
+
+/// The area the overlay marks for `drop`: the half of the body a split gives the new group,
+/// the whole body for joining a group's end from its body, an insertion mark in a bar.
+pub fn drop_zone(drop: Drop, groups: &[GroupGeom], from_bar: bool) -> Option<Rect> {
+    match drop {
+        Drop::Split { group, side } => {
+            let b = groups.iter().find(|g| g.id == group)?.body;
+            let c = b.center();
+            Some(match side {
+                Side::Left => Rect::from_min_max(b.min, pos2(c.x, b.max.y)),
+                Side::Right => Rect::from_min_max(pos2(c.x, b.min.y), b.max),
+                Side::Top => Rect::from_min_max(b.min, pos2(b.max.x, c.y)),
+                Side::Bottom => Rect::from_min_max(pos2(b.min.x, c.y), b.max),
+            })
+        }
+        Drop::Insert { group, slot } => {
+            let g = groups.iter().find(|g| g.id == group)?;
+            if from_bar {
+                let x = tabs::slot_x(&g.tabs, slot, g.bar);
+                let x = x.clamp(g.bar.min.x, g.bar.max.x - MARK_W);
+                Some(Rect::from_min_size(
+                    pos2(x, g.bar.min.y),
+                    vec2(MARK_W, g.bar.height()),
+                ))
+            } else {
+                Some(g.body)
+            }
+        }
+    }
+}
+
+/// Paint the drop zone (a drop-zone tint with `+` marks at its corners, or the insertion
+/// mark) and a ghost of the dragged tab at the pointer, above everything else.
+pub fn paint_drop(ctx: &egui::Context, zone: Rect, mark: bool, pointer: Pos2, label: &str) {
+    let painter = Painter::new(
+        ctx.clone(),
+        egui::LayerId::new(Order::Tooltip, egui::Id::unique("22nd-tab-drop")),
+        ctx.content_rect(),
+    );
+    if mark {
+        painter.rect_filled(zone, 0.0, FG);
+    } else {
+        painter.rect_filled(zone, 0.0, COLOR_DROP_ZONE);
+        corner_marks(&painter, zone.shrink(6.0), FG);
+    }
+    ghost(&painter, pointer, label);
+}
+
+/// The dragged tab's label in a small surface plate right of the pointer.
+fn ghost(painter: &Painter, pointer: Pos2, label: &str) {
+    let g = painter.layout_no_wrap(label.to_owned(), fonts::body(), FG);
+    let r = Rect::from_min_size(
+        pointer + vec2(12.0, 8.0),
+        g.size() + vec2(2.0 * GHOST_PAD, 10.0),
+    );
+    painter.rect_filled(r, 0.0, SURFACE);
+    painter.galley(
+        Align2::LEFT_CENTER
+            .anchor_size(pos2(r.min.x + GHOST_PAD, r.center().y), g.size())
+            .min,
+        g,
+        FG,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    }
+
+    /// Two groups side by side, 0..500 and 501..1000; tabs 100 wide.
+    fn geoms() -> Vec<GroupGeom> {
+        let g = |id: u64, x0: f32, x1: f32, n: usize| {
+            let (bar, body) = bar_and_body(r(x0, 0.0, x1, 600.0));
+            GroupGeom {
+                id: GroupId(id),
+                bar,
+                body,
+                tabs: (0..n)
+                    .map(|i| {
+                        let x = x0 + i as f32 * 100.0;
+                        (i, r(x, 0.0, x + 100.0, BAR_H))
+                    })
+                    .collect(),
+                count: n,
+            }
+        };
+        vec![g(1, 0.0, 500.0, 3), g(2, 501.0, 1000.0, 1)]
+    }
+
+    #[test]
+    fn bar_sits_over_body() {
+        let (bar, body) = bar_and_body(r(0.0, 0.0, 100.0, 300.0));
+        assert_eq!(bar, r(0.0, 0.0, 100.0, BAR_H));
+        assert_eq!(body, r(0.0, BAR_H, 100.0, 300.0));
+        let (bar, body) = bar_and_body(r(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(bar.height(), 10.0);
+        assert_eq!(body.height(), 0.0);
+    }
+
+    #[test]
+    fn bar_drops_insert_at_the_slot_under_the_pointer() {
+        let g = geoms();
+        let at = |x| drop_target(pos2(x, 10.0), &g);
+        assert_eq!(
+            at(10.0),
+            Some(Drop::Insert {
+                group: GroupId(1),
+                slot: 0
+            })
+        );
+        assert_eq!(
+            at(160.0),
+            Some(Drop::Insert {
+                group: GroupId(1),
+                slot: 2
+            })
+        );
+        assert_eq!(
+            at(480.0),
+            Some(Drop::Insert {
+                group: GroupId(1),
+                slot: 3
+            })
+        );
+        assert_eq!(
+            at(700.0),
+            Some(Drop::Insert {
+                group: GroupId(2),
+                slot: 1
+            })
+        );
+        assert_eq!(
+            at(520.0),
+            Some(Drop::Insert {
+                group: GroupId(2),
+                slot: 0
+            })
+        );
+    }
+
+    #[test]
+    fn body_edges_split_and_the_middle_joins() {
+        let g = geoms();
+        let at = |x, y| drop_target(pos2(x, y), &g);
+        assert_eq!(
+            at(20.0, 300.0),
+            Some(Drop::Split {
+                group: GroupId(1),
+                side: Side::Left
+            })
+        );
+        assert_eq!(
+            at(480.0, 300.0),
+            Some(Drop::Split {
+                group: GroupId(1),
+                side: Side::Right
+            })
+        );
+        assert_eq!(
+            at(250.0, 60.0),
+            Some(Drop::Split {
+                group: GroupId(1),
+                side: Side::Top
+            })
+        );
+        assert_eq!(
+            at(750.0, 590.0),
+            Some(Drop::Split {
+                group: GroupId(2),
+                side: Side::Bottom
+            })
+        );
+        assert_eq!(
+            at(750.0, 300.0),
+            Some(Drop::Insert {
+                group: GroupId(2),
+                slot: 1
+            })
+        );
+        assert_eq!(at(750.0, 700.0), None);
+    }
+
+    #[test]
+    fn zones_cover_the_half_a_split_gives() {
+        let g = geoms();
+        let body = g[0].body;
+        let left = drop_zone(
+            Drop::Split {
+                group: GroupId(1),
+                side: Side::Left,
+            },
+            &g,
+            false,
+        )
+        .unwrap();
+        assert_eq!(left.min, body.min);
+        assert_eq!(left.max.x, body.center().x);
+        let bottom = drop_zone(
+            Drop::Split {
+                group: GroupId(2),
+                side: Side::Bottom,
+            },
+            &g,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bottom.max, g[1].body.max);
+        let mark = drop_zone(
+            Drop::Insert {
+                group: GroupId(1),
+                slot: 1,
+            },
+            &g,
+            true,
+        )
+        .unwrap();
+        assert_eq!((mark.min.x, mark.width()), (100.0, MARK_W));
+        let end = drop_zone(
+            Drop::Insert {
+                group: GroupId(1),
+                slot: 3,
+            },
+            &g,
+            true,
+        )
+        .unwrap();
+        assert_eq!(end.min.x, 300.0);
+        assert_eq!(
+            drop_zone(
+                Drop::Insert {
+                    group: GroupId(2),
+                    slot: 1
+                },
+                &g,
+                false
+            ),
+            Some(g[1].body)
+        );
+    }
+}

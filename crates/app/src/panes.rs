@@ -49,7 +49,7 @@ pub struct Closed {
 }
 
 /// `rect` cut for a split: (a, b, divider).
-fn split_rect(rect: Rect, dir: Dir, ratio: f32) -> (Rect, Rect, Rect) {
+pub(crate) fn split_rect(rect: Rect, dir: Dir, ratio: f32) -> (Rect, Rect, Rect) {
     match dir {
         Dir::Right => {
             let x = rect.min.x + (rect.width() - DIVIDER).max(0.0) * ratio;

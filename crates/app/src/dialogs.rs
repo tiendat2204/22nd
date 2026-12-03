@@ -121,8 +121,7 @@ pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
         .worktrees
         .get(wt)
         .map(|w| {
-            w.tabs
-                .iter()
+            w.tabs()
                 .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                 .collect()
         })
@@ -556,13 +555,9 @@ mod tests {
             .unwrap();
         let mut layout = LayoutFile::default();
         let tab = Tab::new(layout.alloc_pane(), id);
-        layout.worktrees.insert(
-            "/r/app-x".into(),
-            WorktreeTabs {
-                active: 0,
-                tabs: vec![tab],
-            },
-        );
+        layout
+            .worktrees
+            .insert("/r/app-x".into(), WorktreeTabs::single(vec![tab], 0));
         *lock(&backend.fail_kill) = true;
         let err = delete_worktree_flow(
             &backend,
@@ -632,21 +627,13 @@ mod tests {
             area,
             egui::vec2(10.0, 10.0),
         );
-        layout.worktrees.insert(
-            "/r/app-x".into(),
-            WorktreeTabs {
-                active: 0,
-                tabs: vec![tab],
-            },
-        );
+        layout
+            .worktrees
+            .insert("/r/app-x".into(), WorktreeTabs::single(vec![tab], 0));
         let other_tab = Tab::new(layout.alloc_pane(), other);
-        layout.worktrees.insert(
-            "/r/app".into(),
-            WorktreeTabs {
-                active: 0,
-                tabs: vec![other_tab],
-            },
-        );
+        layout
+            .worktrees
+            .insert("/r/app".into(), WorktreeTabs::single(vec![other_tab], 0));
         layout.selected = Some("/r/app-x".into());
 
         delete_worktree_flow(

@@ -40,6 +40,8 @@ pub enum Action {
     SplitDown,
     NewTab,
     CloseTab,
+    /// Close a tab group: its tabs move to the group beside it (nothing stops).
+    CloseGroup,
     NewWorktreeRow,
     RefreshIcon,
     // icon-only·danger: close with a running agent, row-hover delete, stop the pane's agent
@@ -72,6 +74,7 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::SplitDown => (V::IconOnly, Icon::Rows2, "split down"),
         A::NewTab => (V::IconOnly, Icon::Plus, "new tab"),
         A::CloseTab => (V::IconOnly, Icon::X, "close tab"),
+        A::CloseGroup => (V::IconOnly, Icon::X, "close group"),
         A::NewWorktreeRow => (V::IconOnly, Icon::GitBranchPlus, "new worktree"),
         A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
         A::CloseTabWithAgent => (V::IconOnlyDanger, Icon::X, "close tab"),
@@ -173,6 +176,7 @@ mod tests {
             (A::SplitDown, V::IconOnly, Icon::Rows2),
             (A::NewTab, V::IconOnly, Icon::Plus),
             (A::CloseTab, V::IconOnly, Icon::X),
+            (A::CloseGroup, V::IconOnly, Icon::X),
             (A::CloseTabWithAgent, V::IconOnlyDanger, Icon::X),
             (A::DeleteWorktreeRow, V::IconOnlyDanger, Icon::Trash2),
         ];
@@ -201,7 +205,14 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-        for a in [A::Cancel, A::AddRepo, A::LogIn, A::Reshare, A::NewTab] {
+        for a in [
+            A::Cancel,
+            A::AddRepo,
+            A::LogIn,
+            A::Reshare,
+            A::NewTab,
+            A::CloseGroup,
+        ] {
             assert!(!matches!(
                 spec(a).0,
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger

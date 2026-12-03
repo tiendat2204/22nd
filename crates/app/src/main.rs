@@ -11,6 +11,8 @@ mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
 mod fake_backend;
+mod group_view;
+mod groups;
 mod jobs;
 mod layout;
 mod panes;
