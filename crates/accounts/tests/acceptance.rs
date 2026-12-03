@@ -71,6 +71,7 @@ impl Env {
         let label = format!("{acct} {}", tool.name());
         self.home
             .accounts(tool)
+            .unwrap()
             .into_iter()
             .find(|a| a.label == label)
             .unwrap()

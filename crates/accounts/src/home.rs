@@ -33,6 +33,9 @@ pub struct RemoveOutcome {
     pub signed_out: bool,
 }
 
+/// Per-account result of [`AccountsHome::sync_all`].
+pub type SyncOutcome = (Tool, AccountId, Result<SyncReport, AccountError>);
+
 pub struct AccountsHome {
     layout: Layout,
     shared: SharedDirs,
@@ -66,12 +69,12 @@ impl AccountsHome {
         install_zsh(&self.layout)
     }
 
-    pub fn accounts(&self, tool: Tool) -> Vec<Account> {
-        load_registry(&self.layout)
+    pub fn accounts(&self, tool: Tool) -> Result<Vec<Account>, AccountError> {
+        Ok(load_registry(&self.layout)?
             .accounts
             .into_iter()
             .filter(|a| a.tool == tool)
-            .collect()
+            .collect())
     }
 
     pub fn selection(&self, tool: Tool) -> Selection {
@@ -92,7 +95,7 @@ impl AccountsHome {
         let report = match sel {
             Selection::System => SyncReport::default(),
             Selection::Account(id) => {
-                if !self.accounts(tool).iter().any(|a| &a.id == id) {
+                if !self.accounts(tool)?.iter().any(|a| &a.id == id) {
                     return Err(AccountError::NotFound(id.clone()));
                 }
                 self.sync_one(tool, id)?
@@ -110,7 +113,7 @@ impl AccountsHome {
     pub fn add(&self, tool: Tool, label: &str, now_unix: u64) -> Result<Account, AccountError> {
         let _g = self.guard();
         let label = validate_label(label)?;
-        let mut reg = load_registry(&self.layout);
+        let mut reg = load_registry(&self.layout)?;
         let id = make_id(&label, &reg.accounts);
         create_account_dir(&self.layout, tool, &id)?;
         let account = Account {
@@ -135,16 +138,16 @@ impl AccountsHome {
     }
 
     /// App start: re-sync links (and MCP servers) of every account.
-    pub fn sync_all(&self) -> Vec<(Tool, AccountId, Result<SyncReport, AccountError>)> {
+    pub fn sync_all(&self) -> Result<Vec<SyncOutcome>, AccountError> {
         let _g = self.guard();
-        load_registry(&self.layout)
+        Ok(load_registry(&self.layout)?
             .accounts
             .into_iter()
             .map(|a| {
                 let r = self.sync_one(a.tool, &a.id);
                 (a.tool, a.id, r)
             })
-            .collect()
+            .collect())
     }
 
     /// Replace a diverged entry by a link, keeping a backup. Pass names from
@@ -157,7 +160,7 @@ impl AccountsHome {
         now_unix: u64,
     ) -> Result<PathBuf, AccountError> {
         let _g = self.guard();
-        if !self.accounts(tool).iter().any(|a| &a.id == id) {
+        if !self.accounts(tool)?.iter().any(|a| &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
         validate_account_path(&self.layout, tool, id)?;
@@ -184,7 +187,7 @@ impl AccountsHome {
         // Hold the lock through sign-out and deletion so a concurrent add cannot reuse
         // this id in between; sign-out has its own timeout, which bounds the hold.
         let _g = self.guard();
-        let mut reg = load_registry(&self.layout);
+        let mut reg = load_registry(&self.layout)?;
         if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }

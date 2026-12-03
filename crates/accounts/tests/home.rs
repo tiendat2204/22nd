@@ -82,8 +82,8 @@ fn add_creates_links_selects_and_persists() {
     assert_eq!(cj["mcpServers"]["demo"]["command"], "x");
     assert_eq!(h.selection(Tool::Claude), Selection::Account(id("work")));
     let again = AccountsHome::new(e.root.clone(), e.shared.clone());
-    assert_eq!(again.accounts(Tool::Claude), vec![a]);
-    assert!(again.accounts(Tool::Codex).is_empty());
+    assert_eq!(again.accounts(Tool::Claude).unwrap(), vec![a]);
+    assert!(again.accounts(Tool::Codex).unwrap().is_empty());
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn remove_selected_resets_to_system_and_signs_out() {
     );
     assert!(fs::symlink_metadata(&dir).is_err());
     assert_eq!(h.selection(Tool::Claude), Selection::System);
-    assert!(h.accounts(Tool::Claude).is_empty());
+    assert!(h.accounts(Tool::Claude).unwrap().is_empty());
     assert!(e.shared.claude.join("CLAUDE.md").exists());
 }
 
@@ -127,7 +127,7 @@ fn remove_still_removes_when_sign_out_fails() {
     let out = h.remove(Tool::Claude, &a.id, &e.path()).unwrap();
     assert!(!out.signed_out);
     assert!(fs::symlink_metadata(h.layout().account_dir(Tool::Claude, &a.id)).is_err());
-    assert!(h.accounts(Tool::Claude).is_empty());
+    assert!(h.accounts(Tool::Claude).unwrap().is_empty());
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn sync_all_reports_diverged() {
         .join("CLAUDE.md");
     fs::remove_file(&f).unwrap();
     fs::write(&f, "mine").unwrap();
-    let all = h.sync_all();
+    let all = h.sync_all().unwrap();
     assert_eq!(all.len(), 1);
     let (tool, aid, rep) = &all[0];
     assert_eq!((*tool, aid), (Tool::Claude, &a.id));
@@ -243,7 +243,7 @@ fn add_rolls_back_when_linking_fails() {
     fs::write(&e.shared.claude_json, "not json").unwrap();
     let r = h.add(Tool::Claude, "Work", 1);
     assert!(r.is_err());
-    assert!(h.accounts(Tool::Claude).is_empty());
+    assert!(h.accounts(Tool::Claude).unwrap().is_empty());
     assert!(fs::symlink_metadata(h.layout().tool_dir(Tool::Claude).join("work")).is_err());
     assert_eq!(h.selection(Tool::Claude), Selection::System);
     fs::write(&e.shared.claude_json, "{}").unwrap();
@@ -273,7 +273,7 @@ fn remove_keeps_registry_entry_when_dir_delete_fails() {
     fs::remove_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(&other, &dir).unwrap();
     assert!(h.remove(Tool::Claude, &a.id, &e.path()).is_err());
-    assert_eq!(h.accounts(Tool::Claude).len(), 1);
+    assert_eq!(h.accounts(Tool::Claude).unwrap().len(), 1);
     assert!(other.exists());
 }
 
@@ -302,7 +302,7 @@ fn slow_remove_cannot_delete_readded_account() {
     });
     let added = added.unwrap();
     assert_eq!(added.id, id("work"));
-    assert_eq!(h.accounts(Tool::Claude), vec![added.clone()]);
+    assert_eq!(h.accounts(Tool::Claude).unwrap(), vec![added.clone()]);
     assert!(h.layout().account_dir(Tool::Claude, &added.id).is_dir());
 }
 
@@ -350,7 +350,7 @@ fn mcp_sync_never_writes_through_symlinked_account_dir() {
     assert!(h
         .select(Tool::Claude, &Selection::Account(a.id.clone()))
         .is_err());
-    assert!(h.sync_all().iter().all(|(_, _, r)| r.is_err()));
+    assert!(h.sync_all().unwrap().iter().all(|(_, _, r)| r.is_err()));
     assert!(!other.join(".claude.json").exists());
 }
 
@@ -367,4 +367,36 @@ fn relink_refuses_symlinked_tool_dir() {
         fs::read_to_string(other.join("work/CLAUDE.md")).unwrap(),
         "mine"
     );
+}
+
+#[test]
+fn unreadable_registry_is_never_overwritten() {
+    // Root ignores file modes, so the failure cannot be provoked.
+    if unsafe { libc_geteuid() } == 0 {
+        return;
+    }
+    let e = setup();
+    let h = e.home();
+    let kept = h.add(Tool::Claude, "Keep", 1).unwrap();
+    let reg_file = e.root.join("accounts").join("accounts.json");
+    let before = fs::read(&reg_file).unwrap();
+    fs::set_permissions(&reg_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let added = h.add(Tool::Claude, "New", 2);
+    let removed = h.remove(Tool::Claude, &kept.id, &e.path());
+    let selected = h.select(Tool::Claude, &Selection::Account(kept.id.clone()));
+    let listed = h.accounts(Tool::Claude);
+
+    fs::set_permissions(&reg_file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(added.is_err(), "add must fail");
+    assert!(removed.is_err(), "remove must fail");
+    assert!(selected.is_err(), "select must fail");
+    assert!(listed.is_err(), "listing surfaces the error");
+    assert_eq!(fs::read(&reg_file).unwrap(), before);
+    assert!(!e.root.join("accounts").join("accounts.json.bad").exists());
+}
+
+extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
 }

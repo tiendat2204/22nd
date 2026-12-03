@@ -57,23 +57,28 @@ fn write_atomic(target: &Path, data: &[u8], mode: u32) -> Result<(), AccountErro
 /// Id reserved for the owner's own login; never a real account.
 const RESERVED_ID: &str = "system";
 
-pub fn load_registry(layout: &Layout) -> Registry {
+/// Only a missing file is an empty registry. Any other read error propagates so a
+/// caller that modifies the registry never saves over entries it could not read.
+/// Content that is not valid UTF-8 / JSON / version 1 is moved to `accounts.json.bad`.
+pub fn load_registry(layout: &Layout) -> Result<Registry, AccountError> {
     let path = layout.registry_file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Registry::default();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+        Err(e) => return Err(e.into()),
     };
-    match serde_json::from_str::<Registry>(&text) {
+    match serde_json::from_slice::<Registry>(&bytes) {
         Ok(mut r) if r.version == 1 => {
             r.accounts.retain(|a| a.id.as_str() != RESERVED_ID);
-            r
+            Ok(r)
         }
         _ => {
-            let _ = std::fs::rename(&path, layout.accounts_dir().join("accounts.json.bad"));
-            Registry::default()
+            // Keep the corrupt file; if it cannot be moved, refuse rather than overwrite it.
+            std::fs::rename(&path, layout.accounts_dir().join("accounts.json.bad"))?;
+            Ok(Registry::default())
         }
     }
 }
-
 pub fn save_registry(layout: &Layout, reg: &Registry) -> Result<(), AccountError> {
     mkdir_private(&layout.accounts_dir())?;
     let json = serde_json::to_vec_pretty(reg).map_err(|e| AccountError::Io(e.to_string()))?;

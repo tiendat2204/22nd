@@ -25,13 +25,13 @@ fn registry_round_trip() {
         accounts: vec![acct("work", Tool::Claude), acct("home", Tool::Codex)],
     };
     save_registry(&l, &reg).unwrap();
-    assert_eq!(load_registry(&l), reg);
+    assert_eq!(load_registry(&l).unwrap(), reg);
 }
 
 #[test]
 fn missing_registry_is_empty() {
     let (_t, l) = layout();
-    let r = load_registry(&l);
+    let r = load_registry(&l).unwrap();
     assert_eq!(r.version, 1);
     assert!(r.accounts.is_empty());
 }
@@ -41,7 +41,7 @@ fn corrupt_registry_is_backed_up() {
     let (_t, l) = layout();
     std::fs::create_dir_all(l.accounts_dir()).unwrap();
     std::fs::write(l.registry_file(), "garbage{").unwrap();
-    assert!(load_registry(&l).accounts.is_empty());
+    assert!(load_registry(&l).unwrap().accounts.is_empty());
     assert!(l.accounts_dir().join("accounts.json.bad").exists());
     assert!(!l.registry_file().exists());
 }
@@ -51,7 +51,7 @@ fn unknown_version_is_backed_up() {
     let (_t, l) = layout();
     std::fs::create_dir_all(l.accounts_dir()).unwrap();
     std::fs::write(l.registry_file(), r#"{"version":9,"accounts":[]}"#).unwrap();
-    assert!(load_registry(&l).accounts.is_empty());
+    assert!(load_registry(&l).unwrap().accounts.is_empty());
     assert!(l.accounts_dir().join("accounts.json.bad").exists());
 }
 
@@ -141,7 +141,7 @@ fn reserved_system_id_is_rejected_on_load_and_select() {
         r#"{"version":1,"accounts":[{"id":"system","tool":"claude","label":"X","created_unix":1},{"id":"work","tool":"claude","label":"W","created_unix":1}]}"#,
     )
     .unwrap();
-    let reg = load_registry(&l);
+    let reg = load_registry(&l).unwrap();
     assert_eq!(reg.accounts.len(), 1);
     assert_eq!(reg.accounts[0].id.as_str(), "work");
 
@@ -264,4 +264,17 @@ fn remove_missing_is_ok() {
     let (_t, l) = layout();
     let id = AccountId::parse("nope").unwrap();
     remove_account_dir(&l, Tool::Claude, &id).unwrap();
+}
+
+#[test]
+fn invalid_utf8_registry_is_backed_up() {
+    let (_t, l) = layout();
+    std::fs::create_dir_all(l.accounts_dir()).unwrap();
+    std::fs::write(l.registry_file(), [0xff, 0xfe, 0x80, b'{']).unwrap();
+    assert!(load_registry(&l).unwrap().accounts.is_empty());
+    assert_eq!(
+        std::fs::read(l.accounts_dir().join("accounts.json.bad")).unwrap(),
+        [0xff, 0xfe, 0x80, b'{']
+    );
+    assert!(!l.registry_file().exists());
 }
