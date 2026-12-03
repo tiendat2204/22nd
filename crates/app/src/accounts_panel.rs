@@ -189,6 +189,16 @@ impl AccountsPanel {
         self.startup.is_none() && self.ops.is_empty() && self.status_job.is_none()
     }
 
+    #[cfg(test)]
+    pub fn toggle(&mut self, tool: Tool) {
+        self.view.toggle(tool);
+    }
+
+    #[cfg(test)]
+    pub fn is_open(&self, tool: Tool) -> bool {
+        self.view.is_open(tool)
+    }
+
     /// The add or remove band is open: it takes the keyboard.
     pub fn has_dialog(&self) -> bool {
         self.view.has_dialog()

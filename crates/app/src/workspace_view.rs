@@ -3051,4 +3051,44 @@ mod tests {
         assert_eq!(h.view.layout.selected.as_deref(), Some(fake_home.as_path()));
         assert_eq!(h.view.layout.worktrees[&fake_home].tabs.len(), 1);
     }
+
+    #[test]
+    fn clicking_log_in_in_the_sidebar_types_the_login_command() {
+        let (_dir, home) = temp_accounts();
+        home.install().unwrap();
+        home.add(Tool::Claude, "Work", 0).unwrap();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h
+            .view
+            .accounts
+            .states()
+            .iter()
+            .all(|s| s.accounts.is_empty())
+            && Instant::now() < deadline
+        {
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.view.accounts.toggle(Tool::Claude);
+        let mut found = false;
+        for y in (500..800).rev().step_by(4) {
+            h.click(egui::pos2(36.0, y as f32));
+            if !h.view.accounts.is_open(Tool::Claude) {
+                h.view.accounts.toggle(Tool::Claude);
+            }
+            if h.backend.calls().iter().any(|c| {
+                matches!(c, Call::Write(_, b)
+                if b == b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r")
+            }) {
+                found = true;
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < deadline {
+                h.frame(vec![]);
+            }
+        }
+        assert!(found, "no click on the picker logged in");
+    }
 }

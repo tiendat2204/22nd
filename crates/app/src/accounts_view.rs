@@ -159,6 +159,11 @@ impl AccountsView {
         };
     }
 
+    #[cfg(test)]
+    pub fn is_open(&self, tool: Tool) -> bool {
+        self.open == Some(tool)
+    }
+
     pub fn start_add(&mut self, tool: Tool) {
         self.remove = None;
         self.add = Some(AddDialog {
@@ -245,22 +250,12 @@ impl AccountsView {
 
     fn tool_ui(&mut self, ui: &mut egui::Ui, state: &ToolState, actions: &mut Vec<AccountAction>) {
         let open = self.open == Some(state.tool);
-        let head = ui
-            .horizontal(|ui| {
-                ui.label(RichText::new(state.tool.name()).font(mono(UI)).color(DIM));
-                ui.label(
-                    RichText::new(selected_label(state))
-                        .font(mono(UI))
-                        .color(FG),
-                );
-                ui.label(
-                    RichText::new(if open { "▴" } else { "▾" })
-                        .font(mono(UI))
-                        .color(DIM),
-                );
-            })
-            .response
-            .interact(egui::Sense::click());
+        let head = click_row(
+            ui,
+            &format!("{}  {}", state.tool.name(), selected_label(state)),
+            FG,
+            Some((if open { "▴" } else { "▾" }, DIM)),
+        );
         if head.clicked() {
             self.toggle(state.tool);
         }
@@ -293,32 +288,37 @@ impl AccountsView {
     ) {
         let prefix = if row.selected { "▸ " } else { "  " };
         let color = if row.selected { FG } else { DIM };
-        ui.horizontal(|ui| {
-            let name = RichText::new(format!("{prefix}{}", row_name(row)))
-                .font(mono(UI))
-                .color(color);
-            if ui
-                .add(egui::Label::new(name).sense(egui::Sense::click()))
-                .clicked()
-            {
-                actions.push(AccountAction::Select(state.tool, row.select.clone()));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&row.detail)
-                        .font(mono(UI - 1.0))
-                        .color(row.detail_color),
-                );
-            });
-        });
+        let is_account = matches!(row.select, Selection::Account(_));
+        // `system` shows its (short) detail on the row; an account's status goes on the line
+        // below, where a long e-mail has room.
+        let right = (!is_account).then_some((row.detail.as_str(), row.detail_color));
+        let name = format!("{prefix}{}", row_name(row));
+        if click_row(ui, &name, color, right).clicked() {
+            actions.push(AccountAction::Select(state.tool, row.select.clone()));
+        }
         let Selection::Account(id) = &row.select else {
             return;
         };
         ui.horizontal(|ui| {
             ui.add_space(14.0);
+            if !row.detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&row.detail)
+                            .font(mono(UI - 1.0))
+                            .color(row.detail_color),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
             if text_button(ui, "log in").clicked() {
                 actions.push(AccountAction::LogIn(state.tool, id.clone()));
             }
+            ui.add_space(8.0);
             if text_button(ui, "remove").clicked() {
                 if let Some(a) = state.accounts.iter().find(|a| &a.id == id) {
                     self.start_remove(a.clone());
@@ -408,6 +408,45 @@ impl AccountsView {
             actions.extend(self.confirm_remove());
         }
     }
+}
+
+/// A full-width row that takes the click itself (labels inside a row would take it instead):
+/// `left` text, optional `right` text, `SURFACE` on hover.
+fn click_row(
+    ui: &mut egui::Ui,
+    left: &str,
+    color: Color32,
+    right: Option<(&str, Color32)>,
+) -> egui::Response {
+    let row_h = UI + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::ZERO, SURFACE);
+        }
+        let y = rect.center().y;
+        painter.text(
+            egui::pos2(rect.min.x, y),
+            egui::Align2::LEFT_CENTER,
+            left,
+            mono(UI),
+            color,
+        );
+        if let Some((text, c)) = right {
+            painter.text(
+                egui::pos2(rect.max.x, y),
+                egui::Align2::RIGHT_CENTER,
+                text,
+                mono(UI - 1.0),
+                c,
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Full-width square-cornered band with a 1 px `SURFACE` border.
@@ -595,5 +634,92 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn clicking_a_tool_row_opens_its_picker() {
+        let ctx = egui::Context::default();
+        let mut v = AccountsView::new();
+        let states = [
+            state(Tool::Claude, Selection::System),
+            state(Tool::Codex, Selection::System),
+        ];
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                v.ui(ui, &states);
+            });
+            full.textures_delta.clear();
+        };
+        frame(vec![]);
+        // The claude row sits under the hairline and the heading.
+        let pos = egui::pos2(20.0, 40.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        assert_eq!(v.open, Some(Tool::Claude));
+    }
+
+    /// Click at `pos` (move, press, release) and return what the view asked for.
+    fn click_at(
+        ctx: &egui::Context,
+        v: &mut AccountsView,
+        states: &[ToolState],
+        pos: egui::Pos2,
+    ) -> Vec<AccountAction> {
+        let mut out = Vec::new();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| out.extend(v.ui(ui, states)));
+            full.textures_delta.clear();
+        }
+        out
+    }
+
+    #[test]
+    fn rows_and_text_buttons_take_clicks() {
+        let ctx = egui::Context::default();
+        let mut v = AccountsView::new();
+        v.toggle(Tool::Claude);
+        let states = [state(Tool::Claude, Selection::System)];
+        let a = AccountId::parse("a").unwrap();
+        let (mut selected, mut logged_in) = (false, false);
+        for y in (20..260).step_by(3) {
+            let at = |x: f32| egui::pos2(x, y as f32);
+            for act in click_at(&ctx, &mut v, &states, at(40.0)) {
+                selected |=
+                    act == AccountAction::Select(Tool::Claude, Selection::Account(a.clone()));
+            }
+            for act in click_at(&ctx, &mut v, &states, at(30.0)) {
+                logged_in |= act == AccountAction::LogIn(Tool::Claude, a.clone());
+            }
+            if v.open.is_none() {
+                v.toggle(Tool::Claude);
+            }
+        }
+        assert!(selected, "no row selects account a");
+        assert!(logged_in, "no log in button for account a");
     }
 }
