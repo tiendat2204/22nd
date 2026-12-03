@@ -92,6 +92,13 @@ pub enum WorkspaceError {
     Io(String),
     /// The worktree's branch or HEAD changed after the delete preview: nothing was deleted.
     ChangedSinceConfirmed(PathBuf),
+    /// The worktree's branch is also checked out in another worktree (possible with
+    /// `worktree add --force`): deleting it would pull it out from under that worktree, so
+    /// nothing was deleted.
+    BranchCheckedOutElsewhere {
+        branch: String,
+        worktree: PathBuf,
+    },
 }
 
 impl fmt::Display for WorkspaceError {
@@ -115,6 +122,11 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "{} changed since you confirmed (branch or commit); nothing was deleted",
                 p.display()
+            ),
+            WorkspaceError::BranchCheckedOutElsewhere { branch, worktree } => write!(
+                f,
+                "branch {branch} is also checked out in {}; nothing was deleted",
+                worktree.display()
             ),
         }
     }

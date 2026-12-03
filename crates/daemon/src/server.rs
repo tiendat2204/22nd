@@ -13,7 +13,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context};
 use twenty2nd_agent::ProbeFactory;
 use twenty2nd_proto::paths::{Paths, MAX_SOCKET_PATH};
-use twenty2nd_term::Size;
 
 use crate::conn;
 use crate::handoff::{self, Adopted, TakeoverCtx, TakeoverOutcome};
@@ -125,7 +124,8 @@ pub fn run(config: ServerConfig) -> anyhow::Result<()> {
 }
 
 /// Serve the sessions taken over from the previous daemon, under its epoch, lock and
-/// listening socket. Each session gets a resize nudge so full-screen programs repaint.
+/// listening socket. Each session's foreground job gets a SIGWINCH so full-screen programs
+/// repaint.
 pub fn run_adopted(config: ServerConfig, adopted: Adopted) -> anyhow::Result<()> {
     let Adopted {
         sessions,
@@ -135,23 +135,20 @@ pub fn run_adopted(config: ServerConfig, adopted: Adopted) -> anyhow::Result<()>
         listener,
     } = adopted;
     let registry = Registry::new(next_id, Arc::clone(&config.probe_factory));
-    let mut sizes = Vec::new();
+    let mut ids = Vec::new();
     for (info, session) in sessions {
-        sizes.push((info.id, info.size));
+        ids.push(info.id);
         // The handoff has committed: start reading the PTY.
         session.resume();
         registry.insert_adopted(info, session);
     }
     registry.set_next_id(next_id);
-    log(format_args!("took over {} sessions", sizes.len()));
-    for (id, size) in sizes {
-        let rows = if size.rows > 1 {
-            size.rows - 1
-        } else {
-            size.rows + 1
-        };
-        let _ = registry.resize(id, Size { rows, ..size });
-        let _ = registry.resize(id, size);
+    log(format_args!("took over {} sessions", ids.len()));
+    for id in ids {
+        // A SIGWINCH, not a shrink-and-grow: resizing the restored grid would lose rows a
+        // program that does not redraw (or an alternate screen without scrollback) cannot
+        // get back.
+        let _ = registry.nudge_repaint(id);
     }
     serve(
         config,

@@ -209,6 +209,8 @@ fn branch_deleted_only_at_the_confirmed_commit() {
     let confirmed = sh(&w, &["rev-parse", "HEAD"]).trim().to_owned();
     // A commit lands on the branch after the check.
     commit_file(&w, "late", "1");
+    // Detach so no worktree has `x` checked out (that alone would refuse the delete).
+    sh(&w, &["switch", "-q", "--detach"]);
     assert!(matches!(
         worktree::delete_branch_at(&repo, "x", &confirmed),
         Err(WorkspaceError::ChangedSinceConfirmed(_))
@@ -217,4 +219,39 @@ fn branch_deleted_only_at_the_confirmed_commit() {
     let now = sh(&w, &["rev-parse", "HEAD"]).trim().to_owned();
     worktree::delete_branch_at(&repo, "x", &now).unwrap();
     assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
+}
+
+#[test]
+fn delete_refuses_branch_checked_out_in_another_worktree() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    commit_file(&w, "only-on-x", "1");
+    // A second worktree on the same branch, as `worktree add --force` allows.
+    let other = t.path().join("other");
+    sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--force",
+            other.to_str().unwrap(),
+            "x",
+        ],
+    );
+    let p = worktree::delete_preview(&w).unwrap();
+    match worktree::delete(&repo, &w, &p.expect()) {
+        Err(WorkspaceError::BranchCheckedOutElsewhere { branch, worktree }) => {
+            assert_eq!(branch, "x");
+            assert_eq!(worktree, canon(&other));
+        }
+        r => panic!("expected BranchCheckedOutElsewhere, got {r:?}"),
+    }
+    // Nothing was removed: both worktrees and the branch survive.
+    assert!(w.exists());
+    assert!(other.exists());
+    assert!(sh(&repo, &["branch", "--list", "x"]).contains('x'));
+    assert_eq!(worktree::list(&repo).unwrap().len(), 3);
 }

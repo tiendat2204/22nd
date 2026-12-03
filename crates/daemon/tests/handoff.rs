@@ -1323,3 +1323,131 @@ fn upgrade_refused_as_busy_returns_usable_client() {
     assert_eq!(ids, vec![id]);
     kill_sessions(&client);
 }
+
+/// Hardening H2: while a takeover drains the daemon, `List` still reports the frozen sessions
+/// but `Kill` is refused. The client must report that refusal instead of treating the written
+/// request as a kill (the app would then delete the worktree under a live agent).
+#[test]
+fn kill_refused_while_draining_is_an_error() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, _) = two_builds(&home);
+    let paths = home.paths();
+    let client = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(client.daemon_pid());
+    let id = client.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+
+    // A takeover in progress: it got Begin and holds on, so the daemon is draining.
+    let s = UnixStream::connect(paths.socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let (_, held) = twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("Begin");
+    let listed: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(listed, vec![id], "the frozen session is still listed");
+
+    let err = client
+        .kill(id)
+        .expect_err("a kill the daemon refused must not succeed");
+    assert!(format!("{err:#}").contains("handed over"), "{err:#}");
+    assert!(
+        client.info(id).is_some(),
+        "a refused kill forgot the session"
+    );
+
+    // The takeover gives up; the old daemon serves its sessions again and the kill works.
+    drop(held);
+    drop(s);
+    wait_until("the session to be served again", TIMEOUT, || {
+        client.write(id, b"x").is_ok() && client.kill(id).is_ok()
+    });
+    assert!(client.info(id).is_none());
+}
+
+/// Hardening H3: the repaint nudge after a takeover must not touch the restored grid. A
+/// shrink-then-grow loses the bottom row of an alternate screen (no scrollback) when the
+/// program does not redraw on SIGWINCH.
+#[test]
+fn takeover_nudge_keeps_alt_screen_bottom_row() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > {}; printf '\\033[?1049h\\033[H\\033[2JTOP\\033[24;1HBOTTOM'; \
+             while :; do sleep 1; done",
+            shell_quote(&f)
+        )),
+        SIZE,
+    );
+    c.attach(id);
+    c.wait_screen(id, "BOTTOM on the last row", |s| {
+        row_text(s, 23) == "BOTTOM"
+    });
+
+    take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    c.attach(id);
+    c.wait_screen(id, "TOP after takeover", |s| has_line(s, "TOP"));
+    // Give a nudge time to land.
+    std::thread::sleep(Duration::from_millis(500));
+    c.recv(Duration::from_millis(100));
+    let scr = c.screen(id).unwrap();
+    assert_eq!(row_text(scr, 0), "TOP", "{}", screen_text(scr));
+    assert_eq!(row_text(scr, 23), "BOTTOM", "{}", screen_text(scr));
+    let info = c.list().into_iter().find(|s| s.id == id).expect("listed");
+    assert_eq!(info.size, SIZE);
+}
+
+/// Hardening H4: when the takeover daemon cannot even be launched, the healthy connection to
+/// the running daemon is kept (with a warning) instead of being dropped for an error.
+fn launch_failure_keeps_the_old_daemon(break_launch: impl FnOnce(&Paths, &Path)) {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(first.daemon_pid());
+    let id = first.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    drop(first);
+
+    break_launch(&paths, &b);
+    let client =
+        DaemonClient::connect_upgrading(&paths, &b).expect("a usable client, not an error");
+    pids.0.push(client.daemon_pid());
+    assert_eq!(client.daemon_build(), build_id(&a).unwrap());
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    let warning = client
+        .upgrade_warning()
+        .expect("the caller learns the upgrade failed");
+    assert!(warning.contains("upgrade failed"), "{warning}");
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    kill_sessions(&client);
+}
+
+#[test]
+fn takeover_spawn_failure_returns_usable_client() {
+    use std::os::unix::fs::PermissionsExt;
+    launch_failure_keeps_the_old_daemon(|_, b| {
+        // Still a file with a build id, but it cannot be executed.
+        std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o644)).unwrap();
+    });
+}
+
+#[test]
+fn takeover_log_open_failure_returns_usable_client() {
+    launch_failure_keeps_the_old_daemon(|paths, _| {
+        // The running daemon keeps its open log; a new one cannot open the path.
+        std::fs::remove_file(paths.daemon_log()).unwrap();
+        std::fs::create_dir(paths.daemon_log()).unwrap();
+    });
+}
