@@ -55,6 +55,27 @@ pub struct DeletePreview {
     pub dirty_files: u32,
     /// Commits reachable only from this worktree's branch.
     pub unpushed_commits: u32,
+    /// Commit checked out when the preview was taken.
+    pub head: String,
+}
+
+impl DeletePreview {
+    /// What the user confirms by deleting after seeing this preview.
+    pub fn expect(&self) -> DeleteExpect {
+        DeleteExpect {
+            branch: self.branch.clone(),
+            head: self.head.clone(),
+        }
+    }
+}
+
+/// The worktree state a delete was confirmed for. The delete is refused, and nothing is
+/// removed, when the worktree no longer matches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteExpect {
+    /// `None` when detached.
+    pub branch: Option<String>,
+    pub head: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +90,8 @@ pub enum WorkspaceError {
         stderr: String,
     },
     Io(String),
+    /// The worktree's branch or HEAD changed after the delete preview: nothing was deleted.
+    ChangedSinceConfirmed(PathBuf),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -88,6 +111,11 @@ impl fmt::Display for WorkspaceError {
                 write!(f, "{command} failed: {}", stderr.trim())
             }
             WorkspaceError::Io(e) => write!(f, "{e}"),
+            WorkspaceError::ChangedSinceConfirmed(p) => write!(
+                f,
+                "{} changed since you confirmed (branch or commit); nothing was deleted",
+                p.display()
+            ),
         }
     }
 }
@@ -116,7 +144,14 @@ pub trait Workspace: Send + Sync {
         source: &BranchSource,
     ) -> Result<Worktree, WorkspaceError>;
     fn delete_preview(&self, worktree: &Path) -> Result<DeletePreview, WorkspaceError>;
-    fn delete_worktree(&self, repo: &Path, worktree: &Path) -> Result<(), WorkspaceError>;
+    /// Delete `worktree` and its branch, but only while its branch and HEAD still match
+    /// `expect` (from `delete_preview`); otherwise `ChangedSinceConfirmed` and nothing changes.
+    fn delete_worktree(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        expect: &DeleteExpect,
+    ) -> Result<(), WorkspaceError>;
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -241,6 +276,20 @@ impl MemoryWorkspace {
         lock(&self.state)
             .unpushed
             .insert(worktree.to_owned(), commits);
+    }
+
+    /// Check out `branch` (or detach when `None`) at `head` in `worktree`, as an agent might.
+    pub fn checkout(&self, worktree: &Path, branch: Option<&str>, head: &str) {
+        let mut state = lock(&self.state);
+        if let Some(w) = state
+            .repos
+            .iter_mut()
+            .flat_map(|(_, wts)| wts.iter_mut())
+            .find(|w| w.path == worktree)
+        {
+            w.branch = branch.map(str::to_owned);
+            w.head = head.to_owned();
+        }
     }
 }
 
@@ -404,10 +453,16 @@ impl Workspace for MemoryWorkspace {
             branch: wt.branch.clone(),
             dirty_files: state.status.get(worktree).map_or(0, |s| s.dirty_files),
             unpushed_commits: state.unpushed.get(worktree).copied().unwrap_or(0),
+            head: wt.head.clone(),
         })
     }
 
-    fn delete_worktree(&self, repo: &Path, worktree: &Path) -> Result<(), WorkspaceError> {
+    fn delete_worktree(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        expect: &DeleteExpect,
+    ) -> Result<(), WorkspaceError> {
         let mut state = lock(&self.state);
         let (r, wts) = state.repo_mut(repo)?;
         if r.kind == RepoKind::Folder {
@@ -419,6 +474,9 @@ impl Workspace for MemoryWorkspace {
             .ok_or_else(|| WorkspaceError::NotFound(worktree.to_owned()))?;
         if wts[i].is_main {
             return Err(WorkspaceError::MainWorktree(worktree.to_owned()));
+        }
+        if wts[i].branch != expect.branch || wts[i].head != expect.head {
+            return Err(WorkspaceError::ChangedSinceConfirmed(worktree.to_owned()));
         }
         wts.remove(i);
         state.status.remove(worktree);

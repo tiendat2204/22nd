@@ -35,6 +35,35 @@ const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
+/// While the daemon epoch is unknown, look again this often.
+const EPOCH_RETRY: Duration = Duration::from_millis(250);
+
+/// The current daemon epoch: sessions of different epochs are different sessions even when
+/// their ids are equal. `None` while it is not known (e.g. right after a reconnect).
+pub type EpochFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+type SessionsPoll = JobHandle<anyhow::Result<Vec<SessionInfo>>>;
+
+/// Placeholder session ids (a pane whose shell is still starting) count down from here;
+/// real ids from a daemon never get this high.
+const PROVISIONAL_BASE: SessionId = 1 << 62;
+
+/// True for a placeholder id given to a pane before its shell exists.
+pub fn is_provisional(id: SessionId) -> bool {
+    id >= PROVISIONAL_BASE
+}
+
+/// A shell being started on `session_jobs`; its pane shows `placeholder` meanwhile.
+struct PendingSpawn {
+    placeholder: SessionId,
+    epoch: Option<u64>,
+    /// The pane was closed before the shell came up: stop the shell when it does.
+    cancelled: bool,
+    job: JobHandle<anyhow::Result<SessionId>>,
+}
+
+/// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
+type StopJob = JobHandle<Result<Vec<SessionId>, String>>;
 
 /// Repos, worktrees and their status as last read from the `Workspace`.
 #[derive(Debug, Clone, Default)]
@@ -171,6 +200,12 @@ enum Dialog {
         terminals: usize,
         preview: Option<WsResult<DeletePreview>>,
         loading: Option<JobHandle<WsResult<DeletePreview>>>,
+        /// Fresh preview taken after Delete was pressed, compared with the one shown.
+        verifying: Option<JobHandle<WsResult<DeletePreview>>>,
+        /// Terminals of the worktree being stopped (off the UI thread) before git runs.
+        stopping: Option<StopJob>,
+        /// The worktree changed after the preview: shown above the buttons, Delete stays on.
+        note: Option<String>,
         error: Option<String>,
         busy: Option<JobHandle<WsResult<()>>>,
     },
@@ -188,6 +223,10 @@ enum DialogOutcome {
     /// Repo added or worktree created: refresh, then select this path.
     Created(PathBuf),
     DeleteConfirmed,
+    /// A fresh preview matches the one the user confirmed: stop its terminals and delete.
+    DeleteVerified,
+    /// The worktree's terminals are stopped: forget its layout and run git.
+    TerminalsStopped(Vec<SessionId>),
     Deleted,
     CloseConfirmed(Option<usize>),
 }
@@ -221,6 +260,24 @@ pub struct WorkspaceView {
     removing: Option<JobHandle<WsResult<()>>>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
+    epoch_fn: EpochFn,
+    /// Epoch the layout's session ids belong to.
+    epoch: Option<u64>,
+    /// The epoch is unknown right now: no session id may be used (it could name a session
+    /// of a new daemon), so terminals, commands and spawns wait.
+    epoch_pending: bool,
+    /// `Backend::sessions` runs here, off the UI thread.
+    session_jobs: Jobs,
+    /// In-flight session list, tagged with the epoch and `sessions_gen` it was asked under.
+    sessions_poll: Option<((Option<u64>, u64), SessionsPoll)>,
+    /// Bumped whenever this view spawns, kills or forgets sessions, so an older list cannot
+    /// undo it.
+    sessions_gen: u64,
+    /// Persistent one-line warning in the status line (e.g. the daemon is unavailable).
+    banner: Option<String>,
+    /// Shells being started; their panes show a placeholder id.
+    pending_spawns: Vec<PendingSpawn>,
+    next_placeholder: SessionId,
 }
 
 impl WorkspaceView {
@@ -261,9 +318,69 @@ impl WorkspaceView {
             pending_select: None,
             removing: None,
             reveal_selected: false,
+            epoch_fn: Arc::new(|| Some(0)),
+            epoch: None,
+            epoch_pending: false,
+            session_jobs: Jobs::new(ctx.clone()),
+            sessions_poll: None,
+            sessions_gen: 0,
+            banner: None,
+            pending_spawns: Vec::new(),
+            next_placeholder: SessionId::MAX,
         };
         view.start_refresh();
         view
+    }
+
+    /// Where the daemon epoch comes from (default: a constant, as for in-process sessions).
+    pub fn set_epoch_source(&mut self, f: EpochFn) {
+        self.epoch = f();
+        self.epoch_fn = f;
+    }
+
+    pub fn set_banner(&mut self, banner: Option<String>) {
+        self.banner = banner;
+    }
+
+    /// Learn the current epoch; on a change, every session id the view holds is dead.
+    fn check_epoch(&mut self, ctx: &egui::Context) {
+        match (self.epoch_fn)() {
+            None => {
+                self.epoch_pending = true;
+                ctx.request_repaint_after(EPOCH_RETRY);
+            }
+            Some(e) => {
+                let changed = self.epoch.is_some_and(|old| old != e);
+                self.epoch = Some(e);
+                self.epoch_pending = false;
+                if changed {
+                    self.on_new_epoch();
+                }
+            }
+        }
+    }
+
+    /// A different daemon lineage: its sessions are not ours, even where ids match. Drop
+    /// every pane's session (never detach or kill them: those ids now name other sessions),
+    /// reconcile, and give the selected worktree a fresh shell.
+    fn on_new_epoch(&mut self) {
+        self.views.clear();
+        self.attached.clear();
+        self.infos.clear();
+        self.sessions_poll = None;
+        // Shells still starting may land in either lineage; the next poll adopts any that
+        // exists in the new one as an orphan tab.
+        self.pending_spawns.clear();
+        self.sessions_gen += 1;
+        layout::reconcile(&mut self.layout, &[]);
+        self.mark_changed();
+        self.infos_at = None;
+        self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
+        if let Some(sel) = self.layout.selected.clone() {
+            if self.snapshot.find(&sel).is_some() {
+                self.new_tab();
+            }
+        }
     }
 
     fn start_refresh(&mut self) {
@@ -286,6 +403,8 @@ impl WorkspaceView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        self.check_epoch(&ctx);
+        self.poll_spawns();
         self.poll_jobs();
         let focus_gained = ui.input(|i| {
             i.events
@@ -297,7 +416,7 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
-        if self.snapshot.loaded && !self.started {
+        if self.snapshot.loaded && !self.started && !self.epoch_pending {
             self.started = true;
             self.initial_selection();
         }
@@ -312,7 +431,9 @@ impl WorkspaceView {
         }
         if self.dialog.is_none() {
             for command in take_commands(ui) {
-                self.run(command);
+                if !self.epoch_pending {
+                    self.run(command);
+                }
             }
         }
 
@@ -329,7 +450,9 @@ impl WorkspaceView {
         let model = self.sidebar_model();
         self.reveal_selected = false;
         for action in sidebar::show(ui, side, &model) {
-            self.sidebar_action(action);
+            if !self.epoch_pending {
+                self.sidebar_action(action);
+            }
         }
         let bar = Rect::from_min_size(main.min, egui::vec2(main.width(), tabs::HEIGHT));
         let panes = Rect::from_min_max(egui::pos2(main.min.x, bar.max.y), main.max);
@@ -379,16 +502,37 @@ impl WorkspaceView {
         }
     }
 
+    /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames
+    /// that happen anyway) and reconcile with the answer, unless the epoch or this view's
+    /// own sessions changed while it was on its way.
     fn poll_sessions(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some((tag, h)) = &mut self.sessions_poll {
+            let tag = *tag;
+            if let Some(result) = h.try_take() {
+                self.sessions_poll = None;
+                let current = (self.epoch, self.sessions_gen);
+                if let (Ok(sessions), false) = (result, self.epoch_pending || tag != current) {
+                    self.apply_sessions(sessions, ctx);
+                }
+            }
+        }
+        if self.epoch_pending || self.sessions_poll.is_some() {
+            return;
+        }
         if self.infos_at.is_some_and(|t| now - t < SESSIONS_POLL) {
             return;
         }
         self.infos_at = Some(now);
-        let Ok(sessions) = self.backend.sessions() else {
-            return;
-        };
+        let backend = Arc::clone(&self.backend);
+        let tag = (self.epoch, self.sessions_gen);
+        self.sessions_poll = Some((tag, self.session_jobs.spawn(move || backend.sessions())));
+    }
+
+    fn apply_sessions(&mut self, sessions: Vec<SessionInfo>, ctx: &egui::Context) {
         let before = self.layout.clone();
-        layout::reconcile(&mut self.layout, &sessions);
+        let starting: BTreeSet<SessionId> =
+            self.pending_spawns.iter().map(|p| p.placeholder).collect();
+        layout::reconcile_keeping(&mut self.layout, &sessions, &starting);
         if self.layout != before {
             self.mark_changed();
         }
@@ -457,7 +601,7 @@ impl WorkspaceView {
         }
         if let Some(old) = self.layout.selected.clone() {
             for id in self.sessions_of(&old) {
-                if self.attached.remove(&id) {
+                if self.attached.remove(&id) && !self.epoch_pending {
                     self.backend.detach(id);
                 }
             }
@@ -477,8 +621,10 @@ impl WorkspaceView {
         }
     }
 
+    /// Attach is send-only on the daemon client: at worst one write timeout per frame (a
+    /// failed write drops the connection, and later sends fail at once).
     fn attach(&mut self, id: SessionId) {
-        if self.attached.contains(&id) {
+        if self.attached.contains(&id) || self.epoch_pending || is_provisional(id) {
             return;
         }
         match self.backend.attach(id) {
@@ -490,23 +636,91 @@ impl WorkspaceView {
     }
 
     fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
+        if self.epoch_pending {
+            self.message = Some("waiting for the daemon".to_owned());
+            return None;
+        }
         let mut command = CommandSpec::login_shell();
         command.cwd = Some(wt.to_owned());
         let spec = SpawnSpec {
             command,
             tag: tag_of(wt),
         };
-        match self.backend.spawn(spec, SPAWN_SIZE) {
-            Ok(id) => {
-                self.attach(id);
-                self.infos_at = None;
-                Some(id)
+        // Spawn is a request/response with the daemon: run it off the UI thread and show a
+        // placeholder pane until the id arrives (`poll_spawns`).
+        let placeholder = self.next_placeholder;
+        self.next_placeholder -= 1;
+        let backend = Arc::clone(&self.backend);
+        let job = self
+            .session_jobs
+            .spawn(move || backend.spawn(spec, SPAWN_SIZE));
+        self.pending_spawns.push(PendingSpawn {
+            placeholder,
+            epoch: self.epoch,
+            cancelled: false,
+            job,
+        });
+        self.sessions_gen += 1;
+        Some(placeholder)
+    }
+
+    /// Swap placeholders for the ids of shells that have started.
+    fn poll_spawns(&mut self) {
+        let mut done = Vec::new();
+        self.pending_spawns.retain_mut(|p| match p.job.try_take() {
+            Some(r) => {
+                done.push((p.placeholder, p.epoch, p.cancelled, r));
+                false
             }
-            Err(e) => {
-                self.message = Some(format!("could not start a shell: {e:#}"));
-                None
+            None => true,
+        });
+        for (placeholder, epoch, cancelled, result) in done {
+            self.sessions_gen += 1;
+            self.infos_at = None;
+            let stale = epoch != self.epoch || self.epoch_pending;
+            match result {
+                Ok(id) if !cancelled && !stale => {
+                    let shown = self
+                        .layout
+                        .worktrees
+                        .values_mut()
+                        .flat_map(|w| w.tabs.iter_mut())
+                        .any(|t| t.replace_session(placeholder, id));
+                    if shown {
+                        self.attach(id);
+                        self.mark_changed();
+                    } else if let Err(e) = self.backend.kill(id) {
+                        self.message = Some(format!("could not stop session {id}: {e:#}"));
+                    }
+                }
+                // The pane was closed meanwhile: the shell is not wanted.
+                Ok(id) if cancelled && !stale => {
+                    let _ = self.backend.kill(id);
+                }
+                // Another epoch now: the id may not be ours; the poll adopts it if it is.
+                Ok(_) => self.forget_pane(placeholder),
+                Err(e) => {
+                    self.message = Some(format!("could not start a shell: {e:#}"));
+                    self.forget_pane(placeholder);
+                }
             }
         }
+    }
+
+    /// Remove the pane showing `session` from the layout (no backend call).
+    fn forget_pane(&mut self, session: SessionId) {
+        for wt in self.layout.worktrees.values_mut() {
+            wt.tabs.retain_mut(|tab| {
+                let pane = tab.leaves().into_iter().find(|(_, s)| *s == session);
+                match pane {
+                    Some((pane, _)) => !tab.close(pane).is_some_and(|c| c.tab_now_empty),
+                    None => true,
+                }
+            });
+            wt.active = wt.active.min(wt.tabs.len().saturating_sub(1));
+        }
+        self.layout.worktrees.retain(|_, w| !w.tabs.is_empty());
+        self.mark_changed();
     }
 
     fn selected_tabs_mut(&mut self) -> Option<&mut crate::layout::WorktreeTabs> {
@@ -557,10 +771,21 @@ impl WorkspaceView {
         self.mark_changed();
     }
 
+    /// Callers check `epoch_pending` first: with the epoch unknown an id may name another
+    /// daemon's session. Kill is send-only on the daemon client.
     fn kill(&mut self, id: SessionId) {
-        if let Err(e) = self.backend.kill(id) {
+        if is_provisional(id) {
+            for p in self
+                .pending_spawns
+                .iter_mut()
+                .filter(|p| p.placeholder == id)
+            {
+                p.cancelled = true;
+            }
+        } else if let Err(e) = self.backend.kill(id) {
             self.message = Some(format!("could not stop session {id}: {e:#}"));
         }
+        self.sessions_gen += 1;
         self.attached.remove(&id);
         self.views.remove(&id);
         self.infos.remove(&id);
@@ -611,7 +836,19 @@ impl WorkspaceView {
         }
     }
 
+    /// Closing needs a known epoch; otherwise the pane would be forgotten while its session
+    /// lives on (and is adopted again by the next poll).
+    fn refuse_while_pending(&mut self) -> bool {
+        if self.epoch_pending {
+            self.message = Some("waiting for the daemon".to_owned());
+        }
+        self.epoch_pending
+    }
+
     fn close_pane(&mut self) {
+        if self.refuse_while_pending() {
+            return;
+        }
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
@@ -635,6 +872,9 @@ impl WorkspaceView {
     }
 
     fn close_tab(&mut self, index: Option<usize>) {
+        if self.refuse_while_pending() {
+            return;
+        }
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
@@ -861,7 +1101,11 @@ impl WorkspaceView {
             }
             None => (Vec::new(), Vec::new(), 0),
         };
-        match tabs::show(ui, rect, &names, active, &marks) {
+        let reconnecting = self.epoch_pending
+            || matches!(self.backend.connection(), ConnectionState::Reconnecting);
+        let note = reconnecting.then_some("reconnecting…");
+        match tabs::show(ui, rect, &names, active, &marks, note) {
+            _ if self.epoch_pending => {}
             Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
             Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
             Some(TabAction::New) => self.new_tab(),
@@ -871,6 +1115,11 @@ impl WorkspaceView {
 
     fn panes(&mut self, ui: &mut egui::Ui, area: Rect) {
         let painter = ui.painter_at(area);
+        if self.epoch_pending {
+            // No session id is safe to draw, resize or scroll until the epoch is known.
+            empty_state(&painter, area, "reconnecting…");
+            return;
+        }
         let Some(sel) = self.layout.selected.clone() else {
             empty_state(&painter, area, "⌘O add a repo");
             return;
@@ -901,6 +1150,17 @@ impl WorkspaceView {
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let info = self.infos.get(&session).cloned();
             self.pane_header(&painter, head, &header, session, info.as_ref(), focused);
+            if is_provisional(session) {
+                painter.rect_filled(body, 0.0, BG);
+                painter.text(
+                    body.center(),
+                    Align2::CENTER_CENTER,
+                    "starting…",
+                    mono(UI),
+                    FAINT,
+                );
+                continue;
+            }
             let (term_rect, info_rect) =
                 match info.as_ref().and_then(|i| i.status.agent.map(|a| (i, a))) {
                     Some((i, agent)) if body.width() >= INFO_MIN_PANE_W => {
@@ -1039,7 +1299,11 @@ impl WorkspaceView {
         painter.text(
             egui::pos2(r.min.x - 8.0, head.center().y),
             Align2::RIGHT_CENTER,
-            format!("[{session}]"),
+            if is_provisional(session) {
+                "[…]".to_owned()
+            } else {
+                format!("[{session}]")
+            },
             mono(UI),
             FAINT,
         );
@@ -1211,11 +1475,8 @@ impl WorkspaceView {
         right(format!("{} run ", totals.running), DIM, &painter);
         right("●".into(), GREEN, &painter);
         match self.backend.connection() {
-            ConnectionState::Connected => {}
-            ConnectionState::Reconnecting => {
-                right("│ ".into(), FAINT, &painter);
-                right("reconnecting…".into(), YELLOW, &painter);
-            }
+            // Shown in the tab bar.
+            ConnectionState::Connected | ConnectionState::Reconnecting => {}
             ConnectionState::Lost(why) => {
                 right("│ ".into(), FAINT, &painter);
                 right(
@@ -1228,6 +1489,10 @@ impl WorkspaceView {
         if let Some(msg) = &self.message {
             right("│ ".into(), FAINT, &painter);
             right(draw::ellipsize(msg, 60), YELLOW, &painter);
+        }
+        if let Some(banner) = &self.banner {
+            right("│ ".into(), FAINT, &painter);
+            right(banner.clone(), YELLOW, &painter);
         }
     }
 }
@@ -1268,16 +1533,116 @@ impl WorkspaceView {
         let ws = Arc::clone(&self.ws);
         let wt = worktree.to_owned();
         let loading = self.jobs.spawn(move || ws.delete_preview(&wt));
-        let terminals = dialogs::worktree_sessions(&*self.backend, &self.layout, worktree).len();
+        let terminals = self.terminals_in(worktree);
         self.dialog = Some(Dialog::Delete {
             repo: repo.to_owned(),
             worktree: worktree.to_owned(),
             terminals,
             preview: None,
             loading: Some(loading),
+            verifying: None,
+            stopping: None,
+            note: None,
             error: None,
             busy: None,
         });
+    }
+
+    /// Terminals open in `wt`, from what the view already knows (no backend call): its panes
+    /// plus live sessions tagged with it.
+    fn terminals_in(&self, wt: &Path) -> usize {
+        let mut ids: BTreeSet<SessionId> = dialogs::layout_sessions(&self.layout, wt)
+            .into_iter()
+            .collect();
+        let tag = tag_of(wt);
+        ids.extend(self.infos.values().filter(|i| i.tag == tag).map(|i| i.id));
+        ids.len()
+    }
+
+    /// Delete was pressed: take a fresh preview first. Only when it still shows what the user
+    /// saw (same branch, same commit) do terminals stop and git delete (`delete_verified`).
+    fn confirm_delete(&mut self) {
+        if let Some(Dialog::Delete {
+            worktree,
+            verifying,
+            note,
+            ..
+        }) = &mut self.dialog
+        {
+            *note = None;
+            let ws = Arc::clone(&self.ws);
+            let wt = worktree.clone();
+            *verifying = Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+        }
+    }
+
+    /// Stop the worktree's terminals, then delete it on the job thread, passing the confirmed
+    /// branch and commit so git refuses if they changed meanwhile.
+    fn delete_verified(&mut self) {
+        let Some(Dialog::Delete {
+            worktree,
+            preview: Some(Ok(_)),
+            stopping,
+            note,
+            ..
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        if self.epoch_pending {
+            // A note, not an error: Delete works again once the daemon answers.
+            *note = Some("waiting for the daemon; press Delete again".to_owned());
+            return;
+        }
+        // Sessions die first (they may hold files open in the worktree); if one cannot be
+        // stopped the delete does not start. The kills (and the session lookup) run off the
+        // UI thread; `terminals_stopped` continues.
+        let wt = worktree.clone();
+        let ids = dialogs::layout_sessions(&self.layout, &wt);
+        let (starting, live): (Vec<SessionId>, Vec<SessionId>) =
+            ids.into_iter().partition(|id| is_provisional(*id));
+        for p in &mut self.pending_spawns {
+            if starting.contains(&p.placeholder) {
+                p.cancelled = true;
+            }
+        }
+        let backend = Arc::clone(&self.backend);
+        *stopping = Some(
+            self.session_jobs
+                .spawn(move || dialogs::stop_worktree_sessions(&*backend, live, &wt)),
+        );
+        self.sessions_gen += 1;
+    }
+
+    /// The worktree's terminals are stopped: forget its layout and let git delete it with
+    /// the confirmed branch and commit, so git refuses if they changed meanwhile.
+    fn terminals_stopped(&mut self, ids: Vec<SessionId>) {
+        let Some(Dialog::Delete {
+            repo,
+            worktree,
+            preview: Some(Ok(shown)),
+            busy,
+            ..
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let expect = shown.expect();
+        for id in ids {
+            self.attached.remove(&id);
+            self.views.remove(&id);
+            self.infos.remove(&id);
+        }
+        dialogs::forget_worktree(&mut self.layout, worktree);
+        self.changed_at = Some(Instant::now());
+        self.sessions_gen += 1;
+        self.infos_at = None;
+        let ws = Arc::clone(&self.ws);
+        let (repo, wt) = (repo.clone(), worktree.clone());
+        *busy = Some(
+            self.jobs
+                .spawn(move || ws.delete_worktree(&repo, &wt, &expect)),
+        );
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
@@ -1351,9 +1716,13 @@ impl WorkspaceView {
                         )
                     }
                     Dialog::Delete {
+                        worktree,
                         terminals,
                         preview,
                         loading,
+                        verifying,
+                        stopping,
+                        note,
                         error,
                         busy,
                         ..
@@ -1362,7 +1731,65 @@ impl WorkspaceView {
                             *preview = Some(r);
                             *loading = None;
                         }
-                        delete_ui(ui, *terminals, preview, error, busy)
+                        let mut verified = false;
+                        if let Some(fresh) = verifying.as_mut().and_then(|h| h.try_take()) {
+                            *verifying = None;
+                            match preview.as_ref().and_then(|p| p.as_ref().ok()) {
+                                Some(shown) => match dialogs::still_confirmed(shown, fresh) {
+                                    Ok(()) => verified = true,
+                                    Err(fresh) => {
+                                        *preview = Some(fresh);
+                                        *note = Some(dialogs::CHANGED_NOTE.to_owned());
+                                        *terminals = self.terminals_in(worktree);
+                                    }
+                                },
+                                None => *preview = Some(fresh),
+                            }
+                        }
+                        let mut deleted = false;
+                        if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+                            *busy = None;
+                            match r {
+                                Ok(()) => deleted = true,
+                                // git refused: the worktree changed between the check and
+                                // the delete. Show what it is now.
+                                Err(WorkspaceError::ChangedSinceConfirmed(_)) => {
+                                    *preview = None;
+                                    *note = Some(dialogs::CHANGED_NOTE.to_owned());
+                                    *terminals = self.terminals_in(worktree);
+                                    let ws = Arc::clone(&self.ws);
+                                    let wt = worktree.clone();
+                                    *loading =
+                                        Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+                                }
+                                Err(e) => *error = Some(e.to_string()),
+                            }
+                        }
+                        let mut stopped = None;
+                        if let Some(r) = stopping.as_mut().and_then(|h| h.try_take()) {
+                            *stopping = None;
+                            match r {
+                                Ok(ids) => stopped = Some(ids),
+                                Err(e) => *error = Some(e),
+                            }
+                        }
+                        if deleted {
+                            DialogOutcome::Deleted
+                        } else if let Some(ids) = stopped {
+                            DialogOutcome::TerminalsStopped(ids)
+                        } else if verified {
+                            DialogOutcome::DeleteVerified
+                        } else {
+                            let pending = verifying.is_some() || loading.is_some();
+                            let status = if stopping.is_some() {
+                                Some("stopping terminals…")
+                            } else if busy.is_some() {
+                                Some("deleting…")
+                            } else {
+                                None
+                            };
+                            delete_ui(ui, *terminals, preview, note, error, status, pending)
+                        }
                     }
                     Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
                 }
@@ -1370,7 +1797,12 @@ impl WorkspaceView {
         let busy = match &dialog {
             Dialog::AddRepo { busy, .. } => busy.is_some(),
             Dialog::NewWorktree { busy, .. } => busy.is_some(),
-            Dialog::Delete { busy, .. } => busy.is_some(),
+            Dialog::Delete {
+                busy,
+                verifying,
+                stopping,
+                ..
+            } => busy.is_some() || verifying.is_some() || stopping.is_some(),
             Dialog::Close { .. } => false,
         };
         let wants_close =
@@ -1387,33 +1819,16 @@ impl WorkspaceView {
                 self.start_refresh();
             }
             DialogOutcome::DeleteConfirmed => {
-                if let Dialog::Delete {
-                    repo,
-                    worktree,
-                    busy,
-                    error,
-                    ..
-                } = &mut dialog
-                {
-                    // Sessions die first (they may hold files open in the worktree); if one
-                    // cannot be stopped the delete does not start.
-                    self.infos_at = None;
-                    match dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
-                        Ok(ids) => {
-                            for id in ids {
-                                self.attached.remove(&id);
-                                self.views.remove(&id);
-                                self.infos.remove(&id);
-                            }
-                            self.mark_changed();
-                            let ws = Arc::clone(&self.ws);
-                            let (repo, wt) = (repo.clone(), worktree.clone());
-                            *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
-                        }
-                        Err(e) => *error = Some(e),
-                    }
-                }
                 self.dialog = Some(dialog);
+                self.confirm_delete();
+            }
+            DialogOutcome::DeleteVerified => {
+                self.dialog = Some(dialog);
+                self.delete_verified();
+            }
+            DialogOutcome::TerminalsStopped(ids) => {
+                self.dialog = Some(dialog);
+                self.terminals_stopped(ids);
             }
             DialogOutcome::Deleted => {
                 self.start_refresh();
@@ -1607,16 +2022,11 @@ fn delete_ui(
     ui: &mut egui::Ui,
     terminals: usize,
     preview: &Option<WsResult<DeletePreview>>,
+    note: &Option<String>,
     error: &mut Option<String>,
-    busy: &mut Option<JobHandle<WsResult<()>>>,
+    status: Option<&str>,
+    pending: bool,
 ) -> DialogOutcome {
-    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
-        *busy = None;
-        match r {
-            Ok(()) => return DialogOutcome::Deleted,
-            Err(e) => *error = Some(e.to_string()),
-        }
-    }
     dialog_title(ui, "Delete worktree");
     let ready = match preview {
         None => {
@@ -1642,12 +2052,17 @@ fn delete_ui(
             true
         }
     };
+    error_line(ui, note);
     error_line(ui, error);
-    if busy.is_some() {
-        ui.label(egui::RichText::new("deleting…").color(FAINT));
+    if let Some(status) = status {
+        ui.label(egui::RichText::new(status).color(FAINT));
     }
-    let (cancel, act) = buttons(ui, "Delete", ready && busy.is_none() && error.is_none());
-    if cancel && busy.is_none() {
+    let (cancel, act) = buttons(
+        ui,
+        "Delete",
+        ready && !pending && status.is_none() && error.is_none(),
+    );
+    if cancel && status.is_none() {
         return DialogOutcome::Cancel;
     }
     if act {
@@ -1728,7 +2143,7 @@ mod tests {
     use super::*;
     use twenty2nd_client::MemoryWorkspace;
 
-    use crate::fake_backend::{Call, FakeBackend};
+    use crate::fake_backend::{lock, Call, FakeBackend};
 
     struct Harness {
         ctx: egui::Context,
@@ -1780,15 +2195,18 @@ mod tests {
         }
 
         fn with(ws: MemoryWorkspace) -> Harness {
+            Harness::with_shared(Arc::new(ws))
+        }
+
+        fn with_shared(ws: Arc<MemoryWorkspace>) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
-            let view = WorkspaceView::new(
-                &ctx,
-                backend.clone(),
-                Arc::new(ws),
-                dir.path().join("layout.json"),
-            );
+            backend.set_epoch(Some(1));
+            let epoch_of = Arc::clone(&backend);
+            let mut view =
+                WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
+            view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
             let mut h = Harness {
                 ctx,
                 backend,
@@ -1801,6 +2219,7 @@ mod tests {
                 h.frame(vec![]);
             }
             assert!(h.view.started, "snapshot never loaded");
+            h.settle();
             h
         }
 
@@ -1834,6 +2253,16 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// Run frames until every shell being started has its id (≤ 2 s).
+        fn settle(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.view.pending_spawns.is_empty() && Instant::now() < deadline {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.frame(vec![]);
+        }
+
         fn cmd(&mut self, key: egui::Key, shift: bool) {
             let modifiers = egui::Modifiers {
                 mac_cmd: true,
@@ -1851,11 +2280,280 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// Run frames until `done` or 2 s pass.
+        fn until(&mut self, mut done: impl FnMut(&WorkspaceView) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done(&self.view) && Instant::now() < deadline {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(done(&self.view), "condition not reached within 2 s");
+        }
+
         fn tab(&self) -> Tab {
             let sel = self.view.layout.selected.clone().unwrap();
             let wt = &self.view.layout.worktrees[&sel];
             wt.tabs[wt.active].clone()
         }
+    }
+
+    fn memory_ws() -> Arc<MemoryWorkspace> {
+        Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+        )]))
+    }
+
+    fn delete_dialog(view: &WorkspaceView) -> Option<(Option<&DeletePreview>, Option<&str>, bool)> {
+        match &view.dialog {
+            Some(Dialog::Delete {
+                preview,
+                note,
+                verifying,
+                loading,
+                stopping,
+                busy,
+                ..
+            }) => Some((
+                preview.as_ref().and_then(|p| p.as_ref().ok()),
+                note.as_deref(),
+                verifying.is_none() && loading.is_none() && stopping.is_none() && busy.is_none(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn delete_rechecks_preview_before_stopping_terminals() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // An agent switches the worktree to another branch while the dialog is open.
+        ws.checkout(Path::new("/r/app-x"), Some("precious"), "1");
+        h.view.confirm_delete();
+        h.until(|v| delete_dialog(v).is_some_and(|(_, _, idle)| idle));
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        assert_eq!(preview.unwrap().branch.as_deref(), Some("precious"));
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+        // Confirming the new preview deletes.
+        h.view.confirm_delete();
+        h.until(|v| v.dialog.is_none());
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_refused_by_workspace_reloads_preview() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // Changed after the re-check passed: the workspace itself must refuse.
+        ws.checkout(Path::new("/r/app-x"), None, "2");
+        h.view.delete_verified();
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        assert_eq!(preview.unwrap().branch, None);
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn new_daemon_epoch_drops_old_sessions_and_respawns() {
+        let mut h = Harness::new();
+        h.cmd(egui::Key::D, false);
+        h.settle();
+        assert_eq!(h.tab().leaves().len(), 2);
+        let old: Vec<SessionId> = h.tab().leaves().iter().map(|(_, s)| *s).collect();
+        // The daemon died and a new one started: its ids start over, and it already runs an
+        // unrelated session whose id equals one of ours.
+        h.backend.restart_daemon();
+        h.backend.add_session(SessionInfo {
+            id: old[0],
+            tag: "/elsewhere".into(),
+            title: None,
+            size: SPAWN_SIZE,
+            exit: None,
+            status: Default::default(),
+        });
+        *lock(&h.backend.next) = old[0];
+        let mark = h.backend.calls().len();
+        // Epoch not known yet: nothing may reach the daemon under the old ids.
+        h.frame(vec![Event::Text("x".into())]);
+        h.cmd(egui::Key::W, false);
+        h.cmd(egui::Key::T, false);
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        assert_eq!(
+            h.backend.calls()[mark..],
+            [],
+            "calls while the epoch was unknown"
+        );
+        // The new epoch arrives: old handles are dropped and a fresh shell opens.
+        h.backend.set_epoch(Some(2));
+        h.frame(vec![]);
+        h.until(|v| v.layout.worktrees.contains_key(Path::new("/elsewhere")));
+        let calls = h.backend.calls()[mark..].to_vec();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
+            "{calls:?}"
+        );
+        let spawns = calls
+            .iter()
+            .filter(|c| matches!(c, Call::Spawn(t) if t == "/r/app"))
+            .count();
+        assert_eq!(spawns, 1);
+        let tab = h.tab();
+        assert_eq!(tab.leaves().len(), 1);
+        let fresh = tab.leaves()[0].1;
+        assert_ne!(
+            fresh, old[0],
+            "the other app's session must not be shown as ours"
+        );
+        h.frame(vec![Event::Text("y".into())]);
+        assert_eq!(
+            h.backend.calls().last(),
+            Some(&Call::Write(fresh, b"y".to_vec()))
+        );
+    }
+
+    /// Runs `f` and checks it came back well before the backend's 1 s delay.
+    fn prompt<T>(f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let out = f();
+        assert!(
+            t.elapsed() < Duration::from_millis(300),
+            "UI frame blocked for {:?}",
+            t.elapsed()
+        );
+        out
+    }
+
+    #[test]
+    fn slow_daemon_never_blocks_a_frame_on_spawn() {
+        let mut h = Harness::new();
+        *lock(&h.backend.delay) = Duration::from_secs(1);
+        prompt(|| h.cmd(egui::Key::T, false));
+        let tab = h.tab();
+        let (_, placeholder) = tab.leaves()[0];
+        assert!(
+            is_provisional(placeholder),
+            "pane shows a placeholder while starting"
+        );
+        prompt(|| h.frame(vec![Event::Text("x".into())]));
+        assert!(!h
+            .backend
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Write(..))));
+        h.until(|v| v.pending_spawns.is_empty());
+        let real = h.tab().leaves()[0].1;
+        assert!(!is_provisional(real));
+        assert!(h.backend.calls().contains(&Call::Attach(real)));
+    }
+
+    #[test]
+    fn slow_daemon_never_blocks_a_frame_on_delete() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        *lock(&h.backend.delay) = Duration::from_secs(1);
+        prompt(|| h.view.delete_verified());
+        prompt(|| h.frame(vec![]));
+        assert!(matches!(
+            &h.view.dialog,
+            Some(Dialog::Delete {
+                stopping: Some(_),
+                ..
+            })
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.view.dialog.is_some() && Instant::now() < deadline {
+            prompt(|| h.frame(vec![]));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.view.dialog.is_none(), "delete did not finish");
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn closing_a_pane_waits_while_epoch_is_unknown() {
+        let mut h = Harness::new();
+        let before = h.view.layout.clone();
+        h.backend.set_epoch(None);
+        h.frame(vec![]);
+        h.view.close_pane();
+        h.view.close_tab(None);
+        assert_eq!(h.view.layout, before, "pane must not be forgotten");
+        assert_eq!(h.view.message.as_deref(), Some("waiting for the daemon"));
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+    }
+
+    #[test]
+    fn pending_delete_notes_and_reenables_when_epoch_returns() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        h.backend.set_epoch(None);
+        h.frame(vec![]);
+        h.view.delete_verified();
+        assert!(matches!(
+            &h.view.dialog,
+            Some(Dialog::Delete {
+                error: None,
+                note: Some(_),
+                ..
+            })
+        ));
+        h.backend.set_epoch(Some(1));
+        h.view.confirm_delete();
+        h.until(|v| v.dialog.is_none());
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refused_delete_recounts_terminals() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // A terminal opens in the worktree while the dialog is up (another client).
+        h.backend.add_session(SessionInfo {
+            id: 99,
+            tag: "/r/app-x".into(),
+            title: None,
+            size: SPAWN_SIZE,
+            exit: None,
+            status: Default::default(),
+        });
+        h.view.infos_at = None;
+        h.until(|v| v.infos.contains_key(&99));
+        ws.checkout(Path::new("/r/app-x"), None, "2");
+        h.view.confirm_delete();
+        h.until(|v| delete_dialog(v).is_some_and(|(_, n, idle)| n.is_some() && idle));
+        assert!(matches!(
+            &h.view.dialog,
+            Some(Dialog::Delete { terminals: 1, .. })
+        ));
     }
 
     #[test]
@@ -1934,6 +2632,7 @@ mod tests {
     fn split_then_typing_reaches_only_focused_pane() {
         let mut h = Harness::new();
         h.cmd(egui::Key::D, false);
+        h.settle();
         let tab = h.tab();
         assert_eq!(tab.leaves().len(), 2);
         let focused = tab.focused_session().unwrap();
@@ -1956,6 +2655,7 @@ mod tests {
     fn new_tab_and_worktree_switch() {
         let mut h = Harness::new();
         h.cmd(egui::Key::T, false);
+        h.settle();
         let sel = h.view.layout.selected.clone().unwrap();
         assert_eq!(h.view.layout.worktrees[&sel].tabs.len(), 2);
         assert_eq!(h.view.layout.worktrees[&sel].active, 1);
@@ -1976,6 +2676,7 @@ mod tests {
             h.view.layout.selected.as_deref(),
             Some(Path::new("/r/app-x"))
         );
+        h.settle();
         let calls = h.backend.calls();
         assert!(calls.contains(&Call::Detach(1)) && calls.contains(&Call::Detach(2)));
         assert!(calls.contains(&Call::Spawn("/r/app-x".into())));
@@ -2003,6 +2704,7 @@ mod tests {
             h.frame(vec![]);
         }
         assert_eq!(h.view.layout.selected.as_ref(), Some(&wt.path));
+        h.settle();
         assert!(h.backend.calls().contains(&Call::Spawn(tag_of(&wt.path))));
         assert_eq!(h.tab().leaves().len(), 1);
     }

@@ -31,9 +31,13 @@ pub struct FakeBackend {
     pub log: CallLog,
     pub screens: Mutex<BTreeMap<SessionId, Screen>>,
     pub infos: Mutex<BTreeMap<SessionId, SessionInfo>>,
-    next: Mutex<SessionId>,
+    pub next: Mutex<SessionId>,
     /// When set, `kill` fails (after recording the call).
     pub fail_kill: Mutex<bool>,
+    /// The daemon epoch the app's epoch source reports (`None`: not known yet).
+    pub epoch: Mutex<Option<u64>>,
+    /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
+    pub delay: Mutex<std::time::Duration>,
 }
 
 impl FakeBackend {
@@ -50,6 +54,26 @@ impl FakeBackend {
 
     pub fn add_session(&self, info: SessionInfo) {
         lock(&self.infos).insert(info.id, info);
+    }
+
+    /// Act as a freshly started daemon: every session is gone, ids start over at 1, and
+    /// the epoch becomes unknown until `set_epoch`.
+    pub fn restart_daemon(&self) {
+        lock(&self.infos).clear();
+        lock(&self.screens).clear();
+        *lock(&self.next) = 0;
+        *lock(&self.epoch) = None;
+    }
+
+    pub fn set_epoch(&self, epoch: Option<u64>) {
+        *lock(&self.epoch) = epoch;
+    }
+
+    fn stall(&self) {
+        let d = *lock(&self.delay);
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
     }
 
     fn record(&self, call: Call) {
@@ -88,6 +112,7 @@ pub fn blank_screen(size: Size) -> Screen {
 
 impl Backend for FakeBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.stall();
         let id = {
             let mut next = lock(&self.next);
             *next += 1;
@@ -107,6 +132,7 @@ impl Backend for FakeBackend {
     }
 
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.stall();
         Ok(lock(&self.infos).values().cloned().collect())
     }
 
@@ -135,6 +161,7 @@ impl Backend for FakeBackend {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.stall();
         self.record(Call::Kill(id));
         if *lock(&self.fail_kill) {
             anyhow::bail!("kill {id}: operation not permitted");

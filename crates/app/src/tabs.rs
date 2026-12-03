@@ -54,6 +54,7 @@ pub fn show(
     names: &[String],
     active: usize,
     marks: &[Option<Color32>],
+    note: Option<&str>,
 ) -> Option<TabAction> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
@@ -119,7 +120,9 @@ pub fn show(
     if resp.on_hover_text("New tab (⌘T)").clicked() {
         action = Some(TabAction::New);
     }
-    let hint_w = draw::width(&painter, HINT, mono(11.5)) + 2.0 * PAD;
+    // A connection note (`reconnecting…`) takes the place of the shortcut hint.
+    let hint_text = note.unwrap_or(HINT);
+    let hint_w = draw::width(&painter, hint_text, mono(11.5)) + 2.0 * PAD;
     let hint = Rect::from_min_max(egui::pos2(rect.max.x - hint_w, rect.min.y), rect.max);
     let fill = Rect::from_min_max(
         egui::pos2(new.max.x, rect.min.y),
@@ -130,7 +133,7 @@ pub fn show(
         painter.text(
             egui::pos2(hint.min.x + PAD, hint.center().y),
             Align2::LEFT_CENTER,
-            HINT,
+            hint_text,
             mono(11.5),
             FAINT,
         );

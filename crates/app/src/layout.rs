@@ -80,7 +80,13 @@ pub fn save(path: &Path, layout: &LayoutFile) -> io::Result<()> {
 /// Match the layout to the sessions that are alive: drop panes whose session is gone, adopt
 /// sessions no pane shows as new tabs under their tag, and forget worktrees without tabs.
 pub fn reconcile(layout: &mut LayoutFile, sessions: &[SessionInfo]) {
-    let alive: BTreeSet<u64> = sessions.iter().map(|s| s.id).collect();
+    reconcile_keeping(layout, sessions, &BTreeSet::new());
+}
+
+/// `reconcile`, but panes showing a session in `keep` (e.g. a shell still starting) stay.
+pub fn reconcile_keeping(layout: &mut LayoutFile, sessions: &[SessionInfo], keep: &BTreeSet<u64>) {
+    let mut alive: BTreeSet<u64> = sessions.iter().map(|s| s.id).collect();
+    alive.extend(keep);
     let mut shown = BTreeSet::new();
     let mut max_pane = 0;
     for wt in layout.worktrees.values_mut() {

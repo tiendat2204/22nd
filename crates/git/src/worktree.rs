@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use twenty2nd_client::workspace::{BranchSource, DeletePreview, WorkspaceError, Worktree};
+use twenty2nd_client::workspace::{
+    BranchSource, DeleteExpect, DeletePreview, WorkspaceError, Worktree,
+};
 
 use crate::cmd;
 use crate::status::status;
@@ -211,16 +213,20 @@ pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
             count(wt, &[&full, "--not", &exclude, "--branches", "--remotes"])?
         }
     };
+    let head = cmd::run(wt, &["rev-parse", "HEAD"])?.trim().to_owned();
     Ok(DeletePreview {
         path: wt.to_owned(),
         branch: st.branch,
         dirty_files: st.dirty_files,
         unpushed_commits,
+        head,
     })
 }
 
-/// Remove the worktree (even dirty or locked) and then its branch.
-pub fn delete(repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+/// Remove the worktree (even dirty or locked) and then its branch, but only while its branch
+/// and HEAD still match what the user confirmed (`expect`): an agent may have switched the
+/// worktree to another branch since the preview, and that branch must not be deleted.
+pub fn delete(repo: &Path, wt: &Path, expect: &DeleteExpect) -> Result<(), WorkspaceError> {
     let canon = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
     let entry = list(repo)?
         .into_iter()
@@ -228,6 +234,9 @@ pub fn delete(repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
         .ok_or_else(|| WorkspaceError::NotFound(wt.to_owned()))?;
     if entry.is_main {
         return Err(WorkspaceError::MainWorktree(wt.to_owned()));
+    }
+    if entry.branch != expect.branch || entry.head != expect.head {
+        return Err(WorkspaceError::ChangedSinceConfirmed(wt.to_owned()));
     }
     let p = entry.path.to_string_lossy().into_owned();
     match cmd::run(repo, &["worktree", "remove", "--force", "--force", &p]) {
@@ -245,9 +254,36 @@ pub fn delete(repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
         }
     }
     if let Some(b) = &entry.branch {
-        cmd::run(repo, &["branch", "-D", b])?;
+        delete_branch_at(repo, b, &expect.head)?;
     }
     Ok(())
+}
+
+/// Delete local branch `branch` only while it still points at `head` (compare-and-swap via
+/// `update-ref -d`), so a commit that lands after the user confirmed is never lost. A moved
+/// branch is kept and `ChangedSinceConfirmed` returned.
+pub fn delete_branch_at(repo: &Path, branch: &str, head: &str) -> Result<(), WorkspaceError> {
+    let full = format!("refs/heads/{branch}");
+    let current = cmd::run(repo, &["rev-parse", "--verify", "-q", &full])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if current != head {
+        return Err(WorkspaceError::ChangedSinceConfirmed(PathBuf::from(full)));
+    }
+    match cmd::run(repo, &["update-ref", "-d", &full, head]) {
+        Ok(_) => {
+            // What `branch -D` also does: drop the branch's config (upstream). Best effort;
+            // fails harmlessly when there is none.
+            let section = format!("branch.{branch}");
+            let _ = cmd::run(repo, &["config", "--remove-section", &section]);
+            Ok(())
+        }
+        // Lost the race to a commit between the read and the update: the ref is kept.
+        Err(_) if cmd::run(repo, &["rev-parse", "--verify", "-q", &full]).is_ok() => {
+            Err(WorkspaceError::ChangedSinceConfirmed(PathBuf::from(full)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

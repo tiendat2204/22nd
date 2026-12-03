@@ -53,7 +53,7 @@ fn delete_dirty_worktree_removes_dir_and_branch() {
     fs::write(w.join("untracked"), "u").unwrap();
     commit_file(&w, "c", "1");
     fs::write(w.join("a.txt"), "dirty2").unwrap();
-    worktree::delete(&repo, &w).unwrap();
+    worktree::delete(&repo, &w, &worktree::delete_preview(&w).unwrap().expect()).unwrap();
     assert!(!w.exists());
     assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
     assert_eq!(worktree::list(&repo).unwrap().len(), 1);
@@ -66,7 +66,11 @@ fn delete_main_worktree_is_refused() {
     init_repo(&repo);
     let main = canon(&repo);
     assert!(matches!(
-        worktree::delete(&repo, &main),
+        worktree::delete(
+            &repo,
+            &main,
+            &worktree::delete_preview(&main).unwrap().expect()
+        ),
         Err(WorkspaceError::MainWorktree(_))
     ));
     assert!(repo.exists());
@@ -84,7 +88,7 @@ fn delete_detached_worktree_skips_branch() {
     );
     let p = worktree::delete_preview(&w).unwrap();
     assert_eq!((p.branch, p.unpushed_commits), (None, 0));
-    worktree::delete(&repo, &w).unwrap();
+    worktree::delete(&repo, &w, &worktree::delete_preview(&w).unwrap().expect()).unwrap();
     assert!(!w.exists());
     assert!(sh(&repo, &["branch", "--list", "main"]).contains("main"));
 }
@@ -96,7 +100,7 @@ fn delete_locked_worktree() {
     init_repo(&repo);
     let w = child(&repo, "x");
     sh(&repo, &["worktree", "lock", w.to_str().unwrap()]);
-    worktree::delete(&repo, &w).unwrap();
+    worktree::delete(&repo, &w, &worktree::delete_preview(&w).unwrap().expect()).unwrap();
     assert!(!w.exists());
     assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
 }
@@ -127,9 +131,90 @@ fn delete_does_not_prune_other_worktrees() {
     let b = child(&repo, "b");
     let moved = t.path().join("b-moved");
     fs::rename(&b, &moved).unwrap();
-    worktree::delete(&repo, &a).unwrap();
+    worktree::delete(&repo, &a, &worktree::delete_preview(&a).unwrap().expect()).unwrap();
     fs::rename(&moved, &b).unwrap();
     let l = worktree::list(&repo).unwrap();
     assert!(l.iter().any(|w| w.path == b), "{l:?}");
     assert!(!l.iter().any(|w| w.prunable));
+}
+
+#[test]
+fn delete_refuses_when_branch_changed_after_preview() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    // Another branch with a commit nobody else has.
+    sh(&w, &["switch", "-q", "-c", "precious"]);
+    commit_file(&w, "unique", "1");
+    sh(&w, &["switch", "-q", "x"]);
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!(p.branch.as_deref(), Some("x"));
+    // An agent switches the worktree while the dialog is open.
+    sh(&w, &["switch", "-q", "precious"]);
+    assert!(matches!(
+        worktree::delete(&repo, &w, &p.expect()),
+        Err(WorkspaceError::ChangedSinceConfirmed(_))
+    ));
+    assert!(w.exists());
+    assert!(sh(&repo, &["branch", "--list", "precious"]).contains("precious"));
+    assert!(sh(&repo, &["branch", "--list", "x"]).contains('x'));
+}
+
+#[test]
+fn delete_refuses_when_head_moved_after_preview() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    let p = worktree::delete_preview(&w).unwrap();
+    commit_file(&w, "late", "1");
+    assert!(matches!(
+        worktree::delete(&repo, &w, &p.expect()),
+        Err(WorkspaceError::ChangedSinceConfirmed(_))
+    ));
+    assert!(w.exists());
+    // A fresh preview confirms the new state and deletes.
+    let p = worktree::delete_preview(&w).unwrap();
+    worktree::delete(&repo, &w, &p.expect()).unwrap();
+    assert!(!w.exists());
+}
+
+#[test]
+fn delete_refuses_detached_worktree_whose_head_moved() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = t.path().join("det");
+    sh(
+        &repo,
+        &["worktree", "add", "-q", "--detach", w.to_str().unwrap()],
+    );
+    let p = worktree::delete_preview(&w).unwrap();
+    assert_eq!(p.branch, None);
+    commit_file(&w, "late", "1");
+    assert!(matches!(
+        worktree::delete(&repo, &w, &p.expect()),
+        Err(WorkspaceError::ChangedSinceConfirmed(_))
+    ));
+    assert!(w.exists());
+}
+
+#[test]
+fn branch_deleted_only_at_the_confirmed_commit() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let w = child(&repo, "x");
+    let confirmed = sh(&w, &["rev-parse", "HEAD"]).trim().to_owned();
+    // A commit lands on the branch after the check.
+    commit_file(&w, "late", "1");
+    assert!(matches!(
+        worktree::delete_branch_at(&repo, "x", &confirmed),
+        Err(WorkspaceError::ChangedSinceConfirmed(_))
+    ));
+    assert!(sh(&repo, &["branch", "--list", "x"]).contains('x'));
+    let now = sh(&w, &["rev-parse", "HEAD"]).trim().to_owned();
+    worktree::delete_branch_at(&repo, "x", &now).unwrap();
+    assert!(sh(&repo, &["branch", "--list", "x"]).trim().is_empty());
 }

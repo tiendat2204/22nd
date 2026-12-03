@@ -149,11 +149,12 @@ fn memory_workspace_create_delete() {
     assert_eq!(preview.path, wt.path);
     assert_eq!(preview.branch.as_deref(), Some("x"));
 
-    ws.delete_worktree(&root, &wt.path).unwrap();
+    ws.delete_worktree(&root, &wt.path, &preview.expect())
+        .unwrap();
     assert_eq!(ws.worktrees(&root).unwrap().len(), 1);
 
     assert_eq!(
-        ws.delete_worktree(&root, &root),
+        ws.delete_worktree(&root, &root, &preview.expect()),
         Err(WorkspaceError::MainWorktree(root.clone()))
     );
     assert!(matches!(

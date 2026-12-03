@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use twenty2nd_client::workspace::DeleteExpect;
 use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
 use twenty2nd_proto::{AgentStatus, SessionId};
 
@@ -70,10 +71,9 @@ pub fn close_message(agents: usize) -> String {
     format!("{agents} agent(s) running here will be stopped.")
 }
 
-/// Sessions that belong to worktree `wt`: every pane in its layout entry plus every live
-/// session tagged with it.
-pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
-    let mut ids: Vec<SessionId> = layout
+/// Sessions shown in `wt`'s panes.
+pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
+    layout
         .worktrees
         .get(wt)
         .map(|w| {
@@ -82,7 +82,15 @@ pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) 
                 .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `ids` plus every live session tagged with `wt` (asks the backend: may block).
+fn with_tagged_sessions(
+    backend: &dyn Backend,
+    mut ids: Vec<SessionId>,
+    wt: &Path,
+) -> Vec<SessionId> {
     let tag = wt.to_string_lossy();
     for info in backend.sessions().unwrap_or_default() {
         if info.tag == tag && !ids.contains(&info.id) {
@@ -101,7 +109,20 @@ pub fn prepare_delete(
     layout: &mut LayoutFile,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
-    let ids = worktree_sessions(backend, layout, wt);
+    let ids = stop_worktree_sessions(backend, layout_sessions(layout, wt), wt)?;
+    forget_worktree(layout, wt);
+    Ok(ids)
+}
+
+/// Kill `layout_ids` and every live session tagged with `wt`. Blocking (asks the backend):
+/// the UI runs it on a job thread. If any kill fails (a session that is already gone does
+/// not count), the error is returned and the delete must not go ahead.
+pub fn stop_worktree_sessions(
+    backend: &dyn Backend,
+    layout_ids: Vec<SessionId>,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
+    let ids = with_tagged_sessions(backend, layout_ids, wt);
     let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
@@ -117,11 +138,15 @@ pub fn prepare_delete(
             failed.join("; ")
         ));
     }
+    Ok(ids)
+}
+
+/// Drop `wt` from the layout once its sessions are stopped.
+pub fn forget_worktree(layout: &mut LayoutFile, wt: &Path) {
     layout.worktrees.remove(wt);
     if layout.selected.as_deref() == Some(wt) {
         layout.selected = None;
     }
-    Ok(ids)
 }
 
 /// Delete worktree `wt` of `repo`: sessions are killed first, then the layout entry is
@@ -137,9 +162,26 @@ pub fn delete_worktree_flow(
     layout: &mut LayoutFile,
     repo: &Path,
     wt: &Path,
+    expect: &DeleteExpect,
 ) -> Result<(), WorkspaceError> {
     prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
-    ws.delete_worktree(repo, wt)
+    ws.delete_worktree(repo, wt, expect)
+}
+
+/// Note shown when the worktree changed between the preview the user saw and the delete.
+pub const CHANGED_NOTE: &str =
+    "This worktree changed since you looked (branch or commit). Nothing was deleted; review the new preview.";
+
+/// Right before deleting: does a fresh preview still show what the user confirmed? `Err`
+/// carries the fresh preview to show instead.
+pub fn still_confirmed(
+    shown: &DeletePreview,
+    fresh: Result<DeletePreview, WorkspaceError>,
+) -> Result<(), Result<DeletePreview, WorkspaceError>> {
+    match fresh {
+        Ok(p) if p.expect() == shown.expect() => Ok(()),
+        other => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +205,7 @@ mod tests {
             branch: branch.map(Into::into),
             dirty_files: dirty,
             unpushed_commits: unpushed,
+            head: "0".into(),
         }
     }
 
@@ -239,9 +282,14 @@ mod tests {
         fn delete_preview(&self, wt: &Path) -> Result<DeletePreview, WorkspaceError> {
             self.inner.delete_preview(wt)
         }
-        fn delete_worktree(&self, repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+        fn delete_worktree(
+            &self,
+            repo: &Path,
+            wt: &Path,
+            expect: &DeleteExpect,
+        ) -> Result<(), WorkspaceError> {
             lock(&self.log).push(Call::Other(format!("delete_worktree {}", wt.display())));
-            self.inner.delete_worktree(repo, wt)
+            self.inner.delete_worktree(repo, wt, expect)
         }
     }
 
@@ -293,6 +341,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("not permitted"), "{err}");
@@ -374,6 +426,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap();
 
