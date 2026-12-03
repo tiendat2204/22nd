@@ -276,7 +276,7 @@ fn account_ids_are_quoted_in_the_launch_line() {
     h.view
         .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
     let w = wait_writes(&mut h, 1);
-    assert_eq!(w[0].1, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+    assert_eq!(w[0].1, super::launcher_tests::line_for(&h, Tool::Claude, "work"));
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
     h.view.launch_agent(Tool::Claude, None);
     let w = wait_writes(&mut h, 1);
     let line = w[0].1.clone();
-    assert_eq!(line, b"/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='side' claude\r");
+    assert_eq!(line, super::launcher_tests::line_for(&h, Tool::Claude, "side"));
     let id = w[0].0;
     // The owner moves the picker before the agent shows up.
     h.view
@@ -499,4 +499,61 @@ fn agents_running_at_startup_count_in_the_warnings_before_the_first_poll() {
         created_unix: 0,
     };
     assert_eq!(v.agents_at_risk(&work), 2);
+}
+
+#[test]
+fn an_explicit_account_runs_the_shim_by_its_absolute_path() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    let w = wait_writes(&mut h, 1);
+    let line = String::from_utf8(w[0].1.clone()).unwrap();
+    let shim = h
+        .view
+        .accounts
+        .source()
+        .installed_home()
+        .unwrap()
+        .layout()
+        .shim(Tool::Claude);
+    assert!(shim.is_absolute() && shim.is_file());
+    assert_eq!(
+        line,
+        format!(
+            "/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' '{}'\r",
+            shim.display()
+        )
+    );
+}
+
+#[test]
+fn a_missing_shim_cancels_the_launch_and_records_nothing() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    let shim = h
+        .view
+        .accounts
+        .source()
+        .installed_home()
+        .unwrap()
+        .layout()
+        .shim(Tool::Claude);
+    std::fs::remove_file(&shim).unwrap();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let (tabs, spawns) = (
+        h.view.layout.worktrees[&sel].tabs().count(),
+        lock(&h.backend.specs).len(),
+    );
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    h.settle();
+    let message = h.view.message.clone().unwrap_or_default();
+    assert!(message.contains("shim is missing"), "{message}");
+    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), tabs, "no tab");
+    assert_eq!(lock(&h.backend.specs).len(), spawns, "no shell");
+    assert!(h.view.agent_accounts.counts().is_empty(), "nothing recorded");
+    assert!(h
+        .backend
+        .calls()
+        .iter()
+        .all(|c| !matches!(c, Call::Write(..))));
 }

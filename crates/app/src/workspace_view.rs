@@ -1898,14 +1898,35 @@ impl WorkspaceView {
                     Selection::Account(id) => id.as_str(),
                     Selection::System => "system",
                 };
+                // The shim, by its absolute path: whatever PATH a shell's rc files leave, the
+                // account override reaches the shim and not a stray `claude`. `env` takes the
+                // assignment as an argument, so csh-family and fish shells work as well as
+                // POSIX ones. A missing shim cancels the launch: nothing is typed or recorded.
+                let shim = match self.accounts.source().installed_home() {
+                    Some(home) => home.layout().shim(tool),
+                    None => {
+                        self.message = Some("accounts are not ready: nothing was launched".into());
+                        return;
+                    }
+                };
+                let shown = shim.to_string_lossy().into_owned();
+                if !shim.is_file() {
+                    self.message = Some(format!(
+                        "the {} shim is missing ({shown}): nothing was launched",
+                        tool.name()
+                    ));
+                    return;
+                }
+                if shown.contains(['\'', '\n', '\r']) {
+                    self.message = Some("the shim path cannot be typed safely".into());
+                    return;
+                }
                 (
-                    // `env` runs the tool through PATH (the shims first) and takes the assignment
-                    // as an argument, so csh-family and fish shells work as well as POSIX ones.
                     format!(
-                        "/usr/bin/env {}='{}' {}\r",
+                        "/usr/bin/env {}='{}' '{}'\r",
                         tool.override_env(),
                         name,
-                        tool.name()
+                        shown
                     ),
                     sel.clone().into(),
                 )
