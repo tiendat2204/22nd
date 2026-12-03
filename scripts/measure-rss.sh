@@ -106,6 +106,8 @@ has_spawns() { [ "$(spawns)" -ge "$1" ]; }
 # --- launch --------------------------------------------------------------------------------
 # A fake HOME too: the app's accounts sync and the shells never see the owner's dotfiles.
 mkdir -p "$WORK/home"
+# A short prompt without user or host names (screenshots).
+printf "PROMPT='%%1~ %%# '\n" > "$WORK/home/.zshrc"
 T0=$(now_ms)
 HOME="$WORK/home" "$BIN/22nd" > "$WORK/app.log" 2>&1 &
 APP=$!
