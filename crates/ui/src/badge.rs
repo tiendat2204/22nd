@@ -35,6 +35,8 @@ pub enum BadgeKind<'a> {
     Branch(&'a str),
     /// The selected account's name, as given.
     AccountSelected(&'a str),
+    /// The agent running in a pane (`claude`), as the info panel's first row.
+    AgentName(&'a str),
     /// `SIGNED IN` with a green square.
     SignedIn,
     /// `SIGNED OUT` (absent: hatched).
@@ -149,6 +151,12 @@ pub fn badge_look(kind: &BadgeKind) -> BadgeLook {
             Some(Icon::GitBranch),
             text(BADGE_TEXT_SIZE, false),
         ),
+        BadgeKind::AgentName(_) => look(
+            BadgeFill::Solid(COLOR_FG),
+            COLOR_BG,
+            Some(Icon::Bot),
+            text(BADGE_TEXT_SIZE, true),
+        ),
         BadgeKind::AccountSelected(_) => look(
             BadgeFill::Solid(COLOR_FG),
             COLOR_BG,
@@ -197,6 +205,7 @@ pub fn badge_text(kind: &BadgeKind) -> String {
         BadgeKind::Dirty(n) => format!("Δ{n}"),
         BadgeKind::Branch(s)
         | BadgeKind::AccountSelected(s)
+        | BadgeKind::AgentName(s)
         | BadgeKind::Error(s)
         | BadgeKind::Session(s) => s.to_owned(),
         BadgeKind::SignedIn => "signed in".to_owned(),

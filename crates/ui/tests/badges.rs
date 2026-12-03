@@ -68,6 +68,7 @@ fn all() -> Vec<BadgeKind<'static>> {
         Branch("feat/rate-limit"),
         Branch("main"),
         AccountSelected("work"),
+        AgentName("claude"),
         SignedIn,
         SignedOut,
         AccountUnknown,
@@ -175,6 +176,7 @@ fn texts_and_case() {
     assert_eq!(shown(Ahead(2)), "2");
     assert_eq!(shown(Branch("feat/Rate")), "feat/Rate");
     assert_eq!(shown(AccountSelected("work")), "work");
+    assert_eq!(shown(AgentName("claude")), "claude");
     assert_eq!(shown(SignedIn), "SIGNED IN");
     assert_eq!(shown(SignedOut), "SIGNED OUT");
     assert_eq!(shown(System), "SYSTEM");
