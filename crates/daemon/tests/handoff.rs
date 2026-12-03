@@ -653,6 +653,93 @@ fn takeover_during_flood_loses_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------
+// B2 fix round 1: failure paths
+
+/// Fix I1: the old daemon dies after handing over fds (here: Begin and one of two Session
+/// frames, then every copy closed, as an exit would). The new daemon must keep what it
+/// adopted: releasing would close the last copy of the master and SIGHUP the child.
+#[test]
+fn old_daemon_dies_mid_handoff_children_survive() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use twenty2nd_daemon::fdpass::send_with_fds;
+    use twenty2nd_proto::frame::encode_frame;
+
+    let mut home = Home::new();
+    let paths = home.paths();
+    paths.ensure().unwrap();
+    let f = home.pid_file("F");
+    let g = home.file("G");
+    // Play the old daemon: its listener, lock file and one PTY child.
+    let listener = UnixListener::bind(paths.socket()).expect("bind");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.lock())
+        .unwrap();
+    let session = twenty2nd_term::Session::spawn(
+        sh(&format!(
+            "trap 'echo HUP > {g}' HUP; echo $$ > {f}; cat",
+            g = shell_quote(&g),
+            f = shell_quote(&f)
+        ))
+        .command,
+        SIZE,
+    )
+    .expect("spawn");
+    let child = wait_pid(&f);
+    let frozen = session.freeze().expect("freeze");
+
+    let new = home.takeover();
+    let (conn, _) = listener.accept().expect("accept the takeover daemon");
+    match read_frame::<ClientMsg>(&mut &conn, MAX_FRAME).expect("Takeover") {
+        ClientMsg::Takeover { .. } => {}
+        other => panic!("expected Takeover, got {other:?}"),
+    }
+    let begin = encode_frame(&HandoffMsg::Begin {
+        handoff_version: HANDOFF_VERSION,
+        old_pid: std::process::id(),
+        next_id: 8,
+        count: 2,
+        epoch: 42,
+    })
+    .unwrap();
+    send_with_fds(&conn, &begin, &[lock.as_fd(), listener.as_fd()]).expect("Begin");
+    let session_frame = encode_frame(&HandoffMsg::Session {
+        info: SessionInfo {
+            id: 7,
+            tag: "/w".into(),
+            title: None,
+            size: SIZE,
+            exit: None,
+            status: Default::default(),
+        },
+        pid: frozen.pid,
+        state: frozen.state.clone(),
+    })
+    .unwrap();
+    send_with_fds(&conn, &session_frame, &[frozen.master.as_fd()]).expect("Session");
+    // "Exit": every copy this old daemon had closes.
+    drop(conn);
+    drop(frozen);
+    drop(listener);
+    drop(lock);
+
+    let mut c = Client::connect(&paths);
+    assert_eq!(c.pid, home.pid(new), "the takeover daemon serves");
+    assert_eq!(c.epoch, 42);
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![7]);
+    c.attach(7);
+    c.input(7, "alive\r");
+    c.wait_screen(7, "alive", |s| has_line(s, "alive"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(pid_alive(child), "child died");
+    assert!(!g.exists(), "child got SIGHUP");
+}
+
+// ---------------------------------------------------------------------------------------
 // B2.2: client-triggered upgrade
 
 /// Daemons a test reached through `DaemonClient` (launched detached, so not our children),

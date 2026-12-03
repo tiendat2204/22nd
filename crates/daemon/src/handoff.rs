@@ -15,9 +15,15 @@
 //! ```
 //!
 //! The old daemon keeps every `Frozen` (and so its copy of each PTY master) until `Adopted`.
-//! Any failure before that (EOF, timeout, wrong ids) makes it re-adopt its own sessions and
-//! keep serving; it then answers `Refused` so a new daemon that already adopted gives its
-//! copies back (freezes and closes them, which signals nobody).
+//! Any failure before that (EOF, timeout, wrong ids) makes it answer `Refused`, wait until
+//! the new daemon has hung up (a new daemon that already adopted gives its copies back first:
+//! it freezes and closes them, which signals nobody), then re-adopt its own sessions and keep
+//! serving. It never closes the connection first while it is alive: on success it keeps the
+//! connection open until it exits.
+//!
+//! So on the new side, once `Begin` has arrived, the connection closing without a `Refused`
+//! means the old process is gone, and its copies of the fds with it: whatever was adopted by
+//! then is kept (releasing it would close the last copy and hang the children up).
 //!
 //! The lock file and the listening socket travel too: the `flock` belongs to the open file
 //! description, and the socket path keeps accepting (into the backlog) while the daemons
@@ -103,9 +109,14 @@ fn wait_readable(conn: &UnixStream, timeout: Duration) -> io::Result<bool> {
 
 /// Next handoff frame and its fds. A `DaemonMsg::Error` (a daemon that does not speak
 /// takeover) becomes an error with its message.
-fn recv(conn: &UnixStream, timeout: Duration) -> anyhow::Result<(HandoffMsg, Vec<OwnedFd>)> {
-    if !wait_readable(conn, timeout)? {
-        bail!("no answer within {} s", timeout.as_secs());
+fn recv(
+    conn: &UnixStream,
+    timeout: Option<Duration>,
+) -> anyhow::Result<(HandoffMsg, Vec<OwnedFd>)> {
+    if let Some(timeout) = timeout {
+        if !wait_readable(conn, timeout)? {
+            bail!("no answer within {} s", timeout.as_secs());
+        }
     }
     let (payload, fds) = recv_with_fds(conn, MAX_FRAME)?;
     match decode_payload::<HandoffMsg>(&payload) {
@@ -164,8 +175,10 @@ pub fn serve_takeover(
         Ok(()) => {
             // The new daemon owns the sessions. Our copies of the masters close when this
             // process exits; closing them earlier would not hurt either, but nothing here
-            // needs to run destructors.
+            // needs to run destructors. The connection stays open until then too: the new
+            // daemon starts accepting only once it sees EOF, i.e. once we are gone.
             std::mem::forget(frozen);
+            std::mem::forget(conn);
             Ok(TakeoverOutcome::HandedOff)
         }
         Err(e) => {
@@ -220,7 +233,7 @@ fn hand_over(
     }
     send(conn, &HandoffMsg::End, &[]).context("send End")?;
 
-    let (msg, _fds) = recv(conn, STEP_TIMEOUT).context("wait for Adopted")?;
+    let (msg, _fds) = recv(conn, Some(STEP_TIMEOUT)).context("wait for Adopted")?;
     let HandoffMsg::Adopted { ids } = msg else {
         bail!("expected Adopted");
     };
@@ -306,7 +319,7 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
     })?;
     conn.write_all(&hello).context("send Takeover")?;
 
-    let (begin, fds) = recv(&conn, STEP_TIMEOUT).context("wait for Begin")?;
+    let (begin, fds) = recv(&conn, Some(STEP_TIMEOUT)).context("wait for Begin")?;
     let (next_id, count, epoch) = match begin {
         HandoffMsg::Begin {
             handoff_version,
@@ -325,19 +338,43 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
         .try_into()
         .map_err(|_| anyhow!("Begin must carry the lock and the listener"))?;
 
+    // From here on the old daemon holds its own copies of every fd until it either exits
+    // (handing over) or sends `Refused` (keeping its sessions). The connection closing
+    // without a `Refused` therefore means the old process is gone, and with it its copies:
+    // what we adopted must be kept, or releasing it would hang up those children.
     let mut sessions = Vec::new();
+    let commit = |sessions, why: &str| {
+        log(format_args!("takeover: {why}; keeping what was adopted"));
+        Ok(Some(Adopted {
+            sessions,
+            next_id,
+            epoch,
+            lock,
+            listener: UnixListener::from(listener),
+        }))
+    };
     if let Err(e) = receive_sessions(&conn, count, &mut sessions) {
+        if peer_gone(&e) {
+            return commit(
+                sessions,
+                &format!("the old daemon went away mid-handoff ({e:#})"),
+            );
+        }
         release(sessions);
         return Err(e);
     }
     let ids = sessions.iter().map(|(i, _)| i.id).collect();
     if let Err(e) = send(&conn, &HandoffMsg::Adopted { ids }, &[]) {
+        if peer_gone(&e) {
+            return commit(sessions, "the old daemon went away before Adopted");
+        }
         release(sessions);
         return Err(e.context("send Adopted"));
     }
-    // The old daemon exits now; its exit closes the connection.
-    match recv(&conn, EXIT_TIMEOUT) {
-        Err(e) if is_eof(&e) => {}
+    // The old daemon now either exits (its exit closes the connection: the go-ahead) or
+    // answers `Refused`. It decides at once, so there is no deadline here: giving up early
+    // and releasing would hang up every child if it then exits.
+    match recv(&conn, None) {
         Ok((HandoffMsg::Refused { reason }, _)) => {
             release(sessions);
             bail!("old daemon kept its sessions: {reason}");
@@ -346,24 +383,26 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
             release(sessions);
             bail!("unexpected frame after Adopted");
         }
+        Err(e) if peer_gone(&e) => commit(sessions, "the old daemon exited"),
         Err(e) => {
             release(sessions);
-            return Err(e.context("wait for the old daemon to exit"));
+            Err(e.context("wait for the old daemon to exit"))
         }
     }
-    Ok(Some(Adopted {
-        sessions,
-        next_id,
-        epoch,
-        lock,
-        listener: UnixListener::from(listener),
-    }))
 }
 
-fn is_eof(e: &anyhow::Error) -> bool {
+/// The peer closed the connection (EOF, EPIPE or a reset).
+fn peer_gone(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<io::Error>())
-        .any(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+        .any(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            )
+        })
 }
 
 fn receive_sessions(
@@ -372,7 +411,7 @@ fn receive_sessions(
     out: &mut Vec<(SessionInfo, Session)>,
 ) -> anyhow::Result<()> {
     for _ in 0..count {
-        let (msg, fds) = recv(conn, STEP_TIMEOUT).context("wait for Session")?;
+        let (msg, fds) = recv(conn, Some(STEP_TIMEOUT)).context("wait for Session")?;
         let HandoffMsg::Session { info, pid, state } = msg else {
             bail!("expected Session");
         };
@@ -394,7 +433,7 @@ fn receive_sessions(
         }
         out.push((info, session));
     }
-    match recv(conn, STEP_TIMEOUT).context("wait for End")?.0 {
+    match recv(conn, Some(STEP_TIMEOUT)).context("wait for End")?.0 {
         HandoffMsg::End => Ok(()),
         _ => bail!("expected End"),
     }
