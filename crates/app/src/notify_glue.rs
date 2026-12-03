@@ -16,7 +16,7 @@ use eframe::egui;
 use twenty2nd_notify::{
     Context, Event, KeepAwake, Notification, Notifier, NotifyConfig, Policy, PowerBackend,
 };
-use twenty2nd_proto::{AgentState, AgentStatus, SessionId};
+use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 
 use super::{dir_name, is_provisional, tag_of, WorkspaceView};
 use crate::status_line::{NotifyChip, StatusAction};
@@ -67,10 +67,21 @@ const STALE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Queue {
-    items: VecDeque<(Instant, Notification)>,
-    /// The latest settings to write; older unsaved values are overwritten.
-    save: Option<(PathBuf, NotifyConfig)>,
+    items: VecDeque<Queued>,
+    /// The settings now in force; checked again right before each delivery.
+    config: NotifyConfig,
     closed: bool,
+}
+
+struct Queued {
+    at: Instant,
+    /// The agent the notification is about (`None`: unknown, only the master switch applies).
+    kind: Option<AgentKind>,
+    n: Notification,
+}
+
+fn allowed(c: &NotifyConfig, kind: Option<AgentKind>) -> bool {
+    c.notifications_enabled && kind.is_none_or(|k| c.kind_enabled(k))
 }
 
 struct Shared {
@@ -78,16 +89,20 @@ struct Shared {
     wake: Condvar,
 }
 
-/// One long-lived worker for everything that may block: `osascript` and settings writes.
-/// The queue is bounded and never blocks the producer.
+/// One long-lived worker for `osascript`, which can block. The queue is bounded and never
+/// blocks the producer. Settings writes use a separate [`Writer`].
 pub struct Delivery {
     shared: Arc<Shared>,
 }
 
 impl Delivery {
-    fn start(notifier: Box<dyn Notifier + Send>) -> Self {
+    fn start(notifier: Box<dyn Notifier + Send>, config: NotifyConfig) -> Self {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                items: VecDeque::new(),
+                config,
+                closed: false,
+            }),
             wake: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
@@ -106,43 +121,44 @@ impl Delivery {
 
     fn run(shared: &Shared, notifier: &dyn Notifier) {
         loop {
-            let (save, item) = {
+            let item = {
                 let mut q = Self::lock(shared);
-                while q.items.is_empty() && q.save.is_none() && !q.closed {
+                while q.items.is_empty() && !q.closed {
                     q = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
-                let save = q.save.take();
-                // On close, a pending save is still written; queued notifications are not.
-                let item = if q.closed { None } else { q.items.pop_front() };
-                if save.is_none() && item.is_none() {
+                if q.closed {
                     return;
                 }
-                (save, item)
+                q.items.pop_front()
             };
-            if let Some((root, cfg)) = save {
-                if let Err(e) = cfg.save(&root) {
-                    eprintln!("22nd: saving notify settings failed: {e}");
-                }
+            let Some(Queued { at, kind, n }) = item else {
+                continue;
+            };
+            if Instant::now().saturating_duration_since(at) > STALE {
+                continue;
             }
-            if let Some((at, n)) = item {
-                if Instant::now().saturating_duration_since(at) > STALE {
-                    continue;
-                }
-                if let Err(e) = notifier.notify(&n) {
-                    eprintln!("22nd: notification failed: {e}");
-                }
+            // The switches may have changed while this waited behind a slow delivery.
+            if !allowed(&Self::lock(shared).config, kind) {
+                continue;
+            }
+            if let Err(e) = notifier.notify(&n) {
+                eprintln!("22nd: notification failed: {e}");
             }
         }
     }
 
-    /// Queue `n` (enqueued at `at`). A queued notification of the same session is replaced;
-    /// when the queue is full, `n` is dropped.
-    pub fn push(&self, at: Instant, n: Notification) {
+    /// Queue `n` (enqueued at `at`, about `kind`). A queued notification of the same session
+    /// is replaced; when the queue is full, `n` is dropped.
+    pub fn push(&self, at: Instant, kind: Option<AgentKind>, n: Notification) {
         let mut q = Self::lock(&self.shared);
-        if let Some(slot) = q.items.iter_mut().find(|(_, o)| o.session == n.session) {
-            *slot = (at, n);
+        if !allowed(&q.config, kind) {
+            return;
+        }
+        let item = Queued { at, kind, n };
+        if let Some(slot) = q.items.iter_mut().find(|o| o.n.session == item.n.session) {
+            *slot = item;
         } else if q.items.len() < QUEUE_CAP {
-            q.items.push_back((at, n));
+            q.items.push_back(item);
         } else {
             return;
         }
@@ -150,10 +166,11 @@ impl Delivery {
         self.shared.wake.notify_one();
     }
 
-    /// Write `cfg` to `root` on the worker; a newer call before the write replaces it.
-    fn save(&self, root: PathBuf, cfg: NotifyConfig) {
-        Self::lock(&self.shared).save = Some((root, cfg));
-        self.shared.wake.notify_one();
+    /// New settings: queued items they now forbid are purged.
+    fn set_config(&self, config: NotifyConfig) {
+        let mut q = Self::lock(&self.shared);
+        q.items.retain(|i| allowed(&config, i.kind));
+        q.config = config;
     }
 }
 
@@ -164,7 +181,86 @@ impl Drop for Delivery {
     }
 }
 
+/// Writes `notify.json` on its own thread, so a stuck `osascript` never holds a settings
+/// change back. Only the latest pending value is written.
+struct WriterState {
+    pending: Option<(PathBuf, NotifyConfig)>,
+    busy: bool,
+    closed: bool,
+}
+
+/// How long dropping the glue waits for the last settings write.
+const FLUSH_WAIT: Duration = Duration::from_millis(500);
+
+pub struct Writer {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+}
+
+impl Writer {
+    fn start() -> Self {
+        let shared = Arc::new((
+            Mutex::new(WriterState {
+                pending: None,
+                busy: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("22nd-notify-settings".into())
+            .spawn(move || {
+                let (m, cv) = &*worker;
+                loop {
+                    let job = {
+                        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending.is_none() && !st.closed {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let job = st.pending.take();
+                        if job.is_none() {
+                            return;
+                        }
+                        st.busy = true;
+                        job
+                    };
+                    if let Some((root, cfg)) = job {
+                        if let Err(e) = cfg.save(&root) {
+                            eprintln!("22nd: saving notify settings failed: {e}");
+                        }
+                    }
+                    m.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+                    cv.notify_all();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("22nd: settings writer did not start: {e}");
+        }
+        Writer { shared }
+    }
+
+    fn save(&self, root: PathBuf, cfg: NotifyConfig) {
+        let (m, cv) = &*self.shared;
+        m.lock().unwrap_or_else(|e| e.into_inner()).pending = Some((root, cfg));
+        cv.notify_all();
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.shared;
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        cv.notify_all();
+        // Flush the latest write, but never hang shutdown on a stuck disk.
+        let _ = cv.wait_timeout_while(st, FLUSH_WAIT, |s| s.pending.is_some() || s.busy);
+    }
+}
+
 pub struct NotifyGlue {
+    writer: Writer,
+    /// The agent each session last ran, so a Done after the agent exits still has a kind.
+    kinds: HashMap<SessionId, AgentKind>,
     delivery: Delivery,
     /// Sessions as last built from the view, and what they were built under.
     facts: Vec<SessionFacts>,
@@ -204,12 +300,14 @@ impl NotifyGlue {
         notifier: Box<dyn Notifier + Send>,
         power: Box<dyn PowerBackend + Send>,
     ) -> Self {
-        let delivery = Delivery::start(notifier);
+        let delivery = Delivery::start(notifier, config.clone());
         let keep = KeepAwake::new(DynPower(power), config.keep_awake);
         NotifyGlue {
             policy: Policy::new(config),
             keep,
             delivery,
+            writer: Writer::start(),
+            kinds: HashMap::new(),
             facts: Vec::new(),
             facts_key: None,
             root,
@@ -278,9 +376,10 @@ impl NotifyGlue {
     pub fn update_config(&mut self, f: impl FnOnce(&mut NotifyConfig)) {
         f(&mut self.policy.config);
         self.keep.set_enabled(self.policy.config.keep_awake);
+        self.delivery.set_config(self.policy.config.clone());
         if let Some(root) = &self.root {
-            // Written by the worker, off the UI thread; rapid toggles keep the latest.
-            self.delivery.save(root.clone(), self.policy.config.clone());
+            // Written by its own thread, off the UI thread; rapid toggles keep the latest.
+            self.writer.save(root.clone(), self.policy.config.clone());
         }
     }
 
@@ -303,6 +402,9 @@ impl NotifyGlue {
         let mut live = HashSet::new();
         for s in sessions {
             live.insert(s.id);
+            if let Some(k) = s.status.agent {
+                self.kinds.insert(s.id, k);
+            }
             let prev = self.seen.insert(s.id, s.status);
             let kind = s.status.agent;
             out.extend(self.policy.observe(
@@ -356,8 +458,10 @@ impl NotifyGlue {
         }
         self.last_ctx = Some(ctx);
         for n in out {
-            self.delivery.push(now, n);
+            let kind = self.kinds.get(&n.session).copied();
+            self.delivery.push(now, kind, n);
         }
+        self.kinds.retain(|id, _| live.contains(id));
         if let Some(d) = self.policy.next_deadline(ctx) {
             egui_ctx.request_repaint_after(d.saturating_duration_since(now));
         }
@@ -704,20 +808,23 @@ mod tests {
     fn delivery_is_bounded_coalesced_and_never_blocks_the_producer() {
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let d = Delivery::start(Box::new(Gate {
-            open: Arc::clone(&open),
-            sent: Arc::clone(&sent),
-        }));
+        let d = Delivery::start(
+            Box::new(Gate {
+                open: Arc::clone(&open),
+                sent: Arc::clone(&sent),
+            }),
+            NotifyConfig::default(),
+        );
         let now = Instant::now();
         let t = Instant::now();
         // The worker takes session 0 and blocks inside the notifier.
-        d.push(now, note(0, "first"));
+        d.push(now, None, note(0, "first"));
         std::thread::sleep(Duration::from_millis(50));
         for s in 1..=30 {
-            d.push(now, note(s, "x"));
+            d.push(now, None, note(s, "x"));
         }
         // Same session replaces the queued one.
-        d.push(now, note(1, "newer"));
+        d.push(now, None, note(1, "newer"));
         assert!(t.elapsed() < Duration::from_secs(1), "producer blocked");
         assert_eq!(Delivery::lock(&d.shared).items.len(), QUEUE_CAP);
         *open.0.lock().unwrap() = true;
@@ -736,17 +843,20 @@ mod tests {
     fn stale_notifications_are_dropped() {
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let d = Delivery::start(Box::new(Gate {
-            open: Arc::clone(&open),
-            sent: Arc::clone(&sent),
-        }));
+        let d = Delivery::start(
+            Box::new(Gate {
+                open: Arc::clone(&open),
+                sent: Arc::clone(&sent),
+            }),
+            NotifyConfig::default(),
+        );
         let old = Instant::now()
             .checked_sub(STALE + Duration::from_secs(5))
             .expect("monotonic clock far enough from its origin");
-        d.push(Instant::now(), note(0, "blocker"));
+        d.push(Instant::now(), None, note(0, "blocker"));
         std::thread::sleep(Duration::from_millis(50));
-        d.push(old, note(1, "stale"));
-        d.push(Instant::now(), note(2, "fresh"));
+        d.push(old, None, note(1, "stale"));
+        d.push(Instant::now(), None, note(2, "fresh"));
         *open.0.lock().unwrap() = true;
         open.1.notify_all();
         let end = Instant::now() + Duration::from_secs(2);
@@ -796,5 +906,127 @@ mod tests {
         let g = facts(AgentState::Waiting, false);
         assert!(!same(&r.glue, 1, &g));
         assert!(!same(&r.glue, 1, &[]));
+    }
+
+    type OpenGate = Arc<(Mutex<bool>, Condvar)>;
+    type SentLog = Arc<Mutex<Vec<Notification>>>;
+
+    fn gate() -> (OpenGate, SentLog, Gate) {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let g = Gate {
+            open: Arc::clone(&open),
+            sent: Arc::clone(&sent),
+        };
+        (open, sent, g)
+    }
+
+    fn release(open: &(Mutex<bool>, Condvar)) {
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+    }
+
+    #[test]
+    fn turning_a_tool_off_purges_its_queued_items() {
+        let (open, sent, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
+        let now = Instant::now();
+        d.push(now, Some(AgentKind::Codex), note(0, "blocker"));
+        std::thread::sleep(Duration::from_millis(50));
+        d.push(now, Some(AgentKind::Claude), note(1, "claude"));
+        d.push(now, Some(AgentKind::Codex), note(2, "codex"));
+        let off = NotifyConfig {
+            notify_claude: false,
+            ..NotifyConfig::default()
+        };
+        d.set_config(off);
+        release(&open);
+        std::thread::sleep(Duration::from_millis(150));
+        let bodies: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| n.body.clone())
+            .collect();
+        assert_eq!(bodies, ["blocker", "codex"]);
+    }
+
+    #[test]
+    fn the_master_switch_purges_everything_queued() {
+        let (open, sent, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
+        let now = Instant::now();
+        d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
+        std::thread::sleep(Duration::from_millis(50));
+        d.push(now, Some(AgentKind::Claude), note(1, "queued"));
+        d.set_config(NotifyConfig {
+            notifications_enabled: false,
+            ..NotifyConfig::default()
+        });
+        release(&open);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_worker_rechecks_the_config_before_delivering() {
+        let (open, sent, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
+        let now = Instant::now();
+        d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
+        std::thread::sleep(Duration::from_millis(50));
+        d.push(now, Some(AgentKind::Claude), note(1, "queued"));
+        // Take the item out of the queue as the worker would, then flip the switch.
+        d.set_config(NotifyConfig {
+            notify_claude: false,
+            ..NotifyConfig::default()
+        });
+        assert!(!allowed(
+            &Delivery::lock(&d.shared).config,
+            Some(AgentKind::Claude)
+        ));
+        release(&open);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settings_reach_disk_even_while_delivery_is_blocked() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (open, _sent, g) = gate();
+        let mut glue = NotifyGlue::new(
+            NotifyConfig::default(),
+            Some(dir.path().to_owned()),
+            Box::new(g),
+            Box::new(NullPower),
+        );
+        let egui = egui::Context::default();
+        // Park the worker inside the notifier.
+        glue.delivery.push(Instant::now(), None, note(0, "blocker"));
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = &egui;
+        glue.update_config(|c| c.notify_codex = false);
+        let t = Instant::now();
+        drop(glue);
+        assert!(t.elapsed() < Duration::from_secs(2), "drop hung");
+        assert!(!NotifyConfig::load(dir.path()).notify_codex);
+        release(&open);
+    }
+
+    #[test]
+    fn queued_kind_comes_from_the_session_even_after_the_agent_exits() {
+        let mut r = rig();
+        let egui = egui::Context::default();
+        r.glue.tick(
+            &egui,
+            Instant::now(),
+            &facts(AgentState::Running, false),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(r.glue.kinds.get(&7), Some(&AgentKind::Claude));
+        r.glue.tick(&egui, Instant::now(), &[], None, None, false);
+        assert!(r.glue.kinds.is_empty());
     }
 }
