@@ -405,6 +405,8 @@ pub struct WorkspaceView {
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// The CHANGES view over the main column, while open.
     changes: Option<DiffView>,
+    /// The account each running agent was launched with (the status line shows it).
+    agent_accounts: crate::session_accounts::AgentAccounts,
 }
 
 impl WorkspaceView {
@@ -470,8 +472,17 @@ impl WorkspaceView {
             diff: None,
             diff_job: None,
             changes: None,
+            agent_accounts: Default::default(),
         };
         view.start_refresh();
+        // Agents already running were launched before this run: their account is unknown.
+        let running: Vec<SessionId> = view
+            .infos
+            .values()
+            .filter(|i| i.status.agent.is_some())
+            .map(|i| i.id)
+            .collect();
+        view.agent_accounts.adopt(running);
         view
     }
 
@@ -643,6 +654,14 @@ impl WorkspaceView {
             })
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // The Accounts screen replaces the whole window until Esc / back.
+        if self.accounts.screen_open() {
+            self.accounts.screen_ui(ui, ui.max_rect());
+            // Esc / back closed it: draw the workspace in this same frame (no blank frame).
+            if self.accounts.screen_open() {
+                return;
+            }
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             for command in take_commands(ui) {
@@ -855,6 +874,18 @@ impl WorkspaceView {
             self.mark_changed();
         }
         self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
+        let accounts = &self.accounts;
+        self.agent_accounts.observe(
+            self.infos.values().map(|i| {
+                let tool = i.status.agent.map(|a| match a {
+                    AgentKind::Claude => Tool::Claude,
+                    AgentKind::Codex => Tool::Codex,
+                });
+                (i.id, tool)
+            }),
+            |tool| accounts.selection_of(tool),
+            Instant::now(),
+        );
         let infos = &self.infos;
         self.views.retain(|id, _| infos.contains_key(id));
         self.details.retain(|id, _| infos.contains_key(id));
@@ -1397,6 +1428,7 @@ impl WorkspaceView {
             Command::AddRepo => self.open_add_repo(),
             Command::ToggleChanges if self.changes.is_some() => self.changes = None,
             Command::ToggleChanges => self.open_changes(),
+            Command::OpenAccounts => self.accounts.open_screen(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -1881,17 +1913,8 @@ impl WorkspaceView {
                     AgentKind::Codex => ("codex", Tool::Codex),
                 };
                 f.agent = Some(name);
-                f.account = self
-                    .accounts
-                    .states()
-                    .into_iter()
-                    .find(|s| s.tool == tool)
-                    .map(|s| match &s.selection {
-                        twenty2nd_accounts::Selection::System => None,
-                        twenty2nd_accounts::Selection::Account(_) => {
-                            Some(crate::accounts_view::selected_label(&s))
-                        }
-                    });
+                // The account the agent was launched with, not the picker's current one.
+                (f.account, f.account_ref) = self.launched_account(tool, id);
             }
         }
         // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
@@ -1901,6 +1924,35 @@ impl WorkspaceView {
             f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
         }
         f
+    }
+
+    /// The status-line account fact and the quota account of the agent running in session
+    /// `id`: what it was launched with, or `—` when that cannot be established.
+    fn launched_account(
+        &self,
+        tool: Tool,
+        id: SessionId,
+    ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
+        use crate::session_accounts::Launched;
+        match self.agent_accounts.get(id) {
+            // Not recorded: the accounts are off, or not loaded yet. No badge.
+            None => (None, None),
+            Some(Launched::Unknown) => (Some(Some("—".to_owned())), None),
+            Some(Launched::System) => (Some(None), Some(twenty2nd_usage::AccountRef::System)),
+            Some(Launched::Account(a)) => {
+                let label = self
+                    .accounts
+                    .states()
+                    .into_iter()
+                    .find(|s| s.tool == tool)
+                    .and_then(|s| s.accounts.into_iter().find(|x| &x.id == a))
+                    .map_or_else(|| a.to_string(), |x| x.label);
+                (
+                    Some(Some(label)),
+                    Some(twenty2nd_usage::AccountRef::Account(a.clone())),
+                )
+            }
+        }
     }
 
     fn status_model(&self, model: &SidebarModel) -> StatusModel {
@@ -1958,6 +2010,11 @@ impl WorkspaceView {
         }
         let mut m = self.status_model(model);
         m.focus = self.focus_facts(status_line::now_unix());
+        m.quota = self.accounts.status_quota(match m.focus.agent {
+            Some("claude") => Some((Tool::Claude, m.focus.account_ref.clone())),
+            Some("codex") => Some((Tool::Codex, m.focus.account_ref.clone())),
+            _ => None,
+        });
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -4157,47 +4214,6 @@ mod tests {
     }
 
     #[test]
-    fn clicking_log_in_in_the_sidebar_types_the_login_command() {
-        let (_dir, home) = temp_accounts();
-        home.install().unwrap();
-        home.add(Tool::Claude, "Work", 0).unwrap();
-        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while h
-            .view
-            .accounts
-            .states()
-            .iter()
-            .all(|s| s.accounts.is_empty())
-            && Instant::now() < deadline
-        {
-            h.frame(vec![]);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        h.view.accounts.toggle(Tool::Claude);
-        let mut found = false;
-        // Log in sits at the right of the account's status line, left of remove (restyle R4).
-        for y in (400..800).rev().step_by(4) {
-            h.click(egui::pos2(185.0, y as f32));
-            if !h.view.accounts.is_open(Tool::Claude) {
-                h.view.accounts.toggle(Tool::Claude);
-            }
-            if h.backend.calls().iter().any(|c| {
-                matches!(c, Call::Write(_, b)
-                if b == b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r")
-            }) {
-                found = true;
-                break;
-            }
-            let deadline = Instant::now() + Duration::from_millis(50);
-            while Instant::now() < deadline {
-                h.frame(vec![]);
-            }
-        }
-        assert!(found, "no click on the picker logged in");
-    }
-
-    #[test]
     fn a_panicked_accounts_install_still_opens_a_plain_shell() {
         let (_dir, home) = temp_accounts();
         let startup = crate::accounts_panel::Startup {
@@ -4310,5 +4326,10 @@ mod tests {
         h.backend.restart_daemon();
         h.frame(vec![]);
         assert!(h.view.session_detail(id).is_none());
+    }
+
+    /// The Accounts screen, the quota switches and the per-session account.
+    mod accounts_screen_tests {
+        include!("accounts_screen_tests.rs");
     }
 }

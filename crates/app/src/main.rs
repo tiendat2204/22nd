@@ -1,4 +1,5 @@
 mod accounts_panel;
+mod accounts_screen;
 mod accounts_view;
 mod band;
 mod bundle_paths;
@@ -15,7 +16,9 @@ mod fake_backend;
 mod jobs;
 mod layout;
 mod panes;
+mod quota;
 mod selection;
+mod session_accounts;
 mod shortcuts;
 mod sidebar;
 mod status_line;
@@ -66,11 +69,17 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
     if let Some(home) = wiring::accounts(paths) {
-        view.set_accounts(accounts_panel::AccountsPanel::start(
+        let probe = accounts_panel::login_path_probe();
+        let mut panel = accounts_panel::AccountsPanel::start(ctx, Arc::clone(&home), probe.clone());
+        // One quota thread for the whole run; it repaints the UI only when a report lands.
+        panel.set_usage(quota::start_service(
             ctx,
+            paths.root.clone(),
             home,
-            accounts_panel::login_path_probe(),
+            panel.source().clone(),
+            probe,
         ));
+        view.set_accounts(panel);
     }
     view
 }

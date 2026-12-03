@@ -520,3 +520,27 @@ fn live_fetcher_end_to_end_leaks_nothing() {
     svc.shutdown();
     assert_tree_clean(&root);
 }
+
+/// A removed account that comes back (maybe as another login) shows no stale quota.
+#[test]
+fn dropped_target_forgets_cached_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Codex, "work");
+    let f = Arc::new(Counting::default());
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    wait_until("first report", Duration::from_secs(5), || {
+        svc.entry(&a).is_some_and(|e| e.latest.is_some())
+    });
+    svc.set_targets(vec![]);
+    svc.set_targets(vec![a.clone()]);
+    let e = svc.entry(&a).expect("target is active again");
+    assert!(
+        e.latest.is_none() && e.last_ok.is_none(),
+        "stale quota kept"
+    );
+}

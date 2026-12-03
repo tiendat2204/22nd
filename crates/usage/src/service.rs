@@ -253,6 +253,14 @@ impl UsageService {
     /// schedule and backoff, so dropping and re-adding an account cannot bypass a 429.
     pub fn set_targets(&self, targets: Vec<UsageTarget>) {
         let mut st = self.shared.lock();
+        // A dropped account may come back as a different login under the same id: its
+        // cached reports go, its schedule and backoff stay.
+        for (t, slot) in st.slots.iter_mut() {
+            if !targets.contains(t) {
+                slot.latest = None;
+                slot.last_ok = None;
+            }
+        }
         for t in &targets {
             st.slots.entry(t.clone()).or_default();
         }
@@ -417,8 +425,11 @@ fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
         st = shared.lock();
         st.in_flight = None;
 
+        if !st.targets.contains(&target) {
+            continue; // target dropped while fetching: its result may belong to an old login
+        }
         let Some(slot) = st.slots.get_mut(&target) else {
-            continue; // target dropped while fetching
+            continue;
         };
         if report.status == UsageStatus::Disabled {
             // Stopped by a switch: not a result, not a failure. Due again once allowed

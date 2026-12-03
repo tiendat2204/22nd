@@ -20,6 +20,8 @@ pub enum Command {
     NewWorktree,
     /// Show or hide the changed files and diff of the selected worktree.
     ToggleChanges,
+    /// Open the Accounts screen (macOS settings shortcut).
+    OpenAccounts,
 }
 
 /// The app command bound to `key` with modifiers `m`, if any.
@@ -61,6 +63,7 @@ pub fn command_for(key: Key, m: Modifiers) -> Option<Command> {
         (Key::O, false) => Command::AddRepo,
         (Key::N, false) => Command::NewWorktree,
         (Key::C, true) => Command::ToggleChanges,
+        (Key::Comma, false) => Command::OpenAccounts,
         (k, false) => Command::SelectTab(digit(k)?),
         _ => return None,
     };
@@ -161,6 +164,13 @@ mod tests {
             Some(Command::ToggleChanges)
         );
         assert_eq!(command_for(Key::C, cmd()), None);
+    }
+
+    #[test]
+    fn cmd_comma_opens_accounts() {
+        assert_eq!(command_for(Key::Comma, cmd()), Some(Command::OpenAccounts));
+        assert_eq!(command_for(Key::Comma, cmd_shift()), None);
+        assert_eq!(command_for(Key::Comma, Modifiers::NONE), None);
     }
 
     #[test]
