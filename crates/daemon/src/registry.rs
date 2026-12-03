@@ -202,6 +202,9 @@ pub struct Registry {
     /// Test hook: runs before every search chunk.
     #[cfg(test)]
     search_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test hook: runs as a scan begins, before it looks the session up.
+    #[cfg(test)]
+    search_begin_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn basename(program: &str) -> String {
@@ -229,6 +232,8 @@ impl Registry {
             searches: Mutex::default(),
             #[cfg(test)]
             search_hook: Mutex::new(None),
+            #[cfg(test)]
+            search_begin_hook: Mutex::new(None),
         })
     }
 
@@ -572,7 +577,16 @@ impl Registry {
                 .get(&id)
                 .is_some_and(|s| s.gen == gen)
         };
-        let entry = self.get(id)?;
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.search_begin_hook).clone() {
+            hook();
+        }
+        let Some(entry) = self.get(id) else {
+            // A takeover may have taken (frozen) the session before this scan began: say so,
+            // or a rollback would leave the client waiting for an answer.
+            let interrupted = lock(&self.inner).draining && current();
+            return interrupted.then_some(SearchOutcome::Interrupted);
+        };
         let stop = || {
             #[cfg(test)]
             if let Some(hook) = lock(&self.search_hook).clone() {
@@ -587,10 +601,10 @@ impl Registry {
             Some((matches, history)) if current() && self.contains(id) => Some(
                 SearchOutcome::Found(matches, history.min(u32::MAX as usize) as u32),
             ),
-            Some(_) => None,
-            // A takeover takes the session out of the registry, so check it first.
-            None if lock(&self.inner).draining && current() => Some(SearchOutcome::Interrupted),
-            None => None,
+            // A takeover takes the session out of the registry (also right after the last
+            // chunk), so check it first.
+            _ if lock(&self.inner).draining && current() => Some(SearchOutcome::Interrupted),
+            _ => None,
         }
     }
 
@@ -888,13 +902,14 @@ mod tests {
     fn a_takeover_interrupts_a_running_search() {
         let reg = Registry::new(1, null_probe_factory());
         let id = session_with_history(&reg, 3000);
-        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(20))));
+        // Chunks are bounded by cells (about 800 rows here): make each one slow.
+        *lock(&reg.search_hook) = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(60))));
         let (tx, rx) = mpsc::channel();
         reg.search_then(id, "foo".into(), Default::default(), move |o| {
             let _ = tx.send(o);
         })
         .unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(80));
         let t = Instant::now();
         let frozen = reg.freeze_all();
         assert!(
@@ -902,6 +917,29 @@ mod tests {
             "freeze waited {:?} for the scan",
             t.elapsed()
         );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SearchOutcome::Interrupted
+        );
+        for (_, f) in frozen {
+            drop(Session::adopt(f));
+        }
+    }
+
+    /// Final review S7: a search whose session a takeover froze before its worker started is
+    /// answered `Interrupted` (a rollback would otherwise leave the client waiting forever).
+    #[test]
+    fn a_search_frozen_before_it_started_is_interrupted() {
+        let reg = Registry::new(1, null_probe_factory());
+        let id = session_with_history(&reg, 10);
+        *lock(&reg.search_begin_hook) =
+            Some(Arc::new(|| std::thread::sleep(Duration::from_millis(200))));
+        let (tx, rx) = mpsc::channel();
+        reg.search_then(id, "foo".into(), Default::default(), move |o| {
+            let _ = tx.send(o);
+        })
+        .unwrap();
+        let frozen = reg.freeze_all();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             SearchOutcome::Interrupted

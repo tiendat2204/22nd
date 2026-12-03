@@ -37,8 +37,9 @@ pub struct Match {
 
 /// At most this many matches are returned: the ones nearest the live screen.
 pub(crate) const MAX_MATCHES: usize = 1000;
-/// Rows copied per lock acquisition (a chunk grows to keep a logical line whole).
-const CHUNK_ROWS: usize = 256;
+/// Cells copied per lock acquisition, about (a chunk grows to keep a logical line whole, up
+/// to twice this; a longer line is cut, see [`copy_chunk`]).
+const CHUNK_CELLS: usize = 64 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -75,9 +76,23 @@ fn fold(c: char, case_sensitive: bool) -> char {
     }
 }
 
-/// Copy the rows `[start, end]` (start moved up to a logical line start) as logical lines.
-/// Returns them top to bottom plus the next `end` to scan (`None` at the top of history).
-fn copy_chunk<T>(term: &Term<T>, end: i32, rows: usize) -> (Vec<Vec<Raw>>, Option<i32>) {
+/// One chunk copied out of the grid.
+struct Chunk {
+    /// Logical lines, top to bottom. The first may start mid-line (see `cut`); the last ends
+    /// at the chunk's `end` row even when that row wraps on.
+    lines: Vec<Vec<Raw>>,
+    /// The next `end` to scan (`None` at the top of history).
+    next: Option<i32>,
+    /// The first row, when the logical line above continues into it (a line longer than the
+    /// chunk is cut there). The next chunk then ends `overlap` rows below it, and keeps only
+    /// matches that start above it: those starting at or below it are this chunk's.
+    cut: Option<i32>,
+}
+
+/// Copy the rows `[start, end]` (start moved up to a logical line start, unless that takes
+/// more than `2 * rows` rows: then the line is cut, and the next chunk overlaps this one by
+/// `overlap` rows so a match across the cut is still seen whole).
+fn copy_chunk<T>(term: &Term<T>, end: i32, rows: usize, overlap: usize) -> Chunk {
     let grid = term.grid();
     let cols = grid.columns();
     let first = -(grid.history_size() as i32);
@@ -88,12 +103,14 @@ fn copy_chunk<T>(term: &Term<T>, end: i32, rows: usize) -> (Vec<Vec<Raw>>, Optio
             .flags
             .contains(Flags::WRAPLINE)
     };
-    let mut start = (end - rows as i32 + 1).max(first);
+    let rows = rows.min(1 << 24) as i32;
+    let mut start = (end - rows + 1).max(first);
     // A row below the previous chunk's start never continues upward into it, but this chunk's
-    // first row may continue from the row above: pull that logical line in whole.
-    while start > first && wraps(start - 1) {
+    // first row may continue from the row above: pull that logical line in whole, if short.
+    while start > first && wraps(start - 1) && end - start + 1 < 2 * rows {
         start -= 1;
     }
+    let cut = (start > first && wraps(start - 1)).then_some(start);
 
     let mut lines = Vec::new();
     let mut cur: Vec<Raw> = Vec::new();
@@ -130,15 +147,24 @@ fn copy_chunk<T>(term: &Term<T>, end: i32, rows: usize) -> (Vec<Vec<Raw>>, Optio
                 });
             }
         }
-        if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) && line < end {
+        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        if wrapped && line < end {
             continue;
         }
-        while cur.last().is_some_and(|r| r.c == ' ') {
-            cur.pop();
+        // Trailing blanks end a line; a line that goes on below `end` keeps them.
+        if !wrapped {
+            while cur.last().is_some_and(|r| r.c == ' ') {
+                cur.pop();
+            }
         }
         lines.push(std::mem::take(&mut cur));
     }
-    (lines, (start > first).then_some(start - 1))
+    let next = match cut {
+        // The caller keeps `rows > overlap + 1`, so the scan still moves up.
+        Some(start) => Some(start - 1 + overlap as i32),
+        None => (start > first).then_some(start - 1),
+    };
+    Chunk { lines, next, cut }
 }
 
 /// NFD-decompose each cell (base plus marks, canonically ordered) and fold case.
@@ -177,15 +203,21 @@ fn match_line(hay: &[Ch], needle: &[char], out: &mut Vec<Match>) {
     let mut i = 0;
     while i + needle.len() <= hay.len() {
         let h = &hay[i];
-        // A match must start at a base character, not on a combining mark.
+        let e = &hay[i + needle.len() - 1];
+        // A match must start at a base character, not on a combining mark, and end where its
+        // last cell's marks end: "e" does not match the "e" of "é", as "é" does not match "e".
+        let whole = || {
+            hay.get(i + needle.len())
+                .is_none_or(|n| !(n.mark && n.line == e.line && n.col == e.col))
+        };
         if h.c == needle[0]
             && !h.mark
             && hay[i..i + needle.len()]
                 .iter()
                 .zip(needle)
                 .all(|(a, &b)| a.c == b)
+            && whole()
         {
-            let e = &hay[i + needle.len() - 1];
             out.push(Match {
                 line: h.line,
                 col_start: h.col,
@@ -202,7 +234,7 @@ fn match_line(hay: &[Ch], needle: &[char], out: &mut Vec<Match>) {
 /// Search the whole grid; matches are returned top to bottom, capped at `MAX_MATCHES` keeping
 /// those nearest the live screen.
 pub(crate) fn search_term<T>(term: &Mutex<Term<T>>, query: &str, opts: SearchOpts) -> Vec<Match> {
-    search_chunked(term, query, opts, CHUNK_ROWS, &|| false)
+    search_chunked(term, query, opts, CHUNK_CELLS, &|| false)
         .map(|(m, _)| m)
         .unwrap_or_default()
 }
@@ -217,15 +249,27 @@ pub(crate) fn search_term_until<T>(
     opts: SearchOpts,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(Vec<Match>, usize)> {
-    search_chunked(term, query, opts, CHUNK_ROWS, cancelled)
+    search_chunked(term, query, opts, CHUNK_CELLS, cancelled)
 }
 
 fn search_chunked<T>(
     term: &Mutex<Term<T>>,
     query: &str,
     opts: SearchOpts,
-    chunk_rows: usize,
+    chunk_cells: usize,
     cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<Match>, usize)> {
+    search_chunked_probe(term, query, opts, chunk_cells, cancelled, &|_| {})
+}
+
+/// [`search_chunked`] that reports each chunk's copied cell count to `copied` (tests).
+fn search_chunked_probe<T>(
+    term: &Mutex<Term<T>>,
+    query: &str,
+    opts: SearchOpts,
+    chunk_cells: usize,
+    cancelled: &dyn Fn() -> bool,
+    copied: &dyn Fn(usize),
 ) -> Option<(Vec<Match>, usize)> {
     let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
     if needle.is_empty() {
@@ -235,6 +279,8 @@ fn search_chunked<T>(
     let mut chunks: Vec<Vec<Match>> = Vec::new();
     let mut total = 0;
     let mut end = Some(i32::MAX);
+    // Where the previous chunk cut a long line (matches from there down were its own).
+    let mut cut: Option<i32> = None;
     // History when the first chunk was copied; `prev` is the history `end` is relative to.
     let mut base: Option<usize> = None;
     let mut prev = 0usize;
@@ -242,25 +288,34 @@ fn search_chunked<T>(
         if cancelled() {
             return None;
         }
-        let (lines, next, history) = {
+        let (chunk, history, keep_above) = {
             let guard = lock(term);
-            let history = guard.grid().history_size();
+            let grid = guard.grid();
+            let history = grid.history_size();
+            let cols = grid.columns().max(1);
+            // Rows a match can span (a wide char takes two cells, plus a spacer per row), and
+            // a margin so a kept match never ends on a cut chunk's last row.
+            let overlap = (2 * needle.len()).div_ceil(cols) + 2;
+            let rows = (chunk_cells / cols).max(overlap + 2);
             // Rows pushed into history since the last chunk moved `end` up by as much.
-            let e = if e == i32::MAX {
-                e
-            } else {
-                e + prev as i32 - history as i32
-            };
-            let (lines, next) = copy_chunk(&guard, e, chunk_rows.max(1));
-            (lines, next, history)
+            let shift = |r: i32| r + prev as i32 - history as i32;
+            let e = if e == i32::MAX { e } else { shift(e) };
+            let keep_above = cut.map(shift);
+            let chunk = copy_chunk(&guard, e, rows, overlap);
+            (chunk, history, keep_above)
         };
+        copied(chunk.lines.iter().map(Vec::len).sum());
         prev = history;
         let first_history = *base.get_or_insert(history);
-        end = next;
+        end = chunk.next;
+        cut = chunk.cut;
         let delta = history as i32 - first_history as i32;
         let mut found = Vec::new();
-        for raw in &lines {
+        for raw in &chunk.lines {
             match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
+        }
+        if let Some(k) = keep_above {
+            found.retain(|m| m.line < k);
         }
         for m in &mut found {
             m.line += delta;
@@ -449,13 +504,13 @@ mod tests {
     fn wrapped_match_on_chunk_boundary_is_found() {
         let text = "abcdefghijKLMNOPQRST\r\n".repeat(30);
         let t = feed(&text, 10, 8);
-        let all = search_chunked(&t, "ijKLMN", o(true), 10_000, &|| false)
+        let all = search_chunked(&t, "ijKLMN", o(true), 100_000, &|| false)
             .unwrap()
             .0;
         assert_eq!(all.len(), 30);
         for rows in 1..=9 {
             assert_eq!(
-                search_chunked(&t, "ijKLMN", o(true), rows, &|| false)
+                search_chunked(&t, "ijKLMN", o(true), rows * 10, &|| false)
                     .unwrap()
                     .0,
                 all,
@@ -469,7 +524,7 @@ mod tests {
         let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
         let t = feed(&text, 40, 10);
         let checks = std::cell::Cell::new(0);
-        let r = search_chunked(&t, "foo", o(true), 10, &|| {
+        let r = search_chunked(&t, "foo", o(true), 10 * 40, &|| {
             checks.set(checks.get() + 1);
             checks.get() > 3
         });
@@ -513,6 +568,67 @@ mod tests {
         // Case-insensitive across forms.
         let t = feed("VI\u{1ec6}T", 20, 2);
         assert_eq!(search_term(&t, "vie\u{323}\u{302}t", o(false)).len(), 1);
+    }
+
+    /// Final review S10: accents count both ways: "e" does not match "é" (NFC or NFD) any
+    /// more than "é" matches "e"; an accented needle still matches either form.
+    #[test]
+    fn accent_matching_is_symmetric() {
+        for grid in ["caf\u{e9} x", "cafe\u{301} x"] {
+            let t = feed(grid, 20, 2);
+            assert!(search_term(&t, "cafe", o(true)).is_empty(), "{grid:?}");
+            assert!(search_term(&t, "cafe ", o(true)).is_empty(), "{grid:?}");
+            assert_eq!(search_term(&t, "caf\u{e9}", o(true)).len(), 1, "{grid:?}");
+            assert_eq!(search_term(&t, "cafe\u{301}", o(true)).len(), 1, "{grid:?}");
+            assert_eq!(search_term(&t, "caf", o(true)).len(), 1, "{grid:?}");
+        }
+        let t = feed("cafe x", 20, 2);
+        assert!(search_term(&t, "caf\u{e9}", o(true)).is_empty());
+        // A partial accent stack is not a match either.
+        let t = feed("a\u{323}\u{302}", 10, 2);
+        assert!(search_term(&t, "a\u{323}", o(true)).is_empty());
+    }
+
+    /// Final review S9: one logical line wrapped over the whole history is copied in bounded
+    /// chunks (not all under one lock), and still every match is found exactly once, also
+    /// across the places where the line was cut.
+    #[test]
+    fn a_huge_wrapped_line_is_copied_in_bounded_chunks() {
+        let cols = 10;
+        let body: String = (0..2000).map(|i| format!("ab{:03}", i % 1000)).collect();
+        let t = feed(&format!("{body}\r\nDONE"), cols, 8);
+        let rows = lock(&t).grid().history_size() + 8;
+        assert!(rows > 900, "the line fills the history: {rows}");
+        let all = search_chunked(&t, "b99", o(true), usize::MAX / 2, &|| false)
+            .unwrap()
+            .0;
+        assert_eq!(all.len(), 2 * 10, "{all:?}");
+        for budget in [cols, 3 * cols, 7 * cols + 3, 64 * cols] {
+            let copied = std::cell::Cell::new(0usize);
+            let got = search_chunked_probe(&t, "b99", o(true), budget, &|| false, &|n| {
+                copied.set(copied.get().max(n));
+            })
+            .unwrap()
+            .0;
+            assert_eq!(got, all, "budget={budget}");
+            assert!(
+                copied.get() <= 2 * budget.max(8 * cols) + 2 * cols,
+                "budget={budget}: a chunk copied {} cells",
+                copied.get()
+            );
+        }
+        // Long needles across cuts too.
+        let needle: String = (100..110).map(|i| format!("ab{i:03}")).collect();
+        let all = search_chunked(&t, &needle, o(true), usize::MAX / 2, &|| false)
+            .unwrap()
+            .0;
+        assert_eq!(all.len(), 2);
+        for budget in [cols, 5 * cols] {
+            let got = search_chunked(&t, &needle, o(true), budget, &|| false)
+                .unwrap()
+                .0;
+            assert_eq!(got, all, "budget={budget}");
+        }
     }
 
     #[test]
