@@ -187,6 +187,14 @@ fn launch(paths: &Paths, daemon_exe: &Path, args: &[&str]) -> anyhow::Result<Arc
     Ok(exited)
 }
 
+/// What [`Shared::send_session`] does besides sending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionCommand {
+    Other,
+    Attach,
+    Kill,
+}
+
 /// Write `msg` on the current connection; on failure drop it so the reader reconnects.
 fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Result<()> {
     let Some(stream) = writer.as_mut() else {
@@ -218,6 +226,10 @@ struct Shared {
     closed: AtomicBool,
     /// Set by `connect_upgrading` when it kept a daemon of another build.
     upgrade_warning: Mutex<Option<String>>,
+    /// Test hook: runs in `send_session` after a Kill was written, before the caches are
+    /// updated (under the writer lock).
+    #[cfg(test)]
+    after_kill_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -241,15 +253,18 @@ impl Shared {
     /// Send a command for session `id`, checked under the writer lock, so the check and the
     /// send concern the same connection: `id` must be a session the connected daemon told us
     /// about, and with `epoch` set, that daemon must be of this epoch (ids name other
-    /// sessions in another one). `attach` also starts mirroring `id` (`Ok` without sending
-    /// when it already is).
+    /// sessions in another one). [`SessionCommand::Attach`] also starts mirroring `id` (`Ok` without
+    /// sending when it already is); [`SessionCommand::Kill`] forgets it once sent, still under the
+    /// lock, so a reconnect into another epoch cannot publish a session with the same id in
+    /// between and lose it.
     fn send_session(
         &self,
         id: SessionId,
         epoch: Option<u64>,
-        attach: bool,
+        command: SessionCommand,
         msg: &ClientMsg,
     ) -> anyhow::Result<()> {
+        let attach = command == SessionCommand::Attach;
         let mut writer = lock(&self.writer);
         if writer.is_none() {
             // An unscoped attach while reconnecting is remembered: the reconnect re-attaches
@@ -275,7 +290,16 @@ impl Shared {
             }
             mirrors.insert(id, None);
         }
-        write_locked(&mut writer, msg)
+        write_locked(&mut writer, msg)?;
+        if command == SessionCommand::Kill {
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.after_kill_write).as_ref() {
+                hook();
+            }
+            lock(&self.infos).remove(&id);
+            lock(&self.mirrors).remove(&id);
+        }
+        Ok(())
     }
 
     fn request(&self, make: impl FnOnce(u32) -> ClientMsg) -> anyhow::Result<DaemonMsg> {
@@ -480,6 +504,8 @@ impl DaemonClient {
             }),
             closed: AtomicBool::new(false),
             upgrade_warning: Mutex::new(None),
+            #[cfg(test)]
+            after_kill_write: Mutex::new(None),
         });
         let reader = shared.resync(stream, welcome)?;
         std::thread::Builder::new()
@@ -672,8 +698,12 @@ pub struct EpochScoped<'a> {
 impl EpochScoped<'_> {
     /// Start mirroring the session's screen; idempotent.
     pub fn attach(&self, id: SessionId) -> anyhow::Result<()> {
-        self.shared
-            .send_session(id, self.epoch, true, &ClientMsg::Attach { session: id })
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Attach,
+            &ClientMsg::Attach { session: id },
+        )
     }
 
     pub fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
@@ -681,7 +711,8 @@ impl EpochScoped<'_> {
             session: id,
             bytes: bytes.to_vec(),
         };
-        self.shared.send_session(id, self.epoch, false, &msg)
+        self.shared
+            .send_session(id, self.epoch, SessionCommand::Other, &msg)
     }
 
     pub fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
@@ -689,7 +720,7 @@ impl EpochScoped<'_> {
         self.shared.send_session(
             id,
             self.epoch,
-            false,
+            SessionCommand::Other,
             &ClientMsg::Resize { session: id, size },
         )?;
         if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
@@ -702,17 +733,19 @@ impl EpochScoped<'_> {
         self.shared.send_session(
             id,
             self.epoch,
-            false,
+            SessionCommand::Other,
             &ClientMsg::Scroll { session: id, lines },
         )
     }
 
     /// Kill the session's process tree and forget the session.
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        self.shared
-            .send_session(id, self.epoch, false, &ClientMsg::Kill { session: id })?;
-        lock(&self.shared.infos).remove(&id);
-        lock(&self.shared.mirrors).remove(&id);
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Kill,
+            &ClientMsg::Kill { session: id },
+        )?;
         self.shared.wake();
         Ok(())
     }
@@ -804,5 +837,103 @@ impl Backend for DaemonClient {
 
     fn set_wakeup(&self, f: Wakeup) {
         *lock(&self.shared.wakeup) = Some(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: SessionId, tag: &str) -> SessionInfo {
+        SessionInfo {
+            id,
+            tag: tag.into(),
+            title: None,
+            size: Size { cols: 80, rows: 24 },
+            exit: None,
+            status: Default::default(),
+        }
+    }
+
+    /// A connected client state with `writer` as its connection, in `epoch`.
+    fn shared(writer: UnixStream, epoch: u64) -> Arc<Shared> {
+        Arc::new(Shared {
+            paths: Paths {
+                root: PathBuf::from("/nonexistent"),
+            },
+            daemon_exe: None,
+            writer: Mutex::new(Some(writer)),
+            state: Mutex::new(ConnectionState::Connected),
+            mirrors: Mutex::new(HashMap::new()),
+            infos: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_req: AtomicU32::new(1),
+            wakeup: Mutex::new(None),
+            welcome: Mutex::new(Welcome {
+                build: String::new(),
+                pid: 1,
+                epoch,
+            }),
+            closed: AtomicBool::new(false),
+            upgrade_warning: Mutex::new(None),
+            after_kill_write: Mutex::new(None),
+        })
+    }
+
+    /// Fix C4: a reconnect into another epoch that lands while a kill is in flight must not
+    /// lose the new daemon's session that happens to have the same id.
+    #[test]
+    fn kill_racing_a_reconnect_keeps_the_new_epochs_session() {
+        let (old_conn, _old_daemon) = UnixStream::pair().unwrap();
+        let (new_conn, _new_daemon) = UnixStream::pair().unwrap();
+        let shared = shared(old_conn, 1);
+        lock(&shared.infos).insert(7, info(7, "old"));
+        lock(&shared.mirrors).insert(7, None);
+
+        // The reconnect, as `reconnect` + `resync` publish it: take the connection, switch
+        // the epoch and the session list, then publish the new connection.
+        let new_conn = Mutex::new(Some(new_conn));
+        let reconnected = Arc::new(AtomicBool::new(false));
+        let handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        *lock(&shared.after_kill_write) = Some(Box::new({
+            let shared = Arc::downgrade(&shared);
+            let reconnected = Arc::clone(&reconnected);
+            let handle = Arc::clone(&handle);
+            move || {
+                let shared = shared.upgrade().unwrap();
+                let conn = lock(&new_conn).take().unwrap();
+                let done = Arc::clone(&reconnected);
+                *lock(&handle) = Some(std::thread::spawn(move || {
+                    let mut writer = lock(&shared.writer);
+                    writer.take();
+                    lock(&shared.welcome).epoch = 2;
+                    lock(&shared.mirrors).clear();
+                    *lock(&shared.infos) = [(7, info(7, "new"))].into_iter().collect();
+                    *writer = Some(conn);
+                    done.store(true, Ordering::SeqCst);
+                }));
+                // Give it every chance to land in the middle of the kill.
+                let start = Instant::now();
+                while !reconnected.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_millis(300)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }));
+
+        EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        }
+        .kill(7)
+        .unwrap();
+        let t = lock(&handle).take().unwrap();
+        t.join().unwrap();
+        assert_eq!(
+            lock(&shared.infos).get(&7).map(|i| i.tag.clone()),
+            Some("new".to_owned()),
+            "the old epoch's kill removed the new epoch's session"
+        );
     }
 }
