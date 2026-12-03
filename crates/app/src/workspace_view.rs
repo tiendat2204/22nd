@@ -337,6 +337,8 @@ pub struct WorkspaceView {
     scoped: Arc<dyn Backend>,
     /// Epoch the layout's session ids belong to.
     epoch: Option<u64>,
+    /// The saved layout has been matched to the live sessions under a known epoch.
+    bound: bool,
     /// The epoch is unknown right now: no session id may be used (it could name a session
     /// of a new daemon), so terminals, commands and spawns wait.
     epoch_pending: bool,
@@ -370,9 +372,9 @@ impl WorkspaceView {
         ws: Arc<dyn Workspace>,
         layout_path: PathBuf,
     ) -> Self {
-        let mut layout = layout::load(&layout_path);
+        // Matched to `sessions` only once the epoch is known (`bind_layout`).
+        let layout = layout::load(&layout_path);
         let sessions = backend.sessions().unwrap_or_default();
-        layout::reconcile(&mut layout, &sessions);
         let shell = std::env::var("SHELL")
             .ok()
             .and_then(|s| s.rsplit('/').next().map(str::to_owned))
@@ -406,6 +408,7 @@ impl WorkspaceView {
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
             epoch: None,
+            bound: false,
             epoch_pending: false,
             session_jobs: Jobs::new(ctx.clone()),
             sessions_poll: None,
@@ -430,6 +433,27 @@ impl WorkspaceView {
         self.epoch_fn = f;
         let e = (self.epoch_fn)();
         self.set_epoch(e);
+        if let Some(e) = e {
+            self.bind_layout(e);
+        }
+    }
+
+    /// Match the saved layout to the live sessions, now that the daemon's epoch is `e`. Saved
+    /// ids are trusted only when the layout was saved under the same epoch: a different (or
+    /// unrecorded) epoch means another daemon lineage, whose equal ids name other sessions,
+    /// so the saved panes are dropped and the tabs rebuilt from the live sessions' tags.
+    fn bind_layout(&mut self, e: u64) {
+        let before = self.layout.clone();
+        if self.layout.epoch != Some(e) {
+            layout::reconcile(&mut self.layout, &[]);
+        }
+        self.layout.epoch = Some(e);
+        let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
+        layout::reconcile(&mut self.layout, &sessions);
+        self.bound = true;
+        if self.layout != before {
+            self.mark_changed();
+        }
     }
 
     /// The view now believes in epoch `e`: session commands are scoped to it.
@@ -462,6 +486,10 @@ impl WorkspaceView {
                 if self.epoch != Some(e) {
                     self.set_epoch(Some(e));
                 }
+                if !self.bound {
+                    self.bind_layout(e);
+                    return;
+                }
                 self.epoch_pending = false;
                 if changed {
                     self.on_new_epoch();
@@ -486,6 +514,7 @@ impl WorkspaceView {
         self.closing.clear();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
+        self.layout.epoch = self.epoch;
         self.mark_changed();
         self.infos_at = None;
         self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
@@ -2497,10 +2526,21 @@ mod tests {
             accounts: Option<Arc<AccountsHome>>,
             startup: crate::accounts_panel::Startup,
         ) -> Harness {
+            Harness::seeded(ws, accounts, startup, |_, _| {})
+        }
+
+        /// `seed` gets the layout path and the backend (epoch 1) before the view starts.
+        fn seeded(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+            seed: impl FnOnce(&Path, &FakeBackend),
+        ) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
             backend.set_epoch(Some(1));
+            seed(&dir.path().join("layout.json"), &backend);
             let epoch_of = Arc::clone(&backend);
             let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
@@ -2795,6 +2835,76 @@ mod tests {
         assert_eq!(preview.unwrap().branch, None);
         assert_eq!(note, Some(dialogs::CHANGED_NOTE));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    /// A saved layout (epoch `saved`) whose tab in `/r/app-x` shows session 1, and a daemon
+    /// (epoch 1) whose session 1 is a shell in `/r/app`.
+    fn restart_with_saved_epoch(saved: Option<u64>) -> Harness {
+        Harness::seeded(
+            memory_ws(),
+            None,
+            crate::accounts_panel::Startup::default(),
+            move |path, backend| {
+                let mut layout = LayoutFile {
+                    epoch: saved,
+                    selected: Some("/r/app-x".into()),
+                    ..LayoutFile::default()
+                };
+                let pane = layout.alloc_pane();
+                layout.worktrees.insert(
+                    "/r/app-x".into(),
+                    crate::layout::WorktreeTabs {
+                        active: 0,
+                        tabs: vec![Tab::new(pane, 1)],
+                    },
+                );
+                layout::save(path, &layout).unwrap();
+                *lock(&backend.next) = 1;
+                backend.add_session(SessionInfo {
+                    id: 1,
+                    tag: "/r/app".into(),
+                    title: None,
+                    size: SPAWN_SIZE,
+                    exit: None,
+                    status: Default::default(),
+                });
+            },
+        )
+    }
+
+    fn panes_of(h: &Harness, wt: &str) -> Vec<SessionId> {
+        h.view
+            .layout
+            .worktrees
+            .get(Path::new(wt))
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn saved_ids_of_another_epoch_are_not_bound() {
+        for saved in [Some(7), None] {
+            let h = restart_with_saved_epoch(saved);
+            assert!(
+                !panes_of(&h, "/r/app-x").contains(&1),
+                "saved epoch {saved:?}: another daemon's session 1 shown as ours"
+            );
+            // Rebuilt from the live session's tag instead.
+            assert_eq!(panes_of(&h, "/r/app"), vec![1]);
+            assert_eq!(h.view.layout.epoch, Some(1));
+        }
+    }
+
+    #[test]
+    fn saved_ids_of_the_same_epoch_are_bound() {
+        let h = restart_with_saved_epoch(Some(1));
+        assert_eq!(panes_of(&h, "/r/app-x"), vec![1]);
+        assert!(panes_of(&h, "/r/app").is_empty());
     }
 
     #[test]
