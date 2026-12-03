@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use twenty2nd_client::workspace::{
-    BranchSource, DeletePreview, Repo, RepoKind, Workspace, WorkspaceError, Worktree,
+    BranchSource, DeletePreview, DiffStat, Repo, RepoKind, Workspace, WorkspaceError, Worktree,
     WorktreeStatus,
 };
 
 use crate::registry::Registry;
-use crate::{status, worktree};
+use crate::{diffstat, status, worktree};
 
 pub struct GitWorkspace {
     registry: Mutex<Registry>,
@@ -89,6 +89,13 @@ impl Workspace for GitWorkspace {
             return Err(WorkspaceError::FolderRepo(wt.to_owned()));
         }
         status::status(wt)
+    }
+
+    fn diffstat(&self, wt: &Path) -> Result<DiffStat, WorkspaceError> {
+        if self.kind_containing(wt).is_some() {
+            return Ok(DiffStat::default());
+        }
+        diffstat::diffstat(wt)
     }
 
     fn branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
