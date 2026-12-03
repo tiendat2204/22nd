@@ -919,6 +919,7 @@ mod tests {
     use twenty2nd_git::diff::{Hunk, Line};
 
     fn git(d: &Path, args: &[&str]) {
+        crate::test_env::isolate_git();
         let st = Command::new("git")
             .current_dir(d)
             .envs([
@@ -945,6 +946,7 @@ mod tests {
 
     /// A temp repo with one commit: `mod.txt`, `del.txt`.
     fn repo() -> tempfile::TempDir {
+        crate::test_env::isolate_git();
         let d = tempfile::Builder::new()
             .prefix("22nd-diffview-")
             .tempdir()
@@ -966,6 +968,7 @@ mod tests {
 
     impl Harness {
         fn with(wt: &Path, source: Arc<dyn DiffSource>) -> Harness {
+            crate::test_env::isolate_git();
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
             crate::theme::install_style(&ctx);

@@ -264,6 +264,10 @@ impl Backend for InProcessBackend {
         Ok(())
     }
 
+    fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
+        Some(self.get(id)?.session.scrolled_rows() as u32)
+    }
+
     fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
         let e = self.get(id)?;
         // Answered at once, on the caller's thread (no daemon to ask).

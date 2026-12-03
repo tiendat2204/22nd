@@ -62,6 +62,12 @@ pub trait Backend: Send + Sync {
     fn search_poll(&self, _id: SessionId, _ticket: u64) -> SearchPoll {
         SearchPoll::Lost
     }
+    /// Rows ever scrolled into history (mod 2^32), the base a [`SearchResult::history`] is
+    /// sampled from, so a caller can tell output from scrolling also once the scrollback is
+    /// full. `None` when the backend's screen updates do not carry it (the daemon's).
+    fn scrolled_rows(&self, _id: SessionId) -> Option<u32> {
+        None
+    }
     /// Scroll so that `line` (a [`Match::line`]) is visible. `true` when the viewport was
     /// asked to move; `false` when it was already visible or the backend cannot scroll to it.
     fn scroll_to(&self, _id: SessionId, _line: i32) -> bool {

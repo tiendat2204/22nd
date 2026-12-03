@@ -95,6 +95,10 @@ pub struct FindBar {
     /// Scrollback position last frame, and frames to go before a move of it counts as output
     /// rather than the user's own scrolling.
     last_offset: u32,
+    /// The backend's count of rows scrolled into history at the last frame, when it has one.
+    last_scrolled: Option<u32>,
+    /// Hash of the cells shown while scrolled back (the fallback without that count).
+    last_view: Option<u64>,
     recent_input: u8,
     /// Output seen while scrolled back (the viewport stays on its text, so the fingerprint
     /// cannot see it), and the count the current matches were found at.
@@ -134,6 +138,8 @@ impl FindBar {
             last_pass: 0,
             restore_field: false,
             last_offset: 0,
+            last_scrolled: None,
+            last_view: None,
             recent_input: 0,
             output_rev: 0,
             searched_rev: 0,
@@ -342,11 +348,15 @@ impl FindBar {
         self.was_focused = focused;
     }
 
-    /// Output arriving while the view is scrolled back leaves the viewport on its text and
-    /// only grows the scrollback offset (the fingerprint of a scrolled view is `None`). A rise
-    /// of the offset that no input of the user's explains is such output: rebase the hits
-    /// (every live-relative line moves up by the rows added) and search again.
-    fn track_output(&mut self, ui: &Ui, screen: &Screen) {
+    /// Output arriving while the view is scrolled back leaves the viewport on its text (the
+    /// fingerprint of a scrolled view is `None`). With a backend that counts the rows ever
+    /// scrolled into history, a rise of that count is output, also once the scrollback is full
+    /// and the display offset stops growing: rebase the hits (every live-relative line moves up
+    /// by the rows added) and search again, which drops what was evicted. Without the count
+    /// (the daemon mirror), output is a rise of the offset, or a change of the shown cells,
+    /// that no input of the user's explains: search again on it and let the history each
+    /// result carries rebase the selection.
+    fn track_output(&mut self, ui: &Ui, backend: &dyn Backend, id: SessionId, screen: &Screen) {
         let user = ui.input(|i| {
             i.smooth_scroll_delta != egui::Vec2::ZERO
                 || i.pointer.any_down()
@@ -368,16 +378,40 @@ impl FindBar {
         let quiet = self.recent_input == 0;
         self.recent_input = self.recent_input.saturating_sub(1);
         let offset = u32::try_from(screen.display_offset).unwrap_or(u32::MAX);
-        if quiet && !self.visible_only && self.last_offset > 0 && offset > self.last_offset {
-            let rows = offset - self.last_offset;
-            for m in &mut self.matches {
-                m.line -= rows as i32;
-                m.end_line -= rows as i32;
+        let scrolled = backend.scrolled_rows(id);
+        if let Some(now) = scrolled {
+            let rows = self.last_scrolled.map_or(0, |last| now.wrapping_sub(last));
+            if rows > 0 && !self.visible_only {
+                self.rebase(rows);
+                if offset > 0 {
+                    self.output_rev += 1;
+                }
             }
-            self.history += rows;
-            self.output_rev += 1;
+            self.last_scrolled = Some(now);
+        } else if quiet && !self.visible_only {
+            if self.last_offset > 0 && offset > self.last_offset {
+                self.rebase(offset - self.last_offset);
+                self.output_rev += 1;
+            }
+            let view = (offset > 0).then(|| view_hash(screen));
+            if view.is_some() && self.last_view.is_some() && view != self.last_view {
+                self.output_rev += 1;
+            }
+            self.last_view = view;
+        } else {
+            self.last_view = None;
         }
         self.last_offset = offset;
+    }
+
+    /// `rows` more rows went into history: the same texts sit that many lines higher.
+    fn rebase(&mut self, rows: u32) {
+        let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+        for m in &mut self.matches {
+            m.line = m.line.saturating_sub(rows);
+            m.end_line = m.end_line.saturating_sub(rows);
+        }
+        self.history = self.history.wrapping_add(rows as u32);
     }
 
     /// Keys, debounce and search for this frame; runs before the terminal handles input.
@@ -427,7 +461,7 @@ impl FindBar {
         if self.lost_at.is_some_and(f64::is_nan) {
             self.lost_at = Some(now);
         }
-        self.track_output(ui, screen);
+        self.track_output(ui, backend, id, screen);
 
         // Real debounce: every change (typing, output) restarts the quiet period, but a search
         // never waits longer than MAX_WAIT since the first unsearched change.
@@ -638,6 +672,16 @@ fn fingerprint(screen: &Screen, visible_only: bool) -> Option<u64> {
         c.zerowidth.hash(&mut h);
     }
     Some(h.finish())
+}
+
+/// Hash of the cells shown, whatever the offset.
+fn view_hash(screen: &Screen) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in &screen.cells {
+        c.ch.hash(&mut h);
+        c.zerowidth.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A run of highlighted cells on one viewport row.
@@ -917,6 +961,14 @@ mod tests {
 
     fn rig(rows: &[&str], scrollback: Option<Vec<Match>>) -> Rig {
         rig_with(rows, scrollback, false)
+    }
+
+    /// A rig whose view runs over `backend` (a real session) instead of the fake.
+    fn rig_over(backend: Arc<dyn twenty2nd_client::Backend>, id: SessionId) -> Rig {
+        let mut r = rig(GRID, None);
+        r.view = TerminalView::new(backend, id);
+        r.frame(vec![]);
+        r
     }
 
     fn rig_with(rows: &[&str], scrollback: Option<Vec<Match>>, plain: bool) -> Rig {
@@ -1623,5 +1675,114 @@ mod tests {
         shot(&mut r, "find-next.png");
         r.type_query("zzz");
         shot(&mut r, "find-no-results.png");
+    }
+
+    fn row_text(s: &Screen, row: usize) -> String {
+        let cols = usize::from(s.size.cols);
+        s.cells[row * cols..(row + 1) * cols]
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Once the 5000-row scrollback is full the display offset stops growing while old rows
+    /// are evicted; the hits must still follow their text (or go when it is evicted).
+    #[test]
+    fn highlights_stay_on_their_text_at_the_scrollback_cap() {
+        use twenty2nd_client::{Backend as _, InProcessBackend};
+        use twenty2nd_term::CommandSpec;
+        let backend = Arc::new(InProcessBackend::new());
+        let id = backend
+            .spawn(
+                SpawnSpec {
+                    command: CommandSpec {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), "stty -echo; echo ready; exec cat".into()],
+                        cwd: None,
+                        env: Vec::new(),
+                        env_remove: Vec::new(),
+                    },
+                    tag: "/w".into(),
+                },
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let shows = |needle: &str| {
+            backend
+                .screen(id)
+                .is_some_and(|s| (0..24).any(|r| row_text(&s, r).contains(needle)))
+        };
+        wait_until("shell ready", || shows("ready"));
+        let feed = |from: u32, to: u32| {
+            let text: String = (from..to).map(|n| format!("row {n:05}\n")).collect();
+            let base = backend.scrolled_rows(id).unwrap();
+            backend.write(id, text.as_bytes()).unwrap();
+            // The view may be scrolled back: wait on the rows that went into history.
+            wait_until("output echoed", || {
+                backend.scrolled_rows(id).unwrap().wrapping_sub(base) + 24 > to - from
+            });
+        };
+        feed(0, 5400);
+        // Scrolled to the oldest rows kept: pick a row near the top.
+        // then ten rows down, so output first grows the offset and then hits the cap.
+        backend.scroll(id, 100_000).unwrap();
+        backend.scroll(id, -10).unwrap();
+        let top = backend.screen(id).unwrap();
+        assert!(top.display_offset > 4980, "{}", top.display_offset);
+        let target = row_text(&top, 10);
+        assert!(target.starts_with("row "), "{target}");
+
+        let mut r = rig_over(backend.clone(), id);
+        r.cmd_f();
+        r.type_query(&target);
+        assert_eq!(r.counter(), "1/1");
+        let on_text = |r: &Rig| {
+            let bar = r.view.find().unwrap();
+            let s = backend.screen(id).unwrap();
+            spans(&bar.matches, bar.current, s.display_offset, 24, 80)
+                .iter()
+                .map(|sp| {
+                    row_text(&s, usize::from(sp.row))
+                        .chars()
+                        .skip(usize::from(sp.col_start))
+                        .take(usize::from(sp.col_end - sp.col_start))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on_text(&r), std::slice::from_ref(&target));
+
+        // Five rows: the offset grows (the view keeps its text).
+        feed(6000, 6005);
+        r.wait(0.6);
+        assert_eq!(on_text(&r), std::slice::from_ref(&target));
+        // Twenty more: the offset reaches the cap, then ten old rows are evicted while it stays.
+        feed(6005, 6025);
+        r.wait(0.6);
+        let off = backend.screen(id).unwrap().display_offset;
+        assert!(off >= 4999, "{off}");
+        assert_eq!(r.counter(), "1/1", "the match is still there");
+        assert_eq!(
+            on_text(&r),
+            std::slice::from_ref(&target),
+            "highlight on the same text"
+        );
+
+        // Enough more that the match is evicted: it goes, no stray highlight is left.
+        feed(7000, 7040);
+        r.wait(0.6);
+        assert_eq!(r.counter(), "0 results");
+        assert!(on_text(&r).is_empty());
+        backend.kill(id).unwrap();
     }
 }
