@@ -36,14 +36,11 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Args {
     out
 }
 
-/// `22nd-daemon` next to the running app binary (`target/{debug,release}/`).
-/// TODO(M4 B3): inside the .app bundle the daemon path is resolved here.
+/// `22nd-daemon` next to the running app binary: `Contents/MacOS/22nd-daemon` inside
+/// `22nd.app`, `target/{debug,release}/22nd-daemon` in a dev build
+/// ([`bundle_paths::daemon_exe`]).
 pub fn daemon_exe() -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| std::io::Error::other("app binary has no parent directory"))?;
-    Ok(dir.join("22nd-daemon"))
+    crate::bundle_paths::daemon_exe(&std::env::current_exe()?)
 }
 
 /// What the app runs on.
@@ -235,7 +232,7 @@ mod tests {
 
     #[test]
     fn daemon_sits_next_to_the_app() {
-        let exe = std::env::current_exe().unwrap();
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         assert_eq!(
             daemon_exe().unwrap(),
             exe.parent().unwrap().join("22nd-daemon")

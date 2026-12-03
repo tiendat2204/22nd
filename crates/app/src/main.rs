@@ -1,6 +1,7 @@
 mod accounts_panel;
 mod accounts_view;
 mod band;
+mod bundle_paths;
 mod chrome;
 mod controls;
 mod daemon_link;

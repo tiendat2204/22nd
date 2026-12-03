@@ -12,7 +12,7 @@ use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
 };
-use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{AgentKind, AgentState, SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::Size;
 
 use crate::accounts_panel::{self, AccountsPanel};
@@ -46,10 +46,17 @@ const DIFF_MAX_AGE: Duration = Duration::from_secs(5);
 const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
+/// How often the selected worktree's sessions' foreground detail is refreshed.
+const DETAIL_POLL: Duration = Duration::from_secs(1);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
 const EPOCH_RETRY: Duration = Duration::from_millis(250);
+
+/// One `Backend::detail` round for several sessions.
+type Details = Vec<(SessionId, Option<SessionDetail>)>;
+/// In-flight [`Details`], tagged with the epoch and `sessions_gen` it was asked under.
+type DetailsPoll = ((Option<u64>, u64), JobHandle<Details>);
 
 /// The current daemon epoch: sessions of different epochs are different sessions even when
 /// their ids are equal. `None` while it is not known (e.g. right after a reconnect).
@@ -373,6 +380,13 @@ pub struct WorkspaceView {
     /// Bumped whenever this view spawns, kills or forgets sessions, so an older list cannot
     /// undo it.
     sessions_gen: u64,
+    /// Foreground program, pid and start time per session (`Backend::detail`), refreshed on
+    /// `session_jobs` for the selected worktree's sessions; basename only, never argv.
+    details: HashMap<SessionId, SessionDetail>,
+    /// In-flight detail request, tagged like `sessions_poll`.
+    details_poll: Option<DetailsPoll>,
+    details_at: Option<Instant>,
+    detail_every: Duration,
     /// Persistent one-line warning in the status line (e.g. the daemon is unavailable).
     banner: Option<String>,
     /// Shells being started; their panes show a placeholder id.
@@ -440,6 +454,10 @@ impl WorkspaceView {
             session_jobs: Jobs::new(ctx.clone()),
             sessions_poll: None,
             sessions_gen: 0,
+            details: HashMap::new(),
+            details_poll: None,
+            details_at: None,
+            detail_every: DETAIL_POLL,
             banner: None,
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
@@ -487,6 +505,11 @@ impl WorkspaceView {
 
     /// The view now believes in epoch `e`: session commands are scoped to it.
     fn set_epoch(&mut self, e: Option<u64>) {
+        if self.epoch != e {
+            // Ids name other sessions in another epoch.
+            self.details.clear();
+            self.details_poll = None;
+        }
         self.epoch = e;
         self.scoped = match e {
             Some(e) => (self.scope_fn)(e),
@@ -508,6 +531,9 @@ impl WorkspaceView {
         match (self.epoch_fn)() {
             None => {
                 self.epoch_pending = true;
+                // Unknown lineage: no pid or uptime may stay on screen.
+                self.details.clear();
+                self.details_poll = None;
                 ctx.request_repaint_after(EPOCH_RETRY);
             }
             Some(e) => {
@@ -534,6 +560,8 @@ impl WorkspaceView {
         self.views.clear();
         self.attached.clear();
         self.infos.clear();
+        self.details.clear();
+        self.details_poll = None;
         self.sessions_poll = None;
         // Shells still starting may land in either lineage; the next poll adopts any that
         // exists in the new one as an orphan tab.
@@ -593,6 +621,7 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
+        self.poll_details(now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
         if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
@@ -751,6 +780,63 @@ impl WorkspaceView {
         self.sessions_poll = Some((tag, self.session_jobs.spawn(move || backend.sessions())));
     }
 
+    /// The session's foreground program (basename), pid and start time, as of the last
+    /// refresh (at most about a second old); `None` while unknown, after the program or
+    /// session is gone, or for a session this view does not fetch (not in the selected
+    /// worktree).
+    #[allow(dead_code)] // read by the agent info panel and pane header (restyle track)
+    pub fn session_detail(&self, id: SessionId) -> Option<&SessionDetail> {
+        self.details.get(&id)
+    }
+
+    /// Ask the (epoch-scoped) backend for the selected worktree's sessions' details on
+    /// `session_jobs`, once per `DETAIL_POLL`, and keep the answer unless the epoch or this
+    /// view's own sessions changed while it was on its way.
+    fn poll_details(&mut self, now: Instant) {
+        if let Some((tag, h)) = &mut self.details_poll {
+            let tag = *tag;
+            match h.poll() {
+                JobPoll::Pending => return,
+                JobPoll::Gone => self.details_poll = None,
+                JobPoll::Ready(list) => {
+                    self.details_poll = None;
+                    if !self.epoch_pending && tag == (self.epoch, self.sessions_gen) {
+                        for (id, d) in list {
+                            match d {
+                                Some(d) => self.details.insert(id, d),
+                                None => self.details.remove(&id),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if self.epoch_pending || self.details_at.is_some_and(|t| now - t < self.detail_every) {
+            return;
+        }
+        let ids: Vec<SessionId> = self
+            .layout
+            .selected
+            .as_deref()
+            .map(|wt| self.sessions_of(wt))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| self.infos.contains_key(id))
+            .collect();
+        self.details.retain(|id, _| ids.contains(id));
+        if ids.is_empty() {
+            return;
+        }
+        self.details_at = Some(now);
+        let backend = Arc::clone(&self.scoped);
+        let tag = (self.epoch, self.sessions_gen);
+        self.details_poll = Some((
+            tag,
+            self.session_jobs
+                .spawn(move || ids.into_iter().map(|id| (id, backend.detail(id))).collect()),
+        ));
+    }
+
     fn apply_sessions(&mut self, sessions: Vec<SessionInfo>, ctx: &egui::Context) {
         let before = self.layout.clone();
         let starting: BTreeSet<SessionId> =
@@ -762,6 +848,7 @@ impl WorkspaceView {
         self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
         let infos = &self.infos;
         self.views.retain(|id, _| infos.contains_key(id));
+        self.details.retain(|id, _| infos.contains_key(id));
         self.attached.retain(|id| infos.contains_key(id));
         // Agent state can change without output (running → waiting), so poll while any runs.
         if self.infos.values().any(|i| i.status.agent.is_some()) {
@@ -4030,5 +4117,46 @@ mod tests {
         let writes = wait_writes(&mut h, 1);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].1, b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r");
+    }
+
+    fn detail(pid: i32, name: &str) -> twenty2nd_proto::SessionDetail {
+        twenty2nd_proto::SessionDetail {
+            fg_pid: pid,
+            fg_name: name.into(),
+            fg_started_unix: 1_000,
+        }
+    }
+
+    /// P1: the selected worktree's sessions get their foreground detail through the scoped
+    /// backend on a job thread (never the UI thread), and it follows a change of program.
+    #[test]
+    fn session_detail_is_fetched_off_the_ui_thread_and_follows_changes() {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.detail_every = Duration::from_millis(20);
+        let id = *h.view.infos.keys().next().expect("a shell session");
+        lock(&h.backend.details).insert(id, detail(10, "zsh"));
+        h.until(|v| v.session_detail(id).is_some());
+        assert_eq!(h.view.session_detail(id).unwrap().fg_name, "zsh");
+        lock(&h.backend.details).insert(id, detail(20, "claude"));
+        h.until(|v| v.session_detail(id).is_some_and(|d| d.fg_pid == 20));
+        let here = std::thread::current().id();
+        let threads = lock(&h.backend.detail_threads).clone();
+        assert!(!threads.is_empty() && threads.iter().all(|t| *t != here));
+        // The program exits: no stale pid or uptime stays.
+        lock(&h.backend.details).remove(&id);
+        h.until(|v| v.session_detail(id).is_none());
+    }
+
+    /// P1: a refused (other-epoch) scoped backend yields no detail, and ids of a restarted
+    /// daemon never show the old details.
+    #[test]
+    fn session_detail_is_dropped_when_the_epoch_changes() {
+        let mut h = Harness::with_shared(memory_ws());
+        let id = *h.view.infos.keys().next().expect("a shell session");
+        lock(&h.backend.details).insert(id, detail(10, "zsh"));
+        h.until(|v| v.session_detail(id).is_some());
+        h.backend.restart_daemon();
+        h.frame(vec![]);
+        assert!(h.view.session_detail(id).is_none());
     }
 }

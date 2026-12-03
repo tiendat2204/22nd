@@ -13,6 +13,15 @@
 //!   `AgentStatus`, `AgentKind`, `AgentState`, …) or to the frozen state bytes bumps
 //!   `HANDOFF_VERSION`.
 //!
+//! - Upgrade compatibility: a new app meets the previous release's daemon, which rejects its
+//!   `Hello` on a protocol mismatch. The app then starts `22nd-daemon --takeover`, which speaks
+//!   only `Hello`/`Takeover` (variants 0/1) and the handoff (`HANDOFF_VERSION`); the old
+//!   daemon answers a `Takeover` whatever `PROTOCOL_VERSION` it runs. So `HANDOFF_VERSION`
+//!   (and everything under `HandoffMsg`) must stay compatible with the previous release's;
+//!   bump it only together with a release that still reads the old format.
+//!   `upgrade_across_protocol_versions_keeps_sessions` in `crates/daemon/tests/handoff.rs`
+//!   covers it.
+//!
 //! `wire_layout_is_pinned` in `tests/proto.rs` holds the golden bytes.
 //!
 //! # Debug output
@@ -32,7 +41,8 @@ use crate::diff::ScreenUpdate;
 ///
 /// 2: `DaemonMsg::Epoch` follows `Welcome`.
 /// 3: `ClientMsg::KillReq`, answered by `DaemonMsg::Killed` or `DaemonMsg::Error`.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: `ClientMsg::Detail`, answered by `DaemonMsg::Detail`.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
@@ -89,6 +99,16 @@ pub struct SessionInfo {
     pub status: AgentStatus,
 }
 
+/// The foreground process of a session, for the pane header and the agent info panel. Taken
+/// from the kernel's process table; `fg_name` is the executable's basename, never argv.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetail {
+    pub fg_pid: i32,
+    pub fg_name: String,
+    /// Start time of `fg_pid`, Unix seconds.
+    pub fg_started_unix: u64,
+}
+
 /// App (or a takeover daemon) → daemon. Variant order is wire format (see module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -143,6 +163,11 @@ pub enum ClientMsg {
         req: u32,
         session: SessionId,
     },
+    /// Ask for the session's foreground process; answered by `DaemonMsg::Detail`.
+    Detail {
+        req: u32,
+        session: SessionId,
+    },
 }
 
 /// Daemon → app. Variant order is wire format (see module docs).
@@ -188,6 +213,11 @@ pub enum DaemonMsg {
     Killed {
         req: u32,
         session: SessionId,
+    },
+    /// Answer to `Detail`; `None` for an unknown or exited session.
+    Detail {
+        req: u32,
+        detail: Option<SessionDetail>,
     },
 }
 
@@ -296,6 +326,11 @@ impl fmt::Debug for ClientMsg {
             }
             ClientMsg::KillReq { req, session } => f
                 .debug_struct("KillReq")
+                .field("req", req)
+                .field("session", session)
+                .finish(),
+            ClientMsg::Detail { req, session } => f
+                .debug_struct("Detail")
                 .field("req", req)
                 .field("session", session)
                 .finish(),

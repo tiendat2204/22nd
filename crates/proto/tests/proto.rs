@@ -327,7 +327,33 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
+    // Appended in 4: ClientMsg variant 11, DaemonMsg variant 9.
+    assert_eq!(
+        payload(&ClientMsg::Detail {
+            req: 2,
+            session: 300
+        }),
+        vec![11, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Detail {
+            req: 2,
+            detail: Some(SessionDetail {
+                fg_pid: 300,
+                fg_name: "x".into(),
+                fg_started_unix: 300
+            })
+        }),
+        vec![9, 2, 1, 0xd8, 0x04, 1, b'x', 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Detail {
+            req: 2,
+            detail: None
+        }),
+        vec![9, 2, 0]
+    );
     // Appended in 3: ClientMsg variant 10, DaemonMsg variant 8.
     assert_eq!(
         payload(&ClientMsg::KillReq {
