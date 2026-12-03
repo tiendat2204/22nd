@@ -387,6 +387,22 @@ impl Registry {
         Ok(())
     }
 
+    /// Ask the program in the PTY's foreground to repaint: SIGWINCH to its foreground process
+    /// group (`tcgetpgrp` on the master), without resizing anything. Neither the PTY size nor
+    /// the emulator grid changes, so nothing on screen is lost if the program does not redraw.
+    pub fn nudge_repaint(&self, id: SessionId) -> anyhow::Result<()> {
+        let e = self.entry(id)?;
+        let Some(pgid) = e.session.foreground_pgid().filter(|&g| g > 1) else {
+            bail!("session {id} has no foreground process group");
+        };
+        // SAFETY: plain syscall; a negative pid addresses the PTY's foreground process group,
+        // which belongs to this session's terminal.
+        if unsafe { libc::kill(-pgid, libc::SIGWINCH) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
         self.entry(id)?.session.scroll(lines);
         self.broadcast(RegistryEvent::Dirty(id));
@@ -394,11 +410,20 @@ impl Registry {
     }
 
     /// Forget the session now and kill its process tree on a background thread.
+    ///
+    /// Refused while a takeover drains the daemon: the session is frozen and on its way to the
+    /// new daemon, which serves (and can kill) it once the handoff is done.
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        let entry = lock(&self.inner)
-            .sessions
-            .remove(&id)
-            .ok_or_else(|| anyhow!("no such session: {id}"))?;
+        let entry = {
+            let mut inner = lock(&self.inner);
+            match inner.sessions.remove(&id) {
+                Some(entry) => entry,
+                None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
+                    bail!("session {id} is being handed over to a new daemon; try again")
+                }
+                None => bail!("no such session: {id}"),
+            }
+        };
         self.broadcast(RegistryEvent::Removed(id));
         std::thread::Builder::new()
             .name("22nd-kill".into())

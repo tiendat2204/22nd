@@ -31,7 +31,8 @@ use crate::diff::ScreenUpdate;
 /// Version of `ClientMsg`/`DaemonMsg`; checked in `Hello`.
 ///
 /// 2: `DaemonMsg::Epoch` follows `Welcome`.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: `ClientMsg::KillReq`, answered by `DaemonMsg::Killed` or `DaemonMsg::Error`.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
@@ -123,8 +124,16 @@ pub enum ClientMsg {
         session: SessionId,
         lines: i32,
     },
-    /// Kill the process tree and forget the session; also removes an exited session.
+    /// Kill the process tree and forget the session; also removes an exited session. No
+    /// answer on success; prefer `KillReq`.
     Kill {
+        session: SessionId,
+    },
+    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its process tree
+    /// is being terminated, or `Error { req: Some(req) }` when it was refused (no such
+    /// session, or it is being handed over to a new daemon).
+    KillReq {
+        req: u32,
         session: SessionId,
     },
 }
@@ -167,6 +176,11 @@ pub enum DaemonMsg {
     /// epoch drops everything it mirrored.
     Epoch {
         epoch: u64,
+    },
+    /// Answer to `KillReq`.
+    Killed {
+        req: u32,
+        session: SessionId,
     },
 }
 
@@ -273,6 +287,11 @@ impl fmt::Debug for ClientMsg {
             ClientMsg::Kill { session } => {
                 f.debug_struct("Kill").field("session", session).finish()
             }
+            ClientMsg::KillReq { req, session } => f
+                .debug_struct("KillReq")
+                .field("req", req)
+                .field("session", session)
+                .finish(),
         }
     }
 }

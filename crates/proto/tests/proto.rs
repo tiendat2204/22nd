@@ -112,6 +112,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             lines: -3,
         },
         ClientMsg::Kill { session: 1 },
+        ClientMsg::KillReq { req: 4, session: 1 },
     ]
 }
 
@@ -136,6 +137,7 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         DaemonMsg::Epoch {
             epoch: u64::MAX - 7,
         },
+        DaemonMsg::Killed { req: 4, session: 9 },
         DaemonMsg::Error {
             req: None,
             message: "protocol mismatch".into(),
@@ -325,7 +327,22 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
+    // Appended in 3: ClientMsg variant 10, DaemonMsg variant 8.
+    assert_eq!(
+        payload(&ClientMsg::KillReq {
+            req: 2,
+            session: 300
+        }),
+        vec![10, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Killed {
+            req: 2,
+            session: 300
+        }),
+        vec![8, 2, 0xac, 0x02]
+    );
     assert_eq!(
         payload(&DaemonMsg::Epoch { epoch: 300 }),
         vec![7, 0xac, 0x02]
