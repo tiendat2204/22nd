@@ -71,10 +71,9 @@ pub fn close_message(agents: usize) -> String {
     format!("{agents} agent(s) running here will be stopped.")
 }
 
-/// Sessions that belong to worktree `wt`: every pane in its layout entry plus every live
-/// session tagged with it.
-pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
-    let mut ids: Vec<SessionId> = layout
+/// Sessions shown in `wt`'s panes.
+pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
+    layout
         .worktrees
         .get(wt)
         .map(|w| {
@@ -83,7 +82,15 @@ pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) 
                 .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `ids` plus every live session tagged with `wt` (asks the backend: may block).
+fn with_tagged_sessions(
+    backend: &dyn Backend,
+    mut ids: Vec<SessionId>,
+    wt: &Path,
+) -> Vec<SessionId> {
     let tag = wt.to_string_lossy();
     for info in backend.sessions().unwrap_or_default() {
         if info.tag == tag && !ids.contains(&info.id) {
@@ -102,7 +109,20 @@ pub fn prepare_delete(
     layout: &mut LayoutFile,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
-    let ids = worktree_sessions(backend, layout, wt);
+    let ids = stop_worktree_sessions(backend, layout_sessions(layout, wt), wt)?;
+    forget_worktree(layout, wt);
+    Ok(ids)
+}
+
+/// Kill `layout_ids` and every live session tagged with `wt`. Blocking (asks the backend):
+/// the UI runs it on a job thread. If any kill fails (a session that is already gone does
+/// not count), the error is returned and the delete must not go ahead.
+pub fn stop_worktree_sessions(
+    backend: &dyn Backend,
+    layout_ids: Vec<SessionId>,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
+    let ids = with_tagged_sessions(backend, layout_ids, wt);
     let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
@@ -118,11 +138,15 @@ pub fn prepare_delete(
             failed.join("; ")
         ));
     }
+    Ok(ids)
+}
+
+/// Drop `wt` from the layout once its sessions are stopped.
+pub fn forget_worktree(layout: &mut LayoutFile, wt: &Path) {
     layout.worktrees.remove(wt);
     if layout.selected.as_deref() == Some(wt) {
         layout.selected = None;
     }
-    Ok(ids)
 }
 
 /// Delete worktree `wt` of `repo`: sessions are killed first, then the layout entry is

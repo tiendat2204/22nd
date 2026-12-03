@@ -36,6 +36,8 @@ pub struct FakeBackend {
     pub fail_kill: Mutex<bool>,
     /// The daemon epoch the app's epoch source reports (`None`: not known yet).
     pub epoch: Mutex<Option<u64>>,
+    /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
+    pub delay: Mutex<std::time::Duration>,
 }
 
 impl FakeBackend {
@@ -65,6 +67,13 @@ impl FakeBackend {
 
     pub fn set_epoch(&self, epoch: Option<u64>) {
         *lock(&self.epoch) = epoch;
+    }
+
+    fn stall(&self) {
+        let d = *lock(&self.delay);
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
     }
 
     fn record(&self, call: Call) {
@@ -103,6 +112,7 @@ pub fn blank_screen(size: Size) -> Screen {
 
 impl Backend for FakeBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.stall();
         let id = {
             let mut next = lock(&self.next);
             *next += 1;
@@ -122,6 +132,7 @@ impl Backend for FakeBackend {
     }
 
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.stall();
         Ok(lock(&self.infos).values().cloned().collect())
     }
 
@@ -150,6 +161,7 @@ impl Backend for FakeBackend {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.stall();
         self.record(Call::Kill(id));
         if *lock(&self.fail_kill) {
             anyhow::bail!("kill {id}: operation not permitted");

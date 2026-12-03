@@ -327,6 +327,21 @@ impl Tab {
         out
     }
 
+    /// Point the pane showing session `from` at session `to`. False when no pane shows `from`.
+    pub fn replace_session(&mut self, from: SessionId, to: SessionId) -> bool {
+        fn walk(node: &mut Node, from: SessionId, to: SessionId) -> bool {
+            match node {
+                Node::Leaf { session, .. } if *session == from => {
+                    *session = to;
+                    true
+                }
+                Node::Leaf { .. } => false,
+                Node::Split { a, b, .. } => walk(a, from, to) || walk(b, from, to),
+            }
+        }
+        walk(&mut self.root, from, to)
+    }
+
     /// Session of the focused pane.
     pub fn focused_session(&self) -> Option<SessionId> {
         self.leaves()
