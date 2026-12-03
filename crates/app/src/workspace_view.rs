@@ -3037,6 +3037,10 @@ mod tests {
     mod visual_check {
         include!("visual_check.rs");
     }
+    /// M5 tab groups through the whole view (`group_tests.rs`; needs this module's harness).
+    mod group_tests {
+        include!("group_tests.rs");
+    }
     use twenty2nd_client::MemoryWorkspace;
 
     use crate::accounts_view::AccountAction;

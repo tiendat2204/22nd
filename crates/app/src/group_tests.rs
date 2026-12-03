@@ -1,0 +1,364 @@
+// M5 tab groups, driven through the view: two groups render without id clashes, tabs drag
+// between bars and onto body edges, the status line follows the focused group, and groups
+// survive a restart with their sessions reattached.
+// Included from `workspace_view::tests` so it can use the harness.
+
+use super::*;
+use crate::groups::WorktreeTabs;
+
+fn wt_of(h: &Harness) -> &WorktreeTabs {
+    let sel = h.view.layout.selected.as_ref().unwrap();
+    &h.view.layout.worktrees[sel]
+}
+
+fn group_sessions(h: &Harness) -> Vec<Vec<SessionId>> {
+    wt_of(h)
+        .groups()
+        .iter()
+        .map(|g| g.tabs.iter().map(|t| t.leaves()[0].1).collect())
+        .collect()
+}
+
+fn cmd_alt(h: &mut Harness, key: egui::Key) {
+    let modifiers = egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        alt: true,
+        ..Default::default()
+    };
+    h.frame(vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }]);
+    h.frame(vec![]);
+}
+
+/// Press at `from`, move to `to` in steps, release there.
+fn drag(h: &mut Harness, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![button(from, true)]);
+    for k in 1..=6 {
+        h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]);
+    }
+    h.frame(vec![button(to, false)]);
+    h.frame(vec![]);
+}
+
+/// `/r/app-x` with two tabs in the left group and one shell in a right group (focused),
+/// made with ⌘T and ⌘\.
+fn two_groups() -> Harness {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::T, false);
+    h.settle();
+    h.cmd(egui::Key::Backslash, false);
+    h.settle();
+    assert_eq!(wt_of(&h).group_count(), 2);
+    let sizes: Vec<usize> = group_sessions(&h).iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![2, 1]);
+    assert_eq!(wt_of(&h).focused, wt_of(&h).groups()[1].id);
+    h
+}
+
+fn bar_opts(id: GroupId) -> tabs::TabBarOptions {
+    tabs::TabBarOptions::new(("22nd-group-bar", id.0))
+}
+
+fn body_of(h: &Harness, id: GroupId) -> Rect {
+    h.view
+        .group_bodies
+        .iter()
+        .find(|(g, _)| *g == id)
+        .map(|(_, r)| *r)
+        .expect("group drawn")
+}
+
+fn no_id_clash(out: &egui::FullOutput) {
+    let clash = out.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.text().contains('\u{1f525}'),
+        _ => false,
+    });
+    assert!(!clash, "egui reported an id clash");
+}
+
+#[test]
+fn two_groups_have_their_own_bars_without_id_clash() {
+    let mut h = two_groups();
+    // An in-tab split in each group too: pane dividers of both groups are on screen.
+    h.cmd(egui::Key::D, false);
+    h.settle();
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    h.cmd(egui::Key::D, true);
+    h.settle();
+    let out = h.frame(vec![]);
+    no_id_clash(&out);
+    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let (left, right) = (
+        tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
+        tabs::visible_tabs(&h.ctx, &bar_opts(ids[1])),
+    );
+    assert_eq!((left.len(), right.len()), (2, 1));
+    // The bars sit side by side in the title row, each over its own body.
+    assert!(left.iter().all(|(_, r)| r.max.x <= body_of(&h, ids[0]).max.x));
+    assert!(right[0].1.min.x >= body_of(&h, ids[1]).min.x);
+    assert_eq!(left[0].1.min.y, right[0].1.min.y);
+}
+
+#[test]
+fn focus_moves_between_groups_and_the_status_line_follows() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let tab_count = |h: &Harness| h.view.status_model(&h.view.sidebar_model()).tabs.len();
+    assert_eq!(tab_count(&h), 1);
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    assert_eq!(wt_of(&h).focused, ids[0]);
+    assert_eq!(tab_count(&h), 2);
+    // ⌘1..9 index the focused group's tabs.
+    h.cmd(egui::Key::Num1, false);
+    assert_eq!(wt_of(&h).focused_group().active, 0);
+    h.cmd(egui::Key::Num3, false);
+    assert_eq!(wt_of(&h).focused_group().active, 0);
+    // The status line's pane is the focused group's focused pane.
+    let left_first = group_sessions(&h)[0][0];
+    let info = h.view.infos.get_mut(&left_first).unwrap();
+    info.status.agent = Some(AgentKind::Claude);
+    assert_eq!(h.view.focus_facts(0).agent, Some("claude"));
+    cmd_alt(&mut h, egui::Key::ArrowRight);
+    assert_eq!(wt_of(&h).focused, ids[1]);
+    assert_eq!(h.view.focus_facts(0).agent, None);
+    // Clicking the left group's body focuses it.
+    let body = body_of(&h, ids[0]);
+    h.click(body.center());
+    assert_eq!(wt_of(&h).focused, ids[0]);
+}
+
+#[test]
+fn dragging_a_tab_onto_another_bar_moves_it_there() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let before = group_sessions(&h);
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    let right = tabs::visible_tabs(&h.ctx, &bar_opts(ids[1]));
+    // The left group's first tab onto the left half of the right group's only tab: slot 0.
+    let to = right[0].1.left_center() + egui::vec2(10.0, 0.0);
+    drag(&mut h, left[0].1.center(), to);
+    let after = group_sessions(&h);
+    assert_eq!(after, vec![vec![before[0][1]], vec![before[0][0], before[1][0]]]);
+    assert_eq!(wt_of(&h).focused, ids[1]);
+    assert_eq!(wt_of(&h).focused_group().active, 0);
+    assert!(h.view.changed_at.is_some(), "the move is saved");
+    // Back again, after the last tab: the right group keeps one.
+    let right = tabs::visible_tabs(&h.ctx, &bar_opts(ids[1]));
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    drag(&mut h, right[0].1.center(), left[0].1.right_center() + egui::vec2(-5.0, 0.0));
+    assert_eq!(
+        group_sessions(&h),
+        vec![vec![before[0][1], before[0][0]], vec![before[1][0]]]
+    );
+    // No session was stopped by any of it.
+    assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+}
+
+#[test]
+fn dragging_the_last_tab_out_collapses_its_group() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let right = tabs::visible_tabs(&h.ctx, &bar_opts(ids[1]));
+    // Onto the middle of the left body: appended there.
+    let to = body_of(&h, ids[0]).center();
+    drag(&mut h, right[0].1.center(), to);
+    assert_eq!(wt_of(&h).group_count(), 1);
+    assert_eq!(group_sessions(&h)[0].len(), 3);
+    assert_eq!(wt_of(&h).focused_group().active, 2);
+}
+
+#[test]
+fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    let body = body_of(&h, ids[0]);
+    // While dragging over the edge the drop zone is painted (bottom half, drop-zone tint).
+    let from = left[1].1.center();
+    let to = egui::pos2(body.center().x, body.max.y - 20.0);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![button(from, true)]);
+    for k in 1..=6 {
+        h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]);
+    }
+    let out = h.frame(vec![Event::PointerMoved(to)]);
+    let tinted = out.shapes.iter().any(|s| {
+        matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE
+                && (r.rect.min.y - body.center().y).abs() < 1.0
+                && r.rect.max.y == body.max.y)
+    });
+    assert!(tinted, "drop zone over the bottom half");
+    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    h.frame(vec![button(to, false)]);
+    h.frame(vec![]);
+    assert_eq!(wt_of(&h).group_count(), 3);
+    let s = group_sessions(&h);
+    assert_eq!(s.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1, 1]);
+    // Nothing is dragged any more: no overlay, no repaint request from the drop.
+    let out = h.frame(vec![]);
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+}
+
+#[test]
+fn escape_cancels_a_drag() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let before = group_sessions(&h);
+    let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
+    let from = left[0].1.center();
+    let to = body_of(&h, ids[1]).center();
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    for k in 1..=4 {
+        h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 4.0))]);
+    }
+    h.frame(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frame(vec![Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frame(vec![]);
+    assert_eq!(group_sessions(&h), before);
+}
+
+#[test]
+fn closing_a_group_moves_its_tabs_and_stops_nothing() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let before = group_sessions(&h);
+    // Click the right bar's close plate (the last plate at its right end).
+    let body = body_of(&h, ids[1]);
+    let plate = egui::pos2(body.max.x - 10.0 - 13.0, body.min.y - group_view::BAR_H / 2.0);
+    h.click(plate);
+    assert_eq!(wt_of(&h).group_count(), 1);
+    assert_eq!(
+        group_sessions(&h),
+        vec![vec![before[0][0], before[0][1], before[1][0]]]
+    );
+    assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+    // One group left: its bar has no close plate and no accent.
+    let out = h.frame(vec![]);
+    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+}
+
+#[test]
+fn closing_the_last_tab_of_a_group_collapses_it() {
+    let mut h = two_groups();
+    // The right group is focused; ⌘⇧W closes its only tab (a shell: no question).
+    h.cmd(egui::Key::W, true);
+    h.until(|v| {
+        v.layout
+            .selected
+            .as_ref()
+            .and_then(|s| v.layout.worktrees.get(s))
+            .is_some_and(|w| w.group_count() == 1)
+    });
+    assert_eq!(group_sessions(&h)[0].len(), 2);
+}
+
+#[test]
+fn a_group_with_an_agent_asks_before_its_tab_closes() {
+    let mut h = two_groups();
+    let right = group_sessions(&h)[1][0];
+    let running = twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state: AgentState::Running,
+        attention: false,
+    };
+    h.view.infos.get_mut(&right).unwrap().status = running;
+    if let Some(i) = lock(&h.backend.infos).get_mut(&right) {
+        i.status = running;
+    }
+    h.cmd(egui::Key::W, true);
+    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: Some(0), agents: 1 })));
+    assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+}
+
+#[test]
+fn groups_survive_a_restart_and_their_sessions_reattach() {
+    let h = Harness::seeded(
+        memory_ws(),
+        None,
+        crate::accounts_panel::Startup::default(),
+        |path, backend| {
+            let mut layout = LayoutFile {
+                epoch: Some(1),
+                selected: Some("/r/app-x".into()),
+                ..LayoutFile::default()
+            };
+            let (p1, p2) = (layout.alloc_pane(), layout.alloc_pane());
+            let mut wt = WorktreeTabs::single(vec![Tab::new(p1, 1), Tab::new(p2, 2)], 0);
+            let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+            wt.move_tab_to_new_group(wt.focused, 1, wt.focused, Side::Bottom, area, MIN_GROUP)
+                .unwrap();
+            wt.set_ratio(&[], 0.3);
+            layout.worktrees.insert("/r/app-x".into(), wt);
+            layout::save(path, &layout).unwrap();
+            *lock(&backend.next) = 2;
+            for id in [1, 2] {
+                backend.add_session(SessionInfo {
+                    id,
+                    tag: "/r/app-x".into(),
+                    title: None,
+                    size: SPAWN_SIZE,
+                    exit: None,
+                    status: Default::default(),
+                });
+            }
+        },
+    );
+    assert_eq!(group_sessions(&h), vec![vec![1], vec![2]]);
+    assert!(matches!(wt_of(&h).groups, crate::groups::GroupNode::Split { ratio, .. } if ratio == 0.3));
+    let calls = h.backend.calls();
+    assert!(calls.contains(&Call::Attach(1)) && calls.contains(&Call::Attach(2)));
+    assert!(!calls.iter().any(|c| matches!(c, Call::Spawn(_))));
+}
+
+#[test]
+fn group_dividers_resize_and_stay_clamped() {
+    let mut h = two_groups();
+    let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
+    let x = (body_of(&h, ids[0]).max.x + body_of(&h, ids[1]).min.x) / 2.0;
+    let y = body_of(&h, ids[0]).center().y;
+    // Far past the left edge: the ratio stops at the minimum.
+    drag(&mut h, egui::pos2(x, y), egui::pos2(0.0, y));
+    assert!(matches!(wt_of(&h).groups,
+        crate::groups::GroupNode::Split { ratio, .. } if ratio == crate::groups::MIN_RATIO));
+}
