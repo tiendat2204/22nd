@@ -849,6 +849,12 @@ impl Session {
         search::search_term(&self.term, query, opts)
     }
 
+    /// Rows of scrollback above the live screen. A match's absolute position is its line plus
+    /// this at search time, which output does not change (see [`Match`]).
+    pub fn history_size(&self) -> usize {
+        lock(&self.term).grid().history_size()
+    }
+
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
         search::scroll_term_to(&mut lock(&self.term), line);

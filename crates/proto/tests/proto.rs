@@ -12,7 +12,7 @@ use twenty2nd_proto::frame::{
 use twenty2nd_proto::msg::*;
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::ScreenUpdate;
-use twenty2nd_term::{palette, Cell, CommandSpec, Exit, Size};
+use twenty2nd_term::{palette, Cell, CommandSpec, Exit, Match, Size};
 
 /// Serializes tests that read or write process environment variables.
 static ENV: Mutex<()> = Mutex::new(());
@@ -327,7 +327,38 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(PROTOCOL_VERSION, 5);
+    // Appended in 5: ClientMsg variants 12 and 13, DaemonMsg variant 10.
+    assert_eq!(
+        payload(&ClientMsg::Search {
+            req: 2,
+            session: 300,
+            query: "x".into(),
+            case_sensitive: true
+        }),
+        vec![12, 2, 0xac, 0x02, 1, b'x', 1]
+    );
+    assert_eq!(
+        payload(&ClientMsg::ScrollTo {
+            session: 300,
+            line: -1
+        }),
+        vec![13, 0xac, 0x02, 1]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Matches {
+            req: 2,
+            session: 300,
+            matches: vec![Match {
+                line: -1,
+                col_start: 3,
+                col_end: 5,
+                end_line: 0
+            }],
+            history: 300
+        }),
+        vec![10, 2, 0xac, 0x02, 1, 1, 3, 5, 0, 0xac, 0x02]
+    );
     // Appended in 4: ClientMsg variant 11, DaemonMsg variant 9.
     assert_eq!(
         payload(&ClientMsg::Detail {

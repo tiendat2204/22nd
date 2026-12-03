@@ -25,7 +25,7 @@ pub struct SearchOpts {
 /// One hit, in the coordinates of the live screen at search time: 0 is the first visible row of
 /// the live screen and history is negative. Lines shift as new output arrives, so a `Match` is
 /// stale after any output and callers should search again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Match {
     pub line: i32,
     pub col_start: u16,

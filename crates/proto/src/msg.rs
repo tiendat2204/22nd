@@ -33,7 +33,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use twenty2nd_term::{CommandSpec, Exit, Size};
+use twenty2nd_term::{CommandSpec, Exit, Match, Size};
 
 use crate::diff::ScreenUpdate;
 
@@ -42,7 +42,8 @@ use crate::diff::ScreenUpdate;
 /// 2: `DaemonMsg::Epoch` follows `Welcome`.
 /// 3: `ClientMsg::KillReq`, answered by `DaemonMsg::Killed` or `DaemonMsg::Error`.
 /// 4: `ClientMsg::Detail`, answered by `DaemonMsg::Detail`.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: `ClientMsg::Search` (answered by `DaemonMsg::Matches`) and `ClientMsg::ScrollTo`.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
@@ -168,6 +169,21 @@ pub enum ClientMsg {
         req: u32,
         session: SessionId,
     },
+    /// Search the session's scrollback and screen; answered by `DaemonMsg::Matches` (or
+    /// `Error { req: Some(req) }` for an unknown session). The daemon searches off its tick
+    /// loop, so the answer may come after later replies.
+    Search {
+        req: u32,
+        session: SessionId,
+        query: String,
+        case_sensitive: bool,
+    },
+    /// Scroll the session's viewport so the live-relative `line` (a `Match::line`) is
+    /// visible. No answer; the new screen follows as usual.
+    ScrollTo {
+        session: SessionId,
+        line: i32,
+    },
 }
 
 /// Daemon → app. Variant order is wire format (see module docs).
@@ -218,6 +234,15 @@ pub enum DaemonMsg {
     Detail {
         req: u32,
         detail: Option<SessionDetail>,
+    },
+    /// Answer to `Search`: at most 1000 matches, top to bottom, in live-screen lines (stale
+    /// after output). `history` is the scrollback size when the search started: `line +
+    /// history` is a position that output does not move.
+    Matches {
+        req: u32,
+        session: SessionId,
+        matches: Vec<Match>,
+        history: u32,
     },
 }
 
@@ -333,6 +358,23 @@ impl fmt::Debug for ClientMsg {
                 .debug_struct("Detail")
                 .field("req", req)
                 .field("session", session)
+                .finish(),
+            ClientMsg::Search {
+                req,
+                session,
+                query,
+                case_sensitive,
+            } => f
+                .debug_struct("Search")
+                .field("req", req)
+                .field("session", session)
+                .field("query", &ByteCount(query.len()))
+                .field("case_sensitive", case_sensitive)
+                .finish(),
+            ClientMsg::ScrollTo { session, line } => f
+                .debug_struct("ScrollTo")
+                .field("session", session)
+                .field("line", line)
                 .finish(),
         }
     }
