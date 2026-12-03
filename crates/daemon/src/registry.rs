@@ -387,6 +387,22 @@ impl Registry {
         Ok(())
     }
 
+    /// Ask the program in the PTY's foreground to repaint: SIGWINCH to its foreground process
+    /// group (`tcgetpgrp` on the master), without resizing anything. Neither the PTY size nor
+    /// the emulator grid changes, so nothing on screen is lost if the program does not redraw.
+    pub fn nudge_repaint(&self, id: SessionId) -> anyhow::Result<()> {
+        let e = self.entry(id)?;
+        let Some(pgid) = e.session.foreground_pgid().filter(|&g| g > 1) else {
+            bail!("session {id} has no foreground process group");
+        };
+        // SAFETY: plain syscall; a negative pid addresses the PTY's foreground process group,
+        // which belongs to this session's terminal.
+        if unsafe { libc::kill(-pgid, libc::SIGWINCH) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
         self.entry(id)?.session.scroll(lines);
         self.broadcast(RegistryEvent::Dirty(id));

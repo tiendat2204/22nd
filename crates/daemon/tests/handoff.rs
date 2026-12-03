@@ -1368,3 +1368,41 @@ fn kill_refused_while_draining_is_an_error() {
     });
     assert!(client.info(id).is_none());
 }
+
+/// Hardening H3: the repaint nudge after a takeover must not touch the restored grid. A
+/// shrink-then-grow loses the bottom row of an alternate screen (no scrollback) when the
+/// program does not redraw on SIGWINCH.
+#[test]
+fn takeover_nudge_keeps_alt_screen_bottom_row() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > {}; printf '\\033[?1049h\\033[H\\033[2JTOP\\033[24;1HBOTTOM'; \
+             while :; do sleep 1; done",
+            shell_quote(&f)
+        )),
+        SIZE,
+    );
+    c.attach(id);
+    c.wait_screen(id, "BOTTOM on the last row", |s| {
+        row_text(s, 23) == "BOTTOM"
+    });
+
+    take_over(&mut home, old);
+    drop(c);
+
+    let mut c = Client::connect(&home.paths());
+    c.attach(id);
+    c.wait_screen(id, "TOP after takeover", |s| has_line(s, "TOP"));
+    // Give a nudge time to land.
+    std::thread::sleep(Duration::from_millis(500));
+    c.recv(Duration::from_millis(100));
+    let scr = c.screen(id).unwrap();
+    assert_eq!(row_text(scr, 0), "TOP", "{}", screen_text(scr));
+    assert_eq!(row_text(scr, 23), "BOTTOM", "{}", screen_text(scr));
+    let info = c.list().into_iter().find(|s| s.id == id).expect("listed");
+    assert_eq!(info.size, SIZE);
+}
