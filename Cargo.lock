@@ -3630,6 +3630,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-proto",
+]
+
+[[package]]
 name = "twenty2nd-proto"
 version = "0.1.0"
 dependencies = [
