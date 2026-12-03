@@ -1884,8 +1884,9 @@ impl WorkspaceView {
         self.sessions_gen += 1;
     }
 
-    /// The worktree's terminals are stopped: forget its layout and let git delete it with
-    /// the confirmed branch and commit, so git refuses if they changed meanwhile.
+    /// The worktree's terminals are stopped: let git delete it with the confirmed branch and
+    /// commit, so git refuses if they changed meanwhile. Its layout entry is forgotten only
+    /// once git has deleted it (`DialogOutcome::Deleted`).
     fn terminals_stopped(&mut self, ids: Vec<SessionId>) {
         let Some(Dialog::Delete {
             repo,
@@ -1903,8 +1904,6 @@ impl WorkspaceView {
             self.views.remove(&id);
             self.infos.remove(&id);
         }
-        dialogs::forget_worktree(&mut self.layout, worktree);
-        self.changed_at = Some(Instant::now());
         self.sessions_gen += 1;
         self.infos_at = None;
         let ws = Arc::clone(&self.ws);
@@ -2109,6 +2108,10 @@ impl WorkspaceView {
                 self.terminals_stopped(ids);
             }
             DialogOutcome::Deleted => {
+                if let Dialog::Delete { worktree, .. } = &dialog {
+                    dialogs::forget_worktree(&mut self.layout, worktree);
+                    self.mark_changed();
+                }
                 self.start_refresh();
             }
             DialogOutcome::CloseConfirmed(None) => self.close_pane(),
@@ -2746,6 +2749,35 @@ mod tests {
         ));
         assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_delete_keeps_the_worktree_in_the_layout() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view.layout.collapsed.push("/r/other".into());
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        ws.checkout(Path::new("/r/app-x"), Some("moved"), "3");
+        h.view.delete_verified();
+        h.until(|v| {
+            delete_dialog(v).is_some_and(|(p, n, idle)| p.is_some() && n.is_some() && idle)
+        });
+        assert_eq!(
+            h.view.layout.selected.as_deref(),
+            Some(Path::new("/r/app-x"))
+        );
+        // Deleting for real drops it.
+        h.view.confirm_delete();
+        h.until(|v| v.dialog.is_none());
+        assert_ne!(
+            h.view.layout.selected.as_deref(),
+            Some(Path::new("/r/app-x"))
+        );
+        assert!(!h.view.layout.worktrees.contains_key(Path::new("/r/app-x")));
     }
 
     #[test]
