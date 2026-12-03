@@ -144,6 +144,7 @@ impl Policy {
                 kind,
                 state,
             } => {
+                let prev_kind = self.tracks.get(&session).and_then(|t| t.kind);
                 self.touch(session, worktree, label, kind);
                 let t = self.tracks.get_mut(&session).expect("just touched");
                 let prev = std::mem::replace(&mut t.state, state);
@@ -165,7 +166,14 @@ impl Policy {
                     AgentState::NoAgent => {
                         t.run_since = None;
                         if was_running && ran_long {
-                            return self.fire(now, session, Reason::Done, ctx);
+                            // The detector reports `NoAgent` with no kind once the agent has
+                            // exited; Done is about the agent that just stopped.
+                            let now_kind = std::mem::replace(&mut t.kind, prev_kind.or(kind));
+                            let out = self.fire(now, session, Reason::Done, ctx);
+                            if let Some(t) = self.tracks.get_mut(&session) {
+                                t.kind = now_kind;
+                            }
+                            return out;
                         }
                     }
                 }
@@ -372,6 +380,30 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].reason, Reason::Done);
         assert_eq!(n[0].title, "Claude finished");
+    }
+
+    #[test]
+    fn done_uses_previous_kind_when_detector_reports_none() {
+        let (mut p, t0) = pol();
+        p.observe(t0, st(1, Running), BG);
+        let exited = Event::State {
+            session: 1,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: None,
+            state: NoAgent,
+        };
+        let n = p.observe(t0 + ms(3000), exited, BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].title, "Claude finished");
+        // Afterwards it is a plain shell: a bell stays silent.
+        let bell = Event::Bell {
+            session: 1,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: None,
+        };
+        assert!(p.observe(t0 + ms(30_000), bell, BG).is_empty());
     }
 
     #[test]
