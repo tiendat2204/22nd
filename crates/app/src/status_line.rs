@@ -38,8 +38,10 @@ pub struct Focus {
     /// `Some(None)`: the system login; `Some(Some(label))`: a 22nd account.
     pub account: Option<Option<String>>,
     pub branch: Option<String>,
-    /// `+48 −0 · 3 files`.
+    /// `+48 −0 · 3 files`, or `3 changed` ([`changed_text`]) while there is no diffstat.
     pub diff: Option<String>,
+    /// `Some((ahead, behind))` when the branch tracks an upstream; `None` shows nothing.
+    pub sync: Option<(u32, u32)>,
     /// From the daemon's `Detail` (absent until it answers).
     pub pid: Option<i32>,
     pub uptime: Option<String>,
@@ -79,9 +81,10 @@ pub struct Segment<'a> {
 
 /// Priorities, highest kept longest.
 pub mod prio {
+    /// An error or reconnecting notice is the last thing dropped: it outranks everything.
+    pub const NOTICE: u8 = 110;
     pub const CLOCK: u8 = 100;
     pub const COUNTS: u8 = 90;
-    pub const NOTICE: u8 = 85;
     pub const STATE: u8 = 80;
     pub const AGENT: u8 = 75;
     pub const PTY: u8 = 60;
@@ -89,6 +92,7 @@ pub mod prio {
     pub const DIFF: u8 = 50;
     pub const ACCOUNT: u8 = 45;
     pub const UPTIME: u8 = 40;
+    pub const SYNC: u8 = 38;
     pub const PID: u8 = 35;
 }
 
@@ -142,6 +146,16 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             prio::DIFF,
             false,
             vec![Part::Text(Cow::Borrowed(diff), DIM)],
+        ));
+    }
+    if let Some((ahead, behind)) = f.sync {
+        out.push(seg(
+            prio::SYNC,
+            false,
+            crate::controls::sync_badges(true, ahead, behind)
+                .into_iter()
+                .map(Part::Badge)
+                .collect(),
         ));
     }
     if let Some(pid) = f.pid {
@@ -254,6 +268,21 @@ pub fn diff_text(insertions: u32, deletions: u32, files: u32) -> String {
         if files == 1 { "" } else { "s" }
     )
 }
+
+/// `3 changed`: the dirty-file count standing in while there is no diffstat.
+pub fn changed_text(files: u32) -> String {
+    format!("{files} changed")
+}
+
+/// `s` cut with `…` so it is at most `max_w` wide in the status font.
+pub fn fit_text(painter: &Painter, s: &str, max_w: f32) -> String {
+    crate::draw::fit_width(painter, s, fonts::status(), max_w)
+}
+
+/// Share of the width the location (`repo:branch`) may take.
+const LOCATION_SHARE: f32 = 0.30;
+/// Share of the right group's room one notice may take, so state facts keep a place.
+const NOTICE_SHARE: f32 = 0.3;
 
 /// Local wall-clock `(hour, minute, second)`.
 pub fn local_time() -> (u32, u32, u32) {
@@ -383,11 +412,29 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
     // The left part's must-haves: the session plate and the location.
     let session = BadgeKind::Session("[22nd]");
     let mut left_min = badge_width(&painter, &session) + LAYOUT_STATUS_PAD;
-    if let Some(loc) = &m.location {
+    let location = m
+        .location
+        .as_deref()
+        .map(|loc| fit_text(&painter, loc, inner.width() * LOCATION_SHARE));
+    if let Some(loc) = &location {
         left_min += text_width(&painter, loc) + LAYOUT_STATUS_PAD;
     }
     let available = (inner.width() - left_min - 2.0 * LAYOUT_STATUS_PAD).max(0.0);
-    let segs = segments(m);
+    let mut segs = segments(m);
+    for s in segs.iter_mut().filter(|s| s.priority == prio::NOTICE) {
+        let fixed: f32 = s
+            .parts
+            .iter()
+            .filter(|p| !matches!(p, Part::Text(..)))
+            .map(|p| part_width(&painter, p) + BADGE_SPACING)
+            .sum();
+        let room = (available * NOTICE_SHARE - fixed).max(0.0);
+        for p in &mut s.parts {
+            if let Part::Text(t, _) = p {
+                *t = fit_text(&painter, t, room).into();
+            }
+        }
+    }
     let widths: Vec<f32> = segs.iter().map(|s| segment_width(&painter, s)).collect();
     let prios: Vec<u8> = segs.iter().map(|s| s.priority).collect();
     let starts: Vec<bool> = segs.iter().map(|s| s.sep_before).collect();
@@ -438,7 +485,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
     left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     left.spacing_mut().item_spacing.x = LAYOUT_STATUS_PAD;
     badge(&mut left, session);
-    if let Some(loc) = &m.location {
+    if let Some(loc) = &location {
         text(&mut left, loc, FG);
     }
     if !m.tabs.is_empty() {
@@ -497,6 +544,7 @@ mod tests {
             account: Some(Some("work".into())),
             branch: Some("feat/rate-limit".into()),
             diff: Some(diff_text(48, 0, 3)),
+            sync: None,
             pid: Some(48213),
             uptime: Some(uptime(1000, 1761)),
         }
@@ -526,6 +574,65 @@ mod tests {
             "[claude] [RUN] [SYSTEM] [feat/rate-limit] +48 −0 · 3 files │ [3] [3] [6] │ pty 14 \
              │ 09:44"
         );
+    }
+
+    #[test]
+    fn agentless_focus_omits_agent_facts() {
+        let mut m = mockup();
+        m.focus = Focus {
+            branch: Some("main".into()),
+            ..Focus::default()
+        };
+        let flat = flat(&segments(&m));
+        assert_eq!(flat, "[main] │ [3] [3] [6] │ pty 14 │ 09:44");
+        assert!(!flat.contains("pid") && !flat.contains("RUN"));
+    }
+
+    #[test]
+    fn no_data_no_segment() {
+        let m = mockup();
+        let segs = segments(&m);
+        for p in [
+            prio::SYNC,
+            prio::DIFF,
+            prio::PID,
+            prio::UPTIME,
+            prio::ACCOUNT,
+        ] {
+            assert!(segs.iter().all(|s| s.priority != p), "{p}");
+        }
+    }
+
+    #[test]
+    fn sync_and_changed_fallback() {
+        let mut m = mockup();
+        m.focus.diff = Some(changed_text(2));
+        m.focus.sync = Some((2, 0));
+        assert_eq!(
+            flat(&segments(&m)),
+            "2 changed [2] │ [3] [3] [6] │ pty 14 │ 09:44"
+        );
+        m.focus.sync = Some((0, 3));
+        assert!(flat(&segments(&m)).contains("[0] [3]"));
+    }
+
+    #[test]
+    fn notice_outranks_everything() {
+        const { assert!(prio::NOTICE > prio::CLOCK && prio::CLOCK > prio::COUNTS) };
+        let mut m = mockup();
+        m.focus = focused();
+        m.notices = vec![Notice::Reconnecting];
+        let segs = segments(&m);
+        let prios: Vec<u8> = segs.iter().map(|s| s.priority).collect();
+        let starts: Vec<bool> = segs.iter().map(|s| s.sep_before).collect();
+        let keep = keep_by_priority(&vec![10.0; segs.len()], &prios, &starts, 0.0, 0.0, 10.0);
+        let kept: Vec<u8> = segs
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(s, _)| s.priority)
+            .collect();
+        assert_eq!(kept, [prio::NOTICE]);
     }
 
     #[test]
@@ -633,6 +740,30 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn long_notice_and_location_keep_state_visible() {
+        let mut m = mockup();
+        m.location = Some(format!("api-server:feat/{}", "very-long-branch-".repeat(4)));
+        m.focus = focused();
+        m.notices = vec![Notice::Lost("x".repeat(60))];
+        let out = render(&m, 800.0, 1.0);
+        let t = texts(&out);
+        assert!(t.iter().all(|(_, r)| r.min.x >= -0.5 && r.max.x <= 800.5));
+        assert!(t.iter().any(|(s, _)| s == "DAEMON LOST"), "{t:?}");
+        assert!(t.iter().any(|(s, _)| s == "RUN"), "{t:?}");
+        let loc = t
+            .iter()
+            .find(|(s, _)| s.starts_with("api-server:"))
+            .unwrap();
+        assert!(loc.0.ends_with('…'));
+        assert!(loc.1.width() <= 800.0 * LOCATION_SHARE + 0.5);
+        for (s, r) in &t {
+            if !s.starts_with("api-server:") && !s.contains("[22nd]") {
+                assert!(r.min.x >= loc.1.max.x || r.max.x <= loc.1.min.x, "{s}");
+            }
+        }
     }
 
     #[test]

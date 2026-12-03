@@ -6,7 +6,7 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Order, Rect, Sense,
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, vline};
-use twenty2nd_ui::tokens::{COLOR_DANGER, COLOR_DESTRUCTIVE, FONT_CAP_TRACKING};
+use twenty2nd_ui::tokens::{COLOR_DANGER, COLOR_DESTRUCTIVE, COLOR_SCRIM, FONT_CAP_TRACKING};
 
 use crate::theme::{FAINT, FG, HAIRLINE, PANEL};
 
@@ -43,8 +43,6 @@ const BODY_PAD_BOTTOM: f32 = 16.0;
 const TITLE_SIZE: f32 = 22.0;
 /// Height used before the band has been measured once.
 const FIRST_GUESS: f32 = 150.0;
-/// Dims the window behind the band (square fill, no stroke).
-const DIM: Color32 = Color32::from_rgba_premultiplied(5, 5, 6, 150);
 
 /// Colour of the top rule and the kind label.
 pub fn tone_colors(tone: Tone) -> (Color32, Color32) {
@@ -86,7 +84,7 @@ pub fn band<R>(
             let _band = ui.interact(rect, id.with("band"), Sense::click());
             let painter = ui.painter().clone();
             for r in dim_rects(screen, rect) {
-                painter.rect_filled(r, 0.0, DIM);
+                painter.rect_filled(r, 0.0, COLOR_SCRIM);
             }
             painter.rect_filled(rect, 0.0, PANEL);
             let (rule, kind_color) = tone_colors(spec.tone);
