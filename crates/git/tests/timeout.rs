@@ -62,3 +62,31 @@ fn timeouts_depend_on_the_command() {
         cmd::SLOW_TIMEOUT
     );
 }
+
+/// Fix round 2: after git exits and is reaped its pgid may be reused, so the group is never
+/// signalled then. A grandchild left holding the output pipe only delays the call by a bounded
+/// grace period; the output git wrote is still returned.
+#[test]
+fn finished_git_never_signals_its_group_and_returns_despite_held_pipes() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let marker = t.path().join("grandchild-done");
+    let alias = format!(
+        "alias.bg=!(sleep 1; touch {}; sleep 2) & echo hi",
+        marker.display()
+    );
+    let start = Instant::now();
+    let out = cmd::run_with_timeout(&repo, &["-c", &alias, "bg"], Duration::from_secs(30)).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(2800),
+        "held pipe stalled the call for {:?}",
+        start.elapsed()
+    );
+    assert_eq!(out.trim(), "hi");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        marker.exists(),
+        "a finished git's process group was signalled"
+    );
+}

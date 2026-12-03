@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use twenty2nd_client::workspace::WorkspaceError;
@@ -15,6 +16,50 @@ pub const QUICK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(20);
+
+/// After git exits: how long its output pipes may stay open (held by a grandchild) before the
+/// output read so far is used.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Reads a pipe to EOF on its own thread into a shared buffer.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(pipe: Option<impl Read + Send + 'static>) -> Drain {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = mpsc::channel();
+        let shared = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        Drain { buf, done }
+    }
+
+    /// The bytes read once the pipe closed, or by `until` (whatever arrived by then).
+    fn finish(self, until: Instant) -> Vec<u8> {
+        let _ = self
+            .done
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// The single builder for every git call: no optional locks (agents run git in
 /// the same worktrees), no credential prompts, no pager, stable English output.
@@ -61,39 +106,29 @@ pub fn run_with_timeout(
         .process_group(0)
         .spawn()?;
     let pgid = child.id() as i32;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
-        })
+    let stdout = Drain::start(child.stdout.take());
+    let stderr = Drain::start(child.stderr.take());
+    // Signal git's group only while git is unreaped: until then its pid (= the pgid) cannot
+    // name another process. Once reaped, the group is never signalled again.
+    let kill_unreaped = |child: &mut std::process::Child| {
+        // SAFETY: plain syscall; a negative pid addresses git's own process group, reserved
+        // while its leader is not reaped.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
     };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                kill_unreaped(&mut child);
+                return Err(e.into());
+            }
         }
         if Instant::now() >= deadline {
-            // SAFETY: plain syscall; a negative pid addresses git's own process group.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            let _ = child.kill();
-            let _ = child.wait();
-            // The readers end once every holder of the pipes is gone; not waited for, so a
-            // stray grandchild in another group cannot hold us here.
+            kill_unreaped(&mut child);
             return Err(WorkspaceError::TimedOut {
                 command: redact(&describe(args)),
                 after_secs: timeout.as_secs_f64().ceil() as u64,
@@ -101,11 +136,11 @@ pub fn run_with_timeout(
         }
         std::thread::sleep(POLL);
     };
-    // A finished git may leave a grandchild holding its pipes: stop that group too.
-    // SAFETY: as above; the group is empty (ESRCH) in the normal case.
-    unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
+    // git has exited; a grandchild may still hold the pipes. Wait a bounded time for EOF,
+    // then take what was read (all git itself wrote) and leave the reader threads behind.
+    let until = Instant::now() + READER_GRACE;
+    let out = stdout.finish(until);
+    let err = stderr.finish(until);
     if status.success() {
         Ok(String::from_utf8_lossy(&out).into_owned())
     } else {
