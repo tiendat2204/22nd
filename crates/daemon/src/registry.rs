@@ -414,6 +414,18 @@ impl Registry {
     /// Refused while a takeover drains the daemon: the session is frozen and on its way to the
     /// new daemon, which serves (and can kill) it once the handoff is done.
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.kill_then(id, |_| {})
+    }
+
+    /// [`kill`](Self::kill), then `done(confirmed)` on the kill thread once termination is
+    /// over: `true` when the leader and every signalled process group are gone (after a
+    /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time.
+    /// Not called when the kill is refused (`Err`).
+    pub fn kill_then(
+        &self,
+        id: SessionId,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> anyhow::Result<()> {
         let entry = {
             let mut inner = lock(&self.inner);
             match inner.sessions.remove(&id) {
@@ -430,10 +442,11 @@ impl Registry {
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
-                kill::terminate(&entry.session, KILL_GRACE);
+                let confirmed = kill::terminate(&entry.session, KILL_GRACE);
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
                 drop(entry);
+                done(confirmed);
             })?;
         Ok(())
     }

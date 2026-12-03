@@ -129,9 +129,10 @@ pub enum ClientMsg {
     Kill {
         session: SessionId,
     },
-    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its process tree
-    /// is being terminated, or `Error { req: Some(req) }` when it was refused (no such
-    /// session, or it is being handed over to a new daemon).
+    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its whole process
+    /// tree is confirmed gone (after the SIGHUP grace and a SIGKILL if needed), or
+    /// `Error { req: Some(req) }` when it was refused (no such session, or it is being handed
+    /// over to a new daemon) or the processes could not be confirmed gone.
     KillReq {
         req: u32,
         session: SessionId,

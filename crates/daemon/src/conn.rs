@@ -173,7 +173,7 @@ pub fn serve(
 /// Apply one request. `false` once the connection is unusable.
 fn handle(
     msg: ClientMsg,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     registry: &Registry,
     tx: &Sender<RegistryEvent>,
 ) -> bool {
@@ -228,10 +228,26 @@ fn handle(
             .err()
             .map(|e| error(None, e)),
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
-        ClientMsg::KillReq { req, session } => Some(match registry.kill(session) {
-            Ok(()) => DaemonMsg::Killed { req, session },
-            Err(e) => error(Some(req), e),
-        }),
+        // Answered from the kill thread once the process tree is gone (or could not be
+        // confirmed gone): the app deletes the worktree only after `Killed`.
+        ClientMsg::KillReq { req, session } => {
+            let out = Arc::clone(shared);
+            registry
+                .kill_then(session, move |confirmed| {
+                    out.send(&if confirmed {
+                        DaemonMsg::Killed { req, session }
+                    } else {
+                        DaemonMsg::Error {
+                            req: Some(req),
+                            message: format!(
+                                "session {session}: its processes were still running after SIGKILL"
+                            ),
+                        }
+                    });
+                })
+                .err()
+                .map(|e| error(Some(req), e))
+        }
     };
     match reply {
         Some(msg) => shared.send(&msg),

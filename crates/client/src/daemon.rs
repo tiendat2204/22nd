@@ -2,7 +2,7 @@
 //!
 //! A reader thread applies `Screen` updates to local mirrors and `Info` to an info map, then
 //! calls the wakeup. `spawn`, `sessions` and `kill` are request/response (matched by `req`, 5 s
-//! timeout); everything else is fire-and-forget. When the daemon goes away the reader
+//! timeout, 8 s for `kill`); everything else is fire-and-forget. When the daemon goes away the reader
 //! reconnects (every 200 ms for 10 s), re-attaches what was attached and drops mirrors of
 //! sessions that no longer exist.
 //!
@@ -37,6 +37,9 @@ use twenty2nd_term::{Screen, Size};
 use crate::backend::{Backend, ConnectionState, Wakeup};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// A kill is answered once the process tree is gone: up to the daemon's 1 s SIGHUP grace plus
+/// 2 s to confirm a SIGKILL, with margin.
+const KILL_TIMEOUT: Duration = Duration::from_secs(8);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_RETRY: Duration = Duration::from_millis(50);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -317,17 +320,22 @@ impl Shared {
             lock(&self.pending).remove(&req);
             return Err(e);
         }
-        self.reply(req, &rx)
+        self.reply(req, &rx, REQUEST_TIMEOUT)
     }
 
-    /// Wait (5 s at most) for the answer to `req`; a daemon `Error` becomes `Err`.
-    fn reply(&self, req: u32, rx: &mpsc::Receiver<DaemonMsg>) -> anyhow::Result<DaemonMsg> {
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+    /// Wait (`timeout` at most) for the answer to `req`; a daemon `Error` becomes `Err`.
+    fn reply(
+        &self,
+        req: u32,
+        rx: &mpsc::Receiver<DaemonMsg>,
+        timeout: Duration,
+    ) -> anyhow::Result<DaemonMsg> {
+        match rx.recv_timeout(timeout) {
             Ok(DaemonMsg::Error { message, .. }) => Err(anyhow!(message)),
             Ok(msg) => Ok(msg),
             Err(RecvTimeoutError::Timeout) => {
                 lock(&self.pending).remove(&req);
-                bail!("daemon did not answer within 5 s")
+                bail!("daemon did not answer within {} s", timeout.as_secs())
             }
             Err(RecvTimeoutError::Disconnected) => bail!("daemon connection lost"),
         }
@@ -791,8 +799,9 @@ impl EpochScoped<'_> {
     }
 
     /// Kill the session's process tree and forget the session. `Ok` only once the daemon
-    /// acknowledged the kill; `Err` when it refused it (e.g. the session is being handed over
-    /// to a new daemon), did not answer within 5 s, or the connection dropped meanwhile (the
+    /// acknowledged the kill, which it does when the whole process tree is gone; `Err` when it
+    /// refused it (e.g. the session is being handed over to a new daemon), could not confirm
+    /// the processes gone, did not answer within 8 s, or the connection dropped meanwhile (the
     /// session may then still be running).
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
         let (req, rx) = self.shared.new_request();
@@ -806,7 +815,7 @@ impl EpochScoped<'_> {
             lock(&self.shared.pending).remove(&req);
             return Err(e);
         }
-        match self.shared.reply(req, &rx) {
+        match self.shared.reply(req, &rx, KILL_TIMEOUT) {
             Ok(DaemonMsg::Killed { session, .. }) if session == id => Ok(()),
             Ok(_) => bail!("daemon sent an unexpected reply to Kill"),
             Err(e) => Err(e.context(format!("kill session {id}"))),
