@@ -202,6 +202,30 @@ pub fn still_confirmed(
     }
 }
 
+/// The delete preview of `wt`, refused (`BranchCheckedOutElsewhere`) when another worktree
+/// of `repo` has the same branch checked out: deleting the branch would take it from under
+/// that worktree, so the dialog says so with Delete disabled before any terminal stops.
+pub fn delete_preview(
+    ws: &dyn Workspace,
+    repo: &Path,
+    wt: &Path,
+) -> Result<DeletePreview, WorkspaceError> {
+    let preview = ws.delete_preview(wt)?;
+    if let Some(branch) = &preview.branch {
+        let other = ws
+            .worktrees(repo)?
+            .into_iter()
+            .find(|w| w.path != wt && w.branch.as_ref() == Some(branch));
+        if let Some(other) = other {
+            return Err(WorkspaceError::BranchCheckedOutElsewhere {
+                branch: branch.clone(),
+                worktree: other.path,
+            });
+        }
+    }
+    Ok(preview)
+}
+
 /// The git half of a delete, run on the job thread once the worktree's terminals are
 /// stopped: check once more that nothing beyond what the user confirmed would be lost (the
 /// stopped terminals may have written files or committed), then delete with the confirmed

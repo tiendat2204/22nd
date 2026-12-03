@@ -1868,8 +1868,10 @@ impl WorkspaceView {
 
     fn open_delete(&mut self, repo: &Path, worktree: &Path) {
         let ws = Arc::clone(&self.ws);
-        let wt = worktree.to_owned();
-        let loading = self.jobs.spawn(move || ws.delete_preview(&wt));
+        let (root, wt) = (repo.to_owned(), worktree.to_owned());
+        let loading = self
+            .jobs
+            .spawn(move || dialogs::delete_preview(&*ws, &root, &wt));
         let terminals = self.terminals_in(worktree);
         self.dialog = Some(Dialog::Delete {
             repo: repo.to_owned(),
@@ -1900,6 +1902,7 @@ impl WorkspaceView {
     /// saw (same branch, same commit) do terminals stop and git delete (`delete_verified`).
     fn confirm_delete(&mut self) {
         if let Some(Dialog::Delete {
+            repo,
             worktree,
             verifying,
             note,
@@ -1908,8 +1911,11 @@ impl WorkspaceView {
         {
             *note = None;
             let ws = Arc::clone(&self.ws);
-            let wt = worktree.clone();
-            *verifying = Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+            let (root, wt) = (repo.clone(), worktree.clone());
+            *verifying = Some(
+                self.jobs
+                    .spawn(move || dialogs::delete_preview(&*ws, &root, &wt)),
+            );
         }
     }
 
@@ -2053,6 +2059,7 @@ impl WorkspaceView {
                         )
                     }
                     Dialog::Delete {
+                        repo,
                         worktree,
                         terminals,
                         preview,
@@ -2095,9 +2102,11 @@ impl WorkspaceView {
                                     *note = Some(dialogs::CHANGED_NOTE.to_owned());
                                     *terminals = self.terminals_in(worktree);
                                     let ws = Arc::clone(&self.ws);
-                                    let wt = worktree.clone();
+                                    let (root, wt) = (repo.clone(), worktree.clone());
                                     *loading =
-                                        Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+                                        Some(self.jobs.spawn(move || {
+                                            dialogs::delete_preview(&*ws, &root, &wt)
+                                        }));
                                 }
                                 Err(e) => *error = Some(e.to_string()),
                             }
@@ -2867,6 +2876,68 @@ mod tests {
             Some(Path::new("/r/app-x"))
         );
         assert!(!h.view.layout.worktrees.contains_key(Path::new("/r/app-x")));
+    }
+
+    #[test]
+    fn branch_checked_out_elsewhere_refuses_before_any_terminal_stops() {
+        let ws = Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![
+                wt("/r/app", "main", true),
+                wt("/r/app-x", "x", false),
+                wt("/r/app-y", "y", false),
+            ],
+        )]));
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // Another worktree checks out the same branch while the dialog is open.
+        ws.checkout(Path::new("/r/app-y"), Some("x"), "0");
+        h.view.confirm_delete();
+        h.until(|v| {
+            matches!(
+                &v.dialog,
+                Some(Dialog::Delete {
+                    preview: Some(Err(_)),
+                    verifying: None,
+                    ..
+                })
+            )
+        });
+        assert!(matches!(
+            &h.view.dialog,
+            Some(Dialog::Delete {
+                preview: Some(Err(WorkspaceError::BranchCheckedOutElsewhere { .. })),
+                ..
+            })
+        ));
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+        assert!(h.view.layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 3);
+        // Opening it again refuses up front too.
+        h.view.dialog = None;
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| {
+            matches!(
+                &v.dialog,
+                Some(Dialog::Delete {
+                    preview: Some(Err(_)),
+                    loading: None,
+                    ..
+                })
+            )
+        });
     }
 
     #[test]
