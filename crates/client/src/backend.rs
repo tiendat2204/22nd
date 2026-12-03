@@ -26,7 +26,11 @@ pub trait Backend: Send + Sync {
     fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()>;
     fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()>;
     fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()>;
-    /// Kill the session's process tree and forget the session.
+    /// Kill the session's process tree and forget the session. `Ok` ⇒ the process tree is
+    /// gone: the leader and every process group of the session were confirmed exited (after
+    /// SIGKILL if they ignored SIGHUP), so nothing of it still runs in its directory. `Err`
+    /// when that could not be confirmed (or the kill was refused): it may still be running.
+    /// Blocks until then (a few seconds at most); never call it on the UI thread.
     fn kill(&self, id: SessionId) -> anyhow::Result<()>;
     /// Latest mirrored screen.
     fn screen(&self, id: SessionId) -> Option<Screen>;

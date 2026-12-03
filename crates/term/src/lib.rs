@@ -1,6 +1,7 @@
 //! Terminal core for 22nd: PTY session and screen snapshot.
 
 mod input;
+pub mod kill;
 mod screen;
 mod session;
 pub mod state;
