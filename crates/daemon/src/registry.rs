@@ -521,8 +521,20 @@ impl Registry {
             });
         if let Err(e) = spawned {
             // The session (moved into the closure) was dropped, which SIGKILLs its child; it
-            // could not be confirmed gone.
-            self.finish_kill(id, false);
+            // could not be confirmed gone. This caller hears it once, through `Err`: its own
+            // waiter (the first) is dropped uncalled. Kills that joined meanwhile hear `false`.
+            let mut waiters = lock(&self.inner)
+                .terminating
+                .remove(&id)
+                .map(|t| t.waiters)
+                .unwrap_or_default();
+            if !waiters.is_empty() {
+                drop(waiters.remove(0));
+            }
+            self.broadcast(RegistryEvent::Removed(id));
+            for done in waiters {
+                done(false);
+            }
             return Err(e.into());
         }
         Ok(())
