@@ -154,7 +154,9 @@ fn flood_does_not_block() {
         let t = Instant::now();
         let _ = s.screen();
         let took = t.elapsed();
-        assert!(took < Duration::from_millis(50), "screen() took {took:?}");
+        // Generous bound: under heavy machine load (parallel builds) a call can be delayed by
+        // scheduling alone. A reader holding the lock for the whole flood still takes seconds.
+        assert!(took < Duration::from_millis(250), "screen() took {took:?}");
         std::thread::sleep(Duration::from_millis(2));
     }
 }

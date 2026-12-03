@@ -242,7 +242,7 @@ fn paths_respect_env() {
     let saved = std::env::var_os("TWENTY2ND_HOME");
 
     std::env::set_var("TWENTY2ND_HOME", "/tmp/x");
-    let p = Paths::from_env();
+    let p = Paths::from_env().unwrap();
     assert_eq!(p.root, PathBuf::from("/tmp/x"));
     assert_eq!(p.socket(), PathBuf::from("/tmp/x/daemon.sock"));
     assert_eq!(p.lock(), PathBuf::from("/tmp/x/daemon.lock"));
@@ -251,7 +251,7 @@ fn paths_respect_env() {
     assert_eq!(p.layout(), PathBuf::from("/tmp/x/layout.json"));
 
     std::env::remove_var("TWENTY2ND_HOME");
-    let p = Paths::from_env();
+    let p = Paths::from_env().unwrap();
     assert!(
         p.socket()
             .ends_with("Library/Application Support/22nd/daemon.sock"),
@@ -261,6 +261,28 @@ fn paths_respect_env() {
 
     if let Some(v) = saved {
         std::env::set_var("TWENTY2ND_HOME", v);
+    }
+}
+
+#[test]
+fn paths_without_home_is_an_error_not_a_system_path() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_t = std::env::var_os("TWENTY2ND_HOME");
+    let saved_h = std::env::var_os("HOME");
+    std::env::remove_var("TWENTY2ND_HOME");
+    for unset in [true, false] {
+        if unset {
+            std::env::remove_var("HOME");
+        } else {
+            std::env::set_var("HOME", "");
+        }
+        assert!(Paths::from_env().is_err(), "HOME unset={unset}");
+    }
+    if let Some(v) = saved_t {
+        std::env::set_var("TWENTY2ND_HOME", v);
+    }
+    if let Some(v) = saved_h {
+        std::env::set_var("HOME", v);
     }
 }
 
