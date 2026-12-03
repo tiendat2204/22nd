@@ -80,6 +80,24 @@ pub fn width(painter: &Painter, s: &str, font: FontId) -> f32 {
         .x
 }
 
+/// `s` cut with a trailing `…` so it is at most `max_w` wide in `font` (whole when it fits).
+pub fn fit_width(painter: &Painter, s: &str, font: FontId, max_w: f32) -> String {
+    if width(painter, s, font.clone()) <= max_w {
+        return s.to_owned();
+    }
+    // Largest char count whose ellipsized form fits (the width grows with the count).
+    let (mut lo, mut hi) = (1, s.chars().count());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(painter, &ellipsize(s, mid), font.clone()) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    ellipsize(s, lo)
+}
+
 /// Shorten `s` to at most `max` chars with a trailing ellipsis.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {

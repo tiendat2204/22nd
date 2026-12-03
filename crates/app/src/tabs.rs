@@ -86,83 +86,190 @@ pub enum TabAction {
     SplitDown,
 }
 
-/// Draw the tab bar for `tabs` with `active` highlighted. The hatched strip drags the window.
-pub fn show(ui: &mut egui::Ui, rect: Rect, tabs: &[TabInfo], active: usize) -> Option<TabAction> {
+/// A tab never shrinks below this (it ellipsizes its name instead); past that the strip scrolls.
+pub const MIN_TAB_W: f32 = 112.0;
+
+/// What one tab bar shows and how its ids are salted.
+#[derive(Debug, Clone, Copy)]
+pub struct TabBarOptions {
+    /// Salts every id the bar creates (tabs, drag strip, scroll state): two bars in one frame,
+    /// e.g. one per split group, must be given different salts.
+    pub id_salt: egui::Id,
+    /// Show the split-right / split-down plates at the right end.
+    pub split_plates: bool,
+    /// Show the new-tab plate after the last tab.
+    pub new_tab_plate: bool,
+}
+
+impl TabBarOptions {
+    /// All plates on, ids salted with `id_salt`.
+    pub fn new(id_salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
+        Self {
+            id_salt: egui::Id::unique(id_salt),
+            split_plates: true,
+            new_tab_plate: true,
+        }
+    }
+
+    /// The `i`th tab's id.
+    pub fn tab_id(&self, i: usize) -> egui::Id {
+        self.id_salt.with(("tab", i))
+    }
+
+    fn drag_id(&self) -> egui::Id {
+        self.id_salt.with("drag")
+    }
+
+    fn scroll_id(&self) -> egui::Id {
+        self.id_salt.with("scroll")
+    }
+}
+
+/// Widths of the tabs in a strip `viewport` wide: natural widths while they fit, else the
+/// longest ones shrink to a common cap, never below `min` (the strip then scrolls).
+pub fn fit_widths(natural: &[f32], viewport: f32, min: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= viewport {
+        return natural.to_vec();
+    }
+    // Water-filling: the cap `c` where `sum(min(w, c)) == viewport`, floored at `min`.
+    let mut sorted: Vec<f32> = natural.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mut left = viewport;
+    let mut cap = viewport / natural.len().max(1) as f32;
+    for (k, w) in sorted.iter().enumerate() {
+        let share = left / (sorted.len() - k) as f32;
+        if *w <= share {
+            left -= w;
+        } else {
+            cap = share;
+            break;
+        }
+    }
+    let cap = cap.max(min);
+    natural.iter().map(|w| w.min(cap)).collect()
+}
+
+/// Where everything sits in one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// The scrolling strip of tabs.
+    pub viewport: Rect,
+    /// Tab rects at scroll offset 0 (may run past `viewport`).
+    pub tabs: Vec<Rect>,
+    pub content_w: f32,
+    pub new: Option<Rect>,
+    pub tools: Option<Rect>,
+}
+
+impl Plan {
+    /// Lay out `widths` (already fitted) inside `rect`. `tools_w` is the split plates' width
+    /// (0 for none); they are dropped when they would leave no room for a tab.
+    pub fn new(rect: Rect, natural: &[f32], tools_w: f32, opts: &TabBarOptions) -> Self {
+        let new_w = if opts.new_tab_plate {
+            PLATE_ICON_ONLY + 2.0 * CELL_PAD
+        } else {
+            0.0
+        };
+        let tools_w = if opts.split_plates && tools_w + new_w + MIN_TAB_W <= rect.width() {
+            tools_w
+        } else {
+            0.0
+        };
+        let strip_max = rect.max.x - tools_w;
+        let viewport = Rect::from_min_max(
+            rect.min,
+            pos2((strip_max - new_w).max(rect.min.x), rect.max.y),
+        );
+        let widths = fit_widths(natural, viewport.width(), MIN_TAB_W);
+        let mut x = rect.min.x;
+        let tabs: Vec<Rect> = widths
+            .iter()
+            .map(|w| {
+                let r = Rect::from_min_size(pos2(x, rect.min.y), vec2(*w, rect.height()));
+                x += w;
+                r
+            })
+            .collect();
+        let content_w = x - rect.min.x;
+        // After the last tab while they fit, else pinned to the strip's right end.
+        let new = opts.new_tab_plate.then(|| {
+            let nx = x.min(viewport.max.x);
+            Rect::from_min_size(pos2(nx, rect.min.y), vec2(new_w, rect.height()))
+        });
+        let tools =
+            (tools_w > 0.0).then(|| Rect::from_min_max(pos2(strip_max, rect.min.y), rect.max));
+        Self {
+            viewport,
+            tabs,
+            content_w,
+            new,
+            tools,
+        }
+    }
+
+    /// How far the strip can scroll.
+    pub fn max_offset(&self) -> f32 {
+        (self.content_w - self.viewport.width()).max(0.0)
+    }
+
+    /// The offset that brings tab `i` fully into view from `offset`.
+    pub fn reveal(&self, i: usize, offset: f32) -> f32 {
+        let Some(t) = self.tabs.get(i) else {
+            return offset;
+        };
+        let (a, b) = (t.min.x - self.viewport.min.x, t.max.x - self.viewport.min.x);
+        let vw = self.viewport.width();
+        let o = if a < offset {
+            a
+        } else if b > offset + vw {
+            b - vw
+        } else {
+            offset
+        };
+        o.clamp(0.0, self.max_offset())
+    }
+
+    /// The part of tab `i` that is visible and so clickable at `offset`.
+    pub fn visible_tab(&self, i: usize, offset: f32) -> Option<(Rect, Rect)> {
+        let t = self.tabs[i].translate(vec2(-offset, 0.0));
+        let vis = t.intersect(self.viewport);
+        (vis.width() > 0.0).then_some((t, vis))
+    }
+}
+
+/// Draw the tab bar for `tabs` with `active` highlighted inside `rect`. Tabs shrink and
+/// ellipsize, then the strip scrolls (wheel / trackpad), keeping the active tab in view. The
+/// hatched strip drags the window. Everything stays inside `rect`.
+pub fn show(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    tabs: &[TabInfo],
+    active: usize,
+    opts: &TabBarOptions,
+) -> Option<TabAction> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
     let mut action = None;
-    let mut x = rect.min.x;
     let icon_font = fonts::icon(13.0);
-    for (i, info) in tabs.iter().enumerate() {
-        let is_active = i == active;
-        let label = tab_label(i, &info.name, is_active);
-        let font = if is_active {
+    let fixed_w = PAD + 13.0 + GAP + GAP + PLATE_SM_ICON_ONLY + CLOSE_PAD;
+    let font_of = |is_active| {
+        if is_active {
             fonts::strong(FONT_BODY_SIZE)
         } else {
             fonts::body()
-        };
-        let text_w = draw::width(&painter, &label, font.clone());
-        let w = PAD + 13.0 + GAP + text_w + GAP + PLATE_SM_ICON_ONLY + CLOSE_PAD;
-        let tab = Rect::from_min_size(pos2(x, rect.min.y), vec2(w, rect.height()));
-        x += w;
-        let resp = ui
-            .interact(tab, egui::Id::unique(("22nd-tab", i)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let (bg, fg) = if is_active {
-            (FG, BG)
-        } else if resp.hovered() {
-            (SURFACE, FG)
-        } else {
-            (BG, DIM)
-        };
-        painter.rect_filled(tab, 0.0, bg);
-        let icon = painter.layout_no_wrap(tab_icon(info).to_string(), icon_font.clone(), fg);
-        painter.galley(
-            pos2(tab.min.x + PAD, tab.center().y - icon.size().y / 2.0),
-            icon,
-            fg,
-        );
-        painter.text(
-            pos2(tab.min.x + PAD + 13.0 + GAP, tab.center().y),
-            Align2::LEFT_CENTER,
-            &label,
-            font,
-            fg,
-        );
-        let close = Rect::from_min_size(
-            pos2(tab.max.x - CLOSE_PAD - PLATE_SM_ICON_ONLY, tab.min.y),
-            vec2(PLATE_SM_ICON_ONLY, tab.height()),
-        );
-        let closed = controls::in_rect(ui, close, false, |ui| {
-            controls::button(ui, close_action(info), true)
-                .on_hover_text("Close tab (⌘⇧W)")
-                .clicked()
-        });
-        vline(&painter, tab.max.x - 0.5, tab.y_range(), HAIRLINE);
-        if closed {
-            action = Some(TabAction::Close(i));
-        } else if resp.clicked() {
-            action = Some(TabAction::Select(i));
         }
-        if resp.clicked_by(PointerButton::Secondary) || resp.clicked_by(PointerButton::Middle) {
-            action = Some(TabAction::Close(i));
-        }
-    }
-    let new = Rect::from_min_size(
-        pos2(x, rect.min.y),
-        vec2(PLATE_ICON_ONLY + 2.0 * CELL_PAD, rect.height()),
-    );
-    let clicked = controls::in_rect(ui, new.shrink2(vec2(CELL_PAD, 0.0)), false, |ui| {
-        controls::button(ui, Action::NewTab, false)
-            .on_hover_text("New tab (⌘T)")
-            .clicked()
-    });
-    if clicked {
-        action = Some(TabAction::New);
-    }
-    vline(&painter, new.max.x - 0.5, new.y_range(), HAIRLINE);
+    };
+    let labels: Vec<String> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| tab_label(i, &t.name, i == active))
+        .collect();
+    let natural: Vec<f32> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| fixed_w + draw::width(&painter, l, font_of(i == active)))
+        .collect();
 
-    // Tools on the right: split right / split down, each with its shortcut.
     let hint_font = egui::FontId::monospace(11.5);
     let tools: [(Action, &str, TabAction); 2] = [
         (Action::SplitRight, "⌘D", TabAction::SplitRight),
@@ -173,16 +280,103 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, tabs: &[TabInfo], active: usize) -> O
         .map(|(_, k, _)| draw::width(&painter, k, hint_font.clone()) + 4.0 + 10.0)
         .sum();
     let tools_w = 2.0 * 10.0 + tools.len() as f32 * PLATE_ICON_ONLY + hints_w;
-    let tools_rect = Rect::from_min_max(pos2(rect.max.x - tools_w, rect.min.y), rect.max);
-    let fill = Rect::from_min_max(
-        pos2(new.max.x, rect.min.y),
-        pos2(tools_rect.min.x, rect.max.y),
-    );
+    let plan = Plan::new(rect, &natural, tools_w, opts);
+
+    // Scroll state: the offset, and what was active when it last followed the active tab.
+    let state_id = opts.scroll_id();
+    let (mut offset, seen): (f32, Option<(usize, usize)>) =
+        ui.data(|d| d.get_temp(state_id)).unwrap_or((0.0, None));
+    offset = offset.clamp(0.0, plan.max_offset());
+    if plan.max_offset() > 0.0 && ui.rect_contains_pointer(plan.viewport) {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        let d = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+        offset = (offset - d).clamp(0.0, plan.max_offset());
+    }
+    if seen != Some((active, tabs.len())) {
+        offset = plan.reveal(active, offset);
+    }
+    ui.data_mut(|d| d.insert_temp(state_id, (offset, Some((active, tabs.len())))));
+
+    let strip = painter.with_clip_rect(plan.viewport);
+    for (i, info) in tabs.iter().enumerate() {
+        let Some((tab, vis)) = plan.visible_tab(i, offset) else {
+            continue;
+        };
+        let is_active = i == active;
+        let font = font_of(is_active);
+        let full = &labels[i];
+        let label = draw::fit_width(&painter, full, font.clone(), tab.width() - fixed_w);
+        let mut resp = ui
+            .interact(vis, opts.tab_id(i), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if &label != full {
+            resp = resp.on_hover_text(full);
+        }
+        let (bg, fg) = if is_active {
+            (FG, BG)
+        } else if resp.hovered() {
+            (SURFACE, FG)
+        } else {
+            (BG, DIM)
+        };
+        strip.rect_filled(tab, 0.0, bg);
+        let icon = strip.layout_no_wrap(tab_icon(info).to_string(), icon_font.clone(), fg);
+        strip.galley(
+            pos2(tab.min.x + PAD, tab.center().y - icon.size().y / 2.0),
+            icon,
+            fg,
+        );
+        strip.text(
+            pos2(tab.min.x + PAD + 13.0 + GAP, tab.center().y),
+            Align2::LEFT_CENTER,
+            &label,
+            font,
+            fg,
+        );
+        let close = Rect::from_min_size(
+            pos2(tab.max.x - CLOSE_PAD - PLATE_SM_ICON_ONLY, tab.min.y),
+            vec2(PLATE_SM_ICON_ONLY, tab.height()),
+        );
+        // A close plate cut by the strip's edge is not drawn (nor clickable).
+        let closed = plan.viewport.contains_rect(close)
+            && controls::in_rect(ui, close, false, |ui| {
+                controls::button(ui, close_action(info), true)
+                    .on_hover_text("Close tab (⌘⇧W)")
+                    .clicked()
+            });
+        vline(&strip, tab.max.x - 0.5, tab.y_range(), HAIRLINE);
+        if closed {
+            action = Some(TabAction::Close(i));
+        } else if resp.clicked() {
+            action = Some(TabAction::Select(i));
+        }
+        // Middle click closes. TODO(context menu): a right click may open one later.
+        if resp.clicked_by(PointerButton::Middle) {
+            action = Some(TabAction::Close(i));
+        }
+    }
+    let after_tabs = plan.new.map_or(plan.viewport.max.x, |n| n.min.x);
+    if let Some(new) = plan.new {
+        let clicked = controls::in_rect(ui, new.shrink2(vec2(CELL_PAD, 0.0)), false, |ui| {
+            controls::button(ui, Action::NewTab, false)
+                .on_hover_text("New tab (⌘T)")
+                .clicked()
+        });
+        if clicked {
+            action = Some(TabAction::New);
+        }
+        vline(&painter, new.max.x - 0.5, new.y_range(), HAIRLINE);
+    }
+
+    // Right of the tabs: the hatched drag strip, then the split plates.
+    let fill_start = plan.new.map_or(after_tabs, |n| n.max.x);
+    let fill_end = plan.tools.map_or(rect.max.x, |t| t.min.x);
+    let fill = Rect::from_min_max(pos2(fill_start, rect.min.y), pos2(fill_end, rect.max.y));
     if fill.width() > 0.0 {
         hatch_clipped(&painter, fill.shrink2(vec2(0.0, 0.5)));
-        chrome::drag_area(ui, fill, egui::Id::unique("22nd-tabbar-drag"));
+        chrome::drag_area(ui, fill, opts.drag_id());
     }
-    if tools_rect.min.x >= new.max.x {
+    if let Some(tools_rect) = plan.tools {
         vline(&painter, tools_rect.min.x + 0.5, rect.y_range(), HAIRLINE);
         let inner = tools_rect.shrink2(vec2(10.0, 0.0));
         controls::in_rect(ui, inner, false, |ui| {
@@ -284,11 +478,143 @@ mod tests {
                 };
                 let mut out = ctx.run_ui(input, |ui| {
                     let bar = Rect::from_min_max(pos2(300.0, 0.0), pos2(1440.0, 36.0));
-                    assert_eq!(show(ui, bar, &tabs, 0), None);
+                    assert_eq!(show(ui, bar, &tabs, 0, &TabBarOptions::new("bar")), None);
                 });
                 out.textures_delta.clear();
                 twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
             }
         }
+    }
+
+    fn many(n: usize) -> Vec<TabInfo> {
+        (0..n)
+            .map(|i| tab(&format!("session-number-{i}"), false, false))
+            .collect()
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        run: impl FnMut(&mut egui::Ui),
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, run);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::install_style(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn widths_shrink_to_the_min_then_scroll() {
+        assert_eq!(fit_widths(&[100.0, 120.0], 300.0, 50.0), [100.0, 120.0]);
+        // 100 + 300 does not fit in 250: the long one gives way to the common cap.
+        assert_eq!(fit_widths(&[100.0, 300.0], 250.0, 50.0), [100.0, 150.0]);
+        assert_eq!(fit_widths(&[200.0; 10], 400.0, 50.0), [50.0; 10]);
+        assert_eq!(fit_widths(&[200.0; 10], 4000.0, 50.0), [200.0; 10]);
+    }
+
+    #[test]
+    fn thirty_tabs_stay_inside_a_narrow_bar() {
+        let bar = Rect::from_min_max(pos2(300.0, 0.0), pos2(700.0, 36.0));
+        let opts = TabBarOptions::new("bar");
+        let natural = vec![220.0; 30];
+        let plan = Plan::new(bar, &natural, 120.0, &opts);
+        assert!(plan.tabs.iter().all(|t| t.width() >= MIN_TAB_W));
+        assert!(plan.max_offset() > 0.0);
+        let new = plan.new.unwrap();
+        assert!(bar.contains_rect(new), "{new:?}");
+        assert!(bar.contains_rect(plan.tools.unwrap()));
+        assert!(new.min.x >= plan.viewport.max.x - 0.01);
+        for offset in [0.0, 500.0, plan.max_offset()] {
+            for i in 0..30 {
+                if let Some((_, vis)) = plan.visible_tab(i, offset) {
+                    assert!(bar.contains_rect(vis), "{i} at {offset}: {vis:?}");
+                    assert!(plan.viewport.contains_rect(vis));
+                }
+            }
+        }
+        // The last tab can be scrolled to, and revealing the active one finds it.
+        let last = plan.reveal(29, 0.0);
+        assert_eq!(last, plan.max_offset());
+        let (t, vis) = plan.visible_tab(29, last).unwrap();
+        assert_eq!(t, vis);
+        assert_eq!(plan.reveal(29, last), last);
+        assert!(plan.reveal(0, last) < 1.0);
+    }
+
+    #[test]
+    fn plates_are_optional_and_a_tiny_bar_drops_the_tools() {
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 36.0));
+        let mut opts = TabBarOptions::new("bar");
+        opts.split_plates = false;
+        opts.new_tab_plate = false;
+        let plan = Plan::new(bar, &[100.0], 120.0, &opts);
+        assert!(plan.new.is_none() && plan.tools.is_none());
+        assert_eq!(plan.viewport, bar);
+        let tiny = Rect::from_min_max(pos2(0.0, 0.0), pos2(150.0, 36.0));
+        let plan = Plan::new(tiny, &[100.0], 120.0, &TabBarOptions::new("bar"));
+        assert!(plan.tools.is_none() && plan.new.is_some());
+    }
+
+    #[test]
+    fn narrow_bar_paints_only_inside_itself() {
+        let ctx = ctx();
+        let bar = Rect::from_min_max(pos2(300.0, 0.0), pos2(700.0, 36.0));
+        let tabs = many(30);
+        let hover = vec![egui::Event::PointerMoved(pos2(400.0, 18.0))];
+        for events in [Vec::new(), hover] {
+            let out = frame(
+                &ctx,
+                |ui| {
+                    show(ui, bar, &tabs, 17, &TabBarOptions::new("bar"));
+                },
+                events,
+            );
+            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+            for s in &out.shapes {
+                let seen = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                assert!(
+                    seen.is_negative() || bar.expand(0.5).contains_rect(seen),
+                    "{seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_bars_in_one_frame_do_not_clash() {
+        let (a, b) = (TabBarOptions::new("group-a"), TabBarOptions::new("group-b"));
+        for i in 0..3 {
+            assert_ne!(a.tab_id(i), b.tab_id(i));
+        }
+        assert_ne!(a.tab_id(0), a.tab_id(1));
+        assert_ne!(a.drag_id(), b.drag_id());
+        let ctx = ctx();
+        let tabs = many(3);
+        let out = frame(
+            &ctx,
+            |ui| {
+                // Same tabs in two bars (egui forgives an id reused on the same rect).
+                let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 36.0));
+                show(ui, bar, &tabs, 0, &a);
+                show(ui, bar.translate(vec2(0.0, 60.0)), &tabs, 0, &b);
+            },
+            Vec::new(),
+        );
+        let clash = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains('\u{1f525}'),
+            _ => false,
+        });
+        assert!(!clash, "egui reported an id clash");
     }
 }

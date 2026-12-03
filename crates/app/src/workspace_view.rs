@@ -1536,7 +1536,13 @@ impl WorkspaceView {
             }
             None => (Vec::new(), 0),
         };
-        match tabs::show(ui, rect, &infos, active) {
+        match tabs::show(
+            ui,
+            rect,
+            &infos,
+            active,
+            &tabs::TabBarOptions::new("22nd-tabbar"),
+        ) {
             _ if self.epoch_pending => {}
             Some(TabAction::Select(i)) => self.run(Command::SelectTab(i)),
             Some(TabAction::Close(i)) => self.request_close_tab(Some(i)),
@@ -1799,6 +1805,13 @@ impl WorkspaceView {
             .and_then(|(_, _, d)| *d)
             .filter(|d| d.files > 0)
             .map(|d| status_line::diff_text(d.insertions, d.deletions, d.files));
+        if f.diff.is_none() {
+            // No diffstat yet (or it failed): the dirty-file count stands in.
+            f.diff = wt
+                .filter(|w| w.dirty_files > 0)
+                .map(|w| status_line::changed_text(w.dirty_files));
+        }
+        f.sync = wt.filter(|w| w.has_upstream).map(|w| (w.ahead, w.behind));
         let session = self
             .layout
             .worktrees
