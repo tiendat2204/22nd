@@ -267,10 +267,11 @@ impl Backend for InProcessBackend {
     fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
         let e = self.get(id)?;
         // Answered at once, on the caller's thread (no daemon to ask).
-        let history = e.session.history_size().min(u32::MAX as usize) as u32;
+        let (matches, base) = e.session.search_until(query, opts, &|| false)?;
         let result = SearchResult {
-            matches: e.session.search(query, opts),
-            history,
+            matches,
+            // Wraps at 2^32 rows; only `line + history` differences matter.
+            history: base as u32,
         };
         let ticket = self.shared.next_ticket.fetch_add(1, Ordering::Relaxed);
         *lock(&e.search) = Some((ticket, result));

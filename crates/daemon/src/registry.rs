@@ -145,7 +145,8 @@ struct Terminating {
 /// How a scrollback search ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SearchOutcome {
-    /// Matches (top to bottom, capped) and the scrollback size their lines are relative to.
+    /// Matches (top to bottom, capped) and the base their lines are relative to: rows ever
+    /// scrolled into history, mod 2^32 (see `Session::search_until`).
     Found(Vec<twenty2nd_term::Match>, u32),
     /// Abandoned because a takeover is draining the daemon; the client should hear that.
     Interrupted,
@@ -598,9 +599,10 @@ impl Registry {
         // Release the session before answering: a takeover waits for the last holder.
         drop(entry);
         match found {
-            Some((matches, history)) if current() && self.contains(id) => Some(
-                SearchOutcome::Found(matches, history.min(u32::MAX as usize) as u32),
-            ),
+            // The base wraps at 2^32 rows; only `line + base` differences matter.
+            Some((matches, base)) if current() && self.contains(id) => {
+                Some(SearchOutcome::Found(matches, base as u32))
+            }
             // A takeover takes the session out of the registry (also right after the last
             // chunk), so check it first.
             _ if lock(&self.inner).draining && current() => Some(SearchOutcome::Interrupted),

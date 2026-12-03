@@ -21,7 +21,8 @@ pub enum ConnectionState {
 pub struct SearchResult {
     /// At most 1000, top to bottom.
     pub matches: Vec<Match>,
-    /// Scrollback rows at search time: `line + history` is a position output does not move.
+    /// Rows ever scrolled into history at search time (mod 2^32): `line + history` is a
+    /// position output does not move, also once the scrollback is full.
     pub history: u32,
 }
 

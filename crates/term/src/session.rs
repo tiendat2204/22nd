@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -453,6 +453,9 @@ impl Threads {
 /// [`Frozen`] one handed over by another process (the child is not ours: exit code unknown).
 pub struct Session {
     term: Arc<Mutex<Term<EventProxy>>>,
+    /// Rows ever scrolled into history (updated under the `term` lock by the parser; starts at
+    /// the history size, so adopted sessions start where their scrollback is).
+    scrolled: Arc<AtomicU64>,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -747,6 +750,9 @@ impl Session {
         let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
+        let scrolled = Arc::new(AtomicU64::new(
+            lock(&parts.term).grid().history_size() as u64
+        ));
 
         // If a later thread fails to start, stop the ones already running before returning.
         let writer = spawn_thread("22nd-pty-writer", {
@@ -776,7 +782,8 @@ impl Session {
         let parser = spawn_thread("22nd-pty-parser", {
             let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
-            move || parse_loop(chunk_rx, term, wakeup)
+            let scrolled = Arc::clone(&scrolled);
+            move || parse_loop(chunk_rx, term, wakeup, scrolled)
         })
         .inspect_err(|_| {
             read_stop.signal();
@@ -785,6 +792,7 @@ impl Session {
 
         Ok(Session {
             term: parts.term,
+            scrolled,
             master: Some(master),
             input: parts.input,
             child: Mutex::new(child),
@@ -850,19 +858,20 @@ impl Session {
     }
 
     /// [`search`](Self::search) that asks `cancelled` before every chunk (`None` once it says
-    /// yes). Also returns the scrollback size the match lines are relative to, sampled with the
-    /// first chunk, so `line + history` positions are consistent.
+    /// yes). Also returns the base the match lines are relative to: the rows ever scrolled
+    /// into history, sampled with the first chunk, so `line + base` is a position that output
+    /// does not move, also once the scrollback is full (see [`search::advance_counted`]).
     pub fn search_until(
         &self,
         query: &str,
         opts: SearchOpts,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<(Vec<Match>, usize)> {
-        search::search_term_until(&self.term, query, opts, cancelled)
+    ) -> Option<(Vec<Match>, u64)> {
+        search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
     }
 
-    /// Rows of scrollback above the live screen. A match's absolute position is its line plus
-    /// this at search time, which output does not change (see [`Match`]).
+    /// Rows of scrollback above the live screen (capped at the scrollback size; anchor a
+    /// match with the base [`search_until`](Self::search_until) returns instead).
     pub fn history_size(&self) -> usize {
         lock(&self.term).grid().history_size()
     }
@@ -1073,7 +1082,10 @@ fn parse_loop(
     chunks: Receiver<Vec<u8>>,
     term: Arc<Mutex<Term<EventProxy>>>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
+    scrolled: Arc<AtomicU64>,
 ) {
+    // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
+    let piece = crate::scrollback_lines().clamp(64, 4096);
     let mut parser: Processor = Processor::new();
     let notify = || {
         if let Some(f) = lock(&wakeup).as_ref() {
@@ -1095,11 +1107,15 @@ fn parse_loop(
             None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match next {
-            Ok(chunk) => parser.advance(&mut *lock(&term), &chunk),
-            Err(RecvTimeoutError::Timeout) => parser.stop_sync(&mut *lock(&term)),
+            Ok(chunk) => {
+                search::advance_counted(&mut parser, &mut lock(&term), &chunk, &scrolled, piece)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t))
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 if parser.sync_timeout().sync_timeout().is_some() {
-                    parser.stop_sync(&mut *lock(&term));
+                    search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t));
                 }
                 notify();
                 return;

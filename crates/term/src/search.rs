@@ -6,13 +6,15 @@
 //! thread. Text is compared after canonical decomposition (NFD), so precomposed and decomposed
 //! forms of the same text match each other.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
@@ -234,46 +236,56 @@ fn match_line(hay: &[Ch], needle: &[char], out: &mut Vec<Match>) {
 /// Search the whole grid; matches are returned top to bottom, capped at `MAX_MATCHES` keeping
 /// those nearest the live screen.
 pub(crate) fn search_term<T>(term: &Mutex<Term<T>>, query: &str, opts: SearchOpts) -> Vec<Match> {
-    search_chunked(term, query, opts, CHUNK_CELLS, &|| false)
+    search_chunked_probe(term, None, query, opts, CHUNK_CELLS, &|| false, &|_| {})
         .map(|(m, _)| m)
         .unwrap_or_default()
 }
 
 /// [`search_term`] that asks `cancelled` before every chunk (`None` once it says yes) and also
-/// returns the scrollback size the lines are relative to: sampled under the same lock as the
-/// first chunk, with later chunks converted to it (output between chunks moves history, not
-/// the text), so `line + history` is consistent for every match.
+/// returns the base the lines are relative to: the count of rows ever scrolled into history
+/// (`scrolled`, kept by [`advance_counted`]; the scrollback size when `None`), sampled under
+/// the same lock as the first chunk, with later chunks converted to it (output between chunks
+/// moves rows, not the text). `line + base` is therefore a position output does not move, also
+/// once the scrollback is full.
 pub(crate) fn search_term_until<T>(
     term: &Mutex<Term<T>>,
+    scrolled: Option<&AtomicU64>,
     query: &str,
     opts: SearchOpts,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(Vec<Match>, usize)> {
-    search_chunked(term, query, opts, CHUNK_CELLS, cancelled)
+) -> Option<(Vec<Match>, u64)> {
+    search_chunked_probe(term, scrolled, query, opts, CHUNK_CELLS, cancelled, &|_| {})
 }
 
+#[cfg(test)]
 fn search_chunked<T>(
     term: &Mutex<Term<T>>,
     query: &str,
     opts: SearchOpts,
     chunk_cells: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(Vec<Match>, usize)> {
-    search_chunked_probe(term, query, opts, chunk_cells, cancelled, &|_| {})
+) -> Option<(Vec<Match>, u64)> {
+    search_chunked_probe(term, None, query, opts, chunk_cells, cancelled, &|_| {})
 }
 
-/// [`search_chunked`] that reports each chunk's copied cell count to `copied` (tests).
+/// The scan; reports each chunk's copied cell count to `copied` (tests).
 fn search_chunked_probe<T>(
     term: &Mutex<Term<T>>,
+    scrolled: Option<&AtomicU64>,
     query: &str,
     opts: SearchOpts,
     chunk_cells: usize,
     cancelled: &dyn Fn() -> bool,
     copied: &dyn Fn(usize),
-) -> Option<(Vec<Match>, usize)> {
+) -> Option<(Vec<Match>, u64)> {
+    // Read under the terminal lock: `advance_counted` updates the count under it too.
+    let position = |term: &Term<T>| match scrolled {
+        Some(n) => n.load(Ordering::Acquire),
+        None => term.grid().history_size() as u64,
+    };
     let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
     if needle.is_empty() {
-        return Some((Vec::new(), lock(term).grid().history_size()));
+        return Some((Vec::new(), position(&lock(term))));
     }
     // Chunks newest first; each holds its matches top to bottom.
     let mut chunks: Vec<Vec<Match>> = Vec::new();
@@ -281,35 +293,37 @@ fn search_chunked_probe<T>(
     let mut end = Some(i32::MAX);
     // Where the previous chunk cut a long line (matches from there down were its own).
     let mut cut: Option<i32> = None;
-    // History when the first chunk was copied; `prev` is the history `end` is relative to.
-    let mut base: Option<usize> = None;
-    let mut prev = 0usize;
+    // Position when the first chunk was copied; `prev` is the one `end` is relative to.
+    let mut base: Option<u64> = None;
+    let mut prev = 0u64;
     while let Some(e) = end {
         if cancelled() {
             return None;
         }
-        let (chunk, history, keep_above) = {
+        let (chunk, now, keep_above) = {
             let guard = lock(term);
             let grid = guard.grid();
-            let history = grid.history_size();
+            let now = position(&guard);
             let cols = grid.columns().max(1);
             // Rows a match can span (a wide char takes two cells, plus a spacer per row), and
             // a margin so a kept match never ends on a cut chunk's last row.
             let overlap = (2 * needle.len()).div_ceil(cols) + 2;
             let rows = (chunk_cells / cols).max(overlap + 2);
             // Rows pushed into history since the last chunk moved `end` up by as much.
-            let shift = |r: i32| r + prev as i32 - history as i32;
+            let pushed = now.wrapping_sub(prev).min(i32::MAX as u64 / 2) as i32;
+            let shift = |r: i32| r.saturating_sub(pushed);
             let e = if e == i32::MAX { e } else { shift(e) };
             let keep_above = cut.map(shift);
             let chunk = copy_chunk(&guard, e, rows, overlap);
-            (chunk, history, keep_above)
+            (chunk, now, keep_above)
         };
         copied(chunk.lines.iter().map(Vec::len).sum());
-        prev = history;
-        let first_history = *base.get_or_insert(history);
+        prev = now;
+        let first = *base.get_or_insert(now);
         end = chunk.next;
         cut = chunk.cut;
-        let delta = history as i32 - first_history as i32;
+        // Into the first chunk's coordinates (rows pushed since then moved these up).
+        let delta = now.wrapping_sub(first).min(i32::MAX as u64 / 2) as i32;
         let mut found = Vec::new();
         for raw in &chunk.lines {
             match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
@@ -331,6 +345,84 @@ fn search_chunked_probe<T>(
     // Drop the oldest excess.
     out.drain(..out.len().saturating_sub(MAX_MATCHES));
     Some((out, base.unwrap_or(prev)))
+}
+
+/// Feed `bytes` to `term`, adding to `scrolled` every row pushed into the primary screen's
+/// history, also once the scrollback is full and `history_size` stops growing. Bytes go in in
+/// pieces of at most `piece`, so that one piece cannot scroll more rows than the history holds
+/// (then the count would come out short); `piece` should not exceed the scrollback size.
+///
+/// A row is followed by its cells' address: alacritty rotates its ring of rows (and recycles
+/// the oldest row in place once full) rather than moving cells, so the row that was on top of
+/// the screen is found `k` rows up in history after `k` rows scrolled. Not counted: rows
+/// pushed while the alternate screen is active, or in the piece that switches screens, or by
+/// a resize (it reflows the rows anyway), and a burst over the history's size within one piece
+/// (e.g. a synchronized update holding many screens) counts as the history's size.
+pub(crate) fn advance_counted<T: EventListener>(
+    parser: &mut Processor<StdSyncHandler>,
+    term: &mut Term<T>,
+    bytes: &[u8],
+    scrolled: &AtomicU64,
+    piece: usize,
+) {
+    for part in bytes.chunks(piece.max(1)) {
+        count_scrolled(term, scrolled, |t| parser.advance(t, part));
+    }
+}
+
+/// Run `f` on `term` and add the rows it scrolled into history to `scrolled` (see
+/// [`advance_counted`]).
+pub(crate) fn count_scrolled<T>(
+    term: &mut Term<T>,
+    scrolled: &AtomicU64,
+    f: impl FnOnce(&mut Term<T>),
+) {
+    let top = top_row(term);
+    f(term);
+    let n = rows_scrolled(term, top);
+    if n > 0 {
+        scrolled.fetch_add(n, Ordering::AcqRel);
+    }
+}
+
+/// The addresses of the primary screen's top and bottom rows (`None` on the alternate
+/// screen).
+fn top_row<T>(term: &Term<T>) -> Option<[*const Cell; 2]> {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let grid = term.grid();
+    let bottom = grid.screen_lines() as i32 - 1;
+    Some([
+        &grid[Line(0)][Column(0)] as *const Cell,
+        &grid[Line(bottom)][Column(0)] as *const Cell,
+    ])
+}
+
+fn rows_scrolled<T>(term: &Term<T>, before: Option<[*const Cell; 2]>) -> u64 {
+    let Some([top, bottom]) = before else {
+        return 0;
+    };
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return 0;
+    }
+    let grid = term.grid();
+    let at = |line: i32, row: *const Cell| std::ptr::eq(&grid[Line(line)][Column(0)], row);
+    let screen = grid.screen_lines() as i32;
+    // Still on screen (moved down by a reverse index, or not at all): nothing scrolled out.
+    if (0..screen).any(|l| at(l, top)) {
+        return 0;
+    }
+    let history = grid.history_size() as i32;
+    if let Some(k) = (1..=history).find(|&k| at(-k, top)) {
+        return k as u64;
+    }
+    // The top row is gone with erased history (`CSI 3 J`): a scroll shorter than the screen
+    // still shows in how far the bottom row moved up.
+    if let Some(l) = (-history..screen - 1).rev().find(|&l| at(l, bottom)) {
+        return (screen - 1 - l) as u64;
+    }
+    (history + screen) as u64
 }
 
 /// Scroll so `line` is on screen; when it was not, put it in the middle row.
@@ -355,6 +447,7 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     fn spawn(script: &str, cols: u16, rows: u16) -> Session {
@@ -536,8 +629,8 @@ mod tests {
     fn history_is_reported_with_the_lines() {
         let text: String = (0..100).map(|i| format!("foo {i}\r\n")).collect();
         let t = feed(&text, 40, 10);
-        let (m, history) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
-        assert_eq!(history, lock(&t).grid().history_size());
+        let (m, history) = search_term_until(&t, None, "foo", o(true), &|| false).unwrap();
+        assert_eq!(history, lock(&t).grid().history_size() as u64);
         assert!(m.iter().all(|m| m.line + history as i32 >= 0));
     }
 
@@ -605,7 +698,7 @@ mod tests {
         assert_eq!(all.len(), 2 * 10, "{all:?}");
         for budget in [cols, 3 * cols, 7 * cols + 3, 64 * cols] {
             let copied = std::cell::Cell::new(0usize);
-            let got = search_chunked_probe(&t, "b99", o(true), budget, &|| false, &|n| {
+            let got = search_chunked_probe(&t, None, "b99", o(true), budget, &|| false, &|n| {
                 copied.set(copied.get().max(n));
             })
             .unwrap()
@@ -629,6 +722,110 @@ mod tests {
                 .0;
             assert_eq!(got, all, "budget={budget}");
         }
+    }
+
+    /// Final review S6: rows scrolled into history are counted also once the scrollback is
+    /// full (where `history_size` stops growing): the same as an uncapped terminal's history,
+    /// through scroll regions, reverse index, clears and erased history.
+    #[test]
+    fn scrolled_rows_are_counted_past_the_scrollback_cap() {
+        let dims = Dims { cols: 20, rows: 6 };
+        let capped = |n| {
+            Term::new(
+                Config {
+                    scrolling_history: n,
+                    ..Config::default()
+                },
+                &dims,
+                VoidListener,
+            )
+        };
+        let mut small = capped(50);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let scrolled = AtomicU64::new(0);
+        let mut stream = String::new();
+        for i in 0..400 {
+            stream.push_str(&format!("line {i}\r\n"));
+            match i % 50 {
+                // A scroll region not starting at the top: rows scroll, history does not.
+                10 => stream.push_str("\x1b[2;5r\x1b[5;1H\n\n\n\x1b[r\x1b[6;1H"),
+                // Reverse index at the top.
+                20 => stream.push_str("\x1b[1;1H\x1bM\x1bM\x1b[6;1H"),
+                // Clear the screen (scrolls the content into history) and erase history.
+                30 => stream.push_str("\x1b[2J\x1b[6;1H"),
+                40 => stream.push_str("\x1b[3J"),
+                _ => {}
+            }
+            if i % 7 == 0 {
+                advance_counted(&mut parser, &mut small, stream.as_bytes(), &scrolled, 16);
+                stream.clear();
+            }
+        }
+        advance_counted(&mut parser, &mut small, stream.as_bytes(), &scrolled, 16);
+        assert!(
+            scrolled.load(Ordering::Relaxed) > 4 * 50,
+            "the small one went past its cap many times"
+        );
+        // The reference: the same output without erasing history, and no cap.
+        let mut big2 = capped(100_000);
+        let mut p2 = Processor::<StdSyncHandler>::new();
+        let reference_scrolled = AtomicU64::new(0);
+        let all: String = (0..400)
+            .map(|i| {
+                let mut l = format!("line {i}\r\n");
+                match i % 50 {
+                    10 => l.push_str("\x1b[2;5r\x1b[5;1H\n\n\n\x1b[r\x1b[6;1H"),
+                    20 => l.push_str("\x1b[1;1H\x1bM\x1bM\x1b[6;1H"),
+                    30 => l.push_str("\x1b[2J\x1b[6;1H"),
+                    _ => {}
+                }
+                l
+            })
+            .collect();
+        advance_counted(&mut p2, &mut big2, all.as_bytes(), &reference_scrolled, 16);
+        assert_eq!(
+            reference_scrolled.load(Ordering::Relaxed),
+            big2.grid().history_size() as u64,
+            "below the cap the count is the history size"
+        );
+        assert_eq!(
+            scrolled.load(Ordering::Relaxed),
+            big2.grid().history_size() as u64
+        );
+    }
+
+    /// Final review S6: a match's `line + base` stays the same under output also once the
+    /// scrollback is full, and a scan does not drift between chunks while output arrives.
+    #[test]
+    fn anchors_are_stable_once_scrollback_is_full() {
+        let s = spawn(
+            "i=0; while [ $i -lt 6000 ]; do echo row$i; i=$((i+1)); done; echo DONE; read x; \
+             i=0; while [ $i -lt 300 ]; do echo more$i; i=$((i+1)); done; echo FIN; sleep 30",
+            40,
+            10,
+        );
+        wait_done(&s);
+        assert_eq!(
+            s.history_size(),
+            crate::scrollback_lines(),
+            "history is full"
+        );
+        let (m1, base1) = s.search_until("row5990", o(true), &|| false).unwrap();
+        assert_eq!(m1.len(), 1);
+        s.write(b"\n").unwrap();
+        let start = Instant::now();
+        while s.search("FIN", o(true)).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (m2, base2) = s.search_until("row5990", o(true), &|| false).unwrap();
+        assert_eq!(m2.len(), 1);
+        assert!(m2[0].line < m1[0].line, "output moved the line up");
+        assert_eq!(
+            i64::from(m1[0].line) + base1 as i64,
+            i64::from(m2[0].line) + base2 as i64,
+            "the anchor moved"
+        );
     }
 
     #[test]
