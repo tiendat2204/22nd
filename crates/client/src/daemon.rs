@@ -5,6 +5,10 @@
 //! timeout); everything else is fire-and-forget. When the daemon goes away the reader
 //! reconnects (every 200 ms for 10 s), re-attaches what was attached and drops mirrors of
 //! sessions that no longer exist.
+//!
+//! `connect_upgrading` also replaces a daemon of another build in place: the new daemon takes
+//! over every session (`22nd-daemon --takeover`) and this client reconnects into the same
+//! epoch, keeping its mirrors.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -21,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
+use twenty2nd_proto::build_id::build_id;
 use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
@@ -45,6 +50,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LAUNCHES: u32 = 5;
 /// Least time between two launches.
 const RELAUNCH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long an in-place upgrade may take until a daemon of the new build answers.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPGRADE_POLL: Duration = Duration::from_millis(50);
+/// After the takeover daemon gave up while the old daemon is still connected: how long to
+/// wait for a concurrent upgrade to land before keeping the old daemon.
+const UPGRADE_SETTLE: Duration = Duration::from_millis(500);
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -127,14 +138,14 @@ impl<'a> Launcher<'a> {
             return Ok(false);
         }
         self.count += 1;
-        self.last = Some((Instant::now(), launch(self.paths, self.exe)?));
+        self.last = Some((Instant::now(), launch(self.paths, self.exe, &[])?));
         Ok(true)
     }
 }
 
-/// Start `daemon_exe` detached (own session, no terminal), stderr appended to `daemon.log`.
-/// The returned flag turns true when the daemon process exits.
-fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
+/// Start `daemon_exe args…` detached (own session, no terminal), stderr appended to
+/// `daemon.log`. The returned flag turns true when the daemon process exits.
+fn launch(paths: &Paths, daemon_exe: &Path, args: &[&str]) -> anyhow::Result<Arc<AtomicBool>> {
     paths
         .ensure()
         .with_context(|| format!("create {}", paths.root.display()))?;
@@ -145,7 +156,8 @@ fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
         .open(paths.daemon_log())
         .with_context(|| format!("open {}", paths.daemon_log().display()))?;
     let mut cmd = Command::new(daemon_exe);
-    cmd.env("TWENTY2ND_HOME", &paths.root)
+    cmd.args(args)
+        .env("TWENTY2ND_HOME", &paths.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
@@ -178,6 +190,28 @@ fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
     Ok(exited)
 }
 
+/// What [`Shared::send_session`] does besides sending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionCommand {
+    Other,
+    Attach,
+    Kill,
+}
+
+/// Write `msg` on the current connection; on failure drop it so the reader reconnects.
+fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Result<()> {
+    let Some(stream) = writer.as_mut() else {
+        bail!("not connected to the daemon");
+    };
+    if let Err(e) = write_frame(stream, msg) {
+        // Let the reader notice and reconnect.
+        let _ = stream.shutdown(Shutdown::Both);
+        *writer = None;
+        bail!("daemon connection failed: {e}");
+    }
+    Ok(())
+}
+
 struct Shared {
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
@@ -193,6 +227,12 @@ struct Shared {
     wakeup: Mutex<Option<Wakeup>>,
     welcome: Mutex<Welcome>,
     closed: AtomicBool,
+    /// Set by `connect_upgrading` when it kept a daemon of another build.
+    upgrade_warning: Mutex<Option<String>>,
+    /// Test hook: runs in `send_session` after a Kill was written, before the caches are
+    /// updated (under the writer lock).
+    #[cfg(test)]
+    after_kill_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -210,14 +250,57 @@ impl Shared {
 
     fn send(&self, msg: &ClientMsg) -> anyhow::Result<()> {
         let mut writer = lock(&self.writer);
-        let Some(stream) = writer.as_mut() else {
+        write_locked(&mut writer, msg)
+    }
+
+    /// Send a command for session `id`, checked under the writer lock, so the check and the
+    /// send concern the same connection: `id` must be a session the connected daemon told us
+    /// about, and with `epoch` set, that daemon must be of this epoch (ids name other
+    /// sessions in another one). [`SessionCommand::Attach`] also starts mirroring `id` (`Ok` without
+    /// sending when it already is); [`SessionCommand::Kill`] forgets it once sent, still under the
+    /// lock, so a reconnect into another epoch cannot publish a session with the same id in
+    /// between and lose it.
+    fn send_session(
+        &self,
+        id: SessionId,
+        epoch: Option<u64>,
+        command: SessionCommand,
+        msg: &ClientMsg,
+    ) -> anyhow::Result<()> {
+        let attach = command == SessionCommand::Attach;
+        let mut writer = lock(&self.writer);
+        if writer.is_none() {
+            // An unscoped attach while reconnecting is remembered: the reconnect re-attaches
+            // every mirror of a session the new list still has.
+            if attach && epoch.is_none() && lock(&self.infos).contains_key(&id) {
+                lock(&self.mirrors).entry(id).or_insert(None);
+            }
             bail!("not connected to the daemon");
-        };
-        if let Err(e) = write_frame(stream, msg) {
-            // Let the reader notice and reconnect.
-            let _ = stream.shutdown(Shutdown::Both);
-            *writer = None;
-            bail!("daemon connection failed: {e}");
+        }
+        // A reconnect sets the welcome (and drops what another epoch told us) before it
+        // sets the writer: under the writer lock they describe the same daemon.
+        let current = lock(&self.welcome).epoch;
+        if let Some(epoch) = epoch.filter(|&e| e != current) {
+            bail!("session {id} belongs to daemon epoch {epoch:#x}, not the current {current:#x}");
+        }
+        if !lock(&self.infos).contains_key(&id) {
+            bail!("no such session: {id}");
+        }
+        if attach {
+            let mut mirrors = lock(&self.mirrors);
+            if mirrors.contains_key(&id) {
+                return Ok(());
+            }
+            mirrors.insert(id, None);
+        }
+        write_locked(&mut writer, msg)?;
+        if command == SessionCommand::Kill {
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.after_kill_write).as_ref() {
+                hook();
+            }
+            lock(&self.infos).remove(&id);
+            lock(&self.mirrors).remove(&id);
         }
         Ok(())
     }
@@ -423,6 +506,9 @@ impl DaemonClient {
                 epoch: 0,
             }),
             closed: AtomicBool::new(false),
+            upgrade_warning: Mutex::new(None),
+            #[cfg(test)]
+            after_kill_write: Mutex::new(None),
         });
         let reader = shared.resync(stream, welcome)?;
         std::thread::Builder::new()
@@ -470,6 +556,115 @@ impl DaemonClient {
         }
     }
 
+    /// Like [`connect_or_launch`](Self::connect_or_launch), and if the daemon that answers is
+    /// another build than `daemon_exe` (or refuses us, e.g. an older protocol), upgrade it in
+    /// place: launch `daemon_exe --takeover`, which takes over every session without
+    /// signalling it, and wait (up to 10 s) until a daemon of the new build answers. Other
+    /// clients of the old daemon reconnect on their own and keep their mirrors.
+    ///
+    /// When the upgrade does not happen (another upgrade holds the daemon busy, or it cannot
+    /// be taken over) but the old daemon is still connected, that client is returned, with
+    /// [`upgrade_warning`](Self::upgrade_warning) set, rather than an error: 500 ms after the
+    /// takeover daemon exited (time for a concurrent upgrade to land), or after the 10 s.
+    pub fn connect_upgrading(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
+        let want = build_id(daemon_exe)
+            .with_context(|| format!("build id of {}", daemon_exe.display()))?;
+        let current = match DaemonClient::connect_or_launch(paths, daemon_exe) {
+            Ok(client) if client.daemon_build() == want => return Ok(client),
+            Ok(client) => Some(client),
+            // `connect_or_launch` already launched and gave up.
+            Err(e) if daemon_absent(&e) => return Err(e),
+            // A daemon answered but refused us: it still accepts a takeover.
+            Err(_) => None,
+        };
+        let exited = launch(paths, daemon_exe, &["--takeover"])?;
+        let deadline = Instant::now() + UPGRADE_TIMEOUT;
+        let mut gave_up_at: Option<Instant> = None;
+        let failed = |why: &str| {
+            anyhow!(
+                "daemon upgrade failed: {why} (see {})",
+                paths.daemon_log().display()
+            )
+        };
+        loop {
+            match &current {
+                // Its reader reconnects when the old daemon exits.
+                Some(client) => {
+                    if client.daemon_build() == want
+                        && client.connection() == ConnectionState::Connected
+                    {
+                        return current.ok_or_else(|| failed("no client"));
+                    }
+                    if let ConnectionState::Lost(why) = client.connection() {
+                        return Err(failed(&why));
+                    }
+                }
+                None => {
+                    if let Ok(client) = DaemonClient::connect_with(paths, Some(daemon_exe)) {
+                        if client.daemon_build() == want {
+                            return Ok(client);
+                        }
+                    }
+                }
+            }
+            if let Some(client) = &current {
+                // A usable daemon is connected. Our takeover may have been refused because
+                // another one is in progress (this client then moves to the new build when it
+                // completes), or the daemon cannot be taken over at all: keep looking until
+                // the deadline, then keep the old daemon rather than fail. Once our takeover
+                // daemon has exited, a short settle is enough.
+                if exited.load(Ordering::SeqCst) {
+                    gave_up_at.get_or_insert_with(Instant::now);
+                }
+                let settled = gave_up_at.is_some_and(|t| t.elapsed() >= UPGRADE_SETTLE);
+                let connected = client.connection() == ConnectionState::Connected;
+                // A client still reconnecting (a concurrent upgrade may just have landed) is
+                // given until the deadline.
+                if (settled && connected) || Instant::now() >= deadline {
+                    if !connected {
+                        return Err(failed("no daemon of the new build answered within 10 s"));
+                    }
+                    let why = if exited.load(Ordering::SeqCst) {
+                        "the new daemon exited"
+                    } else {
+                        "no daemon of the new build answered within 10 s"
+                    };
+                    let warning = format!(
+                        "daemon upgrade failed: {why} (see {}); still using the running daemon (build {})",
+                        paths.daemon_log().display(),
+                        client.daemon_build()
+                    );
+                    eprintln!("22nd: {warning}");
+                    *lock(&client.shared.upgrade_warning) = Some(warning);
+                    return current.ok_or_else(|| failed("no client"));
+                }
+                std::thread::sleep(UPGRADE_POLL);
+                continue;
+            }
+            if exited.load(Ordering::SeqCst) {
+                // The takeover daemon gave up (or found nothing to take over and exited).
+                // One last look in case it handed over and a later one answers.
+                std::thread::sleep(UPGRADE_POLL);
+                if let Ok(client) = DaemonClient::connect_with(paths, Some(daemon_exe)) {
+                    if client.daemon_build() == want {
+                        return Ok(client);
+                    }
+                }
+                return Err(failed("the new daemon exited"));
+            }
+            if Instant::now() >= deadline {
+                return Err(failed("no daemon of the new build answered within 10 s"));
+            }
+            std::thread::sleep(UPGRADE_POLL);
+        }
+    }
+
+    /// Why [`connect_upgrading`](Self::connect_upgrading) kept a daemon of another build
+    /// instead of upgrading it; `None` when it did not.
+    pub fn upgrade_warning(&self) -> Option<String> {
+        lock(&self.shared.upgrade_warning).clone()
+    }
+
     /// Build id of the daemon we are connected to (changes after a reconnect).
     pub fn daemon_build(&self) -> String {
         lock(&self.shared.welcome).build.clone()
@@ -480,14 +675,92 @@ impl DaemonClient {
         lock(&self.shared.welcome).pid
     }
 
-    fn known(&self, id: SessionId) -> anyhow::Result<()> {
-        // Attach/Kill carry no request id, so the daemon cannot answer an unknown id; check
-        // against what the daemon has told us.
-        if lock(&self.shared.infos).contains_key(&id) {
-            Ok(())
-        } else {
-            bail!("no such session: {id}")
+    /// The daemon lineage this client is connected to (`DaemonMsg::Epoch`); `None` before the
+    /// first connection. Session ids are only meaningful within one epoch: it changes when a
+    /// different daemon (not an upgrade takeover) answers after a reconnect.
+    pub fn epoch(&self) -> Option<u64> {
+        Some(lock(&self.shared.welcome).epoch).filter(|&e| e != 0)
+    }
+
+    /// Session commands for ids learned under `epoch`: refused once the client is connected
+    /// to a daemon of another epoch, where the same id names another session. Callers that
+    /// keep ids across reconnects use this, with the [`epoch`](Self::epoch) the ids came from.
+    pub fn scoped(&self, epoch: u64) -> EpochScoped<'_> {
+        EpochScoped {
+            shared: &self.shared,
+            epoch: Some(epoch),
         }
+    }
+
+    fn unscoped(&self) -> EpochScoped<'_> {
+        EpochScoped {
+            shared: &self.shared,
+            epoch: None,
+        }
+    }
+}
+
+/// Session commands bound to one daemon epoch; see [`DaemonClient::scoped`]. Every command
+/// also requires a session the connected daemon told us about: these messages carry no
+/// request id, so the daemon could not answer an unknown one.
+pub struct EpochScoped<'a> {
+    shared: &'a Shared,
+    epoch: Option<u64>,
+}
+
+impl EpochScoped<'_> {
+    /// Start mirroring the session's screen; idempotent.
+    pub fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Attach,
+            &ClientMsg::Attach { session: id },
+        )
+    }
+
+    pub fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        let msg = ClientMsg::Input {
+            session: id,
+            bytes: bytes.to_vec(),
+        };
+        self.shared
+            .send_session(id, self.epoch, SessionCommand::Other, &msg)
+    }
+
+    pub fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        let size = clamp_size(size);
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Other,
+            &ClientMsg::Resize { session: id, size },
+        )?;
+        if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
+            info.size = size;
+        }
+        Ok(())
+    }
+
+    pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Other,
+            &ClientMsg::Scroll { session: id, lines },
+        )
+    }
+
+    /// Kill the session's process tree and forget the session.
+    pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.shared.send_session(
+            id,
+            self.epoch,
+            SessionCommand::Kill,
+            &ClientMsg::Kill { session: id },
+        )?;
+        self.shared.wake();
+        Ok(())
     }
 }
 
@@ -538,16 +811,7 @@ impl Backend for DaemonClient {
     }
 
     fn attach(&self, id: SessionId) -> anyhow::Result<()> {
-        self.known(id)?;
-        {
-            let mut mirrors = lock(&self.shared.mirrors);
-            if mirrors.contains_key(&id) {
-                return Ok(());
-            }
-            mirrors.insert(id, None);
-        }
-        // If this fails we are reconnecting, and the reconnect re-attaches every mirror.
-        self.shared.send(&ClientMsg::Attach { session: id })
+        self.unscoped().attach(id)
     }
 
     fn detach(&self, id: SessionId) {
@@ -557,32 +821,19 @@ impl Backend for DaemonClient {
     }
 
     fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
-        self.shared.send(&ClientMsg::Input {
-            session: id,
-            bytes: bytes.to_vec(),
-        })
+        self.unscoped().write(id, bytes)
     }
 
     fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
-        let size = clamp_size(size);
-        self.shared.send(&ClientMsg::Resize { session: id, size })?;
-        if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
-            info.size = size;
-        }
-        Ok(())
+        self.unscoped().resize(id, size)
     }
 
     fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
-        self.shared.send(&ClientMsg::Scroll { session: id, lines })
+        self.unscoped().scroll(id, lines)
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        self.known(id)?;
-        self.shared.send(&ClientMsg::Kill { session: id })?;
-        lock(&self.shared.infos).remove(&id);
-        lock(&self.shared.mirrors).remove(&id);
-        self.shared.wake();
-        Ok(())
+        self.unscoped().kill(id)
     }
 
     fn screen(&self, id: SessionId) -> Option<Screen> {
@@ -599,5 +850,103 @@ impl Backend for DaemonClient {
 
     fn set_wakeup(&self, f: Wakeup) {
         *lock(&self.shared.wakeup) = Some(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: SessionId, tag: &str) -> SessionInfo {
+        SessionInfo {
+            id,
+            tag: tag.into(),
+            title: None,
+            size: Size { cols: 80, rows: 24 },
+            exit: None,
+            status: Default::default(),
+        }
+    }
+
+    /// A connected client state with `writer` as its connection, in `epoch`.
+    fn shared(writer: UnixStream, epoch: u64) -> Arc<Shared> {
+        Arc::new(Shared {
+            paths: Paths {
+                root: PathBuf::from("/nonexistent"),
+            },
+            daemon_exe: None,
+            writer: Mutex::new(Some(writer)),
+            state: Mutex::new(ConnectionState::Connected),
+            mirrors: Mutex::new(HashMap::new()),
+            infos: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_req: AtomicU32::new(1),
+            wakeup: Mutex::new(None),
+            welcome: Mutex::new(Welcome {
+                build: String::new(),
+                pid: 1,
+                epoch,
+            }),
+            closed: AtomicBool::new(false),
+            upgrade_warning: Mutex::new(None),
+            after_kill_write: Mutex::new(None),
+        })
+    }
+
+    /// Fix C4: a reconnect into another epoch that lands while a kill is in flight must not
+    /// lose the new daemon's session that happens to have the same id.
+    #[test]
+    fn kill_racing_a_reconnect_keeps_the_new_epochs_session() {
+        let (old_conn, _old_daemon) = UnixStream::pair().unwrap();
+        let (new_conn, _new_daemon) = UnixStream::pair().unwrap();
+        let shared = shared(old_conn, 1);
+        lock(&shared.infos).insert(7, info(7, "old"));
+        lock(&shared.mirrors).insert(7, None);
+
+        // The reconnect, as `reconnect` + `resync` publish it: take the connection, switch
+        // the epoch and the session list, then publish the new connection.
+        let new_conn = Mutex::new(Some(new_conn));
+        let reconnected = Arc::new(AtomicBool::new(false));
+        let handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        *lock(&shared.after_kill_write) = Some(Box::new({
+            let shared = Arc::downgrade(&shared);
+            let reconnected = Arc::clone(&reconnected);
+            let handle = Arc::clone(&handle);
+            move || {
+                let shared = shared.upgrade().unwrap();
+                let conn = lock(&new_conn).take().unwrap();
+                let done = Arc::clone(&reconnected);
+                *lock(&handle) = Some(std::thread::spawn(move || {
+                    let mut writer = lock(&shared.writer);
+                    writer.take();
+                    lock(&shared.welcome).epoch = 2;
+                    lock(&shared.mirrors).clear();
+                    *lock(&shared.infos) = [(7, info(7, "new"))].into_iter().collect();
+                    *writer = Some(conn);
+                    done.store(true, Ordering::SeqCst);
+                }));
+                // Give it every chance to land in the middle of the kill.
+                let start = Instant::now();
+                while !reconnected.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_millis(300)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }));
+
+        EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        }
+        .kill(7)
+        .unwrap();
+        let t = lock(&handle).take().unwrap();
+        t.join().unwrap();
+        assert_eq!(
+            lock(&shared.infos).get(&7).map(|i| i.tag.clone()),
+            Some("new".to_owned()),
+            "the old epoch's kill removed the new epoch's session"
+        );
     }
 }

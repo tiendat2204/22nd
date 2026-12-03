@@ -39,9 +39,18 @@ fn reject(stream: &mut UnixStream, message: String) {
     let _ = write_frame(stream, &DaemonMsg::Error { req: None, message });
 }
 
-/// Read `Hello` and answer `Welcome`; `false` (after an `Error`) when the peer is not a
-/// compatible client.
-fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<bool, FrameError> {
+/// What the first frame asked for.
+enum First {
+    /// A compatible client; `Welcome` and `Epoch` were sent.
+    Client,
+    /// `ClientMsg::Takeover` from a newer daemon, with its handoff version.
+    Takeover(u32),
+    /// Refused (an `Error` was sent).
+    Rejected,
+}
+
+/// Read the first frame. For `Hello`, answer `Welcome` and `Epoch`.
+fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, FrameError> {
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
     match first {
@@ -51,15 +60,17 @@ fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<bool, F
                 stream,
                 format!("protocol mismatch: daemon {PROTOCOL_VERSION}, client {protocol}"),
             );
-            return Ok(false);
+            return Ok(First::Rejected);
         }
-        ClientMsg::Takeover { .. } => {
-            reject(stream, "takeover is not supported by this daemon".into());
-            return Ok(false);
+        ClientMsg::Takeover {
+            handoff_version, ..
+        } => {
+            stream.set_read_timeout(None)?;
+            return Ok(First::Takeover(handoff_version));
         }
         _ => {
             reject(stream, "expected Hello".into());
-            return Ok(false);
+            return Ok(First::Rejected);
         }
     }
     stream.set_read_timeout(None)?;
@@ -72,7 +83,7 @@ fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<bool, F
         },
     )?;
     write_frame(stream, &DaemonMsg::Epoch { epoch })?;
-    Ok(true)
+    Ok(First::Client)
 }
 
 /// The write side of the socket and which sessions this client mirrors. One lock, so a
@@ -109,10 +120,19 @@ impl Shared {
     }
 }
 
-/// Serve one connection until the peer goes away.
-pub fn serve(mut stream: UnixStream, registry: Arc<Registry>, build: &str, epoch: u64) {
-    if !matches!(handshake(&mut stream, build, epoch), Ok(true)) {
-        return;
+/// Serve one connection until the peer goes away. A takeover connection is passed to
+/// `takeover` with the peer's handoff version.
+pub fn serve(
+    mut stream: UnixStream,
+    registry: Arc<Registry>,
+    build: &str,
+    epoch: u64,
+    takeover: &dyn Fn(UnixStream, u32),
+) {
+    match handshake(&mut stream, build, epoch) {
+        Ok(First::Client) => {}
+        Ok(First::Takeover(version)) => return takeover(stream, version),
+        Ok(First::Rejected) | Err(_) => return,
     }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(mut reader) = stream.try_clone() else {

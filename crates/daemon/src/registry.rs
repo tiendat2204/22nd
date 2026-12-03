@@ -6,11 +6,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use twenty2nd_agent::{ProbeFactory, StatusProbe};
 use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Screen, Session, Size};
+use twenty2nd_term::{Frozen, Screen, Session, Size};
 
 use crate::kill;
 use crate::server::log;
@@ -37,8 +37,6 @@ type Probe = Arc<Mutex<Box<dyn StatusProbe>>>;
 struct Entry {
     session: Session,
     tag: String,
-    /// Basename of the program, the only part of the command we ever log.
-    program: String,
     size: Mutex<Size>,
     probe: Probe,
     /// Last info broadcast; the ticker compares against it.
@@ -136,6 +134,12 @@ impl Subscriber {
 struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
+    /// Set by `freeze_all` (an upgrade takeover is handing the sessions over): spawns are
+    /// refused and `list` answers from `frozen_list`.
+    draining: bool,
+    /// Spawns that took an id but are not inserted yet; `freeze_all` waits for them.
+    spawning: usize,
+    frozen_list: Vec<SessionInfo>,
 }
 
 /// Sessions by id. Never waits on a client: events go out through unbounded channels.
@@ -161,6 +165,9 @@ impl Registry {
             inner: Mutex::new(Inner {
                 next_id,
                 sessions: BTreeMap::new(),
+                draining: false,
+                spawning: 0,
+                frozen_list: Vec::new(),
             }),
             subscribers: Mutex::new(Vec::new()),
             probe_factory,
@@ -198,8 +205,16 @@ impl Registry {
         lock(&self.inner).next_id
     }
 
+    /// Ids are never reused: later spawns get at least `id`.
+    pub fn set_next_id(&self, id: SessionId) {
+        let mut inner = lock(&self.inner);
+        inner.next_id = inner.next_id.max(id);
+    }
+
+    /// No sessions and no takeover in progress.
     pub fn is_empty(&self) -> bool {
-        lock(&self.inner).sessions.is_empty()
+        let inner = lock(&self.inner);
+        inner.sessions.is_empty() && !inner.draining
     }
 
     pub fn contains(&self, id: SessionId) -> bool {
@@ -209,13 +224,39 @@ impl Registry {
     pub fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         let id = {
             let mut inner = lock(&self.inner);
+            if inner.draining {
+                bail!("the daemon is being upgraded; try again in a moment");
+            }
             let id = inner.next_id;
             inner.next_id += 1;
+            inner.spawning += 1;
             id
         };
         let size = clamp_size(size);
+        // The basename is the only part of the command we ever log.
         let program = basename(&spec.command.program);
-        let session = Session::spawn(spec.command, size)?;
+        let session = match Session::spawn(spec.command, size) {
+            Ok(s) => s,
+            Err(e) => {
+                lock(&self.inner).spawning -= 1;
+                return Err(e);
+            }
+        };
+        log(format_args!("spawn id={id} program={program}"));
+        let entry = self.entry_for(id, session, spec.tag, size);
+        let info = entry.info(id);
+        *lock(&entry.last_info) = Some(info.clone());
+        {
+            let mut inner = lock(&self.inner);
+            inner.sessions.insert(id, entry);
+            inner.spawning -= 1;
+        }
+        self.broadcast(RegistryEvent::Info(info));
+        Ok(id)
+    }
+
+    /// Wrap a session: a fresh probe, and hooks that feed it and broadcast `Dirty(id)`.
+    fn entry_for(&self, id: SessionId, session: Session, tag: String, size: Size) -> Arc<Entry> {
         let probe: Probe = Arc::new(Mutex::new((self.probe_factory)()));
         session.set_wakeup(Box::new({
             let probe = Arc::clone(&probe);
@@ -231,30 +272,103 @@ impl Registry {
             let probe = Arc::clone(&probe);
             move |event| lock(&probe).on_event(&event, Instant::now())
         }));
-        let entry = Arc::new(Entry {
+        Arc::new(Entry {
             session,
-            tag: spec.tag,
-            program,
+            tag,
             size: Mutex::new(size),
             probe,
             last_info: Mutex::new(None),
             exit_logged: Mutex::new(false),
-        });
-        log(format_args!("spawn id={id} program={}", entry.program));
-        let info = entry.info(id);
-        *lock(&entry.last_info) = Some(info.clone());
-        lock(&self.inner).sessions.insert(id, entry);
-        self.broadcast(RegistryEvent::Info(info));
-        Ok(id)
+        })
     }
 
-    /// Current info of every session, by id.
-    pub fn list(&self) -> Vec<SessionInfo> {
-        let entries: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
+    /// Add a session adopted from another daemon (or re-adopted after a failed takeover)
+    /// under its existing id. Clients get its `Info` and a fresh screen.
+    pub fn insert_adopted(&self, info: SessionInfo, session: Session) {
+        let id = info.id;
+        let entry = self.entry_for(id, session, info.tag, info.size);
+        log(format_args!("adopt id={id}"));
+        {
+            let mut inner = lock(&self.inner);
+            inner.next_id = inner.next_id.max(id + 1);
+            inner.sessions.insert(id, entry);
+        }
+        self.tick_one(id);
+        self.broadcast(RegistryEvent::Dirty(id));
+    }
+
+    /// Start draining (spawns are refused, `list` keeps answering with the sessions being
+    /// handed over), take every session out and freeze it. Children are not signalled.
+    ///
+    /// No registry lock is held while a session freezes: its parser thread may run the
+    /// wakeup hook, which broadcasts. A session that cannot be frozen (it has no pid) is
+    /// abandoned, not killed, and left out.
+    pub fn freeze_all(&self) -> Vec<(SessionInfo, Frozen)> {
+        lock(&self.inner).draining = true;
+        while lock(&self.inner).spawning > 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let snapshot: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
             .sessions
             .iter()
             .map(|(id, e)| (*id, Arc::clone(e)))
             .collect();
+        let infos: BTreeMap<SessionId, SessionInfo> =
+            snapshot.iter().map(|(id, e)| (*id, e.info(*id))).collect();
+        drop(snapshot);
+        let taken = {
+            let mut inner = lock(&self.inner);
+            let taken = std::mem::take(&mut inner.sessions);
+            inner.frozen_list = taken
+                .keys()
+                .filter_map(|id| infos.get(id).cloned())
+                .collect();
+            taken
+        };
+        let mut out = Vec::with_capacity(taken.len());
+        for (id, entry) in taken {
+            let Entry { session, size, .. } = unwrap_entry(entry);
+            let mut info = match infos.get(&id) {
+                Some(info) => info.clone(),
+                None => SessionInfo {
+                    id,
+                    tag: String::new(),
+                    title: session.title(),
+                    size: *lock(&size),
+                    exit: None,
+                    status: Default::default(),
+                },
+            };
+            match session.freeze() {
+                Ok(frozen) => {
+                    info.exit = frozen.exit.or(info.exit);
+                    out.push((info, frozen));
+                }
+                Err(e) => log(format_args!("freeze id={id} failed, left running: {e:#}")),
+            }
+        }
+        out
+    }
+
+    /// Leave draining: spawns work again and `list` reports the live sessions.
+    pub fn end_draining(&self) {
+        let mut inner = lock(&self.inner);
+        inner.draining = false;
+        inner.frozen_list.clear();
+    }
+
+    /// Current info of every session, by id.
+    pub fn list(&self) -> Vec<SessionInfo> {
+        let inner = lock(&self.inner);
+        if inner.draining {
+            return inner.frozen_list.clone();
+        }
+        let entries: Vec<(SessionId, Arc<Entry>)> = inner
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        drop(inner);
         entries.iter().map(|(id, e)| e.info(*id)).collect()
     }
 
@@ -291,10 +405,7 @@ impl Registry {
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
-                if let Some(pid) = entry.session.pid() {
-                    let fg = entry.session.foreground_pgid();
-                    kill::terminate_while(pid, fg, KILL_GRACE, || entry.session.exited().is_none());
-                }
+                kill::terminate(&entry.session, KILL_GRACE);
                 entry.log_exit_once(id);
                 // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
                 drop(entry);
@@ -308,29 +419,55 @@ impl Registry {
 
     /// Poll exit, title and agent status of every session; broadcast `Info` for changes.
     pub fn tick(&self) {
-        let entries: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
-            .sessions
-            .iter()
-            .map(|(id, e)| (*id, Arc::clone(e)))
-            .collect();
-        for (id, e) in entries {
-            let info = e.info(id);
-            if info.exit.is_some() {
-                e.log_exit_once(id);
-            }
-            let changed = {
-                let mut last = lock(&e.last_info);
-                if last.as_ref() == Some(&info) {
-                    false
-                } else {
-                    *last = Some(info.clone());
-                    true
-                }
-            };
-            if changed && self.contains(id) {
-                self.broadcast(RegistryEvent::Info(info));
-            }
+        let ids: Vec<SessionId> = lock(&self.inner).sessions.keys().copied().collect();
+        for id in ids {
+            self.tick_one(id);
         }
+    }
+
+    fn tick_one(&self, id: SessionId) {
+        let Some(e) = self.get(id) else {
+            return;
+        };
+        let info = e.info(id);
+        if info.exit.is_some() {
+            e.log_exit_once(id);
+            // Keep following the exited leader's group, so a later kill knows whether that
+            // pgid is still this session's (see `Session::leader_group_owned`).
+            e.session.leader_group_owned();
+        }
+        let changed = {
+            let mut last = lock(&e.last_info);
+            if last.as_ref() == Some(&info) {
+                false
+            } else {
+                *last = Some(info.clone());
+                true
+            }
+        };
+        drop(e);
+        if changed && self.contains(id) {
+            self.broadcast(RegistryEvent::Info(info));
+        }
+    }
+}
+
+/// Wait until nobody else holds the entry (other holders are short calls such as `screen`).
+fn unwrap_entry(mut entry: Arc<Entry>) -> Entry {
+    let start = Instant::now();
+    let mut warned = false;
+    loop {
+        match Arc::try_unwrap(entry) {
+            Ok(e) => return e,
+            Err(e) => entry = e,
+        }
+        if !warned && start.elapsed() > Duration::from_secs(1) {
+            warned = true;
+            log(format_args!(
+                "freeze: still waiting for a session to be released"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -352,6 +489,62 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    /// Follow-up A: killing a session whose leader was reaped long ago must not signal the
+    /// saved pid's group: that pid may since name an unrelated process group. Simulated by
+    /// standing in an unrelated group's pgid for the reaped leader's pid.
+    #[test]
+    fn kill_after_reap_never_signals_reused_pid() {
+        use std::os::unix::process::CommandExt;
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut unrelated = Reap(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let reused = unrelated.0.id() as i32;
+
+        let session = Session::spawn(sh("exit 0").command, Size { cols: 80, rows: 24 }).unwrap();
+        let start = Instant::now();
+        while session.exited().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "leader never exited"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!session.leader_group_owned());
+        // The session as `kill` sees it, but with the reaped leader's pid now reused.
+        struct Reused<'a>(&'a Session, i32);
+        impl kill::KillTarget for Reused<'_> {
+            fn leader_pid(&self) -> Option<i32> {
+                Some(self.1)
+            }
+            fn leader_group_owned(&self) -> bool {
+                self.0.leader_group_owned()
+            }
+            fn foreground_pgid(&self) -> Option<i32> {
+                self.0.foreground_pgid()
+            }
+            fn leader_alive(&self) -> bool {
+                self.0.exited().is_none()
+            }
+        }
+        kill::terminate(&Reused(&session, reused), Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            matches!(unrelated.0.try_wait(), Ok(None)),
+            "an unrelated process group was signalled"
+        );
     }
 
     /// Review finding I2: a client that never reads must not make its event queue grow with

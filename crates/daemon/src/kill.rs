@@ -26,46 +26,82 @@ pub fn group_exists(pgid: i32) -> bool {
     pgid > 1 && pid_exists(-pgid)
 }
 
-/// SIGHUP the foreground job's group and `pid`'s group, poll every 50 ms for up to `grace`
-/// until the leader and both groups are gone, then SIGKILL every group still answering.
-/// Blocks for at most about `grace`.
-pub fn terminate(pid: i32, fg_pgid: Option<i32>, grace: Duration) {
-    terminate_while(pid, fg_pgid, grace, || pid_exists(pid));
+/// What [`terminate`] needs to know about a session, asked again at every step.
+pub trait KillTarget {
+    /// The leader's pid (its own process group has the same id).
+    fn leader_pid(&self) -> Option<i32>;
+    /// The leader's group is still known to be the session's (see
+    /// `Session::leader_group_owned`): once the leader is reaped and its group has been
+    /// empty, the pid may name an unrelated group and must never be signalled.
+    fn leader_group_owned(&self) -> bool;
+    /// The PTY's foreground process group right now (`tcgetpgrp` on the master).
+    fn foreground_pgid(&self) -> Option<i32>;
+    /// The leader has not exited. Checking it may reap it.
+    fn leader_alive(&self) -> bool;
 }
 
-/// [`terminate`] with a custom liveness check for the leader: the daemon is the child's
-/// parent, so an exited child stays a zombie (and `kill(pid, 0)` keeps succeeding) until it is
-/// reaped. The groups are checked as well, so a job that survives the leader (a foreground
-/// agent or a background job ignoring SIGHUP) is still killed, also when the leader had
-/// already exited before the kill.
-pub fn terminate_while(
-    pid: i32,
-    fg_pgid: Option<i32>,
-    grace: Duration,
-    mut leader_alive: impl FnMut() -> bool,
-) {
-    let mut groups = vec![pid];
-    if let Some(g) = fg_pgid.filter(|&g| g != pid) {
-        groups.push(g);
+impl KillTarget for twenty2nd_term::Session {
+    fn leader_pid(&self) -> Option<i32> {
+        self.pid()
+    }
+
+    fn leader_group_owned(&self) -> bool {
+        twenty2nd_term::Session::leader_group_owned(self)
+    }
+
+    fn foreground_pgid(&self) -> Option<i32> {
+        twenty2nd_term::Session::foreground_pgid(self)
+    }
+
+    fn leader_alive(&self) -> bool {
+        self.exited().is_none()
+    }
+}
+
+/// Groups confirmed, right now, to belong to the session.
+fn confirmed_groups(t: &impl KillTarget) -> Vec<i32> {
+    let mut groups = Vec::new();
+    if let Some(pid) = t.leader_pid().filter(|_| t.leader_group_owned()) {
+        groups.push(pid);
+    }
+    if let Some(fg) = t.foreground_pgid() {
+        if !groups.contains(&fg) {
+            groups.push(fg);
+        }
     }
     groups.retain(|&g| g > 1);
+    groups
+}
+
+/// SIGHUP the session's groups (the leader's own, while it is known to be the session's, and
+/// the PTY's foreground job), poll every 50 ms for up to `grace` until the leader and those
+/// groups are gone, then SIGKILL every group still answering. Blocks for at most about
+/// `grace`.
+///
+/// Only groups confirmed at kill time are signalled, and each is followed only while it keeps
+/// answering (a pgid cannot be reused while its group has members): a job that survives the
+/// leader, a foreground agent or a background job ignoring SIGHUP, is still killed, also when
+/// the leader had already exited, but a pid reused by an unrelated group never is.
+pub fn terminate(t: &impl KillTarget, grace: Duration) {
+    let mut groups = confirmed_groups(t);
     for &g in &groups {
         signal_group(g, libc::SIGHUP);
     }
     let deadline = Instant::now() + grace;
     loop {
         // The leader first: checking it reaps it, so its zombie stops counting for its group.
-        let leader = leader_alive();
-        let live: Vec<i32> = groups
-            .iter()
-            .copied()
-            .filter(|&g| group_exists(g))
-            .collect();
-        if !leader && live.is_empty() {
+        let leader = t.leader_alive();
+        groups.retain(|&g| group_exists(g));
+        for g in confirmed_groups(t) {
+            if !groups.contains(&g) && group_exists(g) {
+                groups.push(g);
+            }
+        }
+        if !leader && groups.is_empty() {
             return;
         }
         if Instant::now() >= deadline {
-            for g in live {
+            for &g in &groups {
                 signal_group(g, libc::SIGKILL);
             }
             return;

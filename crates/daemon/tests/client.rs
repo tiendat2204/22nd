@@ -387,3 +387,67 @@ fn epoch_change_drops_mirrors() {
     let _ = new.kill();
     let _ = new.wait();
 }
+
+/// Follow-up B: a session id held from before an epoch change names a different session in
+/// the new daemon. Commands scoped to the old epoch are refused and never reach it; scoped to
+/// the current epoch they work. Unscoped commands on ids the daemon never told us are refused.
+#[test]
+fn stale_epoch_ids_are_refused() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let mut old = start_daemon(&paths);
+    daemons.add(old.id());
+    let client = DaemonClient::connect(&paths).expect("connect");
+    let old_epoch = client.epoch().expect("an epoch once connected");
+    let id = client.spawn(cat(), SIZE).unwrap();
+
+    // A new daemon (new epoch) whose first session has the same id.
+    let (_dir2, other) = temp_home();
+    let mut new = start_daemon_in(&other);
+    daemons.add(new.id());
+    let helper = DaemonClient::connect(&other).expect("helper");
+    let new_id = helper.spawn(cat(), SIZE).unwrap();
+    assert_eq!(new_id, id, "both daemons hand out the same first id");
+    helper.attach(new_id).unwrap();
+
+    old.kill().unwrap();
+    old.wait().unwrap();
+    std::fs::rename(other.socket(), paths.socket()).expect("move socket");
+    wait_until("Connected to the new daemon", TIMEOUT, || {
+        client.connection() == ConnectionState::Connected && client.daemon_pid() == new.id()
+    });
+    let new_epoch = client.epoch().expect("epoch");
+    assert_ne!(new_epoch, old_epoch);
+
+    let stale = client.scoped(old_epoch);
+    assert!(stale.write(id, b"STALE\r").is_err());
+    assert!(stale.resize(id, SIZE).is_err());
+    assert!(stale.scroll(id, 1).is_err());
+    assert!(stale.attach(id).is_err());
+    assert!(stale.kill(id).is_err());
+    std::thread::sleep(Duration::from_millis(300));
+    let listed: Vec<u64> = helper.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(listed, vec![new_id], "the new daemon's session was killed");
+    assert!(
+        !helper
+            .screen(new_id)
+            .is_some_and(|s| screen_has(&s, "STALE")),
+        "stale input reached the new daemon's session"
+    );
+
+    let current = client.scoped(new_epoch);
+    current.write(id, b"CURRENT\r").unwrap();
+    wait_until("current-epoch input", TIMEOUT, || {
+        helper
+            .screen(new_id)
+            .is_some_and(|s| screen_has(&s, "CURRENT"))
+    });
+
+    assert!(client.write(4242, b"x").is_err());
+    assert!(client.resize(4242, SIZE).is_err());
+    assert!(client.scroll(4242, 1).is_err());
+
+    kill_sessions(&helper);
+    let _ = new.kill();
+    let _ = new.wait();
+}
