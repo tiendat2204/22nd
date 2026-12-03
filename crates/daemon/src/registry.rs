@@ -394,11 +394,20 @@ impl Registry {
     }
 
     /// Forget the session now and kill its process tree on a background thread.
+    ///
+    /// Refused while a takeover drains the daemon: the session is frozen and on its way to the
+    /// new daemon, which serves (and can kill) it once the handoff is done.
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        let entry = lock(&self.inner)
-            .sessions
-            .remove(&id)
-            .ok_or_else(|| anyhow!("no such session: {id}"))?;
+        let entry = {
+            let mut inner = lock(&self.inner);
+            match inner.sessions.remove(&id) {
+                Some(entry) => entry,
+                None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
+                    bail!("session {id} is being handed over to a new daemon; try again")
+                }
+                None => bail!("no such session: {id}"),
+            }
+        };
         self.broadcast(RegistryEvent::Removed(id));
         std::thread::Builder::new()
             .name("22nd-kill".into())

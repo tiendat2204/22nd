@@ -228,6 +228,10 @@ fn handle(
             .err()
             .map(|e| error(None, e)),
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
+        ClientMsg::KillReq { req, session } => Some(match registry.kill(session) {
+            Ok(()) => DaemonMsg::Killed { req, session },
+            Err(e) => error(Some(req), e),
+        }),
     };
     match reply {
         Some(msg) => shared.send(&msg),

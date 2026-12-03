@@ -1323,3 +1323,48 @@ fn upgrade_refused_as_busy_returns_usable_client() {
     assert_eq!(ids, vec![id]);
     kill_sessions(&client);
 }
+
+/// Hardening H2: while a takeover drains the daemon, `List` still reports the frozen sessions
+/// but `Kill` is refused. The client must report that refusal instead of treating the written
+/// request as a kill (the app would then delete the worktree under a live agent).
+#[test]
+fn kill_refused_while_draining_is_an_error() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, _) = two_builds(&home);
+    let paths = home.paths();
+    let client = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(client.daemon_pid());
+    let id = client.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+
+    // A takeover in progress: it got Begin and holds on, so the daemon is draining.
+    let s = UnixStream::connect(paths.socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let (_, held) = twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("Begin");
+    let listed: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(listed, vec![id], "the frozen session is still listed");
+
+    let err = client
+        .kill(id)
+        .expect_err("a kill the daemon refused must not succeed");
+    assert!(format!("{err:#}").contains("handed over"), "{err:#}");
+    assert!(
+        client.info(id).is_some(),
+        "a refused kill forgot the session"
+    );
+
+    // The takeover gives up; the old daemon serves its sessions again and the kill works.
+    drop(held);
+    drop(s);
+    wait_until("the session to be served again", TIMEOUT, || {
+        client.write(id, b"x").is_ok() && client.kill(id).is_ok()
+    });
+    assert!(client.info(id).is_none());
+}

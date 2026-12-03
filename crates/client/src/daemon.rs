@@ -1,7 +1,7 @@
 //! `Backend` over the `22nd-daemon` socket: sessions outlive the app.
 //!
 //! A reader thread applies `Screen` updates to local mirrors and `Info` to an info map, then
-//! calls the wakeup. `spawn` and `sessions` are request/response (matched by `req`, 5 s
+//! calls the wakeup. `spawn`, `sessions` and `kill` are request/response (matched by `req`, 5 s
 //! timeout); everything else is fire-and-forget. When the daemon goes away the reader
 //! reconnects (every 200 ms for 10 s), re-attaches what was attached and drops mirrors of
 //! sessions that no longer exist.
@@ -229,8 +229,8 @@ struct Shared {
     closed: AtomicBool,
     /// Set by `connect_upgrading` when it kept a daemon of another build.
     upgrade_warning: Mutex<Option<String>>,
-    /// Test hook: runs in `send_session` after a Kill was written, before the caches are
-    /// updated (under the writer lock).
+    /// Test hook: runs in `send_session` after a kill request was written (under the writer
+    /// lock).
     #[cfg(test)]
     after_kill_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -257,9 +257,9 @@ impl Shared {
     /// send concern the same connection: `id` must be a session the connected daemon told us
     /// about, and with `epoch` set, that daemon must be of this epoch (ids name other
     /// sessions in another one). [`SessionCommand::Attach`] also starts mirroring `id` (`Ok` without
-    /// sending when it already is); [`SessionCommand::Kill`] forgets it once sent, still under the
-    /// lock, so a reconnect into another epoch cannot publish a session with the same id in
-    /// between and lose it.
+    /// sending when it already is). A kill forgets nothing here: the reader forgets the session
+    /// when the daemon acknowledges it (`Killed`), on the connection the kill went out on, so
+    /// a reconnect into another epoch cannot lose a session with the same id.
     fn send_session(
         &self,
         id: SessionId,
@@ -294,25 +294,34 @@ impl Shared {
             mirrors.insert(id, None);
         }
         write_locked(&mut writer, msg)?;
+        #[cfg(test)]
         if command == SessionCommand::Kill {
-            #[cfg(test)]
             if let Some(hook) = lock(&self.after_kill_write).as_ref() {
                 hook();
             }
-            lock(&self.infos).remove(&id);
-            lock(&self.mirrors).remove(&id);
         }
         Ok(())
     }
 
-    fn request(&self, make: impl FnOnce(u32) -> ClientMsg) -> anyhow::Result<DaemonMsg> {
+    /// Register a reply slot for a new request id.
+    fn new_request(&self) -> (u32, mpsc::Receiver<DaemonMsg>) {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(req, tx);
+        (req, rx)
+    }
+
+    fn request(&self, make: impl FnOnce(u32) -> ClientMsg) -> anyhow::Result<DaemonMsg> {
+        let (req, rx) = self.new_request();
         if let Err(e) = self.send(&make(req)) {
             lock(&self.pending).remove(&req);
             return Err(e);
         }
+        self.reply(req, &rx)
+    }
+
+    /// Wait (5 s at most) for the answer to `req`; a daemon `Error` becomes `Err`.
+    fn reply(&self, req: u32, rx: &mpsc::Receiver<DaemonMsg>) -> anyhow::Result<DaemonMsg> {
         match rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(DaemonMsg::Error { message, .. }) => Err(anyhow!(message)),
             Ok(msg) => Ok(msg),
@@ -332,6 +341,15 @@ impl Shared {
     fn dispatch(&self, msg: DaemonMsg) {
         match msg {
             DaemonMsg::Welcome { .. } | DaemonMsg::Epoch { .. } => {}
+            DaemonMsg::Killed { req, session } => {
+                // Forgotten here, on the connection the kill went out on (see `send_session`).
+                lock(&self.infos).remove(&session);
+                lock(&self.mirrors).remove(&session);
+                if let Some(tx) = lock(&self.pending).remove(&req) {
+                    let _ = tx.send(msg);
+                }
+                self.wake();
+            }
             DaemonMsg::Spawned { req, .. } | DaemonMsg::Sessions { req, .. } => {
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
@@ -751,16 +769,27 @@ impl EpochScoped<'_> {
         )
     }
 
-    /// Kill the session's process tree and forget the session.
+    /// Kill the session's process tree and forget the session. `Ok` only once the daemon
+    /// acknowledged the kill; `Err` when it refused it (e.g. the session is being handed over
+    /// to a new daemon), did not answer within 5 s, or the connection dropped meanwhile (the
+    /// session may then still be running).
     pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        self.shared.send_session(
+        let (req, rx) = self.shared.new_request();
+        let sent = self.shared.send_session(
             id,
             self.epoch,
             SessionCommand::Kill,
-            &ClientMsg::Kill { session: id },
-        )?;
-        self.shared.wake();
-        Ok(())
+            &ClientMsg::KillReq { req, session: id },
+        );
+        if let Err(e) = sent {
+            lock(&self.shared.pending).remove(&req);
+            return Err(e);
+        }
+        match self.shared.reply(req, &rx) {
+            Ok(DaemonMsg::Killed { session, .. }) if session == id => Ok(()),
+            Ok(_) => bail!("daemon sent an unexpected reply to Kill"),
+            Err(e) => Err(e.context(format!("kill session {id}"))),
+        }
     }
 }
 
@@ -919,6 +948,8 @@ mod tests {
                 *lock(&handle) = Some(std::thread::spawn(move || {
                     let mut writer = lock(&shared.writer);
                     writer.take();
+                    // In-flight requests fail at once.
+                    lock(&shared.pending).clear();
                     lock(&shared.welcome).epoch = 2;
                     lock(&shared.mirrors).clear();
                     *lock(&shared.infos) = [(7, info(7, "new"))].into_iter().collect();
@@ -935,12 +966,13 @@ mod tests {
             }
         }));
 
-        EpochScoped {
+        // The old daemon never acknowledged the kill: it is not known to have happened.
+        let killed = EpochScoped {
             shared: &shared,
             epoch: Some(1),
         }
-        .kill(7)
-        .unwrap();
+        .kill(7);
+        assert!(killed.is_err(), "an unacknowledged kill reported success");
         let t = lock(&handle).take().unwrap();
         t.join().unwrap();
         assert_eq!(
@@ -948,5 +980,46 @@ mod tests {
             Some("new".to_owned()),
             "the old epoch's kill removed the new epoch's session"
         );
+    }
+
+    /// Hardening H2: a kill succeeds only when the daemon acknowledges it; a refusal (here:
+    /// the session is being handed over) is an error and the session stays known.
+    #[test]
+    fn kill_waits_for_the_daemons_answer() {
+        let (conn, daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        lock(&shared.infos).insert(8, info(8, "w"));
+        // Play the daemon: refuse the first kill, acknowledge the second.
+        let fake = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let mut daemon = daemon;
+                for refuse in [true, false] {
+                    let (req, session) = match read_frame::<ClientMsg>(&mut daemon, MAX_FRAME) {
+                        Ok(ClientMsg::KillReq { req, session }) => (req, session),
+                        other => panic!("expected KillReq, got {other:?}"),
+                    };
+                    shared.dispatch(if refuse {
+                        DaemonMsg::Error {
+                            req: Some(req),
+                            message: format!("session {session} is being handed over"),
+                        }
+                    } else {
+                        DaemonMsg::Killed { req, session }
+                    });
+                }
+            }
+        });
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        let err = scoped.kill(7).expect_err("refused kill");
+        assert!(format!("{err:#}").contains("handed over"), "{err:#}");
+        assert!(lock(&shared.infos).contains_key(&7));
+        scoped.kill(8).unwrap();
+        assert!(!lock(&shared.infos).contains_key(&8));
+        fake.join().unwrap();
     }
 }
