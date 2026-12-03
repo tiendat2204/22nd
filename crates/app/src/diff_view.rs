@@ -9,6 +9,7 @@
 //! Keys: Esc closes, ↑/↓ pick a file, j/k scroll the diff, r reloads.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key, Layout, Rect, Sense, UiBuilder};
@@ -228,6 +229,8 @@ pub struct DiffView {
     /// Offset to apply to the list / diff on the next frame (keyboard moves).
     set_list_offset: Option<f32>,
     set_diff_offset: Option<f32>,
+    /// Id of the newest diff request; older queued requests skip their git call.
+    ticket: Arc<AtomicU64>,
     /// Bumped on every reload so scroll states of old diffs are not reused.
     generation: u64,
 }
@@ -258,6 +261,7 @@ impl DiffView {
             diff_offset: 0.0,
             set_list_offset: None,
             set_diff_offset: None,
+            ticket: Arc::new(AtomicU64::new(0)),
             generation: 0,
         }
     }
@@ -308,6 +312,30 @@ impl DiffView {
                 JobPoll::Gone => self.files = Files::Failed("the git job failed".to_owned()),
             }
         }
+        // A new selection starts its diff at once, dropping any pending one; the worker is
+        // serial, so a job that is no longer wanted skips itself (see `ticket`).
+        let want = self.current().cloned();
+        match want {
+            Some(file) if self.doc.path() != Some(file.path.as_str()) => {
+                let source = Arc::clone(&self.source);
+                let wt = self.wt.clone();
+                let path = file.path.clone();
+                let mine = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
+                let latest = Arc::clone(&self.ticket);
+                let job = self.jobs.spawn(move || {
+                    if latest.load(Ordering::SeqCst) != mine {
+                        return Err("superseded".to_owned());
+                    }
+                    source.diff(&wt, &file)
+                });
+                // The previous diff's rows are dropped here.
+                self.doc = Doc::Loading { path, job };
+                self.diff_offset = 0.0;
+                self.set_diff_offset = Some(0.0);
+            }
+            None if !matches!(self.doc, Doc::None) => self.doc = Doc::None,
+            _ => {}
+        }
         if let Doc::Loading { path, job } = &mut self.doc {
             let result = match job.poll() {
                 JobPoll::Pending => return,
@@ -319,21 +347,6 @@ impl DiffView {
                 Ok(doc) => Doc::Ready { path, doc },
                 Err(message) => Doc::Failed { path, message },
             };
-        }
-        let want = self.current().cloned();
-        match want {
-            Some(file) if self.doc.path() != Some(file.path.as_str()) => {
-                let source = Arc::clone(&self.source);
-                let wt = self.wt.clone();
-                let path = file.path.clone();
-                let job = self.jobs.spawn(move || source.diff(&wt, &file));
-                // The previous diff's rows are dropped here.
-                self.doc = Doc::Loading { path, job };
-                self.diff_offset = 0.0;
-                self.set_diff_offset = Some(0.0);
-            }
-            None if !matches!(self.doc, Doc::None) => self.doc = Doc::None,
-            _ => {}
         }
     }
 
@@ -385,6 +398,8 @@ impl DiffView {
             if down {
                 self.step(1, list.height());
             }
+            let typing = ui.ctx().egui_wants_keyboard_input();
+            let (j, k, r) = (j && !typing, k && !typing, r && !typing);
             if j {
                 self.set_diff_offset = Some(self.diff_offset + SCROLL_ROWS * ROW_H);
             }
@@ -485,6 +500,8 @@ impl DiffView {
                 .id_salt(("22nd-changes-list", self.generation)),
         );
         child.set_clip_rect(area.intersect(ui.clip_rect()));
+        // Rows are contiguous: the scroll pitch is the row height.
+        child.spacing_mut().item_spacing.y = 0.0;
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("22nd-changes-list-scroll", self.generation))
             .auto_shrink([false, false]);
@@ -510,6 +527,7 @@ impl DiffView {
         self.list_offset = out.state.clamped_offset().y;
         if let Some(i) = clicked {
             self.selected = i;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -521,7 +539,12 @@ impl DiffView {
             paint_file_strip(ui, strip, file);
         }
         hline(&painter, strip.max.y - 0.5, strip.x_range(), COLOR_RULE);
+        // A diff of another file (the selection just moved) is never shown as this one's.
+        let stale = self.doc.path() != self.current().map(|f| f.path.as_str());
         match &self.doc {
+            _ if stale => {
+                centered(&painter, area, "Loading diff…");
+            }
             Doc::None | Doc::Loading { .. } => {
                 centered(&painter, area, "Loading diff…");
             }
@@ -777,6 +800,7 @@ fn show_rows(
         key.1,
     )));
     child.set_clip_rect(area.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.y = 0.0;
     let mut scroll = egui::ScrollArea::both()
         .id_salt(("22nd-changes-diff-scroll", key.0, key.1))
         .auto_shrink([false, false]);
@@ -1244,5 +1268,106 @@ mod tests {
     fn path_split_keeps_the_filename() {
         assert_eq!(split_path("a/b/c.rs"), ("a/b/", "c.rs"));
         assert_eq!(split_path("c.rs"), ("", "c.rs"));
+    }
+
+    /// 200 files, instant diffs; the diff of `fNNN.rs` has one line `NNN`.
+    struct Many;
+
+    impl DiffSource for Many {
+        fn files(&self, _: &Path) -> Result<Vec<ChangedFile>, String> {
+            Ok((0..200)
+                .map(|i| ChangedFile {
+                    path: format!("f{i:03}.rs"),
+                    status: FileStatus::Modified,
+                    insertions: 1,
+                    deletions: 0,
+                    binary: false,
+                })
+                .collect())
+        }
+
+        fn diff(&self, _: &Path, file: &ChangedFile) -> Result<DiffDoc, String> {
+            Ok(DiffDoc::from_diff(FileDiff {
+                hunks: vec![Hunk {
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![Line {
+                        kind: LineKind::Add,
+                        text: format!("body of {}", file.path),
+                    }],
+                }],
+                ..FileDiff::default()
+            }))
+        }
+    }
+
+    #[test]
+    fn the_selected_file_stays_in_view_down_to_the_last_of_200() {
+        let mut h = Harness::with(Path::new("/x"), Arc::new(Many));
+        h.until_text(|t| has(t, "f000.rs"));
+        for _ in 0..199 {
+            h.key(Key::ArrowDown);
+        }
+        assert_eq!(h.view.selected, 199);
+        h.frame(vec![]);
+        let t = h.until_text(|t| has(t, "body of f199.rs"));
+        assert!(has(&t, "f199.rs"), "last file visible in the list: {t:?}");
+        // Rows are contiguous (no spacing): the end of the list is exactly 200 rows down.
+        let view_h = h.size.y - LAYOUT_TITLE_HEIGHT;
+        let want = 200.0 * FILE_ROW_H - view_h;
+        assert!(
+            (h.view.list_offset - want).abs() < 1.0,
+            "offset {} want {want}",
+            h.view.list_offset
+        );
+        // And back up: the first is visible again.
+        for _ in 0..199 {
+            h.key(Key::ArrowUp);
+        }
+        let t = h.until_text(|t| has(t, "body of f000.rs"));
+        assert!(has(&t, "f000.rs"));
+    }
+
+    /// Records the files asked for; the first diff call waits for the test.
+    struct Recorder {
+        calls: Mutex<Vec<String>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        first: std::sync::atomic::AtomicBool,
+    }
+
+    impl DiffSource for Recorder {
+        fn files(&self, wt: &Path) -> Result<Vec<ChangedFile>, String> {
+            Many.files(wt)
+        }
+
+        fn diff(&self, wt: &Path, file: &ChangedFile) -> Result<DiffDoc, String> {
+            self.calls.lock().unwrap().push(file.path.clone());
+            if !self.first.swap(true, Ordering::SeqCst) {
+                self.gate.lock().unwrap().recv().unwrap();
+            }
+            Many.diff(wt, file)
+        }
+    }
+
+    #[test]
+    fn the_latest_selection_wins_and_stale_jobs_skip_git() {
+        let (tx, rx) = mpsc::channel();
+        let rec = Arc::new(Recorder {
+            calls: Mutex::new(Vec::new()),
+            gate: Mutex::new(rx),
+            first: Default::default(),
+        });
+        let mut h = Harness::with(Path::new("/x"), rec.clone());
+        h.until_text(|t| has(t, "f000.rs"));
+        // f000's diff is stuck in git; the user moves on twice meanwhile.
+        h.key(Key::ArrowDown);
+        h.key(Key::ArrowDown);
+        assert_eq!(h.view.selected, 2);
+        let t = h.frame(vec![]).1;
+        assert!(has_sub(&texts(&t), "loading diff"));
+        tx.send(()).unwrap();
+        let t = h.until_text(|t| has(t, "body of f002.rs"));
+        assert!(!has(&t, "body of f000.rs") && !has(&t, "body of f001.rs"));
+        assert_eq!(*rec.calls.lock().unwrap(), ["f000.rs", "f002.rs"]);
     }
 }

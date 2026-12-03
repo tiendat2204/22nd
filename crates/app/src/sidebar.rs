@@ -689,8 +689,34 @@ fn worktree_row(
     let mut delete_clicked = false;
     let mut changes_clicked = false;
     let can_delete = wt.deletable && repo.is_some_and(|r| r.can_branch);
+    // Δ keeps its own cell: the trash plate takes the AGENT cell (far right) under the pointer.
+    match controls::dirty_badge(wt.dirty) {
+        Some(kind) => {
+            controls::in_rect(ui, delta, true, |ui| badge(ui, kind));
+            if wt.dirty.is_some_and(|d| d > 0) {
+                let r = ui.interact(
+                    delta.intersect(painter.clip_rect()),
+                    egui::Id::unique(("22nd-sidebar-wt-changes", &wt.path)),
+                    Sense::click(),
+                );
+                changes_clicked = r
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Show changes")
+                    .clicked();
+            }
+        }
+        None => {
+            painter.text(
+                pos2(delta.max.x - 6.0, row.center().y),
+                Align2::RIGHT_CENTER,
+                "–",
+                mono(11.0),
+                COLOR_G5,
+            );
+        }
+    }
     if can_delete && hovered {
-        let p = controls::in_rect(ui, delta, true, |ui| {
+        let p = controls::in_rect(ui, agent, true, |ui| {
             controls::button(ui, Action::DeleteWorktreeRow, true)
         });
         if p.on_hover_text("Delete worktree…").clicked() {
@@ -700,7 +726,7 @@ fn worktree_row(
         if can_delete {
             // The trash plate only shows under the pointer; assistive tech can still reach it.
             let r = ui.interact(
-                delta.intersect(painter.clip_rect()),
+                agent.intersect(painter.clip_rect()),
                 egui::Id::unique(("22nd-sidebar-wt-delete", &wt.path)),
                 Sense::click(),
             );
@@ -713,38 +739,13 @@ fn worktree_row(
             });
             delete_clicked |= r.clicked();
         }
-        match controls::dirty_badge(wt.dirty) {
-            Some(kind) => {
-                controls::in_rect(ui, delta, true, |ui| badge(ui, kind));
-                if wt.dirty.is_some_and(|d| d > 0) {
-                    let r = ui.interact(
-                        delta.intersect(painter.clip_rect()),
-                        egui::Id::unique(("22nd-sidebar-wt-changes", &wt.path)),
-                        Sense::click(),
-                    );
-                    changes_clicked = r
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Show changes")
-                        .clicked();
-                }
-            }
-            None => {
-                painter.text(
-                    pos2(delta.max.x - 6.0, row.center().y),
-                    Align2::RIGHT_CENTER,
-                    "–",
-                    mono(11.0),
-                    COLOR_G5,
-                );
-            }
-        }
+        controls::in_rect(ui, agent, true, |ui| {
+            badge(
+                ui,
+                BadgeKind::Agent(controls::agent_state(wt.state, wt.attention)),
+            )
+        });
     }
-    controls::in_rect(ui, agent, true, |ui| {
-        badge(
-            ui,
-            BadgeKind::Agent(controls::agent_state(wt.state, wt.attention)),
-        )
-    });
     hline(painter, row.max.y - 0.5, row.x_range(), RULE2);
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if let (true, Some(repo)) = (delete_clicked, repo) {
@@ -1023,6 +1024,61 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Move to `pos`, press and release; every action the sidebar reported.
+    fn click(model: &SidebarModel, pos: egui::Pos2) -> Vec<SidebarAction> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::install_style(&ctx);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut actions = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+            vec![],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(r(0.0, 0.0, 1440.0, 900.0)),
+                events,
+                ..Default::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| {
+                actions.extend(show(ui, r(0.0, 36.0, 300.0, 876.0), model, 48.0));
+            });
+            o.textures_delta.clear();
+        }
+        actions
+    }
+
+    #[test]
+    fn delta_and_trash_have_separate_hit_areas() {
+        let model = demo_model(&[3]);
+        let inner = r(0.0, 36.0, 299.0, 876.0);
+        let regions = side_regions(inner, 48.0);
+        let rows = list_layout(0.0, &model);
+        let (_, y) = rows
+            .iter()
+            .find(|(row, _)| matches!(row, ListRow::Worktree(0, 2)))
+            .unwrap();
+        let cy = regions.list.min.y + y.center();
+        let agent_right = regions.list.max.x - PAD;
+        let delta = pos2(agent_right - AGENT_W - DELTA_W / 2.0, cy);
+        let trash = pos2(agent_right - 11.0, cy);
+        let path = model.repos[0].worktrees[2].path.clone();
+        assert_eq!(click(&model, delta), vec![SidebarAction::OpenChanges(path)]);
+        let got = click(&model, trash);
+        assert!(
+            matches!(got.as_slice(), [SidebarAction::DeleteWorktree { .. }]),
+            "{got:?}"
+        );
     }
 
     #[test]

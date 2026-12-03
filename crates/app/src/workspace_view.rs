@@ -1455,6 +1455,9 @@ impl WorkspaceView {
         let Some(wt) = self.layout.selected.clone() else {
             return;
         };
+        if self.changes.as_ref().map(DiffView::worktree) == Some(wt.as_path()) {
+            return;
+        }
         let (_, branch, _) = self.header_parts(&wt);
         let label = branch.unwrap_or_else(|| wt.display().to_string());
         self.changes = Some(DiffView::open(self.jobs.sibling(), wt, label));
