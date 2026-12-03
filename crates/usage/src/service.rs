@@ -249,10 +249,10 @@ impl UsageService {
     }
 
     /// The accounts to poll, in display order. New targets are fetched right away; known
-    /// ones keep their cache and schedule; dropped ones are forgotten.
+    /// ones keep their cache and schedule; dropped ones stop being polled but keep their
+    /// schedule and backoff, so dropping and re-adding an account cannot bypass a 429.
     pub fn set_targets(&self, targets: Vec<UsageTarget>) {
         let mut st = self.shared.lock();
-        st.slots.retain(|t, _| targets.contains(t));
         for t in &targets {
             st.slots.entry(t.clone()).or_default();
         }
@@ -296,7 +296,7 @@ impl UsageService {
 
     pub fn entry(&self, target: &UsageTarget) -> Option<UsageEntry> {
         let st = self.shared.lock();
-        st.slots.contains_key(target).then(|| entry(&st, target))
+        (st.targets.contains(target) && st.slots.contains_key(target)).then(|| entry(&st, target))
     }
 
     pub fn settings(&self) -> UsageSettings {
