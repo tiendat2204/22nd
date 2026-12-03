@@ -187,6 +187,20 @@ fn launch(paths: &Paths, daemon_exe: &Path, args: &[&str]) -> anyhow::Result<Arc
     Ok(exited)
 }
 
+/// Write `msg` on the current connection; on failure drop it so the reader reconnects.
+fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Result<()> {
+    let Some(stream) = writer.as_mut() else {
+        bail!("not connected to the daemon");
+    };
+    if let Err(e) = write_frame(stream, msg) {
+        // Let the reader notice and reconnect.
+        let _ = stream.shutdown(Shutdown::Both);
+        *writer = None;
+        bail!("daemon connection failed: {e}");
+    }
+    Ok(())
+}
+
 struct Shared {
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
@@ -221,16 +235,47 @@ impl Shared {
 
     fn send(&self, msg: &ClientMsg) -> anyhow::Result<()> {
         let mut writer = lock(&self.writer);
-        let Some(stream) = writer.as_mut() else {
+        write_locked(&mut writer, msg)
+    }
+
+    /// Send a command for session `id`, checked under the writer lock, so the check and the
+    /// send concern the same connection: `id` must be a session the connected daemon told us
+    /// about, and with `epoch` set, that daemon must be of this epoch (ids name other
+    /// sessions in another one). `attach` also starts mirroring `id` (`Ok` without sending
+    /// when it already is).
+    fn send_session(
+        &self,
+        id: SessionId,
+        epoch: Option<u64>,
+        attach: bool,
+        msg: &ClientMsg,
+    ) -> anyhow::Result<()> {
+        let mut writer = lock(&self.writer);
+        if writer.is_none() {
+            // An unscoped attach while reconnecting is remembered: the reconnect re-attaches
+            // every mirror of a session the new list still has.
+            if attach && epoch.is_none() && lock(&self.infos).contains_key(&id) {
+                lock(&self.mirrors).entry(id).or_insert(None);
+            }
             bail!("not connected to the daemon");
-        };
-        if let Err(e) = write_frame(stream, msg) {
-            // Let the reader notice and reconnect.
-            let _ = stream.shutdown(Shutdown::Both);
-            *writer = None;
-            bail!("daemon connection failed: {e}");
         }
-        Ok(())
+        // A reconnect sets the welcome (and drops what another epoch told us) before it
+        // sets the writer: under the writer lock they describe the same daemon.
+        let current = lock(&self.welcome).epoch;
+        if let Some(epoch) = epoch.filter(|&e| e != current) {
+            bail!("session {id} belongs to daemon epoch {epoch:#x}, not the current {current:#x}");
+        }
+        if !lock(&self.infos).contains_key(&id) {
+            bail!("no such session: {id}");
+        }
+        if attach {
+            let mut mirrors = lock(&self.mirrors);
+            if mirrors.contains_key(&id) {
+                return Ok(());
+            }
+            mirrors.insert(id, None);
+        }
+        write_locked(&mut writer, msg)
     }
 
     fn request(&self, make: impl FnOnce(u32) -> ClientMsg) -> anyhow::Result<DaemonMsg> {
@@ -591,14 +636,85 @@ impl DaemonClient {
         lock(&self.shared.welcome).pid
     }
 
-    fn known(&self, id: SessionId) -> anyhow::Result<()> {
-        // Attach/Kill carry no request id, so the daemon cannot answer an unknown id; check
-        // against what the daemon has told us.
-        if lock(&self.shared.infos).contains_key(&id) {
-            Ok(())
-        } else {
-            bail!("no such session: {id}")
+    /// The daemon lineage this client is connected to (`DaemonMsg::Epoch`); `None` before the
+    /// first connection. Session ids are only meaningful within one epoch: it changes when a
+    /// different daemon (not an upgrade takeover) answers after a reconnect.
+    pub fn epoch(&self) -> Option<u64> {
+        Some(lock(&self.shared.welcome).epoch).filter(|&e| e != 0)
+    }
+
+    /// Session commands for ids learned under `epoch`: refused once the client is connected
+    /// to a daemon of another epoch, where the same id names another session. Callers that
+    /// keep ids across reconnects use this, with the [`epoch`](Self::epoch) the ids came from.
+    pub fn scoped(&self, epoch: u64) -> EpochScoped<'_> {
+        EpochScoped {
+            shared: &self.shared,
+            epoch: Some(epoch),
         }
+    }
+
+    fn unscoped(&self) -> EpochScoped<'_> {
+        EpochScoped {
+            shared: &self.shared,
+            epoch: None,
+        }
+    }
+}
+
+/// Session commands bound to one daemon epoch; see [`DaemonClient::scoped`]. Every command
+/// also requires a session the connected daemon told us about: these messages carry no
+/// request id, so the daemon could not answer an unknown one.
+pub struct EpochScoped<'a> {
+    shared: &'a Shared,
+    epoch: Option<u64>,
+}
+
+impl EpochScoped<'_> {
+    /// Start mirroring the session's screen; idempotent.
+    pub fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.shared
+            .send_session(id, self.epoch, true, &ClientMsg::Attach { session: id })
+    }
+
+    pub fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        let msg = ClientMsg::Input {
+            session: id,
+            bytes: bytes.to_vec(),
+        };
+        self.shared.send_session(id, self.epoch, false, &msg)
+    }
+
+    pub fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        let size = clamp_size(size);
+        self.shared.send_session(
+            id,
+            self.epoch,
+            false,
+            &ClientMsg::Resize { session: id, size },
+        )?;
+        if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
+            info.size = size;
+        }
+        Ok(())
+    }
+
+    pub fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.shared.send_session(
+            id,
+            self.epoch,
+            false,
+            &ClientMsg::Scroll { session: id, lines },
+        )
+    }
+
+    /// Kill the session's process tree and forget the session.
+    pub fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.shared
+            .send_session(id, self.epoch, false, &ClientMsg::Kill { session: id })?;
+        lock(&self.shared.infos).remove(&id);
+        lock(&self.shared.mirrors).remove(&id);
+        self.shared.wake();
+        Ok(())
     }
 }
 
@@ -649,16 +765,7 @@ impl Backend for DaemonClient {
     }
 
     fn attach(&self, id: SessionId) -> anyhow::Result<()> {
-        self.known(id)?;
-        {
-            let mut mirrors = lock(&self.shared.mirrors);
-            if mirrors.contains_key(&id) {
-                return Ok(());
-            }
-            mirrors.insert(id, None);
-        }
-        // If this fails we are reconnecting, and the reconnect re-attaches every mirror.
-        self.shared.send(&ClientMsg::Attach { session: id })
+        self.unscoped().attach(id)
     }
 
     fn detach(&self, id: SessionId) {
@@ -668,32 +775,19 @@ impl Backend for DaemonClient {
     }
 
     fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
-        self.shared.send(&ClientMsg::Input {
-            session: id,
-            bytes: bytes.to_vec(),
-        })
+        self.unscoped().write(id, bytes)
     }
 
     fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
-        let size = clamp_size(size);
-        self.shared.send(&ClientMsg::Resize { session: id, size })?;
-        if let Some(info) = lock(&self.shared.infos).get_mut(&id) {
-            info.size = size;
-        }
-        Ok(())
+        self.unscoped().resize(id, size)
     }
 
     fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
-        self.shared.send(&ClientMsg::Scroll { session: id, lines })
+        self.unscoped().scroll(id, lines)
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
-        self.known(id)?;
-        self.shared.send(&ClientMsg::Kill { session: id })?;
-        lock(&self.shared.infos).remove(&id);
-        lock(&self.shared.mirrors).remove(&id);
-        self.shared.wake();
-        Ok(())
+        self.unscoped().kill(id)
     }
 
     fn screen(&self, id: SessionId) -> Option<Screen> {
