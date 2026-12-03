@@ -6,6 +6,7 @@
 //! `/usr/bin/curl`'s stdin (`-H @-`). All three are zeroed on drop. The token is never put in
 //! argv, env, a `String`, an error, a log line or a file, and only ever goes to [`USAGE_URL`].
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -205,6 +206,40 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// The proxy variables `curl` gets from the app's environment: only `HTTPS_PROXY`,
+/// `https_proxy`, `NO_PROXY` and `no_proxy` (the endpoint is https). Never `ALL_PROXY`,
+/// `HTTP_PROXY`, `CURL_HOME` or anything else; `-q` keeps `~/.curlrc` out too. `Debug` shows
+/// the names only (a proxy URL may hold a password).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProxyEnv(Vec<(OsString, OsString)>);
+
+impl ProxyEnv {
+    /// The names passed through.
+    pub const NAMES: [&'static str; 4] = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
+
+    /// From this process's environment.
+    pub fn from_env() -> ProxyEnv {
+        ProxyEnv::from_vars(std::env::vars_os())
+    }
+
+    /// The allowed variables out of `vars`.
+    pub fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> ProxyEnv {
+        ProxyEnv(
+            vars.into_iter()
+                .filter(|(k, _)| ProxyEnv::NAMES.iter().any(|n| k == n))
+                .collect(),
+        )
+    }
+}
+
+impl std::fmt::Debug for ProxyEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(k, _)| k))
+            .finish()
+    }
+}
+
 /// Reads the Keychain and calls the usage endpoint. Paths default to `/usr/bin/security` and
 /// `/usr/bin/curl` (absolute, so `PATH` cannot redirect the token); tests point them at fakes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +249,8 @@ pub struct ClaudeFetcher {
     /// Generous: macOS may show an "allow access" prompt the first time.
     pub keychain_timeout: Duration,
     pub http_timeout: Duration,
+    /// Proxy settings for `curl` ([`ProxyEnv::from_env`] by default).
+    pub proxy_env: ProxyEnv,
 }
 
 impl Default for ClaudeFetcher {
@@ -223,9 +260,16 @@ impl Default for ClaudeFetcher {
             curl: PathBuf::from("/usr/bin/curl"),
             keychain_timeout: Duration::from_secs(60),
             http_timeout: Duration::from_secs(15),
+            proxy_env: ProxyEnv::from_env(),
         }
     }
 }
+
+/// `security` exits with the low byte of the `OSStatus`: `errSecItemNotFound` (-25300) is 44.
+const EXIT_NOT_FOUND: i32 = 44;
+/// `errSecUserCanceled` (-128), `errSecAuthFailed` (-25293, "Deny"), and
+/// `errSecInteractionNotAllowed` (-25308, no UI allowed): the item exists, access was refused.
+const EXIT_DENIED: [i32; 3] = [128, 51, 36];
 
 impl ClaudeFetcher {
     /// `config_dir` is the account's `CLAUDE_CONFIG_DIR` exactly as the shim exports it
@@ -297,13 +341,19 @@ impl ClaudeFetcher {
             Err(RunError::Cancelled) => return Err(Fail::Stopped),
             Err(RunError::TooLarge) => return Err(Fail::Reason("no credentials")),
         };
-        if out.code != Some(0) {
-            return Err(Fail::Reason("no credentials"));
+        match out.code {
+            Some(0) => {}
+            Some(EXIT_NOT_FOUND) => return Err(Fail::Reason("no credentials")),
+            Some(c) if EXIT_DENIED.contains(&c) => {
+                return Err(Fail::Reason("keychain access denied"))
+            }
+            _ => return Err(Fail::Reason("keychain error")),
         }
         extract_access_token(out.stdout.as_bytes()).ok_or(Fail::Reason("no credentials"))
     }
 
-    /// `curl -q` ignores `~/.curlrc`; https only; no redirects; headers from stdin.
+    /// `curl -q` ignores `~/.curlrc`; https only; no redirects; headers from stdin; the
+    /// environment is `PATH` plus the HTTPS proxy variables ([`ProxyEnv`]).
     fn call(&self, headers: &SecretBuf, cancel: &AtomicBool) -> Result<Vec<u8>, Fail> {
         let max_time = self.http_timeout.as_secs().max(1).to_string();
         let mut cmd = Command::new(&self.curl);
@@ -323,7 +373,8 @@ impl ClaudeFetcher {
             USAGE_URL,
         ])
         .env_clear()
-        .env("PATH", SAFE_PATH);
+        .env("PATH", SAFE_PATH)
+        .envs(self.proxy_env.0.iter().map(|(k, v)| (k, v)));
         let out = match run(
             cmd,
             Some(headers.as_bytes()),

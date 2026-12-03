@@ -22,7 +22,8 @@ pub const WARN_PCT: u8 = 80;
 pub const DANGER_PCT: u8 = 95;
 
 /// The live fetcher, built the first time the service asks (on the service thread, which may
-/// block): it needs the owner's login-shell `PATH`, which is read once per run.
+/// block): it needs the owner's login-shell `PATH`. Kept once that `PATH` was read; until then
+/// each fetch probes again (a failed probe must not break Codex quota for the whole run).
 struct LazyFetcher {
     home: Arc<AccountsHome>,
     source: ShellEnvSource,
@@ -32,15 +33,17 @@ struct LazyFetcher {
 
 impl Fetcher for LazyFetcher {
     fn fetch(&self, target: &UsageTarget, ctl: &FetchControl) -> UsageReport {
-        let live = self.live.get_or_init(|| {
-            let path = self
-                .source
-                .probe_user_path(|| (self.probe)())
-                .map(std::ffi::OsStr::to_os_string)
-                .unwrap_or_default();
-            LiveFetcher::new(self.home.layout().clone(), path)
-        });
-        live.fetch(target, ctl)
+        let layout = || self.home.layout().clone();
+        if let Some(live) = self.live.get() {
+            return live.fetch(target, ctl);
+        }
+        match self.source.probe_user_path(|| (self.probe)()) {
+            Some(path) => self
+                .live
+                .get_or_init(|| LiveFetcher::new(layout(), path.to_os_string()))
+                .fetch(target, ctl),
+            None => LiveFetcher::new(layout(), Default::default()).fetch(target, ctl),
+        }
     }
 }
 
@@ -132,6 +135,7 @@ pub fn reason_text(reason: &str) -> String {
     match reason {
         "keychain timeout" => "keychain timeout: approval needed or denied".to_owned(),
         "no credentials" => "no credentials: this account is not signed in".to_owned(),
+        "keychain access denied" => "keychain access denied: Refresh to ask again".to_owned(),
         other => other.to_owned(),
     }
 }
