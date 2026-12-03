@@ -171,6 +171,10 @@ enum Dialog {
         terminals: usize,
         preview: Option<WsResult<DeletePreview>>,
         loading: Option<JobHandle<WsResult<DeletePreview>>>,
+        /// Fresh preview taken after Delete was pressed, compared with the one shown.
+        verifying: Option<JobHandle<WsResult<DeletePreview>>>,
+        /// The worktree changed after the preview: shown above the buttons, Delete stays on.
+        note: Option<String>,
         error: Option<String>,
         busy: Option<JobHandle<WsResult<()>>>,
     },
@@ -188,6 +192,8 @@ enum DialogOutcome {
     /// Repo added or worktree created: refresh, then select this path.
     Created(PathBuf),
     DeleteConfirmed,
+    /// A fresh preview matches the one the user confirmed: stop its terminals and delete.
+    DeleteVerified,
     Deleted,
     CloseConfirmed(Option<usize>),
 }
@@ -1275,9 +1281,65 @@ impl WorkspaceView {
             terminals,
             preview: None,
             loading: Some(loading),
+            verifying: None,
+            note: None,
             error: None,
             busy: None,
         });
+    }
+
+    /// Delete was pressed: take a fresh preview first. Only when it still shows what the user
+    /// saw (same branch, same commit) do terminals stop and git delete (`delete_verified`).
+    fn confirm_delete(&mut self) {
+        if let Some(Dialog::Delete {
+            worktree,
+            verifying,
+            note,
+            ..
+        }) = &mut self.dialog
+        {
+            *note = None;
+            let ws = Arc::clone(&self.ws);
+            let wt = worktree.clone();
+            *verifying = Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+        }
+    }
+
+    /// Stop the worktree's terminals, then delete it on the job thread, passing the confirmed
+    /// branch and commit so git refuses if they changed meanwhile.
+    fn delete_verified(&mut self) {
+        let Some(Dialog::Delete {
+            repo,
+            worktree,
+            preview: Some(Ok(shown)),
+            busy,
+            error,
+            ..
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let expect = shown.expect();
+        // Sessions die first (they may hold files open in the worktree); if one cannot be
+        // stopped the delete does not start.
+        self.infos_at = None;
+        match dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
+            Ok(ids) => {
+                for id in ids {
+                    self.attached.remove(&id);
+                    self.views.remove(&id);
+                    self.infos.remove(&id);
+                }
+                self.changed_at = Some(Instant::now());
+                let ws = Arc::clone(&self.ws);
+                let (repo, wt) = (repo.clone(), worktree.clone());
+                *busy = Some(
+                    self.jobs
+                        .spawn(move || ws.delete_worktree(&repo, &wt, &expect)),
+                );
+            }
+            Err(e) => *error = Some(e),
+        }
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
@@ -1351,9 +1413,12 @@ impl WorkspaceView {
                         )
                     }
                     Dialog::Delete {
+                        worktree,
                         terminals,
                         preview,
                         loading,
+                        verifying,
+                        note,
                         error,
                         busy,
                         ..
@@ -1362,7 +1427,46 @@ impl WorkspaceView {
                             *preview = Some(r);
                             *loading = None;
                         }
-                        delete_ui(ui, *terminals, preview, error, busy)
+                        let mut verified = false;
+                        if let Some(fresh) = verifying.as_mut().and_then(|h| h.try_take()) {
+                            *verifying = None;
+                            match preview.as_ref().and_then(|p| p.as_ref().ok()) {
+                                Some(shown) => match dialogs::still_confirmed(shown, fresh) {
+                                    Ok(()) => verified = true,
+                                    Err(fresh) => {
+                                        *preview = Some(fresh);
+                                        *note = Some(dialogs::CHANGED_NOTE.to_owned());
+                                    }
+                                },
+                                None => *preview = Some(fresh),
+                            }
+                        }
+                        let mut deleted = false;
+                        if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
+                            *busy = None;
+                            match r {
+                                Ok(()) => deleted = true,
+                                // git refused: the worktree changed between the check and
+                                // the delete. Show what it is now.
+                                Err(WorkspaceError::ChangedSinceConfirmed(_)) => {
+                                    *preview = None;
+                                    *note = Some(dialogs::CHANGED_NOTE.to_owned());
+                                    let ws = Arc::clone(&self.ws);
+                                    let wt = worktree.clone();
+                                    *loading =
+                                        Some(self.jobs.spawn(move || ws.delete_preview(&wt)));
+                                }
+                                Err(e) => *error = Some(e.to_string()),
+                            }
+                        }
+                        if deleted {
+                            DialogOutcome::Deleted
+                        } else if verified {
+                            DialogOutcome::DeleteVerified
+                        } else {
+                            let pending = verifying.is_some() || loading.is_some();
+                            delete_ui(ui, *terminals, preview, note, error, busy, pending)
+                        }
                     }
                     Dialog::Close { tab, agents } => close_ui(ui, *tab, *agents),
                 }
@@ -1370,7 +1474,9 @@ impl WorkspaceView {
         let busy = match &dialog {
             Dialog::AddRepo { busy, .. } => busy.is_some(),
             Dialog::NewWorktree { busy, .. } => busy.is_some(),
-            Dialog::Delete { busy, .. } => busy.is_some(),
+            Dialog::Delete {
+                busy, verifying, ..
+            } => busy.is_some() || verifying.is_some(),
             Dialog::Close { .. } => false,
         };
         let wants_close =
@@ -1387,33 +1493,12 @@ impl WorkspaceView {
                 self.start_refresh();
             }
             DialogOutcome::DeleteConfirmed => {
-                if let Dialog::Delete {
-                    repo,
-                    worktree,
-                    busy,
-                    error,
-                    ..
-                } = &mut dialog
-                {
-                    // Sessions die first (they may hold files open in the worktree); if one
-                    // cannot be stopped the delete does not start.
-                    self.infos_at = None;
-                    match dialogs::prepare_delete(&*self.backend, &mut self.layout, worktree) {
-                        Ok(ids) => {
-                            for id in ids {
-                                self.attached.remove(&id);
-                                self.views.remove(&id);
-                                self.infos.remove(&id);
-                            }
-                            self.mark_changed();
-                            let ws = Arc::clone(&self.ws);
-                            let (repo, wt) = (repo.clone(), worktree.clone());
-                            *busy = Some(self.jobs.spawn(move || ws.delete_worktree(&repo, &wt)));
-                        }
-                        Err(e) => *error = Some(e),
-                    }
-                }
                 self.dialog = Some(dialog);
+                self.confirm_delete();
+            }
+            DialogOutcome::DeleteVerified => {
+                self.dialog = Some(dialog);
+                self.delete_verified();
             }
             DialogOutcome::Deleted => {
                 self.start_refresh();
@@ -1607,16 +1692,11 @@ fn delete_ui(
     ui: &mut egui::Ui,
     terminals: usize,
     preview: &Option<WsResult<DeletePreview>>,
+    note: &Option<String>,
     error: &mut Option<String>,
-    busy: &mut Option<JobHandle<WsResult<()>>>,
+    busy: &Option<JobHandle<WsResult<()>>>,
+    pending: bool,
 ) -> DialogOutcome {
-    if let Some(r) = busy.as_mut().and_then(|h| h.try_take()) {
-        *busy = None;
-        match r {
-            Ok(()) => return DialogOutcome::Deleted,
-            Err(e) => *error = Some(e.to_string()),
-        }
-    }
     dialog_title(ui, "Delete worktree");
     let ready = match preview {
         None => {
@@ -1642,11 +1722,16 @@ fn delete_ui(
             true
         }
     };
+    error_line(ui, note);
     error_line(ui, error);
     if busy.is_some() {
         ui.label(egui::RichText::new("deleting…").color(FAINT));
     }
-    let (cancel, act) = buttons(ui, "Delete", ready && busy.is_none() && error.is_none());
+    let (cancel, act) = buttons(
+        ui,
+        "Delete",
+        ready && !pending && busy.is_none() && error.is_none(),
+    );
     if cancel && busy.is_none() {
         return DialogOutcome::Cancel;
     }
@@ -1780,15 +1865,15 @@ mod tests {
         }
 
         fn with(ws: MemoryWorkspace) -> Harness {
+            Harness::with_shared(Arc::new(ws))
+        }
+
+        fn with_shared(ws: Arc<MemoryWorkspace>) -> Harness {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
-            let view = WorkspaceView::new(
-                &ctx,
-                backend.clone(),
-                Arc::new(ws),
-                dir.path().join("layout.json"),
-            );
+            let view =
+                WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             let mut h = Harness {
                 ctx,
                 backend,
@@ -1851,11 +1936,90 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// Run frames until `done` or 2 s pass.
+        fn until(&mut self, mut done: impl FnMut(&WorkspaceView) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done(&self.view) && Instant::now() < deadline {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(done(&self.view), "condition not reached within 2 s");
+        }
+
         fn tab(&self) -> Tab {
             let sel = self.view.layout.selected.clone().unwrap();
             let wt = &self.view.layout.worktrees[&sel];
             wt.tabs[wt.active].clone()
         }
+    }
+
+    fn memory_ws() -> Arc<MemoryWorkspace> {
+        Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+        )]))
+    }
+
+    fn delete_dialog(view: &WorkspaceView) -> Option<(Option<&DeletePreview>, Option<&str>, bool)> {
+        match &view.dialog {
+            Some(Dialog::Delete {
+                preview,
+                note,
+                verifying,
+                loading,
+                busy,
+                ..
+            }) => Some((
+                preview.as_ref().and_then(|p| p.as_ref().ok()),
+                note.as_deref(),
+                verifying.is_none() && loading.is_none() && busy.is_none(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn delete_rechecks_preview_before_stopping_terminals() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // An agent switches the worktree to another branch while the dialog is open.
+        ws.checkout(Path::new("/r/app-x"), Some("precious"), "1");
+        h.view.confirm_delete();
+        h.until(|v| delete_dialog(v).is_some_and(|(_, _, idle)| idle));
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        assert_eq!(preview.unwrap().branch.as_deref(), Some("precious"));
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+        // Confirming the new preview deletes.
+        h.view.confirm_delete();
+        h.until(|v| v.dialog.is_none());
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_refused_by_workspace_reloads_preview() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        // Changed after the re-check passed: the workspace itself must refuse.
+        ws.checkout(Path::new("/r/app-x"), None, "2");
+        h.view.delete_verified();
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        let (preview, note, _) = delete_dialog(&h.view).expect("dialog stays open");
+        assert_eq!(preview.unwrap().branch, None);
+        assert_eq!(note, Some(dialogs::CHANGED_NOTE));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
     #[test]

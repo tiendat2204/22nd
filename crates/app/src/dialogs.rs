@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use twenty2nd_client::workspace::DeleteExpect;
 use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
 use twenty2nd_proto::{AgentStatus, SessionId};
 
@@ -137,9 +138,26 @@ pub fn delete_worktree_flow(
     layout: &mut LayoutFile,
     repo: &Path,
     wt: &Path,
+    expect: &DeleteExpect,
 ) -> Result<(), WorkspaceError> {
     prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
-    ws.delete_worktree(repo, wt)
+    ws.delete_worktree(repo, wt, expect)
+}
+
+/// Note shown when the worktree changed between the preview the user saw and the delete.
+pub const CHANGED_NOTE: &str =
+    "This worktree changed since you looked (branch or commit). Nothing was deleted; review the new preview.";
+
+/// Right before deleting: does a fresh preview still show what the user confirmed? `Err`
+/// carries the fresh preview to show instead.
+pub fn still_confirmed(
+    shown: &DeletePreview,
+    fresh: Result<DeletePreview, WorkspaceError>,
+) -> Result<(), Result<DeletePreview, WorkspaceError>> {
+    match fresh {
+        Ok(p) if p.expect() == shown.expect() => Ok(()),
+        other => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +181,7 @@ mod tests {
             branch: branch.map(Into::into),
             dirty_files: dirty,
             unpushed_commits: unpushed,
+            head: "0".into(),
         }
     }
 
@@ -239,9 +258,14 @@ mod tests {
         fn delete_preview(&self, wt: &Path) -> Result<DeletePreview, WorkspaceError> {
             self.inner.delete_preview(wt)
         }
-        fn delete_worktree(&self, repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+        fn delete_worktree(
+            &self,
+            repo: &Path,
+            wt: &Path,
+            expect: &DeleteExpect,
+        ) -> Result<(), WorkspaceError> {
             lock(&self.log).push(Call::Other(format!("delete_worktree {}", wt.display())));
-            self.inner.delete_worktree(repo, wt)
+            self.inner.delete_worktree(repo, wt, expect)
         }
     }
 
@@ -293,6 +317,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("not permitted"), "{err}");
@@ -374,6 +402,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap();
 

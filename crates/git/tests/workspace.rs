@@ -27,7 +27,8 @@ fn workspace_end_to_end() {
     let p = ws.delete_preview(&child.path).unwrap();
     assert_eq!((p.dirty_files, p.unpushed_commits), (0, 0));
     assert!(ws.branches(&r.root).unwrap().contains(&"t".to_owned()));
-    ws.delete_worktree(&r.root, &child.path).unwrap();
+    ws.delete_worktree(&r.root, &child.path, &p.expect())
+        .unwrap();
     assert_eq!(ws.worktrees(&r.root).unwrap().len(), 1);
 
     let again = GitWorkspace::open(file);
@@ -69,7 +70,14 @@ fn folder_repo_has_single_worktree_and_no_status() {
         Err(WorkspaceError::FolderRepo(_))
     ));
     assert!(matches!(
-        ws.delete_worktree(&r.root, &r.root),
+        ws.delete_worktree(
+            &r.root,
+            &r.root,
+            &twenty2nd_client::workspace::DeleteExpect {
+                branch: None,
+                head: String::new(),
+            }
+        ),
         Err(WorkspaceError::FolderRepo(_))
     ));
 }
