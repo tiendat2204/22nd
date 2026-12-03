@@ -135,7 +135,7 @@ struct Inner {
     next_id: SessionId,
     sessions: BTreeMap<SessionId, Arc<Entry>>,
     /// Set by `freeze_all` (an upgrade takeover is handing the sessions over): spawns are
-    /// refused and `list` answers from `frozen_list`.
+    /// refused and `list` also reports `frozen_list`.
     draining: bool,
     /// Spawns that took an id but are not inserted yet; `freeze_all` waits for them.
     spawning: usize,
@@ -197,7 +197,8 @@ impl Registry {
     }
 
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
-        self.get(id).ok_or_else(|| anyhow!("no such session: {id}"))
+        self.get(id)
+            .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))
     }
 
     /// The id the next spawn will get.
@@ -357,19 +358,28 @@ impl Registry {
         inner.frozen_list.clear();
     }
 
-    /// Current info of every session, by id.
+    /// Current info of every session, by id. Complete at every point of a takeover: the live
+    /// sessions (before `freeze_all` takes them out, or once a rollback put them back) plus
+    /// the frozen ones being handed over. A client drops what is not listed, so a session
+    /// left out here would look gone and its worktree safe to delete.
     pub fn list(&self) -> Vec<SessionInfo> {
         let inner = lock(&self.inner);
-        if inner.draining {
-            return inner.frozen_list.clone();
-        }
         let entries: Vec<(SessionId, Arc<Entry>)> = inner
             .sessions
             .iter()
             .map(|(id, e)| (*id, Arc::clone(e)))
             .collect();
+        let frozen: Vec<SessionInfo> = inner
+            .frozen_list
+            .iter()
+            .filter(|s| !inner.sessions.contains_key(&s.id))
+            .cloned()
+            .collect();
         drop(inner);
-        entries.iter().map(|(id, e)| e.info(*id)).collect()
+        let mut list: Vec<SessionInfo> = entries.iter().map(|(id, e)| e.info(*id)).collect();
+        list.extend(frozen);
+        list.sort_by_key(|s| s.id);
+        list
     }
 
     pub fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
@@ -433,7 +443,7 @@ impl Registry {
                 None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
                     bail!("session {id} is being handed over to a new daemon; try again")
                 }
-                None => bail!("no such session: {id}"),
+                None => bail!(twenty2nd_proto::no_such_session(id)),
             }
         };
         self.broadcast(RegistryEvent::Removed(id));
@@ -613,5 +623,45 @@ mod tests {
         );
         registry.kill(a).unwrap();
         registry.kill(b).unwrap();
+    }
+
+    /// Hardening R2: `list` stays complete through a takeover: before the sessions are taken
+    /// out (draining already set), while they are frozen, and while a rollback puts them back.
+    #[test]
+    fn list_is_complete_throughout_draining() {
+        let reg = Registry::new(1, null_probe_factory());
+        let size = Size { cols: 80, rows: 24 };
+        let id = reg.spawn(sh("exec cat"), size).unwrap();
+        // Hold `freeze_all` between setting `draining` and taking the sessions out.
+        lock(&reg.inner).spawning = 1;
+        let freezer = std::thread::spawn({
+            let reg = Arc::clone(&reg);
+            move || reg.freeze_all()
+        });
+        let start = Instant::now();
+        while !lock(&reg.inner).draining {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ids = |reg: &Registry| reg.list().iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(&reg), vec![id], "empty list while draining starts");
+        lock(&reg.inner).spawning = 0;
+        let frozen = freezer.join().unwrap();
+        assert_eq!(ids(&reg), vec![id], "frozen session not listed");
+        // Roll back, as `handoff::restore` does: re-insert, then end draining.
+        for (info, f) in frozen {
+            let session = Session::adopt(f).unwrap();
+            reg.insert_adopted(info, session);
+            assert_eq!(
+                ids(&reg),
+                vec![id],
+                "listed twice or not at all during rollback"
+            );
+        }
+        reg.end_draining();
+        assert_eq!(ids(&reg), vec![id]);
+        let (tx, rx) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 }

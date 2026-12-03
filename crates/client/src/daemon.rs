@@ -258,7 +258,8 @@ impl Shared {
 
     /// Send a command for session `id`, checked under the writer lock, so the check and the
     /// send concern the same connection: `id` must be a session the connected daemon told us
-    /// about, and with `epoch` set, that daemon must be of this epoch (ids name other
+    /// about (except for a kill, which the daemon answers), and with `epoch` set, that daemon
+    /// must be of this epoch (ids name other
     /// sessions in another one). [`SessionCommand::Attach`] also starts mirroring `id` (`Ok` without
     /// sending when it already is). A kill forgets nothing here: the reader forgets the session
     /// when the daemon acknowledges it (`Killed`), on the connection the kill went out on, so
@@ -286,7 +287,9 @@ impl Shared {
         if let Some(epoch) = epoch.filter(|&e| e != current) {
             bail!("session {id} belongs to daemon epoch {epoch:#x}, not the current {current:#x}");
         }
-        if !lock(&self.infos).contains_key(&id) {
+        // A kill carries a request id, so the daemon answers for a session it does not have;
+        // the local cache (possibly stale or incomplete) must not decide that one.
+        if command != SessionCommand::Kill && !lock(&self.infos).contains_key(&id) {
             bail!("no such session: {id}");
         }
         if attach {
@@ -320,18 +323,26 @@ impl Shared {
             lock(&self.pending).remove(&req);
             return Err(e);
         }
-        self.reply(req, &rx, REQUEST_TIMEOUT)
+        self.reply(req, &rx, REQUEST_TIMEOUT, None)
     }
 
     /// Wait (`timeout` at most) for the answer to `req`; a daemon `Error` becomes `Err`.
+    /// For the answer to a kill of session `kill`, the daemon's "no such session" becomes
+    /// [`NoSuchSession`].
     fn reply(
         &self,
         req: u32,
         rx: &mpsc::Receiver<DaemonMsg>,
         timeout: Duration,
+        kill: Option<SessionId>,
     ) -> anyhow::Result<DaemonMsg> {
         match rx.recv_timeout(timeout) {
-            Ok(DaemonMsg::Error { message, .. }) => Err(anyhow!(message)),
+            Ok(DaemonMsg::Error { message, .. }) => match kill {
+                Some(id) if message == twenty2nd_proto::no_such_session(id) => {
+                    Err(NoSuchSession(id).into())
+                }
+                _ => Err(anyhow!(message)),
+            },
             Ok(msg) => Ok(msg),
             Err(RecvTimeoutError::Timeout) => {
                 lock(&self.pending).remove(&req);
@@ -502,6 +513,20 @@ fn read_loop(shared: Arc<Shared>, mut reader: UnixStream) {
         }
     }
 }
+
+/// `kill` failed because the daemon itself reported the session absent (it was already
+/// killed or exited and removed): nothing of it is left running. Any other kill error means
+/// the session may still run. `Display` is the daemon's "no such session: N".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSuchSession(pub SessionId);
+
+impl std::fmt::Display for NoSuchSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&twenty2nd_proto::no_such_session(self.0))
+    }
+}
+
+impl std::error::Error for NoSuchSession {}
 
 /// Session backend served by `22nd-daemon`.
 pub struct DaemonClient {
@@ -747,9 +772,10 @@ impl DaemonClient {
     }
 }
 
-/// Session commands bound to one daemon epoch; see [`DaemonClient::scoped`]. Every command
-/// also requires a session the connected daemon told us about: these messages carry no
-/// request id, so the daemon could not answer an unknown one.
+/// Session commands bound to one daemon epoch; see [`DaemonClient::scoped`]. Every command but
+/// `kill` also requires a session the connected daemon told us about: those messages carry no
+/// request id, so the daemon could not answer an unknown one. `kill` is always asked of the
+/// daemon, and only the daemon's answer reports a session absent ([`NoSuchSession`]).
 pub struct EpochScoped<'a> {
     shared: &'a Shared,
     epoch: Option<u64>,
@@ -815,9 +841,11 @@ impl EpochScoped<'_> {
             lock(&self.shared.pending).remove(&req);
             return Err(e);
         }
-        match self.shared.reply(req, &rx, KILL_TIMEOUT) {
+        match self.shared.reply(req, &rx, KILL_TIMEOUT, Some(id)) {
             Ok(DaemonMsg::Killed { session, .. }) if session == id => Ok(()),
             Ok(_) => bail!("daemon sent an unexpected reply to Kill"),
+            // Confirmed absent by the daemon: passed on as is (typed, no context).
+            Err(e) if e.is::<NoSuchSession>() => Err(e),
             Err(e) => Err(e.context(format!("kill session {id}"))),
         }
     }
@@ -1051,5 +1079,54 @@ mod tests {
         scoped.kill(8).unwrap();
         assert!(!lock(&shared.infos).contains_key(&8));
         fake.join().unwrap();
+    }
+
+    /// Hardening R2: the local session cache never decides a kill. A session the client does
+    /// not know (e.g. its list was briefly incomplete during a takeover) is still asked of
+    /// the daemon; only the daemon's own "no such session" is reported as such, typed.
+    #[test]
+    fn kill_asks_the_daemon_even_for_an_uncached_session() {
+        let (conn, daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        let fake = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let mut daemon = daemon;
+                for _ in 0..2 {
+                    let (req, session) = match read_frame::<ClientMsg>(&mut daemon, MAX_FRAME) {
+                        Ok(ClientMsg::KillReq { req, session }) => (req, session),
+                        other => panic!("expected KillReq, got {other:?}"),
+                    };
+                    shared.dispatch(if session == 10 {
+                        DaemonMsg::Killed { req, session }
+                    } else {
+                        DaemonMsg::Error {
+                            req: Some(req),
+                            message: twenty2nd_proto::no_such_session(session),
+                        }
+                    });
+                }
+            }
+        });
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        // Unknown locally, alive in the daemon: killed, not skipped.
+        scoped.kill(10).expect("the daemon killed it");
+        // Unknown to the daemon too: confirmed absent, typed.
+        let err = scoped.kill(11).expect_err("absent");
+        assert_eq!(
+            err.downcast_ref::<NoSuchSession>(),
+            Some(&NoSuchSession(11))
+        );
+        assert!(format!("{err:#}").contains("no such session"), "{err:#}");
+        fake.join().unwrap();
+
+        // A kill that never reached a daemon must not read as "no such session".
+        lock(&shared.writer).take();
+        let err = scoped.kill(12).expect_err("not connected");
+        assert!(err.downcast_ref::<NoSuchSession>().is_none());
+        assert!(!format!("{err:#}").contains("no such session"), "{err:#}");
     }
 }

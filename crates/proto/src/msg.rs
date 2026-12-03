@@ -42,6 +42,12 @@ pub const HANDOFF_VERSION: u32 = 3;
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
 
+/// The `DaemonMsg::Error` message for a session the daemon does not have. Clients compare
+/// against it to tell "confirmed absent" from other failures, so it is built only here.
+pub fn no_such_session(id: SessionId) -> String {
+    format!("no such session: {id}")
+}
+
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSpec {

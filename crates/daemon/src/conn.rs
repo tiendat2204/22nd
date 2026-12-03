@@ -206,7 +206,7 @@ fn handle(
             } else {
                 Some(DaemonMsg::Error {
                     req: None,
-                    message: format!("no such session: {session}"),
+                    message: twenty2nd_proto::no_such_session(session),
                 })
             }
         }
