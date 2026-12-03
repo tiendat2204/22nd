@@ -260,10 +260,12 @@ pub fn tools_mode(bar_w: f32, new_w: f32, count: usize, hints_w: f32) -> Option<
     [
         (ToolsMode::Full, compact + hints_w),
         (ToolsMode::Compact, compact),
-        (ToolsMode::Overflow, overflow),
     ]
     .into_iter()
     .find(|(_, w)| *w <= room)
+    // The `…` plate holds close and the splits: it is reserved before the tab strip gets
+    // its width, so a narrow bar's strip shrinks (and scrolls) instead of losing it.
+    .or_else(|| (overflow + new_w <= bar_w).then_some((ToolsMode::Overflow, overflow)))
 }
 
 /// Where everything sits in one frame.
@@ -289,7 +291,7 @@ impl Plan {
         };
         let tools_w = if (opts.split_plates || opts.close_plate)
             && tools_w > 0.0
-            && tools_w + new_w + MIN_TAB_W <= rect.width()
+            && tools_w + new_w <= rect.width()
         {
             tools_w
         } else {
@@ -651,11 +653,20 @@ mod tests {
                 .any(|m| m == Some(ToolsMode::Compact)),
             "a width in between uses icon-only plates"
         );
-        // The form always fits next to a tab's minimum width.
+        // Icons and hints keep a tab's minimum width next to them; the `…` plate is reserved
+        // first, at any width that holds it and the new-tab plate.
         for w in 150..1000 {
-            if let Some((_, tw)) = tools_mode(w as f32, new_w, 3, hints) {
-                assert!(tw + new_w + MIN_TAB_W <= w as f32);
+            if let Some((m, tw)) = tools_mode(w as f32, new_w, 3, hints) {
+                assert!(tw + new_w <= w as f32);
+                assert!(m == ToolsMode::Overflow || tw + new_w + MIN_TAB_W <= w as f32);
             }
+        }
+        for w in [120.0, 190.0] {
+            assert_eq!(
+                tools_mode(w, new_w, 3, hints).map(|(m, _)| m),
+                Some(ToolsMode::Overflow),
+                "{w}"
+            );
         }
         assert_eq!(tools_mode(1000.0, new_w, 0, 0.0), None);
     }
@@ -677,14 +688,20 @@ mod tests {
     }
 
     #[test]
-    fn a_250px_bar_still_reaches_close_group_and_the_splits() {
+    fn narrow_bars_keep_close_group_and_the_splits_at_120_190_and_250() {
+        for width in [120.0, 190.0, 250.0] {
+            reaches_group_actions(width);
+        }
+    }
+
+    fn reaches_group_actions(width: f32) {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::install_style(&ctx);
         let tabs = [tab("zsh", false, false)];
         let mut opts = TabBarOptions::new("narrow");
         opts.close_plate = true;
-        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(250.0, 36.0));
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(width, 36.0));
         let mut time = 0.0;
         let mut frame = |events: Vec<egui::Event>| {
             time += 0.1;
@@ -734,7 +751,7 @@ mod tests {
             got = got.or(b);
             let (c, _) = frame(vec![]);
             got = got.or(c);
-            assert_eq!(got, Some(want), "{what}");
+            assert_eq!(got, Some(want), "{what} at {width}");
             // Reopen the menu for the next one.
             frame(vec![egui::Event::PointerMoved(more)]);
             frame(vec![button(more, true)]);
