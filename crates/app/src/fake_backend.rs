@@ -38,6 +38,8 @@ pub struct FakeBackend {
     pub epoch: Mutex<Option<u64>>,
     /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
     pub delay: Mutex<std::time::Duration>,
+    /// New sessions start with a prompt (`%` at the origin) instead of a blank screen.
+    pub prompt_on_spawn: Mutex<bool>,
     /// Every spawn's full spec, in order.
     pub specs: Mutex<Vec<SpawnSpec>>,
 }
@@ -65,6 +67,15 @@ impl FakeBackend {
         lock(&self.screens).clear();
         *lock(&self.next) = 0;
         *lock(&self.epoch) = None;
+    }
+
+    /// Put `text` at the top-left of session `id`'s screen (output arriving).
+    pub fn show_text(&self, id: SessionId, text: &str) {
+        if let Some(screen) = lock(&self.screens).get_mut(&id) {
+            for (cell, ch) in screen.cells.iter_mut().zip(text.chars()) {
+                cell.ch = ch;
+            }
+        }
     }
 
     pub fn set_epoch(&self, epoch: Option<u64>) {
@@ -122,7 +133,11 @@ impl Backend for FakeBackend {
         };
         self.record(Call::Spawn(spec.tag.clone()));
         lock(&self.specs).push(spec.clone());
-        lock(&self.screens).insert(id, blank_screen(size));
+        let mut screen = blank_screen(size);
+        if *lock(&self.prompt_on_spawn) {
+            screen.cells[0].ch = '%';
+        }
+        lock(&self.screens).insert(id, screen);
         self.add_session(SessionInfo {
             id,
             tag: spec.tag,

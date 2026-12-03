@@ -62,33 +62,59 @@ struct PendingSpawn {
     epoch: Option<u64>,
     /// The pane was closed before the shell came up: stop the shell when it does.
     cancelled: bool,
-    job: JobHandle<anyhow::Result<SessionId>>,
+    job: JobHandle<anyhow::Result<Spawned>>,
+}
+
+/// A started session, and what to type into it once its shell has printed something.
+pub struct Spawned {
+    pub id: SessionId,
+    pub type_when_ready: Option<Vec<u8>>,
+}
+
+/// Input waiting for a new shell's first output (its prompt), so it is neither echoed
+/// before the prompt nor swallowed by the rc files.
+struct PendingTyping {
+    id: SessionId,
+    bytes: Vec<u8>,
+    /// Type anyway after this (a prompt that prints nothing we can see).
+    deadline: Instant,
+}
+
+/// How long a login command waits for the new shell's prompt before it is typed anyway.
+const TYPE_WAIT: Duration = Duration::from_secs(3);
+
+/// The shell has printed something (the screen is not blank any more).
+fn has_output(screen: &twenty2nd_term::Screen) -> bool {
+    screen.cells.iter().any(|c| c.ch != ' ')
 }
 
 /// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
 type StopJob = JobHandle<Result<Vec<SessionId>, String>>;
 
-/// Open a login shell in `cwd` (shim env included) and type the account's login command into
-/// it, so the owner sees exactly what runs: `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login`
-/// or `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip):
-/// run it on a job thread. The caller shows the returned session as a new, focused tab.
+/// Open a login shell in `cwd` (shim env included) for logging an account in, and return it
+/// with the line to type into it once its prompt shows, so the owner sees exactly what runs:
+/// `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login` or
+/// `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip): run
+/// it on a job thread. The caller shows the session as a new, focused tab.
 pub fn login_in_new_tab(
     backend: &dyn Backend,
     accounts: &AccountsHome,
     user_path: Option<&OsStr>,
     tool: Tool,
-    id: &AccountId,
+    account: &AccountId,
     cwd: &Path,
     tag: &str,
-) -> anyhow::Result<SessionId> {
+) -> anyhow::Result<Spawned> {
     let spec = SpawnSpec {
         command: crate::wiring::shell_spec(cwd, Some(accounts), user_path),
         tag: tag.to_owned(),
     };
-    let session = backend.spawn(spec, SPAWN_SIZE)?;
-    let line = format!("{}\r", accounts.login_command(tool, id));
-    backend.write(session, line.as_bytes())?;
-    Ok(session)
+    let id = backend.spawn(spec, SPAWN_SIZE)?;
+    let line = format!("{}\r", accounts.login_command(tool, account));
+    Ok(Spawned {
+        id,
+        type_when_ready: Some(line.into_bytes()),
+    })
 }
 
 /// Repos, worktrees and their status as last read from the `Workspace`.
@@ -304,6 +330,9 @@ pub struct WorkspaceView {
     /// Shells being started; their panes show a placeholder id.
     pending_spawns: Vec<PendingSpawn>,
     next_placeholder: SessionId,
+    /// Login commands waiting for their shell's prompt.
+    typing: Vec<PendingTyping>,
+    type_wait: Duration,
     /// Claude/Codex accounts: the shell env every spawn gets, and the picker.
     accounts: AccountsPanel,
 }
@@ -355,6 +384,8 @@ impl WorkspaceView {
             banner: None,
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
+            typing: Vec::new(),
+            type_wait: TYPE_WAIT,
             accounts: AccountsPanel::disabled(),
         };
         view.start_refresh();
@@ -405,6 +436,7 @@ impl WorkspaceView {
         // Shells still starting may land in either lineage; the next poll adopts any that
         // exists in the new one as an orphan tab.
         self.pending_spawns.clear();
+        self.typing.clear();
         self.sessions_gen += 1;
         layout::reconcile(&mut self.layout, &[]);
         self.mark_changed();
@@ -439,6 +471,7 @@ impl WorkspaceView {
         let ctx = ui.ctx().clone();
         self.check_epoch(&ctx);
         self.poll_spawns();
+        self.poll_typing(&ctx);
         self.poll_jobs();
         self.poll_accounts();
         let focus_gained = ui.input(|i| {
@@ -738,7 +771,10 @@ impl WorkspaceView {
                 command: source.spec(&cwd),
                 tag,
             };
-            backend.spawn(spec, SPAWN_SIZE)
+            Ok(Spawned {
+                id: backend.spawn(spec, SPAWN_SIZE)?,
+                type_when_ready: None,
+            })
         }))
     }
 
@@ -747,7 +783,7 @@ impl WorkspaceView {
     /// request/response with the daemon, so it never runs on the UI thread.
     fn spawn_session(
         &mut self,
-        start: impl FnOnce(&dyn Backend) -> anyhow::Result<SessionId> + Send + 'static,
+        start: impl FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send + 'static,
     ) -> SessionId {
         let placeholder = self.next_placeholder;
         self.next_placeholder -= 1;
@@ -778,7 +814,10 @@ impl WorkspaceView {
             self.infos_at = None;
             let stale = epoch != self.epoch || self.epoch_pending;
             match result {
-                Ok(id) if !cancelled && !stale => {
+                Ok(Spawned {
+                    id,
+                    type_when_ready,
+                }) if !cancelled && !stale => {
                     let shown = self
                         .layout
                         .worktrees
@@ -788,12 +827,19 @@ impl WorkspaceView {
                     if shown {
                         self.attach(id);
                         self.mark_changed();
+                        if let Some(bytes) = type_when_ready {
+                            self.typing.push(PendingTyping {
+                                id,
+                                bytes,
+                                deadline: Instant::now() + self.type_wait,
+                            });
+                        }
                     } else if let Err(e) = self.backend.kill(id) {
                         self.message = Some(format!("could not stop session {id}: {e:#}"));
                     }
                 }
                 // The pane was closed meanwhile: the shell is not wanted.
-                Ok(id) if cancelled && !stale => {
+                Ok(Spawned { id, .. }) if cancelled && !stale => {
                     let _ = self.backend.kill(id);
                 }
                 // Another epoch now: the id may not be ours; the poll adopts it if it is.
@@ -803,6 +849,33 @@ impl WorkspaceView {
                     self.forget_pane(placeholder);
                 }
             }
+        }
+    }
+
+    /// Type waiting login commands once their shell shows its prompt (or after `type_wait`).
+    /// `screen` reads the local mirror and `write` is send-only, so this never blocks a frame.
+    fn poll_typing(&mut self, ctx: &egui::Context) {
+        if self.typing.is_empty() || self.epoch_pending {
+            return;
+        }
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        self.typing.retain(|t| {
+            let shown = self.backend.screen(t.id).is_some_and(|s| has_output(&s));
+            if shown || now >= t.deadline {
+                ready.push((t.id, t.bytes.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (id, bytes) in ready {
+            if let Err(e) = self.backend.write(id, &bytes) {
+                self.message = Some(format!("could not type the login command: {e:#}"));
+            }
+        }
+        if !self.typing.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -885,6 +958,7 @@ impl WorkspaceView {
             self.message = Some(format!("could not stop session {id}: {e:#}"));
         }
         self.sessions_gen += 1;
+        self.typing.retain(|t| t.id != id);
         self.attached.remove(&id);
         self.views.remove(&id);
         self.infos.remove(&id);
@@ -2328,6 +2402,8 @@ mod tests {
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
             if let Some(home) = accounts {
+                // Shells print a prompt at once, so login commands are typed right away.
+                *lock(&backend.prompt_on_spawn) = true;
                 let empty_bin = dir.path().join("empty-bin");
                 std::fs::create_dir_all(&empty_bin).unwrap();
                 let probe: crate::accounts_panel::PathProbe =
@@ -2981,7 +3057,7 @@ mod tests {
         let (dir, home) = temp_accounts();
         let backend = FakeBackend::default();
         let cwd = Path::new("/r/app-x");
-        let id = login_in_new_tab(
+        let spawned = login_in_new_tab(
             &backend,
             &home,
             Some(OsStr::new("/usr/bin:/bin")),
@@ -2998,11 +3074,14 @@ mod tests {
             env_of(&spec, "ZDOTDIR"),
             Some(dir.path().join("root/shell/zsh").to_str().unwrap())
         );
-        assert!(backend.calls().contains(&Call::Write(
-            id,
-            b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r".to_vec()
-        )));
-        login_in_new_tab(
+        assert_eq!(spawned.id, 1);
+        assert_eq!(
+            spawned.type_when_ready.as_deref(),
+            Some(&b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r"[..])
+        );
+        // Typed by the view once the prompt shows, never straight after the spawn.
+        assert!(!backend.calls().iter().any(|c| matches!(c, Call::Write(..))));
+        let codex = login_in_new_tab(
             &backend,
             &home,
             None,
@@ -3012,10 +3091,10 @@ mod tests {
             &tag_of(cwd),
         )
         .unwrap();
-        assert!(backend.calls().contains(&Call::Write(
-            2,
-            b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r".to_vec()
-        )));
+        assert_eq!(
+            codex.type_when_ready.as_deref(),
+            Some(&b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r"[..])
+        );
     }
 
     #[test]
@@ -3116,5 +3195,57 @@ mod tests {
             .accounts
             .banner()
             .is_some_and(|b| b.starts_with("accounts unavailable")));
+    }
+
+    fn login_writes(h: &Harness) -> Vec<(SessionId, Vec<u8>)> {
+        h.backend
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Write(id, b) => Some((id, b)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn login_command_waits_for_the_prompt() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        *lock(&h.backend.prompt_on_spawn) = false;
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Claude, account("work")));
+        h.frame(vec![]);
+        h.settle();
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+        assert!(login_writes(&h).is_empty(), "typed before the prompt");
+        let id = *h.view.typing.first().map(|t| &t.id).unwrap();
+        h.backend.show_text(id, "~ % ");
+        h.frame(vec![]);
+        assert_eq!(
+            login_writes(&h),
+            vec![(
+                id,
+                b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r".to_vec()
+            )]
+        );
+        assert!(h.view.typing.is_empty());
+    }
+
+    #[test]
+    fn login_command_is_typed_anyway_after_the_wait() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        *lock(&h.backend.prompt_on_spawn) = false;
+        h.view.type_wait = Duration::from_millis(100);
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Codex, account("side")));
+        let writes = wait_writes(&mut h, 1);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r");
     }
 }
