@@ -594,6 +594,16 @@ impl AccountsPanel {
         }
     }
 
+    /// Draw the add / remove band, if one is open, docked at the bottom of `area`.
+    pub fn dialog_ui(&mut self, ctx: &egui::Context, area: Rect) {
+        if !self.available() {
+            return;
+        }
+        for a in self.view.dialog_ui(ctx, area) {
+            self.act(a);
+        }
+    }
+
     /// Draw the picker into `rect` (the bottom of the sidebar) and run what was asked.
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, max_height: f32) {
         if !self.available() {
@@ -615,7 +625,6 @@ impl AccountsPanel {
             .auto_shrink([false, true])
             .show(&mut child, |ui| {
                 actions = self.view.ui(ui, &states);
-                ui.add_space(6.0);
             });
         let h = out.content_size.y.min(max_height);
         if (h - self.height).abs() > 0.5 {
