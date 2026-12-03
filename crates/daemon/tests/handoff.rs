@@ -9,6 +9,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use twenty2nd_client::daemon::DaemonClient;
+use twenty2nd_client::{Backend, ConnectionState};
+use twenty2nd_proto::build_id::build_id;
 use twenty2nd_proto::frame::{decode_payload, read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
@@ -647,4 +650,140 @@ fn takeover_during_flood_loses_nothing() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(pid_alive(child));
     assert!(!g.exists(), "child got SIGHUP");
+}
+
+// ---------------------------------------------------------------------------------------
+// B2.2: client-triggered upgrade
+
+/// Daemons a test reached through `DaemonClient` (launched detached, so not our children),
+/// SIGKILLed on drop. Declare it before the clients so they are dropped first.
+#[derive(Default)]
+struct DaemonPids(Vec<u32>);
+
+impl Drop for DaemonPids {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if pid_alive(pid as i32) {
+                // SAFETY: plain syscall on a daemon this test launched.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+/// Two copies of the daemon binary, `b` looking 60 s newer than `a`.
+fn two_builds(home: &Home) -> (PathBuf, PathBuf) {
+    let a = home.file("a");
+    let b = home.file("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let a = a.join("22nd-daemon");
+    let b = b.join("22nd-daemon");
+    std::fs::copy(daemon_exe(), &a).unwrap();
+    std::fs::copy(daemon_exe(), &b).unwrap();
+    let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(mtime + Duration::from_secs(60))
+        .unwrap();
+    assert_ne!(build_id(&a).unwrap(), build_id(&b).unwrap());
+    (a, b)
+}
+
+/// Kill every session through `client` so no child outlives the test.
+fn kill_sessions(client: &DaemonClient) {
+    if let Ok(list) = client.sessions() {
+        for s in list {
+            let _ = client.kill(s.id);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn wait_until(what: &str, within: Duration, mut pred: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !pred() {
+        assert!(start.elapsed() < within, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn mirror_has(client: &DaemonClient, id: SessionId, line: &str) -> bool {
+    client.screen(id).is_some_and(|s| has_line(&s, line))
+}
+
+#[test]
+fn stale_build_triggers_takeover() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(first.daemon_pid());
+    assert_eq!(first.daemon_build(), build_id(&a).unwrap());
+    let id = first.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    drop(first);
+
+    let client = DaemonClient::connect_upgrading(&paths, &b).expect("upgrade");
+    pids.0.push(client.daemon_pid());
+    assert_eq!(client.daemon_build(), build_id(&b).unwrap());
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    client.attach(id).unwrap();
+    client.write(id, b"echoed\r").unwrap();
+    wait_until("echo after upgrade", TIMEOUT, || {
+        mirror_has(&client, id, "echoed")
+    });
+    kill_sessions(&client);
+}
+
+#[test]
+fn same_build_does_not_takeover() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, _) = two_builds(&home);
+    let paths = home.paths();
+
+    let first = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    let pid = first.daemon_pid();
+    pids.0.push(pid);
+    let client = DaemonClient::connect_upgrading(&paths, &a).expect("connect");
+    assert_eq!(client.daemon_pid(), pid);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(first.connection(), ConnectionState::Connected);
+    assert_eq!(first.daemon_pid(), pid);
+    assert!(pid_alive(pid as i32));
+}
+
+#[test]
+fn client_survives_takeover() {
+    let mut pids = DaemonPids::default();
+    let home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+
+    let early = DaemonClient::connect_or_launch(&paths, &a).expect("launch a");
+    pids.0.push(early.daemon_pid());
+    let id = early.spawn(spec("/bin/cat", &[], "/w"), SIZE).unwrap();
+    early.attach(id).unwrap();
+    early.write(id, b"before\r").unwrap();
+    wait_until("before", TIMEOUT, || mirror_has(&early, id, "before"));
+
+    let upgrader = DaemonClient::connect_upgrading(&paths, &b).expect("upgrade");
+    pids.0.push(upgrader.daemon_pid());
+    let want = build_id(&b).unwrap();
+    wait_until(
+        "early client back on the new daemon",
+        Duration::from_secs(10),
+        || early.connection() == ConnectionState::Connected && early.daemon_build() == want,
+    );
+    // Same epoch: the mirror and the session were kept, and updates keep coming.
+    assert!(early.info(id).is_some());
+    assert!(mirror_has(&early, id, "before"), "mirror was dropped");
+    early.write(id, b"after\r").unwrap();
+    wait_until("after", TIMEOUT, || mirror_has(&early, id, "after"));
+    kill_sessions(&upgrader);
 }

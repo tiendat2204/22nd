@@ -5,6 +5,10 @@
 //! timeout); everything else is fire-and-forget. When the daemon goes away the reader
 //! reconnects (every 200 ms for 10 s), re-attaches what was attached and drops mirrors of
 //! sessions that no longer exist.
+//!
+//! `connect_upgrading` also replaces a daemon of another build in place: the new daemon takes
+//! over every session (`22nd-daemon --takeover`) and this client reconnects into the same
+//! epoch, keeping its mirrors.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -21,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
+use twenty2nd_proto::build_id::build_id;
 use twenty2nd_proto::diff::clamp_size;
 use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
@@ -45,6 +50,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LAUNCHES: u32 = 5;
 /// Least time between two launches.
 const RELAUNCH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long an in-place upgrade may take until a daemon of the new build answers.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPGRADE_POLL: Duration = Duration::from_millis(50);
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -127,14 +135,14 @@ impl<'a> Launcher<'a> {
             return Ok(false);
         }
         self.count += 1;
-        self.last = Some((Instant::now(), launch(self.paths, self.exe)?));
+        self.last = Some((Instant::now(), launch(self.paths, self.exe, &[])?));
         Ok(true)
     }
 }
 
-/// Start `daemon_exe` detached (own session, no terminal), stderr appended to `daemon.log`.
-/// The returned flag turns true when the daemon process exits.
-fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
+/// Start `daemon_exe args…` detached (own session, no terminal), stderr appended to
+/// `daemon.log`. The returned flag turns true when the daemon process exits.
+fn launch(paths: &Paths, daemon_exe: &Path, args: &[&str]) -> anyhow::Result<Arc<AtomicBool>> {
     paths
         .ensure()
         .with_context(|| format!("create {}", paths.root.display()))?;
@@ -145,7 +153,8 @@ fn launch(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<Arc<AtomicBool>> {
         .open(paths.daemon_log())
         .with_context(|| format!("open {}", paths.daemon_log().display()))?;
     let mut cmd = Command::new(daemon_exe);
-    cmd.env("TWENTY2ND_HOME", &paths.root)
+    cmd.args(args)
+        .env("TWENTY2ND_HOME", &paths.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
@@ -467,6 +476,69 @@ impl DaemonClient {
                     }
                 }
             }
+        }
+    }
+
+    /// Like [`connect_or_launch`](Self::connect_or_launch), and if the daemon that answers is
+    /// another build than `daemon_exe` (or refuses us, e.g. an older protocol), upgrade it in
+    /// place: launch `daemon_exe --takeover`, which takes over every session without
+    /// signalling it, and wait (up to 10 s) until a daemon of the new build answers. Other
+    /// clients of the old daemon reconnect on their own and keep their mirrors.
+    pub fn connect_upgrading(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
+        let want = build_id(daemon_exe)
+            .with_context(|| format!("build id of {}", daemon_exe.display()))?;
+        let current = match DaemonClient::connect_or_launch(paths, daemon_exe) {
+            Ok(client) if client.daemon_build() == want => return Ok(client),
+            Ok(client) => Some(client),
+            // `connect_or_launch` already launched and gave up.
+            Err(e) if daemon_absent(&e) => return Err(e),
+            // A daemon answered but refused us: it still accepts a takeover.
+            Err(_) => None,
+        };
+        let exited = launch(paths, daemon_exe, &["--takeover"])?;
+        let deadline = Instant::now() + UPGRADE_TIMEOUT;
+        let failed = |why: &str| {
+            anyhow!(
+                "daemon upgrade failed: {why} (see {})",
+                paths.daemon_log().display()
+            )
+        };
+        loop {
+            match &current {
+                // Its reader reconnects when the old daemon exits.
+                Some(client) => {
+                    if client.daemon_build() == want
+                        && client.connection() == ConnectionState::Connected
+                    {
+                        return current.ok_or_else(|| failed("no client"));
+                    }
+                    if let ConnectionState::Lost(why) = client.connection() {
+                        return Err(failed(&why));
+                    }
+                }
+                None => {
+                    if let Ok(client) = DaemonClient::connect_with(paths, Some(daemon_exe)) {
+                        if client.daemon_build() == want {
+                            return Ok(client);
+                        }
+                    }
+                }
+            }
+            if exited.load(Ordering::SeqCst) {
+                // The takeover daemon gave up (or found nothing to take over and exited).
+                // One last look in case it handed over and a later one answers.
+                std::thread::sleep(UPGRADE_POLL);
+                if let Ok(client) = DaemonClient::connect_with(paths, Some(daemon_exe)) {
+                    if client.daemon_build() == want {
+                        return Ok(client);
+                    }
+                }
+                return Err(failed("the new daemon exited"));
+            }
+            if Instant::now() >= deadline {
+                return Err(failed("no daemon of the new build answered within 10 s"));
+            }
+            std::thread::sleep(UPGRADE_POLL);
         }
     }
 
