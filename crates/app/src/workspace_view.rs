@@ -1,11 +1,13 @@
 //! The app window: sidebar, tab bar, split panes, agent info panel and status line.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense, Stroke};
+use twenty2nd_accounts::{AccountId, AccountsHome, Tool};
 use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
@@ -13,7 +15,7 @@ use twenty2nd_client::{
 use twenty2nd_proto::{AgentKind, AgentState, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::Size;
 
-use crate::accounts_panel::AccountsPanel;
+use crate::accounts_panel::{self, AccountsPanel};
 use crate::dialogs;
 use crate::draw::{self, bold, caps, hatch, mono, spans, UI};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
@@ -65,6 +67,29 @@ struct PendingSpawn {
 
 /// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
 type StopJob = JobHandle<Result<Vec<SessionId>, String>>;
+
+/// Open a login shell in `cwd` (shim env included) and type the account's login command into
+/// it, so the owner sees exactly what runs: `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login`
+/// or `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip):
+/// run it on a job thread. The caller shows the returned session as a new, focused tab.
+pub fn login_in_new_tab(
+    backend: &dyn Backend,
+    accounts: &AccountsHome,
+    user_path: Option<&OsStr>,
+    tool: Tool,
+    id: &AccountId,
+    cwd: &Path,
+    tag: &str,
+) -> anyhow::Result<SessionId> {
+    let spec = SpawnSpec {
+        command: crate::wiring::shell_spec(cwd, Some(accounts), user_path),
+        tag: tag.to_owned(),
+    };
+    let session = backend.spawn(spec, SPAWN_SIZE)?;
+    let line = format!("{}\r", accounts.login_command(tool, id));
+    backend.write(session, line.as_bytes())?;
+    Ok(session)
+}
 
 /// Repos, worktrees and their status as last read from the `Workspace`.
 #[derive(Debug, Clone, Default)]
@@ -421,6 +446,9 @@ impl WorkspaceView {
                 .iter()
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         });
+        if focus_gained {
+            self.accounts.on_focus_gained();
+        }
         if self.refreshing.is_none() && refresh_due(self.last_refresh, now, focus_gained) {
             self.start_refresh();
         }
@@ -440,7 +468,7 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && !self.accounts.has_dialog() {
             for command in take_commands(ui) {
                 if !self.epoch_pending {
                     self.run(command);
@@ -460,11 +488,18 @@ impl WorkspaceView {
         );
         let model = self.sidebar_model();
         self.reveal_selected = false;
-        for action in sidebar::show(ui, side, &model) {
+        let accounts_h = self.accounts.height();
+        for action in sidebar::show(ui, side, &model, accounts_h) {
             if !self.epoch_pending {
                 self.sidebar_action(action);
             }
         }
+        let accounts_rect = Rect::from_min_max(
+            egui::pos2(side.min.x + sidebar::PAD, side.max.y - accounts_h),
+            egui::pos2(side.max.x - 1.0 - sidebar::PAD, side.max.y),
+        );
+        self.accounts
+            .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let bar = Rect::from_min_size(main.min, egui::vec2(main.width(), tabs::HEIGHT));
         let panes = Rect::from_min_max(egui::pos2(main.min.x, bar.max.y), main.max);
         self.panes_area = panes;
@@ -517,6 +552,43 @@ impl WorkspaceView {
         self.accounts.poll();
         if let Some(m) = self.accounts.take_messages().pop() {
             self.message = Some(m);
+        }
+        for (tool, id) in self.accounts.take_logins() {
+            self.login_tab(tool, id);
+        }
+    }
+
+    /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
+    /// account's login command.
+    fn login_tab(&mut self, tool: Tool, id: AccountId) {
+        if self.epoch_pending {
+            self.message = Some("waiting for the daemon".to_owned());
+            return;
+        }
+        if self.accounts.source().installed_home().is_none() {
+            self.message = Some(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
+            return;
+        }
+        let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
+            self.message = Some("no folder to open the login tab in".to_owned());
+            return;
+        };
+        let source = self.accounts.source().clone();
+        let tag = tag_of(&cwd);
+        let dir = cwd.clone();
+        let placeholder = self.spawn_session(move |backend| {
+            let home = source
+                .installed_home()
+                .ok_or_else(|| anyhow::anyhow!(accounts_panel::UNAVAILABLE))?;
+            login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
+        });
+        let pane = self.layout.alloc_pane();
+        let wt = self.layout.worktrees.entry(cwd.clone()).or_default();
+        wt.tabs.push(Tab::new(pane, placeholder));
+        wt.active = wt.tabs.len() - 1;
+        self.mark_changed();
+        if self.layout.selected.as_deref() != Some(cwd.as_path()) {
+            self.select(&cwd);
         }
     }
 
@@ -1205,7 +1277,8 @@ impl WorkspaceView {
                 .views
                 .entry(session)
                 .or_insert_with(|| TerminalView::new(backend, session));
-            let resp = view.ui(ui, term_rect, focused && self.dialog.is_none());
+            let keyboard = self.dialog.is_none() && !self.accounts.has_dialog();
+            let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started()) {
                 focus_to = Some(pane);
             }
@@ -2173,8 +2246,10 @@ mod tests {
     use super::*;
     use twenty2nd_client::MemoryWorkspace;
 
+    use crate::accounts_view::AccountAction;
     use crate::fake_backend::{lock, Call, FakeBackend};
-    use twenty2nd_accounts::{AccountsHome, SharedDirs};
+    use std::ffi::OsStr;
+    use twenty2nd_accounts::{AccountId, AccountsHome, SharedDirs, Tool};
 
     struct Harness {
         ctx: egui::Context,
@@ -2866,5 +2941,114 @@ mod tests {
                 .iter()
                 .any(|v| v == "CLAUDE_CONFIG_DIR"));
         }
+    }
+
+    fn account(id: &str) -> AccountId {
+        AccountId::parse(id).unwrap()
+    }
+
+    /// Frames until the backend saw `n` writes (≤ 2 s).
+    fn wait_writes(h: &mut Harness, n: usize) -> Vec<(SessionId, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            h.frame(vec![]);
+            let writes: Vec<_> = h
+                .backend
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Write(id, b) => Some((id, b)),
+                    _ => None,
+                })
+                .collect();
+            if writes.len() >= n || Instant::now() > deadline {
+                return writes;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn login_flow_spawns_shell_and_types_command() {
+        let (dir, home) = temp_accounts();
+        let backend = FakeBackend::default();
+        let cwd = Path::new("/r/app-x");
+        let id = login_in_new_tab(
+            &backend,
+            &home,
+            Some(OsStr::new("/usr/bin:/bin")),
+            Tool::Claude,
+            &account("work"),
+            cwd,
+            &tag_of(cwd),
+        )
+        .unwrap();
+        let spec = lock(&backend.specs)[0].clone();
+        assert_eq!(spec.tag, tag_of(cwd));
+        assert_eq!(spec.command.cwd.as_deref(), Some(cwd));
+        assert_eq!(
+            env_of(&spec, "ZDOTDIR"),
+            Some(dir.path().join("root/shell/zsh").to_str().unwrap())
+        );
+        assert!(backend.calls().contains(&Call::Write(
+            id,
+            b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r".to_vec()
+        )));
+        login_in_new_tab(
+            &backend,
+            &home,
+            None,
+            Tool::Codex,
+            &account("side"),
+            cwd,
+            &tag_of(cwd),
+        )
+        .unwrap();
+        assert!(backend.calls().contains(&Call::Write(
+            2,
+            b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r".to_vec()
+        )));
+    }
+
+    #[test]
+    fn log_in_opens_a_focused_tab_in_the_selected_worktree() {
+        let (_dir, home) = temp_accounts();
+        let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+        let sel = h.view.layout.selected.clone().unwrap();
+        let before = h.view.layout.worktrees[&sel].tabs.len();
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Claude, account("work")));
+        let writes = wait_writes(&mut h, 1);
+        h.settle();
+        let wt = &h.view.layout.worktrees[&sel];
+        assert_eq!(wt.tabs.len(), before + 1);
+        assert_eq!(wt.active, before);
+        let (id, bytes) = writes.last().unwrap().clone();
+        assert_eq!(bytes, b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r");
+        assert_eq!(wt.tabs[before].focused_session(), Some(id));
+        assert_eq!(lock(&h.backend.specs).last().unwrap().tag, tag_of(&sel));
+    }
+
+    #[test]
+    fn login_without_worktree_uses_home() {
+        let (dir, home) = temp_accounts();
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let mut h = Harness::with_accounts(Arc::new(MemoryWorkspace::new(vec![])), Some(home));
+        h.view.home = Some(fake_home.clone());
+        assert_eq!(h.view.layout.selected, None);
+        h.view
+            .accounts
+            .act(AccountAction::LogIn(Tool::Codex, account("side")));
+        let writes = wait_writes(&mut h, 1);
+        h.settle();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, b"TWENTY2ND_CODEX_ACCOUNT=side codex login\r");
+        let spec = lock(&h.backend.specs).last().unwrap().clone();
+        assert_eq!(spec.tag, tag_of(&fake_home));
+        assert_eq!(spec.command.cwd.as_deref(), Some(fake_home.as_path()));
+        assert_eq!(h.view.layout.selected.as_deref(), Some(fake_home.as_path()));
+        assert_eq!(h.view.layout.worktrees[&fake_home].tabs.len(), 1);
     }
 }

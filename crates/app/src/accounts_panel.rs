@@ -1,16 +1,19 @@
 //! Runs every `AccountsHome` call on its own job thread (never the UI thread: a remove can
 //! hold the accounts lock for up to 15 s while the account signs out) and keeps what the
-//! picker shows. Statuses and e-mails live only in memory and are never logged.
+//! picker shows. Statuses and e-mails live only in memory and are never logged; error
+//! messages never include command output.
 
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui;
+use eframe::egui::{self, Rect};
 use twenty2nd_accounts::runner::login_shell_path;
-use twenty2nd_accounts::AccountsHome;
+use twenty2nd_accounts::{Account, AccountId, AccountStatus, AccountsHome, Selection, Tool};
 
+use crate::accounts_view::{AccountAction, AccountsView, ToolState};
 use crate::jobs::{JobHandle, Jobs};
 use crate::wiring::ShellEnvSource;
 
@@ -32,9 +35,29 @@ pub fn login_path_probe() -> PathProbe {
 
 /// Prefix of the status-line banner when the shims cannot be installed.
 pub const UNAVAILABLE: &str = "accounts unavailable";
+/// Shown (in `YELLOW`) when a removed account's CLI logout failed or timed out.
+pub const SIGN_OUT_UNFINISHED: &str = "Sign-out did not finish; the Keychain entry may remain.";
 
-/// Result of the startup job: `install` failed (message), or per-account sync problems.
-type Startup = Result<Vec<String>, String>;
+/// Result of the startup job: `install` failed (banner), or diverged entries and
+/// per-account sync problems.
+type Startup = Result<(Diverged, Vec<String>), String>;
+type Diverged = HashMap<(Tool, AccountId), Vec<String>>;
+type Loaded = Result<Vec<(Tool, Vec<Account>, Selection)>, String>;
+
+/// A finished accounts job.
+enum Done {
+    Loaded(Loaded),
+    Selected(Tool, Result<(Selection, Vec<String>), String>),
+    Added(Tool, Result<Account, String>),
+    Removed(Tool, AccountId, Result<bool, String>),
+    Relinked(Tool, AccountId, String, Result<(), String>),
+}
+
+struct Op {
+    /// What the picker shows while it runs.
+    busy: String,
+    job: JobHandle<Done>,
+}
 
 pub struct AccountsPanel {
     source: ShellEnvSource,
@@ -44,10 +67,38 @@ pub struct AccountsPanel {
     banner: Option<String>,
     /// One-line problems for the status line, taken by the view.
     messages: Vec<String>,
+    view: AccountsView,
+    loaded: Vec<(Tool, Vec<Account>, Selection)>,
+    statuses: HashMap<(Tool, AccountId), AccountStatus>,
+    diverged: Diverged,
+    ops: Vec<Op>,
+    status_job: Option<JobHandle<Vec<(Tool, AccountId, AccountStatus)>>>,
+    /// A status check was asked for while one ran: run another when it ends.
+    status_again: bool,
+    /// Accounts to log in (in a new terminal tab), taken by the view.
+    logins: Vec<(Tool, AccountId)>,
+    /// Height the section took last frame (the sidebar reserves it).
+    height: f32,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn load(home: &AccountsHome) -> Loaded {
+    Tool::ALL
+        .iter()
+        .map(|&tool| {
+            let accounts = home.accounts(tool).map_err(|e| format!("accounts: {e}"))?;
+            Ok((tool, accounts, home.selection(tool)))
+        })
+        .collect()
 }
 
 impl AccountsPanel {
-    /// No accounts: shells are plain login shells, nothing runs.
+    /// No accounts: shells are plain login shells, nothing runs, no picker.
     pub fn disabled() -> AccountsPanel {
         AccountsPanel {
             source: ShellEnvSource::default(),
@@ -56,10 +107,20 @@ impl AccountsPanel {
             startup: None,
             banner: None,
             messages: Vec::new(),
+            view: AccountsView::new(),
+            loaded: Vec::new(),
+            statuses: HashMap::new(),
+            diverged: HashMap::new(),
+            ops: Vec::new(),
+            status_job: None,
+            status_again: false,
+            logins: Vec::new(),
+            height: 0.0,
         }
     }
 
-    /// Starts `install` + `sync_all` on a job thread of its own, then reads the login `PATH`.
+    /// Starts `install` + `sync_all` on a job thread of its own; the login `PATH`, the
+    /// registry and the statuses follow once install succeeded.
     pub fn start(ctx: &egui::Context, home: Arc<AccountsHome>, probe: PathProbe) -> Self {
         let jobs = Jobs::new(ctx.clone());
         let source = ShellEnvSource::new(Arc::clone(&home));
@@ -68,36 +129,26 @@ impl AccountsPanel {
             home.install().map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
             s.mark_installed();
             let outcomes = home.sync_all().map_err(|e| format!("accounts: {e}"))?;
-            Ok(outcomes
-                .into_iter()
-                .filter_map(|(tool, id, r)| {
-                    r.err()
-                        .map(|e| format!("{} account {id}: {e}", tool.name()))
-                })
-                .collect())
+            let mut diverged = Diverged::new();
+            let mut problems = Vec::new();
+            for (tool, id, r) in outcomes {
+                match r {
+                    Ok(report) if !report.diverged.is_empty() => {
+                        diverged.insert((tool, id), report.diverged);
+                    }
+                    Ok(_) => {}
+                    Err(e) => problems.push(format!("{} account {id}: {e}", tool.name())),
+                }
+            }
+            Ok((diverged, problems))
         });
-        let mut panel = AccountsPanel {
+        AccountsPanel {
             source,
             jobs: Some(jobs),
             probe,
             startup: Some(startup),
-            banner: None,
-            messages: Vec::new(),
-        };
-        panel.probe_path();
-        panel
-    }
-
-    /// The login `PATH`, read once per run, after install (queued behind it).
-    fn probe_path(&mut self) {
-        let (Some(jobs), Some(_)) = (&self.jobs, self.source.home()) else {
-            return;
-        };
-        let s = self.source.clone();
-        let probe = Arc::clone(&self.probe);
-        drop(jobs.spawn(move || {
-            s.probe_user_path(|| probe());
-        }));
+            ..AccountsPanel::disabled()
+        }
     }
 
     pub fn source(&self) -> &ShellEnvSource {
@@ -109,6 +160,11 @@ impl AccountsPanel {
         self.startup.is_none()
     }
 
+    /// Installed and usable: the picker is shown and actions run.
+    fn available(&self) -> bool {
+        self.jobs.is_some() && self.source.installed_home().is_some() && self.banner.is_none()
+    }
+
     /// `accounts unavailable: <error>` when the shims could not be installed.
     pub fn banner(&self) -> Option<&str> {
         self.banner.as_deref()
@@ -118,16 +174,333 @@ impl AccountsPanel {
         std::mem::take(&mut self.messages)
     }
 
+    pub fn take_logins(&mut self) -> Vec<(Tool, AccountId)> {
+        std::mem::take(&mut self.logins)
+    }
+
+    /// What is running, for the picker (`None` when nothing is).
+    pub fn busy(&self) -> Option<&str> {
+        self.ops.first().map(|o| o.busy.as_str())
+    }
+
+    /// No job of this panel is running.
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.startup.is_none() && self.ops.is_empty() && self.status_job.is_none()
+    }
+
+    /// The add or remove band is open: it takes the keyboard.
+    pub fn has_dialog(&self) -> bool {
+        self.view.has_dialog()
+    }
+
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// Per-tool state for the picker.
+    pub fn states(&self) -> Vec<ToolState> {
+        self.loaded
+            .iter()
+            .map(|(tool, accounts, selection)| {
+                let of_tool = |(t, id): &(Tool, AccountId)| (*t == *tool).then(|| id.clone());
+                ToolState {
+                    tool: *tool,
+                    accounts: accounts.clone(),
+                    selection: selection.clone(),
+                    statuses: self
+                        .statuses
+                        .iter()
+                        .filter_map(|(k, v)| of_tool(k).map(|id| (id, v.clone())))
+                        .collect(),
+                    diverged: self
+                        .diverged
+                        .iter()
+                        .filter_map(|(k, v)| of_tool(k).map(|id| (id, v.clone())))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn label_of(&self, tool: Tool, id: &AccountId) -> String {
+        self.loaded
+            .iter()
+            .filter(|(t, ..)| *t == tool)
+            .flat_map(|(_, a, _)| a)
+            .find(|a| &a.id == id)
+            .map_or_else(|| id.to_string(), |a| a.label.clone())
+    }
+
+    fn run(&mut self, busy: String, f: impl FnOnce(&AccountsHome) -> Done + Send + 'static) {
+        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
+            return;
+        };
+        let home = Arc::clone(home);
+        let job = jobs.spawn(move || f(&home));
+        self.ops.push(Op { busy, job });
+    }
+
+    fn reload(&mut self) {
+        self.run("loading accounts…".to_owned(), |home| {
+            Done::Loaded(load(home))
+        });
+    }
+
+    /// Check every account's login state (statuses show `checking…` meanwhile). Needs the
+    /// owner's login `PATH`; without it statuses are unknown.
+    pub fn refresh_statuses(&mut self) {
+        if !self.available() {
+            return;
+        }
+        if self.status_job.is_some() {
+            self.status_again = true;
+            return;
+        }
+        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
+            return;
+        };
+        let accounts: Vec<(Tool, AccountId)> = self
+            .loaded
+            .iter()
+            .flat_map(|(tool, a, _)| a.iter().map(move |a| (*tool, a.id.clone())))
+            .collect();
+        if accounts.is_empty() {
+            return;
+        }
+        for key in &accounts {
+            self.statuses.insert(key.clone(), AccountStatus::Checking);
+        }
+        let home = Arc::clone(home);
+        let source = self.source.clone();
+        let probe = Arc::clone(&self.probe);
+        self.status_job = Some(jobs.spawn(move || {
+            let path = source.probe_user_path(|| probe()).map(OsStr::to_os_string);
+            accounts
+                .into_iter()
+                .map(|(tool, id)| {
+                    let st = match &path {
+                        Some(p) => home.status(tool, &id, p),
+                        None => AccountStatus::Unknown,
+                    };
+                    (tool, id, st)
+                })
+                .collect()
+        }));
+    }
+
+    /// Run what the owner asked for in the picker.
+    pub fn act(&mut self, action: AccountAction) {
+        match action {
+            AccountAction::LogIn(tool, id) => self.logins.push((tool, id)),
+            AccountAction::Refresh => self.refresh_statuses(),
+            _ if !self.available() => {}
+            AccountAction::Select(tool, sel) => {
+                let name = match &sel {
+                    Selection::System => "system".to_owned(),
+                    Selection::Account(id) => self.label_of(tool, id),
+                };
+                self.run(
+                    format!("switching {} to {name}…", tool.name()),
+                    move |home| {
+                        Done::Selected(
+                            tool,
+                            home.select(tool, &sel)
+                                .map(|r| (sel, r.diverged))
+                                .map_err(|e| e.to_string()),
+                        )
+                    },
+                );
+            }
+            AccountAction::Add(tool, label) => {
+                self.run(format!("adding {label}…"), move |home| {
+                    Done::Added(
+                        tool,
+                        home.add(tool, &label, now_unix())
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+            }
+            AccountAction::Remove(tool, id) => {
+                let busy = format!(
+                    "removing {}… signing out (up to 15 s)",
+                    self.label_of(tool, &id)
+                );
+                let source = self.source.clone();
+                let probe = Arc::clone(&self.probe);
+                self.run(busy, move |home| {
+                    // Without the owner's PATH the logout cannot find the CLI; the account is
+                    // still removed and the warning says so.
+                    let path = source
+                        .probe_user_path(|| probe())
+                        .map(OsStr::to_os_string)
+                        .unwrap_or_default();
+                    let r = home.remove(tool, &id, &path);
+                    Done::Removed(tool, id, r.map(|o| o.signed_out).map_err(|e| e.to_string()))
+                });
+            }
+            AccountAction::Relink(tool, id, name) => {
+                // Only names the last sync reported as diverged (never anything else).
+                let reported = self
+                    .diverged
+                    .get(&(tool, id.clone()))
+                    .is_some_and(|names| names.contains(&name));
+                if !reported {
+                    return;
+                }
+                self.run(format!("re-sharing {name}…"), move |home| {
+                    let r = home.relink(tool, &id, &name, now_unix());
+                    Done::Relinked(tool, id, name, r.map(drop).map_err(|e| e.to_string()))
+                });
+            }
+        }
+    }
+
+    /// The window came back into focus: logins may have changed meanwhile.
+    pub fn on_focus_gained(&mut self) {
+        self.refresh_statuses();
+    }
+
     /// Collect finished jobs; call once per frame.
     pub fn poll(&mut self) {
         if let Some(h) = &mut self.startup {
             if let Some(result) = h.try_take() {
                 self.startup = None;
                 match result {
-                    Ok(problems) => self.messages.extend(problems),
+                    Ok((diverged, problems)) => {
+                        self.diverged = diverged;
+                        self.messages.extend(problems);
+                        // Read the login PATH early (once per run), then the registry.
+                        let s = self.source.clone();
+                        let probe = Arc::clone(&self.probe);
+                        if let Some(jobs) = &self.jobs {
+                            drop(jobs.spawn(move || {
+                                s.probe_user_path(|| probe());
+                            }));
+                        }
+                        self.reload();
+                    }
                     Err(banner) => self.banner = Some(banner),
                 }
             }
+        }
+        let mut done = Vec::new();
+        self.ops.retain_mut(|op| match op.job.try_take() {
+            Some(d) => {
+                done.push(d);
+                false
+            }
+            None => true,
+        });
+        for d in done {
+            self.finish(d);
+        }
+        if let Some(h) = &mut self.status_job {
+            if let Some(list) = h.try_take() {
+                self.status_job = None;
+                for (tool, id, st) in list {
+                    let key = (tool, id);
+                    // Only accounts still listed (one may have been removed meanwhile).
+                    if self.statuses.contains_key(&key) {
+                        self.statuses.insert(key, st);
+                    }
+                }
+                if std::mem::take(&mut self.status_again) {
+                    self.refresh_statuses();
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, done: Done) {
+        match done {
+            Done::Loaded(Ok(loaded)) => {
+                let first = self.loaded.is_empty();
+                let keys: Vec<(Tool, AccountId)> = loaded
+                    .iter()
+                    .flat_map(|(t, a, _)| a.iter().map(move |a| (*t, a.id.clone())))
+                    .collect();
+                self.statuses.retain(|k, _| keys.contains(k));
+                self.diverged.retain(|k, _| keys.contains(k));
+                let unknown = keys.iter().any(|k| !self.statuses.contains_key(k));
+                self.loaded = loaded;
+                if first || unknown {
+                    self.refresh_statuses();
+                }
+            }
+            Done::Loaded(Err(e)) => self.messages.push(e),
+            Done::Selected(tool, Ok((sel, diverged))) => {
+                if let Selection::Account(id) = sel {
+                    if diverged.is_empty() {
+                        self.diverged.remove(&(tool, id));
+                    } else {
+                        self.diverged.insert((tool, id), diverged);
+                    }
+                }
+                self.reload();
+            }
+            Done::Added(tool, Ok(account)) => {
+                self.logins.push((tool, account.id));
+                self.reload();
+            }
+            Done::Removed(tool, id, result) => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.messages.push(SIGN_OUT_UNFINISHED.to_owned()),
+                    Err(e) => self.messages.push(format!("remove {}: {e}", tool.name())),
+                }
+                self.statuses.remove(&(tool, id.clone()));
+                self.diverged.remove(&(tool, id));
+                self.reload();
+            }
+            Done::Relinked(tool, id, name, Ok(())) => {
+                let key = (tool, id);
+                if let Some(names) = self.diverged.get_mut(&key) {
+                    names.retain(|n| n != &name);
+                    if names.is_empty() {
+                        self.diverged.remove(&key);
+                    }
+                }
+            }
+            Done::Selected(tool, Err(e))
+            | Done::Added(tool, Err(e))
+            | Done::Relinked(tool, _, _, Err(e)) => {
+                self.messages.push(format!("{} account: {e}", tool.name()));
+                self.reload();
+            }
+        }
+    }
+
+    /// Draw the picker into `rect` (the bottom of the sidebar) and run what was asked.
+    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, max_height: f32) {
+        if !self.available() {
+            self.height = 0.0;
+            return;
+        }
+        let states = self.states();
+        self.view.set_busy(self.busy().map(str::to_owned));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .id_salt("22nd-accounts")
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut actions = Vec::new();
+        let out = egui::ScrollArea::vertical()
+            .id_salt("22nd-accounts-scroll")
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .show(&mut child, |ui| {
+                actions = self.view.ui(ui, &states);
+                ui.add_space(6.0);
+            });
+        let h = out.content_size.y.min(max_height);
+        if (h - self.height).abs() > 0.5 {
+            self.height = h;
+            ui.ctx().request_repaint();
+        }
+        for a in actions {
+            self.act(a);
         }
     }
 }
@@ -135,8 +508,9 @@ impl AccountsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts_view::{AccountAction, ToolState};
     use std::time::Instant;
-    use twenty2nd_accounts::SharedDirs;
+    use twenty2nd_accounts::{AccountId, AccountStatus, Selection, SharedDirs, Tool};
 
     pub(crate) fn settle(panel: &mut AccountsPanel) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -198,5 +572,166 @@ mod tests {
         let panel = AccountsPanel::disabled();
         assert!(panel.settled());
         assert!(!has_shims(&panel, Path::new("/tmp")));
+    }
+
+    const SIGNED_IN: &str = r#"{"loggedIn":true,"email":"a@example.test"}"#;
+
+    /// Temp data root and fake `$HOME` (with a shared `~/.claude/settings.json`), plus a bin
+    /// dir holding a fake `claude`: status prints `SIGNED_IN`, logout succeeds only while
+    /// `<bin>/logout-ok` exists. The panel's login `PATH` is that bin dir alone.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        home: Arc<AccountsHome>,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let shared = dir.path().join("home/.claude");
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(shared.join("settings.json"), b"{}").unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n\
+                 'auth status') printf '%s' '{SIGNED_IN}' ;;\n\
+                 'auth logout') [ -e '{bin}/logout-ok' ] || exit 1 ;;\n\
+                 esac\n",
+                bin = bin.display()
+            );
+            let fake = bin.join("claude");
+            std::fs::write(&fake, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let home = Arc::new(AccountsHome::new(
+                dir.path().join("root"),
+                SharedDirs::from_home(&dir.path().join("home")),
+            ));
+            Fixture { dir, home }
+        }
+
+        fn panel(&self) -> AccountsPanel {
+            let bin = self.dir.path().join("bin").into_os_string();
+            let mut p = AccountsPanel::start(
+                &egui::Context::default(),
+                Arc::clone(&self.home),
+                Arc::new(move || Some(bin.clone())),
+            );
+            settle(&mut p);
+            wait_idle(&mut p);
+            p
+        }
+
+        fn account_dir(&self, id: &str) -> std::path::PathBuf {
+            self.dir.path().join("root/accounts/claude").join(id)
+        }
+    }
+
+    fn wait_idle(panel: &mut AccountsPanel) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            panel.poll();
+            if panel.idle() || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(panel.idle(), "accounts jobs never finished");
+    }
+
+    fn claude(panel: &AccountsPanel) -> ToolState {
+        panel
+            .states()
+            .into_iter()
+            .find(|s| s.tool == Tool::Claude)
+            .unwrap()
+    }
+
+    fn work() -> AccountId {
+        AccountId::parse("work").unwrap()
+    }
+
+    #[test]
+    fn add_selects_checks_status_and_asks_for_login() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        assert!(p.busy().is_some());
+        wait_idle(&mut p);
+        let st = claude(&p);
+        assert_eq!(st.accounts.len(), 1);
+        assert_eq!(st.accounts[0].id, work());
+        assert_eq!(st.selection, Selection::Account(work()));
+        assert_eq!(p.take_logins(), vec![(Tool::Claude, work())]);
+        assert!(matches!(
+            st.statuses.get(&work()),
+            Some(AccountStatus::SignedIn { email: Some(e), .. }) if e == "a@example.test"
+        ));
+        p.act(AccountAction::Select(Tool::Claude, Selection::System));
+        wait_idle(&mut p);
+        assert_eq!(claude(&p).selection, Selection::System);
+        assert!(p.take_messages().is_empty());
+    }
+
+    #[test]
+    fn remove_warns_when_sign_out_did_not_finish() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        p.act(AccountAction::Remove(Tool::Claude, work()));
+        wait_idle(&mut p);
+        assert_eq!(p.take_messages(), vec![SIGN_OUT_UNFINISHED.to_owned()]);
+        assert!(claude(&p).accounts.is_empty());
+        assert_eq!(claude(&p).selection, Selection::System);
+        assert!(!f.account_dir("work").exists());
+    }
+
+    #[test]
+    fn remove_after_sign_out_is_quiet() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.path().join("bin/logout-ok"), b"").unwrap();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        p.act(AccountAction::Remove(Tool::Claude, work()));
+        wait_idle(&mut p);
+        assert!(p.take_messages().is_empty());
+        assert!(claude(&p).accounts.is_empty());
+    }
+
+    #[test]
+    fn diverged_entry_offers_reshare_and_relinks() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        let link = f.account_dir("work").join("settings.json");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        // The agent saved its own copy over the link.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"{\"own\":1}").unwrap();
+        drop(p);
+        let mut p = f.panel();
+        assert_eq!(
+            claude(&p).diverged.get(&work()),
+            Some(&vec!["settings.json".to_owned()])
+        );
+        // Only names the sync reported are relinked.
+        p.act(AccountAction::Relink(
+            Tool::Claude,
+            work(),
+            ".claude.json".into(),
+        ));
+        wait_idle(&mut p);
+        assert!(!link.symlink_metadata().unwrap().file_type().is_symlink());
+        p.act(AccountAction::Relink(
+            Tool::Claude,
+            work(),
+            "settings.json".into(),
+        ));
+        wait_idle(&mut p);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(claude(&p).diverged.get(&work()), None);
     }
 }

@@ -131,11 +131,19 @@ struct AddDialog {
     fresh: bool,
 }
 
+struct RemoveDialog {
+    account: Account,
+    /// Focus Cancel on the first frame only, so Tab can still reach Remove.
+    fresh: bool,
+}
+
 #[derive(Default)]
 pub struct AccountsView {
     open: Option<Tool>,
     add: Option<AddDialog>,
-    remove: Option<Account>,
+    remove: Option<RemoveDialog>,
+    /// What runs in the background right now (shown under the heading).
+    busy: Option<String>,
 }
 
 impl AccountsView {
@@ -179,12 +187,19 @@ impl AccountsView {
 
     pub fn start_remove(&mut self, account: Account) {
         self.add = None;
-        self.remove = Some(account);
+        self.remove = Some(RemoveDialog {
+            account,
+            fresh: true,
+        });
     }
 
     pub fn confirm_remove(&mut self) -> Option<AccountAction> {
-        let a = self.remove.take()?;
+        let a = self.remove.take()?.account;
         Some(AccountAction::Remove(a.tool, a.id))
+    }
+
+    pub fn set_busy(&mut self, busy: Option<String>) {
+        self.busy = busy;
     }
 
     pub fn cancel(&mut self) {
@@ -205,7 +220,17 @@ impl AccountsView {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::ZERO, HAIRLINE);
         ui.add_space(4.0);
-        ui.label(RichText::new("accounts").font(mono(UI)).color(FAINT));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("accounts").font(mono(UI)).color(FAINT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if text_button(ui, "refresh").clicked() {
+                    actions.push(AccountAction::Refresh);
+                }
+            });
+        });
+        if let Some(busy) = &self.busy {
+            ui.label(RichText::new(busy).font(mono(UI - 2.0)).color(FAINT));
+        }
         for state in states {
             self.tool_ui(ui, state, &mut actions);
         }
@@ -342,8 +367,9 @@ impl AccountsView {
                     ui.label(RichText::new(e).font(mono(UI)).color(YELLOW));
                 }
                 ui.horizontal(|ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    submit |= ui.button("Add and log in").clicked();
+                    cancel = text_button(ui, "cancel").clicked();
+                    ui.add_space(8.0);
+                    submit |= primary_button(ui, "add and log in").clicked();
                 });
             });
         }
@@ -358,17 +384,20 @@ impl AccountsView {
     fn remove_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<AccountAction>) {
         let mut cancel = false;
         let mut confirm = false;
-        if let Some(a) = &self.remove {
+        if let Some(d) = self.remove.as_mut() {
             panel(ui, 6.0, |ui| {
                 ui.label(RichText::new("Remove account").font(bold(14.0)).color(FG));
-                for line in remove_message(a) {
+                for line in remove_message(&d.account) {
                     ui.label(RichText::new(line).font(mono(UI)).color(DIM));
                 }
                 ui.horizontal(|ui| {
-                    let c = ui.button("Cancel");
-                    c.request_focus();
+                    let c = text_button(ui, "cancel");
+                    if std::mem::take(&mut d.fresh) {
+                        c.request_focus();
+                    }
                     cancel = c.clicked();
-                    confirm = ui.button("Remove").clicked();
+                    ui.add_space(8.0);
+                    confirm = primary_button(ui, "remove").clicked();
                 });
             });
         }
@@ -394,15 +423,32 @@ fn panel(ui: &mut egui::Ui, margin: f32, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-/// Text-only button in `DIM`, `FG` on hover.
+/// Text-only button in `DIM`, `FG` when hovered or focused (from this frame's response).
 fn text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let id = ui.next_auto_id();
-    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-    let color = if hovered { FG } else { DIM };
-    ui.add(
-        egui::Label::new(RichText::new(text).font(mono(UI)).color(color))
-            .sense(egui::Sense::click()),
-    )
+    styled_button(ui, text, DIM)
+}
+
+/// The dialog's main action: same shape as [`text_button`], in `FG`.
+fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    styled_button(ui, text, FG)
+}
+
+fn styled_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), mono(UI), color);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let lit = response.hovered() || response.has_focus();
+    let color = if lit { FG } else { color };
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .galley_with_override_text_color(rect.min, galley, color);
+        if response.has_focus() {
+            let y = rect.max.y + 0.5;
+            ui.painter().hline(rect.x_range(), y, Stroke::new(1.0, FG));
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

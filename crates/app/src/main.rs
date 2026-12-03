@@ -1,5 +1,4 @@
 mod accounts_panel;
-#[allow(dead_code, reason = "wired in M3 Task I2")]
 mod accounts_view;
 mod daemon_link;
 mod dialogs;
