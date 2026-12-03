@@ -63,6 +63,28 @@ pub struct StatusModel {
     pub notices: Vec<Notice>,
     /// The tightest quota window of the active account (`CLAUDE 5h 42%`); `None` shows nothing.
     pub quota: Option<crate::quota::StatusQuota>,
+    /// The notification / keep-awake chip; `None` hides it.
+    pub notify: Option<NotifyChip>,
+}
+
+/// State behind the chip and its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotifyChip {
+    /// The power assertion is held right now.
+    pub held: bool,
+    pub keep_awake: bool,
+    pub notifications: bool,
+    pub claude: bool,
+    pub codex: bool,
+}
+
+/// A click in the chip's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusAction {
+    KeepAwake,
+    Notifications,
+    Claude,
+    Codex,
 }
 
 /// One item of a segment, left to right.
@@ -71,6 +93,8 @@ pub enum Part<'a> {
     Badge(BadgeKind<'a>),
     Text(Cow<'a, str>, Color32),
     Icon(Icon, Color32),
+    /// A clickable chip that opens the notification menu.
+    Chip(Cow<'a, str>, Color32),
 }
 
 /// A unit the right-hand group keeps or drops as a whole.
@@ -95,6 +119,7 @@ pub mod prio {
     pub const BRANCH: u8 = 55;
     pub const DIFF: u8 = 50;
     pub const QUOTA: u8 = 47;
+    pub const NOTIFY: u8 = 46;
     pub const ACCOUNT: u8 = 45;
     pub const UPTIME: u8 = 40;
     pub const SYNC: u8 = 38;
@@ -128,6 +153,18 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             prio::QUOTA,
             false,
             vec![Part::Text(Cow::Borrowed(q.text.as_str()), color)],
+        ));
+    }
+    if let Some(n) = &m.notify {
+        let (label, color) = if n.held {
+            ("AWAKE", crate::theme::GREEN)
+        } else {
+            ("NOTIFY", DIM)
+        };
+        out.push(seg(
+            prio::NOTIFY,
+            false,
+            vec![Part::Chip(Cow::Borrowed(label), color)],
         ));
     }
     if let Some(agent) = f.agent {
@@ -378,7 +415,7 @@ const ICON_W: f32 = 13.0;
 fn part_width(painter: &Painter, p: &Part) -> f32 {
     match p {
         Part::Badge(kind) => badge_width(painter, kind),
-        Part::Text(s, _) => text_width(painter, s),
+        Part::Text(s, _) | Part::Chip(s, _) => text_width(painter, s),
         Part::Icon(..) => ICON_W,
     }
 }
@@ -402,12 +439,20 @@ fn text(ui: &mut egui::Ui, s: &str, color: Color32) {
     ui.painter().galley(rect.min, galley, color);
 }
 
-fn part(ui: &mut egui::Ui, p: &Part) {
+fn part(ui: &mut egui::Ui, p: &Part) -> Option<egui::Response> {
     match p {
         Part::Badge(kind) => {
             badge(ui, *kind);
         }
         Part::Text(s, c) => text(ui, s, *c),
+        Part::Chip(s, c) => {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(s.to_string(), fonts::status(), *c);
+            let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+            ui.painter().galley(rect.min, galley, *c);
+            return Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
         Part::Icon(icon, c) => {
             let galley = ui
                 .painter()
@@ -417,6 +462,7 @@ fn part(ui: &mut egui::Ui, p: &Part) {
             ui.painter().galley(rect.min, galley, *c);
         }
     }
+    None
 }
 
 fn sep(ui: &mut egui::Ui) {
@@ -426,7 +472,8 @@ fn sep(ui: &mut egui::Ui) {
 }
 
 /// Draw the status line into `rect`.
-pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
+pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> Vec<StatusAction> {
+    let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
     hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
@@ -484,7 +531,9 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
         .collect();
     for (i, s) in kept.iter().enumerate().rev() {
         for p in s.parts.iter().rev() {
-            part(&mut right, p);
+            if let (Some(resp), Some(n)) = (part(&mut right, p), &m.notify) {
+                chip_menu(&resp, n, &mut actions);
+            }
         }
         if s.sep_before && i > 0 {
             sep(&mut right);
@@ -517,6 +566,33 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) {
             text(&mut left, &list, FAINT);
         }
     }
+    actions
+}
+
+/// The chip's menu: one checkbox per setting, opened by a click.
+fn chip_menu(resp: &egui::Response, n: &NotifyChip, actions: &mut Vec<StatusAction>) {
+    egui::Popup::menu(resp).show(|ui| {
+        let items = [
+            (
+                "Keep awake while agents run",
+                n.keep_awake,
+                StatusAction::KeepAwake,
+            ),
+            (
+                "Notifications",
+                n.notifications,
+                StatusAction::Notifications,
+            ),
+            ("Claude", n.claude, StatusAction::Claude),
+            ("Codex", n.codex, StatusAction::Codex),
+        ];
+        for (label, on, action) in items {
+            let mut v = on;
+            if ui.checkbox(&mut v, label).changed() {
+                actions.push(action);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -533,6 +609,7 @@ mod tests {
                         Part::Badge(k) => format!("[{}]", twenty2nd_ui::badge::badge_text(k)),
                         Part::Text(s, _) => s.to_string(),
                         Part::Icon(..) => "!".to_owned(),
+                        Part::Chip(s, _) => format!("<{s}>"),
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -558,7 +635,21 @@ mod tests {
             clock: clock_text(9, 44),
             notices: Vec::new(),
             quota: None,
+            notify: None,
         }
+    }
+
+    #[test]
+    fn notify_chip_shows_awake_only_while_held() {
+        let mut m = mockup();
+        assert!(!flat(&segments(&m)).contains('<'));
+        m.notify = Some(NotifyChip::default());
+        assert!(flat(&segments(&m)).contains("<NOTIFY>"));
+        m.notify = Some(NotifyChip {
+            held: true,
+            ..NotifyChip::default()
+        });
+        assert!(flat(&segments(&m)).contains("<AWAKE>"));
     }
 
     fn focused() -> Focus {
