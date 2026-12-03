@@ -129,3 +129,149 @@ fn close_band_from_another_epoch_does_nothing() {
     assert!(kills(&h).is_empty());
     assert_eq!(tab_sessions(&h), ids);
 }
+
+fn key_event(
+    key: egui::Key,
+    physical: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    repeat: bool,
+) -> Event {
+    Event::Key {
+        key,
+        physical_key: physical,
+        pressed: true,
+        repeat,
+        modifiers,
+    }
+}
+
+/// Release `key`, so the next press of it is a fresh one to egui.
+fn release(h: &mut Harness, key: egui::Key, modifiers: egui::Modifiers) {
+    h.frame(vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers,
+    }]);
+}
+
+fn cmd_alt() -> egui::Modifiers {
+    egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        alt: true,
+        ..Default::default()
+    }
+}
+
+fn cmd_only() -> egui::Modifiers {
+    egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn option_changed_logical_key_still_runs_the_shortcut_by_its_physical_key() {
+    let mut h = Harness::new();
+    // Claude is not installed here, so the shortcut's effect is its message.
+    h.frame(vec![key_event(
+        egui::Key::Z,
+        Some(egui::Key::T),
+        cmd_alt(),
+        false,
+    )]);
+    h.frame(vec![]);
+    assert_eq!(h.view.message.as_deref(), Some("claude is not installed"));
+    h.view.message = None;
+    release(&mut h, egui::Key::Z, cmd_alt());
+    h.frame(vec![key_event(
+        egui::Key::Z,
+        Some(egui::Key::C),
+        cmd_alt(),
+        false,
+    )]);
+    assert_eq!(h.view.message.as_deref(), Some("codex is not installed"));
+    // Without Option the logical key rules (other layouts keep their letters).
+    h.view.message = None;
+    h.frame(vec![key_event(
+        egui::Key::K,
+        Some(egui::Key::T),
+        cmd_only(),
+        false,
+    )]);
+    assert!(h.view.launcher.is_some());
+}
+
+/// The commands `take_commands` takes from one frame holding `events`.
+fn taken(events: Vec<Event>) -> Vec<Command> {
+    let ctx = egui::Context::default();
+    let mut out = Vec::new();
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut full = ctx.run_ui(input, |ui| out = take_commands(ui));
+    full.textures_delta.clear();
+    out
+}
+
+#[test]
+fn held_launcher_and_agent_keys_fire_once() {
+    // A press, then the key repeating: only the press counts.
+    for (key, modifiers, command) in [
+        (egui::Key::T, cmd_only(), Command::OpenLauncher),
+        (egui::Key::K, cmd_only(), Command::OpenLauncher),
+        (egui::Key::T, cmd_alt(), Command::NewClaudeTab),
+        (egui::Key::C, cmd_alt(), Command::NewCodexTab),
+        (egui::Key::W, cmd_only(), Command::ClosePane),
+    ] {
+        let got = taken(vec![
+            key_event(key, None, modifiers, false),
+            key_event(key, None, modifiers, true),
+            key_event(key, None, modifiers, true),
+        ]);
+        assert_eq!(got, vec![command], "{key:?}");
+    }
+    // Keys that should repeat still do.
+    let got = taken(vec![
+        key_event(egui::Key::CloseBracket, None, cmd_only(), false),
+        key_event(egui::Key::CloseBracket, None, cmd_only(), true),
+    ]);
+    assert_eq!(got.len(), 2);
+}
+
+#[test]
+fn another_groups_plus_moves_the_launcher() {
+    let mut h = Harness::new();
+    h.view.run(Command::SplitGroupRight);
+    h.settle();
+    let sel = h.view.layout.selected.clone().unwrap();
+    let groups: Vec<GroupId> = h.view.layout.worktrees[&sel]
+        .groups()
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    let plate = |h: &Harness, g: GroupId| {
+        tabs::new_plate(&h.ctx, &tabs::TabBarOptions::new(("22nd-group-bar", g.0))).unwrap()
+    };
+    h.click(plate(&h, groups[0]).center());
+    assert_eq!(h.view.launcher_group, Some(groups[0]));
+    assert!(h.view.launcher.is_some());
+    h.click(plate(&h, groups[1]).center());
+    assert!(h.view.launcher.is_some(), "moved, not just closed");
+    assert_eq!(h.view.launcher_group, Some(groups[1]));
+    h.click(plate(&h, groups[1]).center());
+    assert!(h.view.launcher.is_none(), "its own plus toggles it off");
+}
+
+#[test]
+fn account_ids_are_quoted_in_the_launch_line() {
+    let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
+    h.view
+        .launch_agent(Tool::Claude, Some(Selection::Account(account("work"))));
+    let w = wait_writes(&mut h, 1);
+    assert_eq!(w[0].1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
+}

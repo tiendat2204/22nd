@@ -436,6 +436,8 @@ pub struct WorkspaceView {
     notify: notify_glue::NotifyGlue,
     /// The quick-open launcher, while open.
     launcher: Option<Launcher>,
+    /// The group whose `+` it hangs under.
+    launcher_group: Option<GroupId>,
     ctx: egui::Context,
 }
 
@@ -507,6 +509,7 @@ impl WorkspaceView {
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
+            launcher_group: None,
             ctx: ctx.clone(),
         };
         view.start_refresh();
@@ -701,12 +704,18 @@ impl WorkspaceView {
         }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             // While the launcher is open the shortcuts are still taken (the field and the
-            // terminals must not see them) but only the launcher's own keys act.
-            let launcher_open = self.launcher.is_some();
+            // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui) {
-                if !self.epoch_pending && !launcher_open {
-                    self.run(command);
+                if self.epoch_pending {
+                    continue;
                 }
+                if self.launcher.is_some() {
+                    if command == Command::OpenLauncher {
+                        self.launcher = None;
+                    }
+                    continue;
+                }
+                self.run(command);
             }
         }
 
@@ -1706,6 +1715,7 @@ impl WorkspaceView {
                 egui::vec2(28.0, group_view::BAR_H),
             )
         });
+        self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
     }
 
@@ -1850,9 +1860,17 @@ impl WorkspaceView {
                 .selection_of(tool)
                 .map_or(crate::session_accounts::Launched::Unknown, Into::into),
         };
+        // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
+        // quoted anyway.
+        if let Some(Selection::Account(id)) = &account {
+            if AccountId::parse(id.as_str()).is_err() {
+                self.message = Some("invalid account id".to_owned());
+                return;
+            }
+        }
         let line = match &account {
             Some(Selection::Account(id)) => {
-                format!("{}={} {}\r", tool.override_env(), id, tool.name())
+                format!("{}='{}' {}\r", tool.override_env(), id, tool.name())
             }
             Some(Selection::System) => format!("{}=system {}\r", tool.override_env(), tool.name()),
             None => format!("{}\r", tool.name()),
@@ -2111,8 +2129,11 @@ impl WorkspaceView {
             TabAction::Select(i) => self.run(Command::SelectTab(i)),
             TabAction::Close(i) => self.request_close_tab(Some(i)),
             TabAction::New => {
-                // The `+` toggles the launcher; a press on it never counted as outside.
-                if self.launcher.take().is_none() {
+                // The `+` toggles the launcher under its own group; from another group's `+`
+                // it moves there.
+                let same = self.launcher.is_some() && self.launcher_group == Some(group);
+                self.launcher = None;
+                if !same {
                     self.open_launcher(Some(group));
                 }
             }
@@ -3457,13 +3478,29 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
         i.events.retain(|e| match e {
             Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 repeat,
                 modifiers,
-                ..
-            } => match command_for(*key, *modifiers) {
-                // A held close key must not close pane after pane: only a fresh press counts.
-                Some(Command::CloseTab | Command::ClosePane) if *repeat => false,
+            } => match command_for(
+                // macOS Option changes the logical key (⌥T types `†`): with Option held the
+                // physical key is the one the shortcut names.
+                if modifiers.alt {
+                    physical_key.unwrap_or(*key)
+                } else {
+                    *key
+                },
+                *modifiers,
+            ) {
+                // A held key must not close pane after pane, nor open or start tab after
+                // tab: only a fresh press counts.
+                Some(
+                    Command::CloseTab
+                    | Command::ClosePane
+                    | Command::OpenLauncher
+                    | Command::NewClaudeTab
+                    | Command::NewCodexTab,
+                ) if *repeat => false,
                 Some(c) => {
                     out.push(c);
                     false
@@ -3691,7 +3728,13 @@ mod tests {
                 repeat: false,
                 modifiers,
             }]);
-            self.frame(vec![]);
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }]);
         }
 
         /// One key press with `modifiers`, then a frame without events.
@@ -3703,7 +3746,14 @@ mod tests {
                 repeat: false,
                 modifiers,
             }]);
-            self.frame(vec![]);
+            // The release: egui reads a second press of a key still down as a repeat.
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }]);
         }
 
         /// ⌘T, then Enter on the launcher's default row (Terminal): a new shell, as ⌘T was

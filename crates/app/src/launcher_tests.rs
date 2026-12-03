@@ -91,6 +91,10 @@ fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
 
 /// A harness with Claude (accounts `work` and `side`, the picker on `system`) and Codex
 /// installed, in a temp home: no real `~/.claude`, `~/.codex` or app data is read.
+pub(super) fn tools_harness_for_fix() -> (tempfile::TempDir, Harness) {
+    tools_harness()
+}
+
 fn tools_harness() -> (tempfile::TempDir, Harness) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.codex")).unwrap();
@@ -117,11 +121,18 @@ fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
     assert!(open(&h), "⌘K");
     h.press(egui::Key::Escape, modifiers_none());
     assert!(!open(&h));
-    // ⌘T while open keeps it open (no second launcher, no new tab).
-    h.cmd(egui::Key::T, false);
+    // ⌘T and ⌘K toggle it closed; no new tab came of it.
     h.cmd(egui::Key::T, false);
     assert!(open(&h));
-    h.press(egui::Key::Escape, modifiers_none());
+    h.cmd(egui::Key::T, false);
+    assert!(!open(&h), "⌘T closes it");
+    h.cmd(egui::Key::K, false);
+    assert!(open(&h));
+    h.cmd(egui::Key::K, false);
+    assert!(!open(&h), "⌘K closes it");
+    h.cmd(egui::Key::T, false);
+    h.cmd(egui::Key::K, false);
+    assert!(!open(&h), "either closes it");
     // The `+`: opens it, hung under the plate, and a second click closes it.
     let p = plate(&h);
     h.click(p.center());
@@ -261,7 +272,7 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     assert!(!open(&h));
     let w = wait_writes(&mut h, 1);
     h.settle();
-    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT=work claude\r");
+    assert_eq!(w.last().unwrap().1, b"TWENTY2ND_CLAUDE_ACCOUNT='work' claude\r");
     let id = w.last().unwrap().0;
     let wt = &h.view.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), before + 1);
