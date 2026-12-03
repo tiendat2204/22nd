@@ -11,6 +11,8 @@ name = "twenty2nd_usage"
 twenty2nd-accounts = { path = "../accounts" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Already in the workspace (agent/client/daemon): process groups, waitid, poll.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27"

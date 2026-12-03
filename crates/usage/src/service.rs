@@ -1,29 +1,37 @@
 //! Background poller: one thread, at most one fetch at a time, each target polled at most
-//! once per `poll_interval` (default 15 min) unless refreshed, failures backed off from
-//! `retry_min` doubling up to the interval. The UI reads cached reports with [`UsageService::snapshot`],
-//! which only takes a short lock (never held during a fetch).
+//! once per `poll_interval` (default 15 min), never twice within `min_spacing` (60 s), failures
+//! backed off from `retry_min` doubling up to the interval (Claude 429/401: the full interval).
+//! A manual refresh is ignored while a target is backing off. The UI reads cached reports
+//! with [`UsageService::snapshot`], which only takes a short lock (never held during a fetch).
 //!
-//! The kill switch lives in `<data root>/usage/settings.json` (`{"enabled", "claude_keychain"}`,
-//! no secrets). Off → nothing is fetched and every report reads `Disabled`.
+//! The kill switches live in `<data root>/usage/settings.json` (`{"enabled", "claude_keychain"}`,
+//! no secrets). A missing file means both on; an unreadable or corrupt file means both off
+//! (fail closed) and is left untouched until the user flips a switch. Off → nothing is
+//! fetched, an in-flight fetch of that tool is cancelled (its child killed), and every report
+//! reads `Disabled`. The worker re-checks the switch under the lock before the Keychain read
+//! and again before the HTTP call.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use twenty2nd_accounts::{Layout, Tool};
 
-use crate::claude::ClaudeFetcher;
+use crate::claude::{claude_config_dir, ClaudeFetcher};
 use crate::codex::CodexFetcher;
+use crate::control::FetchControl;
 use crate::model::{AccountRef, UsageReport, UsageStatus, UsageTarget};
 
 /// Fetches one report; called on the service thread only. Must not panic on bad data.
+/// Must stop (returning a `Disabled` report) once `ctl.should_stop()`.
 pub trait Fetcher: Send + Sync + 'static {
-    fn fetch(&self, target: &UsageTarget) -> UsageReport;
+    fn fetch(&self, target: &UsageTarget, ctl: &FetchControl) -> UsageReport;
 }
 
 /// The real fetchers: Claude via Keychain + endpoint, Codex via the shim's app-server.
@@ -47,33 +55,28 @@ impl LiveFetcher {
 }
 
 impl Fetcher for LiveFetcher {
-    fn fetch(&self, target: &UsageTarget) -> UsageReport {
+    fn fetch(&self, target: &UsageTarget, ctl: &FetchControl) -> UsageReport {
         match target.tool {
             Tool::Claude => {
                 let dir = match &target.account {
                     AccountRef::System => None,
-                    AccountRef::Account(id) => Some(self.layout.account_dir(Tool::Claude, id)),
+                    AccountRef::Account(id) => Some(claude_config_dir(&self.layout.root, id)),
                 };
-                self.claude.fetch(&target.account, dir.as_deref())
+                self.claude.fetch(&target.account, dir.as_deref(), ctl)
             }
-            Tool::Codex => self.codex.fetch(&target.account),
+            Tool::Codex => self.codex.fetch(&target.account, ctl),
         }
     }
 }
 
-/// Persisted switches (no secrets).
+/// Persisted switches (no secrets). Both fields are required in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageSettings {
     /// Master switch: off → no fetches at all.
-    #[serde(default = "yes")]
     pub enabled: bool,
     /// Claude only: off → the Keychain is never read (Claude reports `Disabled`).
-    #[serde(default = "yes")]
     pub claude_keychain: bool,
-}
-
-fn yes() -> bool {
-    true
 }
 
 impl Default for UsageSettings {
@@ -90,12 +93,20 @@ impl UsageSettings {
         data_root.join("usage").join("settings.json")
     }
 
-    /// Defaults when missing or unreadable.
+    /// Both switches off.
+    pub const CLOSED: UsageSettings = UsageSettings {
+        enabled: false,
+        claude_keychain: false,
+    };
+
+    /// Missing file → defaults (on). Unreadable or corrupt → [`UsageSettings::CLOSED`]
+    /// (fail closed; the file is not rewritten here).
     pub fn load(data_root: &Path) -> UsageSettings {
-        fs::read(UsageSettings::path(data_root))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match fs::read(UsageSettings::path(data_root)) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or(UsageSettings::CLOSED),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UsageSettings::default(),
+            Err(_) => UsageSettings::CLOSED,
+        }
     }
 
     /// Atomic write (temp file + rename) under `<data_root>/usage/`.
@@ -124,20 +135,20 @@ impl UsageSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
-    /// Minimum time between two scheduled fetches of one target (default 15 min).
+    /// Time between two scheduled fetches of one target (default 15 min).
     pub poll_interval: Duration,
-    /// First retry delay after a failure; doubles per failure up to `poll_interval` (30 s).
+    /// First retry delay after a failure; doubles per failure up to `poll_interval` (60 s).
     pub retry_min: Duration,
-    /// [`UsageService::refresh`] never fetches a target more often than this (30 s).
-    pub refresh_min_spacing: Duration,
+    /// Hard floor between any two fetches of one target, refresh included (60 s).
+    pub min_spacing: Duration,
 }
 
 impl Default for ServiceConfig {
     fn default() -> ServiceConfig {
         ServiceConfig {
             poll_interval: Duration::from_secs(15 * 60),
-            retry_min: Duration::from_secs(30),
-            refresh_min_spacing: Duration::from_secs(30),
+            retry_min: Duration::from_secs(60),
+            min_spacing: Duration::from_secs(60),
         }
     }
 }
@@ -167,6 +178,26 @@ struct State {
     settings: UsageSettings,
     shutdown: bool,
     on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The fetch running now and its cancel flag.
+    in_flight: Option<(UsageTarget, Arc<AtomicBool>)>,
+}
+
+impl State {
+    /// Cancels the in-flight fetch when its tool is no longer allowed (or on shutdown).
+    fn cancel_disallowed(&self) {
+        if let Some((t, flag)) = &self.in_flight {
+            if self.shutdown || !self.settings.allows(t.tool) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl Slot {
+    /// Backing off after a failure: a manual refresh must not cut the wait short.
+    fn backing_off(&self, now: Instant) -> bool {
+        self.failures > 0 && self.next_due.is_some_and(|d| d > now)
+    }
 }
 
 struct Shared {
@@ -200,13 +231,14 @@ impl UsageService {
                 settings: UsageSettings::load(&data_root),
                 shutdown: false,
                 on_update: None,
+                in_flight: None,
             }),
             cv: Condvar::new(),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("22nd-usage".into())
-            .spawn(move || run(&worker, fetcher.as_ref(), &config))
+            .spawn(move || run(worker, fetcher.as_ref(), &config))
             .expect("spawn usage thread");
         UsageService { shared, data_root }
     }
@@ -229,23 +261,28 @@ impl UsageService {
         self.shared.cv.notify_all();
     }
 
-    /// Fetch `target` soon (not sooner than `refresh_min_spacing` after its last attempt).
+    /// Fetch `target` soon: not within `min_spacing` of its last attempt, and not at all
+    /// while it is backing off after a failure (e.g. a 429; the request is then ignored).
     pub fn refresh(&self, target: &UsageTarget) {
         let mut st = self.shared.lock();
+        let now = Instant::now();
         if let Some(slot) = st.slots.get_mut(target) {
-            slot.next_due = Some(Instant::now());
-            slot.failures = 0;
+            if !slot.backing_off(now) {
+                slot.next_due = Some(now);
+            }
         }
         drop(st);
         self.shared.cv.notify_all();
     }
 
+    /// [`refresh`](Self::refresh) for every target.
     pub fn refresh_all(&self) {
         let mut st = self.shared.lock();
         let now = Instant::now();
         for slot in st.slots.values_mut() {
-            slot.next_due = Some(now);
-            slot.failures = 0;
+            if !slot.backing_off(now) {
+                slot.next_due = Some(now);
+            }
         }
         drop(st);
         self.shared.cv.notify_all();
@@ -281,25 +318,22 @@ impl UsageService {
         let mut next = st.settings;
         f(&mut next);
         next.save(&self.data_root)?;
-        let was = st.settings;
         st.settings = next;
-        let now = Instant::now();
-        for (t, slot) in st.slots.iter_mut() {
-            if next.allows(t.tool) && !was.allows(t.tool) {
-                // Switched back on: fetch now (Disabled reports are not real data).
-                slot.latest = None;
-                slot.next_due = Some(now);
-                slot.failures = 0;
-            }
-        }
+        // Switching off kills a running fetch of that tool. Switching on keeps each target's
+        // schedule and backoff (no burst of requests).
+        st.cancel_disallowed();
         drop(st);
         self.shared.cv.notify_all();
         Ok(())
     }
 
     /// Stops the thread after any fetch in flight (does not wait for it).
+    /// Also cancels the fetch in flight (its child is killed).
     pub fn shutdown(&self) {
-        self.shared.lock().shutdown = true;
+        let mut st = self.shared.lock();
+        st.shutdown = true;
+        st.cancel_disallowed();
+        drop(st);
         self.shared.cv.notify_all();
     }
 }
@@ -324,7 +358,7 @@ fn entry(st: &State, t: &UsageTarget) -> UsageEntry {
     }
 }
 
-fn run(shared: &Shared, fetcher: &dyn Fetcher, config: &ServiceConfig) {
+fn run(shared: Arc<Shared>, fetcher: &dyn Fetcher, config: &ServiceConfig) {
     let mut st = shared.lock();
     loop {
         if st.shutdown {
@@ -342,7 +376,7 @@ fn run(shared: &Shared, fetcher: &dyn Fetcher, config: &ServiceConfig) {
             };
             let mut at = slot.next_due.unwrap_or(now);
             if let Some(last) = slot.last_attempt {
-                at = at.max(last + config.refresh_min_spacing);
+                at = at.max(last + config.min_spacing);
             }
             if at <= now {
                 due = Some(t.clone());
@@ -368,13 +402,30 @@ fn run(shared: &Shared, fetcher: &dyn Fetcher, config: &ServiceConfig) {
             // Provisional: if the fetch outlives a refresh, the refresh is not lost.
             slot.next_due = Some(now + config.poll_interval);
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        st.in_flight = Some((target.clone(), cancelled.clone()));
         drop(st);
-        let report = fetcher.fetch(&target);
+        // The gate re-reads the switches under the lock at each sensitive step.
+        let gate_shared = shared.clone();
+        let tool = target.tool;
+        let ctl = FetchControl::with_flag(cancelled, move || {
+            let st = gate_shared.lock();
+            !st.shutdown && st.settings.allows(tool)
+        });
+        let report = fetcher.fetch(&target, &ctl);
+        drop(ctl);
         st = shared.lock();
+        st.in_flight = None;
 
         let Some(slot) = st.slots.get_mut(&target) else {
             continue; // target dropped while fetching
         };
+        if report.status == UsageStatus::Disabled {
+            // Stopped by a switch: not a result, not a failure. Due again once allowed
+            // (still subject to min_spacing).
+            slot.next_due = None;
+            continue;
+        }
         let finished = Instant::now();
         let refreshed = slot
             .next_due

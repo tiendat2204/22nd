@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use twenty2nd_accounts::{AccountsHome, SharedDirs, Tool};
 use twenty2nd_usage::codex::CodexFetcher;
-use twenty2nd_usage::{AccountRef, UsageStatus};
+use twenty2nd_usage::{AccountRef, FetchControl, UsageStatus};
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -87,7 +87,7 @@ fn account_runs_app_server_with_its_codex_home() {
     let acct = e.home.add(Tool::Codex, "b", 0).expect("add account");
     fake_codex(&e, OK_RESULT);
     let account = AccountRef::Account(acct.id.clone());
-    let r = fetcher(&e).fetch(&account);
+    let r = fetcher(&e).fetch(&account, &FetchControl::default());
 
     assert_eq!(r.status, UsageStatus::Ok, "{r:?}");
     assert_eq!(r.tool, Tool::Codex);
@@ -134,7 +134,7 @@ fn account_runs_app_server_with_its_codex_home() {
 fn system_runs_without_codex_home() {
     let e = env();
     fake_codex(&e, OK_RESULT);
-    let r = fetcher(&e).fetch(&AccountRef::System);
+    let r = fetcher(&e).fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Ok, "{r:?}");
     assert_eq!(read(&e.log.join("codex.home")).trim(), "none");
 }
@@ -143,7 +143,7 @@ fn system_runs_without_codex_home() {
 fn rpc_error_and_malformed_result_are_unknown() {
     let e = env();
     fake_codex(&e, r#"{"rateLimits":null}"#);
-    let r = fetcher(&e).fetch(&AccountRef::System);
+    let r = fetcher(&e).fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("malformed response".into()));
 
     script(
@@ -152,7 +152,7 @@ fn rpc_error_and_malformed_result_are_unknown() {
         "read -r l\necho '{\"id\":1,\"result\":{}}'\nread -r l\nread -r l\n\
          echo '{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"not signed in\"}}'\n",
     );
-    let r = fetcher(&e).fetch(&AccountRef::System);
+    let r = fetcher(&e).fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex error".into()));
 }
 
@@ -160,14 +160,14 @@ fn rpc_error_and_malformed_result_are_unknown() {
 fn exit_and_timeouts_are_unknown_and_bounded() {
     let e = env();
     script(&e.bin, "codex", "exit 1\n");
-    let r = fetcher(&e).fetch(&AccountRef::System);
+    let r = fetcher(&e).fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex exited".into()));
 
     script(&e.bin, "codex", "sleep 30\n");
     let mut f = fetcher(&e);
     f.init_timeout = Duration::from_millis(400);
     let t = Instant::now();
-    let r = f.fetch(&AccountRef::System);
+    let r = f.fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex timeout".into()));
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 
@@ -178,7 +178,7 @@ fn exit_and_timeouts_are_unknown_and_bounded() {
     );
     let mut f = fetcher(&e);
     f.rpc_timeout = Duration::from_millis(400);
-    let r = f.fetch(&AccountRef::System);
+    let r = f.fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex timeout".into()));
 }
 
@@ -186,9 +186,67 @@ fn exit_and_timeouts_are_unknown_and_bounded() {
 fn missing_shim_or_codex_is_unknown() {
     let e = env();
     let r = CodexFetcher::new(e.bin.join("nope"), OsString::from("/usr/bin:/bin"))
-        .fetch(&AccountRef::System);
+        .fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex unavailable".into()));
     // Shim present but no codex on PATH: shim exits 127.
-    let r = fetcher(&e).fetch(&AccountRef::System);
+    let r = fetcher(&e).fetch(&AccountRef::System, &FetchControl::default());
     assert_eq!(r.status, UsageStatus::Unknown("codex exited".into()));
+}
+
+/// True while `pid` exists in any state (a zombie counts).
+fn pid_exists(pid: &str) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[test]
+fn timeout_kills_the_group_and_does_not_hang_on_inherited_stdout() {
+    let e = env();
+    let pids = e.log.join("pids");
+    // A grandchild keeps our stdout pipe open; the leader stops answering.
+    script(
+        &e.bin,
+        "codex",
+        &format!(
+            "sleep 30 &\necho $! > '{p}.child'\necho $$ > '{p}'\nread -r l\nsleep 30\n",
+            p = pids.display()
+        ),
+    );
+    let mut f = fetcher(&e);
+    // Long enough for a freshly written script to start (first-launch scan on macOS).
+    f.init_timeout = Duration::from_millis(1500);
+    let t = Instant::now();
+    let r = f.fetch(&AccountRef::System, &FetchControl::default());
+    assert_eq!(r.status, UsageStatus::Unknown("codex timeout".into()));
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    let leader = fs::read_to_string(&pids).unwrap();
+    let child = fs::read_to_string(format!("{}.child", pids.display())).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while (pid_exists(leader.trim()) || pid_exists(child.trim())) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!pid_exists(leader.trim()), "leader reaped");
+    assert!(
+        !pid_exists(child.trim()),
+        "grandchild killed with the group"
+    );
+}
+
+#[test]
+fn cancel_stops_a_running_app_server() {
+    let e = env();
+    script(&e.bin, "codex", "sleep 30\n");
+    let c = std::sync::Arc::new(FetchControl::default());
+    let c2 = c.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        c2.cancel();
+    });
+    let t = Instant::now();
+    let r = fetcher(&e).fetch(&AccountRef::System, &c);
+    assert_eq!(r.status, UsageStatus::Disabled);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }

@@ -12,9 +12,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
 use twenty2nd_accounts::Layout;
+use twenty2nd_accounts::{AccountsHome, SharedDirs};
 use twenty2nd_usage::claude::ClaudeFetcher;
+use twenty2nd_usage::claude::{claude_config_dir, keychain_service};
 use twenty2nd_usage::service::{Fetcher, LiveFetcher, ServiceConfig, UsageService, UsageSettings};
-use twenty2nd_usage::{AccountId, AccountRef, Tool, UsageReport, UsageStatus, UsageTarget, Window};
+use twenty2nd_usage::{
+    AccountId, AccountRef, FetchControl, Tool, UsageReport, UsageStatus, UsageTarget, Window,
+};
 
 fn target(tool: Tool, id: &str) -> UsageTarget {
     UsageTarget {
@@ -31,7 +35,7 @@ struct Counting {
 }
 
 impl Fetcher for Counting {
-    fn fetch(&self, t: &UsageTarget) -> UsageReport {
+    fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
         *self.calls.lock().unwrap().entry(t.clone()).or_default() += 1;
         if self.fail.contains(t) {
             return UsageReport::unknown(t, "boom");
@@ -71,7 +75,7 @@ fn config(poll: Duration) -> ServiceConfig {
     ServiceConfig {
         poll_interval: poll,
         retry_min: Duration::from_millis(50),
-        refresh_min_spacing: Duration::from_millis(0),
+        min_spacing: Duration::from_millis(0),
     }
 }
 
@@ -79,8 +83,8 @@ fn config(poll: Duration) -> ServiceConfig {
 fn defaults() {
     let c = ServiceConfig::default();
     assert_eq!(c.poll_interval, Duration::from_secs(15 * 60));
-    assert_eq!(c.retry_min, Duration::from_secs(30));
-    assert_eq!(c.refresh_min_spacing, Duration::from_secs(30));
+    assert_eq!(c.retry_min, Duration::from_secs(60));
+    assert_eq!(c.min_spacing, Duration::from_secs(60));
     let s = UsageSettings::default();
     assert!(s.enabled && s.claude_keychain);
 }
@@ -175,7 +179,7 @@ struct Blocking {
 }
 
 impl Fetcher for Blocking {
-    fn fetch(&self, t: &UsageTarget) -> UsageReport {
+    fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
         let _ = self.entered.lock().unwrap().send(());
         let _ = self.rx.lock().unwrap().recv();
         UsageReport::unknown(t, "released")
@@ -254,11 +258,221 @@ fn kill_switch_persists_and_stops_fetching() {
 }
 
 #[test]
-fn corrupt_settings_fall_back_to_defaults() {
+fn missing_settings_give_defaults() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::create_dir_all(tmp.path().join("usage")).unwrap();
-    fs::write(tmp.path().join("usage/settings.json"), "{{{").unwrap();
     assert_eq!(UsageSettings::load(tmp.path()), UsageSettings::default());
+}
+
+#[test]
+fn corrupt_or_unreadable_settings_fail_closed_and_are_kept() {
+    let closed = UsageSettings {
+        enabled: false,
+        claude_keychain: false,
+    };
+    for content in [
+        "{{{",
+        "",
+        "{}",
+        "{\"enabled\": true}",
+        "[true]",
+        "{\"enabled\":1,\"claude_keychain\":true}",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("usage/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, content).unwrap();
+        assert_eq!(UsageSettings::load(tmp.path()), closed, "{content:?}");
+
+        // The service starts closed, fetches nothing, and leaves the file alone.
+        let f = Arc::new(Counting::default());
+        let svc = UsageService::start(
+            tmp.path().to_path_buf(),
+            f.clone(),
+            config(Duration::from_millis(50)),
+        );
+        assert_eq!(svc.settings(), closed);
+        let a = target(Tool::Codex, "a");
+        svc.set_targets(vec![a.clone()]);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(f.count(&a), 0);
+        svc.shutdown();
+        assert_eq!(fs::read_to_string(&file).unwrap(), content);
+    }
+
+    // Unreadable (a directory where the file should be): also closed.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("usage/settings.json")).unwrap();
+    assert_eq!(UsageSettings::load(tmp.path()), closed);
+
+    // Changing a switch rewrites the file (only then).
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("usage/settings.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "garbage").unwrap();
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        Arc::new(Counting::default()),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_enabled(true).unwrap();
+    assert_eq!(
+        UsageSettings::load(tmp.path()),
+        UsageSettings {
+            enabled: true,
+            claude_keychain: false
+        }
+    );
+}
+
+#[test]
+fn refresh_is_ignored_while_backing_off_after_429() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = target(Tool::Claude, "a");
+    struct RateLimited(Mutex<u32>);
+    impl Fetcher for RateLimited {
+        fn fetch(&self, t: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+            *self.0.lock().unwrap() += 1;
+            UsageReport::unknown(t, "rate limited")
+        }
+    }
+    let f = Arc::new(RateLimited(Mutex::new(0)));
+    let svc = UsageService::start(
+        tmp.path().to_path_buf(),
+        f.clone(),
+        config(Duration::from_secs(3600)),
+    );
+    svc.set_targets(vec![a.clone()]);
+    wait_until("first fetch", Duration::from_secs(5), || {
+        *f.0.lock().unwrap() == 1
+    });
+    let before = svc.entry(&a).unwrap();
+    for _ in 0..5 {
+        svc.refresh(&a);
+        svc.refresh_all();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*f.0.lock().unwrap(), 1, "refresh bypassed the 429 backoff");
+    assert_eq!(svc.entry(&a).unwrap(), before, "state unchanged");
+}
+
+#[test]
+fn refresh_respects_min_spacing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Arc::new(Counting::default());
+    let mut cfg = config(Duration::from_secs(3600));
+    cfg.min_spacing = Duration::from_millis(500);
+    let svc = UsageService::start(tmp.path().to_path_buf(), f.clone(), cfg);
+    let a = target(Tool::Codex, "a");
+    svc.set_targets(vec![a.clone()]);
+    wait_until("first fetch", Duration::from_secs(5), || f.count(&a) == 1);
+    let t = Instant::now();
+    svc.refresh(&a);
+    wait_until("second fetch", Duration::from_secs(5), || f.count(&a) == 2);
+    assert!(
+        t.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+/// True while `pid` exists in any state (a zombie counts).
+fn pid_exists(pid: &str) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[test]
+fn switching_off_kills_an_in_flight_keychain_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let bin = tmp.path().join("bin");
+    let log = tmp.path().join("log");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&log).unwrap();
+    let pidfile = log.join("security.pid");
+    let mut live = LiveFetcher::new(Layout::new(root.clone()), OsString::from("/usr/bin:/bin"));
+    live.claude = ClaudeFetcher {
+        security: script(
+            &bin,
+            "security",
+            &format!("echo $$ > '{}'\nexec sleep 30\n", pidfile.display()),
+        ),
+        curl: fake_curl(&bin, &log, "{}", 200),
+        keychain_timeout: Duration::from_secs(60),
+        http_timeout: Duration::from_secs(5),
+    };
+    let svc = UsageService::start(
+        root.clone(),
+        Arc::new(live),
+        config(Duration::from_secs(3600)),
+    );
+    let a = target(Tool::Claude, "a");
+    svc.set_targets(vec![a.clone()]);
+    wait_until("security started", Duration::from_secs(5), || {
+        pidfile.exists()
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let pid = fs::read_to_string(&pidfile).unwrap();
+    let t = Instant::now();
+    svc.set_claude_keychain(false).unwrap();
+    wait_until("security killed", Duration::from_secs(2), || {
+        !pid_exists(pid.trim())
+    });
+    assert!(t.elapsed() < Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        svc.entry(&a).unwrap().latest.unwrap().status,
+        UsageStatus::Disabled
+    );
+    assert!(!log.join("curl.args").exists());
+}
+
+#[test]
+fn keychain_service_matches_the_shim_with_trailing_slash_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::path::PathBuf::from(format!("{}/data/", tmp.path().display()));
+    let bin = tmp.path().join("bin");
+    let log = tmp.path().join("log");
+    let fake_home = tmp.path().join("home");
+    for d in [&log, &fake_home.join(".claude"), &fake_home.join(".codex")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let home = AccountsHome::new(root.clone(), SharedDirs::from_home(&fake_home));
+    home.install().unwrap();
+    let acct = home.add(Tool::Claude, "a", 0).unwrap();
+
+    // What the real shim exports as CLAUDE_CONFIG_DIR.
+    script(&bin, "claude", "printf '%s' \"$CLAUDE_CONFIG_DIR\"\n");
+    let out = std::process::Command::new(home.layout().shim(Tool::Claude))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("TWENTY2ND_CLAUDE_ACCOUNT", acct.id.as_str())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+    let exported = String::from_utf8(out.stdout).unwrap();
+    assert!(exported.ends_with("/accounts/claude/a"), "{exported}");
+    assert_eq!(claude_config_dir(&root, &acct.id), exported);
+
+    // The live fetcher asks the Keychain for exactly that service.
+    let mut live = LiveFetcher::new(Layout::new(root.clone()), OsString::from("/usr/bin:/bin"));
+    live.claude.security = fake_security(&bin, &log);
+    live.claude.curl = fake_curl(&bin, &log, "{\"five_hour\":{\"utilization\":1}}", 200);
+    let r = live.fetch(
+        &UsageTarget {
+            tool: Tool::Claude,
+            account: AccountRef::Account(acct.id.clone()),
+        },
+        &FetchControl::default(),
+    );
+    assert_eq!(r.status, UsageStatus::Ok);
+    let args = fs::read_to_string(log.join("security.args")).unwrap();
+    assert_eq!(
+        args.lines().nth(2),
+        Some(keychain_service(Some(&exported)).as_str())
+    );
 }
 
 #[test]

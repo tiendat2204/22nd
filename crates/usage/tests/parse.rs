@@ -1,12 +1,14 @@
 //! Pure parsers: Keychain service name, Anthropic usage JSON, Codex rate limits, timestamps.
 
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use twenty2nd_usage::claude::{keychain_service, parse_claude_usage};
+use std::path::Path;
+
+use twenty2nd_usage::claude::{claude_config_dir, keychain_service, parse_claude_usage};
 use twenty2nd_usage::codex::parse_codex_rate_limits;
 use twenty2nd_usage::time::parse_timestamp;
+use twenty2nd_usage::AccountId;
 use twenty2nd_usage::Window;
 
 fn at(secs: u64) -> Option<SystemTime> {
@@ -18,34 +20,52 @@ fn keychain_service_names() {
     assert_eq!(keychain_service(None), "Claude Code-credentials");
     // sha256("abc") = ba7816bf...
     assert_eq!(
-        keychain_service(Some(Path::new("abc"))),
+        keychain_service(Some("abc")),
         "Claude Code-credentials-ba7816bf"
     );
     // sha256("") = e3b0c442...
     assert_eq!(
-        keychain_service(Some(Path::new(""))),
+        keychain_service(Some("")),
         "Claude Code-credentials-e3b0c442"
     );
     // Path used verbatim (no canonicalisation, no trailing-slash fixups).
-    let a = keychain_service(Some(Path::new("/r/accounts/claude/a")));
-    let b = keychain_service(Some(Path::new("/r/accounts/claude/a/")));
+    let a = keychain_service(Some("/r/accounts/claude/a"));
+    let b = keychain_service(Some("/r/accounts/claude/a/"));
     assert_ne!(a, b);
     assert_eq!(a.len(), "Claude Code-credentials-".len() + 8);
+}
+
+#[test]
+fn config_dir_string_matches_the_shim_export() {
+    let a = AccountId::parse("a").unwrap();
+    // The shim does `dir=$root/accounts/claude/$id` with root baked in verbatim (lossy).
+    assert_eq!(
+        claude_config_dir(Path::new("/r"), &a),
+        "/r/accounts/claude/a"
+    );
+    assert_eq!(
+        claude_config_dir(Path::new("/r/"), &a),
+        "/r//accounts/claude/a"
+    );
+    assert_eq!(
+        claude_config_dir(Path::new("/Users/x/Library/Application Support/22nd"), &a),
+        "/Users/x/Library/Application Support/22nd/accounts/claude/a"
+    );
 }
 
 #[test]
 fn sha256_long_input_matches_known_vector() {
     // sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") = 248d6a61...
     assert_eq!(
-        keychain_service(Some(Path::new(
+        keychain_service(Some(
             "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-        ))),
+        )),
         "Claude Code-credentials-248d6a61"
     );
     // 1000 x 'a' crosses many blocks; sha256 = 41edece4...
     let long = "a".repeat(1000);
     assert_eq!(
-        keychain_service(Some(Path::new(&long))),
+        keychain_service(Some(&long)),
         "Claude Code-credentials-41edece4"
     );
 }

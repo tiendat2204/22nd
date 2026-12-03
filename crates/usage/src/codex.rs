@@ -1,19 +1,23 @@
 //! Codex usage via `codex app-server` JSON-RPC (`initialize`, `initialized`,
 //! `account/rateLimits/read`), run through the 22nd `codex` shim so the account's
 //! `CODEX_HOME` is set exactly as in a terminal. Codex reads its own `auth.json`; 22nd never
-//! does. The child is killed as soon as the answer (or a timeout) arrives.
+//! does. The child runs in its own process group, which is killed (leader still unreaped)
+//! as soon as the answer, a timeout or a cancel arrives; then the leader is reaped.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use twenty2nd_accounts::Tool;
 
+use crate::control::FetchControl;
 use crate::model::{pct, AccountRef, UsageReport, UsageTarget, Window, LABEL_5H, LABEL_WEEK};
+use crate::proc::ChildGuard;
 use crate::time::parse_timestamp;
 
 /// Per-process `-c` overrides (never written to `config.toml`), then the subcommand.
@@ -26,6 +30,8 @@ pub const APP_SERVER_ARGS: [&str; 5] = [
 ];
 
 const MAX_LINE: usize = 1024 * 1024;
+/// How often a wait wakes to check the cancel flag.
+const POLL: Duration = Duration::from_millis(50);
 
 /// Parses an `account/rateLimits/read` result: `rateLimits.primary` / `.secondary`, each
 /// `{usedPercent, windowDurationMins?, resetsAt? (epoch s)}`. Missing durations default to
@@ -95,18 +101,27 @@ impl CodexFetcher {
         }
     }
 
-    pub fn fetch(&self, account: &AccountRef) -> UsageReport {
+    /// Cancelling `ctl` kills the app-server's process group; a stopped fetch is `Disabled`.
+    pub fn fetch(&self, account: &AccountRef, ctl: &FetchControl) -> UsageReport {
         let target = UsageTarget {
             tool: Tool::Codex,
             account: account.clone(),
         };
-        match self.fetch_windows(account) {
+        if ctl.should_stop() {
+            return UsageReport::disabled(&target);
+        }
+        match self.fetch_windows(account, ctl.flag()) {
             Ok(w) => UsageReport::ok(&target, w),
-            Err(reason) => UsageReport::unknown(&target, reason),
+            Err(Fail::Stopped) => UsageReport::disabled(&target),
+            Err(Fail::Reason(reason)) => UsageReport::unknown(&target, reason),
         }
     }
 
-    fn fetch_windows(&self, account: &AccountRef) -> Result<Vec<Window>, &'static str> {
+    fn fetch_windows(
+        &self,
+        account: &AccountRef,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Window>, Fail> {
         let id = match account {
             AccountRef::System => "system",
             AccountRef::Account(id) => id.as_str(),
@@ -120,11 +135,23 @@ impl CodexFetcher {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn().map_err(|_| "codex unavailable")?;
-        let result = converse(&mut child, self.init_timeout, self.rpc_timeout);
-        let _ = child.kill();
-        let _ = child.wait();
-        parse_codex_rate_limits(&result?)
+        // Own process group; the guard kills the group (leader unreaped) then reaps, on every
+        // path, and its drop also releases the reader thread.
+        let mut guard = ChildGuard::spawn(cmd).map_err(|_| Fail::Reason("codex unavailable"))?;
+        let result = converse(&mut guard, self.init_timeout, self.rpc_timeout, cancel);
+        drop(guard);
+        parse_codex_rate_limits(&result?).map_err(Fail::Reason)
+    }
+}
+
+enum Fail {
+    Stopped,
+    Reason(&'static str),
+}
+
+impl From<&'static str> for Fail {
+    fn from(r: &'static str) -> Fail {
+        Fail::Reason(r)
     }
 }
 
@@ -134,12 +161,13 @@ enum Line {
 }
 
 fn converse(
-    child: &mut Child,
+    guard: &mut ChildGuard,
     init_timeout: Duration,
     rpc_timeout: Duration,
-) -> Result<Value, &'static str> {
-    let mut stdin = child.stdin.take().ok_or("codex unavailable")?;
-    let stdout = child.stdout.take().ok_or("codex unavailable")?;
+    cancel: &AtomicBool,
+) -> Result<Value, Fail> {
+    let mut stdin = guard.child().stdin.take().ok_or("codex unavailable")?;
+    let stdout = guard.reader().ok_or("codex unavailable")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut r = BufReader::new(stdout);
@@ -164,13 +192,13 @@ fn converse(
         }
     });
 
-    let mut send = |v: Value| -> Result<(), &'static str> {
+    let mut send = |v: Value| -> Result<(), Fail> {
         let mut line = v.to_string();
         line.push('\n');
         stdin
             .write_all(line.as_bytes())
             .and_then(|_| stdin.flush())
-            .map_err(|_| "codex exited")
+            .map_err(|_| Fail::Reason("codex exited"))
     };
 
     send(json!({
@@ -179,32 +207,40 @@ fn converse(
         "method": "initialize",
         "params": {"clientInfo": {"name": "22nd", "version": env!("CARGO_PKG_VERSION")}}
     }))?;
-    wait_for(&rx, 1, Instant::now() + init_timeout)?;
+    wait_for(&rx, 1, Instant::now() + init_timeout, cancel)?;
     send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))?;
     send(json!({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}))?;
-    wait_for(&rx, 2, Instant::now() + rpc_timeout)
+    wait_for(&rx, 2, Instant::now() + rpc_timeout, cancel)
 }
 
 /// Waits for the response with `id`; notifications and other ids are skipped.
-fn wait_for(rx: &mpsc::Receiver<Line>, id: u64, deadline: Instant) -> Result<Value, &'static str> {
+fn wait_for(
+    rx: &mpsc::Receiver<Line>,
+    id: u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<Value, Fail> {
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Fail::Stopped);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("codex timeout");
+            return Err("codex timeout".into());
         }
-        match rx.recv_timeout(left) {
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err("codex timeout"),
+        match rx.recv_timeout(left.min(POLL)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Line::Eof) => {
-                return Err("codex exited")
+                return Err("codex exited".into())
             }
             Ok(Line::Msg(v)) => {
                 if v.get("id").and_then(Value::as_u64) != Some(id) {
                     continue;
                 }
                 if v.get("error").is_some_and(|e| !e.is_null()) {
-                    return Err("codex error");
+                    return Err("codex error".into());
                 }
-                return v.get("result").cloned().ok_or("malformed response");
+                return v.get("result").cloned().ok_or("malformed response".into());
             }
         }
     }

@@ -11,6 +11,7 @@
 
 pub mod claude;
 pub mod codex;
+mod control;
 mod model;
 mod proc;
 mod secret;
@@ -18,6 +19,7 @@ pub mod service;
 mod sha256;
 pub mod time;
 
+pub use control::FetchControl;
 pub use model::*;
 pub use service::{Fetcher, LiveFetcher, ServiceConfig, UsageEntry, UsageService, UsageSettings};
 pub use twenty2nd_accounts::{AccountId, Tool};

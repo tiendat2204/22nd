@@ -8,11 +8,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::Value;
-use twenty2nd_accounts::Tool;
+use twenty2nd_accounts::{AccountId, Tool};
 
+use crate::control::FetchControl;
 use crate::model::{pct, AccountRef, UsageReport, UsageTarget, Window, LABEL_5H, LABEL_WEEK};
 use crate::proc::{run, RunError};
 use crate::secret::SecretBuf;
@@ -29,13 +31,27 @@ const MAX_KEYCHAIN_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// The `CLAUDE_CONFIG_DIR` string the 22nd `claude` shim exports for account `id`, built the
+/// same way the shim builds it: the data root baked in with `to_string_lossy`, then
+/// `dir=$root/accounts/claude/$id` (so a root with a trailing slash gives `//`). Claude Code
+/// hashes exactly this string for its Keychain service name.
+pub fn claude_config_dir(root: &Path, id: &AccountId) -> String {
+    format!(
+        "{}/accounts/{}/{}",
+        root.to_string_lossy(),
+        Tool::Claude.name(),
+        id.as_str()
+    )
+}
+
 /// Keychain service for a config dir: unsuffixed for the default (`None`), otherwise
-/// `Claude Code-credentials-<first 8 hex of sha256(path as given)>`.
-pub fn keychain_service(config_dir: Option<&Path>) -> String {
+/// `Claude Code-credentials-<first 8 hex of sha256(config dir string)>` (Claude Code 2.1.x:
+/// `"Claude Code" + "-credentials" + "-" + sha256(CLAUDE_CONFIG_DIR).hex[..8]`).
+pub fn keychain_service(config_dir: Option<&str>) -> String {
     match config_dir {
         None => KEYCHAIN_SERVICE.to_owned(),
         Some(p) => {
-            let digest = sha256(p.as_os_str().as_encoded_bytes());
+            let digest = sha256(p.as_bytes());
             format!("{KEYCHAIN_SERVICE}-{}", &hex(&digest)[..8])
         }
     }
@@ -159,30 +175,54 @@ impl Default for ClaudeFetcher {
 
 impl ClaudeFetcher {
     /// `config_dir` is the account's `CLAUDE_CONFIG_DIR` exactly as the shim exports it
-    /// (`Layout::account_dir`), or `None` for the owner's default login.
-    pub fn fetch(&self, account: &AccountRef, config_dir: Option<&Path>) -> UsageReport {
+    /// ([`claude_config_dir`]), or `None` for the owner's default login. `ctl` is checked
+    /// before the Keychain read and again before the HTTP call; cancelling it kills a running
+    /// `security`/`curl`. A stopped fetch reports `Disabled`.
+    pub fn fetch(
+        &self,
+        account: &AccountRef,
+        config_dir: Option<&str>,
+        ctl: &FetchControl,
+    ) -> UsageReport {
         let target = UsageTarget {
             tool: Tool::Claude,
             account: account.clone(),
         };
-        match self.fetch_windows(config_dir) {
+        match self.fetch_windows(config_dir, ctl) {
             Ok(w) => UsageReport::ok(&target, w),
-            Err(reason) => UsageReport::unknown(&target, reason),
+            Err(Fail::Stopped) => UsageReport::disabled(&target),
+            Err(Fail::Reason(reason)) => UsageReport::unknown(&target, reason),
         }
     }
 
-    fn fetch_windows(&self, config_dir: Option<&Path>) -> Result<Vec<Window>, &'static str> {
+    fn fetch_windows(
+        &self,
+        config_dir: Option<&str>,
+        ctl: &FetchControl,
+    ) -> Result<Vec<Window>, Fail> {
+        if ctl.should_stop() {
+            return Err(Fail::Stopped);
+        }
         let headers = {
-            let token = self.read_token(config_dir)?;
-            build_headers(token.as_bytes()).ok_or("no credentials")?
+            let token = self.read_token(config_dir, ctl.flag())?;
+            build_headers(token.as_bytes()).ok_or(Fail::Reason("no credentials"))?
             // `token` (and the Keychain item, inside read_token) are zeroed here.
         };
-        let body = self.call(&headers)?;
+        if ctl.should_stop() {
+            return Err(Fail::Stopped); // `headers` zeroed on return
+        }
+        let body = self.call(&headers, ctl.flag())?;
         drop(headers);
-        parse_claude_usage(&body)
+        parse_claude_usage(&body).map_err(Fail::Reason)
     }
 
-    fn read_token(&self, config_dir: Option<&Path>) -> Result<SecretBuf, &'static str> {
+    /// No `-a <account>`: Claude Code 2.1.x writes and reads its item with
+    /// `-a "$USER"` (falling back to `os.userInfo().username`, or `claude-code-user` when that
+    /// is not `[A-Za-z0-9._-]+`), always together with the per-config-dir service name. The
+    /// service alone identifies the item; guessing the account attribute could only miss it
+    /// (e.g. a different `USER` in the app's environment). Verified read-only in the installed
+    /// Claude Code 2.1.331 bundle.
+    fn read_token(&self, config_dir: Option<&str>, cancel: &AtomicBool) -> Result<SecretBuf, Fail> {
         let mut cmd = Command::new(&self.security);
         cmd.arg("find-generic-password")
             .arg("-s")
@@ -196,20 +236,21 @@ impl ClaudeFetcher {
                 cmd.env(var, v);
             }
         }
-        let out = match run(cmd, None, self.keychain_timeout, MAX_KEYCHAIN_BYTES) {
+        let out = match run(cmd, None, self.keychain_timeout, MAX_KEYCHAIN_BYTES, cancel) {
             Ok(out) => out,
-            Err(RunError::Spawn) => return Err("keychain unavailable"),
-            Err(RunError::Timeout) => return Err("keychain timeout"),
-            Err(RunError::TooLarge) => return Err("no credentials"),
+            Err(RunError::Spawn) => return Err(Fail::Reason("keychain unavailable")),
+            Err(RunError::Timeout) => return Err(Fail::Reason("keychain timeout")),
+            Err(RunError::Cancelled) => return Err(Fail::Stopped),
+            Err(RunError::TooLarge) => return Err(Fail::Reason("no credentials")),
         };
         if out.code != Some(0) {
-            return Err("no credentials");
+            return Err(Fail::Reason("no credentials"));
         }
-        extract_access_token(out.stdout.as_bytes()).ok_or("no credentials")
+        extract_access_token(out.stdout.as_bytes()).ok_or(Fail::Reason("no credentials"))
     }
 
     /// `curl -q` ignores `~/.curlrc`; https only; no redirects; headers from stdin.
-    fn call(&self, headers: &SecretBuf) -> Result<Vec<u8>, &'static str> {
+    fn call(&self, headers: &SecretBuf, cancel: &AtomicBool) -> Result<Vec<u8>, Fail> {
         let max_time = self.http_timeout.as_secs().max(1).to_string();
         let mut cmd = Command::new(&self.curl);
         cmd.args([
@@ -229,13 +270,17 @@ impl ClaudeFetcher {
         ])
         .env_clear()
         .env("PATH", SAFE_PATH);
-        let out = run(
+        let out = match run(
             cmd,
             Some(headers.as_bytes()),
             self.http_timeout + Duration::from_secs(2),
             MAX_BODY_BYTES + 16,
-        )
-        .map_err(|_| "network error")?;
+            cancel,
+        ) {
+            Ok(out) => out,
+            Err(RunError::Cancelled) => return Err(Fail::Stopped),
+            Err(_) => return Err("network error".into()),
+        };
         let raw = out.stdout.as_bytes();
         let split = raw
             .iter()
@@ -246,14 +291,26 @@ impl ClaudeFetcher {
             .and_then(|s| s.trim().parse().ok())
             .ok_or("network error")?;
         if out.code != Some(0) || code == 0 {
-            return Err("network error");
+            return Err("network error".into());
         }
         match code {
             200 => Ok(raw[..split].to_vec()),
-            401 | 403 => Err("unauthorized"),
-            429 => Err("rate limited"),
-            _ => Err(http_reason(code)),
+            401 | 403 => Err("unauthorized".into()),
+            429 => Err("rate limited".into()),
+            _ => Err(http_reason(code).into()),
         }
+    }
+}
+
+enum Fail {
+    /// Cancelled or switched off mid-fetch.
+    Stopped,
+    Reason(&'static str),
+}
+
+impl From<&'static str> for Fail {
+    fn from(r: &'static str) -> Fail {
+        Fail::Reason(r)
     }
 }
 
