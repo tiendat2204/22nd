@@ -4146,6 +4146,8 @@ mod tests {
     fn session_detail_is_fetched_off_the_ui_thread_and_follows_changes() {
         let mut h = Harness::with_shared(memory_ws());
         h.view.detail_every = Duration::from_millis(20);
+        // The first shell's info arrives with the next sessions poll (slow under a loaded run).
+        h.until(|v| !v.infos.is_empty());
         let id = *h.view.infos.keys().next().expect("a shell session");
         lock(&h.backend.details).insert(id, detail(10, "zsh"));
         h.until(|v| v.session_detail(id).is_some());
@@ -4165,6 +4167,8 @@ mod tests {
     #[test]
     fn session_detail_is_dropped_when_the_epoch_changes() {
         let mut h = Harness::with_shared(memory_ws());
+        // The first shell's info arrives with the next sessions poll (slow under a loaded run).
+        h.until(|v| !v.infos.is_empty());
         let id = *h.view.infos.keys().next().expect("a shell session");
         lock(&h.backend.details).insert(id, detail(10, "zsh"));
         h.until(|v| v.session_detail(id).is_some());
