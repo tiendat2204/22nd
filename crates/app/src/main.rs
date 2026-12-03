@@ -37,7 +37,13 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let args = wiring::parse_args(std::env::args().skip(1));
-    let paths = Paths::from_env();
+    let paths = match Paths::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("22nd: cannot locate the data directory: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = paths.ensure() {
         eprintln!("22nd: cannot create {}: {e}", paths.root.display());
     }
