@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, CornerRadius, Frame, Key, RichText, Stroke};
 use twenty2nd_accounts::store::validate_label;
 use twenty2nd_accounts::{Account, AccountError, AccountId, AccountStatus, Selection, Tool};
 
-use crate::draw::{bold, mono, UI};
+use crate::draw::{self, bold, mono, UI};
 use crate::theme::{BG, DIM, FAINT, FG, HAIRLINE, SURFACE, YELLOW};
 
 /// What the owner asked for; the caller performs it off the UI thread.
@@ -226,7 +226,16 @@ impl AccountsView {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, HAIRLINE);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("accounts").font(mono(UI)).color(FAINT));
+            // Spec-sheet caption, like the sidebar's other labels.
+            let w = draw::caps_width(ui.painter(), "Accounts");
+            let (r, _) = ui.allocate_exact_size(egui::vec2(w, UI + 6.0), egui::Sense::hover());
+            draw::caps(
+                ui.painter(),
+                egui::pos2(r.min.x, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Accounts",
+                FAINT,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, "refresh").clicked() {
                     actions.push(AccountAction::Refresh);
@@ -238,12 +247,17 @@ impl AccountsView {
         }
         for state in states {
             self.tool_ui(ui, state, &mut actions);
-        }
-        if self.add.is_some() {
-            self.add_ui(ui, &mut actions);
-        }
-        if self.remove.is_some() {
-            self.remove_ui(ui, &mut actions);
+            // The add and remove bands sit right under the picker they came from.
+            if self.add.as_ref().is_some_and(|d| d.tool == state.tool) {
+                self.add_ui(ui, &mut actions);
+            }
+            if self
+                .remove
+                .as_ref()
+                .is_some_and(|d| d.account.tool == state.tool)
+            {
+                self.remove_ui(ui, &mut actions);
+            }
         }
         actions
     }
@@ -326,16 +340,23 @@ impl AccountsView {
             }
         });
         for name in state.diverged.get(id).into_iter().flatten() {
-            ui.horizontal_wrapped(|ui| {
+            // Indented as a block, so wrapped lines line up under the first one.
+            ui.horizontal(|ui| {
                 ui.add_space(14.0);
-                ui.label(
-                    RichText::new(diverged_text(name))
-                        .font(mono(UI - 2.0))
-                        .color(YELLOW),
-                );
-                if text_button(ui, "re-share").clicked() {
-                    actions.push(AccountAction::Relink(state.tool, id.clone(), name.clone()));
-                }
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(diverged_text(name))
+                                .font(mono(UI - 2.0))
+                                .color(YELLOW),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                    if text_button(ui, "re-share").clicked() {
+                        actions.push(AccountAction::Relink(state.tool, id.clone(), name.clone()));
+                    }
+                });
             });
         }
     }
