@@ -14,9 +14,12 @@ fn make_agent(h: &mut Harness, id: SessionId) {
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.status = agent_status();
     }
-    if let Some(i) = h.view.infos.get_mut(&id) {
-        i.status = agent_status();
-    }
+    // Through the poll, so a list asked for before the change cannot undo it.
+    h.until(|v| {
+        v.infos
+            .get(&id)
+            .is_some_and(|i| i.status.agent.is_some())
+    });
 }
 
 /// The first session of each tab of the selected worktree's focused group.
