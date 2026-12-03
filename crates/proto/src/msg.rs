@@ -13,6 +13,15 @@
 //!   `AgentStatus`, `AgentKind`, `AgentState`, …) or to the frozen state bytes bumps
 //!   `HANDOFF_VERSION`.
 //!
+//! - Upgrade compatibility: a new app meets the previous release's daemon, which rejects its
+//!   `Hello` on a protocol mismatch. The app then starts `22nd-daemon --takeover`, which speaks
+//!   only `Hello`/`Takeover` (variants 0/1) and the handoff (`HANDOFF_VERSION`); the old
+//!   daemon answers a `Takeover` whatever `PROTOCOL_VERSION` it runs. So `HANDOFF_VERSION`
+//!   (and everything under `HandoffMsg`) must stay compatible with the previous release's;
+//!   bump it only together with a release that still reads the old format.
+//!   `upgrade_across_protocol_versions_keeps_sessions` in `crates/daemon/tests/handoff.rs`
+//!   covers it.
+//!
 //! `wire_layout_is_pinned` in `tests/proto.rs` holds the golden bytes.
 //!
 //! # Debug output

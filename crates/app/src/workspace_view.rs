@@ -372,6 +372,7 @@ pub struct WorkspaceView {
     /// In-flight detail request, tagged like `sessions_poll`.
     details_poll: Option<DetailsPoll>,
     details_at: Option<Instant>,
+    detail_every: Duration,
     /// Persistent one-line warning in the status line (e.g. the daemon is unavailable).
     banner: Option<String>,
     /// Shells being started; their panes show a placeholder id.
@@ -439,6 +440,7 @@ impl WorkspaceView {
             details: HashMap::new(),
             details_poll: None,
             details_at: None,
+            detail_every: DETAIL_POLL,
             banner: None,
             pending_spawns: Vec::new(),
             next_placeholder: SessionId::MAX,
@@ -796,7 +798,7 @@ impl WorkspaceView {
                 }
             }
         }
-        if self.epoch_pending || self.details_at.is_some_and(|t| now - t < DETAIL_POLL) {
+        if self.epoch_pending || self.details_at.is_some_and(|t| now - t < self.detail_every) {
             return;
         }
         let ids: Vec<SessionId> = self
@@ -3913,6 +3915,7 @@ mod tests {
     #[test]
     fn session_detail_is_fetched_off_the_ui_thread_and_follows_changes() {
         let mut h = Harness::with_shared(memory_ws());
+        h.view.detail_every = Duration::from_millis(20);
         let id = *h.view.infos.keys().next().expect("a shell session");
         lock(&h.backend.details).insert(id, detail(10, "zsh"));
         h.until(|v| v.session_detail(id).is_some());

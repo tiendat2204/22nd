@@ -31,6 +31,19 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 /// How often an idle writer checks whether its connection has closed.
 const CLOSE_POLL: Duration = Duration::from_millis(500);
 
+/// The protocol version this daemon speaks. Debug builds honour `TWENTY2ND_ADVERTISE_PROTOCOL`
+/// so tests can stand in for an older daemon; release builds always use `PROTOCOL_VERSION`.
+fn protocol_version() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var("TWENTY2ND_ADVERTISE_PROTOCOL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return v;
+    }
+    PROTOCOL_VERSION
+}
+
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -54,11 +67,14 @@ fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, 
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
     match first {
-        ClientMsg::Hello { protocol, .. } if protocol == PROTOCOL_VERSION => {}
+        ClientMsg::Hello { protocol, .. } if protocol == protocol_version() => {}
         ClientMsg::Hello { protocol, .. } => {
             reject(
                 stream,
-                format!("protocol mismatch: daemon {PROTOCOL_VERSION}, client {protocol}"),
+                format!(
+                    "protocol mismatch: daemon {}, client {protocol}",
+                    protocol_version()
+                ),
             );
             return Ok(First::Rejected);
         }
@@ -77,7 +93,7 @@ fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, 
     write_frame(
         stream,
         &DaemonMsg::Welcome {
-            protocol: PROTOCOL_VERSION,
+            protocol: protocol_version(),
             build: build.to_owned(),
             pid: std::process::id(),
         },

@@ -1174,6 +1174,73 @@ fn stale_build_triggers_takeover() {
     kill_sessions(&client);
 }
 
+/// I5: a daemon of an older protocol (here: advertising 3) rejects this client's `Hello`, but
+/// the app must still replace it by takeover, which only needs the handoff version.
+#[test]
+fn upgrade_across_protocol_versions_keeps_sessions() {
+    let mut pids = DaemonPids::default();
+    let mut home = Home::new();
+    let (a, b) = two_builds(&home);
+    let paths = home.paths();
+
+    let mut old = home.cmd(&a);
+    old.env("TWENTY2ND_ADVERTISE_PROTOCOL", "3");
+    let old = old.spawn().expect("spawn old daemon");
+    let old_pid = old.id();
+    home.daemons.push(old);
+    wait_socket(&paths);
+    // A protocol-3 client starts a session on it.
+    let f = home.pid_file("pid");
+    let mut s = UnixStream::connect(paths.socket()).unwrap();
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write_frame(
+        &mut s,
+        &ClientMsg::Hello {
+            protocol: 3,
+            build: "old".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame::<DaemonMsg>(&mut s, MAX_FRAME).unwrap(),
+        DaemonMsg::Welcome { protocol: 3, .. }
+    ));
+    let script = format!("echo $$ > {}; cat", shell_quote(&f));
+    write_frame(
+        &mut s,
+        &ClientMsg::Spawn {
+            req: 1,
+            spec: sh(&script),
+            size: SIZE,
+        },
+    )
+    .unwrap();
+    let id = loop {
+        if let DaemonMsg::Spawned { session, .. } =
+            read_frame::<DaemonMsg>(&mut s, MAX_FRAME).unwrap()
+        {
+            break session;
+        }
+    };
+    let child = wait_pid(&f);
+    drop(s);
+
+    // This client speaks 4: the old daemon refuses its Hello, so it must upgrade.
+    let client = DaemonClient::connect_upgrading(&paths, &b).expect("upgrade across protocols");
+    pids.0.push(client.daemon_pid());
+    assert_ne!(client.daemon_pid(), old_pid);
+    assert_eq!(client.daemon_build(), build_id(&b).unwrap());
+    assert!(pid_alive(child), "the session's shell died");
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    client.attach(id).unwrap();
+    client.write(id, b"echoed\r").unwrap();
+    wait_until("echo after upgrade", TIMEOUT, || {
+        mirror_has(&client, id, "echoed")
+    });
+    kill_sessions(&client);
+}
+
 #[test]
 fn same_build_does_not_takeover() {
     let mut pids = DaemonPids::default();

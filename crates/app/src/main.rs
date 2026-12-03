@@ -1,5 +1,6 @@
 mod accounts_panel;
 mod accounts_view;
+mod bundle_paths;
 mod daemon_link;
 mod dialogs;
 mod draw;
