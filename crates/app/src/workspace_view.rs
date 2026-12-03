@@ -325,9 +325,11 @@ enum Dialog {
         busy: Option<JobHandle<WsResult<()>>>,
     },
     Close {
-        /// What was asked to close, by identity: the sessions of the tab (or the one pane)
-        /// when the band opened, so a layout that shifts meanwhile cannot redirect the Enter.
-        sessions: Vec<SessionId>,
+        /// What was asked to close, by identity: the panes of the tab (or the one pane) when
+        /// the band opened, so a layout that shifts meanwhile cannot redirect the Enter. A
+        /// pane keeps its id when its starting shell gets a real session, so panes, not
+        /// session ids, are what is remembered.
+        panes: Vec<PaneId>,
         /// A whole tab (false: one pane); only the caption and button differ.
         tab: bool,
         /// The daemon epoch those session ids belong to.
@@ -708,7 +710,10 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.accounts.set_agent_counts(self.agent_accounts.counts());
+        self.accounts.set_agent_counts(
+            self.agent_accounts.counts(),
+            self.agent_accounts.unknown_counts(),
+        );
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.accounts.screen_ui(ui, ui.max_rect());
@@ -1467,7 +1472,7 @@ impl WorkspaceView {
         let agents = self.agents_in(tab.focused_session().into_iter());
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
-                sessions: tab.focused_session().into_iter().collect(),
+                panes: vec![tab.focused],
                 tab: false,
                 epoch: self.epoch,
                 agents,
@@ -1495,7 +1500,7 @@ impl WorkspaceView {
         let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
-                sessions: tab.leaves().into_iter().map(|(_, s)| s).collect(),
+                panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
                 tab: true,
                 epoch: self.epoch,
                 agents,
@@ -1505,11 +1510,17 @@ impl WorkspaceView {
         }
     }
 
-    fn layout_has_session(&self, id: SessionId) -> bool {
+    /// The sessions the panes `panes` show now (a starting pane's placeholder may have become
+    /// a real session), in any worktree and group; panes that are gone give nothing.
+    fn sessions_of_panes(&self, panes: &[PaneId]) -> Vec<SessionId> {
         self.layout
             .worktrees
             .values()
-            .any(|w| w.tabs().any(|t| t.leaves().iter().any(|(_, s)| *s == id)))
+            .flat_map(|w| w.tabs())
+            .flat_map(|t| t.leaves())
+            .filter(|(p, _)| panes.contains(p))
+            .map(|(_, s)| s)
+            .collect()
     }
 
     /// Enter on the Close band: stop the sessions it was opened for, those still in the
@@ -1517,7 +1528,7 @@ impl WorkspaceView {
     /// nothing; more agents than were confirmed asks again.
     fn close_confirmed(
         &mut self,
-        sessions: Vec<SessionId>,
+        panes: Vec<PaneId>,
         tab: bool,
         epoch: Option<u64>,
         agents: usize,
@@ -1529,17 +1540,14 @@ impl WorkspaceView {
             self.message = Some("the daemon restarted: nothing was closed".to_owned());
             return;
         }
-        let live: Vec<SessionId> = sessions
-            .into_iter()
-            .filter(|id| self.layout_has_session(*id))
-            .collect();
+        let live = self.sessions_of_panes(&panes);
         if live.is_empty() {
             return;
         }
         let now = self.agents_in(live.iter().copied());
         if now > agents {
             self.dialog = Some(Dialog::Close {
-                sessions: live,
+                panes,
                 tab,
                 epoch,
                 agents: now,
@@ -1886,7 +1894,14 @@ impl WorkspaceView {
                     Selection::System => "system",
                 };
                 (
-                    format!("{}='{}' {}\r", tool.override_env(), name, tool.name()),
+                    // `env` runs the tool through PATH (the shims first) and takes the assignment
+                    // as an argument, so csh-family and fish shells work as well as POSIX ones.
+                    format!(
+                        "/usr/bin/env {}='{}' {}\r",
+                        tool.override_env(),
+                        name,
+                        tool.name()
+                    ),
                     sel.clone().into(),
                 )
             }
@@ -3036,13 +3051,13 @@ impl WorkspaceView {
             }
             DialogOutcome::CloseConfirmed => {
                 if let Dialog::Close {
-                    sessions,
+                    panes,
                     tab,
                     epoch,
                     agents,
                 } = dialog
                 {
-                    self.close_confirmed(sessions, tab, epoch, agents);
+                    self.close_confirmed(panes, tab, epoch, agents);
                 }
             }
         }

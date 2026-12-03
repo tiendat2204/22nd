@@ -265,8 +265,12 @@ impl AccountsPanel {
     }
 
     /// Running agents per account they were launched with, for the Remove and Log out bands.
-    pub fn set_agent_counts(&mut self, counts: HashMap<(Tool, AccountId), usize>) {
-        self.view.set_agents(counts);
+    pub fn set_agent_counts(
+        &mut self,
+        counts: HashMap<(Tool, AccountId), usize>,
+        unknown: HashMap<Tool, usize>,
+    ) {
+        self.view.set_agents(counts, unknown);
     }
 
     pub fn source(&self) -> &ShellEnvSource {
@@ -850,7 +854,7 @@ impl AccountsPanel {
                     .find(|a| a.id == id)
                     .cloned();
                 match account {
-                    Some(a) if self.view.agents_using(&a) > 0 => self.view.start_log_out(a),
+                    Some(a) if self.view.agents_at_risk(&a) > 0 => self.view.start_log_out(a),
                     _ => self.act(AccountAction::LogOut(tool, id)),
                 }
             }
@@ -1119,10 +1123,10 @@ mod tests {
         assert!(!p.has_dialog());
         wait_idle(&mut p);
         // Two do: the band opens and nothing runs until it is confirmed.
-        p.set_agent_counts(std::collections::HashMap::from([(
-            (Tool::Claude, work()),
-            2,
-        )]));
+        p.set_agent_counts(
+            std::collections::HashMap::from([((Tool::Claude, work()), 2)]),
+            Default::default(),
+        );
         p.screen_event(ScreenEvent::Action(AccountAction::LogOut(
             Tool::Claude,
             work(),
@@ -1133,6 +1137,35 @@ mod tests {
             p.view.confirm_log_out(),
             Some(AccountAction::LogOut(Tool::Claude, work()))
         );
+    }
+
+    #[test]
+    fn log_out_also_asks_when_agents_of_unknown_account_run() {
+        let f = Fixture::new();
+        let mut p = f.panel();
+        p.act(AccountAction::Add(Tool::Claude, "Work".into()));
+        wait_idle(&mut p);
+        // Two Claude agents adopted after a restart: no known account.
+        p.set_agent_counts(
+            Default::default(),
+            std::collections::HashMap::from([(Tool::Claude, 2)]),
+        );
+        p.screen_event(ScreenEvent::Action(AccountAction::LogOut(
+            Tool::Claude,
+            work(),
+        )));
+        assert!(p.has_dialog(), "the band opens: they may use this account");
+        p.view.cancel();
+        // Codex agents say nothing about a Claude account.
+        p.set_agent_counts(
+            Default::default(),
+            std::collections::HashMap::from([(Tool::Codex, 2)]),
+        );
+        p.screen_event(ScreenEvent::Action(AccountAction::LogOut(
+            Tool::Claude,
+            work(),
+        )));
+        assert!(!p.has_dialog());
     }
 
     #[test]

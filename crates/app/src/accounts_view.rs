@@ -105,6 +105,20 @@ pub fn remove_message(account: &Account) -> Vec<String> {
     ]
 }
 
+/// The second warning line: running agents of the tool whose account is unknown (adopted
+/// after a restart) may be using this one.
+pub fn unknown_agents_note(tool: Tool, n: usize) -> Option<String> {
+    let name = match tool {
+        Tool::Claude => "Claude",
+        Tool::Codex => "Codex",
+    };
+    match n {
+        0 => None,
+        1 => Some(format!("1 running {name} agent may use this account.")),
+        n => Some(format!("{n} running {name} agents may use this account.")),
+    }
+}
+
 /// The warning line of the Remove and Log out bands: running agents use the account.
 pub fn running_agents_note(n: usize) -> Option<String> {
     match n {
@@ -170,6 +184,8 @@ pub struct AccountsView {
     logout: Option<RemoveDialog>,
     /// Running agents per account they were launched with (set by the view each frame).
     agents: HashMap<(Tool, AccountId), usize>,
+    /// Running agents per tool whose account is unknown.
+    unknown: HashMap<Tool, usize>,
     /// What runs in the background right now (shown under the heading).
     busy: Option<String>,
 }
@@ -213,8 +229,23 @@ impl AccountsView {
         }
     }
 
-    pub fn set_agents(&mut self, agents: HashMap<(Tool, AccountId), usize>) {
+    pub fn set_agents(
+        &mut self,
+        agents: HashMap<(Tool, AccountId), usize>,
+        unknown: HashMap<Tool, usize>,
+    ) {
         self.agents = agents;
+        self.unknown = unknown;
+    }
+
+    /// Running agents of the account's tool whose account is not known.
+    pub fn unknown_using(&self, account: &Account) -> usize {
+        self.unknown.get(&account.tool).copied().unwrap_or(0)
+    }
+
+    /// Agents known to use `account` plus those that might: what Remove and Log out warn of.
+    pub fn agents_at_risk(&self, account: &Account) -> usize {
+        self.agents_using(account) + self.unknown_using(account)
     }
 
     /// Running agents launched with `account`.
@@ -566,6 +597,7 @@ impl AccountsView {
             .get(&(d.account.tool, d.account.id.clone()))
             .copied()
             .unwrap_or(0);
+        let unknown = self.unknown.get(&d.account.tool).copied().unwrap_or(0);
         band::band(ctx, area, "22nd-logout-account", &spec, |ui| {
             band::line(
                 ui,
@@ -578,7 +610,10 @@ impl AccountsView {
                 ),
                 FG,
             );
-            if let Some(note) = running_agents_note(agents) {
+            for note in running_agents_note(agents)
+                .into_iter()
+                .chain(unknown_agents_note(d.account.tool, unknown))
+            {
                 band::line(ui, Icon::CircleStop, FAINT, &note, COLOR_DANGER);
             }
             band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
@@ -622,14 +657,17 @@ impl AccountsView {
             .get(&(d.account.tool, d.account.id.clone()))
             .copied()
             .unwrap_or(0);
+        let unknown = self.unknown.get(&d.account.tool).copied().unwrap_or(0);
         band::band(ctx, area, "22nd-remove-account", &spec, |ui| {
             let mut lines = remove_message(&d.account);
+            let base = lines.len();
             lines.extend(running_agents_note(agents));
+            lines.extend(unknown_agents_note(d.account.tool, unknown));
             for (i, line) in lines.iter().enumerate() {
                 let (icon, color) = match i {
                     0 => (Icon::UserX, FG),
                     1 => (Icon::LogOut, DIM),
-                    n if n + 1 == lines.len() && agents > 0 => (Icon::CircleStop, COLOR_DANGER),
+                    n if n >= base => (Icon::CircleStop, COLOR_DANGER),
                     _ => (Icon::Folder, DIM),
                 };
                 band::line(ui, icon, FAINT, line, color);
@@ -799,7 +837,10 @@ mod tests {
             .starts_with("3 running agents were"));
         let work = acct("work", "Work", Tool::Claude);
         let mut v = AccountsView::new();
-        v.set_agents(HashMap::from([((Tool::Claude, work.id.clone()), 2)]));
+        v.set_agents(
+            HashMap::from([((Tool::Claude, work.id.clone()), 2)]),
+            HashMap::new(),
+        );
         assert_eq!(v.agents_using(&work), 2);
         assert_eq!(v.agents_using(&acct("side", "Side", Tool::Claude)), 0);
         v.start_remove(work.clone());
@@ -814,9 +855,23 @@ mod tests {
         );
         assert!(!v.has_dialog());
         // Without running agents there is no warning line.
-        v.set_agents(HashMap::new());
+        v.set_agents(HashMap::new(), HashMap::new());
         v.start_remove(work);
         assert!(!band_text(&mut v).contains("running agent"));
+        // Agents of the tool with no known account may use it.
+        v.cancel();
+        v.set_agents(HashMap::new(), HashMap::from([(Tool::Claude, 2)]));
+        assert_eq!(v.agents_at_risk(&acct("work", "Work", Tool::Claude)), 2);
+        assert_eq!(v.agents_at_risk(&acct("w", "W", Tool::Codex)), 0);
+        v.start_remove(acct("work", "Work", Tool::Claude));
+        assert!(band_text(&mut v).contains("2 running Claude agents may use this account"));
+        v.cancel();
+        v.start_log_out(acct("work", "Work", Tool::Claude));
+        assert!(band_text(&mut v).contains("2 running Claude agents may use this account"));
+        assert_eq!(
+            unknown_agents_note(Tool::Codex, 1).as_deref(),
+            Some("1 running Codex agent may use this account.")
+        );
     }
 
     #[test]
