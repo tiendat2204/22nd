@@ -65,8 +65,10 @@ pub fn check_status(
                     org: None,
                     plan: None,
                 },
-                Some(_) => AccountStatus::SignedOut,
-                None => AccountStatus::Unknown,
+                // 1 is codex's "not logged in"; 127 (missing binary), the shim's account-dir
+                // error and anything else say nothing about sign-in state.
+                Some(1) => AccountStatus::SignedOut,
+                Some(_) | None => AccountStatus::Unknown,
             },
         },
     }

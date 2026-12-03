@@ -174,3 +174,19 @@ fn login_shell_path_timeout_is_none() {
     assert_eq!(login_shell_path(&sh, Duration::from_millis(300)), None);
     assert!(t.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn codex_other_exit_codes_are_unknown() {
+    let d = tempfile::tempdir().unwrap();
+    for code in [2, 127] {
+        let p = script(d.path(), &format!("codex-{code}"), &format!("exit {code}"));
+        let st = check_status(
+            &p,
+            Tool::Codex,
+            &id("a"),
+            &path_env(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(st, AccountStatus::Unknown, "exit {code}");
+    }
+}
