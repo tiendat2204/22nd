@@ -25,6 +25,9 @@ pub struct LayoutFile {
     pub collapsed: Vec<PathBuf>,
     pub worktrees: BTreeMap<PathBuf, WorktreeTabs>,
     pub next_pane: u64,
+    /// Daemon epoch the session ids in `worktrees` belong to; `None` in files written before
+    /// it was saved (then the ids are not trusted).
+    pub epoch: Option<u64>,
 }
 
 impl Default for LayoutFile {
@@ -35,6 +38,7 @@ impl Default for LayoutFile {
             collapsed: Vec::new(),
             worktrees: BTreeMap::new(),
             next_pane: 1,
+            epoch: None,
         }
     }
 }
@@ -80,7 +84,13 @@ pub fn save(path: &Path, layout: &LayoutFile) -> io::Result<()> {
 /// Match the layout to the sessions that are alive: drop panes whose session is gone, adopt
 /// sessions no pane shows as new tabs under their tag, and forget worktrees without tabs.
 pub fn reconcile(layout: &mut LayoutFile, sessions: &[SessionInfo]) {
-    let alive: BTreeSet<u64> = sessions.iter().map(|s| s.id).collect();
+    reconcile_keeping(layout, sessions, &BTreeSet::new());
+}
+
+/// `reconcile`, but panes showing a session in `keep` (e.g. a shell still starting) stay.
+pub fn reconcile_keeping(layout: &mut LayoutFile, sessions: &[SessionInfo], keep: &BTreeSet<u64>) {
+    let mut alive: BTreeSet<u64> = sessions.iter().map(|s| s.id).collect();
+    alive.extend(keep);
     let mut shown = BTreeSet::new();
     let mut max_pane = 0;
     for wt in layout.worktrees.values_mut() {
@@ -159,6 +169,7 @@ mod tests {
         );
         l.selected = Some("/a".into());
         l.collapsed = vec!["/r".into()];
+        l.epoch = Some(0xfeed);
         l
     }
 
@@ -169,6 +180,15 @@ mod tests {
         let l = sample();
         save(&path, &l).unwrap();
         assert_eq!(load(&path), l);
+    }
+
+    #[test]
+    fn layout_without_epoch_loads_with_none() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, br#"{"version":1,"next_pane":3}"#).unwrap();
+        let l = load(&path);
+        assert_eq!((l.epoch, l.next_pane), (None, 3));
     }
 
     #[test]

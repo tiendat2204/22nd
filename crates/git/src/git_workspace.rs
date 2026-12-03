@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use twenty2nd_client::workspace::{
-    BranchSource, DeletePreview, DiffStat, Repo, RepoKind, Workspace, WorkspaceError, Worktree,
-    WorktreeStatus,
+    BranchSource, DeleteExpect, DeletePreview, DiffStat, Repo, RepoKind, Workspace, WorkspaceError,
+    Worktree, WorktreeStatus,
 };
 
 use crate::registry::Registry;
@@ -119,8 +119,13 @@ impl Workspace for GitWorkspace {
         worktree::delete_preview(wt)
     }
 
-    fn delete_worktree(&self, repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+    fn delete_worktree(
+        &self,
+        repo: &Path,
+        wt: &Path,
+        expect: &DeleteExpect,
+    ) -> Result<(), WorkspaceError> {
         self.git_repo(repo)?;
-        worktree::delete(repo, wt)
+        worktree::delete(repo, wt, expect)
     }
 }

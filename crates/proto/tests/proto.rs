@@ -112,6 +112,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             lines: -3,
         },
         ClientMsg::Kill { session: 1 },
+        ClientMsg::KillReq { req: 4, session: 1 },
     ]
 }
 
@@ -133,6 +134,10 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         },
         DaemonMsg::Info { info: info() },
         DaemonMsg::Removed { session: 9 },
+        DaemonMsg::Epoch {
+            epoch: u64::MAX - 7,
+        },
+        DaemonMsg::Killed { req: 4, session: 9 },
         DaemonMsg::Error {
             req: None,
             message: "protocol mismatch".into(),
@@ -151,11 +156,13 @@ fn handoff_msgs() -> Vec<HandoffMsg> {
             old_pid: 1,
             next_id: 10,
             count: 2,
+            epoch: u64::MAX,
         },
         HandoffMsg::Session {
             info: info(),
             pid: 123,
             state: vec![9; 1000],
+            leader_group_owned: true,
         },
         HandoffMsg::End,
         HandoffMsg::Adopted { ids: vec![1, 2] },
@@ -239,7 +246,7 @@ fn paths_respect_env() {
     let saved = std::env::var_os("TWENTY2ND_HOME");
 
     std::env::set_var("TWENTY2ND_HOME", "/tmp/x");
-    let p = Paths::from_env();
+    let p = Paths::from_env().unwrap();
     assert_eq!(p.root, PathBuf::from("/tmp/x"));
     assert_eq!(p.socket(), PathBuf::from("/tmp/x/daemon.sock"));
     assert_eq!(p.lock(), PathBuf::from("/tmp/x/daemon.lock"));
@@ -248,7 +255,7 @@ fn paths_respect_env() {
     assert_eq!(p.layout(), PathBuf::from("/tmp/x/layout.json"));
 
     std::env::remove_var("TWENTY2ND_HOME");
-    let p = Paths::from_env();
+    let p = Paths::from_env().unwrap();
     assert!(
         p.socket()
             .ends_with("Library/Application Support/22nd/daemon.sock"),
@@ -258,6 +265,28 @@ fn paths_respect_env() {
 
     if let Some(v) = saved {
         std::env::set_var("TWENTY2ND_HOME", v);
+    }
+}
+
+#[test]
+fn paths_without_home_is_an_error_not_a_system_path() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_t = std::env::var_os("TWENTY2ND_HOME");
+    let saved_h = std::env::var_os("HOME");
+    std::env::remove_var("TWENTY2ND_HOME");
+    for unset in [true, false] {
+        if unset {
+            std::env::remove_var("HOME");
+        } else {
+            std::env::set_var("HOME", "");
+        }
+        assert!(Paths::from_env().is_err(), "HOME unset={unset}");
+    }
+    if let Some(v) = saved_t {
+        std::env::set_var("TWENTY2ND_HOME", v);
+    }
+    if let Some(v) = saved_h {
+        std::env::set_var("HOME", v);
     }
 }
 
@@ -298,6 +327,26 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+    // Appended in 3: ClientMsg variant 10, DaemonMsg variant 8.
+    assert_eq!(
+        payload(&ClientMsg::KillReq {
+            req: 2,
+            session: 300
+        }),
+        vec![10, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Killed {
+            req: 2,
+            session: 300
+        }),
+        vec![8, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Epoch { epoch: 300 }),
+        vec![7, 0xac, 0x02]
+    );
     assert_eq!(
         payload(&ClientMsg::Hello {
             protocol: 1,
@@ -337,6 +386,17 @@ fn wire_layout_is_pinned() {
     assert_eq!(
         payload(&HandoffMsg::Refused { reason: "x".into() }),
         vec![4, 1, b'x']
+    );
+    assert_eq!(HANDOFF_VERSION, 3);
+    assert_eq!(
+        payload(&HandoffMsg::Begin {
+            handoff_version: 3,
+            old_pid: 300,
+            next_id: 3,
+            count: 1,
+            epoch: 300,
+        }),
+        vec![0, 3, 0xac, 0x02, 3, 1, 0xac, 0x02]
     );
 }
 

@@ -10,6 +10,22 @@ use twenty2nd_term::{palette, Cell, Screen, Size};
 /// make `apply` allocate a giant blank grid.
 pub const MAX_CELLS: usize = 1000 * 500;
 
+/// Widest grid a session runs (equals `twenty2nd_term::state::MAX_COLS`).
+pub const MAX_COLS: u16 = 1000;
+
+/// The size a session actually runs at for a requested `size`: at least 2x1, at most
+/// [`MAX_COLS`] columns and [`MAX_CELLS`] cells (rows are dropped, never below 1). Mirrors the
+/// term crate's own normalization, so the size reported to clients is the real one and every
+/// screen it produces passes [`apply`].
+pub fn clamp_size(size: Size) -> Size {
+    let cols = size.cols.clamp(2, MAX_COLS);
+    let max_rows = (MAX_CELLS / cols as usize).clamp(1, u16::MAX as usize) as u16;
+    Size {
+        cols,
+        rows: size.rows.clamp(1, max_rows),
+    }
+}
+
 /// Changes to apply to a mirrored `Screen`: every non-cell field, plus either all rows
 /// (`full`) or only the rows that changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +171,38 @@ pub fn apply(base: &mut Option<Screen>, update: ScreenUpdate) -> Result<(), Diff
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_size_matches_apply_limits() {
+        let c = |cols, rows| clamp_size(Size { cols, rows });
+        assert_eq!(c(0, 0), Size { cols: 2, rows: 1 });
+        assert_eq!(c(80, 24), Size { cols: 80, rows: 24 });
+        assert_eq!(
+            c(5000, 5000),
+            Size {
+                cols: 1000,
+                rows: 500
+            }
+        );
+        assert_eq!(
+            c(200, 9000),
+            Size {
+                cols: 200,
+                rows: 2500
+            }
+        );
+        assert_eq!(
+            c(2, u16::MAX),
+            Size {
+                cols: 2,
+                rows: u16::MAX
+            }
+        );
+        for (cols, rows) in [(1000, 1000), (65535, 65535), (3, 60000)] {
+            let s = c(cols, rows);
+            assert!(s.cols as usize * s.rows as usize <= MAX_CELLS);
+        }
+    }
 
     fn blank() -> Cell {
         Cell {

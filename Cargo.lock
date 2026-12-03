@@ -3565,6 +3565,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
  "twenty2nd-git",
@@ -3572,6 +3573,16 @@ dependencies = [
  "twenty2nd-term",
  "twenty2nd-ui",
  "unicode-normalization",
+]
+
+[[package]]
+name = "twenty2nd-accounts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "twenty2nd-term",
 ]
 
 [[package]]

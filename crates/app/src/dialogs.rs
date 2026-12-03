@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use twenty2nd_client::workspace::DeleteExpect;
 use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
 use twenty2nd_proto::{AgentStatus, SessionId};
 
@@ -70,10 +71,9 @@ pub fn close_message(agents: usize) -> String {
     format!("{agents} agent(s) running here will be stopped.")
 }
 
-/// Sessions that belong to worktree `wt`: every pane in its layout entry plus every live
-/// session tagged with it.
-pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
-    let mut ids: Vec<SessionId> = layout
+/// Sessions shown in `wt`'s panes.
+pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
+    layout
         .worktrees
         .get(wt)
         .map(|w| {
@@ -82,14 +82,26 @@ pub fn worktree_sessions(backend: &dyn Backend, layout: &LayoutFile, wt: &Path) 
                 .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `ids` plus every live session tagged with `wt` (asks the backend: may block). A list that
+/// cannot be read is an error: a terminal we were not told about may still run in `wt`.
+fn with_tagged_sessions(
+    backend: &dyn Backend,
+    mut ids: Vec<SessionId>,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
     let tag = wt.to_string_lossy();
-    for info in backend.sessions().unwrap_or_default() {
+    let live = backend
+        .sessions()
+        .map_err(|e| format!("Could not list the terminals; nothing was deleted. {e:#}"))?;
+    for info in live {
         if info.tag == tag && !ids.contains(&info.id) {
             ids.push(info.id);
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// The UI-thread half of deleting a worktree: kill its sessions, then forget its layout.
@@ -101,13 +113,27 @@ pub fn prepare_delete(
     layout: &mut LayoutFile,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
-    let ids = worktree_sessions(backend, layout, wt);
+    let ids = stop_worktree_sessions(backend, layout_sessions(layout, wt), wt)?;
+    forget_worktree(layout, wt);
+    Ok(ids)
+}
+
+/// Kill `layout_ids` and every live session tagged with `wt`. Blocking (asks the backend):
+/// the UI runs it on a job thread, with the backend scoped to the epoch the ids belong to, so
+/// listing and kills are refused once another daemon lineage answers. If the list cannot be
+/// read or any kill fails (a session that is already gone does not count), the error is
+/// returned and the delete must not go ahead.
+pub fn stop_worktree_sessions(
+    backend: &dyn Backend,
+    layout_ids: Vec<SessionId>,
+    wt: &Path,
+) -> Result<Vec<SessionId>, String> {
+    let ids = with_tagged_sessions(backend, layout_ids, wt)?;
     let mut failed = Vec::new();
     for &id in &ids {
         if let Err(e) = backend.kill(id) {
-            let msg = format!("{e:#}");
-            if !msg.to_lowercase().contains("no such session") {
-                failed.push(format!("session {id}: {msg}"));
+            if !already_gone(&e, id) {
+                failed.push(format!("session {id}: {e:#}"));
             }
         }
     }
@@ -117,11 +143,25 @@ pub fn prepare_delete(
             failed.join("; ")
         ));
     }
+    Ok(ids)
+}
+
+/// A kill error that means session `id` is gone (nothing of it runs): the daemon's own typed
+/// answer, or the in-process backend's bare "no such session". Anything else (refused,
+/// unanswered, not connected, another epoch) means it may still be running.
+pub fn already_gone(e: &anyhow::Error, id: SessionId) -> bool {
+    match e.downcast_ref::<twenty2nd_client::daemon::NoSuchSession>() {
+        Some(gone) => gone.0 == id,
+        None => e.chain().count() == 1 && e.to_string() == twenty2nd_proto::no_such_session(id),
+    }
+}
+
+/// Drop `wt` from the layout once its sessions are stopped.
+pub fn forget_worktree(layout: &mut LayoutFile, wt: &Path) {
     layout.worktrees.remove(wt);
     if layout.selected.as_deref() == Some(wt) {
         layout.selected = None;
     }
-    Ok(ids)
 }
 
 /// Delete worktree `wt` of `repo`: sessions are killed first, then the layout entry is
@@ -137,9 +177,80 @@ pub fn delete_worktree_flow(
     layout: &mut LayoutFile,
     repo: &Path,
     wt: &Path,
+    expect: &DeleteExpect,
 ) -> Result<(), WorkspaceError> {
     prepare_delete(backend, layout, wt).map_err(WorkspaceError::Io)?;
-    ws.delete_worktree(repo, wt)
+    ws.delete_worktree(repo, wt, expect)
+}
+
+/// The daemon lineage changed while a delete stopped the worktree's terminals.
+pub const DAEMON_CHANGED: &str =
+    "The daemon changed while stopping terminals; nothing was deleted. Try again.";
+
+/// Note shown when the worktree changed between the preview the user saw and the delete.
+pub const CHANGED_NOTE: &str =
+    "This worktree changed since you looked (branch, commit or work that would be lost). Nothing was deleted; review the new preview.";
+
+/// Right before deleting: does a fresh preview still show what the user confirmed (same
+/// branch and commit, and no more uncommitted files or branch-only commits than the dialog
+/// said)? Fewer losses still pass, so a shrinking count never makes the dialog ask again.
+/// `Err` carries the fresh preview to show instead.
+pub fn still_confirmed(
+    shown: &DeletePreview,
+    fresh: Result<DeletePreview, WorkspaceError>,
+) -> Result<(), Result<DeletePreview, WorkspaceError>> {
+    match fresh {
+        Ok(p)
+            if p.expect() == shown.expect()
+                && p.dirty_files <= shown.dirty_files
+                && p.unpushed_commits <= shown.unpushed_commits =>
+        {
+            Ok(())
+        }
+        other => Err(other),
+    }
+}
+
+/// The delete preview of `wt`, refused (`BranchCheckedOutElsewhere`) when another worktree
+/// of `repo` has the same branch checked out: deleting the branch would take it from under
+/// that worktree, so the dialog says so with Delete disabled before any terminal stops.
+pub fn delete_preview(
+    ws: &dyn Workspace,
+    repo: &Path,
+    wt: &Path,
+) -> Result<DeletePreview, WorkspaceError> {
+    let preview = ws.delete_preview(wt)?;
+    if let Some(branch) = &preview.branch {
+        let other = ws
+            .worktrees(repo)?
+            .into_iter()
+            .find(|w| w.path != wt && w.branch.as_ref() == Some(branch));
+        if let Some(other) = other {
+            return Err(WorkspaceError::BranchCheckedOutElsewhere {
+                branch: branch.clone(),
+                worktree: other.path,
+            });
+        }
+    }
+    Ok(preview)
+}
+
+/// The git half of a delete, run on the job thread once the worktree's terminals are
+/// stopped: check once more that nothing beyond what the user confirmed would be lost (the
+/// stopped terminals may have written files or committed), then delete with the confirmed
+/// branch and commit, which git checks again itself. A grown loss is `ChangedSinceConfirmed`
+/// and nothing is deleted.
+pub fn delete_if_still_confirmed(
+    ws: &dyn Workspace,
+    repo: &Path,
+    wt: &Path,
+    shown: &DeletePreview,
+) -> Result<(), WorkspaceError> {
+    match still_confirmed(shown, ws.delete_preview(wt)) {
+        Ok(()) => ws.delete_worktree(repo, wt, &shown.expect()),
+        Err(Err(e)) => Err(e),
+        Err(Ok(_)) => Err(WorkspaceError::ChangedSinceConfirmed(wt.to_owned())),
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +266,7 @@ mod tests {
         BranchSource, MemoryWorkspace, Repo, RepoKind, Worktree, WorktreeStatus,
     };
     use twenty2nd_proto::{AgentKind, AgentState, SpawnSpec};
-    use twenty2nd_term::{CommandSpec, Size};
+    use twenty2nd_term::Size;
 
     fn preview(branch: Option<&str>, dirty: u32, unpushed: u32) -> DeletePreview {
         DeletePreview {
@@ -163,6 +274,7 @@ mod tests {
             branch: branch.map(Into::into),
             dirty_files: dirty,
             unpushed_commits: unpushed,
+            head: "0".into(),
         }
     }
 
@@ -196,6 +308,36 @@ mod tests {
         assert!(lines.contains(&"1 uncommitted file will be lost.".to_owned()));
         assert!(lines.contains(&"1 commit only on this branch will be lost.".to_owned()));
         assert!(lines.contains(&"2 open terminal(s) will be closed.".to_owned()));
+    }
+
+    #[test]
+    fn delete_refused_only_when_losses_grew() {
+        let shown = preview(Some("b"), 2, 1);
+        assert!(still_confirmed(&shown, Ok(preview(Some("b"), 2, 1))).is_ok());
+        // Fewer losses than confirmed: going ahead loses less than the dialog said.
+        assert!(still_confirmed(&shown, Ok(preview(Some("b"), 1, 0))).is_ok());
+        let more_files = still_confirmed(&shown, Ok(preview(Some("b"), 3, 1)));
+        assert_eq!(more_files.unwrap_err().unwrap().dirty_files, 3);
+        let more_commits = still_confirmed(&shown, Ok(preview(Some("b"), 2, 2)));
+        assert_eq!(more_commits.unwrap_err().unwrap().unpushed_commits, 2);
+        assert!(still_confirmed(&shown, Ok(preview(Some("c"), 2, 1))).is_err());
+    }
+
+    #[test]
+    fn only_a_bare_no_such_session_answer_means_gone() {
+        use twenty2nd_client::daemon::NoSuchSession;
+        assert!(already_gone(&NoSuchSession(5).into(), 5));
+        // In-process backend: its own map is the authority.
+        assert!(already_gone(&anyhow::anyhow!("no such session: 5"), 5));
+        // Anything wrapped or about another id: the session may still run.
+        let timed_out =
+            anyhow::anyhow!("daemon did not answer: no such session: 5").context("kill session 5");
+        assert!(!already_gone(&timed_out, 5));
+        assert!(!already_gone(&NoSuchSession(6).into(), 5));
+        assert!(!already_gone(
+            &anyhow::anyhow!("not connected to the daemon"),
+            5
+        ));
     }
 
     #[test]
@@ -239,15 +381,20 @@ mod tests {
         fn delete_preview(&self, wt: &Path) -> Result<DeletePreview, WorkspaceError> {
             self.inner.delete_preview(wt)
         }
-        fn delete_worktree(&self, repo: &Path, wt: &Path) -> Result<(), WorkspaceError> {
+        fn delete_worktree(
+            &self,
+            repo: &Path,
+            wt: &Path,
+            expect: &DeleteExpect,
+        ) -> Result<(), WorkspaceError> {
             lock(&self.log).push(Call::Other(format!("delete_worktree {}", wt.display())));
-            self.inner.delete_worktree(repo, wt)
+            self.inner.delete_worktree(repo, wt, expect)
         }
     }
 
     fn spec(tag: &str) -> SpawnSpec {
         SpawnSpec {
-            command: CommandSpec::login_shell(),
+            command: crate::wiring::shell_spec(Path::new(tag), None, None),
             tag: tag.into(),
         }
     }
@@ -293,6 +440,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("not permitted"), "{err}");
@@ -374,6 +525,10 @@ mod tests {
             &mut layout,
             Path::new("/r/app"),
             Path::new("/r/app-x"),
+            &DeleteExpect {
+                branch: Some("x".into()),
+                head: "0".into(),
+            },
         )
         .unwrap();
 

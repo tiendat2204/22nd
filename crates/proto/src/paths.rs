@@ -15,17 +15,24 @@ pub struct Paths {
 
 impl Paths {
     /// `$TWENTY2ND_HOME` when set and non-empty, else `$HOME/Library/Application Support/22nd`.
-    pub fn from_env() -> Paths {
+    /// Errors when neither is available: guessing a system path (such as `/Library/...`)
+    /// would put private state somewhere shared.
+    pub fn from_env() -> io::Result<Paths> {
         if let Some(root) = std::env::var_os("TWENTY2ND_HOME").filter(|v| !v.is_empty()) {
-            return Paths { root: root.into() };
+            return Ok(Paths { root: root.into() });
         }
         let home: PathBuf = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(Into::into)
-            .unwrap_or_else(|| "/".into());
-        Paths {
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "neither TWENTY2ND_HOME nor HOME is set",
+                )
+            })?;
+        Ok(Paths {
             root: home.join("Library/Application Support/22nd"),
-        }
+        })
     }
 
     pub fn socket(&self) -> PathBuf {

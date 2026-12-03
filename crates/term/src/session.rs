@@ -113,6 +113,9 @@ pub struct Frozen {
     pub pid: i32,
     pub state: Vec<u8>,
     pub exit: Option<Exit>,
+    /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
+    /// adopter: the pgid may by then name an unrelated group.
+    pub leader_group_owned: bool,
 }
 
 type Wakeup = Box<dyn Fn() + Send + Sync>;
@@ -375,6 +378,44 @@ fn write_fd(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<usize> {
 }
 
 /// True while `pid` exists (a zombie counts as existing).
+/// What `waitpid(pid, WNOHANG)` tells about `pid`.
+enum Reap {
+    Running,
+    /// It had exited and is now reaped.
+    Exited(Exit),
+    /// Not a child of this process (or already reaped).
+    NotOurs,
+}
+
+fn try_reap(pid: i32) -> Reap {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: waitpid writes the status into a local.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            // Like portable-pty: a signal counts as code 1.
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                1
+            };
+            return Reap::Exited(Exit { code: Some(code) });
+        }
+        if r == 0 {
+            return Reap::Running;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Reap::NotOurs;
+        }
+    }
+}
+
+/// The process group still has members (zombies count). While it has any, its pgid cannot
+/// be handed to another process.
+fn group_exists(pgid: i32) -> bool {
+    pgid > 1 && process_exists(-pgid)
+}
+
 fn process_exists(pid: i32) -> bool {
     // SAFETY: signal 0 performs only the existence and permission check.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -418,9 +459,17 @@ pub struct Session {
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     pid: Option<i32>,
     adopted: bool,
+    /// Adopted, and the child is ours (this process spawned it, and took it back after a
+    /// failed handover): it is reaped with `waitpid` and its exit code is known.
+    own_child: bool,
     exit: Mutex<Option<Exit>>,
+    /// Cleared once the leader's process group was seen empty after the leader exited: from
+    /// then on its pgid may name an unrelated group. See [`Session::leader_group_owned`].
+    leader_group_kept: AtomicBool,
     /// Set by the reader when the master reports EOF or an error (all slave ends closed).
     hung_up: Arc<AtomicBool>,
+    /// Opens the reader of a session adopted paused (see [`Session::adopt_paused`]).
+    go: Option<Arc<StopPipe>>,
     threads: Option<Threads>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     title: Arc<Mutex<Option<String>>>,
@@ -516,7 +565,7 @@ impl Session {
 
         let parts =
             Parts::new(|proxy| Ok((Term::new(Config::default(), &Dims::from(size), proxy), None)))?;
-        Session::start(master, parts, Some(child), pid, None)
+        Session::start(master, parts, Some(child), pid, None, false)
     }
 
     /// Stop the I/O threads and hand the PTY over: returns the master, the child's pid and the
@@ -553,6 +602,7 @@ impl Session {
             let _ = t.writer.join();
         }
         let exit = self.exited();
+        let leader_group_owned = self.leader_group_owned();
         let title = self.title();
         // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
         // blank screen rather than lose (and kill) the child.
@@ -568,6 +618,7 @@ impl Session {
             pid,
             state,
             exit,
+            leader_group_owned,
         })
     }
 
@@ -585,8 +636,9 @@ impl Session {
         }
     }
 
-    /// Take over a session frozen by [`Session::freeze`] (possibly in another process). The
-    /// adopted session is not the child's parent, so its exit code is reported as unknown.
+    /// Take over a session frozen by [`Session::freeze`] (possibly in another process). An
+    /// adopted session that is not the child's parent reports its exit code as unknown; one
+    /// that is (the process that spawned it takes it back) reaps it and reports the code.
     ///
     /// An empty `state` starts a blank terminal of the PTY's current size. A state that cannot
     /// be restored (other version or alacritty build, corrupt bytes) does the same: the child
@@ -595,11 +647,32 @@ impl Session {
     /// If this fails, `frozen.master` is closed: the old side must still hold its own copy
     /// (see [`Frozen`]) so the child is not hung up.
     pub fn adopt(frozen: Frozen) -> anyhow::Result<Session> {
+        Session::adopt_with(frozen, false)
+    }
+
+    /// [`adopt`](Self::adopt), but the PTY is not read until [`resume`](Self::resume): until
+    /// then its output stays in the kernel. A session adopted while a handover may still be
+    /// rolled back must not consume output the previous owner would then never see; freezing
+    /// it before `resume` hands back a PTY nothing was read from.
+    pub fn adopt_paused(frozen: Frozen) -> anyhow::Result<Session> {
+        Session::adopt_with(frozen, true)
+    }
+
+    /// Start reading the PTY of a session adopted with [`adopt_paused`](Self::adopt_paused).
+    /// Does nothing for other sessions, or when called again.
+    pub fn resume(&self) {
+        if let Some(go) = &self.go {
+            go.signal();
+        }
+    }
+
+    fn adopt_with(frozen: Frozen, paused: bool) -> anyhow::Result<Session> {
         let Frozen {
             master,
             pid,
             state,
             exit,
+            leader_group_owned,
         } = frozen;
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
@@ -617,8 +690,21 @@ impl Session {
                 }
             }
         };
-        let mut session = Session::start(master, parts, None, Some(pid), exit)?;
+        let mut session = Session::start(master, parts, None, Some(pid), exit, paused)?;
         session.adopted = true;
+        if lock(&session.exit).is_none() {
+            match try_reap(pid) {
+                Reap::Running => session.own_child = true,
+                Reap::Exited(exit) => *lock(&session.exit) = Some(exit),
+                Reap::NotOurs => {}
+            }
+        }
+        // Ownership of the leader's group carries over, and is checked again now: an exited
+        // leader (also one reaped just above) keeps it only while its group has members.
+        let still = lock(&session.exit).is_none() || group_exists(pid);
+        session
+            .leader_group_kept
+            .store(leader_group_owned && still, Ordering::Release);
         session.restore_error = restore_error;
         Ok(session)
     }
@@ -635,8 +721,14 @@ impl Session {
         child: Option<Box<dyn Child + Send + Sync>>,
         pid: Option<i32>,
         exit: Option<Exit>,
+        paused: bool,
     ) -> anyhow::Result<Session> {
         set_cloexec(master.as_fd()).context("pty master cloexec")?;
+        let go = if paused {
+            Some(Arc::new(StopPipe::new().context("go pipe")?))
+        } else {
+            None
+        };
         set_nonblocking(master.as_fd()).context("pty master non-blocking")?;
         let read_fd = master.try_clone().context("dup pty master")?;
         let write_fd = master.try_clone().context("dup pty master")?;
@@ -659,7 +751,16 @@ impl Session {
         let reader = spawn_thread("22nd-pty-reader", {
             let stop = Arc::clone(&read_stop);
             let hung_up = Arc::clone(&hung_up);
-            move || read_loop(read_fd, &stop, chunk_tx, &hung_up)
+            let go = go.clone();
+            move || {
+                // Paused: read nothing until `resume` (or stop without ever reading).
+                if let Some(go) = go {
+                    if let Ok(Ready::Stop) = wait_ready(go.rx.as_fd(), libc::POLLIN, &stop) {
+                        return;
+                    }
+                }
+                read_loop(read_fd, &stop, chunk_tx, &hung_up)
+            }
         })
         .inspect_err(|_| stop_writer())?;
         let parser = spawn_thread("22nd-pty-parser", {
@@ -679,8 +780,11 @@ impl Session {
             child: Mutex::new(child),
             pid,
             adopted: false,
+            own_child: false,
+            leader_group_kept: AtomicBool::new(exit.is_none() || pid.is_some_and(group_exists)),
             exit: Mutex::new(exit),
             hung_up,
+            go,
             threads: Some(Threads {
                 reader,
                 parser,
@@ -734,12 +838,20 @@ impl Session {
     /// it is reported once the PTY hangs up or the pid is gone.
     pub fn exited(&self) -> Option<Exit> {
         let mut exit = lock(&self.exit);
+        let was_running = exit.is_none();
         if exit.is_none() {
             if let Some(child) = lock(&self.child).as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     *exit = Some(Exit {
                         code: Some(status.exit_code() as i32),
                     });
+                }
+            } else if let Some(pid) = self.pid.filter(|_| self.own_child) {
+                match try_reap(pid) {
+                    Reap::Running => {}
+                    Reap::Exited(e) => *exit = Some(e),
+                    // Someone else reaped it: gone, code unknown.
+                    Reap::NotOurs => *exit = Some(Exit { code: None }),
                 }
             } else if self.adopted {
                 let gone = self.pid.is_none_or(|pid| !process_exists(pid));
@@ -748,7 +860,33 @@ impl Session {
                 }
             }
         }
+        if was_running && exit.is_some() {
+            // Right after the leader was reaped (or seen gone) its pid is not reused yet: if
+            // its group is already empty, it is never ours again.
+            if !self.pid.is_some_and(group_exists) {
+                self.leader_group_kept.store(false, Ordering::Release);
+            }
+        }
         *exit
+    }
+
+    /// Whether the leader's own process group (pgid = its pid) is still known to be this
+    /// session's, so it may be signalled: the leader has not been reaped yet, or its group has
+    /// had members at every check since. A pgid cannot be reused while its group has members,
+    /// so this holds as long as checks come often (the daemon checks every tick), far more
+    /// often than pids wrap around. Once the group is seen empty it is never owned again.
+    pub fn leader_group_owned(&self) -> bool {
+        let Some(pid) = self.pid else {
+            return false;
+        };
+        if self.exited().is_none() {
+            return true;
+        }
+        if self.leader_group_kept.load(Ordering::Acquire) && group_exists(pid) {
+            return true;
+        }
+        self.leader_group_kept.store(false, Ordering::Release);
+        false
     }
 
     /// The child's process id.
@@ -800,19 +938,32 @@ impl Drop for Session {
                 let _ = child.wait();
             });
         } else if let Some(pid) = self.pid.filter(|_| self.adopted) {
-            // Not our child: no exit status to reap, so the same escalation by pid only.
+            // No portable-pty child: the same escalation by pid only, reaping our own child.
+            let own = self.own_child;
+            let gone = move || {
+                if own {
+                    !matches!(try_reap(pid), Reap::Running)
+                } else {
+                    !process_exists(pid)
+                }
+            };
             let _ = spawn_thread("22nd-pty-reaper", move || {
                 // SAFETY: plain kill(2) on the adopted session's child.
                 unsafe { libc::kill(pid, libc::SIGHUP) };
                 let deadline = Instant::now() + ADOPTED_KILL_GRACE;
                 while Instant::now() < deadline {
-                    if !process_exists(pid) {
+                    if gone() {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 // SAFETY: as above.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
+                if own {
+                    let mut status = 0;
+                    // SAFETY: waits for our own child, which SIGKILL ends.
+                    unsafe { libc::waitpid(pid, &mut status, 0) };
+                }
             });
         }
     }

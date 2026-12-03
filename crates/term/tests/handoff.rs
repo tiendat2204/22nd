@@ -159,8 +159,11 @@ fn bytes_written_while_frozen_arrive() {
     wait_for(&s, |scr| screen_text(scr).contains("late"), TIMEOUT);
 }
 
+/// Adopting a child of this very process (as the old daemon does when it takes its sessions
+/// back after a failed takeover): it is reaped, so it does not linger as a zombie, and its real
+/// exit code is reported. (A session adopted by another process reports `code: None`.)
 #[test]
-fn adopted_exit_has_unknown_code() {
+fn adopted_own_child_reports_exit_code() {
     let c = start("echo $$ > F; read x; exit 7");
     let s = handoff(c.session);
     assert_eq!(s.exited(), None);
@@ -170,7 +173,8 @@ fn adopted_exit_has_unknown_code() {
         assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(s.exited(), Some(Exit { code: None }));
+    assert_eq!(s.exited(), Some(Exit { code: Some(7) }));
+    assert!(!alive(c.pid), "the child was not reaped");
 }
 
 #[test]
@@ -337,4 +341,63 @@ fn huge_resize_is_capped() {
         size.cols as usize * size.rows as usize <= MAX_CELLS,
         "{size:?}"
     );
+}
+
+/// Fix C3: a leader group seen empty before the handoff stays unowned after it, even if by
+/// then its pgid names a live, unrelated group (simulated by swapping in such a group's pid).
+#[test]
+fn adopt_keeps_a_lost_leader_group_unowned() {
+    use std::os::unix::process::CommandExt;
+    let dir = tmp();
+    let s = spawn("exit 0", dir.path());
+    let start = Instant::now();
+    while s.exited().is_none() {
+        assert!(start.elapsed() < TIMEOUT, "leader never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!s.leader_group_owned());
+    let mut frozen = s.freeze().expect("freeze");
+    assert!(!frozen.leader_group_owned);
+
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    frozen.pid = unrelated.id() as i32;
+    let adopted = Session::adopt(frozen).expect("adopt");
+    let owned = adopted.leader_group_owned();
+    drop(adopted);
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    assert!(!owned, "a reused pgid counted as the session's");
+}
+
+/// Fix C3: a running leader's group is still owned after the handoff.
+#[test]
+fn adopt_carries_an_owned_leader_group() {
+    let c = start("echo $$ > F; sleep 5");
+    let frozen = c.session.freeze().expect("freeze");
+    assert!(frozen.leader_group_owned);
+    let s = Session::adopt(frozen).expect("adopt");
+    assert!(s.leader_group_owned());
+}
+
+/// Fix C2: a session adopted paused reads nothing until `resume`; frozen again before that,
+/// it hands back a PTY whose output is all still there.
+#[test]
+fn paused_adopt_reads_nothing_until_resume() {
+    let c = start("echo $$ > F; read x; echo got-$x; sleep 5");
+    let frozen = c.session.freeze().expect("freeze");
+    let paused = Session::adopt_paused(frozen).expect("adopt paused");
+    paused.write(b"one\r").expect("write");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !screen_text(&paused.screen()).contains("got-one"),
+        "a paused session read the PTY"
+    );
+    let frozen = paused.freeze().expect("freeze paused");
+    let s = Session::adopt_paused(frozen).expect("adopt paused again");
+    s.resume();
+    wait_for(&s, |scr| screen_text(scr).contains("got-one"), TIMEOUT);
 }

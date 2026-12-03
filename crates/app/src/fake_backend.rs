@@ -31,9 +31,17 @@ pub struct FakeBackend {
     pub log: CallLog,
     pub screens: Mutex<BTreeMap<SessionId, Screen>>,
     pub infos: Mutex<BTreeMap<SessionId, SessionInfo>>,
-    next: Mutex<SessionId>,
+    pub next: Mutex<SessionId>,
     /// When set, `kill` fails (after recording the call).
     pub fail_kill: Mutex<bool>,
+    /// The daemon epoch the app's epoch source reports (`None`: not known yet).
+    pub epoch: Mutex<Option<u64>>,
+    /// How long `spawn`, `sessions` and `kill` take (a slow or stuck daemon).
+    pub delay: Mutex<std::time::Duration>,
+    /// New sessions start with a prompt (`%` at the origin) instead of a blank screen.
+    pub prompt_on_spawn: Mutex<bool>,
+    /// Every spawn's full spec, in order.
+    pub specs: Mutex<Vec<SpawnSpec>>,
 }
 
 impl FakeBackend {
@@ -50,6 +58,35 @@ impl FakeBackend {
 
     pub fn add_session(&self, info: SessionInfo) {
         lock(&self.infos).insert(info.id, info);
+    }
+
+    /// Act as a freshly started daemon: every session is gone, ids start over at 1, and
+    /// the epoch becomes unknown until `set_epoch`.
+    pub fn restart_daemon(&self) {
+        lock(&self.infos).clear();
+        lock(&self.screens).clear();
+        *lock(&self.next) = 0;
+        *lock(&self.epoch) = None;
+    }
+
+    /// Put `text` at the top-left of session `id`'s screen (output arriving).
+    pub fn show_text(&self, id: SessionId, text: &str) {
+        if let Some(screen) = lock(&self.screens).get_mut(&id) {
+            for (cell, ch) in screen.cells.iter_mut().zip(text.chars()) {
+                cell.ch = ch;
+            }
+        }
+    }
+
+    pub fn set_epoch(&self, epoch: Option<u64>) {
+        *lock(&self.epoch) = epoch;
+    }
+
+    fn stall(&self) {
+        let d = *lock(&self.delay);
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
     }
 
     fn record(&self, call: Call) {
@@ -88,13 +125,19 @@ pub fn blank_screen(size: Size) -> Screen {
 
 impl Backend for FakeBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.stall();
         let id = {
             let mut next = lock(&self.next);
             *next += 1;
             *next
         };
         self.record(Call::Spawn(spec.tag.clone()));
-        lock(&self.screens).insert(id, blank_screen(size));
+        lock(&self.specs).push(spec.clone());
+        let mut screen = blank_screen(size);
+        if *lock(&self.prompt_on_spawn) {
+            screen.cells[0].ch = '%';
+        }
+        lock(&self.screens).insert(id, screen);
         self.add_session(SessionInfo {
             id,
             tag: spec.tag,
@@ -107,6 +150,7 @@ impl Backend for FakeBackend {
     }
 
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.stall();
         Ok(lock(&self.infos).values().cloned().collect())
     }
 
@@ -135,6 +179,7 @@ impl Backend for FakeBackend {
     }
 
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.stall();
         self.record(Call::Kill(id));
         if *lock(&self.fail_kill) {
             anyhow::bail!("kill {id}: operation not permitted");
@@ -157,4 +202,87 @@ impl Backend for FakeBackend {
     }
 
     fn set_wakeup(&self, _f: Wakeup) {}
+}
+
+/// `FakeBackend` seen through one daemon epoch, as the daemon link's scoped view: session
+/// commands (and listing) are refused once the fake's epoch is another one, and nothing is
+/// recorded for a refused command.
+pub struct ScopedFake {
+    pub inner: Arc<FakeBackend>,
+    pub epoch: u64,
+}
+
+impl ScopedFake {
+    fn check(&self) -> anyhow::Result<()> {
+        let current = *lock(&self.inner.epoch);
+        if current != Some(self.epoch) {
+            anyhow::bail!(
+                "belongs to daemon epoch {}, not the current {current:?}",
+                self.epoch
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Backend for ScopedFake {
+    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.inner.spawn(spec, size)
+    }
+
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.check()?;
+        let out = self.inner.sessions()?;
+        self.check()?;
+        Ok(out)
+    }
+
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.attach(id)
+    }
+
+    fn detach(&self, id: SessionId) {
+        if self.check().is_ok() {
+            self.inner.detach(id);
+        }
+    }
+
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.write(id, bytes)
+    }
+
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.resize(id, size)
+    }
+
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.scroll(id, lines)
+    }
+
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.kill(id)
+    }
+
+    fn screen(&self, id: SessionId) -> Option<Screen> {
+        self.check().ok()?;
+        self.inner.screen(id)
+    }
+
+    fn info(&self, id: SessionId) -> Option<SessionInfo> {
+        self.check().ok()?;
+        self.inner.info(id)
+    }
+
+    fn connection(&self) -> ConnectionState {
+        self.inner.connection()
+    }
+
+    fn set_wakeup(&self, f: Wakeup) {
+        self.inner.set_wakeup(f);
+    }
 }

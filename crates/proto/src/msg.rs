@@ -29,12 +29,24 @@ use twenty2nd_term::{CommandSpec, Exit, Size};
 use crate::diff::ScreenUpdate;
 
 /// Version of `ClientMsg`/`DaemonMsg`; checked in `Hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: `DaemonMsg::Epoch` follows `Welcome`.
+/// 3: `ClientMsg::KillReq`, answered by `DaemonMsg::Killed` or `DaemonMsg::Error`.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
-pub const HANDOFF_VERSION: u32 = 1;
+///
+/// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
+/// 3: `HandoffMsg::Session` carries `leader_group_owned`.
+pub const HANDOFF_VERSION: u32 = 3;
 
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
+
+/// The `DaemonMsg::Error` message for a session the daemon does not have. Clients compare
+/// against it to tell "confirmed absent" from other failures, so it is built only here.
+pub fn no_such_session(id: SessionId) -> String {
+    format!("no such session: {id}")
+}
 
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,8 +130,17 @@ pub enum ClientMsg {
         session: SessionId,
         lines: i32,
     },
-    /// Kill the process tree and forget the session; also removes an exited session.
+    /// Kill the process tree and forget the session; also removes an exited session. No
+    /// answer on success; prefer `KillReq`.
     Kill {
+        session: SessionId,
+    },
+    /// Like `Kill`, acknowledged: `Killed` once the session is forgotten and its whole process
+    /// tree is confirmed gone (after the SIGHUP grace and a SIGKILL if needed), or
+    /// `Error { req: Some(req) }` when it was refused (no such session, or it is being handed
+    /// over to a new daemon) or the processes could not be confirmed gone.
+    KillReq {
+        req: u32,
         session: SessionId,
     },
 }
@@ -157,29 +178,52 @@ pub enum DaemonMsg {
         req: Option<u32>,
         message: String,
     },
+    /// Sent right after `Welcome`. Random per daemon start and kept across a takeover: session
+    /// ids are only meaningful within one epoch, so a client that reconnects into a different
+    /// epoch drops everything it mirrored.
+    Epoch {
+        epoch: u64,
+    },
+    /// Answer to `KillReq`.
+    Killed {
+        req: u32,
+        session: SessionId,
+    },
 }
 
 /// Old daemon ↔ new daemon, after `ClientMsg::Takeover`. Any layout change here or in a type
 /// it contains bumps `HANDOFF_VERSION`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandoffMsg {
+    /// Old → new. The frame carries exactly two fds (SCM_RIGHTS): the daemon lock file (the
+    /// `flock` travels with it) and the listening socket, so the socket path never stops
+    /// answering. `count` `Session` frames and `End` follow.
     Begin {
         handoff_version: u32,
         old_pid: u32,
         next_id: SessionId,
         count: u32,
+        /// `DaemonMsg::Epoch` of the old daemon; the new one keeps it, so clients keep their
+        /// mirrors.
+        epoch: u64,
     },
     /// The frame carries exactly one fd (SCM_RIGHTS): the PTY master.
     Session {
         info: SessionInfo,
         pid: i32,
         state: Vec<u8>,
+        /// The leader's own process group (pgid = `pid`) is still known to be the session's
+        /// (`Session::leader_group_owned`); once false, it must never be signalled.
+        leader_group_owned: bool,
     },
     End,
-    /// New → old: these sessions are now owned by the new daemon.
+    /// New → old: these sessions are now owned by the new daemon. The old daemon exits at
+    /// once (closing the connection is the new daemon's go-ahead).
     Adopted {
         ids: Vec<SessionId>,
     },
+    /// Old → new: no takeover (unsupported version, one already running), or, after
+    /// `Adopted`, the old daemon kept its sessions after all.
     Refused {
         reason: String,
     },
@@ -250,6 +294,11 @@ impl fmt::Debug for ClientMsg {
             ClientMsg::Kill { session } => {
                 f.debug_struct("Kill").field("session", session).finish()
             }
+            ClientMsg::KillReq { req, session } => f
+                .debug_struct("KillReq")
+                .field("req", req)
+                .field("session", session)
+                .finish(),
         }
     }
 }
@@ -262,18 +311,26 @@ impl fmt::Debug for HandoffMsg {
                 old_pid,
                 next_id,
                 count,
+                epoch,
             } => f
                 .debug_struct("Begin")
                 .field("handoff_version", handoff_version)
                 .field("old_pid", old_pid)
                 .field("next_id", next_id)
                 .field("count", count)
+                .field("epoch", epoch)
                 .finish(),
-            HandoffMsg::Session { info, pid, state } => f
+            HandoffMsg::Session {
+                info,
+                pid,
+                state,
+                leader_group_owned,
+            } => f
                 .debug_struct("Session")
                 .field("info", info)
                 .field("pid", pid)
                 .field("state", &ByteCount(state.len()))
+                .field("leader_group_owned", leader_group_owned)
                 .finish(),
             HandoffMsg::End => f.write_str("End"),
             HandoffMsg::Adopted { ids } => f.debug_struct("Adopted").field("ids", ids).finish(),

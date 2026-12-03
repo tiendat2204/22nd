@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Idle memory, idle CPU and start time of 22nd + 22nd-daemon.
+#
+# Spec target: idle RSS of `22nd` + `22nd-daemon` <= 150 MB with 9 repos registered and
+# 3 terminals open; startup < 1 s. Shells are reported on their own line, not in the sum.
+#
+# Everything runs under a fresh TWENTY2ND_HOME in /tmp; the owner's data root is never
+# touched, and only the processes this script starts are stopped.
+#
+# Usage: scripts/measure-rss.sh [--owner-repos FILE] [--no-build] [--idle SECONDS] [--keep]
+#   --owner-repos FILE  register the paths listed in FILE (one per line) instead of 9 temp
+#                       git repos (read only: nothing is written into them)
+#   --no-build          use target/release as it is
+#   --idle SECONDS      idle time before measuring (default 10)
+#   --keep              leave the app and daemon running and print how to stop them
+#
+# Opening the 2nd and 3rd terminal sends Cmd+T to the app through System Events. That needs
+# the Accessibility permission for the terminal running this script; without it the script
+# says so and measures with the terminals it has.
+set -euo pipefail
+
+OWNER_REPOS=""
+BUILD=1
+IDLE=10
+KEEP=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --owner-repos) OWNER_REPOS="$2"; shift 2 ;;
+    --no-build) BUILD=0; shift ;;
+    --idle) IDLE="$2"; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/target/release"
+if [ "$BUILD" = 1 ]; then
+  (cd "$ROOT" && CARGO_INCREMENTAL=0 cargo build --release -q)
+fi
+[ -x "$BIN/22nd" ] && [ -x "$BIN/22nd-daemon" ] || { echo "no release build in $BIN" >&2; exit 1; }
+
+# Short: the daemon socket path must stay under 104 bytes.
+WORK="$(mktemp -d /tmp/22rss.XXXXXX)"
+export TWENTY2ND_HOME="$WORK/h"
+mkdir -m 700 "$TWENTY2ND_HOME"
+
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
+json_str() { perl -e '$_=shift; s/(["\\])/\\$1/g; print "\"$_\""' "$1"; }
+
+# --- repos ---------------------------------------------------------------------------------
+REPOS=()
+if [ -n "$OWNER_REPOS" ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] && REPOS+=("$line")
+  done < "$OWNER_REPOS"
+else
+  for i in 1 2 3 4 5 6 7 8 9; do
+    # One name with a space, as owners have.
+    name="repo-$i"; [ "$i" = 9 ] && name="repo 9"
+    dir="$WORK/repos/$name"
+    mkdir -p "$dir"
+    git -C "$dir" init -q -b main
+    printf 'hello %s\n' "$i" > "$dir/README.md"
+    git -C "$dir" add README.md
+    git -C "$dir" -c user.name=measure -c user.email=measure@example.invalid \
+      commit -q -m init
+    REPOS+=("$dir")
+  done
+fi
+{
+  printf '{"version":1,"repos":['
+  sep=""
+  for r in "${REPOS[@]}"; do
+    printf '%s{"name":%s,"root":%s,"kind":"git"}' "$sep" "$(json_str "$(basename "$r")")" "$(json_str "$r")"
+    sep=","
+  done
+  printf ']}\n'
+} > "$TWENTY2ND_HOME/repos.json"
+# The first repo is selected, so the app opens one shell there at start.
+printf '{"version":1,"selected":%s,"collapsed":[],"worktrees":{},"next_pane":1}\n' \
+  "$(json_str "${REPOS[0]}")" > "$TWENTY2ND_HOME/layout.json"
+
+APP=""
+DAEMON=""
+cleanup() {
+  if [ "$KEEP" = 1 ]; then return; fi
+  if [ -n "$APP" ]; then kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; fi || true
+  [ -n "$DAEMON" ] && kill "$DAEMON" 2>/dev/null || true
+  sleep 0.5
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+wait_for() { # timeout_ms command...
+  local deadline=$(( $(now_ms) + $1 )); shift
+  until "$@"; do
+    [ "$(now_ms)" -ge "$deadline" ] && return 1
+    sleep 0.01
+  done
+}
+spawns() { grep -c 'spawn id=' "$TWENTY2ND_HOME/daemon.log" 2>/dev/null || true; }
+has_spawns() { [ "$(spawns)" -ge "$1" ]; }
+
+# --- launch --------------------------------------------------------------------------------
+# A fake HOME too: the app's accounts sync and the shells never see the owner's dotfiles.
+mkdir -p "$WORK/home"
+# A short prompt without user or host names (screenshots).
+printf "PROMPT='%%1~ %%# '\n" > "$WORK/home/.zshrc"
+T0=$(now_ms)
+HOME="$WORK/home" "$BIN/22nd" > "$WORK/app.log" 2>&1 &
+APP=$!
+wait_for 10000 test -S "$TWENTY2ND_HOME/daemon.sock" || { echo "daemon never listened" >&2; exit 1; }
+T_SOCK=$(now_ms)
+wait_for 10000 has_spawns 1 || { echo "no shell started" >&2; cat "$WORK/app.log" >&2; exit 1; }
+T_SHELL=$(now_ms)
+DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock")"
+
+# --- terminals 2 and 3 ---------------------------------------------------------------------
+sleep 1
+for n in 2 3; do
+  if ! osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP)
+      set frontmost to true
+      keystroke \"t\" using command down
+    end tell" >/dev/null 2>&1; then
+    echo "note: could not send Cmd+T (Accessibility permission?); measuring with $(spawns) terminal(s)" >&2
+    break
+  fi
+  wait_for 5000 has_spawns "$n" || true
+done
+TERMS=$(spawns)
+
+# --- idle ----------------------------------------------------------------------------------
+cpu_s() { # cumulative CPU seconds of a pid
+  ps -o time= -p "$1" | awk -F'[:.]' '{ if (NF==4) print $1*3600+$2*60+$3+$4/100; else print $1*60+$2+$3/100 }'
+}
+rss_mb() { ps -o rss= -p "$1" | awk '{ printf "%.1f", $1/1024 }'; }
+
+sleep 2
+C_APP0=$(cpu_s "$APP"); C_D0=$(cpu_s "$DAEMON")
+sleep "$IDLE"
+C_APP1=$(cpu_s "$APP"); C_D1=$(cpu_s "$DAEMON")
+
+APP_MB=$(rss_mb "$APP")
+D_MB=$(rss_mb "$DAEMON")
+SHELLS_KB=0
+for pid in $(pgrep -P "$DAEMON" || true); do
+  SHELLS_KB=$(( SHELLS_KB + $(ps -o rss= -p "$pid" | tr -d ' ') ))
+done
+
+echo "repos registered:   ${#REPOS[@]}"
+echo "terminals open:     $TERMS"
+echo "22nd RSS:           $APP_MB MB"
+echo "22nd-daemon RSS:    $D_MB MB"
+echo "sum:                $(echo "$APP_MB + $D_MB" | bc) MB (target <= 150 MB)"
+echo "shells RSS:         $(echo "scale=1; $SHELLS_KB/1024" | bc) MB (not in the sum)"
+echo "idle CPU over ${IDLE}s: 22nd $(echo "scale=2; ($C_APP1-$C_APP0)*100/$IDLE" | bc)%, daemon $(echo "scale=2; ($C_D1-$C_D0)*100/$IDLE" | bc)%"
+echo "launch -> daemon listening: $(( T_SOCK - T0 )) ms"
+echo "launch -> first shell spawned: $(( T_SHELL - T0 )) ms (start-time proxy, target < 1000 ms)"
+if [ "$KEEP" = 1 ]; then
+  echo "kept running: TWENTY2ND_HOME=$TWENTY2ND_HOME app pid $APP, daemon pid $DAEMON"
+  echo "stop with: kill $APP $DAEMON; rm -rf $WORK"
+fi

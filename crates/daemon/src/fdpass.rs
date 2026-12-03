@@ -5,6 +5,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::time::Instant;
 
 /// Most descriptors one frame can carry.
 pub const MAX_FDS: usize = 253;
@@ -18,25 +19,93 @@ fn control_buf() -> Vec<u64> {
     vec![0u64; space.div_ceil(8)]
 }
 
-fn wait(sock: &UnixStream, events: libc::c_short) -> io::Result<()> {
-    let mut p = libc::pollfd {
-        fd: sock.as_raw_fd(),
-        events,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd.
-    if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
+/// While alive, `sock` is non-blocking (when `deadline` is set), so [`wait`] is what blocks,
+/// and only until the deadline. `MSG_DONTWAIT` is not enough: macOS still blocks in `sendmsg`
+/// on a Unix stream whose buffer is full. The flag lives on the open file description, so
+/// nothing else may use a copy of `sock` meanwhile; the previous flags come back on drop.
+struct NonBlocking<'a> {
+    sock: &'a UnixStream,
+    old_flags: Option<libc::c_int>,
+}
+
+impl<'a> NonBlocking<'a> {
+    fn set(sock: &'a UnixStream, deadline: Option<Instant>) -> io::Result<Self> {
+        let mut guard = NonBlocking {
+            sock,
+            old_flags: None,
+        };
+        if deadline.is_some() {
+            // SAFETY: fcntl on a valid descriptor.
+            let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if flags & libc::O_NONBLOCK == 0 {
+                // SAFETY: as above.
+                if unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                    < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.old_flags = Some(flags);
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for NonBlocking<'_> {
+    fn drop(&mut self) {
+        if let Some(flags) = self.old_flags {
+            // SAFETY: fcntl on a valid descriptor.
+            unsafe { libc::fcntl(self.sock.as_raw_fd(), libc::F_SETFL, flags) };
         }
     }
-    Ok(())
+}
+
+/// Wait for `events` on `sock`; `TimedOut` once `deadline` has passed.
+fn wait(sock: &UnixStream, events: libc::c_short, deadline: Option<Instant>) -> io::Result<()> {
+    loop {
+        let ms = match deadline {
+            None => -1,
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // Round up, so a wait never ends just short of the deadline and spins.
+                i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+            }
+        };
+        let mut p = libc::pollfd {
+            fd: sock.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut p, 1, ms) };
+        if n > 0 {
+            return Ok(());
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Send `frame` (from `encode_frame`, length prefix included) with `fds` attached via
-/// `SCM_RIGHTS` to its first `sendmsg`. Blocks until the whole frame is written.
-pub fn send_with_fds(sock: &UnixStream, frame: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+/// `SCM_RIGHTS` to its first `sendmsg`. Blocks until the whole frame is written, or fails with
+/// `TimedOut` once `deadline` has passed (part of the frame may then have been sent: the
+/// stream is out of sync).
+pub fn send_with_fds(
+    sock: &UnixStream,
+    frame: &[u8],
+    fds: &[BorrowedFd<'_>],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     if fds.len() > MAX_FDS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -49,6 +118,7 @@ pub fn send_with_fds(sock: &UnixStream, frame: &[u8], fds: &[BorrowedFd<'_>]) ->
             "fds need at least one byte to ride on",
         ));
     }
+    let _nb = NonBlocking::set(sock, deadline)?;
     let mut control = control_buf();
     let mut off = 0;
     let mut pending_fds = !fds.is_empty();
@@ -85,7 +155,7 @@ pub fn send_with_fds(sock: &UnixStream, frame: &[u8], fds: &[BorrowedFd<'_>]) ->
             match e.kind() {
                 io::ErrorKind::Interrupted => continue,
                 io::ErrorKind::WouldBlock => {
-                    wait(sock, libc::POLLOUT)?;
+                    wait(sock, libc::POLLOUT, deadline)?;
                     continue;
                 }
                 _ => return Err(e),
@@ -101,7 +171,12 @@ pub fn send_with_fds(sock: &UnixStream, frame: &[u8], fds: &[BorrowedFd<'_>]) ->
 }
 
 /// Reads exactly `buf.len()` bytes, collecting any descriptors that arrive into `fds`.
-fn recv_exact(sock: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
+fn recv_exact(
+    sock: &UnixStream,
+    buf: &mut [u8],
+    fds: &mut Vec<OwnedFd>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     let mut control = control_buf();
     let mut off = 0;
     while off < buf.len() {
@@ -122,7 +197,7 @@ fn recv_exact(sock: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::
             match e.kind() {
                 io::ErrorKind::Interrupted => continue,
                 io::ErrorKind::WouldBlock => {
-                    wait(sock, libc::POLLIN)?;
+                    wait(sock, libc::POLLIN, deadline)?;
                     continue;
                 }
                 _ => return Err(e),
@@ -168,11 +243,17 @@ fn recv_exact(sock: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::
 /// Receive one frame: returns the payload (without the length prefix) and the descriptors
 /// sent with it, each with `FD_CLOEXEC` set. A length over `max_len` is `InvalidData` (the
 /// payload is not read; the stream is then out of sync and should be dropped). EOF at any
-/// point is `UnexpectedEof`.
-pub fn recv_with_fds(sock: &UnixStream, max_len: u32) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+/// point is `UnexpectedEof`; not having the whole frame by `deadline` is `TimedOut` (the
+/// stream is then out of sync).
+pub fn recv_with_fds(
+    sock: &UnixStream,
+    max_len: u32,
+    deadline: Option<Instant>,
+) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    let _nb = NonBlocking::set(sock, deadline)?;
     let mut fds = Vec::new();
     let mut header = [0u8; 4];
-    recv_exact(sock, &mut header, &mut fds)?;
+    recv_exact(sock, &mut header, &mut fds, deadline)?;
     let len = u32::from_le_bytes(header);
     if len > max_len {
         return Err(io::Error::new(
@@ -181,6 +262,6 @@ pub fn recv_with_fds(sock: &UnixStream, max_len: u32) -> io::Result<(Vec<u8>, Ve
         ));
     }
     let mut payload = vec![0u8; len as usize];
-    recv_exact(sock, &mut payload, &mut fds)?;
+    recv_exact(sock, &mut payload, &mut fds, deadline)?;
     Ok((payload, fds))
 }

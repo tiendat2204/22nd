@@ -1,23 +1,48 @@
 # 22nd
 
-A lightweight native workspace for coding agents, written in Rust with egui. No webview, no Chromium: one small binary that hosts terminals and agent sessions on macOS (Apple Silicon).
+A lightweight native workspace for coding agents, written in Rust with egui. No webview, no Chromium: small native binaries that host terminals and agent sessions on macOS (Apple Silicon).
 
 Inspired by Orca (stablyai/orca, MIT).
 
 ## Status
 
-M0: terminal spike — awaiting owner check (see docs/m0-report.md).
+- M0: terminal spike — awaiting owner check (see `docs/m0-report.md`).
+- M1-M2: daemon and workspace — code complete, owner hand-check pending (see `docs/m1-m2-report.md`). Idle RSS of `22nd` + `22nd-daemon` with 9 repos and 3 terminals: about 133 MB (target ≤ 150 MB).
+- M3: accounts — code complete, owner check with real accounts pending (see `docs/m3-report.md`).
 
 ## Build
 
 Requires Rust stable (install via [rustup](https://rustup.rs)).
 
 ```sh
-cargo build
-cargo run -p twenty2nd
+cargo build --release
+./target/release/22nd
 ```
 
-The package is named `twenty2nd` because Cargo package names cannot start with a digit; the binary is `22nd` (`target/debug/22nd`).
+This builds two binaries side by side:
+
+- `22nd`: the app (package `twenty2nd`; Cargo package names cannot start with a digit).
+- `22nd-daemon`: owns every terminal, so terminals keep running when the app quits. The app looks for it next to its own binary and starts it on demand; nothing needs to be launched by hand.
+
+Rebuilding and reopening the app upgrades a running daemon in place: the new daemon takes over every terminal without restarting it.
+
+Options:
+
+- `22nd --in-process` keeps terminals inside the app (they close with it). Useful for debugging.
+- `TWENTY2ND_HOME=/tmp/some-dir` uses another data root instead of `~/Library/Application Support/22nd/` (repos, layout, accounts, daemon socket and log). Keep it short: the socket path must fit in 104 bytes.
+
+## Measuring
+
+`scripts/measure-rss.sh` builds release, registers 9 temp git repos under a temp data root, opens 3 terminals and prints idle RSS, idle CPU and start time. `--owner-repos FILE` registers the paths listed in FILE instead (read only). Opening the extra terminals uses System Events, which needs the Accessibility permission for the terminal running the script.
+
+## Tests
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Tests never touch the real data root: they use temp directories under `/tmp`.
 
 ## License
 
