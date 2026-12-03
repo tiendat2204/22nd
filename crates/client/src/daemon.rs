@@ -380,6 +380,7 @@ impl Shared {
             DaemonMsg::Welcome { .. } | DaemonMsg::Epoch { .. } => {}
             DaemonMsg::Killed { req, session } => {
                 // Forgotten here, on the connection the kill went out on (see `send_session`).
+                lock(&self.searches).remove(&session);
                 lock(&self.infos).remove(&session);
                 lock(&self.mirrors).remove(&session);
                 if let Some(tx) = lock(&self.pending).remove(&req) {
@@ -447,6 +448,7 @@ impl Shared {
                 self.wake();
             }
             DaemonMsg::Removed { session } => {
+                lock(&self.searches).remove(&session);
                 lock(&self.infos).remove(&session);
                 lock(&self.mirrors).remove(&session);
                 self.wake();
@@ -872,7 +874,8 @@ impl EpochScoped<'_> {
     }
 
     /// Ask the daemon to search the session; the answer is read with
-    /// [`search_poll`](Self::search_poll). Replaces this session's earlier search.
+    /// [`search_poll`](Self::search_poll). Replaces this session's earlier search. `None` when
+    /// the request could not be sent (not connected, unknown session, other epoch).
     pub fn search_start(&self, id: SessionId, query: &str, opts: SearchOpts) -> Option<u64> {
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         lock(&self.shared.searches).insert(id, SearchSlot { req, result: None });
@@ -888,8 +891,8 @@ impl EpochScoped<'_> {
             },
         );
         if sent.is_err() {
-            // Not asked; `search_poll` reports it lost.
             lock(&self.shared.searches).remove(&id);
+            return None;
         }
         Some(u64::from(req))
     }
@@ -1245,7 +1248,19 @@ mod tests {
             SearchPoll::Lost,
             "taken once"
         );
+        // Removing the session clears the wait; a search that cannot be sent is not started.
+        let fourth = scoped.search_start(7, "d", opts).unwrap();
+        let _ = read_frame::<ClientMsg>(&mut daemon, MAX_FRAME).unwrap();
+        shared.dispatch(DaemonMsg::Removed { session: 7 });
+        assert_eq!(scoped.search_poll(7, fourth), SearchPoll::Lost);
+        assert!(lock(&shared.searches).is_empty());
+        assert_eq!(
+            scoped.search_start(7, "e", opts),
+            None,
+            "session unknown now"
+        );
         // A lost connection clears the wait.
+        lock(&shared.infos).insert(7, info(7, "w"));
         let third = scoped.search_start(7, "c", opts).unwrap();
         lock(&shared.searches).clear();
         assert_eq!(scoped.search_poll(7, third), SearchPoll::Lost);

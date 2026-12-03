@@ -18,7 +18,7 @@ use twenty2nd_proto::frame::{encode_frame, read_frame, write_frame, FrameError, 
 use twenty2nd_proto::{diff, ClientMsg, DaemonMsg, SessionId, PROTOCOL_VERSION};
 use twenty2nd_term::Screen;
 
-use crate::registry::{Coalescer, Registry, RegistryEvent};
+use crate::registry::{Coalescer, Registry, RegistryEvent, SearchOutcome};
 
 /// A peer must send `Hello` this soon after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -255,12 +255,19 @@ fn handle(
                     session,
                     query,
                     twenty2nd_term::SearchOpts { case_sensitive },
-                    move |matches, history| {
-                        out.send(&DaemonMsg::Matches {
-                            req,
-                            session,
-                            matches,
-                            history,
+                    move |outcome| {
+                        out.send(&match outcome {
+                            SearchOutcome::Found(matches, history) => DaemonMsg::Matches {
+                                req,
+                                session,
+                                matches,
+                                history,
+                            },
+                            // The client treats a refused search as "no matches".
+                            SearchOutcome::Interrupted => DaemonMsg::Error {
+                                req: Some(req),
+                                message: "search interrupted by a daemon upgrade".into(),
+                            },
                         });
                     },
                 )
