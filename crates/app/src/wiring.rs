@@ -14,7 +14,7 @@ use twenty2nd_git::git_workspace::GitWorkspace;
 use twenty2nd_proto::paths::Paths;
 
 use crate::daemon_link::DaemonLink;
-use crate::workspace_view::EpochFn;
+use crate::workspace_view::{identity_scope, EpochFn, ScopeFn};
 
 /// Shown (in `YELLOW`) when terminals fall back to the app process.
 pub const DAEMON_UNAVAILABLE: &str = "daemon unavailable: terminals will close with the app";
@@ -51,13 +51,17 @@ pub struct Wiring {
     pub backend: Arc<dyn Backend>,
     pub ws: Arc<dyn Workspace>,
     pub epoch: EpochFn,
+    /// The backend scoped to one epoch, for every command that names a session id.
+    pub scope: ScopeFn,
     /// One-line warning for the status line.
     pub banner: Option<String>,
 }
 
 fn in_process(ws: Arc<dyn Workspace>, banner: Option<String>) -> Wiring {
+    let backend: Arc<dyn Backend> = Arc::new(InProcessBackend::with_probe(tracker_factory()));
     Wiring {
-        backend: Arc::new(InProcessBackend::with_probe(tracker_factory())),
+        scope: identity_scope(Arc::clone(&backend)),
+        backend,
         ws,
         // One process, one lineage: ids never change meaning.
         epoch: Arc::new(|| Some(0)),
@@ -83,11 +87,14 @@ fn make_with(args: &Args, paths: &Paths, exe: std::io::Result<PathBuf>) -> Wirin
     match link {
         Ok(link) => {
             let epoch_link = link.clone();
+            let scope_link = link.clone();
+            let banner = crate::daemon_link::upgrade_banner(link.upgrade_warning().as_deref());
             Wiring {
                 backend: Arc::new(link),
                 ws,
                 epoch: Arc::new(move || epoch_link.epoch()),
-                banner: None,
+                scope: Arc::new(move |e| scope_link.scoped(e)),
+                banner,
             }
         }
         Err(e) => {

@@ -69,12 +69,13 @@ fn main() -> eframe::Result {
                 backend,
                 ws,
                 epoch,
+                scope,
                 banner,
             } = wiring;
             let repaint = cc.egui_ctx.clone();
             backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
             let mut view = WorkspaceView::new(&cc.egui_ctx, backend, ws, paths.layout());
-            view.set_epoch_source(epoch);
+            view.set_epoch_source(epoch, scope);
             view.set_banner(banner);
             if let Some(home) = wiring::accounts(&paths) {
                 view.set_accounts(accounts_panel::AccountsPanel::start(

@@ -45,7 +45,17 @@ const EPOCH_RETRY: Duration = Duration::from_millis(250);
 /// their ids are equal. `None` while it is not known (e.g. right after a reconnect).
 pub type EpochFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// The backend as seen from one epoch: its session commands (attach, write, resize, scroll,
+/// kill) and listing are refused once the daemon is of another epoch, so an id the view holds
+/// can never reach a session of another lineage that happens to share it.
+pub type ScopeFn = Arc<dyn Fn(u64) -> Arc<dyn Backend> + Send + Sync>;
+
 type SessionsPoll = JobHandle<anyhow::Result<Vec<SessionInfo>>>;
+
+/// A scope that ignores the epoch: one lineage only (in-process sessions).
+pub fn identity_scope(backend: Arc<dyn Backend>) -> ScopeFn {
+    Arc::new(move |_| Arc::clone(&backend))
+}
 
 /// Placeholder session ids (a pane whose shell is still starting) count down from here;
 /// real ids from a daemon never get this high.
@@ -313,6 +323,9 @@ pub struct WorkspaceView {
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
     epoch_fn: EpochFn,
+    scope_fn: ScopeFn,
+    /// `backend` scoped to `epoch`: every command naming a session id goes through it.
+    scoped: Arc<dyn Backend>,
     /// Epoch the layout's session ids belong to.
     epoch: Option<u64>,
     /// The epoch is unknown right now: no session id may be used (it could name a session
@@ -352,6 +365,7 @@ impl WorkspaceView {
             .and_then(|s| s.rsplit('/').next().map(str::to_owned))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "zsh".to_owned());
+        let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
             backend,
             ws,
@@ -376,6 +390,8 @@ impl WorkspaceView {
             removing: None,
             reveal_selected: false,
             epoch_fn: Arc::new(|| Some(0)),
+            scope_fn: identity_scope(Arc::clone(&scoped)),
+            scoped,
             epoch: None,
             epoch_pending: false,
             session_jobs: Jobs::new(ctx.clone()),
@@ -392,10 +408,22 @@ impl WorkspaceView {
         view
     }
 
-    /// Where the daemon epoch comes from (default: a constant, as for in-process sessions).
-    pub fn set_epoch_source(&mut self, f: EpochFn) {
-        self.epoch = f();
+    /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
+    /// constant and the backend itself, as for in-process sessions).
+    pub fn set_epoch_source(&mut self, f: EpochFn, scope: ScopeFn) {
+        self.scope_fn = scope;
         self.epoch_fn = f;
+        let e = (self.epoch_fn)();
+        self.set_epoch(e);
+    }
+
+    /// The view now believes in epoch `e`: session commands are scoped to it.
+    fn set_epoch(&mut self, e: Option<u64>) {
+        self.epoch = e;
+        self.scoped = match e {
+            Some(e) => (self.scope_fn)(e),
+            None => Arc::clone(&self.backend),
+        };
     }
 
     pub fn set_banner(&mut self, banner: Option<String>) {
@@ -416,7 +444,9 @@ impl WorkspaceView {
             }
             Some(e) => {
                 let changed = self.epoch.is_some_and(|old| old != e);
-                self.epoch = Some(e);
+                if self.epoch != Some(e) {
+                    self.set_epoch(Some(e));
+                }
                 self.epoch_pending = false;
                 if changed {
                     self.on_new_epoch();
@@ -646,7 +676,7 @@ impl WorkspaceView {
             return;
         }
         self.infos_at = Some(now);
-        let backend = Arc::clone(&self.backend);
+        let backend = Arc::clone(&self.scoped);
         let tag = (self.epoch, self.sessions_gen);
         self.sessions_poll = Some((tag, self.session_jobs.spawn(move || backend.sessions())));
     }
@@ -725,7 +755,7 @@ impl WorkspaceView {
         if let Some(old) = self.layout.selected.clone() {
             for id in self.sessions_of(&old) {
                 if self.attached.remove(&id) && !self.epoch_pending {
-                    self.backend.detach(id);
+                    self.scoped.detach(id);
                 }
             }
         }
@@ -750,7 +780,7 @@ impl WorkspaceView {
         if self.attached.contains(&id) || self.epoch_pending || is_provisional(id) {
             return;
         }
-        match self.backend.attach(id) {
+        match self.scoped.attach(id) {
             Ok(()) => {
                 self.attached.insert(id);
             }
@@ -834,13 +864,13 @@ impl WorkspaceView {
                                 deadline: Instant::now() + self.type_wait,
                             });
                         }
-                    } else if let Err(e) = self.backend.kill(id) {
+                    } else if let Err(e) = self.scoped.kill(id) {
                         self.message = Some(format!("could not stop session {id}: {e:#}"));
                     }
                 }
                 // The pane was closed meanwhile: the shell is not wanted.
                 Ok(Spawned { id, .. }) if cancelled && !stale => {
-                    let _ = self.backend.kill(id);
+                    let _ = self.scoped.kill(id);
                 }
                 // Another epoch now: the id may not be ours; the poll adopts it if it is.
                 Ok(_) => self.forget_pane(placeholder),
@@ -861,7 +891,7 @@ impl WorkspaceView {
         let now = Instant::now();
         let mut ready = Vec::new();
         self.typing.retain(|t| {
-            let shown = self.backend.screen(t.id).is_some_and(|s| has_output(&s));
+            let shown = self.scoped.screen(t.id).is_some_and(|s| has_output(&s));
             if shown || now >= t.deadline {
                 ready.push((t.id, t.bytes.clone()));
                 false
@@ -870,7 +900,7 @@ impl WorkspaceView {
             }
         });
         for (id, bytes) in ready {
-            if let Err(e) = self.backend.write(id, &bytes) {
+            if let Err(e) = self.scoped.write(id, &bytes) {
                 self.message = Some(format!("could not type the login command: {e:#}"));
             }
         }
@@ -954,7 +984,7 @@ impl WorkspaceView {
             {
                 p.cancelled = true;
             }
-        } else if let Err(e) = self.backend.kill(id) {
+        } else if let Err(e) = self.scoped.kill(id) {
             self.message = Some(format!("could not stop session {id}: {e:#}"));
         }
         self.sessions_gen += 1;
@@ -1346,7 +1376,7 @@ impl WorkspaceView {
                     }
                     _ => (body, None),
                 };
-            let backend = Arc::clone(&self.backend);
+            let backend = Arc::clone(&self.scoped);
             let view = self
                 .views
                 .entry(session)
@@ -1783,7 +1813,7 @@ impl WorkspaceView {
                 p.cancelled = true;
             }
         }
-        let backend = Arc::clone(&self.backend);
+        let backend = Arc::clone(&self.scoped);
         *stopping = Some(
             self.session_jobs
                 .spawn(move || dialogs::stop_worktree_sessions(&*backend, live, &wt)),
@@ -2400,7 +2430,16 @@ mod tests {
             let epoch_of = Arc::clone(&backend);
             let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
-            view.set_epoch_source(Arc::new(move || *lock(&epoch_of.epoch)));
+            let scope_of = Arc::clone(&backend);
+            view.set_epoch_source(
+                Arc::new(move || *lock(&epoch_of.epoch)),
+                Arc::new(move |epoch| {
+                    Arc::new(crate::fake_backend::ScopedFake {
+                        inner: Arc::clone(&scope_of),
+                        epoch,
+                    }) as Arc<dyn Backend>
+                }),
+            );
             if let Some(home) = accounts {
                 // Shells print a prompt at once, so login commands are typed right away.
                 *lock(&backend.prompt_on_spawn) = true;
@@ -2630,6 +2669,32 @@ mod tests {
             h.backend.calls().last(),
             Some(&Call::Write(fresh, b"y".to_vec()))
         );
+    }
+
+    #[test]
+    fn session_commands_go_through_the_views_epoch() {
+        let mut h = Harness::new();
+        let id = h.tab().leaves()[0].1;
+        assert!(h.backend.calls().contains(&Call::Attach(id)));
+        // The client already reached another daemon lineage (whose id `id` names another
+        // session); the view has not noticed yet.
+        h.backend.set_epoch(Some(2));
+        let mark = h.backend.calls().len();
+        h.view.attached.clear();
+        h.view.attach(id);
+        h.view.typing.push(PendingTyping {
+            id,
+            bytes: b"x".to_vec(),
+            deadline: Instant::now(),
+        });
+        h.view.poll_typing(&h.ctx.clone());
+        h.view.kill(id);
+        assert_eq!(h.backend.calls()[mark..], [], "a command reached epoch 2");
+        assert!(h
+            .view
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("epoch")));
     }
 
     /// Runs `f` and checks it came back well before the backend's 1 s delay.

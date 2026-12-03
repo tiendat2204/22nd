@@ -203,3 +203,86 @@ impl Backend for FakeBackend {
 
     fn set_wakeup(&self, _f: Wakeup) {}
 }
+
+/// `FakeBackend` seen through one daemon epoch, as the daemon link's scoped view: session
+/// commands (and listing) are refused once the fake's epoch is another one, and nothing is
+/// recorded for a refused command.
+pub struct ScopedFake {
+    pub inner: Arc<FakeBackend>,
+    pub epoch: u64,
+}
+
+impl ScopedFake {
+    fn check(&self) -> anyhow::Result<()> {
+        let current = *lock(&self.inner.epoch);
+        if current != Some(self.epoch) {
+            anyhow::bail!(
+                "belongs to daemon epoch {}, not the current {current:?}",
+                self.epoch
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Backend for ScopedFake {
+    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.inner.spawn(spec, size)
+    }
+
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.check()?;
+        let out = self.inner.sessions()?;
+        self.check()?;
+        Ok(out)
+    }
+
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.attach(id)
+    }
+
+    fn detach(&self, id: SessionId) {
+        if self.check().is_ok() {
+            self.inner.detach(id);
+        }
+    }
+
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.write(id, bytes)
+    }
+
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.resize(id, size)
+    }
+
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.scroll(id, lines)
+    }
+
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.kill(id)
+    }
+
+    fn screen(&self, id: SessionId) -> Option<Screen> {
+        self.check().ok()?;
+        self.inner.screen(id)
+    }
+
+    fn info(&self, id: SessionId) -> Option<SessionInfo> {
+        self.check().ok()?;
+        self.inner.info(id)
+    }
+
+    fn connection(&self) -> ConnectionState {
+        self.inner.connection()
+    }
+
+    fn set_wakeup(&self, f: Wakeup) {
+        self.inner.set_wakeup(f);
+    }
+}

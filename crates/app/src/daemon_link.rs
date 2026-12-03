@@ -1,22 +1,18 @@
-//! The app's handle on `22nd-daemon`: a `DaemonClient` that is rebuilt when it gives up
-//! (`Lost`), plus the daemon epoch, read with a short side handshake on a background thread.
-//!
-//! TODO(after B2): `DaemonClient` will report its epoch itself; `epoch()` then becomes a
-//! plain accessor call and the side handshake goes away.
+//! The app's handle on `22nd-daemon`: a `DaemonClient` (upgraded in place when its build
+//! differs from ours) that is rebuilt when it gives up (`Lost`), its epoch, and epoch-scoped
+//! views ([`DaemonLink::scoped`]) through which every command naming a session id goes.
 
 use std::collections::BTreeSet;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::bail;
 use twenty2nd_client::daemon::DaemonClient;
 use twenty2nd_client::{Backend, ConnectionState, Wakeup};
-use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
-use twenty2nd_proto::{ClientMsg, DaemonMsg, SessionId, SessionInfo, SpawnSpec, PROTOCOL_VERSION};
+use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::{Screen, Size};
 
 /// First wait before reaching the daemon again after the client gave up; doubles per failed
@@ -31,19 +27,27 @@ pub fn retry_delay(attempt: u32) -> Duration {
         .min(RETRY_MAX)
 }
 
+/// One line for the status line when the daemon could not be upgraded to our build and the
+/// running (older) one is kept; `None` when there is nothing to say.
+pub fn upgrade_banner(warning: Option<&str>) -> Option<String> {
+    warning.map(|_| UPGRADE_KEPT.to_owned())
+}
+
+/// Shown (in `YELLOW`) when the daemon of another build was kept instead of upgraded.
+pub const UPGRADE_KEPT: &str =
+    "daemon not upgraded: still running the previous build (see daemon.log)";
+
 /// Sessions the app attached, and the epoch they belong to. Ids are only meaningful within
-/// one epoch, so a new epoch forgets them, and a rebuilt client re-attaches them only once a
-/// probe confirms it reached the same epoch.
+/// one epoch, so a new epoch forgets them, and a rebuilt client re-attaches them only when it
+/// reached the same epoch.
 #[derive(Debug, Default)]
 struct Attachments {
     ids: BTreeSet<SessionId>,
     epoch: Option<u64>,
-    /// A rebuilt client has not re-attached `ids` yet (its epoch was not known).
-    pending: bool,
 }
 
 impl Attachments {
-    /// A probe learned epoch `e` for the current daemon.
+    /// The client is connected to epoch `e`.
     fn confirm_epoch(&mut self, e: u64) {
         if self.epoch.is_some_and(|old| old != e) {
             self.ids.clear();
@@ -51,76 +55,22 @@ impl Attachments {
         self.epoch = Some(e);
     }
 
-    /// The client was rebuilt and its daemon probed (`None`: not known yet). Returns the ids
-    /// to attach on the new client.
-    fn after_rebuild(&mut self, probed: Option<u64>) -> Vec<SessionId> {
-        match probed {
-            None => {
-                self.pending = true;
+    /// The client was rebuilt and reached epoch `e` (`None`: unknown). Returns the ids to
+    /// attach on the new client.
+    fn after_rebuild(&mut self, e: Option<u64>) -> Vec<SessionId> {
+        match e {
+            Some(e) if self.epoch == Some(e) => self.ids.iter().copied().collect(),
+            _ => {
+                self.ids.clear();
+                self.epoch = e;
                 Vec::new()
             }
-            Some(e) => {
-                self.pending = false;
-                if self.epoch == Some(e) {
-                    self.ids.iter().copied().collect()
-                } else {
-                    self.ids.clear();
-                    self.epoch = Some(e);
-                    Vec::new()
-                }
-            }
-        }
-    }
-
-    /// A probe learned epoch `e`: ids to attach now (only after an unconfirmed rebuild).
-    fn on_probe(&mut self, e: u64) -> Vec<SessionId> {
-        if self.pending {
-            self.after_rebuild(Some(e))
-        } else {
-            self.confirm_epoch(e);
-            Vec::new()
         }
     }
 }
-/// Bound on each step of the epoch handshake.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// Least time between two epoch probes of the same daemon.
-const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Hello → Welcome → Epoch on a fresh connection. Fails unless the daemon that answers is
-/// process `pid` (the one the client is connected to).
-pub fn probe_epoch(socket: &Path, pid: u32) -> anyhow::Result<u64> {
-    let mut s = UnixStream::connect(socket).context("connect")?;
-    s.set_read_timeout(Some(PROBE_TIMEOUT))?;
-    s.set_write_timeout(Some(PROBE_TIMEOUT))?;
-    write_frame(
-        &mut s,
-        &ClientMsg::Hello {
-            protocol: PROTOCOL_VERSION,
-            build: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    )?;
-    match read_frame::<DaemonMsg>(&mut s, MAX_FRAME)? {
-        DaemonMsg::Welcome { pid: p, .. } if p == pid => {}
-        DaemonMsg::Welcome { .. } => bail!("another daemon answered"),
-        _ => bail!("daemon refused the epoch probe"),
-    }
-    match read_frame::<DaemonMsg>(&mut s, MAX_FRAME)? {
-        DaemonMsg::Epoch { epoch } => Ok(epoch),
-        _ => bail!("daemon sent no epoch"),
-    }
-}
-
-#[derive(Default)]
-struct EpochCache {
-    pid: u32,
-    epoch: Option<u64>,
-    probing: bool,
-    last_try: Option<Instant>,
 }
 
 struct Inner {
@@ -131,7 +81,6 @@ struct Inner {
     attached: Mutex<Attachments>,
     retrying: AtomicBool,
     last_error: Mutex<Option<String>>,
-    epochs: Mutex<EpochCache>,
 }
 
 impl Inner {
@@ -148,7 +97,7 @@ impl Inner {
 }
 
 /// `Backend` over the daemon that never stays `Lost`: a client that gave up is replaced by a
-/// new `connect_or_launch` (on a background thread, backing off from 2 s to 30 s) until one
+/// new `connect_upgrading` (on a background thread, backing off from 2 s to 30 s) until one
 /// succeeds.
 #[derive(Clone)]
 pub struct DaemonLink {
@@ -156,12 +105,12 @@ pub struct DaemonLink {
 }
 
 impl DaemonLink {
-    /// Connect (launching `exe` if no daemon runs) and learn the epoch. Blocks for at most
-    /// the client's bounded connect and launch timeouts plus one probe.
+    /// Connect (launching `exe` if no daemon runs, upgrading one of another build in place).
+    /// Blocks for at most the client's bounded connect, launch and upgrade timeouts. A daemon
+    /// that could not be upgraded but still works is kept: see [`Self::upgrade_warning`].
     pub fn connect(paths: &Paths, exe: &Path) -> anyhow::Result<DaemonLink> {
-        let client = DaemonClient::connect_or_launch(paths, exe)?;
-        let pid = client.daemon_pid();
-        let epoch = probe_epoch(&paths.socket(), pid).ok();
+        let client = DaemonClient::connect_upgrading(paths, exe)?;
+        let epoch = client.epoch();
         Ok(DaemonLink {
             inner: Arc::new(Inner {
                 paths: paths.clone(),
@@ -174,64 +123,32 @@ impl DaemonLink {
                 }),
                 retrying: AtomicBool::new(false),
                 last_error: Mutex::new(None),
-                epochs: Mutex::new(EpochCache {
-                    pid,
-                    epoch,
-                    probing: false,
-                    last_try: Some(Instant::now()),
-                }),
             }),
         })
     }
 
-    /// Epoch of the daemon the client is connected to; `None` while not known yet (a probe
-    /// runs in the background and wakes the UI when done).
+    /// Why the running daemon was kept instead of upgraded to our build; `None` when it was
+    /// not (or no upgrade was needed).
+    pub fn upgrade_warning(&self) -> Option<String> {
+        self.inner.client().upgrade_warning()
+    }
+
+    /// Epoch of the daemon the client is connected to (`None` before its first welcome).
     pub fn epoch(&self) -> Option<u64> {
-        let inner = &self.inner;
-        let pid = inner.client().daemon_pid();
-        let mut cache = lock(&inner.epochs);
-        if cache.pid != pid {
-            *cache = EpochCache {
-                pid,
-                ..EpochCache::default()
-            };
-        }
-        if cache.epoch.is_some() {
-            return cache.epoch;
-        }
-        let due = cache.last_try.is_none_or(|t| t.elapsed() >= PROBE_INTERVAL);
-        if !cache.probing && due {
-            cache.probing = true;
-            let inner = Arc::clone(inner);
-            let spawned = std::thread::Builder::new()
-                .name("22nd-epoch-probe".into())
-                .spawn(move || {
-                    let result = probe_epoch(&inner.paths.socket(), pid).ok();
-                    let current = {
-                        let mut cache = lock(&inner.epochs);
-                        let current = cache.pid == pid;
-                        if current {
-                            cache.epoch = result;
-                            cache.probing = false;
-                            cache.last_try = Some(Instant::now());
-                        }
-                        current
-                    };
-                    if let (true, Some(e)) = (current, result) {
-                        let ids = lock(&inner.attached).on_probe(e);
-                        let client = inner.client();
-                        for id in ids {
-                            let _ = client.attach(id);
-                        }
-                    }
-                    inner.wake();
-                });
-            if spawned.is_err() {
-                cache.probing = false;
-                cache.last_try = Some(Instant::now());
-            }
-        }
-        None
+        let e = self.inner.client().epoch()?;
+        lock(&self.inner.attached).confirm_epoch(e);
+        Some(e)
+    }
+
+    /// This link seen from epoch `epoch`: session commands go through
+    /// `DaemonClient::scoped(epoch)` (refused, atomically with the send, once the client is
+    /// connected to another epoch), and listing, screens and infos answer only while the
+    /// client is on that epoch.
+    pub fn scoped(&self, epoch: u64) -> Arc<dyn Backend> {
+        Arc::new(ScopedLink {
+            link: self.clone(),
+            epoch,
+        })
     }
 
     /// Start the background reconnect loop unless it already runs.
@@ -247,23 +164,19 @@ impl DaemonLink {
                 loop {
                     std::thread::sleep(retry_delay(attempt));
                     attempt = attempt.saturating_add(1);
-                    match DaemonClient::connect_or_launch(&inner.paths, &inner.exe) {
+                    match DaemonClient::connect_upgrading(&inner.paths, &inner.exe) {
                         Ok(client) => {
                             if let Some(f) = lock(&inner.wakeup).clone() {
                                 client.set_wakeup(f);
                             }
-                            let pid = client.daemon_pid();
-                            let probed = probe_epoch(&inner.paths.socket(), pid).ok();
-                            *lock(&inner.epochs) = EpochCache {
-                                pid,
-                                epoch: probed,
-                                probing: false,
-                                last_try: Some(Instant::now()),
-                            };
+                            let epoch = client.epoch();
                             // Re-attach only into the same lineage; ids of another epoch name
                             // other sessions.
-                            for id in lock(&inner.attached).after_rebuild(probed) {
-                                let _ = client.attach(id);
+                            let ids = lock(&inner.attached).after_rebuild(epoch);
+                            if let Some(e) = epoch {
+                                for id in ids {
+                                    let _ = client.scoped(e).attach(id);
+                                }
                             }
                             *inner.client.write().unwrap_or_else(|e| e.into_inner()) =
                                 Arc::new(client);
@@ -285,6 +198,105 @@ impl DaemonLink {
     }
 }
 
+/// [`DaemonLink`] bound to one epoch; see [`DaemonLink::scoped`].
+struct ScopedLink {
+    link: DaemonLink,
+    epoch: u64,
+}
+
+impl ScopedLink {
+    fn on_epoch(&self, client: &DaemonClient) -> bool {
+        client.epoch() == Some(self.epoch)
+    }
+}
+
+impl Backend for ScopedLink {
+    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.link.spawn(spec, size)
+    }
+
+    /// The list, only if the client was on this epoch before and after asking.
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        let client = self.link.inner.client();
+        let on = |c: &DaemonClient| self.on_epoch(c);
+        if !on(&client) {
+            bail!("the daemon changed (epoch {:#x} is gone)", self.epoch);
+        }
+        let list = client.sessions()?;
+        if !on(&client) || !Arc::ptr_eq(&client, &self.link.inner.client()) {
+            bail!("the daemon changed while listing sessions");
+        }
+        Ok(list)
+    }
+
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.link.inner.client().scoped(self.epoch).attach(id)?;
+        let mut attached = lock(&self.link.inner.attached);
+        if attached.epoch == Some(self.epoch) {
+            attached.ids.insert(id);
+        }
+        Ok(())
+    }
+
+    fn detach(&self, id: SessionId) {
+        let client = self.link.inner.client();
+        let mut attached = lock(&self.link.inner.attached);
+        if attached.epoch == Some(self.epoch) {
+            attached.ids.remove(&id);
+        }
+        drop(attached);
+        if self.on_epoch(&client) {
+            client.detach(id);
+        }
+    }
+
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.link.inner.client().scoped(self.epoch).write(id, bytes)
+    }
+
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.link.inner.client().scoped(self.epoch).resize(id, size)
+    }
+
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.link
+            .inner
+            .client()
+            .scoped(self.epoch)
+            .scroll(id, lines)
+    }
+
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        {
+            let mut attached = lock(&self.link.inner.attached);
+            if attached.epoch == Some(self.epoch) {
+                attached.ids.remove(&id);
+            }
+        }
+        self.link.inner.client().scoped(self.epoch).kill(id)
+    }
+
+    fn screen(&self, id: SessionId) -> Option<Screen> {
+        let client = self.link.inner.client();
+        self.on_epoch(&client).then(|| client.screen(id)).flatten()
+    }
+
+    fn info(&self, id: SessionId) -> Option<SessionInfo> {
+        let client = self.link.inner.client();
+        self.on_epoch(&client).then(|| client.info(id)).flatten()
+    }
+
+    fn connection(&self) -> ConnectionState {
+        self.link.connection()
+    }
+
+    fn set_wakeup(&self, f: Wakeup) {
+        self.link.set_wakeup(f);
+    }
+}
+
+/// Unscoped: used for spawning and the connection state. Session commands go through
+/// [`DaemonLink::scoped`].
 impl Backend for DaemonLink {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         self.inner.client().spawn(spec, size)
@@ -350,31 +362,6 @@ impl Backend for DaemonLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
-
-    /// A one-shot fake daemon answering Hello with `Welcome { pid }` and `Epoch { epoch }`.
-    fn fake_daemon(dir: &Path, pid: u32, epoch: u64) -> (PathBuf, std::thread::JoinHandle<()>) {
-        let socket = dir.join("d.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let t = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let hello: ClientMsg = read_frame(&mut s, MAX_FRAME).unwrap();
-            assert!(
-                matches!(hello, ClientMsg::Hello { protocol, .. } if protocol == PROTOCOL_VERSION)
-            );
-            write_frame(
-                &mut s,
-                &DaemonMsg::Welcome {
-                    protocol: PROTOCOL_VERSION,
-                    build: "b".into(),
-                    pid,
-                },
-            )
-            .unwrap();
-            write_frame(&mut s, &DaemonMsg::Epoch { epoch }).unwrap();
-        });
-        (socket, t)
-    }
 
     #[test]
     fn retry_backs_off_to_thirty_seconds() {
@@ -394,38 +381,26 @@ mod tests {
     }
 
     #[test]
-    fn reattach_only_when_probe_confirms_same_epoch() {
+    fn reattach_only_into_the_same_epoch() {
         let mut a = Attachments::default();
         a.confirm_epoch(5);
         a.ids.extend([1, 2]);
-        // Unknown epoch: re-attach nothing yet, keep the ids for a later confirmation.
-        assert!(a.after_rebuild(None).is_empty());
-        assert_eq!(a.ids.len(), 2);
         assert_eq!(a.after_rebuild(Some(5)), vec![1, 2]);
         // Another lineage: forget them.
         assert!(a.after_rebuild(Some(9)).is_empty());
         assert!(a.ids.is_empty());
+        a.ids.extend([3]);
+        // Unknown: nothing is safe to re-attach.
+        assert!(a.after_rebuild(None).is_empty());
+        assert!(a.ids.is_empty());
     }
 
     #[test]
-    fn probe_reads_the_epoch_of_the_expected_daemon() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let (socket, t) = fake_daemon(dir.path(), 4242, 77);
-        assert_eq!(probe_epoch(&socket, 4242).unwrap(), 77);
-        t.join().unwrap();
-    }
-
-    #[test]
-    fn probe_rejects_another_daemon() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let (socket, t) = fake_daemon(dir.path(), 1, 77);
-        assert!(probe_epoch(&socket, 2).is_err());
-        t.join().unwrap();
-    }
-
-    #[test]
-    fn probe_fails_without_a_daemon() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        assert!(probe_epoch(&dir.path().join("none.sock"), 1).is_err());
+    fn kept_old_daemon_shows_a_banner() {
+        assert_eq!(upgrade_banner(None), None);
+        assert_eq!(
+            upgrade_banner(Some("daemon upgrade failed: x")).as_deref(),
+            Some(UPGRADE_KEPT)
+        );
     }
 }
