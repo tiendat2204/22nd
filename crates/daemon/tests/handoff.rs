@@ -1290,6 +1290,7 @@ fn upgrade_refused_as_busy_returns_usable_client() {
     .unwrap();
     let (_, held) = twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("Begin");
 
+    let started = Instant::now();
     let upgrader = {
         let paths = paths.clone();
         std::thread::spawn(move || DaemonClient::connect_upgrading(&paths, &b))
@@ -1305,6 +1306,12 @@ fn upgrade_refused_as_busy_returns_usable_client() {
         .join()
         .unwrap()
         .expect("a usable client, not an error");
+    // Fix M1: once the takeover daemon has given up, only a short settle, not the full 10 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
     pids.0.push(client.daemon_pid());
     assert_eq!(client.daemon_build(), build_id(&a).unwrap());
     assert_eq!(client.connection(), ConnectionState::Connected);

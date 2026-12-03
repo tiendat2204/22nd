@@ -53,6 +53,9 @@ const RELAUNCH_INTERVAL: Duration = Duration::from_millis(250);
 /// How long an in-place upgrade may take until a daemon of the new build answers.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPGRADE_POLL: Duration = Duration::from_millis(50);
+/// After the takeover daemon gave up while the old daemon is still connected: how long to
+/// wait for a concurrent upgrade to land before keeping the old daemon.
+const UPGRADE_SETTLE: Duration = Duration::from_millis(500);
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -560,8 +563,9 @@ impl DaemonClient {
     /// clients of the old daemon reconnect on their own and keep their mirrors.
     ///
     /// When the upgrade does not happen (another upgrade holds the daemon busy, or it cannot
-    /// be taken over) but the old daemon is still connected, that client is returned after
-    /// the 10 s, with [`upgrade_warning`](Self::upgrade_warning) set, rather than an error.
+    /// be taken over) but the old daemon is still connected, that client is returned, with
+    /// [`upgrade_warning`](Self::upgrade_warning) set, rather than an error: 500 ms after the
+    /// takeover daemon exited (time for a concurrent upgrade to land), or after the 10 s.
     pub fn connect_upgrading(paths: &Paths, daemon_exe: &Path) -> anyhow::Result<DaemonClient> {
         let want = build_id(daemon_exe)
             .with_context(|| format!("build id of {}", daemon_exe.display()))?;
@@ -575,6 +579,7 @@ impl DaemonClient {
         };
         let exited = launch(paths, daemon_exe, &["--takeover"])?;
         let deadline = Instant::now() + UPGRADE_TIMEOUT;
+        let mut gave_up_at: Option<Instant> = None;
         let failed = |why: &str| {
             anyhow!(
                 "daemon upgrade failed: {why} (see {})",
@@ -606,9 +611,17 @@ impl DaemonClient {
                 // A usable daemon is connected. Our takeover may have been refused because
                 // another one is in progress (this client then moves to the new build when it
                 // completes), or the daemon cannot be taken over at all: keep looking until
-                // the deadline, then keep the old daemon rather than fail.
-                if Instant::now() >= deadline {
-                    if client.connection() != ConnectionState::Connected {
+                // the deadline, then keep the old daemon rather than fail. Once our takeover
+                // daemon has exited, a short settle is enough.
+                if exited.load(Ordering::SeqCst) {
+                    gave_up_at.get_or_insert_with(Instant::now);
+                }
+                let settled = gave_up_at.is_some_and(|t| t.elapsed() >= UPGRADE_SETTLE);
+                let connected = client.connection() == ConnectionState::Connected;
+                // A client still reconnecting (a concurrent upgrade may just have landed) is
+                // given until the deadline.
+                if (settled && connected) || Instant::now() >= deadline {
+                    if !connected {
                         return Err(failed("no daemon of the new build answered within 10 s"));
                     }
                     let why = if exited.load(Ordering::SeqCst) {
