@@ -739,24 +739,29 @@ impl WorkspaceView {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            self.login_tab(tool, id);
+            // An accepted login closes the Accounts screen so its prompts are visible; a
+            // refusal leaves the screen up with the reason.
+            match self.login_tab(tool, id) {
+                Ok(()) => self.accounts.login_started(),
+                Err(why) => {
+                    self.message = Some(why.clone());
+                    self.accounts.login_failed(why);
+                }
+            }
         }
     }
 
     /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
     /// account's login command.
-    fn login_tab(&mut self, tool: Tool, id: AccountId) {
+    fn login_tab(&mut self, tool: Tool, id: AccountId) -> Result<(), String> {
         if self.epoch_pending {
-            self.message = Some("waiting for the daemon".to_owned());
-            return;
+            return Err("waiting for the daemon".to_owned());
         }
         if self.accounts.source().installed_home().is_none() {
-            self.message = Some(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
-            return;
+            return Err(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
         }
         let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
-            self.message = Some("no folder to open the login tab in".to_owned());
-            return;
+            return Err("no folder to open the login tab in".to_owned());
         };
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
@@ -775,6 +780,7 @@ impl WorkspaceView {
         if self.layout.selected.as_deref() != Some(cwd.as_path()) {
             self.select(&cwd);
         }
+        Ok(())
     }
 
     /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames

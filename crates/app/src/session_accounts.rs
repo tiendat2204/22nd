@@ -40,15 +40,18 @@ const ABSENT_FOR: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 struct Record {
     launched: Launched,
+    /// The agent this record belongs to (`None`: adopted, not yet seen again).
+    tool: Option<Tool>,
     /// Consecutive polls that saw the session without an agent, and when the first was.
     absent: u32,
     absent_since: Option<Instant>,
 }
 
 impl Record {
-    fn new(launched: Launched) -> Record {
+    fn new(launched: Launched, tool: Option<Tool>) -> Record {
         Record {
             launched,
+            tool,
             absent: 0,
             absent_since: None,
         }
@@ -64,7 +67,7 @@ impl AgentAccounts {
     /// Agents that were already running when the view attached: account unknown.
     pub fn adopt(&mut self, running: impl IntoIterator<Item = SessionId>) {
         for id in running {
-            self.map.insert(id, Record::new(Launched::Unknown));
+            self.map.insert(id, Record::new(Launched::Unknown, None));
         }
     }
 
@@ -72,7 +75,8 @@ impl AgentAccounts {
     /// the first time gets `selection_of(tool)` (`None`: accounts not loaded yet, try again
     /// next poll). A record survives short gaps without an agent: it is dropped only after
     /// `ABSENT_POLLS` polls in a row or `ABSENT_FOR` without one; a session that is gone is
-    /// dropped at once. A re-sighted record (including `Unknown`) is kept as it was.
+    /// dropped at once. A re-sighted record (including `Unknown`) is kept as it was, but only for
+    /// the same agent tool: another tool in the session replaces it with a fresh snapshot.
     pub fn observe(
         &mut self,
         seen: impl IntoIterator<Item = (SessionId, Option<Tool>)>,
@@ -83,14 +87,27 @@ impl AgentAccounts {
         for (id, tool) in seen {
             live.push(id);
             match (tool, self.map.entry(id)) {
-                (Some(_), Entry::Occupied(mut e)) => {
+                (Some(tool), Entry::Occupied(mut e)) => {
                     let r = e.get_mut();
-                    r.absent = 0;
-                    r.absent_since = None;
+                    match r.tool {
+                        // Another agent in the same terminal (Claude, then Codex): it must
+                        // not inherit the first one's account. Start from a fresh snapshot.
+                        Some(t) if t != tool => match selection_of(tool) {
+                            Some(sel) => *r = Record::new(sel.into(), Some(tool)),
+                            None => {
+                                e.remove();
+                            }
+                        },
+                        _ => {
+                            r.tool = Some(tool);
+                            r.absent = 0;
+                            r.absent_since = None;
+                        }
+                    }
                 }
                 (Some(tool), Entry::Vacant(e)) => {
                     if let Some(sel) = selection_of(tool) {
-                        e.insert(Record::new(sel.into()));
+                        e.insert(Record::new(sel.into(), Some(tool)));
                     }
                 }
                 (None, Entry::Occupied(mut e)) => {
@@ -228,6 +245,27 @@ mod tests {
         polls(&mut a, id, None, 3, |_| Some(Selection::System), t);
         a.observe([(id, Some(Tool::Claude))], |_| Some(Selection::System), t);
         assert_eq!(a.get(id), Some(&Launched::System));
+    }
+
+    #[test]
+    fn another_tool_in_the_same_session_gets_a_fresh_record() {
+        let mut a = AgentAccounts::default();
+        let id: SessionId = 7;
+        let t = Instant::now();
+        a.observe([(id, Some(Tool::Claude))], pick("a"), t);
+        // Claude exits and Codex starts in the same terminal within the gap tolerance.
+        a.observe([(id, None)], pick("b"), t);
+        a.observe([(id, Some(Tool::Codex))], pick("b"), t);
+        assert_eq!(a.get(id), Some(&Launched::Account(acct("b"))));
+        // Even with no miss in between, a changed tool is a new launch.
+        a.observe([(id, Some(Tool::Claude))], |_| Some(Selection::System), t);
+        assert_eq!(a.get(id), Some(&Launched::System));
+        // An adopted agent that turns into another tool is recorded afresh too.
+        a.adopt([9]);
+        a.observe([(9, Some(Tool::Claude))], pick("a"), t);
+        assert_eq!(a.get(9), Some(&Launched::Unknown));
+        a.observe([(9, Some(Tool::Codex))], pick("b"), t);
+        assert_eq!(a.get(9), Some(&Launched::Account(acct("b"))));
     }
 
     #[test]

@@ -246,6 +246,25 @@ fn log_in_on_the_screen_opens_a_login_tab() {
     h.frame(vec![]);
     let wt = &h.view.layout.worktrees[&sel];
     assert_eq!(wt.tabs.len(), tabs + 1);
+    assert_eq!(wt.active, tabs, "the login tab is the active one");
+    // The screen gave way to the terminal so the login prompts are visible.
+    assert!(!h.view.accounts.screen_open());
+    assert!(has_text(&h.frame(vec![]), "WORKTREES"));
+}
+
+#[test]
+fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    // Without running a frame (which would clear it): the daemon is not ready.
+    h.view.epoch_pending = true;
+    h.view
+        .accounts
+        .act(AccountAction::LogIn(Tool::Claude, account("work")));
+    h.view.poll_accounts();
+    assert!(h.view.accounts.screen_open());
+    h.view.epoch_pending = false;
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "waiting for the daemon"));
 }
 
 #[test]
@@ -273,7 +292,14 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
         Tool::Claude,
         twenty2nd_accounts::Selection::Account(other.id.clone()),
     ));
-    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::Account(other.id.clone())));
+    // No frames here: a sessions poll would not list the fake session 42 and forget it.
+    let want = Some(twenty2nd_accounts::Selection::Account(other.id.clone()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.view.accounts.selection_of(Tool::Claude) != want && Instant::now() < deadline {
+        h.view.accounts.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(h.view.accounts.selection_of(Tool::Claude), want);
     let accounts = &h.view.accounts;
     h.view
         .agent_accounts
