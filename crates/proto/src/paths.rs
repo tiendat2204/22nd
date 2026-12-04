@@ -39,8 +39,9 @@ pub fn data_root_for(p: Platform, env: &dyn Fn(&str) -> Option<OsString>) -> io:
     if let Some(root) = get("TWENTY2ND_HOME") {
         return match p {
             Platform::Mac => {
+                // macOS rules on every host (testable from Windows): absolute = starts with '/'.
                 let root = PathBuf::from(root);
-                if root.is_absolute() {
+                if root.as_os_str().to_string_lossy().starts_with('/') {
                     Ok(root)
                 } else {
                     Err(invalid(
