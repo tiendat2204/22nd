@@ -1,0 +1,26 @@
+# Dormant until the account's Actions billing is unlocked (spec).
+name: Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, w1]
+  pull_request:
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: pwsh scripts/tests/zip-test.ps1
+      - run: pwsh scripts/windows/package-zip.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 22nd-windows-x64
+          path: dist/22nd-*-windows-x64.zip
+          if-no-files-found: error
