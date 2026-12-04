@@ -355,6 +355,7 @@ pub fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[cfg(unix)]
 mod local {
     //! `localtime_r` from the system C library (always linked on macOS); std has no time zones.
     use std::os::raw::{c_char, c_int, c_long};
@@ -399,6 +400,47 @@ mod local {
             return (s / 3600, s / 60 % 60, s % 60);
         }
         (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
+    }
+}
+
+#[cfg(windows)]
+mod local {
+    //! Windows: UTC `SYSTEMTIME` from the unix time, then the system's current time zone.
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    pub fn hms(unix: i64) -> (u32, u32, u32) {
+        let fallback = || {
+            let s = unix.rem_euclid(86_400) as u32;
+            (s / 3600, s / 60 % 60, s % 60)
+        };
+        // 100 ns ticks since 1601-01-01.
+        let Some(ticks) = unix
+            .checked_add(11_644_473_600)
+            .and_then(|s| u64::try_from(s).ok())
+            .and_then(|s| s.checked_mul(10_000_000))
+        else {
+            return fallback();
+        };
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        // SAFETY: plain out-parameters on the stack; a null zone means the current one.
+        unsafe {
+            let mut utc: SYSTEMTIME = std::mem::zeroed();
+            let mut local: SYSTEMTIME = std::mem::zeroed();
+            if FileTimeToSystemTime(&ft, &mut utc) == 0
+                || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+            {
+                return fallback();
+            }
+            (
+                u32::from(local.wHour),
+                u32::from(local.wMinute),
+                u32::from(local.wSecond),
+            )
+        }
     }
 }
 

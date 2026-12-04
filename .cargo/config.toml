@@ -3,3 +3,9 @@
 # Note: a RUSTFLAGS environment variable replaces these flags entirely.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Cross-build from macOS with mingw-w64 (`brew install mingw-w64`): the release zip's
+# 22nd.exe. Static so it needs no MinGW DLLs on the target PC.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]
