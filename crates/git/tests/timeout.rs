@@ -30,6 +30,81 @@ fn hung_git_is_killed_after_the_timeout() {
     assert!(!marker.exists(), "the hung git's children were not killed");
 }
 
+/// `n` commits in one `git fast-import` (2 000 `commit --allow-empty` spawns would be slow).
+fn many_commits(repo: &std::path::Path, n: usize) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut stream = String::new();
+    for i in 0..n {
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter t <t@t> {} +0000\ndata 6\nc{:04}\n\n",
+            1_700_000_000 + i,
+            i
+        ));
+    }
+    let mut c = cmd::git(repo, &["fast-import", "--quiet", "--force"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+/// The output cap stops a huge `git log`: the first bytes come back, flagged truncated.
+#[test]
+fn output_cap_truncates_and_kills() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    many_commits(&repo, 2000);
+    let start = Instant::now();
+    let c = cmd::run_capture(
+        &repo,
+        &["log", "--format=%H %s"],
+        Duration::from_secs(30),
+        1024,
+    )
+    .unwrap();
+    assert!(c.truncated);
+    assert_eq!(c.stdout.len(), 1024);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// Windows: a hook (and the `ping` it runs) is gone after `TimedOut`: the job ends the tree.
+#[cfg(windows)]
+#[test]
+fn timeout_kills_hook_tree() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let marker = t.path().join("hook-survived");
+    let hook = repo.join(".git").join("hooks").join("pre-commit");
+    // git runs hooks with its own sh; ping is the Windows one. The marker is written only if
+    // the hook outlives the kill.
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nping.exe -n 4 127.0.0.1 >/dev/null\ntouch '{}'\n",
+            marker.display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let r = cmd::run_with_timeout(
+        &repo,
+        &["commit", "--allow-empty", "-q", "-m", "x"],
+        Duration::from_millis(1500),
+    );
+    assert!(matches!(r, Err(WorkspaceError::TimedOut { .. })), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(6));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!marker.exists(), "the hook tree outlived the timeout");
+}
+
 #[test]
 fn quick_git_is_unaffected_by_the_timeout() {
     let t = tmp();

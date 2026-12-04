@@ -1,7 +1,9 @@
 //! Git command runner (env, redaction). Owned by Track C.
 
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -28,14 +30,39 @@ const POLL: Duration = Duration::from_millis(20);
 const READER_GRACE: Duration = Duration::from_secs(2);
 
 /// How often a reader wakes to see whether it was told to stop.
+#[cfg(unix)]
 const READER_WAKE_MS: i32 = 50;
 
 /// Kept of stderr (the rest is read and dropped, so git never blocks on it).
 const MAX_STDERR: usize = 64 * 1024;
 
+/// What `run_capture` does at one poll. Pure, shared by both platforms.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Step {
+    Wait,
+    Finished,
+    KillTimeout,
+    KillFull,
+}
+
+/// Exit wins over everything (a finished git is never killed); then the output cap; then the
+/// deadline.
+pub(crate) fn next_step(exited: bool, stdout_full: bool, now: Instant, deadline: Instant) -> Step {
+    if exited {
+        Step::Finished
+    } else if stdout_full {
+        Step::KillFull
+    } else if now >= deadline {
+        Step::KillTimeout
+    } else {
+        Step::Wait
+    }
+}
+
 /// Reads a pipe to EOF on its own thread into a shared buffer, keeping at most `keep` bytes.
 /// The thread polls, so [`finish`](Drain::finish) can stop it and join it in bounded time
 /// even while a grandchild holds the pipe open.
+#[cfg(unix)]
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
     done: mpsc::Receiver<()>,
@@ -52,6 +79,7 @@ struct Drained {
     full: bool,
 }
 
+#[cfg(unix)]
 impl Drain {
     /// `stop_when_full`: stop reading once more than `keep` bytes came (the writer then
     /// blocks, and the caller stops it); otherwise the excess is read and dropped.
@@ -161,6 +189,10 @@ pub fn git_env(p: Platform) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// Windows: no console window for the git child.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// The single builder for every git call: no optional locks (agents run git in
 /// the same worktrees), no credential prompts, no pager, stable English output. On Windows
 /// git is the resolved `git.exe` and runs without a console window.
@@ -179,7 +211,6 @@ pub fn git(cwd: &Path, args: &[&str]) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(test)]
@@ -251,12 +282,38 @@ pub struct Capture {
     pub truncated: bool,
 }
 
-/// Run git in its own process group with a bound, reading at most `max_stdout` bytes of
-/// output. On timeout, or once the output passes the cap, the whole group is killed while
-/// git is still unreaped (its pid, the pgid, cannot name another process then); once git has
-/// exited on its own its group is never signalled. A grandchild holding the pipes delays the
-/// result by at most `READER_GRACE`, and the reader threads are always joined.
+/// Run git with a bound, reading at most `max_stdout` bytes of output. On timeout, or once the
+/// output passes the cap, git and everything it started is killed (macOS: git's process group,
+/// while git is unreaped; Windows: its Job Object). A grandchild holding the pipes delays the
+/// result by a bounded time, and reader threads are joined (Windows: a reader still blocked
+/// after the bound is detached and counted, see [`detached_readers`]).
+///
+/// An unresolved git (Windows, no `git.exe` on PATH) is `WorkspaceError::Git` before any spawn.
 pub fn run_capture(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Capture, WorkspaceError> {
+    if let Some(e) = program::git_program().err() {
+        return Err(e);
+    }
+    capture(cwd, args, timeout, max_stdout)
+}
+
+fn timed_out(args: &[&str], timeout: Duration) -> WorkspaceError {
+    WorkspaceError::TimedOut {
+        command: redact(&describe(args)),
+        after_secs: timeout.as_secs_f64().ceil() as u64,
+    }
+}
+
+/// git runs in its own process group, so the whole group is killed while git is still
+/// unreaped (its pid, the pgid, cannot name another process then); once git has exited on its
+/// own its group is never signalled. A grandchild holding the pipes delays the result by at
+/// most `READER_GRACE`, and the reader threads are always joined.
+#[cfg(unix)]
+fn capture(
     cwd: &Path,
     args: &[&str],
     timeout: Duration,
@@ -281,35 +338,217 @@ pub fn run_capture(
     };
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
+        let polled = match child.try_wait() {
+            Ok(s) => s,
             Err(e) => {
                 let _ = kill_unreaped(&mut child);
                 let now = Instant::now();
                 let _ = (stdout.finish(now), stderr.finish(now));
                 return Err(e.into());
             }
+        };
+        match next_step(polled.is_some(), stdout.full(), Instant::now(), deadline) {
+            Step::Finished => break polled.expect("Finished means try_wait gave a status"),
+            Step::KillFull => break kill_unreaped(&mut child)?,
+            Step::KillTimeout => {
+                let _ = kill_unreaped(&mut child);
+                let now = Instant::now();
+                let _ = (stdout.finish(now), stderr.finish(now));
+                return Err(timed_out(args, timeout));
+            }
+            Step::Wait => std::thread::sleep(POLL),
         }
-        if stdout.full() {
-            break kill_unreaped(&mut child)?;
-        }
-        if Instant::now() >= deadline {
-            let _ = kill_unreaped(&mut child);
-            let now = Instant::now();
-            let _ = (stdout.finish(now), stderr.finish(now));
-            return Err(WorkspaceError::TimedOut {
-                command: redact(&describe(args)),
-                after_secs: timeout.as_secs_f64().ceil() as u64,
-            });
-        }
-        std::thread::sleep(POLL);
     };
     // git has exited; a grandchild may still hold the pipes. Wait a bounded time for EOF,
     // then take what was read (all git itself wrote) and stop the readers.
     let until = Instant::now() + READER_GRACE;
     let out = stdout.finish(until);
     let err = stderr.finish(until);
+    Ok(Capture {
+        status,
+        stdout: out.bytes,
+        stderr: err.bytes,
+        truncated: out.full,
+    })
+}
+
+/// How long a killed job may take to report 0 active processes.
+#[cfg(windows)]
+const KILL_CONFIRM: Duration = Duration::from_secs(2);
+
+/// Reader threads still blocked after the post-kill join bound, left behind (one per stuck
+/// call at most, never a growing loop).
+#[cfg(windows)]
+static DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many reader threads were detached because a pipe stayed open past the job kill.
+#[cfg(windows)]
+pub fn detached_readers() -> usize {
+    DETACHED.load(Ordering::Relaxed)
+}
+
+/// A plain blocking reader (no polling: a pipe read cannot be woken from outside). It ends at
+/// EOF, which comes when every holder of the write end is gone; the caller makes that happen
+/// by ending git's job, and detaches the thread if it still has not.
+#[cfg(windows)]
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+    full: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drain {
+    /// `stop_when_full`: stop reading (and close the pipe) once more than `keep` bytes came.
+    fn start(pipe: Option<impl Read + Send + 'static>, keep: usize, stop_when_full: bool) -> Drain {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let full = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let (shared, overflow) = (Arc::clone(&buf), Arc::clone(&full));
+        let thread = std::thread::Builder::new()
+            .name("22nd-git-reader".into())
+            .spawn(move || {
+                if let Some(mut p) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match p.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let mut b = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let room = keep.saturating_sub(b.len());
+                                b.extend_from_slice(&chunk[..n.min(room)]);
+                                if n > room {
+                                    overflow.store(true, Ordering::Release);
+                                    if stop_when_full {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = tx.send(());
+            })
+            .ok();
+        Drain {
+            buf,
+            done,
+            full,
+            thread,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
+    /// The reader ended (or never started) by `until`.
+    fn wait(&self, until: Instant) -> bool {
+        !matches!(
+            self.done
+                .recv_timeout(until.saturating_duration_since(Instant::now())),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    /// What was read so far. A finished reader is joined; one still blocked is detached and
+    /// counted.
+    fn take(mut self) -> Drained {
+        if self.wait(Instant::now()) {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        } else if self.thread.take().is_some() {
+            DETACHED.fetch_add(1, Ordering::Relaxed);
+        }
+        Drained {
+            bytes: std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner())),
+            full: self.full(),
+        }
+    }
+}
+
+/// git runs inside a kill-on-close Job Object, so a timeout or the output cap ends git and
+/// every descendant that is in the job, and dropping the job (any return path) ends whatever
+/// is left. Only processes git started are ever ended, never by pid.
+///
+/// Race: std's `Command` cannot spawn suspended or take a job list, so the job is assigned
+/// right after `spawn`. A descendant git started in that window is outside the job (see
+/// `Job::assign`); git itself starts hooks long after, so in practice the window is empty.
+/// Follow-up: `PROC_THREAD_ATTRIBUTE_JOB_LIST` through `CreateProcessW` (Windows 10 1607+)
+/// closes it, at the cost of leaving std's `Command` (needs `windows-sys` in this crate).
+#[cfg(windows)]
+fn capture(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Capture, WorkspaceError> {
+    use std::os::windows::io::AsHandle as _;
+    use std::os::windows::process::CommandExt as _;
+    use twenty2nd_os::job::{terminate_confirmed, Job};
+
+    // Before spawning, so a failure here starts nothing.
+    let job = Job::new_kill_on_close()?;
+    let mut cmd = git(cwd, args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // `creation_flags` replaces: the flag git() set is repeated here so nothing is lost.
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
+    if let Err(e) = job.assign(child.as_handle()) {
+        // Outside any job: end it through our own handle only, never by pid.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
+    }
+    let stdout = Drain::start(child.stdout.take(), max_stdout, true);
+    let stderr = Drain::start(child.stderr.take(), MAX_STDERR, false);
+    // Ends the job (confirmed within KILL_CONFIRM), then git's own handle as a fallback,
+    // and reaps git.
+    let kill = |child: &mut Child| {
+        let _ = terminate_confirmed(&job, KILL_CONFIRM);
+        let _ = child.kill();
+        child.wait()
+    };
+    // The readers see EOF once the job is gone; a reader still blocked is detached.
+    let reap_readers = |stdout: Drain, stderr: Drain| {
+        let until = Instant::now() + READER_GRACE;
+        let (a, b) = (stdout.wait(until), stderr.wait(until));
+        if !(a && b) {
+            // A descendant holds a pipe: end the job (it is the only thing that can),
+            // then give the readers one more bounded wait.
+            let _ = terminate_confirmed(&job, KILL_CONFIRM);
+            let until = Instant::now() + READER_GRACE;
+            stdout.wait(until);
+            stderr.wait(until);
+        }
+        (stdout.take(), stderr.take())
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        let polled = match child.try_wait() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = kill(&mut child);
+                let _ = reap_readers(stdout, stderr);
+                return Err(e.into());
+            }
+        };
+        match next_step(polled.is_some(), stdout.full(), Instant::now(), deadline) {
+            Step::Finished => break polled.expect("Finished means try_wait gave a status"),
+            Step::KillFull => break kill(&mut child)?,
+            Step::KillTimeout => {
+                let _ = kill(&mut child);
+                let _ = reap_readers(stdout, stderr);
+                return Err(timed_out(args, timeout));
+            }
+            Step::Wait => std::thread::sleep(POLL),
+        }
+    };
+    let (out, err) = reap_readers(stdout, stderr);
     Ok(Capture {
         status,
         stdout: out.bytes,
@@ -344,8 +583,27 @@ pub fn redact(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn next_step_table() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        // exited wins over everything
+        assert_eq!(next_step(true, true, later, now), Step::Finished);
+        assert_eq!(next_step(true, false, later, now), Step::Finished);
+        // full before the deadline kills for the cap; full past it too (cap is reported)
+        assert_eq!(next_step(false, true, now, later), Step::KillFull);
+        assert_eq!(next_step(false, true, later, now), Step::KillFull);
+        // past or at the deadline: timeout
+        assert_eq!(next_step(false, false, later, now), Step::KillTimeout);
+        assert_eq!(next_step(false, false, now, now), Step::KillTimeout);
+        // otherwise wait
+        assert_eq!(next_step(false, false, now, later), Step::Wait);
+    }
 
     #[test]
     fn windows_env_has_gcm_never() {
@@ -391,6 +649,7 @@ mod tests {
 
     /// Final review S17: a reader whose pipe stays open (a daemonised helper holds it) is
     /// stopped and joined once the grace ends, instead of being left blocked forever.
+    #[cfg(unix)]
     #[test]
     fn a_held_pipe_does_not_leak_its_reader() {
         let (held, read) = UnixStream::pair().unwrap();
@@ -405,5 +664,26 @@ mod tests {
             start.elapsed()
         );
         drop(held);
+    }
+
+    /// Windows: a reader whose pipe never closes is detached and counted, not joined forever.
+    #[cfg(windows)]
+    #[test]
+    fn a_stuck_reader_is_detached_and_counted() {
+        struct Stuck(mpsc::Receiver<()>);
+        impl Read for Stuck {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv(); // blocks until the sender is dropped
+                Ok(0)
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let before = detached_readers();
+        let drain = Drain::start(Some(Stuck(rx)), usize::MAX, false);
+        assert!(!drain.wait(Instant::now() + Duration::from_millis(50)));
+        let got = drain.take();
+        assert!(got.bytes.is_empty());
+        assert_eq!(detached_readers(), before + 1);
+        drop(tx);
     }
 }

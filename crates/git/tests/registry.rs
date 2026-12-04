@@ -192,6 +192,7 @@ fn corrupt_registry_is_backed_up() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_registry_is_not_overwritten() {
     use std::os::unix::fs::PermissionsExt;
