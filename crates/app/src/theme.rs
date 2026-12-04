@@ -22,14 +22,38 @@ pub const MONO_BOLD: &str = "plex-mono-bold";
 /// macOS fonts read at startup for symbols Plex lacks: Menlo has the dingbat spinners
 /// (✢ ✶ ✻ ✽ ✗), Apple Symbols has ⎿, braille spinners and ⧉. Large CJK collections are left
 /// to eframe's on-demand system font lookup, which memory-maps them instead of copying.
+/// Text itself (Latin, Vietnamese included) never needs them: the bundled Plex faces cover it on
+/// every platform.
+#[cfg(not(windows))]
 const MENLO: &str = "/System/Library/Fonts/Menlo.ttc";
+#[cfg(not(windows))]
 const APPLE_SYMBOLS: &str = "/System/Library/Fonts/Apple Symbols.ttf";
+/// Windows' counterpart for the TUI symbols (dingbats, ⎿, braille, ⧉), under `%SystemRoot%`.
+#[cfg(windows)]
+const SEGOE_UI_SYMBOL: &str = "Fonts\\seguisym.ttf";
 
 /// Named fonts appended, in order, to one family's fallback chain.
 type Fallbacks = Vec<(String, FontData)>;
 
 /// Fallback fonts read from disk for the regular and bold chains.
 /// A file that cannot be read is skipped.
+#[cfg(windows)]
+fn system_fallbacks() -> (Fallbacks, Fallbacks) {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let path = std::path::Path::new(&root).join(SEGOE_UI_SYMBOL);
+    let Ok(bytes) = std::fs::read(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let data = FontData::from_blob(Arc::new(bytes), 0);
+    (
+        vec![("segoe-ui-symbol".to_owned(), data.clone())],
+        vec![("segoe-ui-symbol".to_owned(), data)],
+    )
+}
+
+/// Fallback fonts read from disk for the regular and bold chains.
+/// A file that cannot be read is skipped.
+#[cfg(not(windows))]
 fn system_fallbacks() -> (Fallbacks, Fallbacks) {
     let read = |path: &str| -> Option<Arc<Vec<u8>>> { std::fs::read(path).ok().map(Arc::new) };
     let (mut regular, mut bold) = (Vec::new(), Vec::new());
@@ -50,6 +74,12 @@ fn system_fallbacks() -> (Fallbacks, Fallbacks) {
 /// each followed by Menlo and Apple Symbols (when present) and then egui's default monospace
 /// fonts for glyphs Plex lacks.
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions(system_fallbacks()));
+}
+
+/// The app's fonts: the bundled Plex faces first, then `fallbacks` (read from the system), then
+/// egui's defaults, with the design system's families on top.
+fn font_definitions((regular, bold_fallbacks): (Fallbacks, Fallbacks)) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "plex-mono".to_owned(),
@@ -68,7 +98,6 @@ pub fn install_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    let (regular, bold_fallbacks) = system_fallbacks();
     let mut mono = vec!["plex-mono".to_owned()];
     let mut bold = vec![MONO_BOLD.to_owned()];
     for (chain, extra) in [(&mut mono, regular), (&mut bold, bold_fallbacks)] {
@@ -82,7 +111,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(MONO_BOLD.into()), bold);
-    ctx.set_fonts(twenty2nd_ui::fonts::with_ui_fonts(fonts));
+    twenty2nd_ui::fonts::with_ui_fonts(fonts)
 }
 
 /// The design system's square, shadowless dark style (both themes).
@@ -159,6 +188,36 @@ mod tests {
             missing(&ctx, FontFamily::Name(MONO_BOLD.into())),
             vec!['中']
         );
+    }
+
+    /// Vietnamese (and the rest of the text) comes from the fonts bundled in the binary, in every
+    /// family the app draws text with: no system fallback (Menlo on Mac, nothing comparable on
+    /// Windows) is needed, so it renders the same on both platforms.
+    #[test]
+    fn vietnamese_renders_from_bundled_fonts_alone() {
+        const VIETNAMESE: &str =
+            "Tiếng Việt: ĂăÂâĐđÊêÔôƠơƯư ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ \
+                                  ẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ";
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions((Vec::new(), Vec::new())));
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        // Every text style is one of these (`twenty2nd_ui::style`); Proportional is unused.
+        let families = [
+            FontFamily::Monospace,
+            FontFamily::Name(MONO_BOLD.into()),
+            FontFamily::Name(twenty2nd_ui::fonts::SEMIBOLD.into()),
+            FontFamily::Name(twenty2nd_ui::fonts::DOTO.into()),
+        ];
+        for family in families {
+            let font = egui::FontId::new(14.0, family.clone());
+            let missing: String = VIETNAMESE
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c)))
+                .collect();
+            assert!(missing.is_empty(), "{family:?} lacks {missing}");
+        }
     }
 
     /// eframe's default `system_fonts` feature finds the rest on demand (CJK via a memory-mapped

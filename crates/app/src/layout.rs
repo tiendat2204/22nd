@@ -356,25 +356,29 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("\"version\": 2"));
-        // A backup that cannot be made: the newer file is left alone.
-        let ro = dir.path().join("ro");
-        std::fs::create_dir(&ro).unwrap();
-        let path = ro.join("layout.json");
-        std::fs::write(&path, newer).unwrap();
-        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
-        std::fs::set_permissions(&ro, perms.clone()).unwrap();
-        let l = load(&path);
-        assert!(save(&path, &l).is_err());
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
-        std::fs::set_permissions(&ro, perms).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), newer);
-        assert!(l.keep_newer_file);
-        // Even where it could write, a layout marked so refuses.
-        let path = dir.path().join("other.json");
-        std::fs::write(&path, newer).unwrap();
-        assert!(save(&path, &l).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        // A read-only directory is a Unix permission (Windows has no mode bits).
+        #[cfg(unix)]
+        {
+            // A backup that cannot be made: the newer file is left alone.
+            let ro = dir.path().join("ro");
+            std::fs::create_dir(&ro).unwrap();
+            let path = ro.join("layout.json");
+            std::fs::write(&path, newer).unwrap();
+            let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+            std::fs::set_permissions(&ro, perms.clone()).unwrap();
+            let l = load(&path);
+            assert!(save(&path, &l).is_err());
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+            std::fs::set_permissions(&ro, perms).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), newer);
+            assert!(l.keep_newer_file);
+            // Even where it could write, a layout marked so refuses.
+            let path = dir.path().join("other.json");
+            std::fs::write(&path, newer).unwrap();
+            assert!(save(&path, &l).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), newer);
+        }
     }
 
     /// Two worktrees that share a pane id and a session (a hand-edited file): after loading

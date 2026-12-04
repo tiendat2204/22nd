@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI apps: no console window behind the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod accounts_panel;
 mod accounts_screen;
 mod accounts_view;
@@ -6,9 +9,12 @@ mod bundle_paths;
 mod chrome;
 mod controls;
 mod daemon_gate;
+#[cfg(unix)]
 mod daemon_link;
 mod dialogs;
 mod diff_view;
+#[cfg(windows)]
+mod dll_search;
 mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
@@ -44,17 +50,22 @@ use workspace_view::WorkspaceView;
 
 /// Before the daemon could be used: the error band. Then: the workspace.
 enum Stage {
+    /// Only with a daemon (Unix): Windows runs in-process until W2.
+    #[cfg(unix)]
     Gate(daemon_gate::DaemonGate),
     Running(Box<WorkspaceView>),
 }
 
 struct App {
     stage: Stage,
+    /// For the workspace the daemon gate starts.
+    #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
 }
 
 impl App {
+    #[cfg(unix)]
     fn start(&mut self, ctx: &egui::Context, wiring: wiring::Wiring) {
         self.quit = daemon_gate::QuitGuard::new(wiring.in_process);
         self.stage = Stage::Running(Box::new(start_view(ctx, wiring, &self.paths)));
@@ -102,6 +113,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
         match &mut self.stage {
+            #[cfg(unix)]
             Stage::Gate(gate) => {
                 if let Some(wiring) = gate.ui(ui) {
                     self.start(&ctx, wiring);
@@ -125,6 +137,12 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Before anything can load a DLL by bare name (portable-pty's `conpty.dll` on the first
+    // terminal): only System32 and the app's own directory are searched.
+    #[cfg(windows)]
+    if let Err(e) = dll_search::restrict_dll_search() {
+        eprintln!("22nd: cannot restrict the DLL search path: {e}");
+    }
     let args = wiring::parse_args(std::env::args().skip(1));
     let paths = match Paths::from_env() {
         Ok(p) => p,
@@ -138,6 +156,10 @@ fn main() -> eframe::Result {
     }
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, reason = "menu is macOS only")
+    )]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
@@ -149,6 +171,7 @@ fn main() -> eframe::Result {
             .with_icon(app_icon()),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
     if !startup.keeps_default_menu() {
         // Terminals may live in this process: the menu's Quit would exit without asking.
         options.event_loop_builder = Some(Box::new(|builder| {
@@ -168,12 +191,18 @@ fn main() -> eframe::Result {
                     let view = start_view(&cc.egui_ctx, wiring, &paths);
                     (Stage::Running(Box::new(view)), quit)
                 }
+                #[cfg(unix)]
                 wiring::Startup::Failed { ws, failure } => (
                     Stage::Gate(daemon_gate::DaemonGate::new(paths.clone(), ws, failure)),
                     daemon_gate::QuitGuard::default(),
                 ),
             };
-            let app = App { stage, paths, quit };
+            let app = App {
+                stage,
+                #[cfg(unix)]
+                paths,
+                quit,
+            };
             Ok(Box::new(app))
         }),
     )

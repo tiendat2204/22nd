@@ -180,7 +180,7 @@ pub fn show(ui: &mut Ui, rect: Rect, model: &ScreenModel) -> Vec<ScreenEvent> {
 /// Back plate after the traffic lights, window drag over the rest.
 fn top_bar(ui: &mut Ui, bar: Rect, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
     crate::chrome::drag_area(ui, bar, ui.scope_id().with("22nd-accounts-drag"));
-    let x = bar.min.x + crate::chrome::TRAFFIC_LIGHTS_WIDTH + 18.0;
+    let x = bar.min.x + crate::chrome::traffic_lights_width(twenty2nd_os::Platform::CURRENT) + 18.0;
     let back = Rect::from_min_max(pos2(x, bar.min.y), pos2(x + 160.0, bar.max.y));
     let clicked = controls::in_rect(ui, back, false, |ui| {
         controls::plate(Action::BackFromScreen, None)
