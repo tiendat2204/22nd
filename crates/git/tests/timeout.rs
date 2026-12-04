@@ -4,8 +4,15 @@ use std::time::{Duration, Instant};
 use twenty2nd_client::workspace::WorkspaceError;
 use twenty2nd_git::cmd;
 
+#[cfg(windows)]
+/// A path as `sh` (Git for Windows' MSYS shell, or a Unix one) takes it inside single quotes.
+fn sh_path(p: &std::path::Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\\', "/"))
+}
+
 /// Final review: a git that hangs (a credential helper, a hook, a locked NFS mount) must not
 /// stall the app: it is killed after the timeout and the call fails with `TimedOut`.
+#[cfg(unix)]
 #[test]
 fn hung_git_is_killed_after_the_timeout() {
     let t = tmp();
@@ -74,35 +81,59 @@ fn output_cap_truncates_and_kills() {
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
-/// Windows: a hook (and the `ping` it runs) is gone after `TimedOut`: the job ends the tree.
+/// Windows: a hung git (an `sh` alias running `ping`) is gone after `TimedOut`: the job ends
+/// the tree. `started` proves the tree was running when the timeout hit.
 #[cfg(windows)]
 #[test]
-fn timeout_kills_hook_tree() {
+fn hung_git_tree_is_killed_after_the_timeout() {
     let t = tmp();
     let repo = t.path().join("repo");
     init_repo(&repo);
-    let marker = t.path().join("hook-survived");
-    let hook = repo.join(".git").join("hooks").join("pre-commit");
-    // git runs hooks with its own sh; ping is the Windows one. The marker is written only if
-    // the hook outlives the kill.
-    std::fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\nping.exe -n 4 127.0.0.1 >/dev/null\ntouch '{}'\n",
-            marker.display().to_string().replace('\\', "/")
-        ),
+    let (started, survived) = (t.path().join("started"), t.path().join("survived"));
+    let alias = format!(
+        "alias.hang=!touch {}; ping.exe -n 6 127.0.0.1 >/dev/null; touch {}",
+        sh_path(&started),
+        sh_path(&survived)
+    );
+    let r = cmd::run_with_timeout(&repo, &["-c", &alias, "hang"], Duration::from_secs(3));
+    assert!(matches!(r, Err(WorkspaceError::TimedOut { .. })), "{r:?}");
+    assert!(
+        started.exists(),
+        "the alias never started: nothing was tested"
+    );
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(!survived.exists(), "the alias tree outlived the timeout");
+}
+
+/// Windows: after git exits, a grandchild holding the pipes delays the call by the reader
+/// grace plus the job kill (documented), the output git wrote is returned, and the job
+/// ends the grandchild.
+#[cfg(windows)]
+#[test]
+fn finished_git_returns_after_the_grace_and_the_job_ends_a_held_pipe_grandchild() {
+    let t = tmp();
+    let repo = t.path().join("repo");
+    init_repo(&repo);
+    let marker = t.path().join("grandchild-done");
+    let alias = format!(
+        "alias.bg=!(ping.exe -n 6 127.0.0.1 >/dev/null; touch {}) & echo hi",
+        sh_path(&marker)
+    );
+    let start = Instant::now();
+    let c = cmd::run_capture(
+        &repo,
+        &["-c", &alias, "bg"],
+        Duration::from_secs(30),
+        usize::MAX,
     )
     .unwrap();
-    let start = Instant::now();
-    let r = cmd::run_with_timeout(
-        &repo,
-        &["commit", "--allow-empty", "-q", "-m", "x"],
-        Duration::from_millis(1500),
-    );
-    assert!(matches!(r, Err(WorkspaceError::TimedOut { .. })), "{r:?}");
-    assert!(start.elapsed() < Duration::from_secs(6));
-    std::thread::sleep(Duration::from_secs(5));
-    assert!(!marker.exists(), "the hook tree outlived the timeout");
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(1500), "no grace: {took:?}");
+    assert!(took < Duration::from_secs(6), "unbounded: {took:?}");
+    assert_eq!(String::from_utf8_lossy(&c.stdout).trim(), "hi");
+    assert!(c.unconfirmed.is_some(), "held pipes should be reported");
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(!marker.exists(), "the job did not end the grandchild");
 }
 
 #[test]
@@ -141,6 +172,7 @@ fn timeouts_depend_on_the_command() {
 /// Fix round 2: after git exits and is reaped its pgid may be reused, so the group is never
 /// signalled then. A grandchild left holding the output pipe only delays the call by a bounded
 /// grace period; the output git wrote is still returned.
+#[cfg(unix)]
 #[test]
 fn finished_git_never_signals_its_group_and_returns_despite_held_pipes() {
     let t = tmp();
