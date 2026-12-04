@@ -84,7 +84,7 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
 }
 
 pub(super) fn check(out: &egui::FullOutput, ppp: f32) {
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);
 }
@@ -261,7 +261,8 @@ fn no_default_egui_look() {
     let mut h = main_state();
     crate::theme::install_fonts(&h.ctx);
     crate::theme::install_style(&h.ctx);
-    let pos = egui::pos2(60.0, 36.0 + 78.0 + 24.0 + 28.0 + 24.0 + 12.0);
+    // Second worktree row: head 78, captions 24, repo row 36, first worktree row 30.
+    let pos = egui::pos2(60.0, 36.0 + 78.0 + 24.0 + 36.0 + 30.0 + 15.0);
     h.frame(vec![Event::PointerMoved(pos)]);
     for pressed in [true, false] {
         h.frame(vec![Event::PointerButton {

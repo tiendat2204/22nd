@@ -401,6 +401,7 @@ impl AccountsPanel {
         self.view.has_dialog()
     }
 
+    #[allow(dead_code, reason = "the ⚙ popover (Task 9) reserves it")]
     pub fn height(&self) -> f32 {
         self.height
     }
@@ -829,6 +830,22 @@ impl AccountsPanel {
             .collect()
     }
 
+    /// The active account label per installed provider, for the sidebar footer: `system` for
+    /// the system login, otherwise the account's label.
+    pub fn footer_accounts(&self) -> Vec<(Tool, String)> {
+        Tool::ALL
+            .into_iter()
+            .filter(|t| self.is_installed(*t))
+            .filter_map(|tool| {
+                let name = match self.selection_of(tool)? {
+                    Selection::System => "system".to_owned(),
+                    Selection::Account(id) => self.label_of(tool, &id),
+                };
+                Some((tool, name))
+            })
+            .collect()
+    }
+
     /// The tool is set up here: config dir or accounts, or its binary is on the login `PATH`.
     fn is_installed(&self, tool: Tool) -> bool {
         self.installed.contains(&tool) || self.tool_exe(tool).is_some()
@@ -975,7 +992,9 @@ impl AccountsPanel {
         }
     }
 
-    /// Draw the picker into `rect` (the bottom of the sidebar) and run what was asked.
+    /// Draw the picker into `rect` and run what was asked. No longer drawn in the sidebar; the
+    /// ⚙ popover (Task 9) draws it.
+    #[allow(dead_code, reason = "drawn in the ⚙ popover from Task 9")]
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, max_height: f32) {
         if !self.available() {
             self.height = 0.0;
