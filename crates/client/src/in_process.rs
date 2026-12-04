@@ -50,7 +50,7 @@ impl Entry {
     }
 }
 
-/// How long a killed session gets between SIGHUP and SIGKILL (as in the daemon). Unused on
+/// How long a killed session gets between SIGHUP and SIGKILL (as in the daemon). Ignored on
 /// Windows, where the session's Job Object ends every process at once.
 const KILL_GRACE: Duration = Duration::from_secs(1);
 

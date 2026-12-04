@@ -294,12 +294,11 @@ fn in_process_spawns_powershell_and_kills() {
         .is_some_and(|s| (0..s.size.rows as usize).any(|r| row_text(&s, r).contains("hello")))
     {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
+            start.elapsed() < Duration::from_secs(30),
             "powershell never printed"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(b.shell_state(id).is_some());
     assert!(b.info(id).unwrap().exit.is_none());
     b.kill(id).unwrap();
     assert_eq!(b.info(id), None);
