@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use std::time::{Duration, Instant};
 
 use twenty2nd_term::{palette, CommandSpec, Rgb, Screen, Session, Size};

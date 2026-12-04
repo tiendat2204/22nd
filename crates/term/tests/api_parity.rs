@@ -1,0 +1,39 @@
+//! Every method the app and daemon call on `Session` exists, with one signature, on every
+//! platform. Compile-only: the bindings are never called.
+// TEMP(W1 T3): Unix only until T5 adds the Windows session and removes this line.
+#![cfg(unix)]
+#![allow(clippy::type_complexity)]
+
+use std::time::Duration;
+
+use twenty2nd_term::{
+    CommandSpec, Exit, Match, Screen, SearchOpts, Session, ShellState, Size, TermEvent,
+};
+
+#[test]
+fn session_api_has_the_same_shape_on_every_platform() {
+    let _: fn(CommandSpec, Size) -> anyhow::Result<Session> = Session::spawn;
+    let _: fn(&Session, &[u8]) -> anyhow::Result<()> = Session::write;
+    let _: fn(&Session, Size) -> anyhow::Result<()> = Session::resize;
+    let _: fn(&Session) -> Screen = Session::screen;
+    let _: fn(&Session, i32) = Session::scroll;
+    let _: fn(&Session, &str, SearchOpts) -> Vec<Match> = Session::search;
+    let _: for<'a> fn(
+        &Session,
+        &str,
+        SearchOpts,
+        &'a dyn Fn() -> bool,
+    ) -> Option<(Vec<Match>, u64)> = Session::search_until;
+    let _: fn(&Session) -> u64 = Session::scrolled_rows;
+    let _: fn(&Session) -> usize = Session::history_size;
+    let _: fn(&Session, i32) = Session::scroll_to;
+    let _: fn(&Session) -> Option<Exit> = Session::exited;
+    let _: fn(&Session) -> Option<i32> = Session::pid;
+    let _: fn(&Session) -> Option<i32> = Session::foreground_pgid;
+    let _: fn(&Session) -> Option<String> = Session::title;
+    let _: fn(&Session) -> ShellState = Session::shell_state;
+    let _: fn(&Session, Box<dyn Fn(TermEvent) + Send + Sync>) = Session::set_event_hook;
+    let _: fn(&Session, Box<dyn Fn() + Send + Sync>) = Session::set_wakeup;
+    let _: fn(&Session, Duration) -> bool = twenty2nd_term::kill::terminate_session;
+    let _: fn() -> CommandSpec = CommandSpec::default_shell;
+}
