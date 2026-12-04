@@ -1,4 +1,6 @@
 //! `DaemonClient` against the real `22nd-daemon` binary.
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};

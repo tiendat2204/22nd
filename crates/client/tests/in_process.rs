@@ -1,18 +1,28 @@
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use twenty2nd_client::ConnectionState;
 use twenty2nd_client::{
-    Backend, BranchSource, ConnectionState, InProcessBackend, MemoryWorkspace, Repo, RepoKind,
-    Workspace, WorkspaceError, Worktree,
+    Backend, BranchSource, InProcessBackend, MemoryWorkspace, Repo, RepoKind, Workspace,
+    WorkspaceError, Worktree,
 };
-use twenty2nd_proto::{AgentStatus, SpawnSpec};
-use twenty2nd_term::{CommandSpec, Exit, Screen, Size};
+#[cfg(unix)]
+use twenty2nd_proto::AgentStatus;
+use twenty2nd_proto::SpawnSpec;
+use twenty2nd_term::{CommandSpec, Screen, Size};
+#[cfg(unix)]
+use twenty2nd_term::{Exit, ShellState};
 
+#[cfg(unix)]
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SIZE: Size = Size { cols: 80, rows: 24 };
 
+#[cfg(unix)]
 fn sh(script: &str, tag: &str) -> SpawnSpec {
     SpawnSpec {
         command: CommandSpec {
@@ -34,6 +44,7 @@ fn row_text(scr: &Screen, row: usize) -> String {
         .collect()
 }
 
+#[cfg(unix)]
 fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
     let start = Instant::now();
     while !pred() {
@@ -42,6 +53,20 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
     }
 }
 
+/// The in-process backend reports the shell integration state of a session; a plain `/bin/sh`
+/// sends no OSC 133/7 marks, so it is the default state. An unknown session has none.
+#[cfg(unix)]
+#[test]
+fn in_process_reports_shell_state() {
+    let b = InProcessBackend::new();
+    let id = b.spawn(sh("sleep 30", "/w"), SIZE).unwrap();
+    assert_eq!(b.shell_state(id), Some(ShellState::default()));
+    assert_eq!(b.shell_state(id + 1), None);
+    b.kill(id).unwrap();
+    assert_eq!(b.shell_state(id), None, "a killed session is forgotten");
+}
+
+#[cfg(unix)]
 #[test]
 fn in_process_spawn_echo() {
     let b = InProcessBackend::new();
@@ -56,6 +81,7 @@ fn in_process_spawn_echo() {
     b.detach(id);
 }
 
+#[cfg(unix)]
 #[test]
 fn in_process_info_reports_exit_and_tag() {
     let b = InProcessBackend::new();
@@ -69,6 +95,7 @@ fn in_process_info_reports_exit_and_tag() {
     assert_eq!(b.sessions().unwrap(), vec![info]);
 }
 
+#[cfg(unix)]
 #[test]
 fn in_process_kill_removes() {
     let b = InProcessBackend::new();
@@ -83,6 +110,7 @@ fn in_process_kill_removes() {
     assert!(b.write(a, b"x").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn in_process_wakeup_fires() {
     let b = InProcessBackend::new();
@@ -181,10 +209,12 @@ fn memory_workspace_demo_shape() {
 }
 
 /// Reports a running Claude for 300 ms after creation, then waiting, with no output involved.
+#[cfg(unix)]
 struct TimedProbe {
     start: Instant,
 }
 
+#[cfg(unix)]
 impl twenty2nd_agent::StatusProbe for TimedProbe {
     fn on_output(&mut self, _now: Instant) {}
     fn on_input(&mut self, _now: Instant) {}
@@ -203,6 +233,7 @@ impl twenty2nd_agent::StatusProbe for TimedProbe {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn status_change_without_output_wakes() {
     let b = InProcessBackend::with_probe(Arc::new(|| {
@@ -229,4 +260,49 @@ fn status_change_without_output_wakes() {
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(count.load(Ordering::SeqCst), settled);
     b.kill(id).unwrap();
+}
+
+/// Windows: a PowerShell session spawns through ConPTY, prints, and `kill` ends it through its
+/// Job Object (run on a Windows host: V1/Z2).
+#[cfg(windows)]
+#[test]
+fn in_process_spawns_powershell_and_kills() {
+    let b = InProcessBackend::new();
+    let id = b
+        .spawn(
+            SpawnSpec {
+                command: CommandSpec {
+                    program: "powershell.exe".into(),
+                    args: vec![
+                        "-NoLogo".into(),
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "Write-Output hello; Start-Sleep -Seconds 30".into(),
+                    ],
+                    cwd: None,
+                    env: Vec::new(),
+                    env_remove: Vec::new(),
+                },
+                tag: "C:\\w".into(),
+            },
+            SIZE,
+        )
+        .unwrap();
+    let start = Instant::now();
+    while !b
+        .screen(id)
+        .is_some_and(|s| (0..s.size.rows as usize).any(|r| row_text(&s, r).contains("hello")))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "powershell never printed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(b.shell_state(id).is_some());
+    assert!(b.info(id).unwrap().exit.is_none());
+    b.kill(id).unwrap();
+    assert_eq!(b.info(id), None);
+    assert!(b.sessions().unwrap().is_empty());
+    assert!(b.kill(id).is_err(), "a killed session is forgotten");
 }

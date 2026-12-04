@@ -46,7 +46,8 @@ pub trait Backend: Send + Sync {
     fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()>;
     /// Kill the session's process tree and forget the session. `Ok` ⇒ the process tree is
     /// gone: the leader and every process group of the session were confirmed exited (after
-    /// SIGKILL if they ignored SIGHUP), so nothing of it still runs in its directory. `Err`
+    /// SIGKILL if they ignored SIGHUP; on Windows, the session's Job Object reports no process
+    /// left), so nothing of it still runs in its directory. `Err`
     /// when that could not be confirmed (or the kill was refused): it may still be running.
     /// Blocks until then (a few seconds at most); never call it on the UI thread.
     fn kill(&self, id: SessionId) -> anyhow::Result<()>;
@@ -79,6 +80,10 @@ pub trait Backend: Send + Sync {
     /// The session's foreground program (basename only), pid and start time, from the process
     /// table. May block on the daemon: call it off the UI thread. `None` when unknown.
     fn detail(&self, _id: SessionId) -> Option<SessionDetail> {
+        None
+    }
+    /// Shell integration state (cwd, prompt phase, last exit) when the shell reports it.
+    fn shell_state(&self, _id: SessionId) -> Option<twenty2nd_term::ShellState> {
         None
     }
     fn connection(&self) -> ConnectionState;

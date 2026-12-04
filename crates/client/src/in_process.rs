@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
 use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::{Screen, SearchOpts, Session, Size};
+use twenty2nd_term::{Screen, SearchOpts, Session, ShellState, Size};
 
 use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 
@@ -50,7 +50,8 @@ impl Entry {
     }
 }
 
-/// How long a killed session gets between SIGHUP and SIGKILL (as in the daemon).
+/// How long a killed session gets between SIGHUP and SIGKILL (as in the daemon). Unused on
+/// Windows, where the session's Job Object ends every process at once.
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// How often the ticker polls agent status (a status can change without output, e.g.
@@ -78,11 +79,29 @@ fn fire(wakeup: &Mutex<Option<Wakeup>>) {
     }
 }
 
-/// Polls every live session's status each `TICK` and wakes the UI when one changed. Also keeps
-/// following the process group of every exited session whose leader's group still had members
-/// (as the daemon's tick does), so `kill` never signals that pgid once it could be reused (see
-/// `Session::leader_group_owned`). Runs only while the backend exists and has live sessions or
-/// such groups (`spawn` restarts it).
+/// The `kill` error when the session's processes could not be confirmed gone.
+fn kill_unconfirmed(id: SessionId) -> anyhow::Error {
+    anyhow!("session {id}: its processes were still running after the kill")
+}
+
+/// Whether an exited session must still be followed each tick. Unix: its leader's process
+/// group still had members (as the daemon's tick does), so `kill` never signals that pgid once
+/// it could be reused (see `Session::leader_group_owned`). Windows: never; the session's Job
+/// Object holds its processes, there is no pgid to follow.
+#[cfg(unix)]
+fn still_followed(e: &Entry) -> bool {
+    e.session.leader_group_owned()
+}
+
+#[cfg(windows)]
+fn still_followed(_e: &Entry) -> bool {
+    false
+}
+
+/// Polls every live session's status each `TICK` and wakes the UI when one changed. On Unix it
+/// also keeps following an exited session's process group while it has members (see
+/// [`still_followed`]). Runs only while the backend exists and has live sessions or such groups
+/// (`spawn` restarts it).
 fn tick_loop(shared: Weak<Shared>) {
     loop {
         std::thread::sleep(TICK);
@@ -100,7 +119,7 @@ fn tick_loop(shared: Weak<Shared>) {
                         return true;
                     }
                     // Once seen empty, the group is never owned again: no need to keep ticking.
-                    following |= e.session.leader_group_owned();
+                    following |= still_followed(e);
                     false
                 })
                 .cloned()
@@ -247,16 +266,16 @@ impl Backend for InProcessBackend {
         Ok(())
     }
 
-    /// Same semantics as the daemon's kill: SIGHUP the session's process groups, wait
-    /// [`KILL_GRACE`], SIGKILL what is left, and return `Ok` only once the leader and every
-    /// group are confirmed gone. Blocks for up to about 3 s. The session stays listed (and a
+    /// Same semantics as the daemon's kill, through `twenty2nd_term::kill::terminate_session`:
+    /// on Unix SIGHUP the session's process groups, wait [`KILL_GRACE`], SIGKILL what is left;
+    /// on Windows terminate the session's Job Object. `Ok` only once every process of the
+    /// session is confirmed gone. Blocks for up to about 3 s. The session stays listed (and a
     /// concurrent kill waits the same way) until then; one that cannot be confirmed gone stays
     /// listed and the kill is `Err`.
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
         let e = self.entry(id)?;
-        let gone = twenty2nd_term::kill::terminate(&e.session, KILL_GRACE);
-        if !gone {
-            anyhow::bail!("session {id}: its processes were still running after SIGKILL");
+        if !twenty2nd_term::kill::terminate_session(&e.session, KILL_GRACE) {
+            return Err(kill_unconfirmed(id));
         }
         let removed = self.inner().sessions.remove(&id);
         // Dropping the last reference reaps the child.
@@ -321,6 +340,10 @@ impl Backend for InProcessBackend {
         twenty2nd_agent::proc_start::foreground_detail(e.session.foreground_pgid()?)
     }
 
+    fn shell_state(&self, id: SessionId) -> Option<ShellState> {
+        Some(self.get(id)?.session.shell_state())
+    }
+
     fn connection(&self) -> ConnectionState {
         ConnectionState::Connected
     }
@@ -331,6 +354,22 @@ impl Backend for InProcessBackend {
 }
 
 #[cfg(test)]
+mod neutral_tests {
+    use super::*;
+
+    /// The kill error names no Unix signal: on Windows the kill is the session's Job Object.
+    #[test]
+    fn kill_message_is_platform_neutral() {
+        let msg = kill_unconfirmed(7).to_string();
+        assert_eq!(
+            msg,
+            "session 7: its processes were still running after the kill"
+        );
+        assert!(!msg.contains("SIG"));
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use twenty2nd_term::CommandSpec;

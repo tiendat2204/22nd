@@ -2,6 +2,7 @@
 //! the daemon) and the `Workspace` of repos and worktrees (in-memory fake or git).
 
 pub mod backend;
+#[cfg(unix)]
 pub mod daemon;
 pub mod in_process;
 pub mod workspace;

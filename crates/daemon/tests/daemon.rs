@@ -1,4 +1,6 @@
 //! End-to-end tests of the `22nd-daemon` binary over its Unix socket (raw frames).
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
