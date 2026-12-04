@@ -236,7 +236,7 @@ fn narrow_window_layout() {
                 let r = t.visual_bounding_rect();
                 if r.max.y <= frame.title_cell.max.y && r.max.x <= frame.title_cell.max.x {
                     assert!(
-                        r.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH,
+                        r.min.x >= chrome::traffic_lights_width(twenty2nd_os::Platform::CURRENT),
                         "{:?} under the traffic lights",
                         t.galley.text()
                     );

@@ -3,6 +3,7 @@
 //! the main column and the status line across the bottom.
 
 use eframe::egui::{self, pos2, Align2, Painter, Rect, Sense};
+use twenty2nd_os::Platform;
 use twenty2nd_ui::fonts::{self, tracked};
 use twenty2nd_ui::paint::{hline, plus_mark, vline};
 use twenty2nd_ui::tokens::{
@@ -12,8 +13,17 @@ use twenty2nd_ui::tokens::{
 
 use crate::theme::{BG, FAINT, FG, HAIRLINE};
 
-/// Room the native traffic lights take at the left of the title row.
+/// Room the native traffic lights take at the left of the title row (macOS).
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 62.0;
+
+/// Room left free for the native window controls at the left of the title row: the traffic
+/// lights on Mac; nothing on Windows (its caption buttons sit in the native title bar).
+pub fn traffic_lights_width(p: Platform) -> f32 {
+    match p {
+        Platform::Mac => TRAFFIC_LIGHTS_WIDTH,
+        Platform::Windows => 0.0,
+    }
+}
 /// Gap between the traffic lights and the Doto `22nd` (context-a `.title .doto` margin).
 const TITLE_GAP: f32 = 8.0;
 
@@ -47,7 +57,7 @@ pub fn frame_layout(window: Rect) -> FrameLayout {
 
 /// Left edge of the Doto `22nd` in the title cell.
 pub fn title_x(rect: Rect) -> f32 {
-    rect.min.x + TRAFFIC_LIGHTS_WIDTH + LAYOUT_SIDE_PAD + TITLE_GAP
+    rect.min.x + traffic_lights_width(Platform::CURRENT) + LAYOUT_SIDE_PAD + TITLE_GAP
 }
 
 /// The title cell: empty at the left for the native traffic lights, then Doto `22nd`, the
@@ -179,8 +189,17 @@ mod tests {
         let out = run(1.0, |ui| title_cell(ui, r(0.0, 0.0, 300.0, 36.0)));
         let texts = text_rects(&out);
         let (_, title) = texts.iter().find(|(t, _)| t == "22nd").expect("22nd drawn");
-        assert!(title.min.x > TRAFFIC_LIGHTS_WIDTH + 14.0, "{title:?}");
+        assert!(
+            title.min.x > traffic_lights_width(Platform::CURRENT) + 14.0,
+            "{title:?}"
+        );
         assert!(title.max.x < 300.0);
+    }
+
+    #[test]
+    fn traffic_lights_zero_on_windows() {
+        assert_eq!(traffic_lights_width(Platform::Mac), TRAFFIC_LIGHTS_WIDTH);
+        assert_eq!(traffic_lights_width(Platform::Windows), 0.0);
     }
 
     #[test]

@@ -3578,6 +3578,7 @@ dependencies = [
  "twenty2nd-ui",
  "twenty2nd-usage",
  "unicode-normalization",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

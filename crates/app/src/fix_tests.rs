@@ -568,3 +568,43 @@ fn dividers_keep_every_group_a_usable_size() {
     assert_eq!(min_extent_ratio(0.05, 200.0, 140.0), 0.05);
     const { assert!(MIN_GROUP_W >= 140.0) };
 }
+
+/// Windows before W3: install answers `Unsupported`. That is expected, so the status line stays
+/// quiet; the Accounts screen says why; Claude still starts from the launcher with the system
+/// login (the bare command).
+#[test]
+fn deferred_accounts_are_quiet_and_agents_run_with_the_system_login() {
+    let (dir, home) = temp_accounts();
+    std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+    let startup = crate::accounts_panel::Startup {
+        install: |_| Err(twenty2nd_accounts::AccountError::Unsupported("accounts on Windows arrive in W3")),
+        sync: |_| panic!("nothing to sync while accounts are deferred"),
+    };
+    let mut h = Harness::with_startup(two_worktrees(), Some(home), startup);
+    h.until(|v| {
+        v.accounts
+            .states()
+            .iter()
+            .any(|s| s.tool == Tool::Claude && s.installed)
+    });
+    assert!(h.view.accounts.deferred());
+    assert_eq!(h.view.accounts.banner(), None, "no banner on every start");
+    assert_eq!(
+        h.view.accounts.screen_notice(),
+        Some("accounts on Windows arrive in W3")
+    );
+    assert!(h.view.accounts.take_messages().is_empty());
+    let before = wait_writes(&mut h, 0).len();
+    h.view.launch_agent(Tool::Claude, None);
+    let w = wait_writes(&mut h, before + 1);
+    assert_eq!(w.len(), before + 1, "nothing typed");
+    let (id, line) = w[before].clone();
+    assert_eq!(line, b"claude\r");
+    assert_eq!(h.view.message, None);
+    make_agent(&mut h, id);
+    h.until(|v| v.agent_accounts.get(id).is_some());
+    assert_eq!(
+        h.view.agent_accounts.get(id),
+        Some(&crate::session_accounts::Launched::System)
+    );
+}

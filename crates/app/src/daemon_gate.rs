@@ -2,33 +2,50 @@
 //! when no daemon runs at all) "Run without daemon". Never a silent fallback (owner decision
 //! after the M1-M3 review). Once terminals run in the app process, quitting asks first.
 
+//!
+//! The gate needs a daemon (Unix only): Windows starts in-process until W2 and keeps only the
+//! quit confirmation.
+
+#[cfg(unix)]
 use std::sync::mpsc::{self, Receiver};
+#[cfg(unix)]
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, RichText};
+#[cfg(unix)]
+use eframe::egui::Color32;
+use eframe::egui::{self, RichText};
+#[cfg(unix)]
 use twenty2nd_client::Workspace;
+#[cfg(unix)]
 use twenty2nd_proto::paths::Paths;
 
 use crate::theme::{BG, DIM, FG, SURFACE};
+#[cfg(unix)]
 use crate::wiring::{self, DaemonFailure, FailureKind, Wiring};
 
 /// Error band background (dark red) and its accent.
+#[cfg(unix)]
 const BAND_BG: Color32 = Color32::from_rgb(0x3b, 0x0d, 0x0d);
+#[cfg(unix)]
 const BAND_ACCENT: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
 
 /// Label of the opt-in button; says what it costs.
+#[cfg(unix)]
 pub const RUN_WITHOUT_DAEMON: &str = "Run without daemon (terminals close when the app quits)";
 
+#[cfg(unix)]
 type ConnectFn =
     Arc<dyn Fn(&Paths, Arc<dyn Workspace>) -> Result<Wiring, DaemonFailure> + Send + Sync>;
 
 /// What the owner can do from the band.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateAction {
     Retry,
     RunWithoutDaemon,
 }
 
+#[cfg(unix)]
 pub struct DaemonGate {
     paths: Paths,
     ws: Arc<dyn Workspace>,
@@ -37,6 +54,7 @@ pub struct DaemonGate {
     connect: ConnectFn,
 }
 
+#[cfg(unix)]
 impl DaemonGate {
     pub fn new(paths: Paths, ws: Arc<dyn Workspace>, failure: DaemonFailure) -> DaemonGate {
         DaemonGate::with_connect(paths, ws, failure, Arc::new(wiring::connect))
@@ -278,9 +296,12 @@ pub fn quit_message(terminals: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
+    #[cfg(unix)]
     use twenty2nd_client::MemoryWorkspace;
 
+    #[cfg(unix)]
     fn gate(kind: FailureKind, connect: ConnectFn) -> DaemonGate {
         DaemonGate::with_connect(
             Paths {
@@ -295,6 +316,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn failing(kind: FailureKind) -> ConnectFn {
         Arc::new(move |_, _| {
             Err(DaemonFailure {
@@ -304,6 +326,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn wait(g: &mut DaemonGate) -> Option<Wiring> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while g.busy() && Instant::now() < deadline {
@@ -316,6 +339,7 @@ mod tests {
         None
     }
 
+    #[cfg(unix)]
     #[test]
     fn running_without_daemon_is_an_explicit_opt_in() {
         let mut g = gate(FailureKind::Unreachable, failing(FailureKind::Unreachable));
@@ -327,6 +351,7 @@ mod tests {
         assert_eq!(w.banner.as_deref(), Some(wiring::IN_PROCESS_BANNER));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_refusing_daemon_is_never_run_next_to() {
         let mut g = gate(FailureKind::Refused, failing(FailureKind::Refused));
@@ -334,6 +359,7 @@ mod tests {
         assert!(g.act(GateAction::RunWithoutDaemon, None).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_retry_updates_the_error_and_the_offer() {
         // Unreachable at first; a retry finds a daemon that refuses us.
@@ -348,6 +374,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn successful_retry_hands_over_the_daemon_wiring() {
         let connect: ConnectFn = Arc::new(|_, ws| {

@@ -1,12 +1,14 @@
 //! Chooses the session backend and workspace the app runs on.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use twenty2nd_accounts::{AccountsHome, SharedDirs};
+use twenty2nd_accounts::{AccountsHome, SharedDirs, Tool};
+use twenty2nd_os::Platform;
 use twenty2nd_term::CommandSpec;
 
 use twenty2nd_agent::detector::tracker_factory;
@@ -14,6 +16,7 @@ use twenty2nd_client::{Backend, InProcessBackend, Workspace};
 use twenty2nd_git::git_workspace::GitWorkspace;
 use twenty2nd_proto::paths::Paths;
 
+#[cfg(unix)]
 use crate::daemon_link::DaemonLink;
 use crate::workspace_view::{identity_scope, EpochFn, ScopeFn};
 
@@ -42,6 +45,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Args {
 /// `22nd-daemon` next to the running app binary: `Contents/MacOS/22nd-daemon` inside
 /// `22nd.app`, `target/{debug,release}/22nd-daemon` in a dev build
 /// ([`bundle_paths::daemon_exe`]).
+#[cfg(unix)]
 pub fn daemon_exe() -> std::io::Result<PathBuf> {
     crate::bundle_paths::daemon_exe(&std::env::current_exe()?)
 }
@@ -76,6 +80,7 @@ pub fn in_process(ws: Arc<dyn Workspace>) -> Wiring {
 }
 
 /// Why the app has no daemon.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     /// No daemon answers and none could be started. Running without one is offered.
@@ -85,6 +90,7 @@ pub enum FailureKind {
     Refused,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonFailure {
     pub kind: FailureKind,
@@ -95,6 +101,8 @@ pub struct DaemonFailure {
 /// How startup went: wired up, or the daemon could not be used.
 pub enum Startup {
     Ready(Wiring),
+    /// Only with a daemon (Unix): Windows runs in-process until W2.
+    #[cfg(unix)]
     Failed {
         ws: Arc<dyn Workspace>,
         failure: DaemonFailure,
@@ -108,24 +116,56 @@ impl Startup {
     /// quit confirmation of in-process terminals. Kept only when the daemon is wired: then
     /// quitting loses nothing. Without it, Cmd+Q reaches the app as a key and goes through
     /// `ViewportCommand::Close`, which the confirmation can cancel.
+    #[cfg(unix)]
     pub fn keeps_default_menu(&self) -> bool {
         matches!(self, Startup::Ready(w) if !w.in_process)
     }
 }
 
-/// Default: the daemon (launched on demand) and the git workspace. `--in-process` keeps
-/// terminals in the app. If the daemon cannot be used, `Failed`: the app shows the error and
-/// lets the owner retry or (only when no daemon runs) choose to run without one. Blocks for
-/// at most the daemon client's bounded connect/launch timeouts.
-pub fn make(args: &Args, paths: &Paths) -> Startup {
-    make_with(args, paths, daemon_exe())
+/// Where the terminals of a run live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WiringKind {
+    /// The daemon, launched on demand.
+    Daemon,
+    /// The app process ([`in_process`], with [`IN_PROCESS_BANNER`] and the quit confirmation).
+    InProcess,
 }
 
-fn make_with(args: &Args, paths: &Paths, exe: std::io::Result<PathBuf>) -> Startup {
-    let ws: Arc<dyn Workspace> = Arc::new(GitWorkspace::open(paths.repos()));
-    if args.in_process {
-        return Startup::Ready(in_process(ws));
+/// `--in-process` keeps terminals in the app. Windows has no daemon before W2: it always runs
+/// in-process (never behind a daemon gate whose Retry could not succeed).
+pub fn wiring_kind(p: Platform, args: &Args) -> WiringKind {
+    if args.in_process || p == Platform::Windows {
+        WiringKind::InProcess
+    } else {
+        WiringKind::Daemon
     }
+}
+
+/// Default (Mac): the daemon (launched on demand) and the git workspace. `--in-process`, and
+/// always on Windows, keeps terminals in the app. If the daemon cannot be used, `Failed`: the
+/// app shows the error and lets the owner retry or (only when no daemon runs) choose to run
+/// without one. Blocks for at most the daemon client's bounded connect/launch timeouts.
+pub fn make(args: &Args, paths: &Paths) -> Startup {
+    let ws: Arc<dyn Workspace> = Arc::new(GitWorkspace::open(paths.repos()));
+    match wiring_kind(Platform::CURRENT, args) {
+        WiringKind::InProcess => Startup::Ready(in_process(ws)),
+        WiringKind::Daemon => daemon_startup(paths, ws),
+    }
+}
+
+#[cfg(unix)]
+fn daemon_startup(paths: &Paths, ws: Arc<dyn Workspace>) -> Startup {
+    startup_with(paths, daemon_exe(), ws)
+}
+
+/// [`wiring_kind`] never picks the daemon on Windows before W2.
+#[cfg(windows)]
+fn daemon_startup(_paths: &Paths, ws: Arc<dyn Workspace>) -> Startup {
+    Startup::Ready(in_process(ws))
+}
+
+#[cfg(unix)]
+fn startup_with(paths: &Paths, exe: std::io::Result<PathBuf>, ws: Arc<dyn Workspace>) -> Startup {
     match connect_with(paths, exe, Arc::clone(&ws)) {
         Ok(w) => Startup::Ready(w),
         Err(failure) => Startup::Failed { ws, failure },
@@ -134,10 +174,12 @@ fn make_with(args: &Args, paths: &Paths, exe: std::io::Result<PathBuf>) -> Start
 
 /// Reach the daemon (launching or upgrading it as needed). Blocking; the retry button runs
 /// it off the UI thread.
+#[cfg(unix)]
 pub fn connect(paths: &Paths, ws: Arc<dyn Workspace>) -> Result<Wiring, DaemonFailure> {
     connect_with(paths, daemon_exe(), ws)
 }
 
+#[cfg(unix)]
 fn connect_with(
     paths: &Paths,
     exe: std::io::Result<PathBuf>,
@@ -174,6 +216,7 @@ fn connect_with(
 /// A daemon is alive when its socket still accepts (it answered and refused us, or it hangs):
 /// then running terminals next to it is never offered. A failed launch with no socket
 /// listening is unreachable, whatever the launch error was.
+#[cfg(unix)]
 fn classify(paths: &Paths, e: &anyhow::Error) -> DaemonFailure {
     let alive = UnixStream::connect(paths.socket()).is_ok();
     DaemonFailure {
@@ -186,11 +229,12 @@ fn classify(paths: &Paths, e: &anyhow::Error) -> DaemonFailure {
     }
 }
 
-/// The accounts facade for this data root, sharing `~/.claude` / `~/.codex` of `$HOME`.
-/// Only builds it: `install` and `sync_all` run on the accounts job thread
-/// (`accounts_panel`). `None` when `$HOME` is not set.
+/// The accounts facade for this data root, sharing `~/.claude` / `~/.codex` of the home
+/// directory (`$HOME`; `%USERPROFILE%` on Windows). Only builds it: `install` and `sync_all`
+/// run on the accounts job thread (`accounts_panel`). `None` when that variable is not set.
 pub fn accounts(paths: &Paths) -> Option<Arc<AccountsHome>> {
-    accounts_with_home(paths, std::env::var_os("HOME").map(PathBuf::from))
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    accounts_with_home(paths, std::env::var_os(var).map(PathBuf::from))
 }
 
 fn accounts_with_home(paths: &Paths, home: Option<PathBuf>) -> Option<Arc<AccountsHome>> {
@@ -201,10 +245,12 @@ fn accounts_with_home(paths: &Paths, home: Option<PathBuf>) -> Option<Arc<Accoun
     )))
 }
 
-/// The one way the app builds a shell: the login shell in `cwd`, with the account shims first
-/// on `PATH` (and the zsh `ZDOTDIR` wrapper) when `accounts` is installed. `user_path` is the
-/// owner's login-shell `PATH` once known; until then the app's own `PATH` is used. Pure: no
-/// I/O beyond reading the app's environment.
+/// The one way the app builds a shell. Mac: the login shell in `cwd`, with the account shims
+/// first on `PATH` (and the zsh `ZDOTDIR` wrapper) when `accounts` is installed; `user_path` is
+/// the owner's login-shell `PATH` once known, until then the app's own `PATH` is used. Windows:
+/// [`CommandSpec::default_shell`] (PowerShell with the 22nd integration) in `cwd`; accounts
+/// arrive there in W3, so `accounts` and `user_path` change nothing. Pure: no I/O beyond
+/// reading the app's environment (and, on Windows, which shell exists).
 pub fn shell_spec(
     cwd: &Path,
     accounts: Option<&AccountsHome>,
@@ -215,13 +261,38 @@ pub fn shell_spec(
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
     let zdotdir = std::env::var_os("ZDOTDIR").filter(|z| !z.is_empty());
-    with_shell_env(
-        CommandSpec::login_shell(),
+    shell_spec_for(
+        Platform::CURRENT,
+        CommandSpec::default_shell(),
         cwd,
         accounts,
         &inherited,
         zdotdir.as_deref(),
     )
+}
+
+/// [`shell_spec`] on `p`, from that platform's default shell.
+fn shell_spec_for(
+    p: Platform,
+    default_shell: CommandSpec,
+    cwd: &Path,
+    accounts: Option<&AccountsHome>,
+    inherited_path: &OsStr,
+    user_zdotdir: Option<&OsStr>,
+) -> CommandSpec {
+    match p {
+        Platform::Mac => with_shell_env(default_shell, cwd, accounts, inherited_path, user_zdotdir),
+        Platform::Windows => CommandSpec {
+            cwd: Some(cwd.to_owned()),
+            ..default_shell
+        },
+    }
+}
+
+/// What the launcher types to start `tool` when accounts are unavailable (not loaded yet, or
+/// on Windows before W3): the bare command, which runs with the system login.
+pub fn bare_launch_line(tool: Tool) -> String {
+    format!("{}\r", tool.name())
 }
 
 /// What spawned shells need from accounts, cheap to clone into a spawn job. Shells get the
@@ -321,6 +392,7 @@ mod tests {
         assert_eq!(parse(&["in-process"]), Args { in_process: false });
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_sits_next_to_the_app() {
         let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
@@ -370,6 +442,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_spec_without_accounts_is_plain_login_shell() {
         let cwd = Path::new("/tmp/somewhere");
@@ -378,6 +451,7 @@ mod tests {
         assert_eq!(shell_spec(cwd, None, None), plain);
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_spec_prefers_the_login_path() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -405,6 +479,7 @@ mod tests {
         assert!(accounts_with_home(&paths, None).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shells_get_shim_env_only_after_install() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -438,14 +513,24 @@ mod tests {
         (dir, paths)
     }
 
+    #[cfg(unix)]
+    fn git_ws(paths: &Paths) -> Arc<dyn Workspace> {
+        Arc::new(GitWorkspace::open(paths.repos()))
+    }
+
     /// Final review I2 + owner decision: no silent fallback. An unreachable daemon is an
     /// error the app shows; running without the daemon is offered, not chosen.
+    #[cfg(unix)]
     #[test]
     fn unreachable_daemon_is_reported_not_fallen_back() {
         let (dir, paths) = temp_paths();
+        assert_eq!(
+            wiring_kind(Platform::Mac, &Args::default()),
+            WiringKind::Daemon
+        );
         // No daemon runs and the binary to launch does not exist.
         let exe = Ok(dir.path().join("no-such-daemon"));
-        let startup = make_with(&Args::default(), &paths, exe);
+        let startup = startup_with(&paths, exe, git_ws(&paths));
         // The gate may still lead to in-process terminals.
         assert!(!startup.keeps_default_menu());
         match startup {
@@ -458,6 +543,7 @@ mod tests {
     }
 
     /// A daemon that is alive but refuses this app is never run next to.
+    #[cfg(unix)]
     #[test]
     fn refusing_daemon_is_never_fallen_back() {
         use twenty2nd_proto::frame::write_frame;
@@ -476,7 +562,7 @@ mod tests {
             }
         });
         let exe = Ok(dir.path().join("no-such-daemon"));
-        match make_with(&Args::default(), &paths, exe) {
+        match startup_with(&paths, exe, git_ws(&paths)) {
             Startup::Failed { failure, .. } => assert_eq!(failure.kind, FailureKind::Refused),
             Startup::Ready(_) => panic!("fell back next to a live daemon"),
         }
@@ -486,7 +572,9 @@ mod tests {
     fn in_process_is_explicit_and_marked() {
         let (_dir, paths) = temp_paths();
         let args = Args { in_process: true };
-        let startup = make_with(&args, &paths, Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(wiring_kind(Platform::Mac, &args), WiringKind::InProcess);
+        let startup = make(&args, &paths);
+        #[cfg(unix)]
         assert!(
             !startup.keeps_default_menu(),
             "menu Quit would skip the confirmation"
@@ -497,7 +585,95 @@ mod tests {
                 assert_eq!(w.banner.as_deref(), Some(IN_PROCESS_BANNER));
                 assert_eq!((w.epoch)(), Some(0));
             }
+            #[cfg(unix)]
             Startup::Failed { .. } => panic!("--in-process needs no daemon"),
         }
+    }
+
+    /// W1: no daemon on Windows. Startup goes straight to in-process terminals (banner, quit
+    /// confirmation), never to a daemon gate whose Retry cannot succeed.
+    #[test]
+    fn windows_startup_is_in_process_with_banner() {
+        assert_eq!(
+            wiring_kind(Platform::Windows, &Args::default()),
+            WiringKind::InProcess
+        );
+        assert_eq!(
+            wiring_kind(Platform::Windows, &Args { in_process: true }),
+            WiringKind::InProcess
+        );
+        if cfg!(windows) {
+            let (_dir, paths) = temp_paths();
+            match make(&Args::default(), &paths) {
+                Startup::Ready(w) => {
+                    assert!(w.in_process, "quitting must ask first");
+                    assert_eq!(w.banner.as_deref(), Some(IN_PROCESS_BANNER));
+                }
+                #[cfg(unix)]
+                Startup::Failed { .. } => unreachable!(),
+            }
+        }
+    }
+
+    struct Disk(Vec<&'static str>);
+
+    impl twenty2nd_os::which::FileProbe for Disk {
+        fn file_len(&self, path: &str) -> Option<u64> {
+            self.0
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(path))
+                .then_some(1)
+        }
+    }
+
+    /// Windows shells are PowerShell (with the integration script) in the worktree, whatever
+    /// accounts exist: no shims, no zsh wrapper, no login `PATH` until W3.
+    #[test]
+    fn windows_shell_spec_is_powershell() {
+        use twenty2nd_term::shell::{choose_windows_shell, windows_shell_spec};
+        let env: Vec<(String, String)> = [
+            ("Path", r"C:\Windows\System32;C:\Program Files\PowerShell\7"),
+            ("SystemRoot", r"C:\Windows"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        let disk = Disk(vec![r"C:\Program Files\PowerShell\7\pwsh.exe"]);
+        let pwsh = windows_shell_spec(&choose_windows_shell(&env, &disk), &env);
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_in(dir.path());
+        let cwd = Path::new(r"C:\src\app");
+        let spec = shell_spec_for(
+            Platform::Windows,
+            pwsh.clone(),
+            cwd,
+            Some(&home),
+            OsStr::new(r"C:\bin"),
+            Some(OsStr::new(r"C:\zdot")),
+        );
+        assert!(
+            spec.program
+                .eq_ignore_ascii_case(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            "{spec:?}"
+        );
+        assert!(spec.args.iter().any(|a| a == "-EncodedCommand"), "{spec:?}");
+        assert_eq!(spec.cwd.as_deref(), Some(cwd));
+        assert_eq!(
+            CommandSpec {
+                cwd: None,
+                ..spec.clone()
+            },
+            pwsh,
+            "accounts add nothing on Windows"
+        );
+        for var in ["PATH", "ZDOTDIR", "TWENTY2ND_SHIM_DIR"] {
+            assert_eq!(env_of(&spec, var), None, "{var}");
+        }
+    }
+
+    #[test]
+    fn bare_launch_line_text() {
+        assert_eq!(bare_launch_line(Tool::Claude), "claude\r");
+        assert_eq!(bare_launch_line(Tool::Codex), "codex\r");
     }
 }

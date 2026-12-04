@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Rect};
 use twenty2nd_accounts::home::SyncOutcome;
+#[cfg(unix)]
 use twenty2nd_accounts::runner::login_shell_path;
 use twenty2nd_accounts::{
     Account, AccountError, AccountId, AccountStatus, AccountsHome, Selection, Tool,
@@ -23,12 +25,14 @@ use crate::jobs::{JobHandle, JobPoll, Jobs};
 use crate::wiring::ShellEnvSource;
 
 /// How long reading the owner's login-shell `PATH` may take.
+#[cfg(unix)]
 const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Finds the owner's real `PATH` (blocking; runs on the accounts job thread).
 pub type PathProbe = Arc<dyn Fn() -> Option<OsString> + Send + Sync>;
 
 /// `$SHELL -l -i -c` with a 5 s timeout.
+#[cfg(unix)]
 pub fn login_path_probe() -> PathProbe {
     Arc::new(|| {
         let shell = std::env::var_os("SHELL")
@@ -36,6 +40,12 @@ pub fn login_path_probe() -> PathProbe {
             .unwrap_or_else(|| "/bin/zsh".into());
         login_shell_path(Path::new(&shell), LOGIN_PATH_TIMEOUT)
     })
+}
+
+/// Windows has no login shell: the owner's `PATH` is the one the app inherited.
+#[cfg(windows)]
+pub fn login_path_probe() -> PathProbe {
+    Arc::new(|| std::env::var_os("PATH"))
 }
 
 /// Prefix of the status-line banner when the shims cannot be installed.
@@ -62,6 +72,15 @@ impl Default for Startup {
             sync: AccountsHome::sync_all,
         }
     }
+}
+
+/// How install went, when it did not fail.
+enum Installed {
+    /// Shims and wrapper are in place: accounts are managed.
+    Yes,
+    /// Accounts do not exist on this platform yet (Windows before W3). Expected, so quiet: no
+    /// status-line banner; the Accounts screen shows this text instead of the tools.
+    Deferred(&'static str),
 }
 
 /// Diverged entries per account, and per-account sync problems.
@@ -94,7 +113,9 @@ pub struct AccountsPanel {
     status_jobs: Option<Jobs>,
     probe: PathProbe,
     startup: Startup,
-    install: Option<JobHandle<Result<(), String>>>,
+    install: Option<JobHandle<Result<Installed, String>>>,
+    /// Accounts arrive later on this platform (see [`Installed::Deferred`]).
+    deferred: Option<&'static str>,
     sync: Option<JobHandle<Synced>>,
     /// When statuses were last asked for.
     last_status: Option<Instant>,
@@ -135,12 +156,36 @@ fn now_unix() -> u64 {
 }
 
 /// `name` is an executable file in one of the directories of `path`.
+#[cfg(unix)]
 fn on_path(path: &OsStr, name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path).any(|dir| {
         std::fs::metadata(dir.join(name))
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
+}
+
+/// `name` resolves on `path` with `PATHEXT` (`claude.cmd`, `codex.exe`, ...).
+#[cfg(windows)]
+fn on_path(path: &OsStr, name: &str) -> bool {
+    struct FsProbe;
+    impl twenty2nd_os::which::FileProbe for FsProbe {
+        fn file_len(&self, path: &str) -> Option<u64> {
+            std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        }
+    }
+    let pathext = std::env::var("PATHEXT").ok();
+    twenty2nd_os::which::which_windows(
+        name,
+        &path.to_string_lossy(),
+        pathext.as_deref(),
+        None,
+        &FsProbe,
+    )
+    .is_some()
 }
 
 fn load(home: &AccountsHome) -> Loaded {
@@ -171,6 +216,7 @@ impl AccountsPanel {
             probe: Arc::new(|| None),
             startup: Startup::default(),
             install: None,
+            deferred: None,
             sync: None,
             last_status: None,
             banner: None,
@@ -209,10 +255,13 @@ impl AccountsPanel {
         let jobs = Jobs::new(ctx.clone());
         let source = ShellEnvSource::new(Arc::clone(&home));
         let s = source.clone();
-        let install = jobs.spawn(move || {
-            (startup.install)(&home).map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
-            s.mark_installed();
-            Ok(())
+        let install = jobs.spawn(move || match (startup.install)(&home) {
+            Ok(()) => {
+                s.mark_installed();
+                Ok(Installed::Yes)
+            }
+            Err(AccountError::Unsupported(why)) => Ok(Installed::Deferred(why)),
+            Err(e) => Err(format!("{UNAVAILABLE}: {e}")),
         });
         AccountsPanel {
             source,
@@ -228,9 +277,7 @@ impl AccountsPanel {
     /// After install: re-link every account (diverged entries surface in the picker), read
     /// the login `PATH` (once per run), then load the registry.
     fn after_install(&mut self) {
-        let (Some(jobs), Some(status_jobs), Some(home)) =
-            (&self.jobs, &self.status_jobs, self.source.home())
-        else {
+        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
             return;
         };
         let sync = self.startup.sync;
@@ -250,6 +297,22 @@ impl AccountsPanel {
             }
             Ok((diverged, problems))
         }));
+        self.find_tools();
+    }
+
+    /// Accounts are deferred on this platform: no sync and no management, but the tools on
+    /// `PATH` and the (empty) registry are still read, so the launcher can start them with the
+    /// system login.
+    fn after_deferred(&mut self, why: &'static str) {
+        self.deferred = Some(why);
+        self.find_tools();
+    }
+
+    /// Read the login `PATH` (once per run) for the tools on it, then load the registry.
+    fn find_tools(&mut self) {
+        let Some(status_jobs) = &self.status_jobs else {
+            return;
+        };
         let s = self.source.clone();
         let probe = Arc::clone(&self.probe);
         // The tools whose binary is on the login `PATH` count as installed even when their
@@ -287,9 +350,22 @@ impl AccountsPanel {
         self.jobs.is_some() && self.source.installed_home().is_some() && self.banner.is_none()
     }
 
-    /// `accounts unavailable: <error>` when the shims could not be installed.
+    /// `accounts unavailable: <error>` when the shims could not be installed. Never set when
+    /// accounts are merely deferred on this platform.
     pub fn banner(&self) -> Option<&str> {
         self.banner.as_deref()
+    }
+
+    /// Accounts arrive later on this platform (Windows before W3): agents run with the
+    /// system login.
+    pub fn deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    /// What the Accounts screen shows instead of the tools: the setup problem, or why accounts
+    /// are not here yet.
+    pub fn screen_notice(&self) -> Option<&str> {
+        self.banner.as_deref().or(self.deferred)
     }
 
     pub fn take_messages(&mut self) -> Vec<String> {
@@ -530,9 +606,13 @@ impl AccountsPanel {
         if let Some(h) = &mut self.install {
             match h.poll() {
                 JobPoll::Pending => {}
-                JobPoll::Ready(Ok(())) => {
+                JobPoll::Ready(Ok(Installed::Yes)) => {
                     self.install = None;
                     self.after_install();
+                }
+                JobPoll::Ready(Ok(Installed::Deferred(why))) => {
+                    self.install = None;
+                    self.after_deferred(why);
                 }
                 JobPoll::Ready(Err(banner)) => {
                     self.install = None;
@@ -828,7 +908,7 @@ impl AccountsPanel {
             tools: &states,
             usage: usage.as_ref(),
             busy: busy.as_deref(),
-            banner: self.banner.as_deref(),
+            banner: self.screen_notice(),
             problem: self.problem.as_deref(),
             now: std::time::SystemTime::now(),
         };
@@ -931,6 +1011,7 @@ impl AccountsPanel {
 mod tests {
     use super::*;
     use crate::accounts_view::{AccountAction, ToolState};
+    use std::path::Path;
     use std::time::Instant;
     use twenty2nd_accounts::{AccountError, AccountId, AccountStatus, Selection, SharedDirs, Tool};
 
@@ -1023,8 +1104,7 @@ mod tests {
             );
             let fake = bin.join("claude");
             std::fs::write(&fake, script).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            twenty2nd_os::perms::set_mode(&fake, 0o755).unwrap();
             let home = Arc::new(AccountsHome::new(
                 dir.path().join("root"),
                 SharedDirs::from_home(&dir.path().join("home")),
@@ -1314,7 +1394,6 @@ mod tests {
 
     #[test]
     fn a_tool_on_the_login_path_counts_as_installed_without_its_config_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         // Neither `~/.claude` nor `~/.codex` exists; only `codex` is on the login PATH.
         std::fs::create_dir_all(dir.path().join("home")).unwrap();
@@ -1322,7 +1401,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let fake = bin.join("codex");
         std::fs::write(&fake, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        twenty2nd_os::perms::set_mode(&fake, 0o755).unwrap();
         // A file that is not executable does not count.
         std::fs::write(bin.join("claude"), "").unwrap();
         let home = Arc::new(AccountsHome::new(

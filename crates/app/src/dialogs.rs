@@ -193,10 +193,11 @@ pub fn stop_worktree_sessions(
 /// answer, or the in-process backend's bare "no such session". Anything else (refused,
 /// unanswered, not connected, another epoch) means it may still be running.
 pub fn already_gone(e: &anyhow::Error, id: SessionId) -> bool {
-    match e.downcast_ref::<twenty2nd_client::daemon::NoSuchSession>() {
-        Some(gone) => gone.0 == id,
-        None => e.chain().count() == 1 && e.to_string() == twenty2nd_proto::no_such_session(id),
+    #[cfg(unix)]
+    if let Some(gone) = e.downcast_ref::<twenty2nd_client::daemon::NoSuchSession>() {
+        return gone.0 == id;
     }
+    e.chain().count() == 1 && e.to_string() == twenty2nd_proto::no_such_session(id)
 }
 
 /// Drop `wt` from the layout once its sessions are stopped.
@@ -452,6 +453,7 @@ mod tests {
         assert!(still_confirmed(&shown, Ok(fresh)).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_bare_no_such_session_answer_means_gone() {
         use twenty2nd_client::daemon::NoSuchSession;

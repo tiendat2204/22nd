@@ -3,12 +3,27 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use twenty2nd_os::Platform;
+
+/// The daemon binary's file name on `p`.
+pub fn daemon_name(p: Platform) -> &'static str {
+    match p {
+        Platform::Mac => "22nd-daemon",
+        Platform::Windows => "22nd-daemon.exe",
+    }
+}
+
 /// `22nd-daemon` next to `current_exe`, after resolving symlinks. Inside `22nd.app` that is
 /// `Contents/MacOS/22nd-daemon` (the app binary is `Contents/MacOS/22nd`); in a dev build it
-/// is `target/{debug,release}/22nd-daemon`. Resolving first means a symlink to the app binary
-/// (e.g. in `~/bin`) still finds the daemon of the bundle it points into.
+/// is `target/{debug,release}/22nd-daemon` (`22nd-daemon.exe` on Windows). Resolving first
+/// means a symlink to the app binary (e.g. in `~/bin`) still finds the daemon of the bundle it
+/// points into.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "the daemon arrives on Windows in W2")
+)]
 pub fn daemon_exe(current_exe: &Path) -> io::Result<PathBuf> {
-    Ok(std::fs::canonicalize(current_exe)?.with_file_name("22nd-daemon"))
+    Ok(std::fs::canonicalize(current_exe)?.with_file_name(daemon_name(Platform::CURRENT)))
 }
 
 #[cfg(test)]
@@ -34,6 +49,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn daemon_exe_name_per_platform() {
+        assert_eq!(daemon_name(Platform::Mac), "22nd-daemon");
+        assert_eq!(daemon_name(Platform::Windows), "22nd-daemon.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("22nd");
+        std::fs::write(&app, b"app").unwrap();
+        assert_eq!(
+            daemon_exe(&app).unwrap().file_name().unwrap(),
+            daemon_name(Platform::CURRENT)
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn daemon_exe_resolves_symlink() {
         let dir = tempfile::tempdir().unwrap();

@@ -1887,6 +1887,13 @@ impl WorkspaceView {
             self.message = Some(format!("{} is not installed", tool.name()));
             return;
         }
+        // No accounts on this platform yet (Windows before W3): the bare command, which runs
+        // with the system login.
+        if self.accounts.deferred() {
+            let line = crate::wiring::bare_launch_line(tool);
+            self.open_shell_tab(Some((line.into_bytes(), tool, Selection::System.into())));
+            return;
+        }
         // One Selection decides both what is typed and what is recorded: the picker may move
         // before the shim runs, so the line always names the account explicitly.
         let chosen = account.or_else(|| self.accounts.selection_of(tool));
@@ -1939,7 +1946,7 @@ impl WorkspaceView {
             }
             // Accounts not loaded yet: the shim reads the selection; the account is unknown.
             None => (
-                format!("{}\r", tool.name()),
+                crate::wiring::bare_launch_line(tool),
                 crate::session_accounts::Launched::Unknown,
             ),
         };
@@ -3830,6 +3837,13 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// Press the chord that runs `c` on the view's platform (pinned to Mac in tests).
+        fn command(&mut self, c: Command) {
+            let (key, modifiers) = crate::shortcuts::chord_for(self.view.platform, c)
+                .unwrap_or_else(|| panic!("{c:?} has no shortcut"));
+            self.press(key, modifiers);
+        }
+
         fn cmd(&mut self, key: egui::Key, shift: bool) {
             let modifiers = egui::Modifiers {
                 mac_cmd: true,
@@ -3875,7 +3889,7 @@ mod tests {
         /// ⌘T, then Enter on the launcher's default row (Terminal): a new shell, as ⌘T was
         /// before the launcher.
         fn new_tab(&mut self) {
-            self.cmd(egui::Key::T, false);
+            self.command(Command::OpenLauncher);
             self.press(egui::Key::Enter, egui::Modifiers::NONE);
         }
 
@@ -4256,7 +4270,7 @@ mod tests {
     #[test]
     fn new_daemon_epoch_drops_old_sessions_and_respawns() {
         let mut h = Harness::new();
-        h.cmd(egui::Key::D, false);
+        h.command(Command::SplitRight);
         h.settle();
         assert_eq!(h.tab().leaves().len(), 2);
         let old: Vec<SessionId> = h.tab().leaves().iter().map(|(_, s)| *s).collect();
@@ -4275,8 +4289,8 @@ mod tests {
         let mark = h.backend.calls().len();
         // Epoch not known yet: nothing may reach the daemon under the old ids.
         h.frame(vec![Event::Text("x".into())]);
-        h.cmd(egui::Key::W, false);
-        h.cmd(egui::Key::T, false);
+        h.command(Command::ClosePane);
+        h.command(Command::OpenLauncher);
         for _ in 0..5 {
             h.frame(vec![]);
         }
@@ -4413,11 +4427,11 @@ mod tests {
         let mut h = Harness::with_shared(Arc::clone(&ws));
         h.view.select(Path::new("/r/app-x"));
         h.settle();
-        h.cmd(egui::Key::D, false);
+        h.command(Command::SplitRight);
         h.settle();
         let closing = h.tab().focused_session().unwrap();
         lock(&h.backend.kill_delay).insert(closing, Duration::from_millis(600));
-        h.cmd(egui::Key::W, false);
+        h.command(Command::ClosePane);
         h.frame(vec![]);
         h.view
             .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
@@ -4438,12 +4452,12 @@ mod tests {
     #[test]
     fn slow_kill_never_blocks_a_frame_and_the_pane_goes_once_killed() {
         let mut h = Harness::new();
-        h.cmd(egui::Key::D, false);
+        h.command(Command::SplitRight);
         h.settle();
         assert_eq!(h.tab().leaves().len(), 2);
         let focused = h.tab().focused_session().unwrap();
         *lock(&h.backend.delay) = Duration::from_secs(1);
-        prompt(|| h.cmd(egui::Key::W, false));
+        prompt(|| h.command(Command::ClosePane));
         prompt(|| h.frame(vec![]));
         let deadline = Instant::now() + Duration::from_secs(3);
         while h.tab().leaves().len() == 2 && Instant::now() < deadline {
@@ -4457,11 +4471,11 @@ mod tests {
     #[test]
     fn refused_kill_keeps_the_pane_and_says_so() {
         let mut h = Harness::new();
-        h.cmd(egui::Key::D, false);
+        h.command(Command::SplitRight);
         h.settle();
         let focused = h.tab().focused_session().unwrap();
         *lock(&h.backend.fail_kill) = true;
-        h.cmd(egui::Key::W, false);
+        h.command(Command::ClosePane);
         h.until(|v| v.message.is_some());
         for _ in 0..3 {
             h.frame(vec![]);
@@ -4582,6 +4596,8 @@ mod tests {
         );
     }
 
+    /// Cmd+Q is the macOS quit; Windows closes with Alt+F4 (the window's close request).
+    #[cfg(target_os = "macos")]
     #[test]
     fn cmd_q_closes_even_with_dialog_open() {
         let mut h = Harness::new();
@@ -4618,7 +4634,7 @@ mod tests {
     #[test]
     fn split_then_typing_reaches_only_focused_pane() {
         let mut h = Harness::new();
-        h.cmd(egui::Key::D, false);
+        h.command(Command::SplitRight);
         h.settle();
         let tab = h.tab();
         assert_eq!(tab.leaves().len(), 2);
@@ -4633,7 +4649,7 @@ mod tests {
             .collect();
         assert_eq!(writes, vec![Call::Write(focused, b"x".to_vec())]);
         // Cmd+W kills the focused pane's session (off the UI thread), then closes the pane.
-        h.cmd(egui::Key::W, false);
+        h.command(Command::ClosePane);
         h.until(|v| {
             let sel = v.layout.selected.clone().unwrap();
             let wt = &v.layout.worktrees[&sel];
@@ -4649,7 +4665,7 @@ mod tests {
         let calls_before = h.backend.calls();
         let tab = h.tab();
         assert!(h.view.changes.is_none());
-        h.cmd(egui::Key::C, true);
+        h.command(Command::ToggleChanges);
         assert!(h.view.changes.is_some(), "Cmd+Shift+C opens CHANGES");
         h.frame(vec![]);
         h.frame(vec![Event::Key {
@@ -4664,9 +4680,9 @@ mod tests {
         assert_eq!(h.backend.calls(), calls_before);
         assert_eq!(h.tab().leaves(), tab.leaves());
         // Cmd+Shift+C toggles.
-        h.cmd(egui::Key::C, true);
+        h.command(Command::ToggleChanges);
         assert!(h.view.changes.is_some());
-        h.cmd(egui::Key::C, true);
+        h.command(Command::ToggleChanges);
         assert!(h.view.changes.is_none());
     }
 
@@ -4676,9 +4692,9 @@ mod tests {
         h.settle();
         let calls_before = h.backend.calls();
         let tab = h.tab();
-        h.cmd(egui::Key::C, true);
+        h.command(Command::ToggleChanges);
         assert!(h.view.changes.is_some());
-        h.cmd(egui::Key::W, false);
+        h.command(Command::ClosePane);
         assert!(h.view.changes.is_none(), "Cmd+W dismisses CHANGES");
         assert_eq!(h.backend.calls(), calls_before, "no pane was closed");
         assert_eq!(h.tab().leaves(), tab.leaves());
@@ -4701,7 +4717,7 @@ mod tests {
     fn changes_view_follows_the_selected_worktree() {
         let mut h = Harness::new();
         h.settle();
-        h.cmd(egui::Key::C, true);
+        h.command(Command::ToggleChanges);
         h.view.select(Path::new("/r/app-x"));
         h.frame(vec![]);
         // It follows once the selection has rested (see the debounce).
@@ -4774,7 +4790,7 @@ mod tests {
         let mut h = Harness::new();
         h.view.open_add_repo();
         h.frame(vec![]);
-        h.cmd(egui::Key::T, false);
+        h.command(Command::OpenLauncher);
         h.frame(vec![Event::Text("z".into())]);
         let sel = h.view.layout.selected.clone().unwrap();
         assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 1);
