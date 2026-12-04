@@ -25,8 +25,8 @@ Limits in this W1 release
 
 Hand check
 ----------
-The owner's Windows hand-check list (track V) is in
-.superpowers/sdd/2026-12-04-windows-w1/ in the repository. Work through it
+The owner's Windows hand-check list (track V) is docs/windows/w1-checklist.md
+in the repository. Work through it
 after the first build and report anything that differs.
 
 Licences
