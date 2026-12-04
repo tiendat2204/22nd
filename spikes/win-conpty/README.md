@@ -39,7 +39,10 @@ only the commit is sent.
    the strip (Text vs IME commit vs preedit).
 7. Resize the window: the prompt reflows, and `$Host.UI.RawUI.WindowSize` matches the "ConPTY
    size" line.
-8. Run `winver` and note the Windows build. Note any rendering glitch; this decides whether W1
+8. Ctrl+C / Ctrl+V: run `ping -t localhost`, press Ctrl+C: it stops (strip shows `Copy (Ctrl+C)`).
+   Copy a Vietnamese line from elsewhere (e.g. `Tiếng Việt có dấu`), press Ctrl+V: it pastes
+   intact (strip shows `Paste`).
+9. Run `winver` and note the Windows build. Note any rendering glitch; this decides whether W1
    bundles `conpty.dll`.
 
 ## Report

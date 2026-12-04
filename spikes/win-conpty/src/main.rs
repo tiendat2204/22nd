@@ -5,9 +5,10 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
@@ -166,6 +167,27 @@ impl OscScanner {
     }
 }
 
+type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+fn lock(w: &SharedWriter) -> std::sync::MutexGuard<'_, Option<Box<dyn Write + Send>>> {
+    w.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Answers the emulator's own replies (cursor-position report `ESC[6n` from ConPTY, DA, ...)
+/// by writing them back to the PTY.
+struct PtyListener(SharedWriter);
+
+impl EventListener for PtyListener {
+    fn send_event(&self, event: TermEvent) {
+        if let TermEvent::PtyWrite(text) = event {
+            if let Some(w) = lock(&self.0).as_mut() {
+                let _ = w.write_all(text.as_bytes());
+                let _ = w.flush();
+            }
+        }
+    }
+}
+
 struct Dims {
     cols: usize,
     rows: usize,
@@ -237,11 +259,11 @@ fn resolve(c: Color, fg: bool) -> egui::Color32 {
 }
 
 struct Spike {
-    term: Term<VoidListener>,
+    term: Term<PtyListener>,
     parser: Processor<StdSyncHandler>,
     scanner: OscScanner,
     rx: Receiver<Vec<u8>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: SharedWriter,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     cols: u16,
@@ -270,6 +292,7 @@ impl Spike {
         cc.egui_ctx.set_fonts(fonts);
 
         let (cols, rows) = (100u16, 30u16);
+        let writer: SharedWriter = Arc::new(Mutex::new(None));
         let shell = choose_shell();
         let (tx, rx) = channel::<Vec<u8>>();
         let mut me = Spike {
@@ -279,12 +302,12 @@ impl Spike {
                     cols: cols.into(),
                     rows: rows.into(),
                 },
-                VoidListener,
+                PtyListener(writer.clone()),
             ),
             parser: Processor::new(),
             scanner: OscScanner::default(),
             rx,
-            writer: None,
+            writer,
             master: None,
             child: None,
             cols,
@@ -297,7 +320,7 @@ impl Spike {
             error: None,
         };
         match spawn(&shell, cols, rows) {
-            Ok((master, child, mut reader, writer)) => {
+            Ok((master, child, mut reader, w)) => {
                 let ctx = cc.egui_ctx.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 8192];
@@ -310,7 +333,7 @@ impl Spike {
                 });
                 me.master = Some(master);
                 me.child = Some(child);
-                me.writer = Some(writer);
+                *lock(&me.writer) = Some(w);
             }
             Err(e) => me.error = Some(format!("spawn {shell}: {e}")),
         }
@@ -318,7 +341,7 @@ impl Spike {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        if let Some(w) = &mut self.writer {
+        if let Some(w) = lock(&self.writer).as_mut() {
             let _ = w.write_all(bytes);
             let _ = w.flush();
         }
@@ -343,6 +366,8 @@ impl Spike {
         self.osc_log.truncate(MAX_OSC_LOG);
     }
 
+    // Enabled/Disabled are deprecated in egui 0.38 (never emitted) but logged in case they are.
+    #[allow(deprecated)]
     fn handle_events(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
@@ -351,9 +376,22 @@ impl Spike {
                     self.log_key(format!("Text {t:?}"));
                     self.send(t.as_bytes());
                 }
+                egui::Event::Copy => {
+                    // egui-winit turns Ctrl+C into Copy and emits no Key event.
+                    self.log_key("Copy (Ctrl+C) -> 0x03".to_owned());
+                    self.send(&[0x03]);
+                }
+                egui::Event::Cut => {
+                    self.log_key("Cut (Ctrl+X) -> 0x18".to_owned());
+                    self.send(&[0x18]);
+                }
                 egui::Event::Paste(t) => {
                     self.log_key(format!("Paste {} chars", t.chars().count()));
                     self.send(t.as_bytes());
+                }
+                egui::Event::Ime(egui::ImeEvent::Enabled) => self.log_key("IME enabled".to_owned()),
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    self.log_key("IME disabled".to_owned());
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     self.log_key(format!("IME commit {t:?}"));
