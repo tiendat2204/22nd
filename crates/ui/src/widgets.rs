@@ -76,6 +76,14 @@ pub fn prompt_segs<'a>(
 /// Keep the drive (`C:`) or UNC `\\server\share` prefix; when the rest is longer than
 /// `max_chars` characters and has more than two components, show `prefix\…\` + the last two.
 fn shorten_ps_path(path: String, max_chars: usize) -> String {
+    // Verbatim forms first: `\\?\UNC\srv\share\x` is `\\srv\share\x`, `\\?\C:\x` is `C:\x`.
+    let path = if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_owned()
+    } else {
+        path
+    };
     let comps = |s: &str| -> Vec<String> {
         s.split('\\')
             .filter(|p| !p.is_empty())

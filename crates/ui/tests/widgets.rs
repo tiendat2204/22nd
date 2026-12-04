@@ -344,6 +344,20 @@ fn ps_prompt_unc_path() {
     assert_eq!(segs[1].text, r" \\server\share\…\project\repo");
     let short = ps_prompt_segs(r"\\server\share", None, false, "pwsh", 40);
     assert_eq!(short[1].text, r" \\server\share");
+    // Verbatim forms are shown in their plain form, keeping the real server and share.
+    let vunc = ps_prompt_segs(
+        r"\\?\UNC\buildserver\shared-projects\team\parent\repo",
+        None,
+        false,
+        "pwsh",
+        10,
+    );
+    assert_eq!(
+        vunc[1].text,
+        r" \\buildserver\shared-projects\…\parent\repo"
+    );
+    let vdrive = ps_prompt_segs(r"\\?\C:\a\b\c\d", None, false, "x", 3);
+    assert_eq!(vdrive[1].text, r" C:\…\c\d");
 }
 
 #[test]
