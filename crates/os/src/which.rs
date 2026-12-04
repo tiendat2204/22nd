@@ -38,6 +38,10 @@ pub fn which_windows(
     only_exts: Option<&[&str]>,
     probe: &dyn FileProbe,
 ) -> Option<String> {
+    if name.is_empty() || name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let pathext = pathext.filter(|p| !p.trim().is_empty());
     let only: Option<Vec<String>> =
         only_exts.map(|o| o.iter().map(|e| norm_ext(e).to_ascii_lowercase()).collect());
     let exts: Vec<String> = pathext
@@ -104,13 +108,85 @@ mod tests {
         }
     }
 
+    /// Says every path is a 5-byte file, so only the relative-entry skip can keep a leaked
+    /// `.\git.EXE` (or similar) from being returned.
+    struct AnyProbe;
+
+    impl FileProbe for AnyProbe {
+        fn file_len(&self, _path: &str) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    /// Answers None for everything: models a probe that rejects directories.
+    struct NoneProbe;
+
+    impl FileProbe for NoneProbe {
+        fn file_len(&self, _path: &str) -> Option<u64> {
+            None
+        }
+    }
+
     #[test]
     fn which_ignores_relative_entries() {
-        let p = MapProbe::new(&[("git.exe", 5), ("C:\\Git\\cmd\\git.exe", 5)]);
+        for path in [
+            ".",
+            "",
+            ";;",
+            "C:foo",
+            "\\x",
+            "..\\bin",
+            ".;;C:foo;\\x;..\\bin;bin",
+        ] {
+            assert_eq!(
+                which_windows("git", path, None, None, &AnyProbe),
+                None,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            which_windows("git", ".;C:\\Git\\cmd", None, None, &AnyProbe).as_deref(),
+            Some("C:\\Git\\cmd\\git.COM")
+        );
+        let p = MapProbe::new(&[("C:\\Git\\cmd\\git.exe", 5)]);
         assert_eq!(
             which_windows("git", ".;C:\\Git\\cmd", None, None, &p).as_deref(),
             Some("C:\\Git\\cmd\\git.EXE")
         );
+    }
+
+    #[test]
+    fn which_rejects_bad_names() {
+        for name in ["", "..\\evil", "sub\\x", "sub/x", "D:x", "D:\\x"] {
+            assert_eq!(
+                which_windows(name, "C:\\d", None, None, &AnyProbe),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn which_empty_pathext_means_default_and_odd_casing_works() {
+        let p = MapProbe::new(&[("C:\\d\\x.exe", 1), ("C:\\d\\y.bat", 1)]);
+        assert_eq!(
+            which_windows("x", "C:\\d", Some(""), None, &p).as_deref(),
+            Some("C:\\d\\x.EXE")
+        );
+        assert_eq!(
+            which_windows("x", "C:\\d", Some(" ;exe;; .Bat "), None, &p).as_deref(),
+            Some("C:\\d\\x.exe")
+        );
+        assert_eq!(
+            which_windows("y.BAT", "C:\\d", Some(" ;exe;; .Bat "), None, &p).as_deref(),
+            Some("C:\\d\\y.BAT")
+        );
+    }
+
+    #[test]
+    fn which_directory_probe_yields_none() {
+        // The real probe must use `metadata().is_file()` so directories report None.
+        assert_eq!(which_windows("git", "C:\\d", None, None, &NoneProbe), None);
     }
 
     #[test]

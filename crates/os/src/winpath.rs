@@ -24,6 +24,10 @@ pub fn is_rooted(p: &str) -> bool {
         return true;
     }
     if let Some(unc) = p.strip_prefix("\\\\") {
+        if let Some(v) = unc.strip_prefix('?') {
+            // `\\?\X`: needs something after the verbatim prefix.
+            return v.strip_prefix('\\').is_some_and(|r| !r.is_empty());
+        }
         return !unc.is_empty() && !unc.starts_with(is_sep);
     }
     false
@@ -51,11 +55,11 @@ pub fn eq_ignore_case(a: &str, b: &str) -> bool {
     canon(a) == canon(b)
 }
 
-/// `%SystemRoot%\System32\<exe>`, defaulting the root to `C:\Windows`.
+/// `%SystemRoot%\System32\<exe>`; the root defaults to `C:\Windows` when unset or not rooted.
 pub fn system32_exe(system_root: Option<&str>, exe: &str) -> String {
     let root = system_root
         .map(|r| r.trim_end_matches(is_sep))
-        .filter(|r| !r.is_empty())
+        .filter(|r| is_rooted(r))
         .unwrap_or("C:\\Windows");
     format!("{root}\\System32\\{exe}")
 }
@@ -83,6 +87,8 @@ mod tests {
         assert!(!is_rooted(".\\x"));
         assert!(!is_rooted(""));
         assert!(!is_rooted("\\\\"));
+        assert!(!is_rooted("\\\\?\\"));
+        assert!(!is_rooted("\\\\?"));
     }
 
     #[test]
@@ -109,5 +115,12 @@ mod tests {
             system32_exe(Some("D:\\Win\\"), "cmd.exe"),
             "D:\\Win\\System32\\cmd.exe"
         );
+        for bad in [".", "Windows", "", "C:Windows", "\\Windows"] {
+            assert_eq!(
+                system32_exe(Some(bad), "cmd.exe"),
+                "C:\\Windows\\System32\\cmd.exe",
+                "{bad}"
+            );
+        }
     }
 }
