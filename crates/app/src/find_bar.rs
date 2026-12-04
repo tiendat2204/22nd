@@ -1528,10 +1528,12 @@ mod tests {
         for c in &out.shapes {
             walk(&c.shape, &mut rects);
         }
-        let solid: Vec<_> = rects.iter().filter(|r| r.fill == t().waiting).collect();
+        // Find marks sit on the terminal grid, which paints in 22nd Dark's terminal palette.
+        let waiting = twenty2nd_ui::theme::dark().waiting;
+        let solid: Vec<_> = rects.iter().filter(|r| r.fill == waiting).collect();
         let tint: Vec<_> = rects
             .iter()
-            .filter(|r| r.fill == t().waiting.gamma_multiply(0.3))
+            .filter(|r| r.fill == waiting.gamma_multiply(0.3))
             .collect();
         assert_eq!(solid.len(), 1, "the current match");
         assert_eq!(tint.len(), 2, "the other matches");

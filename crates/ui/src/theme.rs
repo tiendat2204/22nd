@@ -76,7 +76,7 @@ static DARK: Theme = Theme {
     rule2: rgb(0x1f1f25),
     fg: rgb(0xf4f4f5),
     dim: rgb(0xc4c4cc),
-    faint: rgb(0x8b8b96),
+    faint: rgb(0x91919d),
     selection: rgb(0x1b2b47),
     accent: rgb(0x3b82f6),
     accent_text: rgb(0x60a5fa),
@@ -131,13 +131,13 @@ static LIGHT: Theme = Theme {
     rule2: rgb(0xececf0),
     fg: rgb(0x18181b),
     dim: rgb(0x3f3f46),
-    faint: rgb(0x6b6b75),
+    faint: rgb(0x5f5f69),
     selection: rgb(0xdbe8fd),
     accent: rgb(0x2563eb),
-    accent_text: rgb(0x2563eb),
-    running: rgb(0x16a34a),
-    waiting: rgb(0xb45309),
-    error: rgb(0xdc2626),
+    accent_text: rgb(0x1d4ed8),
+    running: rgb(0x166534),
+    waiting: rgb(0x92400e),
+    error: rgb(0xb91c1c),
     claude: rgb(0xc2410c),
     codex_ink: rgb(0x111111),
     hatch: rgb(0xd9d9df),
@@ -146,10 +146,10 @@ static LIGHT: Theme = Theme {
     primary_pressed: rgb(0x52525b),
     secondary_hover: rgb(0xd4d4d8),
     secondary_pressed: rgb(0xc4c4cc),
-    running_hover: rgb(0x22c55e),
-    running_pressed: rgb(0x4ade80),
-    waiting_hover: rgb(0x92400e),
-    waiting_pressed: rgb(0x78350f),
+    running_hover: rgb(0x15803d),
+    running_pressed: rgb(0x14532d),
+    waiting_hover: rgb(0x78350f),
+    waiting_pressed: rgb(0x451a03),
     term_fg: rgb(0x18181b),
     term_bg: rgb(0xffffff),
     ansi: [
@@ -198,7 +198,7 @@ static CURRENT: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The current theme: [`dark`] until [`apply`] (or [`set_for_test`]) picks another.
 pub fn t() -> &'static Theme {
-    let ptr = CURRENT.load(Ordering::Relaxed);
+    let ptr = CURRENT.load(Ordering::Acquire);
     if ptr.is_null() {
         dark()
     } else {
@@ -208,7 +208,7 @@ pub fn t() -> &'static Theme {
 }
 
 fn set(theme: &'static Theme) {
-    CURRENT.store(std::ptr::from_ref(theme).cast_mut(), Ordering::Relaxed);
+    CURRENT.store(std::ptr::from_ref(theme).cast_mut(), Ordering::Release);
 }
 
 /// The theme `scheme` stands for in `ctx`: `Auto` follows the OS theme, or `ctx`'s fallback
@@ -239,6 +239,8 @@ pub fn apply(ctx: &egui::Context, scheme: Scheme) {
     if applied != Some(theme.name) {
         crate::style::apply(ctx, theme);
         ctx.data_mut(|d| d.insert_temp(id, theme.name));
+        // This frame was laid out with the old style: draw the next one in the new theme.
+        ctx.request_repaint();
     }
 }
 

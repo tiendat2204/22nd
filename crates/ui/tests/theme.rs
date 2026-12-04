@@ -46,6 +46,39 @@ fn derived_backgrounds_keep_text_readable() {
     }
 }
 
+/// R6: every text colour reads (>= 4.5:1) on every background it is drawn on, in both themes.
+#[test]
+fn every_text_colour_reads_on_every_background() {
+    for t in [theme::dark(), theme::light()] {
+        let texts = [
+            ("fg", t.fg),
+            ("dim", t.dim),
+            ("faint", t.faint),
+            ("running", t.running),
+            ("waiting", t.waiting),
+            ("error", t.error),
+            ("accent_text", t.accent_text),
+        ];
+        let backgrounds = [
+            ("bg", t.bg),
+            ("pane", t.pane),
+            ("card", t.card),
+            ("surface", t.surface),
+            ("selection", t.selection),
+        ];
+        for (text_name, text) in texts {
+            for (bg_name, bg) in backgrounds {
+                let ratio = theme::contrast(text, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} {text_name} on {bg_name}: {ratio:.2}",
+                    t.name
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn dark_matches_spec_values() {
     let t = theme::dark();

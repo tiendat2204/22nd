@@ -3883,6 +3883,8 @@ mod tests {
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             // The tests press Mac chords: pin the Mac table whatever the host.
             view.platform = Platform::Mac;
+            // Tests see 22nd Dark whatever `TWENTY2ND_SCHEME` says.
+            view.scheme = Scheme::Dark;
             let scope_of = Arc::clone(&backend);
             view.set_epoch_source(
                 Arc::new(move || *lock(&epoch_of.epoch)),

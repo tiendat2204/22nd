@@ -299,3 +299,26 @@ fn badge_icons_are_glyphs() {
         assert!(texts.contains(&badge_text(&kind)), "{kind:?}");
     }
 }
+
+/// Badge text reads (>= 4.5:1) on its own fill, hatch base or the background, in both themes.
+/// `Dirty(0)` is the deliberately muted "nothing changed" mark and is exempt.
+#[test]
+fn badge_text_reads_in_both_themes() {
+    use twenty2nd_ui::theme::{contrast, dark, light};
+    for theme in [dark(), light()] {
+        for kind in all().iter().filter(|k| **k != BadgeKind::Dirty(0)) {
+            let look = badge_look_in(theme, kind);
+            let behind = match look.fill {
+                BadgeFill::Solid(fill) => fill,
+                BadgeFill::Hatch => theme.hatch_base,
+                BadgeFill::None => theme.bg,
+            };
+            let ratio = contrast(look.text, behind);
+            assert!(ratio >= 4.5, "{} {kind:?}: {ratio:.2}", theme.name);
+        }
+    }
+    // The RUN badge in 22nd Light: light ink on the dark green fill.
+    let run = badge_look_in(light(), &BadgeKind::Agent(AgentState::Run));
+    assert_eq!(run.fill, BadgeFill::Solid(light().running));
+    assert_eq!(run.text, light().bg);
+}

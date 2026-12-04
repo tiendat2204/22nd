@@ -649,7 +649,7 @@ fn switch_row(
     );
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     let (fill, fg, text) = if on {
-        (t().running, t().bg, "ON")
+        (t().running, t().ink_on(t().running), "ON")
     } else {
         (t().surface, t().dim, "OFF")
     };
