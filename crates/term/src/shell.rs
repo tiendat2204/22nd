@@ -22,12 +22,12 @@ pub const MAX_ENCODED_LEN: usize = 24_000;
 /// Order: pwsh on PATH, then System32 `powershell.exe` if it exists, then `%ComSpec%`. `env` is
 /// the environment block (case-insensitive keys).
 pub fn choose_windows_shell(env: &[(String, String)], probe: &dyn FileProbe) -> WindowsShell {
-    let pathext = env_get(env, "PATHEXT");
+    // Always `.exe`, whatever PATHEXT says: pwsh ships only as an exe.
     if let Some(p) = which_windows(
         "pwsh",
         env_get(env, "PATH").unwrap_or(""),
-        pathext,
-        Some(&[".exe"]),
+        Some(".EXE"),
+        None,
         probe,
     ) {
         return WindowsShell::Pwsh(p);
@@ -109,9 +109,9 @@ fn spec_with(shell: &WindowsShell, python_utf8_set: bool) -> CommandSpec {
 }
 
 /// Full spec: program, args, `TERM_PROGRAM=22nd`, `COLORTERM=truecolor`, `PYTHONUTF8=1` (when
-/// unset in this process). `cwd` stays `None`; callers set it.
-pub fn windows_shell_spec(shell: &WindowsShell) -> CommandSpec {
-    spec_with(shell, std::env::var_os("PYTHONUTF8").is_some())
+/// unset in `env`, the environment block the child inherits). `cwd` stays `None`; callers set it.
+pub fn windows_shell_spec(shell: &WindowsShell, env: &[(String, String)]) -> CommandSpec {
+    spec_with(shell, env_get(env, "PYTHONUTF8").is_some())
 }
 
 #[cfg(test)]
@@ -292,6 +292,54 @@ mod tests {
     }
 
     #[test]
+    fn pwsh_found_when_pathext_lacks_exe() {
+        let e = env(&[("PATH", "C:\\PS"), ("PATHEXT", ".CMD;.BAT")]);
+        let p = MapProbe::new(&[("C:\\PS\\pwsh.exe", 9)]);
+        assert!(matches!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::Pwsh(_)
+        ));
+        let e = env(&[("PATH", "relative;C:\\PS")]);
+        assert!(matches!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::Pwsh(_)
+        ));
+    }
+
+    #[test]
+    fn script_survives_strict_mode_and_errors() {
+        let s = pwsh_integration_script();
+        assert!(s.contains("Get-Variable -Scope Global -Name LASTEXITCODE"));
+        assert!(!s.contains("if ($global:LASTEXITCODE"));
+        assert!(s.contains("try {") && s.contains("} catch {"));
+        assert!(s.contains("Get-Variable -Scope Global -Name __22nd_integrated"));
+    }
+
+    #[test]
+    fn script_keeps_failure_state_for_saved_prompt() {
+        let s = pwsh_integration_script();
+        let w = s
+            .find("Write-Error 'x' -ErrorAction Ignore")
+            .expect("restores $?");
+        let call = s
+            .find("& $global:__22nd_prompt")
+            .expect("calls saved prompt");
+        assert!(w < call);
+        let before = &s[..call];
+        assert!(before.rfind("$global:LASTEXITCODE = $lec").unwrap() < call);
+        assert!(s[call..].contains("$global:LASTEXITCODE = $lec"));
+    }
+
+    #[test]
+    fn script_skips_d_without_new_command_and_keeps_unc_host() {
+        let s = pwsh_integration_script();
+        assert!(s.contains("Get-History -Count 1"));
+        assert!(s.contains("$id -ne $global:__22nd_last_id"));
+        assert!(s.contains("StartsWith('//')"));
+        assert!(s.contains("$exit = 0"));
+    }
+
+    #[test]
     fn args_for_powershell_and_cmd() {
         let a = windows_shell_args(&WindowsShell::Pwsh("p".into()));
         assert_eq!(&a[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
@@ -302,6 +350,15 @@ mod tests {
             a
         );
         assert!(windows_shell_args(&WindowsShell::Cmd("c".into())).is_empty());
+    }
+
+    #[test]
+    fn spec_reads_pythonutf8_from_given_env() {
+        let sh = WindowsShell::Cmd("c".into());
+        let s = windows_shell_spec(&sh, &env(&[("pythonutf8", "0")]));
+        assert!(!s.env.iter().any(|(k, _)| k == "PYTHONUTF8"));
+        let s = windows_shell_spec(&sh, &[]);
+        assert!(s.env.contains(&("PYTHONUTF8".into(), "1".into())));
     }
 
     #[test]
