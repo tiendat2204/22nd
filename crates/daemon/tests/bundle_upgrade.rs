@@ -3,6 +3,8 @@
 //!
 //! `#[ignore]`d: they need two real bundles. `scripts/tests/bundle-upgrade.sh` builds them and
 //! sets `BUNDLE_A` / `BUNDLE_B` (paths of `22nd.app`; B's daemon is newer than A's).
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

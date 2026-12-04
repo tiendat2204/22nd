@@ -1,4 +1,6 @@
 //! `Search` / `ScrollTo`: scrollback search answered off the connection's reader.
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};

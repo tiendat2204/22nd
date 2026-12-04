@@ -1,5 +1,7 @@
 //! Final review: a panic in the ticker (probe or registry code) must not end the daemon: its
 //! exit closes every PTY master and hangs up every agent.
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

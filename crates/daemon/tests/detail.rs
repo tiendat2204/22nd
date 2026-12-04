@@ -1,4 +1,6 @@
 //! `Detail`: the foreground program of a session, from the process table.
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};

@@ -1,3 +1,5 @@
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;

@@ -1,5 +1,7 @@
 //! Upgrade takeover: a new `22nd-daemon --takeover` adopts every live PTY from the running
 //! daemon. Children are never signalled and keep their ids, screens and output.
+// The daemon is Unix-only until W2 (named pipes on Windows).
+#![cfg(unix)]
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
