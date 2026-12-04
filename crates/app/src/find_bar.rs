@@ -976,6 +976,7 @@ mod tests {
     fn rig_over(backend: Arc<dyn twenty2nd_client::Backend>, id: SessionId) -> Rig {
         let mut r = rig(GRID, None);
         r.view = TerminalView::new(backend, id);
+        r.view.set_platform(twenty2nd_os::Platform::Mac);
         r.frame(vec![]);
         r
     }
@@ -995,7 +996,9 @@ mod tests {
             scrolled_to: Default::default(),
             lose: AtomicBool::new(false),
         });
-        let view = TerminalView::new(probe.clone(), SESSION);
+        // The rig presses Mac chords (⌘F, ⌘G): pin the Mac whatever the host.
+        let mut view = TerminalView::new(probe.clone(), SESSION);
+        view.set_platform(twenty2nd_os::Platform::Mac);
         let mut r = Rig {
             ctx: egui::Context::default(),
             probe,

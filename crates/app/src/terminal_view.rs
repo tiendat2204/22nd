@@ -92,8 +92,7 @@ impl TerminalView {
         }
     }
 
-    /// Use `p`'s key conventions (tests run the Windows table on the Mac).
-    #[cfg(test)]
+    /// Use `p`'s key conventions (tests pin one so they run the same on any host).
     pub(crate) fn set_platform(&mut self, p: Platform) {
         self.platform = p;
     }
@@ -347,11 +346,9 @@ impl TerminalView {
         hovered: bool,
         cell_h: f32,
     ) -> bool {
-        let selection = self.selection.as_ref();
+        // A visible selection decides "copy, not ^C", even when its text trims to nothing.
+        let has_selection = self.selection.is_some();
         let mut input = ui.input(|i| {
-            // Only a Copy needs to know; the selection's text is not free to build.
-            let copying = i.events.iter().any(|e| matches!(e, Event::Copy));
-            let has_selection = copying && selection.is_some_and(|s| !s.text().is_empty());
             translate(
                 self.platform,
                 &i.events,
@@ -1500,6 +1497,27 @@ mod tests {
         }
 
         #[test]
+        fn windows_ctrl_c_over_blank_selection_copies_nothing_and_never_interrupts() {
+            let (backend, mut view, ctx) = windows_view(false);
+            // Cells 10..=12 of "hello" are blank: the selection's text trims to "".
+            let screen = text_screen(&["hello"], 0);
+            let mut sel = crate::selection::Anchored::start(&screen, (10, 0));
+            sel.drag_to(&screen, (12, 0));
+            assert_eq!(sel.text(), "");
+            view.selection = Some(sel);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(
+                copied(&out),
+                None,
+                "an empty text leaves the clipboard alone"
+            );
+            assert!(
+                writes(&backend).is_empty(),
+                "a visible selection never interrupts"
+            );
+        }
+
+        #[test]
         fn windows_f3_with_the_find_bar_closed_does_nothing() {
             let (backend, mut view, ctx) = windows_view(false);
             for m in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
@@ -1534,7 +1552,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(7, blank_screen(Size { cols: 80, rows: 24 }));
-            let view = TerminalView::new(backend.clone(), 7);
+            let mut view = TerminalView::new(backend.clone(), 7);
+            // Mac conventions whatever the host; the Windows tests switch explicitly.
+            view.set_platform(twenty2nd_os::Platform::Mac);
             (backend, view)
         }
 
