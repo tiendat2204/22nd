@@ -327,10 +327,12 @@ fn ps_prompt_basic() {
 fn ps_prompt_shortens_long_paths() {
     let long = r"C:\Users\someone\work\clients\repo";
     let segs = ps_prompt_segs(long, None, false, "pwsh", 20);
-    assert_eq!(segs[1].text, r" …\clients\repo");
+    assert_eq!(segs[1].text, r" C:\…\clients\repo");
     // Exactly at the limit stays whole; two components never shorten.
     let at = ps_prompt_segs(r"C:\a\b", None, false, "x", 6);
     assert_eq!(at[1].text, r" C:\a\b");
+    let rel = ps_prompt_segs(r"a\bbbbbb\cccccc\dddddd", None, false, "x", 5);
+    assert_eq!(rel[1].text, r" …\cccccc\dddddd");
     let two = ps_prompt_segs(r"D:\averyveryverylongname", None, false, "x", 3);
     assert_eq!(two[1].text, r" D:\averyveryverylongname");
 }
@@ -338,8 +340,8 @@ fn ps_prompt_shortens_long_paths() {
 #[test]
 fn ps_prompt_unc_path() {
     let unc = r"\\server\share\team\project\repo";
-    let segs = ps_prompt_segs(unc, None, false, "pwsh", 20);
-    assert_eq!(segs[1].text, r" …\project\repo");
+    let segs = ps_prompt_segs(unc, None, false, "pwsh", 10);
+    assert_eq!(segs[1].text, r" \\server\share\…\project\repo");
     let short = ps_prompt_segs(r"\\server\share", None, false, "pwsh", 40);
     assert_eq!(short[1].text, r" \\server\share");
 }
@@ -352,8 +354,9 @@ fn ps_prompt_vietnamese_path_char_count() {
     assert!(path.len() > 24);
     let kept = ps_prompt_segs(path, None, false, "pwsh", 24);
     assert_eq!(kept[1].text, format!(" {path}"));
-    let cut = ps_prompt_segs(path, None, false, "pwsh", 23);
-    assert_eq!(cut[1].text, r" …\Tài liệu\ă");
+    // The drive is not counted against the budget: 21 chars remain after `C:`.
+    let cut = ps_prompt_segs(path, None, false, "pwsh", 20);
+    assert_eq!(cut[1].text, r" C:\…\Tài liệu\ă");
 }
 
 #[test]

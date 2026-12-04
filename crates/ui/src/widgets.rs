@@ -73,9 +73,43 @@ pub fn prompt_segs<'a>(
     out
 }
 
+/// Keep the drive (`C:`) or UNC `\\server\share` prefix; when the rest is longer than
+/// `max_chars` characters and has more than two components, show `prefix\…\` + the last two.
+fn shorten_ps_path(path: String, max_chars: usize) -> String {
+    let comps = |s: &str| -> Vec<String> {
+        s.split('\\')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (prefix, rest) = if let Some(unc) = path.strip_prefix("\\\\") {
+        let mut it = unc.splitn(3, '\\');
+        let (server, share) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        (
+            format!("\\\\{server}\\{share}"),
+            it.next().unwrap_or("").to_owned(),
+        )
+    } else if path.chars().nth(1) == Some(':') {
+        let n = path.chars().next().map_or(0, char::len_utf8) + 1;
+        (path[..n].to_owned(), path[n..].to_owned())
+    } else {
+        (String::new(), path.clone())
+    };
+    let parts = comps(&rest);
+    if rest.chars().count() <= max_chars || parts.len() <= 2 {
+        return path;
+    }
+    let tail = parts[parts.len() - 2..].join("\\");
+    if prefix.is_empty() {
+        format!("…\\{tail}")
+    } else {
+        format!("{prefix}\\…\\{tail}")
+    }
+}
+
 /// The Windows pane header, PowerShell style: `PS C:\…\repo [branch ✗]> name`. Forward slashes
 /// (OSC 7) read as backslashes. A path longer than `max_chars` *characters* (not bytes) with more
-/// than two components shows `…\` + its last two components. No branch drops the `[…]`; a clean
+/// than two components (after the drive or UNC `\\server\share`) shows `prefix\…\` + its last two components. No branch drops the `[…]`; a clean
 /// tree drops `✗`.
 pub fn ps_prompt_segs<'a>(
     cwd: &'a str,
@@ -91,16 +125,7 @@ pub fn ps_prompt_segs<'a>(
         }
     }
     let path = cwd.replace('/', "\\");
-    let shown = if path.chars().count() > max_chars {
-        let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
-        if parts.len() > 2 {
-            format!("…\\{}", parts[parts.len() - 2..].join("\\"))
-        } else {
-            path
-        }
-    } else {
-        path
-    };
+    let shown = shorten_ps_path(path, max_chars);
     let mut out = vec![
         seg("PS", COLOR_RUNNING),
         seg(format!(" {shown}"), COLOR_DIM),
