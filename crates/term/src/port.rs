@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -25,10 +25,21 @@ use crate::session::{
 };
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 
-/// A pseudoconsole with a child running on it.
-pub(crate) trait PtyPort: Send + 'static {
+pub(crate) use crate::kill::KILL_CONFIRM;
+
+/// Only this crate implements the port traits. They are `pub` (hidden) so a public
+/// `type Session = PortSession<..>` passes the `private_bounds` / `private_interfaces` lints.
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// A pseudoconsole with a child running on it. Shared between the session's caller, its waiter
+/// and its reaper, so every method after `split` takes `&self`: the port syncs internally, and a
+/// `terminate` waiting for its confirmation never blocks a `resize`.
+#[doc(hidden)]
+pub trait PtyPort: sealed::Sealed + Send + Sync + 'static {
     type Reader: std::io::Read + Send + 'static;
     type Writer: std::io::Write + Send + 'static;
     type Waiter: ChildWaiter;
@@ -37,12 +48,13 @@ pub(crate) trait PtyPort: Send + 'static {
     fn resize(&self, size: Size) -> anyhow::Result<()>;
     fn pid(&self) -> Option<u32>;
     /// Close the pseudoconsole: ConPTY only ends the reader's pipe after this. Idempotent.
-    fn close(&mut self);
+    fn close(&self);
     /// Kill everything the session started; true once confirmed gone within `confirm`.
-    fn terminate(&mut self, confirm: Duration) -> bool;
+    fn terminate(&self, confirm: Duration) -> bool;
 }
 
-pub(crate) trait ChildWaiter: Send + 'static {
+#[doc(hidden)]
+pub trait ChildWaiter: Send + 'static {
     /// Blocks until the child exits.
     fn wait(self) -> Exit;
 }
@@ -50,24 +62,27 @@ pub(crate) trait ChildWaiter: Send + 'static {
 /// Raw chunks buffered between the reader and the parser (as on Unix).
 const READ_QUEUE_CHUNKS: usize = 4;
 
-/// How long `Drop` lets the session's processes die before giving up on confirming it (the
-/// Unix `kill::KILL_CONFIRM`).
-pub(crate) const KILL_CONFIRM: Duration = Duration::from_secs(2);
-
-/// How long `Drop` waits, after terminate and close, for the reader, parser and writer to end.
-/// A thread still blocked in its pipe after that is detached: it ends once the pipe breaks.
-const JOIN_BOUND: Duration = Duration::from_millis(500);
+/// A pid as the session API reports it; `None` when it does not fit.
+fn pid_i32(pid: Option<u32>) -> Option<i32> {
+    pid.and_then(|p| i32::try_from(p).ok())
+}
 
 /// A child on a [`PtyPort`], parsed into an alacritty `Term`.
 ///
 /// Threads: `22nd-pty-reader` (blocking read -> bounded channel, [`READ_QUEUE_CHUNKS`]),
 /// `22nd-pty-parser` ([`OscScanner`] then the shared parse loop), `22nd-pty-writer` (owns the
 /// port's writer; started first, so the ConPTY `CSI 6n` at startup is answered),
-/// `22nd-pty-waiter` (wait -> record the exit -> close the port, which ends the reader).
+/// `22nd-pty-waiter` (wait -> record the exit -> close the port, which ends the reader). On
+/// drop, `22nd-pty-reaper` terminates and closes the port off the dropping thread.
+///
+/// The session holds the only strong reference to the port (the waiter has a `Weak`, the
+/// reaper a strong one only while it runs), so dropping the session drops the port even while
+/// the child or a pipe read never ends: on Windows that closes the job, which kills the tree.
+#[doc(hidden)]
 pub struct PortSession<P: PtyPort> {
     term: Arc<Mutex<Term<EventProxy>>>,
     scrolled: Arc<AtomicU64>,
-    port: Arc<Mutex<P>>,
+    port: Arc<P>,
     pid: Option<i32>,
     input: Sender<WriterMsg>,
     exit: Arc<Mutex<Option<Exit>>>,
@@ -75,19 +90,9 @@ pub struct PortSession<P: PtyPort> {
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     title: Arc<Mutex<Option<String>>>,
     hook: Arc<Mutex<Option<EventHook>>>,
-    threads: Threads,
-}
-
-/// Handles of the threads started so far. Reader, parser and writer each hold a clone of
-/// `done_tx` until they end, so `Drop` can wait for all three with one bounded `recv_timeout`.
-#[derive(Default)]
-struct Threads {
+    /// The reader's handle (tests ask whether it ended). The other threads are detached:
+    /// nothing joins them, they end when their pipe or channel does.
     reader: Option<JoinHandle<()>>,
-    parser: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
-    waiter: Option<JoinHandle<()>>,
-    done_tx: Option<Sender<()>>,
-    done_rx: Option<Receiver<()>>,
 }
 
 impl<P: PtyPort> PortSession<P> {
@@ -96,21 +101,27 @@ impl<P: PtyPort> PortSession<P> {
     pub(crate) fn start(mut port: P, size: Size) -> anyhow::Result<Self> {
         let size = normalize(size);
         let split = port.split().context("split pty port");
-        let pid = port.pid().map(|p| p as i32);
-        let parts = Parts::new(|proxy| {
+        let pid = pid_i32(port.pid());
+        let port = Arc::new(port);
+        let parts = match Parts::new(|proxy| {
             Ok((
                 Term::new(crate::term_config(), &Dims::from(size), proxy),
                 None,
             ))
-        })?;
+        }) {
+            Ok(parts) => parts,
+            Err(e) => {
+                reap(port.as_ref(), None);
+                return Err(e);
+            }
+        };
         let history = lock(&parts.term).grid().history_size() as u64;
-        let (done_tx, done_rx) = mpsc::channel::<()>();
         // Built before any thread starts: an early return drops it, and `Drop` cleans up
         // whatever was started.
         let mut session = PortSession {
             scrolled: Arc::new(AtomicU64::new(history)),
             term: parts.term,
-            port: Arc::new(Mutex::new(port)),
+            port,
             pid,
             input: parts.input,
             exit: Arc::new(Mutex::new(None)),
@@ -118,36 +129,23 @@ impl<P: PtyPort> PortSession<P> {
             wakeup: Arc::new(Mutex::new(None)),
             title: parts.title,
             hook: parts.hook,
-            threads: Threads {
-                done_tx: Some(done_tx),
-                done_rx: Some(done_rx),
-                ..Threads::default()
-            },
+            reader: None,
         };
         let (reader, writer, waiter) = split?;
-        let done_tx = session.threads.done_tx.clone();
-        let done = || done_tx.clone();
 
-        let (writer_done, input_rx) = (done(), parts.input_rx);
-        session.threads.writer = Some(spawn_thread("22nd-pty-writer", move || {
-            let _done = writer_done;
-            write_loop(writer, input_rx);
-        })?);
+        let input_rx = parts.input_rx;
+        spawn_thread("22nd-pty-writer", move || write_loop(writer, input_rx))?;
 
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let reader_done = done();
-        session.threads.reader = Some(spawn_thread("22nd-pty-reader", move || {
-            let _done = reader_done;
-            read_loop(reader, chunk_tx);
+        session.reader = Some(spawn_thread("22nd-pty-reader", move || {
+            read_loop(reader, chunk_tx)
         })?);
 
-        let parser_done = done();
         let term = Arc::clone(&session.term);
         let wakeup = Arc::clone(&session.wakeup);
         let scrolled = Arc::clone(&session.scrolled);
         let shell = Arc::clone(&session.shell);
-        session.threads.parser = Some(spawn_thread("22nd-pty-parser", move || {
-            let _done = parser_done;
+        spawn_thread("22nd-pty-parser", move || {
             let mut scanner = OscScanner::new();
             let mut marks = Vec::new();
             parse_loop_with(chunk_rx, term, wakeup, scrolled, |chunk| {
@@ -159,20 +157,20 @@ impl<P: PtyPort> PortSession<P> {
                     }
                 }
             });
-        })?);
+        })?;
 
-        let exit = Arc::clone(&session.exit);
-        let port = Arc::clone(&session.port);
-        let wakeup = Arc::clone(&session.wakeup);
-        session.threads.waiter = Some(spawn_thread("22nd-pty-waiter", move || {
-            let code = waiter.wait();
-            *lock(&exit) = Some(code);
-            // ConPTY keeps the output pipe open until the pseudoconsole is closed.
-            lock(&port).close();
-            if let Some(f) = lock(&wakeup).as_ref() {
-                f();
-            }
-        })?);
+        let on_exit = OnExit {
+            code: None,
+            exit: Arc::clone(&session.exit),
+            port: Arc::downgrade(&session.port),
+            wakeup: Arc::clone(&session.wakeup),
+        };
+        spawn_thread("22nd-pty-waiter", move || {
+            // Moved whole (a closure would capture only the field).
+            let mut on_exit = on_exit;
+            on_exit.code = Some(waiter.wait());
+            // `on_exit` drops here, or while unwinding from a panic in `wait`.
+        })?;
 
         Ok(session)
     }
@@ -189,7 +187,7 @@ impl<P: PtyPort> PortSession<P> {
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
         lock(&self.term).resize(Dims::from(size));
-        lock(&self.port).resize(size).context("resize pty")
+        self.port.resize(size).context("resize pty")
     }
 
     /// Snapshot of the visible viewport.
@@ -258,63 +256,90 @@ impl<P: PtyPort> PortSession<P> {
     }
 
     /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
-    /// must not block and must not call back into this session.
+    /// must not block, must not call back into this session, and must never cause the session
+    /// to be dropped.
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }
 
     /// Called from the parser thread after each chunk of output, on a synchronized-update
-    /// timeout and when output ends, and from the waiter thread once the child has exited.
+    /// timeout and when output ends, and from the waiter thread once the child has exited. It
+    /// must not block and must never cause the session to be dropped: a session dropped from
+    /// its own parser thread stops draining the output that a closing ConPTY may wait for.
     pub fn set_wakeup(&self, f: Box<dyn Fn() + Send + Sync>) {
         *lock(&self.wakeup) = Some(f);
     }
 
     /// Kill everything the session started; true once confirmed gone within `confirm`. Blocks
-    /// the caller for up to `confirm`.
+    /// the caller for up to `confirm`, but no other method of the session.
     pub(crate) fn terminate(&self, confirm: Duration) -> bool {
-        lock(&self.port).terminate(confirm)
+        self.port.terminate(confirm)
     }
 
     #[cfg(test)]
     fn reader_finished(&self) -> bool {
-        self.threads
-            .reader
-            .as_ref()
-            .is_some_and(|r| r.is_finished())
+        self.reader.as_ref().is_some_and(|r| r.is_finished())
     }
 }
 
 impl<P: PtyPort> Drop for PortSession<P> {
-    /// Terminate (up to [`KILL_CONFIRM`]), close, then wait up to [`JOIN_BOUND`] for the
-    /// reader, parser and writer. Never blocks longer; threads still blocked are detached.
+    /// Never blocks: a `22nd-pty-reaper` thread terminates (up to [`KILL_CONFIRM`]) and closes
+    /// the port, then stops the writer; inline only if that thread cannot be started. The
+    /// threads are not joined: each ends once its pipe or channel does.
     fn drop(&mut self) {
-        {
-            let mut port = lock(&self.port);
-            // Also after the shell exited: on Windows its job may still hold processes.
-            let _ = port.terminate(KILL_CONFIRM);
+        let job = Arc::new(Mutex::new(Some((
+            Arc::clone(&self.port),
+            self.input.clone(),
+        ))));
+        let spawned = spawn_thread("22nd-pty-reaper", {
+            let job = Arc::clone(&job);
+            move || {
+                if let Some((port, input)) = lock(&job).take() {
+                    reap(port.as_ref(), Some(&input));
+                }
+            }
+        });
+        if spawned.is_err() {
+            if let Some((port, input)) = lock(&job).take() {
+                reap(port.as_ref(), Some(&input));
+            }
+        }
+    }
+}
+
+/// Kill and close: also after the shell exited, as on Windows its job may still hold
+/// processes. Then stop the writer, whose channel the `Term`'s event proxy keeps open.
+fn reap<P: PtyPort>(port: &P, input: Option<&Sender<WriterMsg>>) {
+    let _ = port.terminate(KILL_CONFIRM);
+    port.close();
+    if let Some(input) = input {
+        let _ = input.send(WriterMsg::Stop);
+    }
+}
+
+/// The waiter's record of the child's end, run when the waiter finishes or panics: records the
+/// exit (unknown after a panic), closes the port if the session still has it, then wakes the
+/// session up.
+struct OnExit<P: PtyPort> {
+    code: Option<Exit>,
+    exit: Arc<Mutex<Option<Exit>>>,
+    port: Weak<P>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
+}
+
+impl<P: PtyPort> Drop for OnExit<P> {
+    fn drop(&mut self) {
+        *lock(&self.exit) = Some(self.code.unwrap_or(Exit { code: None }));
+        // ConPTY keeps the output pipe open until the pseudoconsole is closed.
+        if let Some(port) = self.port.upgrade() {
             port.close();
         }
-        let _ = self.input.send(WriterMsg::Stop);
-        let t = &mut self.threads;
-        t.done_tx = None;
-        if let Some(done) = t.done_rx.take() {
-            // Nothing is ever sent: this returns once every thread holding a sender has ended
-            // (disconnected), or at the bound.
-            let _ = done.recv_timeout(JOIN_BOUND);
+        if std::thread::panicking() {
+            // A panicking wakeup would abort the process here.
+            return;
         }
-        for handle in [
-            t.writer.take(),
-            t.parser.take(),
-            t.reader.take(),
-            t.waiter.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            // Finished threads are joined at once; the rest are detached.
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+        if let Some(f) = lock(&self.wakeup).as_ref() {
+            f();
         }
     }
 }
@@ -354,7 +379,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use super::fake::{fake, wait_for, FakeChild, FAKE_PID};
+    use super::fake::{fake, fake_with, wait_for, FakeChild, FAKE_PID};
     use super::*;
     use crate::session::lock;
     use crate::{SearchOpts, ShellPhase, TermEvent};
@@ -542,7 +567,69 @@ mod tests {
             "drop took {:?}",
             started.elapsed()
         );
+        assert!(wait_for(|| lock(&child.calls).len() == 2));
         assert_eq!(*lock(&child.calls), vec!["terminate", "close"]);
         assert_eq!(lock(&child.terminates).first(), Some(&KILL_CONFIRM));
+    }
+
+    #[test]
+    fn drop_returns_at_once_with_a_slow_terminate() {
+        let (port, child) = fake_with(true, Duration::from_millis(1500));
+        let s = PortSession::start(port, Size { cols: 40, rows: 10 }).expect("start");
+        let _keep = child.keep_output_open();
+        let started = Instant::now();
+        drop(s);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "drop took {:?}",
+            started.elapsed()
+        );
+        // The kill still happens, in the background.
+        assert!(wait_for(|| *lock(&child.calls) == ["terminate", "close"]));
+    }
+
+    #[test]
+    fn a_slow_terminate_does_not_block_resize() {
+        let (port, child) = fake_with(true, Duration::from_millis(1500));
+        let s = PortSession::start(port, Size { cols: 40, rows: 10 }).expect("start");
+        std::thread::scope(|scope| {
+            scope.spawn(|| s.terminate(KILL_CONFIRM));
+            assert!(wait_for(|| lock(&child.calls).contains(&"terminate")));
+            let started = Instant::now();
+            s.resize(Size { cols: 50, rows: 12 }).expect("resize");
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "resize waited {:?} for terminate",
+                started.elapsed()
+            );
+        });
+        assert_eq!(*lock(&child.resizes), vec![Size { cols: 50, rows: 12 }]);
+    }
+
+    #[test]
+    fn a_dropped_session_releases_the_port_while_the_child_runs() {
+        let (s, child) = start(40, 10);
+        // The child never exits: the waiter stays blocked in `wait`.
+        drop(s);
+        assert!(
+            wait_for(|| child.port_dropped.load(Ordering::SeqCst)),
+            "port kept alive after drop"
+        );
+    }
+
+    #[test]
+    fn a_waiter_panic_still_records_exit_and_closes() {
+        let (s, child) = start(40, 10);
+        child.panic_waiter();
+        assert!(wait_for(|| s.exited().is_some()));
+        assert_eq!(s.exited(), Some(Exit { code: None }));
+        assert!(wait_for(|| s.reader_finished()), "reader never ended");
+        assert_eq!(child.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pid_out_of_range_is_none() {
+        assert_eq!(pid_i32(Some(u32::MAX)), None);
+        assert_eq!(pid_i32(Some(7)), Some(7));
     }
 }

@@ -4,10 +4,9 @@
 
 use std::time::{Duration, Instant};
 
+use super::KILL_CONFIRM;
+
 const POLL: Duration = Duration::from_millis(50);
-/// After SIGKILL: how long to wait for the leader and the groups to be gone before giving up
-/// on confirming the kill (a process stuck in uninterruptible sleep).
-pub const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
 fn signal_group(pgid: i32, sig: libc::c_int) {
     if pgid > 1 {

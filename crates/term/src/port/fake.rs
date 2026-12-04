@@ -1,18 +1,18 @@
 //! A [`PtyPort`] over `std::io::pipe`, driven by the test through a [`FakeChild`].
 
 use std::io::{PipeReader, PipeWriter, Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{ChildWaiter, PtyPort};
+use super::{sealed, ChildWaiter, PtyPort};
 use crate::session::{lock, Exit};
 use crate::Size;
 
 /// The port side, handed to [`super::PortSession::start`].
-pub(crate) struct FakePort {
-    parts: Option<(PipeReader, PipeWriter, FakeWaiter)>,
+pub struct FakePort {
+    parts: Mutex<Option<(PipeReader, PipeWriter, FakeWaiter)>>,
     /// The child's output write end; `close` drops it.
     output: Arc<Mutex<Option<PipeWriter>>>,
     resizes: Arc<Mutex<Vec<Size>>>,
@@ -20,26 +20,42 @@ pub(crate) struct FakePort {
     closes: Arc<AtomicUsize>,
     terminates: Arc<Mutex<Vec<Duration>>>,
     terminate_result: bool,
+    /// How long `terminate` takes (its confirmation wait).
+    terminate_delay: Duration,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for FakePort {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The test side: plays the child.
 pub(crate) struct FakeChild {
     output: Arc<Mutex<Option<PipeWriter>>>,
     input: Arc<Mutex<Vec<u8>>>,
-    exit: Sender<Exit>,
+    /// `None` makes the waiter panic.
+    exit: Sender<Option<Exit>>,
     pub(crate) resizes: Arc<Mutex<Vec<Size>>>,
     /// `"terminate"` and `"close"`, in call order.
     pub(crate) calls: Arc<Mutex<Vec<&'static str>>>,
     pub(crate) closes: Arc<AtomicUsize>,
     pub(crate) terminates: Arc<Mutex<Vec<Duration>>>,
+    /// Set once the port has been dropped.
+    pub(crate) port_dropped: Arc<AtomicBool>,
 }
 
-pub(crate) struct FakeWaiter(Receiver<Exit>);
+pub struct FakeWaiter(Receiver<Option<Exit>>);
 
 impl ChildWaiter for FakeWaiter {
     fn wait(self) -> Exit {
         // The test dropped its handle without firing: the child is gone, code unknown.
-        self.0.recv().unwrap_or(Exit { code: None })
+        match self.0.recv() {
+            Ok(Some(exit)) => exit,
+            Ok(None) => panic!("fake waiter told to panic"),
+            Err(_) => Exit { code: None },
+        }
     }
 }
 
@@ -47,6 +63,14 @@ pub(crate) const FAKE_PID: u32 = 4242;
 
 /// A port whose `terminate` answers `terminate_result`, and the child that drives it.
 pub(crate) fn fake(terminate_result: bool) -> (FakePort, FakeChild) {
+    fake_with(terminate_result, Duration::ZERO)
+}
+
+/// [`fake`] whose `terminate` takes `terminate_delay`.
+pub(crate) fn fake_with(
+    terminate_result: bool,
+    terminate_delay: Duration,
+) -> (FakePort, FakeChild) {
     let (out_r, out_w) = std::io::pipe().expect("output pipe");
     let (in_r, in_w) = std::io::pipe().expect("input pipe");
     let (exit_tx, exit_rx) = mpsc::channel();
@@ -67,14 +91,17 @@ pub(crate) fn fake(terminate_result: bool) -> (FakePort, FakeChild) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let closes = Arc::new(AtomicUsize::new(0));
     let terminates = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicBool::new(false));
     let port = FakePort {
-        parts: Some((out_r, in_w, FakeWaiter(exit_rx))),
+        parts: Mutex::new(Some((out_r, in_w, FakeWaiter(exit_rx)))),
         output: Arc::clone(&output),
         resizes: Arc::clone(&resizes),
         calls: Arc::clone(&calls),
         closes: Arc::clone(&closes),
         terminates: Arc::clone(&terminates),
         terminate_result,
+        terminate_delay,
+        dropped: Arc::clone(&dropped),
     };
     let child = FakeChild {
         output,
@@ -84,9 +111,12 @@ pub(crate) fn fake(terminate_result: bool) -> (FakePort, FakeChild) {
         calls,
         closes,
         terminates,
+        port_dropped: dropped,
     };
     (port, child)
 }
+
+impl sealed::Sealed for FakePort {}
 
 impl PtyPort for FakePort {
     type Reader = PipeReader;
@@ -94,7 +124,7 @@ impl PtyPort for FakePort {
     type Waiter = FakeWaiter;
 
     fn split(&mut self) -> anyhow::Result<(PipeReader, PipeWriter, FakeWaiter)> {
-        self.parts
+        lock(&self.parts)
             .take()
             .ok_or_else(|| anyhow::anyhow!("split twice"))
     }
@@ -108,15 +138,16 @@ impl PtyPort for FakePort {
         Some(FAKE_PID)
     }
 
-    fn close(&mut self) {
+    fn close(&self) {
         lock(&self.calls).push("close");
         self.closes.fetch_add(1, Ordering::SeqCst);
         lock(&self.output).take();
     }
 
-    fn terminate(&mut self, confirm: Duration) -> bool {
+    fn terminate(&self, confirm: Duration) -> bool {
         lock(&self.calls).push("terminate");
         lock(&self.terminates).push(confirm);
+        std::thread::sleep(self.terminate_delay);
         self.terminate_result
     }
 }
@@ -136,7 +167,11 @@ impl FakeChild {
     }
 
     pub(crate) fn exit(&self, code: Option<i32>) {
-        let _ = self.exit.send(Exit { code });
+        let _ = self.exit.send(Some(Exit { code }));
+    }
+
+    pub(crate) fn panic_waiter(&self) {
+        let _ = self.exit.send(None);
     }
 
     /// Wait until the session has written `needle` to the child's input.

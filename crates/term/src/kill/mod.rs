@@ -6,7 +6,12 @@ use std::time::Duration;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{group_exists, pid_exists, terminate, KillTarget, KILL_CONFIRM};
+pub use unix::{group_exists, pid_exists, terminate, KillTarget};
+
+/// After the kill: how long to wait for the session's processes to be gone before giving up on
+/// confirming it (a process stuck in uninterruptible sleep, or a job that will not empty). The
+/// one value for every platform: the Unix kill and the port session (`port`) both use it.
+pub const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
 /// Platform-neutral kill: Unix -> [`terminate`]; Windows (later) -> job confirm. `true` means
 /// the session's processes are confirmed gone.
