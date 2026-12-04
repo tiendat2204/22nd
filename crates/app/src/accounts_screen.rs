@@ -54,7 +54,9 @@ pub struct ScreenModel<'a> {
     pub usage: Option<&'a UsageModel>,
     /// What runs in the background (`loading accounts…`).
     pub busy: Option<&'a str>,
-    /// Setup problem (`accounts unavailable: …`): management is off.
+    /// A notice shown instead of the tools: the setup problem (`accounts unavailable: …`,
+    /// management is off) or, where accounts are deferred (Windows before W3), the "arrive in
+    /// W3" notice from `AccountsPanel::screen_notice`.
     pub banner: Option<&'a str>,
     /// The last thing that went wrong (a login that could not start); sections stay usable.
     pub problem: Option<&'a str>,

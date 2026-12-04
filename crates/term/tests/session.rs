@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use twenty2nd_term::{palette, CommandSpec, Rgb, Screen, Session, Size};
 
-const TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a wait may take. Generous: it only matters when the condition never comes, and a
+/// loaded machine can delay a PTY child by seconds.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sh(script: &str) -> CommandSpec {
     CommandSpec {
@@ -142,7 +144,10 @@ fn exit_is_reported() {
     let s = spawn("exit 3");
     let start = Instant::now();
     while s.exited().is_none() {
-        assert!(start.elapsed() < TIMEOUT, "exit not reported within 3s");
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "exit not reported within {TIMEOUT:?}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(s.exited(), Some(twenty2nd_term::Exit { code: Some(3) }));
@@ -172,17 +177,15 @@ fn write_does_not_block_when_child_not_reading() {
     let t = Instant::now();
     s.write(&data).expect("write");
     let took = t.elapsed();
-    assert!(took < Duration::from_millis(50), "write() took {took:?}");
+    // A write that waited for the child would block for its whole `sleep 5`.
+    assert!(took < Duration::from_secs(2), "write() took {took:?}");
 }
 
 #[test]
 fn sync_update_times_out() {
-    let s = spawn("printf '\\033[?2026hSYNC'; sleep 3");
-    wait_for(
-        &s,
-        |scr| row_text(scr, 0).starts_with("SYNC"),
-        Duration::from_secs(1),
-    );
+    // The child stays alive (no exit flush): only the sync timeout can show SYNC.
+    let s = spawn("printf '\\033[?2026hSYNC'; sleep 60");
+    wait_for(&s, |scr| row_text(scr, 0).starts_with("SYNC"), TIMEOUT);
 }
 
 #[test]
@@ -194,7 +197,7 @@ fn sync_update_flushed_at_exit() {
 #[test]
 fn one_column_is_clamped() {
     let s = Session::spawn(sh("printf '中'"), Size { cols: 1, rows: 1 }).expect("spawn");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for(&s, |scr| scr.cells[0].ch == '中', TIMEOUT);
     assert_eq!(s.screen().size.cols, 2);
 }
 

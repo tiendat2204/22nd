@@ -9,7 +9,7 @@ use std::sync::Once;
 /// Point git at an empty home for the whole test process. Idempotent (runs once); call it from
 /// every fixture or harness constructor that can lead to git, before it spawns anything.
 ///
-/// Sets `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and removes `XDG_CONFIG_HOME`.
+/// Sets `GIT_CONFIG_GLOBAL` to the null device (`/dev/null`, `NUL` on Windows), `GIT_CONFIG_NOSYSTEM=1` and removes `XDG_CONFIG_HOME`.
 /// `HOME` becomes a directory under `target/`, unless it was already overridden (it is under
 /// the temp dir or `target/`): a test or runner that set its own fake home keeps it.
 pub fn isolate_git() {
@@ -28,10 +28,25 @@ pub fn isolate_git() {
             std::fs::create_dir_all(&home).expect("create the test home");
             std::env::set_var("HOME", &home);
         }
-        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_GLOBAL", twenty2nd_git::program::null_device());
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::remove_var("XDG_CONFIG_HOME");
     });
+}
+
+/// Where test fixtures live: `/tmp` on macOS (short paths, as before); Windows has no `/tmp`,
+/// so its temp dir.
+pub fn tmp_root() -> PathBuf {
+    if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+/// A fresh temp dir under [`tmp_root`], removed on drop.
+pub fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(tmp_root()).expect("temp dir")
 }
 
 fn target_dir() -> PathBuf {

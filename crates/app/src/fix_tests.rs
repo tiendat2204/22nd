@@ -270,6 +270,7 @@ fn another_groups_plus_moves_the_launcher() {
     assert!(h.view.launcher.is_none(), "its own plus toggles it off");
 }
 
+#[cfg(unix)]
 #[test]
 fn account_ids_are_quoted_in_the_launch_line() {
     let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
@@ -279,6 +280,7 @@ fn account_ids_are_quoted_in_the_launch_line() {
     assert_eq!(w[0].1, super::launcher_tests::line_for(&h, Tool::Claude, "work"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_picker_change_after_launch_changes_neither_the_line_nor_the_record() {
     let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
@@ -501,6 +503,7 @@ fn agents_running_at_startup_count_in_the_warnings_before_the_first_poll() {
     assert_eq!(v.agents_at_risk(&work), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn an_explicit_account_runs_the_shim_by_its_absolute_path() {
     let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
@@ -526,6 +529,7 @@ fn an_explicit_account_runs_the_shim_by_its_absolute_path() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_missing_shim_cancels_the_launch_and_records_nothing() {
     let (_dir, mut h) = super::launcher_tests::tools_harness_for_fix();
@@ -571,16 +575,24 @@ fn dividers_keep_every_group_a_usable_size() {
 
 /// Windows before W3: install answers `Unsupported`. That is expected, so the status line stays
 /// quiet; the Accounts screen says why; Claude still starts from the launcher with the system
-/// login (the bare command).
+/// login: the exact file discovery found, called with `&` (a bare name could pick a sibling
+/// `.ps1` that PowerShell's execution policy blocks). The fake `claude` sits on the panel's
+/// login `PATH`, as discovery needs it on every platform.
 #[test]
 fn deferred_accounts_are_quiet_and_agents_run_with_the_system_login() {
     let (dir, home) = temp_accounts();
-    std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+    let bin = dir.path().join("login-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Windows finds a tool by its `PATHEXT` suffix; Unix by its executable bit.
+    let exe_name = if cfg!(windows) { "claude.cmd" } else { "claude" };
+    let fake = bin.join(exe_name);
+    std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+    twenty2nd_os::perms::set_mode(&fake, 0o755).unwrap();
     let startup = crate::accounts_panel::Startup {
         install: |_| Err(twenty2nd_accounts::AccountError::Unsupported("accounts on Windows arrive in W3")),
         sync: |_| panic!("nothing to sync while accounts are deferred"),
     };
-    let mut h = Harness::with_startup(two_worktrees(), Some(home), startup);
+    let mut h = Harness::with_startup_on_path(two_worktrees(), Some(home), startup, bin);
     h.until(|v| {
         v.accounts
             .states()
@@ -594,12 +606,20 @@ fn deferred_accounts_are_quiet_and_agents_run_with_the_system_login() {
         Some("accounts on Windows arrive in W3")
     );
     assert!(h.view.accounts.take_messages().is_empty());
+    let exe = h
+        .view
+        .accounts
+        .tool_exe(Tool::Claude)
+        .expect("claude found on the login PATH")
+        .to_owned();
+    assert_eq!(exe.file_name().unwrap(), exe_name);
     let before = wait_writes(&mut h, 0).len();
     h.view.launch_agent(Tool::Claude, None);
     let w = wait_writes(&mut h, before + 1);
     assert_eq!(w.len(), before + 1, "nothing typed");
     let (id, line) = w[before].clone();
-    assert_eq!(line, b"claude\r");
+    let want = format!("& '{}'\r", exe.to_string_lossy().replace('\'', "''"));
+    assert_eq!(String::from_utf8(line).unwrap(), want);
     assert_eq!(h.view.message, None);
     make_agent(&mut h, id);
     h.until(|v| v.agent_accounts.get(id).is_some());

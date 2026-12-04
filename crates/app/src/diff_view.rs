@@ -1019,9 +1019,10 @@ mod tests {
             o
         }
 
-        /// Frames until some text on screen satisfies `want` (5 s at most).
+        /// Frames until some text on screen satisfies `want` (30 s at most: a loaded machine
+        /// can take seconds to start a git process; it only matters when the test fails).
         fn until_text(&mut self, want: impl Fn(&[String]) -> bool) -> Vec<String> {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let (_, out) = self.frame(vec![]);
                 let t = texts(&out);
@@ -1229,13 +1230,15 @@ mod tests {
         for _ in 0..5 {
             shown = texts(&h.frame(vec![]).1);
         }
-        assert!(t0.elapsed() < Duration::from_secs(1), "frames blocked");
+        // The jobs are gated and the gate stays shut: a frame that waited for one would hang,
+        // so the bound only has to separate "returns" from "never returns".
+        assert!(t0.elapsed() < Duration::from_secs(10), "frames blocked");
         assert!(has_sub(&shown, "loading"), "{shown:?}");
         files_tx.send(()).unwrap();
         // Now the diff job is blocked: the list is up, the diff pane says loading.
         let t = h.until_text(|t| has(t, "a.rs"));
         assert!(has_sub(&t, "loading diff"), "{t:?}");
-        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(30));
         diff_tx.send(()).unwrap();
         h.until_text(|t| has(t, "added"));
     }
@@ -1246,12 +1249,22 @@ mod tests {
         put(d.path(), "mod.txt", "changed\n");
         let mut h = Harness::git(d.path());
         h.until_text(|t| has(t, "changed"));
-        let (_, out) = h.frame(vec![]);
-        let delay = out
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .expect("root viewport");
+        // Settled: no job in flight, so the view stops asking for frames. A late job (the
+        // status refresh, the list reload) may still wake it once or twice under load, so
+        // look for the quiet frame instead of insisting on the very next one.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let delay = loop {
+            let (_, out) = h.frame(vec![]);
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .expect("root viewport");
+            if delay >= Duration::from_secs(1) || Instant::now() > deadline {
+                break delay;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(delay >= Duration::from_secs(1), "repaint after {delay:?}");
     }
 
@@ -1389,6 +1402,14 @@ mod tests {
         });
         let mut h = Harness::with(Path::new("/x"), rec.clone());
         h.until_text(|t| has(t, "f000.rs"));
+        // Wait until f000's diff job really is inside git (stuck at the gate): only then does
+        // moving on leave a stale job behind.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rec.calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "f000's diff never started");
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // f000's diff is stuck in git; the user moves on twice meanwhile.
         h.key(Key::ArrowDown);
         h.key(Key::ArrowDown);

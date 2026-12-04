@@ -15,9 +15,15 @@ use twenty2nd_proto::ScreenUpdate;
 use twenty2nd_term::{palette, Cell, CommandSpec, Exit, Match, Size};
 
 fn tmp() -> tempfile::TempDir {
+    // macOS keeps `/tmp` (short paths); Windows has no `/tmp`, so its temp dir.
+    let root = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from("/tmp")
+    };
     tempfile::Builder::new()
         .prefix("22nd-proto-")
-        .tempdir_in("/tmp")
+        .tempdir_in(root)
         .expect("tempdir")
 }
 

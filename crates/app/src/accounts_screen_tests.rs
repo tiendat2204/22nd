@@ -2,17 +2,21 @@
 // root and a fake `$HOME`, with a fake usage fetcher: no Keychain, no network, no real CLI.
 
 use super::*;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use twenty2nd_usage::{
     AccountRef, FetchControl, Fetcher, ServiceConfig, UsageReport, UsageService, UsageTarget,
     Window,
 };
 
 /// Claude's system login has a 5h window at 42%; everything else is unknown.
+#[cfg(unix)]
 struct FakeFetcher {
     calls: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 impl Fetcher for FakeFetcher {
     fn fetch(&self, t: &UsageTarget, _: &FetchControl) -> UsageReport {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -31,6 +35,7 @@ impl Fetcher for FakeFetcher {
 
 /// A view with a Claude account `work`, `~/.claude` present, a fake usage service and the
 /// screen's frames run until the account shows.
+#[cfg(unix)]
 fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
@@ -91,6 +96,7 @@ fn has_text(out: &egui::FullOutput, text: &str) -> bool {
     find_text(out, text).is_some()
 }
 
+#[cfg(unix)]
 fn click_text(h: &mut Harness, text: &str) {
     let out = h.frame(vec![]);
     let r = find_text(&out, text).unwrap_or_else(|| panic!("no text {text:?} on screen"));
@@ -124,6 +130,7 @@ fn cmd_comma_opens_the_screen_and_esc_returns() {
     assert!(has_text(&out, "WORKTREES"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_back_button_returns() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -139,6 +146,7 @@ fn manage_in_the_sidebar_opens_the_screen() {
     assert!(h.view.accounts.screen_open());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_screen_lists_installed_tools_and_their_accounts() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -152,6 +160,7 @@ fn the_screen_lists_installed_tools_and_their_accounts() {
     assert!(has_text(&out, "USAGE QUOTA"));
 }
 
+#[cfg(unix)]
 #[test]
 fn quota_shows_bars_where_known_and_a_dash_where_not() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -163,6 +172,7 @@ fn quota_shows_bars_where_known_and_a_dash_where_not() {
     assert!(has_text(&out, "network error"));
 }
 
+#[cfg(unix)]
 #[test]
 fn remove_needs_the_confirm_band() {
     let (mut h, _dir, home, _calls) = screen_harness();
@@ -191,6 +201,7 @@ fn remove_needs_the_confirm_band() {
     assert!(home.accounts(Tool::Claude).unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn esc_closes_the_band_before_the_screen() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -203,6 +214,7 @@ fn esc_closes_the_band_before_the_screen() {
     assert!(!h.view.accounts.screen_open());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_switches_call_the_service() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -226,6 +238,7 @@ fn the_switches_call_the_service() {
     assert!(has_text(&out, "not Always Allow"));
 }
 
+#[cfg(unix)]
 #[test]
 fn quota_refresh_goes_through_the_service() {
     let (mut h, _dir, _home, calls) = screen_harness();
@@ -237,6 +250,7 @@ fn quota_refresh_goes_through_the_service() {
     assert_eq!(calls.load(Ordering::SeqCst), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn log_in_on_the_screen_opens_a_login_tab() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -252,6 +266,7 @@ fn log_in_on_the_screen_opens_a_login_tab() {
     assert!(has_text(&h.frame(vec![]), "WORKTREES"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -267,6 +282,7 @@ fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
     assert!(has_text(&out, "waiting for the daemon"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_running_pane_keeps_the_account_it_was_launched_with() {
     use crate::session_accounts::Launched;
@@ -319,6 +335,7 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     assert_eq!(quota_account, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_screen_passes_the_square_shape_audit() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -329,6 +346,7 @@ fn the_screen_passes_the_square_shape_audit() {
     twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
 }
 
+#[cfg(unix)]
 #[test]
 fn an_adopted_agent_gets_no_quota_not_the_pickers() {
     let (mut h, _dir, _home, _calls) = screen_harness();
@@ -349,6 +367,7 @@ fn an_adopted_agent_gets_no_quota_not_the_pickers() {
     assert_eq!(h.view.accounts.status_quota(own).unwrap().text, "CLAUDE 5h 42%");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_claude_section_carries_the_mcp_note() {
     let (mut h, _dir, _home, _calls) = screen_harness();

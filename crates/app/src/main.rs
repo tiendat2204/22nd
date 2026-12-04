@@ -130,6 +130,21 @@ impl eframe::App for App {
     }
 }
 
+/// Appends one `unix-seconds message` line to `<root>/22nd.log`. Best effort: the app is already
+/// failing open, so a log that cannot be written is ignored.
+#[cfg(any(windows, test))]
+fn fail_open_log(root: &std::path::Path, message: &str) {
+    use std::io::Write as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("22nd.log"))
+        .and_then(|mut f| writeln!(f, "{now} {message}"));
+}
+
 /// The 256 px app icon (the bundle uses `22nd.icns`; this one is for `cargo run`).
 fn app_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/22nd-256.png"))
@@ -140,9 +155,7 @@ fn main() -> eframe::Result {
     // Before anything can load a DLL by bare name (portable-pty's `conpty.dll` on the first
     // terminal): only System32 and the app's own directory are searched.
     #[cfg(windows)]
-    if let Err(e) = dll_search::restrict_dll_search() {
-        eprintln!("22nd: cannot restrict the DLL search path: {e}");
-    }
+    let dll_search_error = dll_search::restrict_dll_search().err();
     let args = wiring::parse_args(std::env::args().skip(1));
     let paths = match Paths::from_env() {
         Ok(p) => p,
@@ -153,6 +166,14 @@ fn main() -> eframe::Result {
     };
     if let Err(e) = paths.ensure() {
         eprintln!("22nd: cannot create {}: {e}", paths.root.display());
+    }
+    // Fail open, but not silently: a release Windows build has no console, so the line also
+    // goes to `22nd.log` under the data root (needs the root, hence after `ensure`).
+    #[cfg(windows)]
+    if let Some(e) = dll_search_error {
+        let line = format!("cannot restrict the DLL search path: {e}");
+        eprintln!("22nd: {line}");
+        fail_open_log(&paths.root, &line);
     }
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
@@ -206,4 +227,27 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod fail_open_log_tests {
+    use super::fail_open_log;
+
+    #[test]
+    fn appends_lines_to_the_data_root_log() {
+        let dir = crate::test_env::tempdir();
+        fail_open_log(dir.path(), "first");
+        fail_open_log(dir.path(), "second");
+        let text = std::fs::read_to_string(dir.path().join("22nd.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" first") && lines[1].ends_with(" second"));
+    }
+
+    #[test]
+    fn a_missing_root_is_ignored() {
+        let dir = crate::test_env::tempdir();
+        fail_open_log(&dir.path().join("nope"), "lost");
+        assert!(!dir.path().join("nope").exists());
+    }
 }

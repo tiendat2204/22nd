@@ -368,6 +368,10 @@ impl Launcher {
     }
 
     #[cfg(test)]
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "used by the Unix-only account tests")
+    )]
     pub fn submenu_open(&self) -> bool {
         self.sub.is_some()
     }
