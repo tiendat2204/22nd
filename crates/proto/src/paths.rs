@@ -17,29 +17,75 @@ pub struct Paths {
 
 /// The data root: `$TWENTY2ND_HOME` when set and non-empty; else Mac `$HOME/Library/Application
 /// Support/22nd`, Windows `%APPDATA%\22nd` (joined with `\`). Errors (never guesses) when the
-/// platform's variable is missing: guessing a system path would put private state somewhere
-/// shared. Pure: `env` is the only input.
+/// platform's variable is missing, so private state never lands somewhere shared. Pure: `env` is
+/// the only input.
+///
+/// A `TWENTY2ND_HOME` that is not absolute on the target platform (`Path::is_absolute` on Mac,
+/// `winpath::is_rooted` on Windows) is an `InvalidInput` error, as is a relative `%APPDATA%`: a
+/// data root resolved against the CWD is never wanted. On Windows both variables must also be
+/// valid Unicode (`InvalidData` otherwise; a lossy form would name a different directory). Mac
+/// uses the `OsString` bytes as-is; a relative `HOME` is not checked there (unchanged behavior).
 pub fn data_root_for(p: Platform, env: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
     let get = |k: &str| env(k).filter(|v| !v.is_empty());
+    let invalid = |kind, msg: String| io::Error::new(kind, msg);
+    let windows_str = |k: &str, v: OsString| {
+        v.into_string().map_err(|_| {
+            invalid(
+                io::ErrorKind::InvalidData,
+                format!("{k} is not valid Unicode"),
+            )
+        })
+    };
     if let Some(root) = get("TWENTY2ND_HOME") {
-        return Ok(root.into());
+        return match p {
+            Platform::Mac => {
+                let root = PathBuf::from(root);
+                if root.is_absolute() {
+                    Ok(root)
+                } else {
+                    Err(invalid(
+                        io::ErrorKind::InvalidInput,
+                        format!("TWENTY2ND_HOME must be an absolute path, got {root:?}"),
+                    ))
+                }
+            }
+            Platform::Windows => {
+                let root = windows_str("TWENTY2ND_HOME", root)?;
+                if winpath::is_rooted(&root) {
+                    Ok(PathBuf::from(root))
+                } else {
+                    Err(invalid(
+                        io::ErrorKind::InvalidInput,
+                        format!("TWENTY2ND_HOME must be an absolute path, got {root:?}"),
+                    ))
+                }
+            }
+        };
     }
-    let missing = |what: &str| io::Error::new(io::ErrorKind::NotFound, what.to_string());
     match p {
         Platform::Mac => {
-            let home = PathBuf::from(
-                get("HOME").ok_or_else(|| missing("neither TWENTY2ND_HOME nor HOME is set"))?,
-            );
+            let home = PathBuf::from(get("HOME").ok_or_else(|| {
+                invalid(
+                    io::ErrorKind::NotFound,
+                    "neither TWENTY2ND_HOME nor HOME is set".into(),
+                )
+            })?);
             Ok(home.join("Library/Application Support/22nd"))
         }
         Platform::Windows => {
-            let appdata = get("APPDATA")
-                .ok_or_else(|| missing("neither TWENTY2ND_HOME nor APPDATA is set"))?;
-            // Non-UTF-8 is not representable as a `winpath` string; the lossy form would name
-            // a different directory, so refuse instead.
-            let appdata = appdata.into_string().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "APPDATA is not valid Unicode")
+            let appdata = get("APPDATA").ok_or_else(|| {
+                invalid(
+                    io::ErrorKind::NotFound,
+                    "neither TWENTY2ND_HOME nor APPDATA is set (or both are empty)".into(),
+                )
             })?;
+            let appdata = windows_str("APPDATA", appdata)?;
+            if !winpath::is_rooted(&appdata) {
+                return Err(invalid(
+                    io::ErrorKind::InvalidInput,
+                    format!("APPDATA must be an absolute path, got {appdata:?}"),
+                ));
+            }
             Ok(PathBuf::from(winpath::join(&appdata, "22nd")))
         }
     }
@@ -98,13 +144,9 @@ mod tests {
 
     #[test]
     fn override_wins_on_both_platforms() {
-        let e = [
-            ("TWENTY2ND_HOME", "/x/y"),
-            ("HOME", "/h"),
-            ("APPDATA", "C:\\A"),
-        ];
-        assert_eq!(root(Platform::Mac, &e).unwrap(), "/x/y");
-        assert_eq!(root(Platform::Windows, &e).unwrap(), "/x/y");
+        let e = |h: &'static str| [("TWENTY2ND_HOME", h), ("HOME", "/h"), ("APPDATA", "C:\\A")];
+        assert_eq!(root(Platform::Mac, &e("/x/y")).unwrap(), "/x/y");
+        assert_eq!(root(Platform::Windows, &e("D:\\x\\y")).unwrap(), "D:\\x\\y");
     }
 
     #[test]
@@ -146,5 +188,63 @@ mod tests {
         let e = [("HOME", "/h"), ("USERPROFILE", "C:\\Users\\u")];
         assert!(root(Platform::Windows, &e).is_err());
         assert!(root(Platform::Windows, &[("APPDATA", "")]).is_err());
+    }
+
+    #[test]
+    fn windows_relative_appdata_errors() {
+        for bad in ["foo", "C:foo", "\\x", ".\\x"] {
+            let e = root(Platform::Windows, &[("APPDATA", bad)]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(e.to_string().contains("APPDATA"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn windows_unc_and_verbatim_appdata_accepted() {
+        assert_eq!(
+            root(Platform::Windows, &[("APPDATA", "\\\\server\\share")]).unwrap(),
+            "\\\\server\\share\\22nd"
+        );
+        assert_eq!(
+            root(Platform::Windows, &[("APPDATA", "\\\\?\\C:\\x")]).unwrap(),
+            "\\\\?\\C:\\x\\22nd"
+        );
+    }
+
+    #[test]
+    fn relative_override_errors_on_both_platforms() {
+        let e = [
+            ("TWENTY2ND_HOME", "rel/dir"),
+            ("HOME", "/h"),
+            ("APPDATA", "C:\\A"),
+        ];
+        for p in [Platform::Mac, Platform::Windows] {
+            let err = root(p, &e).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p:?}");
+            assert!(err.to_string().contains("TWENTY2ND_HOME"), "{err}");
+        }
+        // Rooted per platform: a Windows path is not a Mac absolute path and vice versa.
+        assert!(root(Platform::Windows, &[("TWENTY2ND_HOME", "C:\\d")]).is_ok());
+        assert!(root(Platform::Mac, &[("TWENTY2ND_HOME", "C:\\d")]).is_err());
+        assert!(root(Platform::Windows, &[("TWENTY2ND_HOME", "/d")]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_non_unicode_variables_error_mac_keeps_them() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![b'/', 0xff, b'x']);
+        for var in ["APPDATA", "TWENTY2ND_HOME"] {
+            let b = bad.clone();
+            let f = move |k: &str| (k == var).then(|| b.clone());
+            let e = data_root_for(Platform::Windows, &f).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{var}");
+        }
+        let b = bad.clone();
+        let f = move |k: &str| (k == "TWENTY2ND_HOME").then(|| b.clone());
+        assert_eq!(
+            data_root_for(Platform::Mac, &f).unwrap(),
+            PathBuf::from(bad)
+        );
     }
 }
