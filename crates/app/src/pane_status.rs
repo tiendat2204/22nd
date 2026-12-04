@@ -129,6 +129,31 @@ mod tests {
             PaneStatus::None
         );
         t.forget(1);
+        // After forget a fresh update starts clean: no stale Done.
+        let mut t = StatusTracker::default();
+        t.update(1, &RUN(), false);
+        t.forget(1);
+        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
+    }
+
+    #[test]
+    fn done_then_running_again_clears_done() {
+        let mut t = StatusTracker::default();
+        t.update(1, &RUN(), false);
+        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
+        assert_eq!(t.update(1, &RUN(), false), PaneStatus::Running);
+        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
+    }
+
+    #[test]
+    fn agent_removed_while_done_is_none() {
+        let mut t = StatusTracker::default();
+        t.update(1, &RUN(), false);
+        assert_eq!(
+            t.update(1, &AgentStatus::default(), false),
+            PaneStatus::None
+        );
+        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
     }
 
     #[test]

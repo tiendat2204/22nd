@@ -34,3 +34,21 @@ fn idle_is_faint_at_reduced_alpha() {
     assert_eq!(c.fill, t.faint.gamma_multiply(0.55));
     assert!(c.fill.a() < t.faint.a());
 }
+
+#[test]
+fn waiting_paints_halo_and_dot() {
+    let shapes = paint(MarkKind::Waiting);
+    let circles = shapes
+        .iter()
+        .filter(|s| matches!(s, Shape::Circle(_)))
+        .count();
+    assert_eq!(circles, 2);
+}
+
+#[test]
+fn running_paints_a_path() {
+    let shapes = paint(MarkKind::Running);
+    assert!(shapes
+        .iter()
+        .any(|s| matches!(s, Shape::Path(_) | Shape::LineSegment { .. })));
+}
