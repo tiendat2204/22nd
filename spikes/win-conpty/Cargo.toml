@@ -1,0 +1,18 @@
+[package]
+name = "twenty2nd-win-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Throwaway W1 spike: ConPTY + PowerShell + OSC 7/133/9;9 + Vietnamese IME in an egui window"
+
+[[bin]]
+name = "win-conpty"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+
+[lints]
+workspace = true

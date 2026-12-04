@@ -3698,6 +3698,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-win-spike"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "eframe",
+ "portable-pty",
+]
+
+[[package]]
 name = "type-map"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
