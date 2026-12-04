@@ -1,0 +1,37 @@
+//! Build-time rasterised provider logos.
+
+use twenty2nd_ui::logos::{raster, texture, Logo};
+
+#[test]
+fn logos_are_square_and_have_transparent_corners() {
+    for logo in [Logo::Claude, Logo::OpenAi] {
+        for dark in [false, true] {
+            for px in [16u32, 32, 48] {
+                let rgba = raster(logo, px, dark);
+                assert_eq!(rgba.len(), (px * px * 4) as usize, "{logo:?} {px}");
+                assert_eq!(rgba[3], 0, "{logo:?} {px} corner (0,0) is transparent");
+                assert!(rgba.chunks(4).any(|p| p[3] > 0), "{logo:?} {px} has ink");
+            }
+        }
+    }
+}
+
+#[test]
+fn openai_mark_follows_the_theme() {
+    let ink = |dark| {
+        let px = raster(Logo::OpenAi, 48, dark);
+        let p = px.chunks(4).find(|p| p[3] == 255).expect("opaque pixel");
+        [p[0], p[1], p[2]]
+    };
+    assert_eq!(ink(true), [255, 255, 255]);
+    assert_eq!(ink(false), [0, 0, 0]);
+}
+
+#[test]
+fn texture_is_cached_per_size() {
+    let ctx = egui::Context::default();
+    let a = texture(&ctx, Logo::Claude, 32, true);
+    let b = texture(&ctx, Logo::Claude, 32, true);
+    assert_eq!(a.id(), b.id());
+    assert_eq!(a.resolution(), [32, 32]);
+}

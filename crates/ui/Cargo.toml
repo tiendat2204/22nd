@@ -13,3 +13,6 @@ egui = "0.38"
 
 [lints]
 workspace = true
+
+[build-dependencies]
+resvg = "=0.50.0"

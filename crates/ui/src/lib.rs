@@ -10,6 +10,7 @@ pub mod audit;
 pub mod badge;
 pub mod fonts;
 pub mod icons;
+pub mod logos;
 pub mod paint;
 pub mod plate;
 pub mod style;

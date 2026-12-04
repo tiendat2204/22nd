@@ -89,6 +89,14 @@ icons! {
     CircleHelp = '\u{e082}', "circle-help", "unknown";
     CornerDownLeft = '\u{e0a1}', "corner-down-left", "confirm";
     Ellipsis = '\u{e0b6}', "ellipsis", "more";
+    Settings = '\u{e154}', "settings", "settings";
+    PanelLeft = '\u{e12a}', "panel-left", "toggle sidebar";
+    Maximize2 = '\u{e113}', "maximize-2", "maximise pane";
+    Minimize2 = '\u{e11b}', "minimize-2", "restore pane";
+    ChevronsUpDown = '\u{e211}', "chevrons-up-down", "picker";
+    Terminal = '\u{e181}', "terminal", "terminal";
+    Eye = '\u{e0ba}', "eye", "view";
+    Command = '\u{e09a}', "command", "command key";
 }
 
 impl fmt::Display for Icon {
