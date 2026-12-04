@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>22nd UI B+C</title>
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root, [data-theme="dark"] {
+  --bg:#0b0b0e; --panel:#111116; --surf:#1c1c22; --rule:#2a2a31; --rule2:#1d1d23;
+  --fg:#f4f4f5; --dim:#c4c4cc; --faint:#8b8b96; --sel:#16223a;
+  --accent:#60a5fa; --run:#4ade80; --wait:#facc15; --err:#f87171;
+  --claude:#e8825a; --codex:#a78bfa; --shell:#8b8b96;
+  --term-fg:#f4f4f5;
+}
+[data-theme="contrast"] {
+  --bg:#000000; --panel:#08080a; --surf:#18181d; --rule:#3a3a42; --rule2:#24242a;
+  --fg:#ffffff; --dim:#dcdce2; --faint:#a6a6b0; --sel:#1a2a48;
+  --accent:#7cb8ff; --term-fg:#ffffff;
+}
+[data-theme="light"] {
+  --bg:#fafafa; --panel:#f1f1f3; --surf:#e4e4e8; --rule:#d4d4da; --rule2:#e6e6ea;
+  --fg:#18181b; --dim:#3f3f46; --faint:#6b6b75; --sel:#dbe8fd;
+  --accent:#2563eb; --run:#16a34a; --wait:#b45309; --err:#dc2626;
+  --claude:#c2410c; --codex:#7c3aed; --shell:#6b6b75; --term-fg:#18181b;
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:#050506; color:#e4e4e7; font-family:'IBM Plex Mono',ui-monospace,monospace; padding:24px; }
+.page-h { max-width:1400px; margin:0 auto 14px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+.page-h h1 { font-size:15px; font-weight:600; }
+.page-h p { font-size:12px; color:#a1a1aa; }
+.switch { display:flex; gap:6px; margin-left:auto; }
+.switch button { font:inherit; font-size:12px; background:#18181b; color:#e4e4e7; border:1px solid #3f3f46; padding:5px 10px; cursor:pointer; }
+.switch button.on { background:#2563eb; border-color:#2563eb; color:#fff; }
+.notes { max-width:1400px; margin:10px auto 26px; font-size:12px; color:#a1a1aa; line-height:1.7; }
+.notes b { color:#e4e4e7; }
+
+/* window */
+.win { max-width:1400px; margin:0 auto; height:760px; background:var(--bg); color:var(--fg); border:1px solid var(--rule); display:grid; grid-template-columns:270px 1fr; grid-template-rows:38px 1fr 30px; font-size:13px; overflow:hidden; }
+.title { grid-column:1; display:flex; align-items:center; gap:8px; padding:0 14px; border-bottom:1px solid var(--rule); border-right:1px solid var(--rule); }
+.dots i { display:inline-block; width:11px; height:11px; border-radius:50%; margin-right:5px; }
+.dots i:nth-child(1){background:#ff5f57}.dots i:nth-child(2){background:#febc2e}.dots i:nth-child(3){background:#28c840}
+.brand { font-family:'Doto'; font-weight:800; font-size:17px; }
+.ver { margin-left:auto; font-size:10.5px; color:var(--faint); }
+.tabs { grid-column:2; display:flex; border-bottom:1px solid var(--rule); }
+.tab { display:flex; align-items:center; gap:8px; padding:0 14px; border-right:1px solid var(--rule); color:var(--dim); font-size:12.5px; position:relative; }
+.tab.on { background:var(--panel); color:var(--fg); }
+.tab.on::after { content:''; position:absolute; left:0; right:0; top:0; height:2px; background:var(--accent); }
+.tab .x { color:var(--faint); font-size:11px; }
+.tab.plus { color:var(--faint); }
+.ico { width:15px; height:15px; display:inline-grid; place-items:center; font-size:9px; font-weight:600; color:#fff; flex:none; }
+.ico.claude { background:var(--claude); }
+.ico.codex { background:var(--codex); }
+.ico.shell { background:transparent; border:1px solid var(--shell); color:var(--shell); }
+.spin { width:10px; height:10px; border:2px solid var(--run); border-right-color:transparent; border-radius:50%; animation:sp 0.9s linear infinite; flex:none; }
+@keyframes sp { to { transform:rotate(360deg); } }
+.dot { width:8px; height:8px; border-radius:50%; flex:none; }
+.dot.wait { background:var(--wait); box-shadow:0 0 0 3px color-mix(in srgb,var(--wait) 25%,transparent); }
+.dot.done { background:var(--run); }
+.dot.idle { background:var(--faint); opacity:.6; }
+
+/* sidebar */
+.side { grid-row:2; border-right:1px solid var(--rule); display:flex; flex-direction:column; min-height:0; }
+.side-h { padding:14px 14px 8px; }
+.side-h h2 { font-family:'Doto'; font-weight:800; font-size:24px; letter-spacing:.5px; }
+.side-h .meta { font-size:11px; color:var(--faint); margin-top:4px; letter-spacing:.06em; }
+.cap { font-size:11px; letter-spacing:.1em; text-transform:uppercase; color:var(--dim); }
+.cols { display:flex; justify-content:space-between; padding:6px 14px; border-top:1px solid var(--rule); border-bottom:1px solid var(--rule); }
+.repo { display:flex; align-items:center; gap:8px; padding:8px 14px; font-weight:600; }
+.repo .sq { width:14px; height:14px; background:var(--accent); opacity:.85; }
+.repo .sq.b { background:#f472b6; } .repo .sq.c { background:#34d399; }
+.repo .lang { margin-left:auto; font-size:11px; color:var(--faint); font-weight:400; }
+.wt { display:flex; align-items:center; gap:8px; padding:7px 14px 7px 26px; color:var(--dim); border-left:2px solid transparent; }
+.wt.on { background:var(--sel); color:var(--fg); border-left-color:var(--accent); }
+.wt .delta { margin-left:auto; font-size:11px; color:var(--faint); }
+.wt .delta.dirty { color:var(--wait); }
+.wt .st { font-size:10.5px; letter-spacing:.06em; padding:1px 6px; border:1px solid var(--rule); color:var(--faint); }
+.wt .st.run { color:var(--run); border-color:color-mix(in srgb,var(--run) 45%,transparent); }
+.wt .st.wait { color:var(--wait); border-color:color-mix(in srgb,var(--wait) 45%,transparent); }
+.side-fill { flex:1; }
+.counts { border-top:1px solid var(--rule); }
+.counts div { display:flex; justify-content:space-between; padding:6px 14px; border-bottom:1px solid var(--rule2); font-size:11px; letter-spacing:.08em; color:var(--dim); }
+.counts .n.run { color:var(--run); } .counts .n.wait { color:var(--wait); }
+.foot { display:flex; align-items:center; gap:4px; padding:6px 10px; border-top:1px solid var(--rule); }
+.foot .btn { width:30px; height:28px; display:grid; place-items:center; color:var(--dim); font-size:15px; border:1px solid transparent; position:relative; }
+.foot .btn.hi { border-color:var(--rule); background:var(--panel); color:var(--fg); }
+.foot .acct { margin-left:auto; display:flex; gap:6px; align-items:center; font-size:11px; color:var(--faint); }
+.badge { position:absolute; top:3px; right:4px; width:6px; height:6px; border-radius:50%; background:var(--wait); }
+
+/* panes */
+.main { grid-row:2; display:grid; grid-template-columns:1fr 1fr; min-height:0; }
+.pane { display:flex; flex-direction:column; min-width:0; border-right:1px solid var(--rule); position:relative; }
+.pane.active { outline:2px solid var(--accent); outline-offset:-2px; }
+.pane.dim .body { opacity:.55; }
+.ph { display:flex; align-items:center; gap:8px; padding:7px 12px; border-bottom:1px solid var(--rule); font-size:12px; color:var(--dim); }
+.ph .r { margin-left:auto; color:var(--faint); font-size:11px; }
+.body { padding:12px 14px; font-size:13.5px; line-height:21px; color:var(--term-fg); white-space:pre-wrap; overflow:hidden; }
+.g { color:var(--run); } .y { color:var(--wait); } .b { color:var(--accent); } .m { color:var(--codex); } .o { color:var(--claude); } .f { color:var(--faint); }
+.cur { display:inline-block; width:8px; height:16px; background:var(--fg); vertical-align:-3px; }
+
+/* status bar */
+.sbar { grid-column:1 / -1; display:flex; align-items:center; gap:14px; padding:0 12px; border-top:1px solid var(--rule); font-size:11.5px; color:var(--dim); white-space:nowrap; overflow:hidden; }
+.sbar .ws { background:var(--fg); color:var(--bg); padding:1px 6px; font-weight:600; }
+.sbar .sep { width:1px; height:14px; background:var(--rule); }
+.use { display:flex; align-items:center; gap:7px; }
+.bar { width:46px; height:6px; background:var(--surf); position:relative; overflow:hidden; }
+.bar i { position:absolute; inset:0 auto 0 0; }
+.ok { background:var(--run); } .mid { background:var(--wait); } .hot { background:var(--err); }
+.t-ok { color:var(--run); } .t-mid { color:var(--wait); } .t-hot { color:var(--err); }
+.sbar .r { margin-left:auto; display:flex; gap:12px; align-items:center; }
+.pill { padding:1px 6px; border:1px solid var(--rule); }
+
+/* popover */
+.pop { position:absolute; left:14px; bottom:44px; width:330px; background:var(--panel); border:1px solid var(--rule); box-shadow:0 12px 40px rgba(0,0,0,.45); font-size:12.5px; z-index:5; }
+.pop h4 { padding:10px 12px; border-bottom:1px solid var(--rule); display:flex; justify-content:space-between; font-weight:600; }
+.pop h4 span { color:var(--faint); font-weight:400; font-size:11px; }
+.prow { padding:10px 12px; border-bottom:1px solid var(--rule2); }
+.prow .top { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+.prow .who { color:var(--faint); font-size:11px; margin-left:auto; }
+.ub { display:grid; grid-template-columns:44px 1fr 38px 62px; gap:8px; align-items:center; font-size:11px; color:var(--dim); margin-top:4px; }
+.ub .bar { width:100%; }
+.pop .act { display:flex; gap:8px; padding:10px 12px; }
+.btn2 { padding:4px 10px; border:1px solid var(--rule); color:var(--fg); font-size:11.5px; }
+.btn2.pri { background:var(--accent); border-color:var(--accent); color:#fff; }
+
+/* settings */
+.set { max-width:1400px; margin:30px auto 0; height:640px; background:var(--bg); color:var(--fg); border:1px solid var(--rule); display:grid; grid-template-columns:230px 1fr; font-size:13px; }
+.nav { border-right:1px solid var(--rule); padding:14px 0; }
+.nav h3 { font-family:'Doto'; font-weight:800; font-size:20px; padding:0 16px 12px; }
+.nav a { display:flex; gap:10px; align-items:center; padding:8px 16px; color:var(--dim); border-left:2px solid transparent; }
+.nav a.on { background:var(--sel); color:var(--fg); border-left-color:var(--accent); }
+.content { padding:22px 28px; overflow:auto; }
+.content h4 { font-size:11px; letter-spacing:.1em; text-transform:uppercase; color:var(--dim); margin:4px 0 12px; }
+.themes { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:26px; }
+.th { border:1px solid var(--rule); cursor:pointer; }
+.th.on { outline:2px solid var(--accent); outline-offset:-1px; }
+.th .sw { height:74px; display:grid; grid-template-columns:28% 1fr; }
+.th .sw div:first-child { border-right:1px solid rgba(128,128,128,.3); padding:6px; }
+.th .sw div:last-child { padding:8px; font-size:10px; line-height:15px; }
+.th .lbl { padding:7px 10px; font-size:12px; border-top:1px solid var(--rule); display:flex; justify-content:space-between; }
+.th .lbl span { color:var(--faint); font-size:11px; }
+.row { display:flex; align-items:center; gap:16px; padding:11px 0; border-bottom:1px solid var(--rule2); }
+.row .k { width:260px; }
+.row .k small { display:block; color:var(--faint); font-size:11px; margin-top:2px; }
+.slider { flex:0 0 220px; height:4px; background:var(--surf); position:relative; }
+.slider i { position:absolute; left:0; top:0; bottom:0; width:55%; background:var(--accent); }
+.slider b { position:absolute; left:55%; top:-5px; width:14px; height:14px; background:var(--fg); transform:translateX(-50%); }
+.seg { display:flex; border:1px solid var(--rule); }
+.seg span { padding:4px 10px; font-size:12px; color:var(--dim); border-right:1px solid var(--rule); }
+.seg span:last-child { border-right:0; }
+.seg span.on { background:var(--accent); color:#fff; }
+.tog { width:34px; height:18px; background:var(--accent); position:relative; }
+.tog::after { content:''; position:absolute; right:2px; top:2px; width:14px; height:14px; background:#fff; }
+.tog.off { background:var(--surf); } .tog.off::after { left:2px; right:auto; background:var(--faint); }
+.label-c { font-size:11px; color:var(--faint); }
+</style>
+</head>
+<body>
+
+<div class="page-h">
+  <h1>22nd · Hướng B + C · bản phác thảo 1</h1>
+  <p>Bấm để đổi chủ đề màu (phần C):</p>
+  <div class="switch">
+    <button class="on" onclick="setTheme('dark',this)">22nd Dark</button>
+    <button onclick="setTheme('contrast',this)">Tương phản cao</button>
+    <button onclick="setTheme('light',this)">Sáng</button>
+  </div>
+</div>
+<div class="notes">
+  <b>Màn chính.</b> Thanh quota ở đáy giống Orca (Claude + Codex: 5h và tuần, màu xanh → vàng → đỏ). Tab có trạng thái như Rex: vòng xoay = đang làm, chấm vàng = chờ bạn.
+  Ô đang gõ có viền xanh, ô còn lại mờ đi. Khối ACCOUNTS đã bỏ khỏi sidebar; thay bằng icon ⚙ ở góc dưới, bấm vào mở bảng nhỏ (đang mở sẵn để bạn xem). Chữ to hơn 1px, nhãn sáng hơn.
+</div>
+
+<div class="win" id="win">
+  <div class="title"><span class="dots"><i></i><i></i><i></i></span><span class="brand">22nd</span><span class="ver">v0.2.0</span></div>
+  <div class="tabs">
+    <div class="tab"><span class="ico claude">✳</span>claude<span class="spin"></span><span class="x">✕</span></div>
+    <div class="tab on"><span class="ico codex">◆</span>codex<span class="dot wait"></span><span class="x">✕</span></div>
+    <div class="tab"><span class="ico shell">$</span>zsh<span class="x">✕</span></div>
+    <div class="tab plus">＋</div>
+  </div>
+
+  <div class="side" style="position:relative">
+    <div class="side-h"><h2>WORKTREES</h2><div class="meta">03 REPOS · 05 TREES</div></div>
+    <div class="cols"><span class="cap">Branch</span><span class="cap">Δ · Agent</span></div>
+    <div class="repo"><span class="sq"></span>22nd<span class="lang">rust</span></div>
+    <div class="wt on"><span class="spin"></span>main<span class="delta dirty">Δ3</span><span class="st run">RUN</span></div>
+    <div class="wt"><span class="dot wait"></span>ui-colors<span class="delta">Δ0</span><span class="st wait">WAIT</span></div>
+    <div class="repo"><span class="sq b"></span>portfolio<span class="lang">next</span></div>
+    <div class="wt"><span class="dot idle"></span>main<span class="delta">Δ0</span><span class="st">IDLE</span></div>
+    <div class="repo"><span class="sq c"></span>shop-app<span class="lang">ts</span></div>
+    <div class="wt"><span class="dot done"></span>checkout<span class="delta dirty">Δ12</span><span class="st">DONE</span></div>
+    <div class="wt" style="color:var(--faint)">＋ Add repo<span class="delta">⌘O</span></div>
+    <div class="side-fill"></div>
+    <div class="counts">
+      <div><span>AGENTS RUNNING</span><span class="n run">01</span></div>
+      <div><span>WAITING ON YOU</span><span class="n wait">01</span></div>
+      <div><span>DIRTY FILES</span><span class="n">15</span></div>
+    </div>
+    <div class="foot">
+      <span class="btn hi" title="Cài đặt">⚙<span class="badge"></span></span>
+      <span class="btn" title="Trợ giúp">?</span>
+      <span class="acct"><span class="ico claude">✳</span>system<span class="ico codex">◆</span>work</span>
+    </div>
+
+    <div class="pop">
+      <h4>Tài khoản & quota <span>làm mới 2 phút trước ↻</span></h4>
+      <div class="prow">
+        <div class="top"><span class="ico claude">✳</span><b>Claude</b><span class="who">system ▾</span></div>
+        <div class="ub"><span>5h</span><span class="bar"><i class="ok" style="width:6%"></i></span><span class="t-ok">6%</span><span>3h 35m</span></div>
+        <div class="ub"><span>tuần</span><span class="bar"><i class="hot" style="width:84%"></i></span><span class="t-hot">84%</span><span>2d 7h</span></div>
+        <div class="ub"><span>Opus</span><span class="bar"><i class="mid" style="width:62%"></i></span><span class="t-mid">62%</span><span>2d 7h</span></div>
+      </div>
+      <div class="prow">
+        <div class="top"><span class="ico codex">◆</span><b>Codex</b><span class="who">work ▾</span></div>
+        <div class="ub"><span>5h</span><span class="bar"><i class="ok" style="width:12%"></i></span><span class="t-ok">12%</span><span>4h 39m</span></div>
+        <div class="ub"><span>tuần</span><span class="bar"><i class="ok" style="width:28%"></i></span><span class="t-ok">28%</span><span>6d</span></div>
+      </div>
+      <div class="act"><span class="btn2">Quản lý tài khoản</span><span class="btn2">Mở Cài đặt</span></div>
+    </div>
+  </div>
+
+  <div class="main">
+    <div class="pane dim">
+      <div class="ph"><span class="ico claude">✳</span>claude · main<span class="spin" style="margin-left:6px"></span><span class="r">đang làm · 4m</span></div>
+<div class="body"><span class="o">✻</span> Reading crates/app/src/status_line.rs
+<span class="f">  ⎿ 812 lines</span>
+<span class="o">✻</span> Editing usage segment…
+<span class="f">  ⎿ +42 −9</span>
+
+<span class="o">✢</span> Running cargo test -p twenty2nd
+<span class="g">  ✓ 457 passed</span></div>
+    </div>
+    <div class="pane active">
+      <div class="ph"><span class="ico codex">◆</span>codex · ui-colors<span class="dot wait" style="margin-left:6px"></span><span class="r y">chờ bạn: xin quyền</span></div>
+<div class="body"><span class="g">➜</span> <span class="b">22nd</span> <span class="m">git:(</span><span class="y">ui-colors</span><span class="m">)</span> <span class="y">✗</span> codex
+<span class="f">› Update theme tokens for contrast</span>
+
+<span class="m">◆</span> Wants to run:
+  <span class="b">cargo clippy --workspace</span>
+
+  <span class="y">Allow?</span> [y] yes  [n] no  [a] always
+<span class="cur"></span></div>
+    </div>
+  </div>
+
+  <div class="sbar">
+    <span class="ws">22nd</span><span>main</span><span class="sep"></span>
+    <span class="cap" style="font-size:10.5px">Used</span>
+    <span class="use"><span class="ico claude">✳</span><span class="bar"><i class="ok" style="width:6%"></i></span><span class="t-ok">6%</span><span class="f">3h35m</span><span class="bar"><i class="hot" style="width:84%"></i></span><span class="t-hot">84%</span><span class="f">2d7h</span></span>
+    <span class="sep"></span>
+    <span class="use"><span class="ico codex">◆</span><span class="bar"><i class="ok" style="width:12%"></i></span><span class="t-ok">12%</span><span class="bar"><i class="ok" style="width:28%"></i></span><span class="t-ok">28%</span></span>
+    <span class="r"><span class="pill g">● 1 chạy</span><span class="pill y">● 1 chờ</span><span>+7 −2 · 2 files</span><span>pty 3</span><span>14:34</span></span>
+  </div>
+</div>
+
+<div class="notes" style="margin-top:28px"><b>Trang Cài đặt (phần C)</b>, mở bằng ⚙ hoặc ⌘, — chia nhóm như Rex: Tài khoản, Giao diện, Terminal, Thông báo. Đang ở nhóm Giao diện: chọn chủ đề màu, cỡ chữ, viền ô đang gõ, độ mờ ô không dùng.</div>
+
+<div class="set" id="set">
+  <div class="nav">
+    <h3>SETTINGS</h3>
+    <a>👤 Tài khoản</a>
+    <a class="on">◐ Giao diện</a>
+    <a>▤ Terminal</a>
+    <a>🔔 Thông báo</a>
+    <a>⌨ Phím tắt</a>
+  </div>
+  <div class="content">
+    <h4>Chủ đề màu</h4>
+    <div class="themes">
+      <div class="th on"><div class="sw" style="background:#0b0b0e;color:#f4f4f5"><div style="background:#111116"><div style="height:6px;background:#60a5fa;width:70%"></div></div><div><span style="color:#4ade80">➜</span> zsh<br><span style="color:#e8825a">✻</span> claude<br><span style="color:#facc15">● chờ</span></div></div><div class="lbl">22nd Dark<span>mặc định</span></div></div>
+      <div class="th"><div class="sw" style="background:#000;color:#fff"><div style="background:#08080a"><div style="height:6px;background:#7cb8ff;width:70%"></div></div><div><span style="color:#4ade80">➜</span> zsh<br><span style="color:#e8825a">✻</span> claude<br><span style="color:#facc15">● chờ</span></div></div><div class="lbl">Tương phản cao<span>dễ đọc nhất</span></div></div>
+      <div class="th"><div class="sw" style="background:#fafafa;color:#18181b"><div style="background:#f1f1f3"><div style="height:6px;background:#2563eb;width:70%"></div></div><div><span style="color:#16a34a">➜</span> zsh<br><span style="color:#c2410c">✻</span> claude<br><span style="color:#b45309">● chờ</span></div></div><div class="lbl">Sáng<span>ban ngày</span></div></div>
+      <div class="th"><div class="sw" style="background:#1a1b26;color:#c0caf5"><div style="background:#16161e"><div style="height:6px;background:#7aa2f7;width:70%"></div></div><div><span style="color:#9ece6a">➜</span> zsh<br><span style="color:#ff9e64">✻</span> claude<br><span style="color:#e0af68">● chờ</span></div></div><div class="lbl">Nhập từ Ghostty…<span>file theme</span></div></div>
+    </div>
+    <h4>Hiển thị</h4>
+    <div class="row"><div class="k">Theo hệ thống<small>tự đổi Sáng / Tối theo macOS, Windows</small></div><div class="seg"><span>Tắt</span><span class="on">Tự động</span></div></div>
+    <div class="row"><div class="k">Cỡ chữ giao diện<small>sidebar, tab, thanh trạng thái</small></div><div class="slider"><i></i><b></b></div><span class="label-c">13 px</span></div>
+    <div class="row"><div class="k">Cỡ chữ terminal<small>⌘+ / ⌘− cũng đổi được</small></div><div class="slider"><i style="width:60%"></i><b style="left:60%"></b></div><span class="label-c">13.5 px</span></div>
+    <div class="row"><div class="k">Viền ô đang gõ</div><div class="seg"><span class="on">Màu nhấn</span><span>Trắng</span><span>Tắt</span></div></div>
+    <div class="row"><div class="k">Làm mờ ô không dùng<small>độ đậm nội dung các ô khác</small></div><div class="slider"><i style="width:55%"></i><b></b></div><span class="label-c">55%</span></div>
+    <div class="row"><div class="k">Trạng thái trên tab<small>vòng xoay, chấm chờ, chấm xong</small></div><div class="tog"></div></div>
+    <div class="row"><div class="k">Icon tab có màu</div><div class="seg"><span class="on">Luôn</span><span>Tab đang mở</span><span>Không</span></div></div>
+  </div>
+</div>
+
+<script>
+function setTheme(t, b) {
+  document.getElementById('win').setAttribute('data-theme', t);
+  document.getElementById('set').setAttribute('data-theme', t);
+  document.querySelectorAll('.switch button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.th').forEach((x, i) => x.classList.toggle('on', i === ['dark','contrast','light'].indexOf(t)));
+}
+</script>
+</body>
+</html>
