@@ -10,8 +10,8 @@ Build from source
 -----------------
 1. Install Rust (stable, MSVC toolchain) and the Visual Studio Build Tools.
 2. git clone the repository, then in PowerShell:
-     cargo build --release -p twenty2nd
-     target\release\22nd.exe
+     cargo build --release --target x86_64-pc-windows-msvc -p twenty2nd
+     target\x86_64-pc-windows-msvc\release\22nd.exe
 3. To produce this zip:
      pwsh scripts\windows\package-zip.ps1
    (output: dist\22nd-<version>-windows-x64.zip)
