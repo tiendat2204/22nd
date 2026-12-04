@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -290,6 +291,7 @@ fn paths_without_home_is_an_error_not_a_system_path() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ensure_creates_private_dir() {
     let dir = tmp();
