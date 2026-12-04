@@ -1,1 +1,1 @@
-//! File permission helpers (owner: see the W1 plan).
+//! File permission helpers (owner: task O2).

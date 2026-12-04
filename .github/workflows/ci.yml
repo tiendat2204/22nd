@@ -11,6 +11,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - name: Windows cross-check (check)
