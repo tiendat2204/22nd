@@ -22,6 +22,7 @@ use twenty2nd_ui::paint::{hline, vline};
 use twenty2nd_ui::plate::{PlateButton, Variant};
 use twenty2nd_ui::tokens::{COLOR_BG, COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RULE, COLOR_SURFACE};
 
+use crate::shortcuts::{consume_view_key, Platform, ViewKey};
 use crate::theme::PANEL;
 
 /// Quiet time after a query change or new output before searching again, in seconds.
@@ -109,6 +110,8 @@ pub struct FindBar {
     /// in a row.
     lost_at: Option<f64>,
     lost: u8,
+    /// Whose find-next / find-previous keys apply.
+    platform: Platform,
 }
 
 impl Default for FindBar {
@@ -119,7 +122,13 @@ impl Default for FindBar {
 
 impl FindBar {
     pub fn new() -> Self {
+        Self::on(Platform::CURRENT)
+    }
+
+    /// A bar that takes `p`'s find-next / find-previous keys.
+    pub fn on(platform: Platform) -> Self {
         Self {
+            platform,
             query: String::new(),
             case_sensitive: false,
             matches: Vec::new(),
@@ -430,12 +439,12 @@ impl FindBar {
         self.track_focus(ui, focused);
         if focused {
             let (shift, none) = (Modifiers::SHIFT, Modifiers::NONE);
-            let cmd_shift = Modifiers::MAC_CMD | Modifiers::SHIFT;
+            let p = self.platform;
             ui.input_mut(|i| {
-                // Shifted forms first: `consume_key` ignores extra Shift on the event.
-                if i.consume_key(cmd_shift, Key::G) {
+                // Shifted form first: on the Mac `consume_key` ignores extra Shift on the event.
+                if consume_view_key(i, p, ViewKey::FindPrev) {
                     nav = Some(false);
-                } else if i.consume_key(Modifiers::MAC_CMD, Key::G) {
+                } else if consume_view_key(i, p, ViewKey::FindNext) {
                     nav = Some(true);
                 }
                 if !self.terminal_typing {
@@ -1277,6 +1286,56 @@ mod tests {
         assert_eq!(r.counter(), "3/3");
         r.type_query("x");
         assert_eq!(r.counter(), "0 results");
+    }
+
+    #[test]
+    fn find_keys_per_platform() {
+        use twenty2nd_os::Platform;
+        let cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let shifted = |m: Modifiers| Modifiers { shift: true, ..m };
+        let cases = [
+            (
+                Platform::Mac,
+                (egui::Key::F, cmd),
+                (egui::Key::G, cmd),
+                (egui::Key::G, shifted(cmd)),
+            ),
+            (
+                Platform::Windows,
+                (egui::Key::F, ctrl_shift),
+                (egui::Key::F3, Modifiers::NONE),
+                (egui::Key::F3, Modifiers::SHIFT),
+            ),
+        ];
+        for (p, find, next, prev) in cases {
+            let mut r = rig(GRID, None);
+            r.view.set_platform(p);
+            r.press(find.0, find.1);
+            assert!(r.view.find().is_some(), "{p:?}: find opens the bar");
+            r.type_query("foo");
+            assert_eq!(r.counter(), "3/3", "{p:?}");
+            r.press(next.0, next.1);
+            assert_eq!(r.counter(), "1/3", "{p:?}: next wraps to the first");
+            r.press(prev.0, prev.1);
+            assert_eq!(r.counter(), "3/3", "{p:?}: prev wraps to the last");
+            assert!(r.writes().is_empty(), "{p:?}: no find key is typed");
+        }
+        // Plain Ctrl+F stays the shell's on Windows (^F); it does not open the bar.
+        let mut r = rig(GRID, None);
+        r.view.set_platform(Platform::Windows);
+        r.press(egui::Key::F, Modifiers::CTRL);
+        assert!(r.view.find().is_none());
+        assert_eq!(r.writes(), vec![Call::Write(SESSION, vec![0x06])]);
     }
 
     #[test]

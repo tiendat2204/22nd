@@ -14,6 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
+use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
 use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
 
 const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
@@ -63,6 +64,8 @@ pub struct TerminalView {
     find: Option<FindBar>,
     /// The bar was pressed on the last frame.
     bar_pressed: bool,
+    /// Whose key conventions apply (always `Platform::CURRENT` outside tests).
+    platform: Platform,
 }
 
 /// Text shown once the session's process has ended.
@@ -85,7 +88,14 @@ impl TerminalView {
             selection: None,
             find: None,
             bar_pressed: false,
+            platform: Platform::CURRENT,
         }
+    }
+
+    /// Use `p`'s key conventions (tests run the Windows table on the Mac).
+    #[cfg(test)]
+    pub(crate) fn set_platform(&mut self, p: Platform) {
+        self.platform = p;
     }
 
     /// The find bar, while open.
@@ -174,8 +184,11 @@ impl TerminalView {
         };
 
         let mut find_scrolled = false;
-        if focused && ui.input_mut(|i| i.consume_key(Modifiers::MAC_CMD, egui::Key::F)) {
-            self.find.get_or_insert_with(FindBar::new).focus_field();
+        let platform = self.platform;
+        if focused && ui.input_mut(|i| consume_view_key(i, platform, ViewKey::Find)) {
+            self.find
+                .get_or_insert_with(|| FindBar::on(platform))
+                .focus_field();
             keyboard = false;
         }
         if let Some(find) = &mut self.find {
@@ -334,7 +347,20 @@ impl TerminalView {
         hovered: bool,
         cell_h: f32,
     ) -> bool {
-        let mut input = ui.input(|i| translate(&i.events, screen, hovered, cell_h));
+        let selection = self.selection.as_ref();
+        let mut input = ui.input(|i| {
+            // Only a Copy needs to know; the selection's text is not free to build.
+            let copying = i.events.iter().any(|e| matches!(e, Event::Copy));
+            let has_selection = copying && selection.is_some_and(|s| !s.text().is_empty());
+            translate(
+                self.platform,
+                &i.events,
+                screen,
+                has_selection,
+                hovered,
+                cell_h,
+            )
+        });
         if !focused {
             input = Input {
                 wheel_lines: input.wheel_lines,
@@ -390,10 +416,47 @@ struct Input {
     preedit: Option<String>,
     /// Wheel movement in lines; positive scrolls back into history.
     wheel_lines: f32,
-    /// Cmd+Q was pressed.
+    /// The platform's quit key was pressed (Cmd+Q; Alt+F4, which winit normally keeps).
     quit: bool,
-    /// Cmd+C was pressed: copy the selection.
+    /// Copy the selection (Cmd+C; on Windows Ctrl+Shift+C, or Ctrl+C with a selection).
     copy: bool,
+}
+
+/// What one of egui's clipboard events does in a focused terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipAction {
+    CopySelection,
+    Send(Vec<u8>),
+    Paste(String),
+    None,
+}
+
+/// egui's clipboard events per platform. Mac: Copy -> CopySelection, Cut -> None, Paste -> Paste
+/// (today's behaviour). Windows: Copy -> CopySelection if `has_selection` else Send([0x03]);
+/// Cut -> Send([0x18]); Paste -> Paste.
+///
+/// On Windows egui-winit turns Ctrl+C and Ctrl+Insert into `Copy`, Ctrl+X and Shift+Delete into
+/// `Cut`, Ctrl+V and Shift+Insert into `Paste`, with no key event saying which. So Ctrl+Insert
+/// without a selection also sends ^C, and Shift+Delete sends ^X (PSReadLine's Cut either way).
+pub fn clipboard_action(p: Platform, ev: &Event, has_selection: bool) -> ClipAction {
+    match (p, ev) {
+        (_, Event::Paste(text)) => ClipAction::Paste(text.clone()),
+        (Platform::Mac, Event::Copy) => ClipAction::CopySelection,
+        (Platform::Windows, Event::Copy) if has_selection => ClipAction::CopySelection,
+        (Platform::Windows, Event::Copy) => ClipAction::Send(vec![0x03]),
+        (Platform::Windows, Event::Cut) => ClipAction::Send(vec![0x18]),
+        _ => ClipAction::None,
+    }
+}
+
+/// A chord the app owns, never typed into the terminal. Mac: anything with Cmd. Windows: the
+/// view keys (find, copy, quit); app commands were already taken by `take_commands`, and every
+/// other Ctrl / Ctrl+Shift chord reaches the shell (Ctrl+Shift+E is ^E, as in Windows Terminal).
+pub fn is_app_chord(p: Platform, key: egui::Key, m: Modifiers) -> bool {
+    match p {
+        Platform::Mac => m.mac_cmd,
+        Platform::Windows => view_key_on(p, key, m).is_some(),
+    }
 }
 
 /// Marks `Event::Text`s that only repeat an IME commit.
@@ -423,7 +486,16 @@ fn ime_duplicate_texts(events: &[Event]) -> Vec<bool> {
     duplicate
 }
 
-fn translate(events: &[Event], screen: &Screen, hovered: bool, cell_h: f32) -> Input {
+/// One frame of `events` for the terminal, with `p`'s key conventions. `has_selection`: a
+/// non-empty selection exists (on Windows Ctrl+C then copies instead of sending ^C).
+fn translate(
+    p: Platform,
+    events: &[Event],
+    screen: &Screen,
+    has_selection: bool,
+    hovered: bool,
+    cell_h: f32,
+) -> Input {
     let duplicate = ime_duplicate_texts(events);
     let mut input = Input::default();
     for (i, event) in events.iter().enumerate() {
@@ -435,20 +507,33 @@ fn translate(events: &[Event], screen: &Screen, hovered: bool, cell_h: f32) -> I
                 input.bytes.extend(encode_text(text));
             }
             Event::Ime(ImeEvent::Preedit { text, .. }) => input.preedit = Some(text.clone()),
-            Event::Copy => input.copy = true,
-            Event::Paste(text) => input
-                .bytes
-                .extend(encode_paste(text, screen.bracketed_paste)),
+            Event::Copy | Event::Cut | Event::Paste(_) => {
+                match clipboard_action(p, event, has_selection) {
+                    ClipAction::CopySelection => input.copy = true,
+                    ClipAction::Send(bytes) => input.bytes.extend(bytes),
+                    ClipAction::Paste(text) => input
+                        .bytes
+                        .extend(encode_paste(&text, screen.bracketed_paste)),
+                    ClipAction::None => {}
+                }
+            }
             Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
             } => {
-                if modifiers.mac_cmd {
-                    // Cmd shortcuts belong to the app: Cmd+V/C arrive as Paste/Copy, Cmd+Q quits,
-                    // the rest are dropped rather than typed.
-                    input.quit |= *key == egui::Key::Q;
+                if is_app_chord(p, *key, *modifiers) {
+                    // App chords are dropped rather than typed. Mac: Cmd+V/C arrive as
+                    // Paste/Copy and Cmd+Q quits. Windows: Ctrl+Shift+C copies, Alt+F4 quits.
+                    match p {
+                        Platform::Mac => input.quit |= *key == egui::Key::Q,
+                        Platform::Windows => match view_key_on(p, *key, *modifiers) {
+                            Some(ViewKey::Quit) => input.quit = true,
+                            Some(ViewKey::CopySelection) => input.copy = true,
+                            _ => {}
+                        },
+                    }
                     continue;
                 }
                 if let Some(k) = map_key(*key, *modifiers) {
@@ -892,7 +977,7 @@ mod tests {
     }
 
     fn bytes(events: &[Event]) -> Vec<u8> {
-        translate(events, &screen(), true, 16.0).bytes
+        translate(Platform::Mac, events, &screen(), false, true, 16.0).bytes
     }
 
     #[test]
@@ -917,7 +1002,7 @@ mod tests {
             text: "tie".into(),
             active_range_chars: None,
         });
-        let input = translate(&[preedit], &screen(), true, 16.0);
+        let input = translate_on(Platform::Mac, &[preedit], false);
         assert!(input.bytes.is_empty());
         assert_eq!(input.preedit.as_deref(), Some("tie"));
     }
@@ -946,17 +1031,150 @@ mod tests {
             command: true,
             ..Modifiers::NONE
         };
-        let input = translate(&[key(egui::Key::K, cmd)], &screen(), true, 16.0);
+        let input = translate_on(Platform::Mac, &[key(egui::Key::K, cmd)], false);
         assert!(input.bytes.is_empty() && !input.quit);
-        let input = translate(&[key(egui::Key::Q, cmd)], &screen(), true, 16.0);
+        let input = translate_on(Platform::Mac, &[key(egui::Key::Q, cmd)], false);
         assert!(input.bytes.is_empty() && input.quit);
     }
 
     #[test]
     fn copy_event_requests_copy_and_types_nothing() {
-        let input = translate(&[Event::Copy], &screen(), true, 16.0);
+        let input = translate_on(Platform::Mac, &[Event::Copy], false);
         assert!(input.copy && input.bytes.is_empty());
-        assert!(!translate(&[Event::Text("c".into())], &screen(), true, 16.0).copy);
+        assert!(!translate_on(Platform::Mac, &[Event::Text("c".into())], false).copy);
+    }
+
+    const W: Platform = Platform::Windows;
+
+    fn ctrl_shift() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        }
+    }
+
+    fn translate_on(p: Platform, events: &[Event], has_selection: bool) -> Input {
+        translate(p, events, &screen(), has_selection, true, 16.0)
+    }
+
+    #[test]
+    fn mac_clipboard_unchanged() {
+        let m = Platform::Mac;
+        for sel in [false, true] {
+            assert_eq!(
+                clipboard_action(m, &Event::Copy, sel),
+                ClipAction::CopySelection
+            );
+            assert_eq!(clipboard_action(m, &Event::Cut, sel), ClipAction::None);
+        }
+        assert_eq!(
+            clipboard_action(m, &Event::Paste("x".into()), false),
+            ClipAction::Paste("x".into())
+        );
+        assert_eq!(
+            clipboard_action(m, &Event::Text("c".into()), true),
+            ClipAction::None
+        );
+        let input = translate_on(m, &[Event::Copy, Event::Cut], false);
+        assert!(input.copy && input.bytes.is_empty());
+        let cmd_shift = Modifiers {
+            shift: true,
+            ..Modifiers::MAC_CMD
+        };
+        // Every Cmd chord is dropped; Cmd+Q (with or without Shift) quits.
+        let input = translate_on(m, &[key(egui::Key::F, Modifiers::MAC_CMD)], false);
+        assert!(input.bytes.is_empty() && !input.quit && !input.copy);
+        assert!(translate_on(m, &[key(egui::Key::Q, cmd_shift)], false).quit);
+        // Ctrl+Shift+F is not an app chord on the Mac.
+        assert_eq!(
+            translate_on(m, &[key(egui::Key::F, ctrl_shift())], false).bytes,
+            b"\x06"
+        );
+    }
+
+    #[test]
+    fn windows_ctrl_c_without_selection_sends_etx() {
+        assert_eq!(
+            clipboard_action(W, &Event::Copy, false),
+            ClipAction::Send(vec![0x03])
+        );
+        let input = translate_on(W, &[Event::Copy], false);
+        assert_eq!(input.bytes, b"\x03");
+        assert!(!input.copy);
+    }
+
+    #[test]
+    fn windows_ctrl_c_with_selection_copies() {
+        assert_eq!(
+            clipboard_action(W, &Event::Copy, true),
+            ClipAction::CopySelection
+        );
+        let input = translate_on(W, &[Event::Copy], true);
+        assert!(input.copy && input.bytes.is_empty());
+        // Ctrl+Shift+C copies too (a key event: egui only maps Ctrl+C alone to Copy).
+        let input = translate_on(W, &[key(egui::Key::C, ctrl_shift())], false);
+        assert!(input.copy && input.bytes.is_empty());
+    }
+
+    #[test]
+    fn windows_cut_sends_ctrl_x() {
+        for sel in [false, true] {
+            assert_eq!(
+                clipboard_action(W, &Event::Cut, sel),
+                ClipAction::Send(vec![0x18])
+            );
+        }
+        assert_eq!(translate_on(W, &[Event::Cut], true).bytes, b"\x18");
+    }
+
+    #[test]
+    fn windows_paste_bracketed() {
+        let paste = Event::Paste("a\nb".into());
+        assert_eq!(
+            clipboard_action(W, &paste, false),
+            ClipAction::Paste("a\nb".into())
+        );
+        assert_eq!(
+            translate_on(W, std::slice::from_ref(&paste), false).bytes,
+            b"\x1b[200~a\nb\x1b[201~"
+        );
+        let mut plain = screen();
+        plain.bracketed_paste = false;
+        assert_eq!(
+            translate(W, &[paste], &plain, false, true, 16.0).bytes,
+            b"a\rb"
+        );
+    }
+
+    #[test]
+    fn windows_ctrl_shift_letter_not_typed_when_bound() {
+        let input = translate_on(W, &[key(egui::Key::F, ctrl_shift())], false);
+        assert!(input.bytes.is_empty() && !input.quit && !input.copy);
+        assert!(is_app_chord(W, egui::Key::F, ctrl_shift()));
+        assert!(!is_app_chord(W, egui::Key::F, Modifiers::CTRL));
+        let input = translate_on(W, &[key(egui::Key::F4, Modifiers::ALT)], false);
+        assert!(input.bytes.is_empty() && input.quit);
+        // F3 belongs to find; plain Ctrl+letter stays the terminal's.
+        assert!(
+            translate_on(W, &[key(egui::Key::F3, Modifiers::NONE)], false)
+                .bytes
+                .is_empty()
+        );
+        assert_eq!(
+            translate_on(W, &[key(egui::Key::F, Modifiers::CTRL)], false).bytes,
+            b"\x06"
+        );
+    }
+
+    #[test]
+    fn windows_unbound_ctrl_shift_letter_reaches_terminal_as_ctrl() {
+        assert!(!is_app_chord(W, egui::Key::E, ctrl_shift()));
+        assert_eq!(
+            translate_on(W, &[key(egui::Key::E, ctrl_shift())], false).bytes,
+            b"\x05"
+        );
     }
 
     #[test]
@@ -992,10 +1210,21 @@ mod tests {
         };
         let s = screen();
         assert_eq!(
-            translate(std::slice::from_ref(&wheel), &s, true, 16.0).wheel_lines,
+            translate(
+                Platform::Mac,
+                std::slice::from_ref(&wheel),
+                &s,
+                false,
+                true,
+                16.0
+            )
+            .wheel_lines,
             3.0
         );
-        assert_eq!(translate(&[wheel], &s, false, 16.0).wheel_lines, 0.0);
+        assert_eq!(
+            translate(Platform::Mac, &[wheel], &s, false, false, 16.0).wheel_lines,
+            0.0
+        );
     }
 
     fn plain(ch: char) -> Cell {
@@ -1125,6 +1354,46 @@ mod tests {
             frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
             let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
             assert_eq!(copied(&out).as_deref(), Some("line 4\nline 5"));
+        }
+
+        /// A Windows view over "hello" with "ell" selected when `select`.
+        fn windows_view(select: bool) -> (Arc<FakeBackend>, TerminalView, egui::Context) {
+            let (backend, mut view) = setup();
+            view.set_platform(twenty2nd_os::Platform::Windows);
+            let screen = text_screen(&["hello"], 0);
+            backend.screens.lock().unwrap().insert(7, screen.clone());
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            if select {
+                let mut sel = crate::selection::Anchored::start(&screen, (1, 0));
+                sel.drag_to(&screen, (3, 0));
+                view.selection = Some(sel);
+            }
+            (backend, view, ctx)
+        }
+
+        #[test]
+        fn windows_ctrl_c_in_view_copies_a_selection_or_interrupts() {
+            let (backend, mut view, ctx) = windows_view(true);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(copied(&out).as_deref(), Some("ell"));
+            assert!(writes(&backend).is_empty());
+
+            let (backend, mut view, ctx) = windows_view(false);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(copied(&out), None);
+            assert_eq!(writes(&backend), vec![Call::Write(7, vec![0x03])]);
+        }
+
+        #[test]
+        fn mac_copy_without_selection_sends_nothing() {
+            let (backend, mut view) = setup();
+            view.set_platform(twenty2nd_os::Platform::Mac);
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(copied(&out), None);
+            assert!(writes(&backend).is_empty());
         }
 
         fn setup() -> (Arc<FakeBackend>, TerminalView) {

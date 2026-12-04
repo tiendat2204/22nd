@@ -1,7 +1,7 @@
 //! App keyboard shortcuts. On macOS everything without Cmd goes to the terminal; on Windows
 //! plain Ctrl+letter does, and app commands use Ctrl+Shift, Alt+Shift or Windows conventions.
 
-use eframe::egui::{Key, Modifiers};
+use eframe::egui::{Event, InputState, Key, Modifiers};
 pub use twenty2nd_os::Platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +39,6 @@ pub enum Command {
 }
 
 /// Keys handled by views, not by `take_commands`.
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKey {
     Find,
@@ -239,7 +238,6 @@ fn windows_command(key: Key, m: Modifiers) -> Option<Command> {
 }
 
 /// The view-level key bound to `key` with `m` on platform `p`, if any.
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
     match p {
         Platform::Mac => {
@@ -268,6 +266,41 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
                 (false, true, false, Key::F4) => Some(ViewKey::Quit),
                 _ => None,
             }
+        }
+    }
+}
+
+/// Remove this frame's first press of `vk` on `p` from `input`; true when there was one.
+/// macOS keeps egui's `consume_key` matching, which tolerates an extra Shift (callers try the
+/// shifted key first). Windows matches exactly through [`view_key_on`].
+pub fn consume_view_key(input: &mut InputState, p: Platform, vk: ViewKey) -> bool {
+    match p {
+        Platform::Mac => {
+            let shift = Modifiers::MAC_CMD | Modifiers::SHIFT;
+            let (m, key) = match vk {
+                ViewKey::Find => (Modifiers::MAC_CMD, Key::F),
+                ViewKey::FindNext => (Modifiers::MAC_CMD, Key::G),
+                ViewKey::FindPrev => (shift, Key::G),
+                ViewKey::CopySelection => (Modifiers::MAC_CMD, Key::C),
+                ViewKey::Quit => (Modifiers::MAC_CMD, Key::Q),
+            };
+            input.consume_key(m, key)
+        }
+        Platform::Windows => {
+            let mut hit = false;
+            input.events.retain(|e| match e {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !hit && view_key_on(p, *key, *modifiers) == Some(vk) => {
+                    hit = true;
+                    false
+                }
+                _ => true,
+            });
+            hit
         }
     }
 }
