@@ -13,7 +13,7 @@ Vietnamese typing (Unikey, EVKey, Windows Telex). The code is deleted after V1.
 4. ```
    git clone <repo url> 22nd
    cd 22nd
-   git checkout w1-s
+   git checkout w1
    cargo run -p twenty2nd-win-spike --release
    ```
    The first build takes a few minutes. Run it from a normal terminal; the spike itself opens
