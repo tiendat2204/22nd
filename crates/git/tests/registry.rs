@@ -46,14 +46,18 @@ fn tests_never_read_the_owners_git_config() {
             "config outside the test repo: {line}"
         );
     }
-    let home = std::env::var("HOME").unwrap();
-    assert!(
-        !home.is_empty() && dirs_home() != Some(home.clone()),
-        "HOME must be a test dir, not the owner's: {home}"
-    );
+    #[cfg(unix)]
+    {
+        let home = std::env::var("HOME").unwrap();
+        assert!(
+            !home.is_empty() && dirs_home() != Some(home.clone()),
+            "HOME must be a test dir, not the owner's: {home}"
+        );
+    }
 }
 
 /// The owner's home as the account database has it (not `$HOME`).
+#[cfg(unix)]
 fn dirs_home() -> Option<String> {
     // SAFETY: getpwuid returns a pointer into static storage or null; read at once.
     unsafe {

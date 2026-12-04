@@ -16,7 +16,7 @@ pub fn isolate_git() {
         let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-test-home");
         fs::create_dir_all(&home).unwrap();
         std::env::set_var("HOME", &home);
-        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_GLOBAL", twenty2nd_git::program::null_device());
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::remove_var("XDG_CONFIG_HOME");
     });
@@ -33,7 +33,7 @@ pub fn tmp() -> TempDir {
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
     isolate_git();
     let out = cmd::git(cwd, args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", twenty2nd_git::program::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();

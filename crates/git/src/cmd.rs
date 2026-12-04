@@ -11,6 +11,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use twenty2nd_client::workspace::WorkspaceError;
+use twenty2nd_os::Platform;
+
+use crate::program;
 
 /// Bound for quick, local git calls (status, list, refs, config). A git that hangs (a hook, a
 /// credential helper, a stuck filesystem) is killed after this.
@@ -137,17 +140,48 @@ impl Drain {
     }
 }
 
+/// The env pairs [`git`] sets, for tests and review.
+pub fn git_env(p: Platform) -> &'static [(&'static str, &'static str)] {
+    const MAC: &[(&str, &str)] = &[
+        ("LC_ALL", "C"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_PAGER", "cat"),
+    ];
+    const WINDOWS: &[(&str, &str)] = &[
+        ("LC_ALL", "C"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_PAGER", "cat"),
+        ("GCM_INTERACTIVE", "never"),
+    ];
+    match p {
+        Platform::Mac => MAC,
+        Platform::Windows => WINDOWS,
+    }
+}
+
 /// The single builder for every git call: no optional locks (agents run git in
-/// the same worktrees), no credential prompts, no pager, stable English output.
+/// the same worktrees), no credential prompts, no pager, stable English output. On Windows
+/// git is the resolved `git.exe` and runs without a console window.
 pub fn git(cwd: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new("git");
-    c.current_dir(cwd)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .stdin(Stdio::null());
+    let mut c = match program::git_program() {
+        Ok(p) => Command::new(p),
+        // Never a PATH search (it could find a `git.exe` in the current directory), and never a
+        // path anyone can create: `NUL` is a device name, so nothing can exist beneath it and
+        // the spawn fails. The text is `git_program().err()`, for the spawn site to map (G2).
+        Err(_) => Command::new("\\\\?\\NUL\\22nd-git-not-found"),
+    };
+    c.current_dir(cwd).args(args).stdin(Stdio::null());
+    for (k, v) in git_env(Platform::CURRENT) {
+        c.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
     #[cfg(test)]
     isolate(&mut c);
     c
@@ -164,7 +198,7 @@ pub(crate) fn isolate(c: &mut Command) {
         let _ = std::fs::create_dir_all(&d);
         d
     });
-    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    c.env("GIT_CONFIG_GLOBAL", program::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME");
@@ -312,6 +346,48 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn windows_env_has_gcm_never() {
+        assert!(git_env(Platform::Windows).contains(&("GCM_INTERACTIVE", "never")));
+        assert!(!git_env(Platform::Mac)
+            .iter()
+            .any(|(k, _)| *k == "GCM_INTERACTIVE"));
+    }
+
+    #[test]
+    fn mac_env_unchanged() {
+        assert_eq!(
+            git_env(Platform::Mac),
+            &[
+                ("LC_ALL", "C"),
+                ("GIT_OPTIONAL_LOCKS", "0"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_PAGER", "cat")
+            ]
+        );
+    }
+
+    #[test]
+    fn git_sets_the_platform_env() {
+        let c = git(Path::new("."), &["status"]);
+        for (k, v) in git_env(Platform::CURRENT) {
+            assert!(c
+                .get_envs()
+                .any(|(a, b)| a == *k && b == Some(std::ffi::OsStr::new(v))));
+        }
+    }
+
+    #[test]
+    fn isolate_uses_null_device() {
+        let c = git(Path::new("."), &["status"]);
+        let v = c
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CONFIG_GLOBAL")
+            .and_then(|(_, v)| v)
+            .unwrap();
+        assert_eq!(v, std::ffi::OsStr::new(program::null_device()));
+    }
 
     /// Final review S17: a reader whose pipe stays open (a daemonised helper holds it) is
     /// stopped and joined once the grace ends, instead of being left blocked forever.
