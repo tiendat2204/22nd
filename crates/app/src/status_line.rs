@@ -2,9 +2,9 @@
 //! lives here now).
 //!
 //! Left: the `[22nd]` session plate, the selected worktree (`repo:branch`) and the tab list.
-//! Right, left to right: one usage-bar group per provider (logo, 5 h and weekly bars), the focused pane's
-//! facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE counts,
-//! notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
+//! Right, left to right: one usage-bar group per provider (logo, 5 h and weekly bars), the
+//! focused pane's facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE
+//! counts, notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
 //! priority first ([`keep_by_priority`]); the tab list on the left goes before any of them.
 
 use std::borrow::Cow;
@@ -506,6 +506,14 @@ pub fn usage_items(u: &ProviderUsage, detail: Detail, now: SystemTime) -> Vec<UI
     out
 }
 
+/// The fullest detail at which every usage group is kept (`kept(detail)`), trying reset
+/// texts, then no reset texts, then the weekly bar dropped; `None` when none keeps them.
+fn choose_usage_detail(mut kept: impl FnMut(Detail) -> bool) -> Option<Detail> {
+    [Detail::Full, Detail::NoReset, Detail::FiveHOnly]
+        .into_iter()
+        .find(|d| kept(*d))
+}
+
 fn item_width(painter: &Painter, i: &UItem) -> f32 {
     match i {
         UItem::Logo(_) => LOGO_PT,
@@ -728,14 +736,9 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
         (paint, keep)
     };
     let usage_kept = |keep: &[bool]| prios.iter().zip(keep).all(|(p, k)| *p != prio::QUOTA || *k);
-    let mut tried = attempt(Detail::Full);
-    for detail in [Detail::NoReset, Detail::FiveHOnly] {
-        if usage_kept(&tried.1) {
-            break;
-        }
-        tried = attempt(detail);
-    }
-    let (paint, keep) = tried;
+    // Even one bar per group may not fit: then the usual priority dropping decides.
+    let detail = choose_usage_detail(|d| usage_kept(&attempt(d).1)).unwrap_or(Detail::FiveHOnly);
+    let (paint, keep) = attempt(detail);
 
     let mut right = ui.new_child(
         UiBuilder::new()
@@ -1017,6 +1020,36 @@ mod tests {
         assert_eq!(bars(Detail::NoReset), 2);
         assert_eq!(texts(Detail::FiveHOnly), ["42%"]);
         assert_eq!(bars(Detail::FiveHOnly), 1);
+    }
+
+    #[test]
+    fn usage_detail_is_chosen_by_what_fits() {
+        // One usage segment (widths by detail), then the clock; room is the only variable.
+        let widths = |d| {
+            let usage = match d {
+                Detail::Full => 120.0,
+                Detail::NoReset => 90.0,
+                Detail::FiveHOnly => 50.0,
+            };
+            [usage, 30.0]
+        };
+        let choose = |available: f32| {
+            choose_usage_detail(|d| {
+                let keep = keep_by_priority(
+                    &widths(d),
+                    &[prio::QUOTA, prio::CLOCK],
+                    &[false, true],
+                    4.0,
+                    10.0,
+                    available,
+                );
+                keep[0]
+            })
+        };
+        assert_eq!(choose(200.0), Some(Detail::Full));
+        assert_eq!(choose(130.0), Some(Detail::NoReset), "reset texts go first");
+        assert_eq!(choose(90.0), Some(Detail::FiveHOnly), "then the weekly bar");
+        assert_eq!(choose(40.0), None, "then the group");
     }
 
     #[test]

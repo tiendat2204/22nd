@@ -1,5 +1,6 @@
 //! Usage-quota glue for the UI: starts the one `UsageService`, and turns its reports into
-//! the texts the Accounts screen and the status line show. Pure functions here; nothing in
+//! what the Accounts screen shows (cells, reset texts) and the usage bars (levels, [`Bar`]s,
+//! [`draw_bar`]) the status line and popover draw. Pure functions here; nothing in
 //! this file reads credentials (the Keychain read lives in `twenty2nd-usage`).
 
 use std::path::PathBuf;
@@ -136,7 +137,8 @@ pub fn provider_usage(entry: &UsageEntry) -> Option<ProviderUsage> {
     let tool = entry.target.tool;
     let windows = match &latest.status {
         UsageStatus::Disabled => return None,
-        UsageStatus::Ok => Some(&latest.windows),
+        UsageStatus::Ok if !latest.windows.is_empty() => Some(&latest.windows),
+        UsageStatus::Ok => None,
         UsageStatus::Unknown(_) => entry.last_ok.as_ref().map(|r| &r.windows),
     };
     let Some(windows) = windows else {
@@ -354,6 +356,12 @@ mod tests {
         let ok = UsageReport::ok(&target(), vec![w(LABEL_5H, 42)]);
         let u = provider_usage(&entry(Some(unknown), Some(ok))).unwrap();
         assert_eq!(u.five_h.unwrap().pct, Some(42));
+        // An Ok report without windows is a dash too, not an empty group.
+        let empty = UsageReport::ok(&target(), vec![]);
+        let u = provider_usage(&entry(Some(empty), None)).unwrap();
+        assert_eq!(u.five_h.unwrap().pct, None);
+        assert_eq!(u.week.unwrap().pct, None);
+        assert_eq!(u.all.len(), 2);
     }
 
     #[test]
