@@ -381,6 +381,27 @@ fn capture(
 #[cfg(windows)]
 const KILL_CONFIRM: Duration = Duration::from_secs(2);
 
+/// Longest wait for git's own process to be reaped after it was told to die. A process with
+/// stuck pending I/O can outlive TerminateProcess; the caller must not hang on it.
+#[cfg(windows)]
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+
+/// `try_wait` until git is reaped or [`REAP_LIMIT`] passes. `Ok(None)`: still alive; the
+/// caller drops the `Child` (closing the handle, no kill, no wait) and carries on.
+#[cfg(windows)]
+fn reap_bounded(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + REAP_LIMIT;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(Some(s));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// Reader threads still blocked after the post-kill join bound, left behind. Each call has two
 /// readers (stdout, stderr), so a stuck call leaves at most two; a detached reader stops
 /// accumulating and ends by itself when its pipe finally closes.
@@ -510,6 +531,7 @@ fn capture(
     max_stdout: usize,
 ) -> Result<Capture, WorkspaceError> {
     use std::os::windows::io::AsHandle as _;
+    use std::os::windows::process::ExitStatusExt as _;
     use twenty2nd_os::job::{terminate_confirmed_detail, Job};
 
     // Before spawning, so a failure here starts nothing.
@@ -520,7 +542,16 @@ fn capture(
     if let Err(e) = job.assign(child.as_handle()) {
         // Outside any job: end it through our own handle only, never by pid.
         let _ = child.kill();
-        let _ = child.wait();
+        if !matches!(reap_bounded(&mut child), Ok(Some(_))) {
+            // Still alive after the bound: detach (drop) the handle rather than hang.
+            return Err(WorkspaceError::Git {
+                command: redact(&describe(args)),
+                stderr: format!(
+                    "could not assign git to its job ({e}); it did not exit within {REAP_LIMIT:?} \
+                     and was detached"
+                ),
+            });
+        }
         return Err(e.into());
     }
     let stdout = Drain::start(child.stdout.take(), max_stdout, true);
@@ -539,7 +570,17 @@ fn capture(
     let kill = |child: &mut Child, notes: &mut Vec<String>| {
         end_job(notes);
         let _ = child.kill();
-        child.wait()
+        match reap_bounded(child)? {
+            Some(s) => Ok(s),
+            None => {
+                // Detached by the caller dropping `child`. The exit code is the one the job
+                // kill gives (1); the real status is not known.
+                notes.push(format!(
+                    "git still alive {REAP_LIMIT:?} after being killed; handle detached"
+                ));
+                Ok(ExitStatus::from_raw(1))
+            }
+        }
     };
     // The readers see EOF once the job is gone; a reader still blocked is detached.
     let reap_readers = |stdout: Drain, stderr: Drain, notes: &mut Vec<String>| {
