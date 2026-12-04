@@ -415,10 +415,19 @@ mod tests {
         assert!(st.success(), "git {args:?}");
     }
 
+    /// macOS keeps `/tmp` (short paths); Windows has no `/tmp`, so its temp dir.
+    fn tmp_root() -> std::path::PathBuf {
+        if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::path::PathBuf::from("/tmp")
+        }
+    }
+
     fn repo() -> tempfile::TempDir {
         let d = tempfile::Builder::new()
             .prefix("22nd-diff-")
-            .tempdir_in("/tmp")
+            .tempdir_in(tmp_root())
             .expect("tmp");
         git(d.path(), &["init", "-q", "-b", "main"]);
         d
@@ -468,6 +477,7 @@ mod tests {
     /// Final review S16: a git that hangs is killed with its whole process group (hooks,
     /// aliases, filters it started), and a grandchild holding stdout after git finished does
     /// not turn a good result into "timed out".
+    #[cfg(unix)]
     #[test]
     fn capped_kills_the_group_and_survives_held_pipes() {
         let d = repo();

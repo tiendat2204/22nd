@@ -424,6 +424,10 @@ pub struct WorkspaceView {
     banner: Option<String>,
     /// Shells being started; their panes show a placeholder id.
     pending_spawns: Vec<PendingSpawn>,
+    /// Sessions whose spawn just succeeded: counted by `terminal_count` until a sessions
+    /// refresh (which postdates the spawn) lists them, or a confirmed kill drops them. Without
+    /// this the count dips to 0 for a frame between leaving `pending_spawns` and the refresh.
+    fresh_spawns: BTreeSet<SessionId>,
     next_placeholder: SessionId,
     /// Login commands waiting for their shell's prompt.
     typing: Vec<PendingTyping>,
@@ -514,6 +518,7 @@ impl WorkspaceView {
             detail_every: DETAIL_POLL,
             banner: None,
             pending_spawns: Vec::new(),
+            fresh_spawns: BTreeSet::new(),
             next_placeholder: SessionId::MAX,
             typing: Vec::new(),
             kill_jobs: Jobs::new(ctx.clone()),
@@ -552,7 +557,13 @@ impl WorkspaceView {
     /// Terminals open in this view (live or starting): what quitting closes when they run
     /// in the app process.
     pub fn terminal_count(&self) -> usize {
-        self.infos.values().filter(|i| i.exit.is_none()).count() + self.pending_spawns.len()
+        let listed = self.infos.values().filter(|i| i.exit.is_none()).count();
+        let fresh = self
+            .fresh_spawns
+            .iter()
+            .filter(|id| !self.infos.contains_key(id))
+            .count();
+        listed + fresh + self.pending_spawns.len()
     }
 
     /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
@@ -648,6 +659,7 @@ impl WorkspaceView {
         // Shells still starting may land in either lineage; the next poll adopts any that
         // exists in the new one as an orphan tab.
         self.pending_spawns.clear();
+        self.fresh_spawns.clear();
         self.typing.clear();
         // Kills under the old epoch: whatever they report is about another lineage.
         self.closing.clear();
@@ -964,6 +976,8 @@ impl WorkspaceView {
             self.mark_changed();
         }
         self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
+        // The list postdates every spawn counted so far (a refresh from before one is dropped).
+        self.fresh_spawns.clear();
         let accounts = &self.accounts;
         self.agent_accounts.observe(
             self.infos.values().map(|i| {
@@ -1186,6 +1200,7 @@ impl WorkspaceView {
                         .flat_map(|w| w.tabs_mut())
                         .any(|t| t.replace_session(placeholder, id));
                     if shown {
+                        self.fresh_spawns.insert(id);
                         self.attach(id);
                         self.mark_changed();
                         if let Some((tool, launched)) = launch {
@@ -1463,6 +1478,7 @@ impl WorkspaceView {
                     self.attached.remove(&id);
                     self.views.remove(&id);
                     self.infos.remove(&id);
+                    self.fresh_spawns.remove(&id);
                 }
             }
         }
@@ -1890,7 +1906,7 @@ impl WorkspaceView {
         // No accounts on this platform yet (Windows before W3): the bare command, which runs
         // with the system login.
         if self.accounts.deferred() {
-            let line = crate::wiring::bare_launch_line(tool);
+            let line = crate::wiring::deferred_launch_line(tool, self.accounts.tool_exe(tool));
             self.open_shell_tab(Some((line.into_bytes(), tool, Selection::System.into())));
             return;
         }
@@ -3660,6 +3676,7 @@ mod tests {
 
     use crate::accounts_view::AccountAction;
     use crate::fake_backend::{lock, Call, FakeBackend};
+    #[cfg(unix)]
     use std::ffi::OsStr;
     use twenty2nd_accounts::{AccountId, AccountsHome, SharedDirs, Tool};
 
@@ -3734,6 +3751,23 @@ mod tests {
             Harness::seeded(ws, accounts, startup, |_, _| {})
         }
 
+        /// `with_startup` where the panel's login `PATH` is `bin` (a dir holding fake tools).
+        fn with_startup_on_path(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+            bin: PathBuf,
+        ) -> Harness {
+            let mut h = Harness::unstarted_on(ws, accounts, startup, |_, _| {}, Some(bin));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !h.view.started && Instant::now() < deadline {
+                h.frame(vec![]);
+            }
+            assert!(h.view.started, "snapshot never loaded");
+            h.settle();
+            h
+        }
+
         /// `seed` gets the layout path and the backend (epoch 1) before the view starts.
         fn seeded(
             ws: Arc<MemoryWorkspace>,
@@ -3758,8 +3792,20 @@ mod tests {
             startup: crate::accounts_panel::Startup,
             seed: impl FnOnce(&Path, &FakeBackend),
         ) -> Harness {
+            Harness::unstarted_on(ws, accounts, startup, seed, None)
+        }
+
+        /// `login_path`: the dir the panel reads as the owner's login `PATH` (default: an
+        /// empty one, so nothing real is ever found or run).
+        fn unstarted_on(
+            ws: Arc<MemoryWorkspace>,
+            accounts: Option<Arc<AccountsHome>>,
+            startup: crate::accounts_panel::Startup,
+            seed: impl FnOnce(&Path, &FakeBackend),
+            login_path: Option<PathBuf>,
+        ) -> Harness {
             crate::test_env::isolate_git();
-            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let dir = crate::test_env::tempdir();
             let ctx = egui::Context::default();
             let backend = Arc::new(FakeBackend::default());
             backend.set_epoch(Some(1));
@@ -3782,10 +3828,13 @@ mod tests {
             if let Some(home) = accounts {
                 // Shells print a prompt at once, so login commands are typed right away.
                 *lock(&backend.prompt_on_spawn) = true;
-                let empty_bin = dir.path().join("empty-bin");
-                std::fs::create_dir_all(&empty_bin).unwrap();
+                let login_bin = login_path.unwrap_or_else(|| {
+                    let empty_bin = dir.path().join("empty-bin");
+                    std::fs::create_dir_all(&empty_bin).unwrap();
+                    empty_bin
+                });
                 let probe: crate::accounts_panel::PathProbe =
-                    Arc::new(move || Some(empty_bin.clone().into_os_string()));
+                    Arc::new(move || Some(login_bin.clone().into_os_string()));
                 view.set_accounts(AccountsPanel::start_with(&ctx, home, probe, startup));
             }
             Harness {
@@ -4390,6 +4439,33 @@ mod tests {
         assert!(h.backend.calls().contains(&Call::Attach(real)));
     }
 
+    /// A spawn that has just completed leaves `pending_spawns` before the async sessions
+    /// refresh lists it; the terminal count (what the quit confirmation reads) must not dip
+    /// to 0 in between. A refresh, or a confirmed kill, then takes over.
+    #[test]
+    fn a_just_spawned_terminal_counts_before_the_refresh_lists_it() {
+        let mut h = Harness::with_shared(memory_ws());
+        h.settle();
+        h.view.run(Command::NewTab);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !h.view.pending_spawns.is_empty() {
+            assert!(Instant::now() < deadline, "spawn never finished");
+            h.view.poll_spawns();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let id = h.tab().focused_session().expect("the new shell");
+        // No refresh has run since the spawn result: the list does not know the shell yet.
+        h.view.infos.clear();
+        assert!(h.view.fresh_spawns.contains(&id));
+        assert!(
+            h.view.terminal_count() >= 1,
+            "quit would skip the confirmation"
+        );
+        // The next refresh is authoritative.
+        h.view.apply_sessions(vec![], &h.ctx);
+        assert_eq!(h.view.terminal_count(), 0);
+    }
+
     #[test]
     fn slow_daemon_never_blocks_a_frame_on_delete() {
         let ws = memory_ws();
@@ -4844,7 +4920,7 @@ mod tests {
     }
 
     fn temp_accounts() -> (tempfile::TempDir, Arc<AccountsHome>) {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let home = Arc::new(AccountsHome::new(
             dir.path().join("root"),
             SharedDirs::from_home(&dir.path().join("home")),
@@ -4872,6 +4948,7 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
+    #[cfg(unix)]
     #[test]
     fn shells_opened_during_a_slow_install_still_get_the_shims() {
         let (dir, home) = temp_accounts();
@@ -4907,6 +4984,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawned_shells_carry_the_shim_env() {
         let (dir, home) = temp_accounts();
@@ -4960,6 +5038,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_flow_spawns_shell_and_types_command() {
         let (dir, home) = temp_accounts();
@@ -5005,6 +5084,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn log_in_opens_a_focused_tab_in_the_selected_worktree() {
         let (_dir, home) = temp_accounts();
@@ -5025,6 +5105,7 @@ mod tests {
         assert_eq!(lock(&h.backend.specs).last().unwrap().tag, tag_of(&sel));
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_without_worktree_uses_home() {
         let (dir, home) = temp_accounts();
@@ -5076,6 +5157,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_command_waits_for_the_prompt() {
         let (_dir, home) = temp_accounts();
@@ -5103,6 +5185,7 @@ mod tests {
         assert!(h.view.typing.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_command_is_typed_anyway_after_the_wait() {
         let (_dir, home) = temp_accounts();

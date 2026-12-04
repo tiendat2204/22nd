@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn config_saves_off_thread_and_keeps_the_latest() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let mut r = rig();
         r.glue.root = Some(dir.path().to_owned());
         r.glue.update_config(|c| c.notify_codex = false);
@@ -984,7 +984,7 @@ mod tests {
 
     #[test]
     fn settings_reach_disk_even_while_delivery_is_blocked() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let (open, _sent, g) = gate();
         let mut glue = NotifyGlue::new(
             NotifyConfig::default(),

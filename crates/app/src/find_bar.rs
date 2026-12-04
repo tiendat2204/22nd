@@ -973,6 +973,7 @@ mod tests {
     }
 
     /// A rig whose view runs over `backend` (a real session) instead of the fake.
+    #[cfg(unix)]
     fn rig_over(backend: Arc<dyn twenty2nd_client::Backend>, id: SessionId) -> Rig {
         let mut r = rig(GRID, None);
         r.view = TerminalView::new(backend, id);
@@ -1739,6 +1740,7 @@ mod tests {
         shot(&mut r, "find-no-results.png");
     }
 
+    #[cfg(unix)]
     fn row_text(s: &Screen, row: usize) -> String {
         let cols = usize::from(s.size.cols);
         s.cells[row * cols..(row + 1) * cols]
@@ -1749,6 +1751,7 @@ mod tests {
             .to_owned()
     }
 
+    #[cfg(unix)]
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !f() {
@@ -1759,6 +1762,7 @@ mod tests {
 
     /// Once the 5000-row scrollback is full the display offset stops growing while old rows
     /// are evicted; the hits must still follow their text (or go when it is evicted).
+    #[cfg(unix)]
     #[test]
     fn highlights_stay_on_their_text_at_the_scrollback_cap() {
         use twenty2nd_client::{Backend as _, InProcessBackend};

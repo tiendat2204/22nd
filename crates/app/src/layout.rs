@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn layout_round_trip() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         let l = sample();
         save(&path, &l).unwrap();
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn grouped_layout_round_trip() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         let l = grouped();
         save(&path, &l).unwrap();
@@ -266,7 +266,7 @@ mod tests {
     /// session ids and epoch (so sessions reattach), and saves as version 2.
     #[test]
     fn v1_layout_migrates_to_one_group() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         let v1 = r#"{
           "version": 1,
@@ -339,7 +339,7 @@ mod tests {
     /// over it, byte for byte.
     #[test]
     fn newer_layout_is_backed_up_before_it_is_overwritten() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         let newer = br#"{"version":3,"next_pane":5,"selected":"/a","future_field":{"x":1}}"#;
         std::fs::write(&path, newer).unwrap();
@@ -373,19 +373,34 @@ mod tests {
             std::fs::set_permissions(&ro, perms).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), newer);
             assert!(l.keep_newer_file);
-            // Even where it could write, a layout marked so refuses.
-            let path = dir.path().join("other.json");
-            std::fs::write(&path, newer).unwrap();
-            assert!(save(&path, &l).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), newer);
         }
+    }
+
+    /// Even where it could write, a layout marked `keep_newer_file` refuses to save, and the
+    /// file on disk is left as it was. Needs no permission tricks (the marking is set directly
+    /// instead of by a failed backup), so it runs on every platform.
+    #[test]
+    fn keep_newer_file_refuses_even_where_it_could_write() {
+        let dir = crate::test_env::tempdir();
+        let newer = br#"{"version":3,"next_pane":5,"selected":"/a","future_field":{"x":1}}"#;
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, newer).unwrap();
+        let l = LayoutFile {
+            keep_newer_file: true,
+            ..sample()
+        };
+        assert!(save(&path, &l).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        let fresh = dir.path().join("fresh.json");
+        assert!(save(&fresh, &l).is_err());
+        assert!(!fresh.exists());
     }
 
     /// Two worktrees that share a pane id and a session (a hand-edited file): after loading
     /// every pane id and every session is shown once, and new panes get fresh ids.
     #[test]
     fn load_makes_panes_and_sessions_unique() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         let mut l = LayoutFile::default();
         l.worktrees.insert(
@@ -427,7 +442,7 @@ mod tests {
 
     #[test]
     fn layout_without_epoch_loads_with_none() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         std::fs::write(&path, br#"{"version":1,"next_pane":3}"#).unwrap();
         let l = load(&path);
@@ -436,13 +451,13 @@ mod tests {
 
     #[test]
     fn missing_layout_is_default() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         assert_eq!(load(&dir.path().join("layout.json")), LayoutFile::default());
     }
 
     #[test]
     fn corrupt_layout_starts_fresh() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let path = dir.path().join("layout.json");
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(load(&path), LayoutFile::default());

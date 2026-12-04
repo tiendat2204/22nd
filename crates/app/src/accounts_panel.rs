@@ -5,8 +5,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-#[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -136,9 +135,9 @@ pub struct AccountsPanel {
     height: f32,
     /// Tools set up on this machine (the Accounts screen lists only these).
     installed: Vec<Tool>,
-    /// Tools whose binary is on the owner's login `PATH`.
-    on_path: Vec<Tool>,
-    path_job: Option<JobHandle<Vec<Tool>>>,
+    /// Tools whose binary is on the owner's login `PATH`, with the file found.
+    on_path: Vec<(Tool, PathBuf)>,
+    path_job: Option<JobHandle<Vec<(Tool, PathBuf)>>>,
     /// The quota service, when the app started one.
     usage: Option<Arc<UsageService>>,
     /// What the service was last told to poll.
@@ -155,19 +154,21 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `name` is an executable file in one of the directories of `path`.
+/// The executable file `name` in one of the directories of `path`: the first one found.
 #[cfg(unix)]
-fn on_path(path: &OsStr, name: &str) -> bool {
+fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path).any(|dir| {
-        std::fs::metadata(dir.join(name))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|f| {
+            std::fs::metadata(f).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
-/// `name` resolves on `path` with `PATHEXT` (`claude.cmd`, `codex.exe`, ...).
+/// What `name` resolves to on `path` with `PATHEXT` (`claude.cmd`, `codex.exe`, ...): the
+/// exact file discovery found.
 #[cfg(windows)]
-fn on_path(path: &OsStr, name: &str) -> bool {
+fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
     struct FsProbe;
     impl twenty2nd_os::which::FileProbe for FsProbe {
         fn file_len(&self, path: &str) -> Option<u64> {
@@ -185,7 +186,7 @@ fn on_path(path: &OsStr, name: &str) -> bool {
         None,
         &FsProbe,
     )
-    .is_some()
+    .map(PathBuf::from)
 }
 
 fn load(home: &AccountsHome) -> Loaded {
@@ -321,7 +322,7 @@ impl AccountsPanel {
             let path = s.probe_user_path(|| probe());
             Tool::ALL
                 .into_iter()
-                .filter(|t| path.is_some_and(|p| on_path(p, t.name())))
+                .filter_map(|t| Some((t, on_path(path?, t.name())?)))
                 .collect()
         }));
         self.reload();
@@ -842,7 +843,15 @@ impl AccountsPanel {
 
     /// The tool is set up here: config dir or accounts, or its binary is on the login `PATH`.
     fn is_installed(&self, tool: Tool) -> bool {
-        self.installed.contains(&tool) || self.on_path.contains(&tool)
+        self.installed.contains(&tool) || self.tool_exe(tool).is_some()
+    }
+
+    /// The file the login `PATH` resolved `tool` to (once the `PATH` has been read).
+    pub fn tool_exe(&self, tool: Tool) -> Option<&Path> {
+        self.on_path
+            .iter()
+            .find(|(t, _)| *t == tool)
+            .map(|(_, p)| p.as_path())
     }
 
     /// The picker's current choice for `tool` (`None` until the accounts are loaded).
@@ -854,6 +863,10 @@ impl AccountsPanel {
     }
 
     #[cfg(test)]
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "used by the Unix-only account tests")
+    )]
     pub fn usage_for_test(&self) -> &Arc<UsageService> {
         self.usage.as_ref().unwrap()
     }
@@ -1010,10 +1023,13 @@ impl AccountsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::accounts_view::{AccountAction, ToolState};
     use std::path::Path;
     use std::time::Instant;
-    use twenty2nd_accounts::{AccountError, AccountId, AccountStatus, Selection, SharedDirs, Tool};
+    #[cfg(unix)]
+    use twenty2nd_accounts::{AccountError, AccountId, AccountStatus, Selection};
+    use twenty2nd_accounts::{SharedDirs, Tool};
 
     pub(crate) fn settle(panel: &mut AccountsPanel) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1033,9 +1049,10 @@ mod tests {
             .any(|(k, _)| k == "ZDOTDIR" || k == "TWENTY2ND_SHIM_DIR")
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_installs_then_shells_get_shims() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let root = dir.path().join("root");
         let home = Arc::new(AccountsHome::new(
             root.clone(),
@@ -1055,7 +1072,7 @@ mod tests {
 
     #[test]
     fn failed_install_shows_banner_and_plain_shells() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         // The data root is a file: nothing can be created under it.
         let root = dir.path().join("root");
         std::fs::write(&root, b"").unwrap();
@@ -1077,19 +1094,22 @@ mod tests {
         assert!(!has_shims(&panel, Path::new("/tmp")));
     }
 
+    #[cfg(unix)]
     const SIGNED_IN: &str = r#"{"loggedIn":true,"email":"a@example.test"}"#;
 
     /// Temp data root and fake `$HOME` (with a shared `~/.claude/settings.json`), plus a bin
     /// dir holding a fake `claude`: status prints `SIGNED_IN`, logout succeeds only while
     /// `<bin>/logout-ok` exists. The panel's login `PATH` is that bin dir alone.
+    #[cfg(unix)]
     struct Fixture {
         dir: tempfile::TempDir,
         home: Arc<AccountsHome>,
     }
 
+    #[cfg(unix)]
     impl Fixture {
         fn new() -> Fixture {
-            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let dir = crate::test_env::tempdir();
             let shared = dir.path().join("home/.claude");
             std::fs::create_dir_all(&shared).unwrap();
             std::fs::write(shared.join("settings.json"), b"{}").unwrap();
@@ -1141,6 +1161,7 @@ mod tests {
         assert!(panel.idle(), "accounts jobs never finished");
     }
 
+    #[cfg(unix)]
     fn claude(panel: &AccountsPanel) -> ToolState {
         panel
             .states()
@@ -1149,10 +1170,12 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn work() -> AccountId {
         AccountId::parse("work").unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn add_selects_checks_status_and_asks_for_login() {
         let f = Fixture::new();
@@ -1175,6 +1198,7 @@ mod tests {
         assert!(p.take_messages().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn remove_warns_when_sign_out_did_not_finish() {
         let f = Fixture::new();
@@ -1189,6 +1213,7 @@ mod tests {
         assert!(!f.account_dir("work").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn log_out_asks_first_only_when_agents_use_the_account() {
         let f = Fixture::new();
@@ -1219,6 +1244,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn log_out_also_asks_when_agents_of_unknown_account_run() {
         let f = Fixture::new();
@@ -1248,6 +1274,7 @@ mod tests {
         assert!(!p.has_dialog());
     }
 
+    #[cfg(unix)]
     #[test]
     fn remove_after_sign_out_is_quiet() {
         let f = Fixture::new();
@@ -1261,6 +1288,7 @@ mod tests {
         assert!(claude(&p).accounts.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn diverged_entry_offers_reshare_and_relinks() {
         let f = Fixture::new();
@@ -1309,7 +1337,7 @@ mod tests {
 
     #[test]
     fn panicked_install_shows_banner_and_plain_shells() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let p = plain_start(
             dir.path(),
             Startup {
@@ -1323,9 +1351,10 @@ mod tests {
         assert!(!p.available());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_sync_keeps_the_picker_and_says_why() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let mut p = plain_start(
             dir.path(),
             Startup {
@@ -1341,6 +1370,7 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("disk on fire")), "{msgs:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_panicked_task_does_not_stay_busy() {
         let f = Fixture::new();
@@ -1352,6 +1382,7 @@ mod tests {
         assert!(!p.take_messages().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn select_does_not_wait_behind_status_checks() {
         let f = Fixture::new();
@@ -1377,6 +1408,7 @@ mod tests {
         wait_idle(&mut p);
     }
 
+    #[cfg(unix)]
     #[test]
     fn focus_gain_refresh_is_throttled() {
         let f = Fixture::new();
@@ -1394,12 +1426,13 @@ mod tests {
 
     #[test]
     fn a_tool_on_the_login_path_counts_as_installed_without_its_config_dir() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         // Neither `~/.claude` nor `~/.codex` exists; only `codex` is on the login PATH.
         std::fs::create_dir_all(dir.path().join("home")).unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("codex");
+        // Windows finds a tool by its `PATHEXT` suffix; Unix by its executable bit.
+        let fake = bin.join(if cfg!(windows) { "codex.cmd" } else { "codex" });
         std::fs::write(&fake, "#!/bin/sh\n").unwrap();
         twenty2nd_os::perms::set_mode(&fake, 0o755).unwrap();
         // A file that is not executable does not count.

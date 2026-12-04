@@ -295,6 +295,18 @@ pub fn bare_launch_line(tool: Tool) -> String {
     format!("{}\r", tool.name())
 }
 
+/// The line typed into PowerShell to start `tool` when accounts are deferred (Windows before
+/// W3) and discovery found the file `exe`: the call operator with the full path, single-quoted
+/// (`'` doubled). A bare name would let PowerShell pick a sibling (`codex.ps1`) that a
+/// Restricted execution policy blocks, instead of the `codex.cmd` discovery found. No path, or
+/// one that cannot be typed on one line: the bare name.
+pub fn deferred_launch_line(tool: Tool, exe: Option<&Path>) -> String {
+    match exe.map(|p| p.to_string_lossy()) {
+        Some(p) if !p.contains(['\n', '\r']) => format!("& '{}'\r", p.replace('\'', "''")),
+        _ => bare_launch_line(tool),
+    }
+}
+
 /// What spawned shells need from accounts, cheap to clone into a spawn job. Shells get the
 /// shim env only once `install` has succeeded (before that, `ZDOTDIR` could name a missing
 /// wrapper and zsh would skip the owner's rc files).
@@ -423,7 +435,7 @@ mod tests {
 
     #[test]
     fn shell_spec_adds_shim_env() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let home = home_in(dir.path());
         let root = dir.path().join("root");
         let cwd = dir.path().join("wt");
@@ -454,7 +466,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shell_spec_prefers_the_login_path() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let home = home_in(dir.path());
         let spec = shell_spec(
             dir.path(),
@@ -470,7 +482,7 @@ mod tests {
 
     #[test]
     fn accounts_live_under_the_data_root() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let paths = Paths {
             root: dir.path().to_owned(),
         };
@@ -482,7 +494,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shells_get_shim_env_only_after_install() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = crate::test_env::tempdir();
         let source = ShellEnvSource::new(Arc::new(home_in(dir.path())));
         let has_shims = |s: &CommandSpec| s.env.iter().any(|(k, _)| k == "TWENTY2ND_SHIM_DIR");
         assert!(!has_shims(&source.spec(dir.path())));
@@ -505,7 +517,7 @@ mod tests {
         crate::test_env::isolate_git();
         let dir = tempfile::Builder::new()
             .prefix("22w-")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::test_env::tmp_root())
             .unwrap();
         let paths = Paths {
             root: dir.path().to_owned(),
@@ -669,6 +681,20 @@ mod tests {
         for var in ["PATH", "ZDOTDIR", "TWENTY2ND_SHIM_DIR"] {
             assert_eq!(env_of(&spec, var), None, "{var}");
         }
+    }
+
+    #[test]
+    fn deferred_launch_line_calls_the_found_file() {
+        let exe = Path::new(r"C:\Users\O'Brien\bin\codex.cmd");
+        assert_eq!(
+            deferred_launch_line(Tool::Codex, Some(exe)),
+            "& 'C:\\Users\\O''Brien\\bin\\codex.cmd'\r"
+        );
+        assert_eq!(deferred_launch_line(Tool::Codex, None), "codex\r");
+        assert_eq!(
+            deferred_launch_line(Tool::Claude, Some(Path::new("a\nb"))),
+            "claude\r"
+        );
     }
 
     #[test]

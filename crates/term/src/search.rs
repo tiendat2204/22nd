@@ -443,13 +443,16 @@ pub(crate) fn scroll_term_to<T: EventListener>(term: &mut Term<T>, line: i32) {
 mod tests {
     use super::*;
     use crate::session::Dims;
+    #[cfg(unix)]
     use crate::{CommandSpec, Session, Size};
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     fn spawn(script: &str, cols: u16, rows: u16) -> Session {
         Session::spawn(
             CommandSpec {
@@ -465,6 +468,7 @@ mod tests {
     }
 
     /// Wait until the screen shows the `DONE` marker (printed last).
+    #[cfg(unix)]
     fn wait_done(s: &Session) {
         let start = Instant::now();
         loop {
@@ -484,6 +488,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_visible_and_case() {
         let s = spawn("printf 'hello World\\nxx world\\nDONE'; sleep 30", 40, 10);
@@ -499,6 +504,7 @@ mod tests {
         assert!(s.search("zzz", o(false)).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_in_history_with_negative_lines_and_scrolls() {
         let s = spawn(
@@ -528,6 +534,7 @@ mod tests {
         assert_eq!(s.screen().display_offset, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn matches_across_soft_wrap() {
         // 10 columns: the 25-char token wraps over three rows.
@@ -541,6 +548,7 @@ mod tests {
         assert!(s.search("yDONE", o(true)).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unicode_wide_and_combining() {
         let s = spawn(
@@ -564,6 +572,7 @@ mod tests {
         assert_eq!((m[0].line, m[0].col_start, m[0].col_end), (2, 0, 2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn caps_results_and_is_fast_on_big_history() {
         let s = spawn(
@@ -796,6 +805,7 @@ mod tests {
 
     /// Final review S6: a match's `line + base` stays the same under output also once the
     /// scrollback is full, and a scan does not drift between chunks while output arrives.
+    #[cfg(unix)]
     #[test]
     fn anchors_are_stable_once_scrollback_is_full() {
         let s = spawn(

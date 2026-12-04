@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::launcher::{self, Section, Target};
+#[cfg(unix)]
 use crate::session_accounts::Launched;
 
 fn modifiers_none() -> egui::Modifiers {
@@ -92,6 +93,7 @@ pub(super) fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
 /// A harness with Claude (accounts `work` and `side`, the picker on `system`) and Codex
 /// installed, in a temp home: no real `~/.claude`, `~/.codex` or app data is read.
 /// What the launcher types for `tool` with account `id`: `env` and the shim by absolute path.
+#[cfg(unix)]
 pub(super) fn line_for(h: &Harness, tool: Tool, id: &str) -> Vec<u8> {
     let shim = h
         .view
@@ -110,10 +112,12 @@ pub(super) fn line_for(h: &Harness, tool: Tool, id: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+#[cfg(unix)]
 pub(super) fn tools_harness_for_fix() -> (tempfile::TempDir, Harness) {
     tools_harness()
 }
 
+#[cfg(unix)]
 fn tools_harness() -> (tempfile::TempDir, Harness) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.codex")).unwrap();
@@ -268,6 +272,7 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
     assert!(writes(&h).is_empty(), "a plain shell types nothing");
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     let (_dir, mut h) = tools_harness();
@@ -309,6 +314,7 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn quick_open_rows_and_shortcuts_use_the_current_account() {
     let (_dir, mut h) = tools_harness();
@@ -473,6 +479,7 @@ fn no_repaint_loop_while_open() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn launcher_passes_the_shape_audit() {
     let (_dir, mut h) = tools_harness();
@@ -498,6 +505,7 @@ fn launcher_passes_the_shape_audit() {
 }
 
 /// One frame of `h` at `size`, its texture updates kept in `tex`.
+#[cfg(unix)]
 fn tracked_frame(
     h: &mut Harness,
     tex: &mut crate::raster::Textures,
@@ -518,6 +526,7 @@ fn tracked_frame(
     out
 }
 
+#[cfg(unix)]
 fn save_frame(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput, path: &Path) {
     let ppp = out.pixels_per_point;
     let size = h.ctx.content_rect().size();
@@ -529,6 +538,7 @@ fn save_frame(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput,
 
 /// Screens for the report: the empty launcher, a search, and the account submenu.
 /// Run with `TWENTY2ND_SCREENS=<dir> cargo test -p twenty2nd launcher_screens -- --ignored`.
+#[cfg(unix)]
 #[test]
 #[ignore = "writes PNGs; run by hand"]
 fn launcher_screens() {
