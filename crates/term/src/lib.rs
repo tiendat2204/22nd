@@ -3,6 +3,8 @@
 mod input;
 pub mod kill;
 mod osc;
+#[cfg(any(windows, test))]
+mod port;
 mod screen;
 mod search;
 mod session;

@@ -262,6 +262,18 @@ pub(crate) fn parse_loop(
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     scrolled: Arc<AtomicU64>,
 ) {
+    parse_loop_with(chunks, term, wakeup, scrolled, |_| {});
+}
+
+/// [`parse_loop`] that shows every chunk to `on_chunk` before the `Term` parses it (outside
+/// the `Term` lock), so state derived from it is current when the wakeup runs.
+pub(crate) fn parse_loop_with(
+    chunks: Receiver<Vec<u8>>,
+    term: Arc<Mutex<Term<EventProxy>>>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
+    scrolled: Arc<AtomicU64>,
+    mut on_chunk: impl FnMut(&[u8]),
+) {
     // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
     let piece = crate::scrollback_lines().clamp(64, 4096);
     let mut parser: Processor = Processor::new();
@@ -286,6 +298,7 @@ pub(crate) fn parse_loop(
         };
         match next {
             Ok(chunk) => {
+                on_chunk(&chunk);
                 search::advance_counted(&mut parser, &mut lock(&term), &chunk, &scrolled, piece)
             }
             Err(RecvTimeoutError::Timeout) => {
