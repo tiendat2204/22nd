@@ -18,6 +18,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: pwsh scripts/tests/zip-test.ps1
+      # builds with an explicit --target x86_64-pc-windows-msvc and packages that exe
       - run: pwsh scripts/windows/package-zip.ps1
       - uses: actions/upload-artifact@v4
         with:

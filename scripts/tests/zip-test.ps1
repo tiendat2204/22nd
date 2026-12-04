@@ -4,8 +4,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $script = Join-Path $root 'scripts\windows\package-zip.ps1'
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("22nd-ziptest-" + [guid]::NewGuid().ToString('N'))
 $fakeTarget = Join-Path $work 'target'
-New-Item -ItemType Directory -Force -Path (Join-Path $fakeTarget 'release') | Out-Null
-Set-Content -Path (Join-Path $fakeTarget 'release\22nd.exe') -Value 'MZ fake'
+$fakeRel = Join-Path $fakeTarget 'x86_64-pc-windows-msvc\release'
+New-Item -ItemType Directory -Force -Path $fakeRel | Out-Null
+Set-Content -Path (Join-Path $fakeRel '22nd.exe') -Value 'MZ fake'
 $env:CARGO_TARGET_DIR = $fakeTarget
 function Fail([string]$m) { Write-Error "FAIL $m"; exit 1 }
 function Pass([string]$m) { Write-Host "PASS $m" }
@@ -25,6 +26,14 @@ try {
     Pass 'exact file list'
     if (Get-ChildItem $out -Force | Where-Object { $_.Name -like '*.tmp*' }) { Fail 'temp file left behind' }
     Pass 'no temp left'
+
+    # a stale exe (older than the sources) must fail
+    (Get-Item (Join-Path $fakeRel '22nd.exe')).LastWriteTime = (Get-Date).AddYears(-1)
+    $msg = (& $powershell -NoProfile -File $script -NoBuild -OutDir (Join-Path $work 'dist3') 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0) { Fail 'stale exe did not fail' }
+    if ($msg -notmatch 'stale exe') { Fail "wrong failure reason: $msg" }
+    Pass 'stale exe fails'
+    (Get-Item (Join-Path $fakeRel '22nd.exe')).LastWriteTime = Get-Date
 
     # missing licence must fail: point the script at a copy of the repo layout without it
     $fake = Join-Path $work 'repo'

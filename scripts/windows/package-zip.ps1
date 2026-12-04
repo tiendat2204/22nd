@@ -9,21 +9,24 @@ function Fail([string]$msg) { [Console]::Error.WriteLine("package-zip.ps1: $msg"
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+# Always build and package for an explicit triple: an explicit --target overrides
+# CARGO_BUILD_TARGET and build.target, so the exe is always at target\<triple>\<profile>.
+$triple = 'x86_64-pc-windows-msvc'
 # cargo's "dev" profile lands in target\debug
 $profileDir = if ($Profile -eq 'dev') { 'debug' } else { $Profile }
 
 if (-not $NoBuild) {
     Push-Location $root
     try {
-        if ($Profile -eq 'release') { & cargo build --release -p twenty2nd }
-        else { & cargo build --profile $Profile -p twenty2nd }
+        if ($Profile -eq 'release') { & cargo build --release --target $triple -p twenty2nd }
+        else { & cargo build --profile $Profile --target $triple -p twenty2nd }
         if ($LASTEXITCODE -ne 0) { Fail 'cargo build failed' }
     } finally { Pop-Location }
 }
 
 # destination name -> source (same licence set as scripts/bundle.sh, plus Lucide)
 $files = [ordered]@{
-    '22nd.exe'                        = Join-Path $targetDir "$profileDir\22nd.exe"
+    '22nd.exe'                        = Join-Path $targetDir "$triple\$profileDir\22nd.exe"
     '22nd.ico'                        = Join-Path $root 'crates\app\assets\icon\22nd.ico'
     'LICENSE'                         = Join-Path $root 'LICENSE'
     'licenses\OFL-IBMPlexMono.txt'    = Join-Path $root 'crates\app\assets\fonts\OFL.txt'
@@ -33,6 +36,18 @@ $files = [ordered]@{
 }
 foreach ($k in $files.Keys) {
     if (-not (Test-Path -LiteralPath $files[$k] -PathType Leaf)) { Fail "missing input: $($files[$k])" }
+}
+
+# Refuse a stale exe (matters for -NoBuild): it must be newer than every source file.
+$exe = Get-Item -LiteralPath $files['22nd.exe']
+$newest = Get-ChildItem -Path (Join-Path $root 'crates') -Recurse -File -Include '*.rs', 'Cargo.toml' |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+foreach ($extra in 'Cargo.toml', 'Cargo.lock') {
+    $f = Get-Item -LiteralPath (Join-Path $root $extra) -ErrorAction SilentlyContinue
+    if ($f -and (-not $newest -or $f.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc)) { $newest = $f }
+}
+if ($newest -and $exe.LastWriteTimeUtc -lt $newest.LastWriteTimeUtc) {
+    Fail "stale exe: $($exe.FullName) is older than $($newest.FullName); rebuild"
 }
 
 Push-Location $root
