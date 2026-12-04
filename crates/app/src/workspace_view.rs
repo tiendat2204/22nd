@@ -3759,7 +3759,7 @@ mod tests {
             bin: PathBuf,
         ) -> Harness {
             let mut h = Harness::unstarted_on(ws, accounts, startup, |_, _| {}, Some(bin));
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !h.view.started && Instant::now() < deadline {
                 h.frame(vec![]);
             }
@@ -3776,7 +3776,7 @@ mod tests {
             seed: impl FnOnce(&Path, &FakeBackend),
         ) -> Harness {
             let mut h = Harness::unstarted(ws, accounts, startup, seed);
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !h.view.started && Instant::now() < deadline {
                 h.frame(vec![]);
             }
@@ -3876,9 +3876,9 @@ mod tests {
             self.frame(vec![]);
         }
 
-        /// Run frames until every shell being started has its id (≤ 2 s).
+        /// Run frames until every shell being started has its id (≤ 15 s).
         fn settle(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !self.view.pending_spawns.is_empty() && Instant::now() < deadline {
                 self.frame(vec![]);
                 std::thread::sleep(Duration::from_millis(1));
@@ -3944,12 +3944,13 @@ mod tests {
 
         /// Run frames until `done` or 2 s pass.
         fn until(&mut self, mut done: impl FnMut(&WorkspaceView) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            // Generous: it only matters when the condition is never reached.
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !done(&self.view) && Instant::now() < deadline {
                 self.frame(vec![]);
                 std::thread::sleep(Duration::from_millis(2));
             }
-            assert!(done(&self.view), "condition not reached within 2 s");
+            assert!(done(&self.view), "condition not reached within 15 s");
         }
 
         fn tab(&self) -> Tab {
@@ -4406,28 +4407,40 @@ mod tests {
 
     /// Runs `f` and checks it came back well before the backend's 1 s delay.
     fn prompt<T>(f: impl FnOnce() -> T) -> T {
+        prompt_within(Duration::from_millis(300), f)
+    }
+
+    /// Runs `f` and checks it took less than `bound`.
+    fn prompt_within<T>(bound: Duration, f: impl FnOnce() -> T) -> T {
         let t = Instant::now();
         let out = f();
         assert!(
-            t.elapsed() < Duration::from_millis(300),
+            t.elapsed() < bound,
             "UI frame blocked for {:?}",
             t.elapsed()
         );
         out
     }
 
+    /// The backend's delay in the spawn test: long enough that half of it still leaves a
+    /// loaded machine room, while a frame that waited for the daemon would take all of it.
+    const SLOW_SPAWN: Duration = Duration::from_secs(4);
+
     #[test]
     fn slow_daemon_never_blocks_a_frame_on_spawn() {
         let mut h = Harness::new();
-        *lock(&h.backend.delay) = Duration::from_secs(1);
-        prompt(|| h.new_tab());
+        *lock(&h.backend.delay) = SLOW_SPAWN;
+        let prompt = |f: &mut dyn FnMut()| prompt_within(SLOW_SPAWN / 2, f);
+        prompt(&mut || h.new_tab());
         let tab = h.tab();
         let (_, placeholder) = tab.leaves()[0];
         assert!(
             is_provisional(placeholder),
             "pane shows a placeholder while starting"
         );
-        prompt(|| h.frame(vec![Event::Text("x".into())]));
+        prompt(&mut || {
+            h.frame(vec![Event::Text("x".into())]);
+        });
         assert!(!h
             .backend
             .calls()

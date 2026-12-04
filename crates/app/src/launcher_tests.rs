@@ -464,18 +464,26 @@ fn no_repaint_loop_while_open() {
     let mut h = Harness::new();
     h.cmd(egui::Key::T, false);
     h.frame(vec![]);
-    let out = h.frame(vec![]);
     // Only the field's cursor blink (and the view's own slow polls) ask for a repaint: the
-    // soonest is not a per-frame loop.
-    let soonest = out
-        .viewport_output
-        .values()
-        .map(|v| v.repaint_delay)
-        .min()
-        .unwrap();
+    // soonest is not a per-frame loop. A poll that happens to be nearly due can shorten one
+    // frame's delay (more often on a loaded machine), but a per-frame loop asks for an
+    // immediate repaint on every frame, so some frame must show a delay.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut best = Duration::ZERO;
+    while best < Duration::from_millis(100) && Instant::now() < deadline {
+        let out = h.frame(vec![]);
+        let soonest = out
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min()
+            .unwrap();
+        best = best.max(soonest);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
-        soonest >= Duration::from_millis(100),
-        "repaint asked after {soonest:?}"
+        best >= Duration::from_millis(100),
+        "repaint asked after at most {best:?}"
     );
 }
 

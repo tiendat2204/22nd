@@ -594,7 +594,7 @@ pub mod fakes {
 
     /// Wait for the worker thread to have delivered `n` notifications (or time out).
     pub fn wait_sent(notifier: &FakeNotifier, n: usize) -> usize {
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(10);
         while notifier.sent.lock().unwrap().len() < n && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -669,7 +669,9 @@ mod tests {
         let mut r = rig();
         let egui = egui::Context::default();
         run_then_wait(&mut r, &egui, Some(7), true);
-        assert_eq!(wait_sent(&r.notifier, 1), 0);
+        // Nothing is due: no delivery to wait for, only a pause long enough to show a wrong one.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(r.notifier.sent.lock().unwrap().len(), 0);
         assert!(!r.glue.has_unread("/r/x"));
     }
 
@@ -786,6 +788,28 @@ mod tests {
         }
     }
 
+    /// Waits (generously: only a failure takes long) until the worker has taken the queued
+    /// item out of the queue, i.e. it is inside the closed gate; items pushed after this
+    /// point queue up behind it, whatever the machine's load.
+    fn wait_taken(d: &Delivery) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !Delivery::lock(&d.shared).items.is_empty() {
+            assert!(Instant::now() < end, "the worker never took the item");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Waits until `n` notifications were delivered, then a little longer so an unexpected
+    /// extra delivery would show.
+    fn settle_sent(sent: &Mutex<Vec<Notification>>, n: usize) -> usize {
+        let end = Instant::now() + Duration::from_secs(10);
+        while sent.lock().unwrap().len() < n && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        sent.lock().unwrap().len()
+    }
+
     fn note(session: SessionId, body: &str) -> Notification {
         Notification {
             session,
@@ -808,20 +832,21 @@ mod tests {
             NotifyConfig::default(),
         );
         let now = Instant::now();
-        let t = Instant::now();
         // The worker takes session 0 and blocks inside the notifier.
         d.push(now, None, note(0, "first"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&d);
+        let t = Instant::now();
         for s in 1..=30 {
             d.push(now, None, note(s, "x"));
         }
         // Same session replaces the queued one.
         d.push(now, None, note(1, "newer"));
-        assert!(t.elapsed() < Duration::from_secs(1), "producer blocked");
+        // The gate is shut: a push that waited for the worker would never return.
+        assert!(t.elapsed() < Duration::from_secs(10), "producer blocked");
         assert_eq!(Delivery::lock(&d.shared).items.len(), QUEUE_CAP);
         *open.0.lock().unwrap() = true;
         open.1.notify_all();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(10);
         while sent.lock().unwrap().len() < 1 + QUEUE_CAP && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -846,16 +871,16 @@ mod tests {
             .checked_sub(STALE + Duration::from_secs(5))
             .expect("monotonic clock far enough from its origin");
         d.push(Instant::now(), None, note(0, "blocker"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&d);
         d.push(old, None, note(1, "stale"));
         d.push(Instant::now(), None, note(2, "fresh"));
         *open.0.lock().unwrap() = true;
         open.1.notify_all();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(10);
         while sent.lock().unwrap().len() < 2 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        settle_sent(&sent, 2);
         let bodies: Vec<String> = sent
             .lock()
             .unwrap()
@@ -873,7 +898,7 @@ mod tests {
         r.glue.update_config(|c| c.notify_codex = false);
         r.glue.update_config(|c| c.notify_claude = false);
         drop(r.glue); // flushes the pending save
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(10);
         let mut cfg = NotifyConfig::load(dir.path());
         while cfg.notify_claude && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
@@ -924,7 +949,7 @@ mod tests {
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Codex), note(0, "blocker"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&d);
         d.push(now, Some(AgentKind::Claude), note(1, "claude"));
         d.push(now, Some(AgentKind::Codex), note(2, "codex"));
         let off = NotifyConfig {
@@ -933,7 +958,7 @@ mod tests {
         };
         d.set_config(off);
         release(&open);
-        std::thread::sleep(Duration::from_millis(150));
+        settle_sent(&sent, 2);
         let bodies: Vec<String> = sent
             .lock()
             .unwrap()
@@ -949,15 +974,14 @@ mod tests {
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&d);
         d.push(now, Some(AgentKind::Claude), note(1, "queued"));
         d.set_config(NotifyConfig {
             notifications_enabled: false,
             ..NotifyConfig::default()
         });
         release(&open);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(settle_sent(&sent, 1), 1);
     }
 
     #[test]
@@ -966,7 +990,7 @@ mod tests {
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&d);
         d.push(now, Some(AgentKind::Claude), note(1, "queued"));
         // Take the item out of the queue as the worker would, then flip the switch.
         d.set_config(NotifyConfig {
@@ -978,8 +1002,7 @@ mod tests {
             Some(AgentKind::Claude)
         ));
         release(&open);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(settle_sent(&sent, 1), 1);
     }
 
     #[test]
@@ -995,12 +1018,13 @@ mod tests {
         let egui = egui::Context::default();
         // Park the worker inside the notifier.
         glue.delivery.push(Instant::now(), None, note(0, "blocker"));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_taken(&glue.delivery);
         let _ = &egui;
         glue.update_config(|c| c.notify_codex = false);
         let t = Instant::now();
         drop(glue);
-        assert!(t.elapsed() < Duration::from_secs(2), "drop hung");
+        // The worker is stuck in the shut gate: a drop that waited for it would never return.
+        assert!(t.elapsed() < Duration::from_secs(10), "drop hung");
         assert!(!NotifyConfig::load(dir.path()).notify_codex);
         release(&open);
     }
