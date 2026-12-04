@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use twenty2nd_client::workspace::{Repo, RepoKind, WorkspaceError};
 
 use crate::cmd;
+use crate::pathnorm::{self, norm_as, same_path, Style};
 
 #[derive(Serialize, Deserialize)]
 struct FileRepo {
@@ -46,8 +47,13 @@ fn name_of(root: &Path) -> String {
 }
 
 impl Registry {
-    /// Missing file: empty. Unparsable: moved to `<file>.bad`, empty.
+    /// Missing file: empty. Unparsable: moved to `<file>.bad`, empty. Roots come back in
+    /// [`pathnorm::norm_path`] form, so a `\\?\` root saved by an older build is plain again.
     pub fn load(path: &Path) -> Registry {
+        Self::load_as(Style::HOST, path)
+    }
+
+    fn load_as(style: Style, path: &Path) -> Registry {
         let mut reg = Registry {
             path: path.to_owned(),
             repos: Vec::new(),
@@ -69,7 +75,7 @@ impl Registry {
                     .into_iter()
                     .map(|r| Repo {
                         name: r.name,
-                        root: r.root,
+                        root: norm_as(style, &r.root),
                         kind: if r.kind == "folder" {
                             RepoKind::Folder
                         } else {
@@ -123,8 +129,8 @@ impl Registry {
 
     pub fn add(&mut self, path: &Path) -> Result<Repo, WorkspaceError> {
         let expanded = expand_tilde(path);
-        let canon =
-            fs::canonicalize(&expanded).map_err(|_| WorkspaceError::NotFound(path.to_owned()))?;
+        let canon = pathnorm::canonicalize(&expanded)
+            .map_err(|_| WorkspaceError::NotFound(path.to_owned()))?;
         let dir = if canon.is_dir() {
             canon.clone()
         } else {
@@ -132,7 +138,7 @@ impl Registry {
         };
 
         let (root, kind) = Self::resolve(&dir)?;
-        if let Some(existing) = self.repos.iter().find(|r| r.root == root) {
+        if let Some(existing) = self.repos.iter().find(|r| same_path(&r.root, &root)) {
             return Ok(existing.clone());
         }
         let repo = Repo {
@@ -160,7 +166,7 @@ impl Registry {
             dir,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
-        let common = fs::canonicalize(common.trim_end_matches('\n'))?;
+        let common = pathnorm::canonicalize(common.trim_end_matches('\n'))?;
         let root = if common.file_name().is_some_and(|n| n == ".git") {
             common.parent().map(Path::to_owned)
         } else {
@@ -171,7 +177,7 @@ impl Registry {
             // Submodules and other layouts: fall back to the current toplevel.
             None => {
                 let top = cmd::run(dir, &["rev-parse", "--show-toplevel"])?;
-                fs::canonicalize(top.trim_end_matches('\n'))?
+                pathnorm::canonicalize(top.trim_end_matches('\n'))?
             }
         };
         Ok((root, RepoKind::Git))
@@ -179,7 +185,7 @@ impl Registry {
 
     pub fn remove(&mut self, root: &Path) -> Result<(), WorkspaceError> {
         let before = self.repos.len();
-        self.repos.retain(|r| r.root != root);
+        self.repos.retain(|r| !same_path(&r.root, root));
         if self.repos.len() == before {
             return Err(WorkspaceError::NotFound(root.to_owned()));
         }
@@ -188,5 +194,35 @@ impl Registry {
 
     pub fn repos(&self) -> &[Repo] {
         &self.repos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_verbatim_roots_load_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("repos.json");
+        let json = r#"{"version":1,"repos":[
+            {"name":"a","root":"\\\\?\\C:\\Users\\A\\a","kind":"folder"},
+            {"name":"b","root":"\\\\?\\UNC\\srv\\share\\b","kind":"git"},
+            {"name":"c","root":"D:/c","kind":"git"}]}"#;
+        fs::write(&f, json).unwrap();
+        let roots: Vec<PathBuf> = Registry::load_as(Style::Windows, &f)
+            .repos()
+            .iter()
+            .map(|r| r.root.clone())
+            .collect();
+        assert_eq!(
+            roots,
+            ["C:\\Users\\A\\a", "\\\\srv\\share\\b", "D:\\c"].map(PathBuf::from)
+        );
+        let unix = Registry::load_as(Style::Unix, &f);
+        assert_eq!(
+            unix.repos()[0].root,
+            PathBuf::from("\\\\?\\C:\\Users\\A\\a")
+        );
     }
 }

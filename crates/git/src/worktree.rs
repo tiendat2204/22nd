@@ -7,6 +7,7 @@ use twenty2nd_client::workspace::{
 };
 
 use crate::cmd;
+use crate::pathnorm::{self, norm_as, same_as, Style};
 use crate::status::{losses, status};
 
 /// How many ignored paths the delete dialog names.
@@ -19,7 +20,12 @@ pub fn list(repo: &Path) -> Result<Vec<Worktree>, WorkspaceError> {
 
 /// Parse `git worktree list --porcelain -z`. Entries are blocks of NUL
 /// terminated fields; a block ends with an empty field. First entry is main.
+/// Paths are in [`pathnorm::norm_path`] form (`C:\x`, not git's `C:/x`, on Windows).
 pub fn parse_list(out: &str) -> Vec<Worktree> {
+    parse_list_as(Style::HOST, out)
+}
+
+fn parse_list_as(style: Style, out: &str) -> Vec<Worktree> {
     let mut list: Vec<Worktree> = Vec::new();
     let mut cur: Option<Worktree> = None;
     for field in out.split('\0') {
@@ -34,7 +40,7 @@ pub fn parse_list(out: &str) -> Vec<Worktree> {
                 list.push(w);
             }
             cur = Some(Worktree {
-                path: PathBuf::from(p),
+                path: norm_as(style, Path::new(p)),
                 branch: None,
                 head: String::new(),
                 is_main: false,
@@ -188,11 +194,21 @@ pub fn create(repo: &Path, source: &BranchSource) -> Result<Worktree, WorkspaceE
             }
         }
     }
-    let canon = std::fs::canonicalize(&path).unwrap_or(path);
-    list(repo)?
-        .into_iter()
-        .find(|w| w.path == canon)
+    let canon = pathnorm::canonicalize(&path).unwrap_or(path);
+    find_entry(Style::HOST, &list(repo)?, &canon, &canon)
+        .cloned()
         .ok_or(WorkspaceError::NotFound(canon))
+}
+
+/// The entry of `all` at `canon` (or, failing that, at `wt` as given).
+fn find_entry<'a>(
+    style: Style,
+    all: &'a [Worktree],
+    canon: &Path,
+    wt: &Path,
+) -> Option<&'a Worktree> {
+    all.iter()
+        .find(|w| same_as(style, &w.path, canon) || same_as(style, &w.path, wt))
 }
 
 fn count(wt: &Path, rest: &[&str]) -> Result<u32, WorkspaceError> {
@@ -210,7 +226,7 @@ pub fn delete_preview(wt: &Path) -> Result<DeletePreview, WorkspaceError> {
     let found = losses(wt)?;
     let st = found.status;
     if let Some(b) = &st.branch {
-        let me = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
+        let me = pathnorm::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
         checked_out_elsewhere(&list(wt)?, b, &me)?;
     }
     let unpushed_commits = match &st.branch {
@@ -271,11 +287,9 @@ fn nested_repo(wt: &Path, dir: &str) -> Result<NestedRepo, WorkspaceError> {
 /// and HEAD still match what the user confirmed (`expect`): an agent may have switched the
 /// worktree to another branch since the preview, and that branch must not be deleted.
 pub fn delete(repo: &Path, wt: &Path, expect: &DeleteExpect) -> Result<(), WorkspaceError> {
-    let canon = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
+    let canon = pathnorm::canonicalize(wt).unwrap_or_else(|_| wt.to_owned());
     let all = list(repo)?;
-    let entry = all
-        .iter()
-        .find(|w| w.path == canon || w.path == wt)
+    let entry = find_entry(Style::HOST, &all, &canon, wt)
         .cloned()
         .ok_or_else(|| WorkspaceError::NotFound(wt.to_owned()))?;
     if entry.is_main {
@@ -316,9 +330,18 @@ fn checked_out_elsewhere(
     branch: &str,
     except: &Path,
 ) -> Result<(), WorkspaceError> {
+    checked_out_elsewhere_as(Style::HOST, all, branch, except)
+}
+
+fn checked_out_elsewhere_as(
+    style: Style,
+    all: &[Worktree],
+    branch: &str,
+    except: &Path,
+) -> Result<(), WorkspaceError> {
     match all
         .iter()
-        .find(|w| w.path != except && w.branch.as_deref() == Some(branch))
+        .find(|w| !same_as(style, &w.path, except) && w.branch.as_deref() == Some(branch))
     {
         Some(w) => Err(WorkspaceError::BranchCheckedOutElsewhere {
             branch: branch.to_owned(),
@@ -378,5 +401,53 @@ mod tests {
         assert_eq!(l[2].branch, None);
         assert!(l[2].locked);
         assert!(!l[1].locked && !l[1].prunable);
+    }
+
+    /// What git for Windows prints, against what `fs::canonicalize` gives for the same dirs.
+    const WIN_LIST: &str = "worktree C:/Users/A/repo\0HEAD aaa\0branch refs/heads/main\0\0\
+                            worktree C:/Users/A/repo-feat\0HEAD bbb\0branch refs/heads/feat\0\0";
+
+    #[test]
+    fn windows_list_paths_are_plain_backslash() {
+        let l = parse_list_as(Style::Windows, WIN_LIST);
+        assert_eq!(l[0].path, PathBuf::from("C:\\Users\\A\\repo"));
+        assert_eq!(l[1].path, PathBuf::from("C:\\Users\\A\\repo-feat"));
+    }
+
+    #[test]
+    fn windows_verbatim_canonical_path_finds_its_entry() {
+        let l = parse_list_as(Style::Windows, WIN_LIST);
+        let canon = Path::new("\\\\?\\C:\\Users\\a\\REPO-feat");
+        let e = find_entry(Style::Windows, &l, canon, canon).unwrap();
+        assert_eq!(e.branch.as_deref(), Some("feat"));
+        assert!(find_entry(
+            Style::Windows,
+            &l,
+            Path::new("C:\\Users\\A\\repo-x"),
+            Path::new("x")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn windows_own_branch_is_not_checked_out_elsewhere() {
+        let l = parse_list_as(Style::Windows, WIN_LIST);
+        let me = Path::new("\\\\?\\c:\\users\\a\\repo-feat");
+        assert!(checked_out_elsewhere_as(Style::Windows, &l, "feat", me).is_ok());
+        assert!(matches!(
+            checked_out_elsewhere_as(Style::Windows, &l, "main", me),
+            Err(WorkspaceError::BranchCheckedOutElsewhere { .. })
+        ));
+    }
+
+    #[test]
+    fn unix_list_and_compare_unchanged() {
+        let l = parse_list_as(
+            Style::Unix,
+            "worktree /w/App\0HEAD a\0branch refs/heads/m\0\0",
+        );
+        assert_eq!(l[0].path, PathBuf::from("/w/App"));
+        assert!(find_entry(Style::Unix, &l, Path::new("/w/app"), Path::new("/w/app")).is_none());
+        assert!(checked_out_elsewhere_as(Style::Unix, &l, "m", Path::new("/w/app")).is_err());
     }
 }
