@@ -114,6 +114,35 @@ pub fn windows_shell_spec(shell: &WindowsShell, env: &[(String, String)]) -> Com
     spec_with(shell, env_get(env, "PYTHONUTF8").is_some())
 }
 
+/// `std::fs::metadata` backed probe: regular files only.
+#[cfg(any(windows, test))]
+pub(crate) struct FsProbe;
+
+#[cfg(any(windows, test))]
+impl FileProbe for FsProbe {
+    fn file_len(&self, path: &str) -> Option<u64> {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+    }
+}
+
+/// The variables [`choose_windows_shell`] and [`windows_shell_spec`] read.
+#[cfg(windows)]
+const SHELL_ENV_KEYS: &[&str] = &["PATH", "SystemRoot", "ComSpec", "PYTHONUTF8"];
+
+/// [`windows_shell_spec`] for this process: its environment, file checks on the real disk.
+/// Non-Unicode values are skipped (`std::env::vars` would panic on them).
+#[cfg(windows)]
+pub(crate) fn current_windows_shell_spec() -> CommandSpec {
+    let env: Vec<(String, String)> = SHELL_ENV_KEYS
+        .iter()
+        .filter_map(|k| Some(((*k).to_owned(), std::env::var_os(k)?.into_string().ok()?)))
+        .collect();
+    windows_shell_spec(&choose_windows_shell(&env, &FsProbe), &env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +456,27 @@ mod tests {
         assert!(!s.env.iter().any(|(k, _)| k == "PYTHONUTF8"));
         let s = windows_shell_spec(&sh, &[]);
         assert!(s.env.contains(&("PYTHONUTF8".into(), "1".into())));
+    }
+
+    #[test]
+    fn script_sets_utf8_output() {
+        let s = pwsh_integration_script();
+        let set = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)";
+        let at = s.find(set).expect("script sets UTF-8 output");
+        // Guarded (a constrained host may refuse it) and done once, before the prompt wrapper.
+        assert!(s[..at].ends_with("try { "));
+        assert!(at < s.find("function global:prompt").expect("prompt"));
+        assert!(at > s.find("__22nd_integrated").expect("guard"));
+    }
+
+    #[test]
+    fn fs_probe_sees_regular_files_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("pwsh.exe");
+        std::fs::write(&file, b"abc").expect("write");
+        assert_eq!(FsProbe.file_len(file.to_str().expect("utf-8")), Some(3));
+        assert_eq!(FsProbe.file_len(dir.path().to_str().expect("utf-8")), None);
+        assert_eq!(FsProbe.file_len("/no/such/22nd/file"), None);
     }
 
     #[test]

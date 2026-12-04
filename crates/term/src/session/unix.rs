@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::Term;
 use anyhow::Context;
-use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, Child, PtySize};
 
 use super::{
     lock, normalize, parse_loop, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
@@ -310,25 +310,11 @@ impl Session {
             })
             .context("open pty")?;
 
-        let mut builder = CommandBuilder::new(&cmd.program);
-        builder.args(&cmd.args);
-        if let Some(cwd) = &cmd.cwd {
-            builder.cwd(cwd);
-        }
-        for k in &cmd.env_remove {
-            builder.env_remove(k);
-        }
-        builder.env("TERM", "xterm-256color");
-        builder.env("TERM_PROGRAM", "22nd");
-        builder.env("COLORTERM", "truecolor");
         let lang = std::env::var("LANG")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "en_US.UTF-8".to_owned());
-        builder.env("LANG", lang);
-        for (k, v) in &cmd.env {
-            builder.env(k, v);
-        }
+        let builder = super::command_builder(&cmd, Some(&lang));
 
         // Our own copy of the master, taken before spawning so a failure leaves no child.
         let raw = pair.master.as_raw_fd().context("pty master has no fd")?;

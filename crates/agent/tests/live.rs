@@ -1,5 +1,7 @@
 //! Live check: a fake `claude` script in a real PTY session is detected as running, then
 //! waiting with attention after it rings the bell.
+// Unix only: the fake `claude` is a shell script, killed by process group.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};

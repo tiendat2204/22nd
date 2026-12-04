@@ -5,6 +5,9 @@
 # back to the saved prompt without OSC marks.
 if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore)) {
     $global:__22nd_integrated = $true
+    # ConPTY is UTF-16 inside: native programs' output must reach it as UTF-8, not the OEM
+    # code page. Guarded: a constrained host may refuse it.
+    try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
     $global:__22nd_prompt = $function:prompt
     $global:__22nd_first = $true
     $global:__22nd_last_id = 0

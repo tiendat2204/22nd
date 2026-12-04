@@ -4,6 +4,9 @@
 //! programs set and the title. Not carried (healed by the resize nudge after a takeover): the
 //! scroll region, OSC colour overrides, the kitty keyboard stack, tab stops and charsets.
 
+// The handoff (`Frozen`, export/import) is Unix only: Windows sessions are never handed over.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point};

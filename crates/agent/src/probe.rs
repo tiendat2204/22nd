@@ -81,6 +81,7 @@ pub fn process_info(_pid: i32) -> Option<ProcInfo> {
 }
 
 /// Layout: `i32 argc`, exec path, NUL padding, then `argc` NUL-terminated strings.
+#[cfg(target_os = "macos")]
 fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     if argc < 0 {

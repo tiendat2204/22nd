@@ -15,7 +15,9 @@ pub use input::{encode_key, encode_paste, encode_text, Key, Mods};
 pub use osc::{parse_osc7, OscScanner, ShellMark, ShellPhase, ShellState};
 pub use screen::{palette, Cell, Rgb, Screen, Size};
 pub use search::{Match, SearchOpts};
-pub use session::{CommandSpec, Exit, Frozen, Session, TermEvent};
+#[cfg(unix)]
+pub use session::Frozen;
+pub use session::{CommandSpec, Exit, Session, TermEvent};
 
 /// Proves a crate-level `pub type` over `PortSession` (as T5's Windows `Session` will be)
 /// passes the `private_bounds` / `private_interfaces` lints.

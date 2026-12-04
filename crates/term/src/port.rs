@@ -2,15 +2,12 @@
 //! module runs the threads and the emulator. Production on Windows (ConPTY); tested everywhere
 //! with a fake port over pipes.
 
-// TEMP(W1 T4): nothing outside the tests uses this until T5 adds the Windows session.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::Term;
@@ -24,6 +21,8 @@ use crate::session::{
     TermEvent, Wakeup, WriterMsg,
 };
 
+#[cfg(windows)]
+pub(crate) mod conpty;
 #[cfg(test)]
 pub(crate) mod fake;
 
@@ -38,6 +37,14 @@ pub(crate) mod sealed {
 /// A pseudoconsole with a child running on it. Shared between the session's caller, its waiter
 /// and its reaper, so every method after `split` takes `&self`: the port syncs internally, and a
 /// `terminate` waiting for its confirmation never blocks a `resize`.
+///
+/// Concurrency contract (every implementation must hold to it):
+/// - `resize`, `close` and `terminate` may run at the same time, from different threads.
+/// - `close` may run twice at once (the waiter when the child exits, the reaper on drop): the
+///   second call must neither block on nor repeat the first one's work.
+/// - `resize` and `terminate` may come after `close`: they must never touch a closed handle
+///   (`resize` is then a no-op; `terminate` still works, the job outlives the pseudoconsole).
+/// - None of them may panic.
 #[doc(hidden)]
 pub trait PtyPort: sealed::Sealed + Send + Sync + 'static {
     type Reader: std::io::Read + Send + 'static;
@@ -47,7 +54,8 @@ pub trait PtyPort: sealed::Sealed + Send + Sync + 'static {
     fn split(&mut self) -> anyhow::Result<(Self::Reader, Self::Writer, Self::Waiter)>;
     fn resize(&self, size: Size) -> anyhow::Result<()>;
     fn pid(&self) -> Option<u32>;
-    /// Close the pseudoconsole: ConPTY only ends the reader's pipe after this. Idempotent.
+    /// Close the pseudoconsole: ConPTY only ends the reader's pipe after this. Idempotent;
+    /// the session's reader keeps draining the output while it runs.
     fn close(&self);
     /// Kill everything the session started; true once confirmed gone within `confirm`.
     fn terminate(&self, confirm: Duration) -> bool;
@@ -57,6 +65,67 @@ pub trait PtyPort: sealed::Sealed + Send + Sync + 'static {
 pub trait ChildWaiter: Send + 'static {
     /// Blocks until the child exits.
     fn wait(self) -> Exit;
+}
+
+/// When the port's output last arrived, so closing can wait for a pseudoconsole to flush.
+pub(crate) struct OutputActivity {
+    last: Mutex<Instant>,
+}
+
+impl OutputActivity {
+    pub(crate) fn new() -> Self {
+        OutputActivity {
+            last: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Output arrived just now.
+    pub(crate) fn touch(&self) {
+        *lock(&self.last) = Instant::now();
+    }
+
+    pub(crate) fn last(&self) -> Instant {
+        *lock(&self.last)
+    }
+
+    /// Blocks until no output has arrived for `quiet`, counted from the later of the last
+    /// output and this call (so always at least `quiet`), or until `max` has passed.
+    pub(crate) fn wait_quiet(&self, quiet: Duration, max: Duration) {
+        let start = Instant::now();
+        let deadline = start + max;
+        loop {
+            let quiet_at = self.last().max(start) + quiet;
+            let now = Instant::now();
+            if now >= quiet_at || now >= deadline {
+                return;
+            }
+            std::thread::sleep(quiet_at.min(deadline) - now);
+        }
+    }
+}
+
+/// A port's output pipe that records every non-empty read in its [`OutputActivity`]. `pub`
+/// (hidden) because it is a port's `Reader`.
+#[doc(hidden)]
+pub struct ActivityReader<R> {
+    inner: R,
+    activity: Arc<OutputActivity>,
+}
+
+impl<R: Read> ActivityReader<R> {
+    pub(crate) fn new(inner: R, activity: Arc<OutputActivity>) -> Self {
+        ActivityReader { inner, activity }
+    }
+}
+
+impl<R: Read> Read for ActivityReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.activity.touch();
+        }
+        Ok(n)
+    }
 }
 
 /// Raw chunks buffered between the reader and the parser (as on Unix).
@@ -111,6 +180,9 @@ impl<P: PtyPort> PortSession<P> {
         }) {
             Ok(parts) => parts,
             Err(e) => {
+                // The pipes first: nothing drains the output now, and with the read end closed
+                // a pseudoconsole's final frame cannot block its close.
+                drop(split);
                 reap(port.as_ref(), None);
                 return Err(e);
             }
@@ -377,7 +449,6 @@ fn read_loop(mut r: impl Read, chunks: SyncSender<Vec<u8>>) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use super::fake::{fake, fake_with, wait_for, FakeChild, FAKE_PID};
     use super::*;
@@ -625,6 +696,79 @@ mod tests {
         assert_eq!(s.exited(), Some(Exit { code: None }));
         assert!(wait_for(|| s.reader_finished()), "reader never ended");
         assert_eq!(child.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn settle_waits_at_least_quiet_even_with_old_output() {
+        let a = OutputActivity::new();
+        a.touch();
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        a.wait_quiet(Duration::from_millis(80), Duration::from_secs(2));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(80), "returned after {took:?}");
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+    }
+
+    #[test]
+    fn settle_waits_until_output_stops() {
+        let a = Arc::new(OutputActivity::new());
+        let quiet = Duration::from_millis(80);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Output keeps coming for about 300 ms.
+                for _ in 0..10 {
+                    a.touch();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            });
+            std::thread::sleep(Duration::from_millis(10));
+            a.wait_quiet(quiet, Duration::from_secs(3));
+        });
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(300),
+            "closed mid-output after {took:?}"
+        );
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    #[test]
+    fn settle_is_bounded_by_max() {
+        let a = Arc::new(OutputActivity::new());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    a.touch();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            a.wait_quiet(Duration::from_millis(50), Duration::from_millis(250));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(250), "gave up after {took:?}");
+        assert!(took < Duration::from_secs(1), "overran: {took:?}");
+    }
+
+    #[test]
+    fn activity_reader_touches_on_every_read() {
+        let a = Arc::new(OutputActivity::new());
+        let before = a.last();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut r = ActivityReader::new(&b"hello"[..], Arc::clone(&a));
+        let mut buf = [0u8; 8];
+        assert_eq!(r.read(&mut buf).expect("read"), 5);
+        assert_eq!(&buf[..5], b"hello");
+        assert!(a.last() > before);
+        // EOF is not output.
+        let at_eof = a.last();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(r.read(&mut buf).expect("read"), 0);
+        assert_eq!(a.last(), at_eof);
     }
 
     #[test]

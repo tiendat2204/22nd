@@ -1,7 +1,5 @@
 //! Every method the app and daemon call on `Session` exists, with one signature, on every
 //! platform. Compile-only: the bindings are never called.
-// TEMP(W1 T3): Unix only until T5 adds the Windows session and removes this line.
-#![cfg(unix)]
 #![allow(clippy::type_complexity)]
 
 use std::time::Duration;
