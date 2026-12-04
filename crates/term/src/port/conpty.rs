@@ -11,7 +11,7 @@ use anyhow::Context;
 use portable_pty::{native_pty_system, Child, MasterPty, PtySize};
 use twenty2nd_os::job::{terminate_confirmed, Job};
 
-use super::{sealed, ActivityReader, ChildWaiter, OutputActivity, PtyPort};
+use super::{drop_while_draining, sealed, ActivityReader, ChildWaiter, OutputActivity, PtyPort};
 use crate::session::{command_builder, lock, CommandSpec, Exit};
 use crate::Size;
 
@@ -82,8 +82,11 @@ impl ConPtyPort {
     /// assignment fails, the child is killed through its own process handle (never by pid) and
     /// spawning fails: there is no session outside a job.
     pub(crate) fn spawn(cmd: &CommandSpec, size: Size) -> anyhow::Result<ConPtyPort> {
-        let pair = native_pty_system()
-            .openpty(pty_size(size))
+        // portable-pty panics (`expect` in its lazily loaded ConPTY functions) on Windows older
+        // than 10 1809, which lacks ConPTY; every later call panics again on the poisoned
+        // initializer. Either way it becomes an error here.
+        let pair = catch_unwind(|| native_pty_system().openpty(pty_size(size)))
+            .map_err(|_| anyhow::anyhow!("ConPTY unavailable (Windows 10 1809 or newer required)"))?
             .context("open pseudoconsole")?;
         let reader = pair
             .master
@@ -100,9 +103,14 @@ impl ConPtyPort {
         // it, so closing the master closes the pseudoconsole.
         drop(pair.slave);
         if let Err(e) = assign(&job, child.as_ref()) {
-            // Through the child's own handle. Dropping the master on return then closes the
-            // pseudoconsole, which also ends anything else attached to it.
+            // Through the child's own handle. Closing the master then closes the
+            // pseudoconsole, which also ends anything else attached to it. No session reader
+            // runs yet, and the master keeps its own read end open, so `ClosePseudoConsole`
+            // could block on conhost's pending output (Windows before 11 24H2): it runs while
+            // a drain thread empties the pipe, as `close` does on the normal path.
             let _ = child.kill();
+            drop(writer);
+            drop_while_draining(pair.master, reader);
             return Err(e.context("assign the shell to its job object"));
         }
         let pid = child.process_id();
@@ -169,6 +177,10 @@ impl PtyPort for ConPtyPort {
     /// the child's last lines are read before `ClosePseudoConsole`. The session's reader
     /// thread keeps draining the pipe throughout, also during `ClosePseudoConsole`, which may
     /// write a final frame and, on older Windows builds, blocks until that frame is read.
+    /// (`spawn`'s assign-failure path has no session reader yet: it closes through
+    /// [`drop_while_draining`], so that close never blocks undrained either.)
+    /// The settle sees reads, not output: a reader backpressured by a slow parser looks quiet.
+    /// Nothing is lost then (it keeps draining through the close); do not shrink the cap.
     ///
     /// Never panics: the pseudoconsole is dropped under `catch_unwind`, and a panic there only
     /// leaks it (the job still ends the processes).

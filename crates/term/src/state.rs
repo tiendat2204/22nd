@@ -4,9 +4,6 @@
 //! programs set and the title. Not carried (healed by the resize nudge after a takeover): the
 //! scroll region, OSC colour overrides, the kitty keyboard stack, tab stops and charsets.
 
-// The handoff (`Frozen`, export/import) is Unix only: Windows sessions are never handed over.
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point};
@@ -30,12 +27,14 @@ pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The alacritty_terminal build whose `Grid`/`Cell` layout the payload uses. Must match
 /// Cargo.lock (a unit test checks), so a dependency bump reads as a mismatch, not garbage.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 const ALACRITTY: &str = "alacritty_terminal 0.26.0";
 
 /// Version of the payload; `import` rejects any other.
 pub const STATE_VERSION: u32 = 1;
 
 /// A cursor without its charsets (not serializable; programs that use them re-select).
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 #[derive(Serialize, Deserialize)]
 struct CursorState {
     line: i32,
@@ -45,6 +44,7 @@ struct CursorState {
     input_needs_wrap: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 impl CursorState {
     fn from(c: &Cursor<Cell>) -> CursorState {
         CursorState {
@@ -68,6 +68,7 @@ impl CursorState {
 
 /// `version` and `alacritty` must stay the first fields: `import` checks them alone before
 /// decoding the rest.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 #[derive(Serialize, Deserialize)]
 struct Payload {
     version: u32,
@@ -92,6 +93,7 @@ struct Payload {
 /// The result aims to stay under [`MAX_STATE_BYTES`]: the oldest scrollback of the copy is
 /// dropped until it fits. With no scrollback left it is returned as is (a 1000x500 grid in
 /// both screens can exceed the budget); export never fails for size.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Result<Vec<u8>> {
     let mode = *term.mode();
     let cols = term.grid().columns();
@@ -136,6 +138,7 @@ pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Resu
 
 /// Escape sequences that put a fresh `Term` into the modes in `mode` (relative to the
 /// defaults `Term::new` starts with).
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 fn replay(mode: TermMode) -> Vec<u8> {
     let table: [(TermMode, bool, &[u8]); 14] = [
         (TermMode::SHOW_CURSOR, false, b"\x1b[?25l"),
@@ -162,6 +165,7 @@ fn replay(mode: TermMode) -> Vec<u8> {
     out
 }
 
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 fn check_grid(grid: &Grid<Cell>, cols: usize, rows: usize, which: &str) -> anyhow::Result<()> {
     if grid.columns() != cols || grid.screen_lines() != rows {
         bail!(
@@ -174,6 +178,7 @@ fn check_grid(grid: &Grid<Cell>, cols: usize, rows: usize, which: &str) -> anyho
 }
 
 /// Rebuild a `Term` from `export`'s bytes. Returns the term and the saved title.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 pub(crate) fn import<T: EventListener>(
     bytes: &[u8],
     listener: T,

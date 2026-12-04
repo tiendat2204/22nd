@@ -95,6 +95,21 @@ fn echo_roundtrip_utf8() {
     assert_eq!(row.trim_end(), "Tiếng Việt");
 }
 
+/// A native program's output, read back by PowerShell through a pipe: decoded right only when
+/// the integration script set `[Console]::OutputEncoding` to UTF-8 (cmd writes the console's
+/// output code page to a pipe; `Write-Output` alone never leaves UTF-16).
+#[test]
+fn native_exe_output_is_utf8() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = shell_in(dir.path());
+    run(
+        &s,
+        "cmd /d /c echo Tiếng Việt | ForEach-Object { ('NA'+'T=') + $_ }",
+    );
+    let row = wait_row(&s, "NAT=");
+    assert_eq!(row.trim_end(), "NAT=Tiếng Việt");
+}
+
 #[test]
 fn resize_reaches_conpty() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -104,7 +119,11 @@ fn resize_reaches_conpty() {
         rows: 30,
     })
     .expect("resize");
-    run(&s, "Write-Output \"W=$($Host.UI.RawUI.WindowSize.Width)\"");
+    // The marker is built at run time, so the echoed command line never starts a row with it.
+    run(
+        &s,
+        "Write-Output (('W'+'=') + $Host.UI.RawUI.WindowSize.Width)",
+    );
     assert_eq!(wait_row(&s, "W=").trim_end(), "W=100");
 }
 
@@ -133,7 +152,7 @@ fn terminate_kills_child_tree() {
     run(
         &s,
         "$p = Start-Process ping -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru; \
-         Write-Output \"PID=$($p.Id)\"",
+         Write-Output (('PI'+'D=') + $p.Id)",
     );
     let row = wait_row(&s, "PID=");
     let pid: u32 = row["PID=".len()..]

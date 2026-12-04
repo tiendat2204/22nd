@@ -128,6 +128,21 @@ impl<R: Read> Read for ActivityReader<R> {
     }
 }
 
+/// Drop `value` (a pseudoconsole) while a `22nd-pty-drain` thread reads `output` to EOF and
+/// discards it: a close that flushes a final frame into the output pipe then never blocks on a
+/// full pipe. For paths where no session reader runs yet. If the thread cannot start, `value`
+/// is leaked instead: never a blocking close without a drain.
+pub(crate) fn drop_while_draining<T>(value: T, output: impl Read + Send + 'static) {
+    let drained = spawn_thread("22nd-pty-drain", move || {
+        let _ = std::io::copy(&mut { output }, &mut std::io::sink());
+    });
+    if drained.is_ok() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value)));
+    } else {
+        std::mem::forget(value);
+    }
+}
+
 /// Raw chunks buffered between the reader and the parser (as on Unix).
 const READ_QUEUE_CHUNKS: usize = 4;
 
@@ -769,6 +784,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(r.read(&mut buf).expect("read"), 0);
         assert_eq!(a.last(), at_eof);
+    }
+
+    #[test]
+    fn drop_while_draining_never_blocks_on_a_full_pipe() {
+        /// Like a pseudoconsole whose close flushes a final frame: its drop writes far more
+        /// than a pipe holds, so it blocks unless someone reads.
+        struct FlushOnDrop(Option<std::io::PipeWriter>);
+        impl Drop for FlushOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut w) = self.0.take() {
+                    let _ = w.write_all(&vec![b'x'; 4 << 20]);
+                }
+            }
+        }
+        let (r, w) = std::io::pipe().expect("pipe");
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop_while_draining(FlushOnDrop(Some(w)), r);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "drop blocked on the undrained pipe"
+        );
     }
 
     #[test]
