@@ -16,8 +16,7 @@ use twenty2nd_ui::icons::Icon;
 use crate::band;
 use crate::controls::{self, Action};
 use crate::draw::mono;
-use crate::theme::{DIM, FAINT, FG, HAIRLINE, PANEL, ROW_HOVER, RULE2, SEL, YELLOW};
-use twenty2nd_ui::tokens::COLOR_DANGER;
+use crate::theme::t;
 
 /// What the owner asked for; the caller performs it off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +59,7 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
     let mut rows = vec![PickerRow {
         text: "system".to_owned(),
         detail: state.tool.shared_display().to_owned(),
-        detail_color: FAINT,
+        detail_color: t().faint,
         selected: state.selection == Selection::System,
         select: Selection::System,
     }];
@@ -68,7 +67,7 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
         let (detail, detail_color) = state
             .statuses
             .get(&a.id)
-            .map_or((String::new(), FAINT), status_text);
+            .map_or((String::new(), t().faint), status_text);
         rows.push(PickerRow {
             text: a.label.clone(),
             detail,
@@ -82,11 +81,11 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
 
 pub fn status_text(s: &AccountStatus) -> (String, Color32) {
     match s {
-        AccountStatus::Unknown => (String::new(), FAINT),
-        AccountStatus::Checking => ("checking…".to_owned(), FAINT),
-        AccountStatus::SignedOut => ("not signed in".to_owned(), YELLOW),
-        AccountStatus::SignedIn { email: Some(e), .. } => (format!("signed in · {e}"), DIM),
-        AccountStatus::SignedIn { email: None, .. } => ("signed in".to_owned(), DIM),
+        AccountStatus::Unknown => (String::new(), t().faint),
+        AccountStatus::Checking => ("checking…".to_owned(), t().faint),
+        AccountStatus::SignedOut => ("not signed in".to_owned(), t().waiting),
+        AccountStatus::SignedIn { email: Some(e), .. } => (format!("signed in · {e}"), t().dim),
+        AccountStatus::SignedIn { email: None, .. } => ("signed in".to_owned(), t().dim),
     }
 }
 
@@ -328,7 +327,7 @@ impl AccountsView {
         if manage_clicked {
             actions.push(AccountAction::Manage);
         }
-        rule(ui.painter(), head, RULE2);
+        rule(ui.painter(), head, t().rule2);
         if let Some(busy) = &self.busy {
             let (r, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
@@ -337,9 +336,9 @@ impl AccountsView {
                 egui::Align2::LEFT_CENTER,
                 format!("{} {busy}", Icon::LoaderCircle),
                 mono(10.5),
-                FAINT,
+                t().faint,
             );
-            rule(ui.painter(), r, RULE2);
+            rule(ui.painter(), r, t().rule2);
         }
         for state in states {
             self.tool_ui(ui, state, &mut actions);
@@ -374,14 +373,14 @@ impl AccountsView {
         if ui.is_rect_visible(row) {
             let painter = ui.painter();
             if head.hovered() {
-                painter.rect_filled(row, 0.0, ROW_HOVER);
+                painter.rect_filled(row, 0.0, t().surface);
             }
             painter.text(
                 egui::pos2(row.min.x + PAD, row.center().y),
                 egui::Align2::LEFT_CENTER,
                 state.tool.name(),
                 fonts::body(),
-                DIM,
+                t().dim,
             );
             let label = selected_label(state);
             let kind = match state.selection {
@@ -404,9 +403,9 @@ impl AccountsView {
                 egui::Align2::RIGHT_CENTER,
                 chevron.to_string(),
                 fonts::icon(13.0),
-                FAINT,
+                t().faint,
             );
-            rule(painter, row, RULE2);
+            rule(painter, row, t().rule2);
         }
         if head
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -428,8 +427,8 @@ impl AccountsView {
             egui::pos2(ui.max_rect().max.x, bottom),
         );
         ui.painter()
-            .set(bg, egui::Shape::rect_filled(full, 0.0, PANEL));
-        rule(ui.painter(), full, HAIRLINE);
+            .set(bg, egui::Shape::rect_filled(full, 0.0, t().card));
+        rule(ui.painter(), full, t().rule);
     }
 
     fn row_ui(
@@ -448,14 +447,14 @@ impl AccountsView {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, row_name(row)));
         if row.selected {
-            ui.painter().rect_filled(r, 0.0, SEL);
+            ui.painter().rect_filled(r, 0.0, t().selection);
             ui.painter().rect_filled(
                 Rect::from_min_size(r.min, egui::vec2(2.0, r.height())),
                 0.0,
-                FG,
+                t().fg,
             );
         } else if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, ROW_HOVER);
+            ui.painter().rect_filled(r, 0.0, t().surface);
         }
         let lead = match (&row.select, row.selected) {
             (_, true) => Icon::Check,
@@ -468,7 +467,7 @@ impl AccountsView {
             egui::Align2::LEFT_CENTER,
             lead.to_string(),
             fonts::icon(13.0),
-            FAINT,
+            t().faint,
         );
         // Right part first: the name and detail are cut to what is left.
         let right = Rect::from_min_max(
@@ -498,7 +497,7 @@ impl AccountsView {
             egui::Align2::LEFT_CENTER,
             name,
             font,
-            if row.selected { FG } else { DIM },
+            if row.selected { t().fg } else { t().dim },
         );
         if id.is_none() {
             let detail_room = right_min - 8.0 - (name_r.max.x + 8.0);
@@ -508,11 +507,11 @@ impl AccountsView {
                     egui::Align2::LEFT_CENTER,
                     &row.detail,
                     mono(11.0),
-                    FAINT,
+                    t().faint,
                 );
             }
         }
-        rule(ui.painter(), r, RULE2);
+        rule(ui.painter(), r, t().rule2);
         if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -539,9 +538,9 @@ impl AccountsView {
             band::line(
                 ui,
                 Icon::UserRound,
-                FAINT,
+                t().faint,
                 "A label for the new account",
-                DIM,
+                t().dim,
             );
             let edit = ui
                 .scope(|ui| {
@@ -557,7 +556,7 @@ impl AccountsView {
                 submit = true;
             }
             if let Some(e) = &d.error {
-                band::line(ui, Icon::TriangleAlert, YELLOW, e, YELLOW);
+                band::line(ui, Icon::TriangleAlert, t().waiting, e, t().waiting);
             }
             band::foot(ui, "esc cancels · enter adds and logs in", |ui| {
                 submit |= controls::plate(Action::AddAccount, Some("add and log in"))
@@ -602,19 +601,19 @@ impl AccountsView {
             band::line(
                 ui,
                 Icon::LogOut,
-                FAINT,
+                t().faint,
                 &format!(
                     "Signs {} out of {}.",
                     d.account.label,
                     d.account.tool.name()
                 ),
-                FG,
+                t().fg,
             );
             for note in running_agents_note(agents)
                 .into_iter()
                 .chain(unknown_agents_note(d.account.tool, unknown))
             {
-                band::line(ui, Icon::CircleStop, FAINT, &note, COLOR_DANGER);
+                band::line(ui, Icon::CircleStop, t().faint, &note, t().error);
             }
             band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
                 confirm = controls::plate(Action::RemoveAccount, Some("log out"))
@@ -665,12 +664,12 @@ impl AccountsView {
             lines.extend(unknown_agents_note(d.account.tool, unknown));
             for (i, line) in lines.iter().enumerate() {
                 let (icon, color) = match i {
-                    0 => (Icon::UserX, FG),
-                    1 => (Icon::LogOut, DIM),
-                    n if n >= base => (Icon::CircleStop, COLOR_DANGER),
-                    _ => (Icon::Folder, DIM),
+                    0 => (Icon::UserX, t().fg),
+                    1 => (Icon::LogOut, t().dim),
+                    n if n >= base => (Icon::CircleStop, t().error),
+                    _ => (Icon::Folder, t().dim),
                 };
-                band::line(ui, icon, FAINT, line, color);
+                band::line(ui, icon, t().faint, line, color);
             }
             band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
                 confirm = controls::plate(Action::RemoveAccount, None)
@@ -704,11 +703,11 @@ fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
     let galley = painter.layout_job(fonts::tracked(
         &fonts::cap_text(text),
         mono(9.5),
-        FAINT,
+        t().faint,
         1.3,
     ));
     let rect = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, FAINT);
+    painter.galley(rect.min, galley, t().faint);
 }
 
 /// Hairline under `r`.
@@ -764,27 +763,30 @@ mod tests {
 
     #[test]
     fn status_text_cases() {
-        assert_eq!(status_text(&AccountStatus::Unknown), (String::new(), FAINT));
+        assert_eq!(
+            status_text(&AccountStatus::Unknown),
+            (String::new(), t().faint)
+        );
         assert_eq!(
             status_text(&AccountStatus::Checking),
-            ("checking…".into(), FAINT)
+            ("checking…".into(), t().faint)
         );
         assert_eq!(
             status_text(&AccountStatus::SignedOut),
-            ("not signed in".into(), YELLOW)
+            ("not signed in".into(), t().waiting)
         );
         let some = AccountStatus::SignedIn {
             email: Some("a@b.c".into()),
             org: None,
             plan: None,
         };
-        assert_eq!(status_text(&some), ("signed in · a@b.c".into(), DIM));
+        assert_eq!(status_text(&some), ("signed in · a@b.c".into(), t().dim));
         let none = AccountStatus::SignedIn {
             email: None,
             org: None,
             plan: None,
         };
-        assert_eq!(status_text(&none), ("signed in".into(), DIM));
+        assert_eq!(status_text(&none), ("signed in".into(), t().dim));
     }
 
     fn band_text(v: &mut AccountsView) -> String {

@@ -11,7 +11,7 @@ use twenty2nd_ui::tokens::{
     LAYOUT_TITLE_HEIGHT,
 };
 
-use crate::theme::{BG, FAINT, FG, HAIRLINE};
+use crate::theme::t;
 
 /// Room the native traffic lights take at the left of the title row (macOS).
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 62.0;
@@ -75,23 +75,23 @@ pub fn title_x(rect: Rect) -> f32 {
 /// version on the right in faint caps, rules right and bottom. The empty part drags the window.
 pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG);
-    let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), FG);
+    painter.rect_filled(rect, 0.0, t().bg);
+    let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), t().fg);
     let y = rect.center().y - title.size().y / 2.0;
-    painter.galley(pos2(title_x(rect), y), title, FG);
+    painter.galley(pos2(title_x(rect), y), title, t().fg);
     let version = painter.layout_job(tracked(
         &format!("V{}", env!("CARGO_PKG_VERSION")),
         egui::FontId::monospace(FONT_CAP_SIZE),
-        FAINT,
+        t().faint,
         FONT_CAP_TRACKING,
     ));
     let at = Align2::RIGHT_CENTER.anchor_size(
         pos2(rect.max.x - LAYOUT_SIDE_PAD, rect.center().y),
         version.size(),
     );
-    painter.galley(at.min, version, FAINT);
-    vline(&painter, rect.max.x - 0.5, rect.y_range(), HAIRLINE);
-    hline(&painter, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
+    painter.galley(at.min, version, t().faint);
+    vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
+    hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     drag_area(ui, rect, egui::Id::unique("22nd-title-drag"));
 }
 
@@ -112,8 +112,8 @@ pub fn drag_area(ui: &egui::Ui, rect: Rect, id: egui::Id) {
 /// and the status line.
 pub fn sidebar_marks(painter: &Painter, layout: &FrameLayout) {
     let x = layout.sidebar.max.x - 0.5;
-    plus_mark(painter, pos2(x, layout.sidebar.min.y - 0.5), FAINT);
-    plus_mark(painter, pos2(x, layout.sidebar.max.y + 0.5), FAINT);
+    plus_mark(painter, pos2(x, layout.sidebar.min.y - 0.5), t().faint);
+    plus_mark(painter, pos2(x, layout.sidebar.max.y + 0.5), t().faint);
 }
 
 #[cfg(test)]

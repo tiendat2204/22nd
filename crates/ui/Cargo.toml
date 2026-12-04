@@ -8,6 +8,10 @@ build = "build.rs"
 [lib]
 name = "twenty2nd_ui"
 
+[features]
+# `theme::set_for_test` for other crates' tests.
+test-util = []
+
 [dependencies]
 egui = "0.38"
 

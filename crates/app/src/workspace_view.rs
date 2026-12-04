@@ -33,11 +33,11 @@ use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, YELLOW};
+use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::{badge, AgentState as BadgeAgent, BadgeKind};
 use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::tokens::{COLOR_DANGER, LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
+use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
 const PANE_HEAD_H: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT;
 #[cfg(test)]
@@ -363,6 +363,9 @@ pub struct WorkspaceView {
     /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
     /// Mac so their Cmd chords mean the same on any host).
     platform: Platform,
+    /// Light, dark or follow the OS; applied at the top of every frame. From
+    /// `TWENTY2ND_SCHEME` until Settings chooses it.
+    scheme: Scheme,
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
     jobs: Jobs,
@@ -479,6 +482,7 @@ impl WorkspaceView {
         let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
             platform: Platform::CURRENT,
+            scheme: theme::scheme_from_env(),
             backend,
             ws,
             jobs: Jobs::new(ctx.clone()),
@@ -698,6 +702,7 @@ impl WorkspaceView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        theme::apply(&ctx, self.scheme);
         self.check_epoch(&ctx);
         self.poll_spawns();
         self.poll_closing();
@@ -2277,7 +2282,7 @@ impl WorkspaceView {
         let wt = wt.clone();
         let painter = ui.painter_at(column);
         for (path, div, dir) in wt.dividers(column) {
-            painter.rect_filled(div, 0.0, HAIRLINE);
+            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-group-divider", &path));
             let area = wt.split_area(&path, column);
             if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
@@ -2397,13 +2402,13 @@ impl WorkspaceView {
                 close_pane = Some(pane);
             }
             if is_provisional(session) {
-                painter.rect_filled(body, 0.0, BG);
+                painter.rect_filled(body, 0.0, t().bg);
                 painter.text(
                     body.center(),
                     Align2::CENTER_CENTER,
                     "starting…",
                     mono(UI),
-                    FAINT,
+                    t().faint,
                 );
                 continue;
             }
@@ -2433,7 +2438,7 @@ impl WorkspaceView {
         }
         // Dividers last so their drag strips sit above the terminals.
         for (path, div, dir) in tab.dividers(area) {
-            painter.rect_filled(div, 0.0, HAIRLINE);
+            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
             if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
                 if let Some(t) = self.group_tab_mut(group) {
@@ -2478,8 +2483,8 @@ impl WorkspaceView {
         focused: bool,
     ) -> bool {
         let painter = ui.painter_at(head);
-        painter.rect_filled(head, 0.0, BG);
-        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), HAIRLINE);
+        painter.rect_filled(head, 0.0, t().bg);
+        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
         let name = self.name_of(session);
         let shell = self.shell_cwd(session);
         let mut segs = header_segs(
@@ -2491,7 +2496,7 @@ impl WorkspaceView {
         );
         if !focused {
             // Only the focused pane's arrow is live.
-            segs[0].color = FAINT;
+            segs[0].color = t().faint;
         }
         let parts: Vec<(&str, Color32, bool)> = segs
             .iter()
@@ -2519,9 +2524,10 @@ impl WorkspaceView {
             }
             let text =
                 pane_header_right(session, info.and_then(|i| i.exit), is_provisional(session));
-            let g = ui.painter().layout_no_wrap(text, mono(UI), FAINT);
+            let g = ui.painter().layout_no_wrap(text, mono(UI), t().faint);
             let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
-            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, FAINT);
+            ui.painter()
+                .galley(r.min + egui::vec2(4.0, 0.0), g, t().faint);
             if let Some(st) = &wt {
                 for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
                     .into_iter()
@@ -3148,7 +3154,7 @@ impl WorkspaceView {
 
 fn error_line(ui: &mut egui::Ui, error: &Option<String>) {
     if let Some(e) = error {
-        band::line(ui, Icon::TriangleAlert, YELLOW, e, YELLOW);
+        band::line(ui, Icon::TriangleAlert, t().waiting, e, t().waiting);
     }
 }
 
@@ -3233,9 +3239,9 @@ fn add_repo_ui(
     band::line(
         ui,
         Icon::Folder,
-        FAINT,
+        t().faint,
         "Path to a git repository or folder",
-        DIM,
+        t().dim,
     );
     let edit = wide_field(ui, input, "~/code/project");
     if fresh {
@@ -3325,7 +3331,13 @@ fn new_worktree_ui(
         wide_field(ui, f.filter, "filter branches");
         match f.branches {
             None => {
-                band::line(ui, Icon::LoaderCircle, FAINT, "loading branches…", FAINT);
+                band::line(
+                    ui,
+                    Icon::LoaderCircle,
+                    t().faint,
+                    "loading branches…",
+                    t().faint,
+                );
             }
             Some(Err(e)) => error_line(ui, &Some(e.to_string())),
             Some(Ok(list)) => {
@@ -3390,21 +3402,21 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 0.0, crate::theme::SEL);
+            painter.rect_filled(rect, 0.0, t().selection);
             painter.rect_filled(
                 Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
                 0.0,
-                FG,
+                t().fg,
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, 0.0, crate::theme::ROW_HOVER);
+            painter.rect_filled(rect, 0.0, t().surface);
         }
         painter.text(
             egui::pos2(rect.min.x + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             name,
             mono(UI),
-            if selected { FG } else { DIM },
+            if selected { t().fg } else { t().dim },
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -3413,15 +3425,15 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
 /// Icon and colour of one line of the delete preview (`dialogs::delete_message` copy).
 fn delete_line_style(index: usize, line: &str) -> (Icon, Color32, Color32) {
     if index == 0 {
-        (Icon::Folder, FAINT, FG)
+        (Icon::Folder, t().faint, t().fg)
     } else if line.starts_with("Branch ") || line.starts_with("Detached") {
-        (Icon::GitBranch, FAINT, DIM)
+        (Icon::GitBranch, t().faint, t().dim)
     } else if line.contains("terminal") {
-        (Icon::CircleStop, COLOR_DANGER, COLOR_DANGER)
+        (Icon::CircleStop, t().error, t().error)
     } else if line.contains("will be lost") {
-        (Icon::TriangleAlert, YELLOW, YELLOW)
+        (Icon::TriangleAlert, t().waiting, t().waiting)
     } else {
-        (Icon::Check, FAINT, DIM)
+        (Icon::Check, t().faint, t().dim)
     }
 }
 
@@ -3436,7 +3448,7 @@ fn delete_ui(
 ) -> DialogOutcome {
     let ready = match preview {
         None => {
-            band::line(ui, Icon::LoaderCircle, FAINT, "checking…", FAINT);
+            band::line(ui, Icon::LoaderCircle, t().faint, "checking…", t().faint);
             false
         }
         Some(Err(e)) => {
@@ -3484,9 +3496,9 @@ fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
     band::line(
         ui,
         Icon::CircleStop,
-        COLOR_DANGER,
+        t().error,
         &dialogs::close_message(agents),
-        COLOR_DANGER,
+        t().error,
     );
     let (cancel, act) = buttons(
         ui,
@@ -3568,14 +3580,14 @@ fn divider_drag(
     })
 }
 
-/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on `BG`.
+/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on the background.
 fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
-    painter.rect_filled(area, 0.0, BG);
+    painter.rect_filled(area, 0.0, t().bg);
     twenty2nd_ui::paint::hatch_clipped(painter, area);
     let parts: [(&str, Color32, bool); 3] = [
-        ("➜", GREEN, false),
-        (" ~ ", DIM, false),
-        (hint, FAINT, false),
+        ("➜", t().running, false),
+        (" ~ ", t().dim, false),
+        (hint, t().faint, false),
     ];
     let w = parts
         .iter()
@@ -3589,7 +3601,7 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
     if !area.contains_rect(line) {
         return;
     }
-    painter.rect_filled(line, 0.0, BG);
+    painter.rect_filled(line, 0.0, t().bg);
     let end = spans(
         painter,
         egui::pos2(line.min.x + 8.0, line.center().y),
@@ -3601,7 +3613,7 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
             egui::vec2(cell, 16.0),
         ),
         0.0,
-        FG,
+        t().fg,
     );
 }
 
@@ -4050,9 +4062,6 @@ mod tests {
 
     #[test]
     fn mac_header_unchanged() {
-        use twenty2nd_ui::tokens::{
-            COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RUNNING, COLOR_WAITING,
-        };
         let segs = header_segs(
             Platform::Mac,
             ("repo", Some("feat/x"), true),
@@ -4064,13 +4073,13 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("➜", COLOR_RUNNING),
-                (" repo", COLOR_DIM),
-                (" git:(", COLOR_FAINT),
-                ("feat/x", COLOR_FG),
-                (")", COLOR_FAINT),
-                (" ✗", COLOR_WAITING),
-                (" zsh", COLOR_FG),
+                ("➜", t().running),
+                (" repo", t().dim),
+                (" git:(", t().faint),
+                ("feat/x", t().fg),
+                (")", t().faint),
+                (" ✗", t().waiting),
+                (" zsh", t().fg),
             ]
         );
     }

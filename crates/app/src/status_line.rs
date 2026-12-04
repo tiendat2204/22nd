@@ -16,7 +16,7 @@ use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::hline;
 use twenty2nd_ui::tokens::{BADGE_SPACING, COLOR_G3, LAYOUT_STATUS_PAD};
 
-use crate::theme::{BG, DIM, FAINT, FG, HAIRLINE, YELLOW};
+use crate::theme::t;
 
 /// Something the status line must say beside the counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,11 +143,11 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     if let Some(q) = &m.quota {
         let color = if q.pct >= crate::quota::DANGER_PCT {
-            twenty2nd_ui::tokens::COLOR_DANGER
+            t().error
         } else if q.pct >= crate::quota::WARN_PCT {
-            YELLOW
+            t().waiting
         } else {
-            DIM
+            t().dim
         };
         out.push(seg(
             prio::QUOTA,
@@ -157,9 +157,9 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     }
     if let Some(n) = &m.notify {
         let (label, color) = if n.held {
-            ("AWAKE", crate::theme::GREEN)
+            ("AWAKE", t().running)
         } else {
-            ("NOTIFY", DIM)
+            ("NOTIFY", t().dim)
         };
         out.push(seg(
             prio::NOTIFY,
@@ -199,7 +199,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         out.push(seg(
             prio::DIFF,
             false,
-            vec![Part::Text(Cow::Borrowed(diff), DIM)],
+            vec![Part::Text(Cow::Borrowed(diff), t().dim)],
         ));
     }
     if let Some((ahead, behind)) = f.sync {
@@ -217,8 +217,8 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             prio::PID,
             false,
             vec![
-                Part::Text("pid".into(), FAINT),
-                Part::Text(pid.to_string().into(), DIM),
+                Part::Text("pid".into(), t().faint),
+                Part::Text(pid.to_string().into(), t().dim),
             ],
         ));
     }
@@ -226,7 +226,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         out.push(seg(
             prio::UPTIME,
             false,
-            vec![Part::Text(Cow::Borrowed(up), DIM)],
+            vec![Part::Text(Cow::Borrowed(up), t().dim)],
         ));
     }
     let count = |s, n: usize| Part::Badge(BadgeKind::AgentCount(s, n as u32));
@@ -244,11 +244,11 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             Notice::Reconnecting => vec![Part::Badge(BadgeKind::Reconnecting)],
             Notice::Lost(why) => vec![
                 Part::Badge(BadgeKind::Error("daemon lost")),
-                Part::Text(crate::draw::ellipsize(why, NOTICE_MAX).into(), DIM),
+                Part::Text(crate::draw::ellipsize(why, NOTICE_MAX).into(), t().dim),
             ],
             Notice::Warning(text) => vec![
-                Part::Icon(Icon::TriangleAlert, YELLOW),
-                Part::Text(crate::draw::ellipsize(text, NOTICE_MAX).into(), YELLOW),
+                Part::Icon(Icon::TriangleAlert, t().waiting),
+                Part::Text(crate::draw::ellipsize(text, NOTICE_MAX).into(), t().waiting),
             ],
         };
         out.push(seg(prio::NOTICE, true, parts));
@@ -256,12 +256,12 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     out.push(seg(
         prio::PTY,
         true,
-        vec![Part::Text(format!("pty {}", m.ptys).into(), DIM)],
+        vec![Part::Text(format!("pty {}", m.ptys).into(), t().dim)],
     ));
     out.push(seg(
         prio::CLOCK,
         true,
-        vec![Part::Text(Cow::Borrowed(&m.clock), DIM)],
+        vec![Part::Text(Cow::Borrowed(&m.clock), t().dim)],
     ));
     out
 }
@@ -519,8 +519,8 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
     let mut actions = Vec::new();
     let mut diff_clicked = false;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG);
-    hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
+    painter.rect_filled(rect, 0.0, t().bg);
+    hline(&painter, rect.min.y + 0.5, rect.x_range(), t().rule);
     let inner = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 1.0), rect.max);
 
     // The left part's must-haves: the session plate and the location.
@@ -615,12 +615,12 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
     left.spacing_mut().item_spacing.x = LAYOUT_STATUS_PAD;
     badge(&mut left, session);
     if let Some(loc) = &location {
-        text(&mut left, loc, FG);
+        text(&mut left, loc, t().fg);
     }
     if !m.tabs.is_empty() {
         let list = m.tabs.join("  ");
         if text_width(&painter, &list) <= left.available_width() {
-            text(&mut left, &list, FAINT);
+            text(&mut left, &list, t().faint);
         }
     }
     (diff_clicked, actions)
@@ -787,7 +787,10 @@ mod tests {
         let segs = segments(&m);
         assert_eq!(segs[0].priority, prio::QUOTA);
         assert!(flat(&segs).starts_with("CLAUDE 5h 42% "));
-        assert_eq!(segs[0].parts, vec![Part::Text("CLAUDE 5h 42%".into(), DIM)]);
+        assert_eq!(
+            segs[0].parts,
+            vec![Part::Text("CLAUDE 5h 42%".into(), t().dim)]
+        );
         // A window near its limit turns yellow.
         m.quota = Some(crate::quota::StatusQuota {
             text: "CLAUDE week 91%".into(),
@@ -795,7 +798,7 @@ mod tests {
         });
         assert_eq!(
             segments(&m)[0].parts,
-            vec![Part::Text("CLAUDE week 91%".into(), YELLOW)]
+            vec![Part::Text("CLAUDE week 91%".into(), t().waiting)]
         );
         // And red at the screen bars' danger level.
         m.quota = Some(crate::quota::StatusQuota {
@@ -804,10 +807,7 @@ mod tests {
         });
         assert_eq!(
             segments(&m)[0].parts,
-            vec![Part::Text(
-                "CLAUDE 5h 97%".into(),
-                twenty2nd_ui::tokens::COLOR_DANGER
-            )]
+            vec![Part::Text("CLAUDE 5h 97%".into(), t().error)]
         );
     }
 

@@ -49,7 +49,7 @@ pub fn login_path_probe() -> PathProbe {
 
 /// Prefix of the status-line banner when the shims cannot be installed.
 pub const UNAVAILABLE: &str = "accounts unavailable";
-/// Shown (in `YELLOW`) when a removed account's CLI logout failed or timed out.
+/// Shown (in the waiting colour) when a removed account's CLI logout failed or timed out.
 /// A focus gain re-checks statuses at most this often.
 const FOCUS_REFRESH: Duration = Duration::from_secs(30);
 /// Shown when a background accounts task ended without a result (it panicked).

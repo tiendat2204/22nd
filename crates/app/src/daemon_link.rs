@@ -33,7 +33,7 @@ pub fn upgrade_banner(warning: Option<&str>) -> Option<String> {
     warning.map(|_| UPGRADE_KEPT.to_owned())
 }
 
-/// Shown (in `YELLOW`) when the daemon of another build was kept instead of upgraded.
+/// Shown (in the waiting colour) when the daemon of another build was kept instead of upgraded.
 pub const UPGRADE_KEPT: &str =
     "daemon not upgraded: still running the previous build (see daemon.log)";
 

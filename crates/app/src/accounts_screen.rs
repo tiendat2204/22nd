@@ -12,14 +12,14 @@ use twenty2nd_ui::badge::{badge, BadgeKind};
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::hline;
-use twenty2nd_ui::tokens::{COLOR_DANGER, FONT_CAP_TRACKING, LAYOUT_TITLE_HEIGHT};
+use twenty2nd_ui::tokens::{FONT_CAP_TRACKING, LAYOUT_TITLE_HEIGHT};
 use twenty2nd_usage::{AccountRef, UsageEntry, UsageTarget, Window};
 
 use crate::accounts_view::{diverged_text, status_text, AccountAction, ToolState};
 use crate::controls::{self, Action};
 use crate::draw::mono;
 use crate::quota::{self, QuotaCell};
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, PANEL, RULE2, SURFACE, YELLOW};
+use crate::theme::t;
 
 /// The note under the Keychain switch (spec, "Quota Claude").
 pub const KEYCHAIN_NOTE: &str = "Reads each Claude account's token from the macOS Keychain only to fetch usage. Never stored or sent elsewhere. If macOS asks, choose Allow — not Always Allow.";
@@ -144,7 +144,7 @@ fn column_row(ui: &mut Ui, h: f32) -> Rect {
 /// Draw the screen into `rect`; returns what was asked.
 pub fn show(ui: &mut Ui, rect: Rect, model: &ScreenModel) -> Vec<ScreenEvent> {
     let mut events = Vec::new();
-    ui.painter().rect_filled(rect, 0.0, BG);
+    ui.painter().rect_filled(rect, 0.0, t().bg);
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), LAYOUT_TITLE_HEIGHT));
     top_bar(ui, bar, model, &mut events);
     let body = Rect::from_min_max(pos2(rect.min.x, bar.max.y), rect.max);
@@ -201,10 +201,10 @@ fn top_bar(ui: &mut Ui, bar: Rect, model: &ScreenModel, events: &mut Vec<ScreenE
             Align2::RIGHT_CENTER,
             format!("{} {busy}", Icon::LoaderCircle),
             mono(10.5),
-            FAINT,
+            t().faint,
         );
     }
-    hline(ui.painter(), bar.max.y - 0.5, bar.x_range(), HAIRLINE);
+    hline(ui.painter(), bar.max.y - 0.5, bar.x_range(), t().rule);
 }
 
 fn heading(ui: &mut Ui, model: &ScreenModel) {
@@ -213,10 +213,10 @@ fn heading(ui: &mut Ui, model: &ScreenModel) {
     let title = painter.layout_job(tracked(
         "ACCOUNTS",
         fonts::side_title(),
-        FG,
+        t().fg,
         twenty2nd_ui::tokens::FONT_SIDE_TITLE_TRACKING,
     ));
-    painter.galley(pos2(c.min.x, c.min.y + 26.0), title, FG);
+    painter.galley(pos2(c.min.x, c.min.y + 26.0), title, t().fg);
     let sub = match model.usage {
         Some(u) if u.enabled => "Sign in, pick a default and watch quota per account.",
         _ => "Sign in and pick a default per account. Quota is off.",
@@ -226,7 +226,7 @@ fn heading(ui: &mut Ui, model: &ScreenModel) {
         Align2::LEFT_CENTER,
         sub,
         mono(11.0),
-        FAINT,
+        t().faint,
     );
 }
 
@@ -237,7 +237,7 @@ fn notice(ui: &mut Ui, text: &str) {
         Align2::LEFT_CENTER,
         text,
         mono(11.5),
-        YELLOW,
+        t().waiting,
     );
 }
 
@@ -254,14 +254,14 @@ fn tool_section(
         painter,
         pos2(head.min.x, head.center().y),
         state.tool.name(),
-        FG,
+        t().fg,
     );
     painter.text(
         pos2(name.max.x + 12.0, head.center().y),
         Align2::LEFT_CENTER,
         state.tool.shared_display(),
         mono(10.5),
-        FAINT,
+        t().faint,
     );
     let add = controls::in_rect(ui, head, true, |ui| {
         controls::plate(Action::AddAccountRow, None)
@@ -273,7 +273,7 @@ fn tool_section(
     if add {
         events.push(ScreenEvent::Add(state.tool));
     }
-    hline(ui.painter(), head.max.y - 0.5, head.x_range(), HAIRLINE);
+    hline(ui.painter(), head.max.y - 0.5, head.x_range(), t().rule);
     if state.tool == Tool::Claude {
         let note = column_row(ui, 26.0);
         ui.painter().text(
@@ -281,9 +281,9 @@ fn tool_section(
             Align2::LEFT_CENTER,
             crate::sidebar::fit(ui.painter(), MCP_NOTE, mono(10.5), note.width() - 28.0),
             mono(10.5),
-            FAINT,
+            t().faint,
         );
-        hline(ui.painter(), note.max.y - 0.5, note.x_range(), RULE2);
+        hline(ui.painter(), note.max.y - 0.5, note.x_range(), t().rule2);
     }
     let rows = std::iter::once(Row {
         state,
@@ -321,8 +321,11 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
     let left = Rect::from_min_max(c.min, pos2(c.max.x - QUOTA_W, c.max.y));
     let right = Rect::from_min_max(pos2(c.max.x - QUOTA_W, c.min.y), c.max);
     if row.selected() {
-        ui.painter()
-            .rect_filled(Rect::from_min_size(c.min, vec2(2.0, c.height())), 0.0, FG);
+        ui.painter().rect_filled(
+            Rect::from_min_size(c.min, vec2(2.0, c.height())),
+            0.0,
+            t().fg,
+        );
     }
     // Line 1: icon, name, status badge, default marker.
     let line1 = Rect::from_min_size(
@@ -339,7 +342,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
         ui.label(
             RichText::new(icon.to_string())
                 .font(fonts::icon(13.0))
-                .color(FAINT),
+                .color(t().faint),
         );
         let name = ui.add(
             egui::Label::new(
@@ -349,7 +352,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
                     } else {
                         fonts::body()
                     })
-                    .color(if row.selected() { FG } else { DIM }),
+                    .color(if row.selected() { t().fg } else { t().dim }),
             )
             .truncate()
             .selectable(false),
@@ -373,7 +376,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
             ui.label(
                 RichText::new(format!("{} default", Icon::Check))
                     .font(mono(10.5))
-                    .color(FG),
+                    .color(t().fg),
             );
         }
     });
@@ -381,8 +384,8 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
     let detail = row.detail();
     if !detail.is_empty() {
         let color = match row.status() {
-            Some(AccountStatus::SignedOut) => YELLOW,
-            _ => FAINT,
+            Some(AccountStatus::SignedOut) => t().waiting,
+            _ => t().faint,
         };
         ui.painter().text(
             pos2(left.min.x + 14.0 + 21.0, left.min.y + 44.0),
@@ -445,7 +448,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
         model.now,
         row.account.is_none() && tool == Tool::Claude,
     );
-    hline(ui.painter(), c.max.y - 0.5, c.x_range(), RULE2);
+    hline(ui.painter(), c.max.y - 0.5, c.x_range(), t().rule2);
     // One warning band per diverged entry.
     let mut ids = Vec::new();
     for name in diverged {
@@ -456,7 +459,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
             Align2::LEFT_CENTER,
             format!("{}  {text}", Icon::TriangleAlert),
             mono(11.0),
-            YELLOW,
+            t().waiting,
         );
         let clicked = controls::in_rect(ui, w, true, |ui| {
             controls::button(ui, Action::Reshare, true).clicked()
@@ -464,7 +467,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
         if clicked {
             ids.push(name.clone());
         }
-        hline(ui.painter(), w.max.y - 0.5, w.x_range(), RULE2);
+        hline(ui.painter(), w.max.y - 0.5, w.x_range(), t().rule2);
     }
     if let Some(a) = row.account {
         for name in ids {
@@ -480,11 +483,11 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
 /// Bar colour by how full the window is.
 pub fn bar_color(pct: u8) -> Color32 {
     if pct >= quota::DANGER_PCT {
-        COLOR_DANGER
+        t().error
     } else if pct >= quota::WARN_PCT {
-        YELLOW
+        t().waiting
     } else {
-        FG
+        t().fg
     }
 }
 
@@ -495,7 +498,7 @@ fn quota_cell(ui: &mut Ui, rect: Rect, cell: &QuotaCell, now: SystemTime, _syste
             let at = pos2(x0, rect.min.y + 20.0);
             let r = ui
                 .painter()
-                .text(at, Align2::LEFT_CENTER, "—", mono(12.0), FAINT);
+                .text(at, Align2::LEFT_CENTER, "—", mono(12.0), t().faint);
             let hit = Rect::from_min_size(r.min, vec2(QUOTA_W - 12.0, 24.0));
             ui.interact(
                 hit,
@@ -508,7 +511,7 @@ fn quota_cell(ui: &mut Ui, rect: Rect, cell: &QuotaCell, now: SystemTime, _syste
                 Align2::LEFT_CENTER,
                 crate::sidebar::fit(ui.painter(), reason, mono(10.0), QUOTA_W - 40.0),
                 mono(10.0),
-                FAINT,
+                t().faint,
             );
         }
         QuotaCell::Bars { windows, updated } => {
@@ -528,10 +531,10 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
         Align2::LEFT_CENTER,
         crate::sidebar::fit(painter, &w.label, mono(10.5), 52.0),
         mono(10.5),
-        DIM,
+        t().dim,
     );
     let bar = Rect::from_min_size(pos2(x0 + 58.0, y - BAR_H / 2.0), vec2(BAR_W, BAR_H));
-    painter.rect_filled(bar, 0.0, SURFACE);
+    painter.rect_filled(bar, 0.0, t().surface);
     let fill = Rect::from_min_size(bar.min, vec2(BAR_W * f32::from(w.used_pct) / 100.0, BAR_H));
     painter.rect_filled(fill, 0.0, bar_color(w.used_pct));
     painter.text(
@@ -539,7 +542,7 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
         Align2::LEFT_CENTER,
         format!("{}%", w.used_pct),
         mono(10.5),
-        FG,
+        t().fg,
     );
     let reset = quota::reset_text(w.resets_at, now);
     painter.text(
@@ -547,7 +550,7 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
         Align2::LEFT_CENTER,
         reset,
         mono(10.0),
-        FAINT,
+        t().faint,
     );
 }
 
@@ -557,7 +560,7 @@ fn settings_section(ui: &mut Ui, model: &ScreenModel, events: &mut Vec<ScreenEve
         ui.painter(),
         pos2(head.min.x, head.center().y),
         "usage quota",
-        FG,
+        t().fg,
     );
     let updated = model
         .usage
@@ -572,13 +575,13 @@ fn settings_section(ui: &mut Ui, model: &ScreenModel, events: &mut Vec<ScreenEve
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
         ui.add_space(8.0);
-        ui.label(RichText::new(updated).font(mono(10.5)).color(FAINT));
+        ui.label(RichText::new(updated).font(mono(10.5)).color(t().faint));
         clicked
     });
     if refresh {
         events.push(ScreenEvent::RefreshQuota);
     }
-    hline(ui.painter(), head.max.y - 0.5, head.x_range(), HAIRLINE);
+    hline(ui.painter(), head.max.y - 0.5, head.x_range(), t().rule);
     let (enabled, keychain) = model
         .usage
         .map_or((false, false), |u| (u.enabled, u.claude_keychain));
@@ -616,7 +619,7 @@ fn switch_row(
     h: f32,
 ) -> Option<bool> {
     let c = column_row(ui, h);
-    ui.painter().rect_filled(c, 0.0, PANEL);
+    ui.painter().rect_filled(c, 0.0, t().card);
     let switch_w = 64.0;
     let text_w = c.width() - switch_w - 3.0 * 14.0;
     ui.painter().text(
@@ -624,13 +627,13 @@ fn switch_row(
         Align2::LEFT_CENTER,
         label,
         fonts::strong(12.5),
-        FG,
+        t().fg,
     );
     let galley = ui
         .painter()
-        .layout(note.to_owned(), mono(10.5), FAINT, text_w);
+        .layout(note.to_owned(), mono(10.5), t().faint, text_w);
     ui.painter()
-        .galley(pos2(c.min.x + 14.0, c.min.y + 32.0), galley, FAINT);
+        .galley(pos2(c.min.x + 14.0, c.min.y + 32.0), galley, t().faint);
     let sw = Rect::from_min_size(
         pos2(c.max.x - 14.0 - switch_w, c.min.y + 8.0),
         vec2(switch_w, 22.0),
@@ -646,18 +649,18 @@ fn switch_row(
     );
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     let (fill, fg, text) = if on {
-        (GREEN, BG, "ON")
+        (t().running, t().bg, "ON")
     } else {
-        (SURFACE, DIM, "OFF")
+        (t().surface, t().dim, "OFF")
     };
-    let fill = if enabled { fill } else { SURFACE };
+    let fill = if enabled { fill } else { t().surface };
     ui.painter().rect_filled(sw, 0.0, fill);
     let galley = ui
         .painter()
         .layout_job(tracked(text, fonts::strong(10.5), fg, FONT_CAP_TRACKING));
     let at = Align2::CENTER_CENTER.anchor_size(sw.center(), galley.size());
     ui.painter().galley(at.min, galley, fg);
-    hline(ui.painter(), c.max.y - 0.5, c.x_range(), RULE2);
+    hline(ui.painter(), c.max.y - 0.5, c.x_range(), t().rule2);
     if enabled
         && resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)

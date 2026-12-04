@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::fonts::{self, cap_text, tracked};
 use crate::icons::Icon;
 use crate::paint::{corner_marks_outside, hatch_clipped, stripes, vline};
+use crate::theme::{t, Theme};
 use crate::tokens::*;
 
 /// What a plate does, which sets its colour. One primary per surface.
@@ -121,24 +122,26 @@ struct Palette {
     key_rule: Color32,
 }
 
-fn palette(variant: Variant) -> Palette {
+fn palette(t: &Theme, variant: Variant) -> Palette {
     let p = |rest, hover, pressed, key_rule| Palette {
         rest,
         hover,
         pressed,
         key_rule,
     };
+    // A solid theme fill carries the better-reading of `bg` and `fg` (bg in 22nd Dark).
+    let solid = |fill: Color32| (fill, t.ink_on(fill));
     match variant {
         Variant::Primary => p(
-            (Some(COLOR_FG), COLOR_BG),
-            (COLOR_PRIMARY_HOVER, COLOR_BG),
-            (COLOR_PRIMARY_PRESSED, COLOR_BG),
+            (Some(t.fg), t.ink_on(t.fg)),
+            solid(t.primary_hover),
+            solid(t.primary_pressed),
             COLOR_KEY_RULE,
         ),
         Variant::Secondary => p(
-            (Some(COLOR_SURFACE), COLOR_FG),
-            (COLOR_SECONDARY_HOVER, COLOR_FG),
-            (COLOR_SECONDARY_PRESSED, COLOR_DIM),
+            (Some(t.surface), t.fg),
+            (t.secondary_hover, t.fg),
+            (t.secondary_pressed, t.dim),
             COLOR_G3,
         ),
         Variant::Destructive => p(
@@ -148,47 +151,47 @@ fn palette(variant: Variant) -> Palette {
             COLOR_DESTRUCTIVE_PRESSED,
         ),
         Variant::Success => p(
-            (Some(COLOR_RUNNING), COLOR_BG),
-            (COLOR_RUNNING_HOVER, COLOR_BG),
-            (COLOR_RUNNING_PRESSED, COLOR_BG),
+            (Some(t.running), t.ink_on(t.running)),
+            solid(t.running_hover),
+            solid(t.running_pressed),
             COLOR_KEY_RULE,
         ),
         Variant::Warning => p(
-            (Some(COLOR_WAITING), COLOR_BG),
-            (COLOR_WAITING_HOVER, COLOR_BG),
-            (COLOR_WAITING_PRESSED, COLOR_BG),
+            (Some(t.waiting), t.ink_on(t.waiting)),
+            solid(t.waiting_hover),
+            solid(t.waiting_pressed),
             COLOR_KEY_RULE,
         ),
         Variant::Ghost => p(
-            (None, COLOR_DIM),
-            (COLOR_SELECTED, COLOR_FG),
-            (COLOR_SURFACE, COLOR_FG),
-            COLOR_SURFACE,
+            (None, t.dim),
+            (t.selection, t.fg),
+            (t.surface, t.fg),
+            t.surface,
         ),
         Variant::GhostDanger => p(
-            (None, COLOR_DANGER),
+            (None, t.error),
             (COLOR_DANGER_HOVER, COLOR_DESTRUCTIVE_PRESSED_FG),
             (COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG),
-            COLOR_SURFACE,
+            t.surface,
         ),
-        Variant::IconOnly => p(
-            (None, COLOR_DIM),
-            (COLOR_SURFACE, COLOR_FG),
-            (COLOR_FG, COLOR_BG),
-            COLOR_SURFACE,
-        ),
+        Variant::IconOnly => p((None, t.dim), (t.surface, t.fg), (t.fg, t.bg), t.surface),
         Variant::IconOnlyDanger => p(
-            (None, COLOR_DIM),
+            (None, t.dim),
             (COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG),
             (COLOR_DESTRUCTIVE_PRESSED, COLOR_DESTRUCTIVE_PRESSED_FG),
-            COLOR_SURFACE,
+            t.surface,
         ),
     }
 }
 
-/// The colours of `variant` in `state` (sheet-a.html `.v-*` rules).
+/// The colours of `variant` in `state` (sheet-a.html `.v-*` rules) in the current theme.
 pub fn plate_look(variant: Variant, state: PlateState) -> PlateLook {
-    let palette = palette(variant);
+    plate_look_in(t(), variant, state)
+}
+
+/// The colours of `variant` in `state` in `theme`.
+pub fn plate_look_in(theme: &Theme, variant: Variant, state: PlateState) -> PlateLook {
+    let palette = palette(theme, variant);
     let rest = PlateLook {
         fill: palette.rest.0,
         hatch: false,
@@ -215,10 +218,10 @@ pub fn plate_look(variant: Variant, state: PlateState) -> PlateLook {
             ..rest
         },
         PlateState::Disabled if filled => PlateLook {
-            fill: Some(COLOR_HATCH_BASE),
+            fill: Some(theme.hatch_base),
             hatch: true,
             text: COLOR_G5,
-            key_rule: COLOR_RULE,
+            key_rule: theme.rule,
             ..rest
         },
         PlateState::Disabled => PlateLook {
@@ -552,6 +555,6 @@ fn paint_plate(
         }
     }
     if look.marks {
-        corner_marks_outside(painter, rect, PLATE_MARK_ARM, PLATE_MARK_OUT, COLOR_FG);
+        corner_marks_outside(painter, rect, PLATE_MARK_ARM, PLATE_MARK_OUT, t().fg);
     }
 }

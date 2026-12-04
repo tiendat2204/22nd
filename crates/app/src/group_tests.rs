@@ -209,7 +209,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
     let out = h.frame(vec![Event::PointerMoved(to)]);
     let tinted = out.shapes.iter().any(|s| {
         matches!(&s.shape, egui::Shape::Rect(r)
-            if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE
+            if r.fill == crate::group_view::drop_tint()
                 && (r.rect.min.y - body.center().y).abs() < 1.0
                 && r.rect.max.y == body.max.y)
     });
@@ -223,7 +223,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
     // Nothing is dragged any more: no overlay, no repaint request from the drop.
     let out = h.frame(vec![]);
     assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
-        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+        egui::Shape::Rect(r) if r.fill == crate::group_view::drop_tint())));
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn save_shot(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput, 
     let size = h.ctx.content_rect().size();
     let prims = h.ctx.tessellate(out.shapes, ppp);
     let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
-    let img = crate::raster::render(&prims, tex, ppp, px, crate::theme::BG);
+    let img = crate::raster::render(&prims, tex, ppp, px, t().bg);
     crate::raster::save_png(path, &img, px).unwrap();
 }
 
@@ -482,7 +482,7 @@ fn dropping_a_tab_on_its_own_body_does_nothing() {
         out = Some(h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]));
     }
     assert!(!out.unwrap().shapes.iter().any(|s| matches!(&s.shape,
-        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+        egui::Shape::Rect(r) if r.fill == crate::group_view::drop_tint())));
     h.frame(vec![Event::PointerButton {
         pos: to,
         button: egui::PointerButton::Primary,

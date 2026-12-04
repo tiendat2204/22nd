@@ -540,7 +540,7 @@ fn save_frame(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput,
     let size = h.ctx.content_rect().size();
     let prims = h.ctx.tessellate(out.shapes, ppp);
     let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
-    let img = crate::raster::render(&prims, tex, ppp, px, crate::theme::BG);
+    let img = crate::raster::render(&prims, tex, ppp, px, t().bg);
     crate::raster::save_png(path, &img, px).unwrap();
 }
 

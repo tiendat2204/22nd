@@ -15,7 +15,15 @@ use unicode_normalization::UnicodeNormalization;
 use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
 use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
-use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
+use crate::theme::MONO_BOLD;
+use twenty2nd_ui::theme::Theme;
+
+/// Colours of the terminal grid and everything painted on it (cursor, selection, find marks,
+/// IME text). The daemon resolves cells to 22nd Dark's terminal palette, so the grid stays on
+/// it whatever the UI scheme until the app remaps cell colours to the current theme.
+fn term() -> &'static Theme {
+    twenty2nd_ui::theme::dark()
+}
 
 const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
 /// Inset between the pane edge and the grid, in points.
@@ -173,14 +181,15 @@ impl TerminalView {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
+        // The terminal surface: the terminal background, which default cells match.
+        painter.rect_filled(rect, 0.0, term().term_bg);
         let Some(mut screen) = self.backend.screen(self.id) else {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "connecting…",
                 font,
-                FAINT,
+                term().faint,
             );
             return response;
         };
@@ -264,7 +273,8 @@ impl TerminalView {
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
         }
-        // Focused pane in a focused window: filled block with the glyph in BG. Otherwise hollow.
+        // Focused pane in a focused window: filled block with the glyph in the terminal
+        // background. Otherwise hollow.
         let block = cursor.filter(|_| window_focused && focused);
         if cursor.is_some() {
             let (col, row) = screen.cursor;
@@ -274,11 +284,11 @@ impl TerminalView {
                 rect.max.x += cell.x;
             }
             if block.is_some() {
-                painter.rect_filled(rect, 0.0, FG);
+                painter.rect_filled(rect, 0.0, term().term_fg);
             } else {
                 // Unfocused: a flat surface block (no outline box), the glyph stays readable.
                 let _ = focused;
-                painter.rect_filled(rect, 0.0, SURFACE);
+                painter.rect_filled(rect, 0.0, term().surface);
             }
         }
         renderer.glyphs(&screen, block);
@@ -292,7 +302,7 @@ impl TerminalView {
                 Align2::LEFT_BOTTOM,
                 exit_message(exit.code),
                 FontId::monospace(FONT_SIZE),
-                DIM,
+                term().dim,
             );
         }
         if let Some(find) = &mut self.find {
@@ -724,8 +734,8 @@ enum Glyph {
 }
 
 /// What to paint for one row. The cell at `cursor_col` sits under a block cursor and is drawn
-/// in `BG`. Concealed (`hidden`) cells paint nothing at all, so a selection or cursor behind
-/// them cannot reveal their text.
+/// in the terminal background. Concealed (`hidden`) cells paint nothing at all, so a selection
+/// or cursor behind them cannot reveal their text.
 fn row_glyphs(cells: &[Cell], cursor_col: Option<usize>) -> Vec<Glyph> {
     let mut out = Vec::new();
     let mut run: Option<(usize, RunStyle, String)> = None;
@@ -748,7 +758,7 @@ fn row_glyphs(cells: &[Cell], cursor_col: Option<usize>) -> Vec<Glyph> {
         }
         let (mut fg, _) = cell_colors(cell);
         if cursor_col == Some(col) {
-            fg = BG;
+            fg = term().term_bg;
         }
         let style = RunStyle {
             fg,
@@ -829,7 +839,7 @@ impl Renderer<'_> {
                 let bg = cells
                     .get(col)
                     .map(|c| cell_colors(c).1)
-                    .filter(|&bg| bg != BG);
+                    .filter(|&bg| bg != term().term_bg);
                 if let Some((start, run_bg)) = run {
                     if bg == Some(run_bg) {
                         continue;
@@ -851,7 +861,7 @@ impl Renderer<'_> {
                 let min = self.pos(span.start as usize, row as usize);
                 let max = self.pos(span.end as usize, row as usize) + egui::vec2(0.0, self.cell.y);
                 self.painter
-                    .rect_filled(Rect::from_min_max(min, max), 0.0, SURFACE);
+                    .rect_filled(Rect::from_min_max(min, max), 0.0, term().surface);
             }
         }
     }
@@ -862,16 +872,16 @@ impl Renderer<'_> {
             let min = self.pos(s.col_start as usize, s.row as usize);
             let max = self.pos(s.col_end as usize, s.row as usize) + egui::vec2(0.0, self.cell.y);
             let fill = if s.current {
-                twenty2nd_ui::tokens::COLOR_WAITING
+                term().waiting
             } else {
-                twenty2nd_ui::tokens::COLOR_WAITING.gamma_multiply(0.3)
+                term().waiting.gamma_multiply(0.3)
             };
             self.painter
                 .rect_filled(Rect::from_min_max(min, max), 0.0, fill);
         }
     }
 
-    /// The current match's glyphs again in `BG` so they read on the solid plate.
+    /// The current match's glyphs again in the theme background so they read on the solid plate.
     fn current_match_glyphs(&self, screen: &Screen, spans: &[find_bar::Span]) {
         let cols = (screen.size.cols as usize).max(1);
         for s in spans.iter().filter(|s| s.current) {
@@ -883,7 +893,7 @@ impl Renderer<'_> {
                     continue;
                 }
                 let style = RunStyle {
-                    fg: BG,
+                    fg: term().bg,
                     bold: cell.bold,
                 };
                 self.draw_cell(
@@ -897,7 +907,7 @@ impl Renderer<'_> {
         }
     }
 
-    /// Glyphs and underlines. The cell under a block `cursor` is drawn in `BG`.
+    /// Glyphs and underlines. The cell under a block `cursor` is drawn in the terminal background.
     fn glyphs(&self, screen: &Screen, cursor: Option<(u16, u16)>) {
         for (row, cells) in self.rows(screen) {
             let cursor_col = cursor
@@ -956,21 +966,28 @@ impl Renderer<'_> {
 
     /// IME composition text over the cursor, underlined.
     fn preedit(&self, text: &str, pos: Pos2) {
-        let galley = self
-            .painter
-            .layout_no_wrap(text.to_owned(), self.font.clone(), FG);
+        let galley =
+            self.painter
+                .layout_no_wrap(text.to_owned(), self.font.clone(), term().term_fg);
         let rect = Rect::from_min_size(pos, egui::vec2(galley.size().x, self.cell.y));
-        self.painter.rect_filled(rect, 0.0, BG);
+        self.painter.rect_filled(rect, 0.0, term().term_bg);
         self.painter
-            .galley(pos + egui::vec2(0.0, self.text_dy), galley, FG);
-        self.painter
-            .hline(rect.x_range(), rect.max.y - 1.0, Stroke::new(1.0, FG));
+            .galley(pos + egui::vec2(0.0, self.text_dy), galley, term().term_fg);
+        self.painter.hline(
+            rect.x_range(),
+            rect.max.y - 1.0,
+            Stroke::new(1.0, term().term_fg),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture cells' default colours (the daemon's palette), whatever the UI scheme.
+    const TERM_FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+    const TERM_BG: Color32 = Color32::from_rgb(0x09, 0x09, 0x0b);
 
     #[test]
     fn exit_message_includes_code() {
@@ -1512,8 +1529,11 @@ mod tests {
             dim: true,
             ..plain('d')
         };
-        assert_eq!(cell_colors(&cell), (Color32::from_rgb(170, 170, 170), BG));
-        assert_eq!(cell_colors(&plain('d')), (FG, BG));
+        assert_eq!(
+            cell_colors(&cell),
+            (Color32::from_rgb(170, 170, 170), TERM_BG)
+        );
+        assert_eq!(cell_colors(&plain('d')), (TERM_FG, TERM_BG));
     }
 
     #[test]
@@ -1525,7 +1545,7 @@ mod tests {
         };
         // Inverse puts the light colour behind and the dark one in front; dim moves the
         // dark foreground a third of the way toward it.
-        assert_eq!(cell_colors(&cell), (Color32::from_rgb(89, 89, 91), FG));
+        assert_eq!(cell_colors(&cell), (Color32::from_rgb(89, 89, 91), TERM_FG));
     }
 
     mod on_backend {
@@ -1959,6 +1979,6 @@ mod tests {
             hidden: true,
             ..plain('h')
         };
-        assert_eq!(cell_colors(&cell), (BG, BG));
+        assert_eq!(cell_colors(&cell), (TERM_BG, TERM_BG));
     }
 }

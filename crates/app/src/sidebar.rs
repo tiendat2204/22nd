@@ -18,7 +18,7 @@ use twenty2nd_ui::tokens::{
 
 use crate::controls::{self, Action};
 use crate::draw::{self, mono};
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, ROW_HOVER, RULE2, SEL, YELLOW};
+use crate::theme::t;
 
 /// Horizontal padding inside the sidebar.
 pub const PAD: f32 = LAYOUT_SIDE_PAD;
@@ -160,12 +160,13 @@ pub fn counts_line(repos: usize, trees: usize) -> String {
 }
 
 /// The four totals rows: label, two-digit value, value colour.
-pub fn totals_rows(t: &Totals) -> [(&'static str, String, Color32); 4] {
+pub fn totals_rows(totals: &Totals) -> [(&'static str, String, Color32); 4] {
+    let theme = t();
     [
-        ("AGENTS RUNNING", two_digits(t.running), GREEN),
-        ("WAITING ON YOU", two_digits(t.waiting), YELLOW),
-        ("IDLE", two_digits(t.idle), DIM),
-        ("DIRTY FILES", two_digits(t.dirty as usize), DIM),
+        ("AGENTS RUNNING", two_digits(totals.running), theme.running),
+        ("WAITING ON YOU", two_digits(totals.waiting), theme.waiting),
+        ("IDLE", two_digits(totals.idle), theme.dim),
+        ("DIRTY FILES", two_digits(totals.dirty as usize), theme.dim),
     ]
 }
 
@@ -300,8 +301,8 @@ pub fn show(
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG);
-    vline(&painter, rect.max.x - 0.5, rect.y_range(), HAIRLINE);
+    painter.rect_filled(rect, 0.0, t().bg);
+    vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
     let inner = Rect::from_min_max(rect.min, pos2(rect.max.x - 1.0, rect.max.y));
     let regions = side_regions(inner, accounts_h);
     let totals = model.totals();
@@ -316,23 +317,23 @@ pub fn show(
         pos2(cols.min.x + PAD, cols.center().y),
         Align2::LEFT_CENTER,
         "Branch",
-        FAINT,
+        t().faint,
     );
     caption(
         &painter,
         pos2(agent_right - AGENT_W, cols.center().y),
         Align2::RIGHT_CENTER,
         "Δ",
-        FAINT,
+        t().faint,
     );
     caption(
         &painter,
         pos2(agent_right, cols.center().y),
         Align2::RIGHT_CENTER,
         "Agent",
-        FAINT,
+        t().faint,
     );
-    hline(&painter, cols.max.y - 0.5, cols.x_range(), HAIRLINE);
+    hline(&painter, cols.max.y - 0.5, cols.x_range(), t().rule);
 
     let list_rect = regions.list;
     let rows = list_layout(0.0, model);
@@ -370,12 +371,12 @@ pub fn show(
         &painter,
         regions.accounts.min.y + 0.5,
         inner.x_range(),
-        HAIRLINE,
+        t().rule,
     );
     // Totals table.
     let foot = regions.totals;
-    painter.rect_filled(foot, 0.0, BG);
-    hline(&painter, foot.min.y + 0.5, foot.x_range(), HAIRLINE);
+    painter.rect_filled(foot, 0.0, t().bg);
+    hline(&painter, foot.min.y + 0.5, foot.x_range(), t().rule);
     for (i, (label, value, color)) in totals_rows(&totals).into_iter().enumerate() {
         let r = Rect::from_min_size(
             pos2(foot.min.x, foot.min.y + i as f32 * FOOT_ROW_H),
@@ -386,7 +387,7 @@ pub fn show(
             pos2(r.min.x + PAD, r.center().y),
             Align2::LEFT_CENTER,
             label,
-            FAINT,
+            t().faint,
         );
         painter.text(
             pos2(r.max.x - PAD, r.center().y),
@@ -396,7 +397,7 @@ pub fn show(
             color,
         );
         if i < 3 {
-            hline(&painter, r.max.y - 0.5, r.x_range(), RULE2);
+            hline(&painter, r.max.y - 0.5, r.x_range(), t().rule2);
         }
     }
     actions
@@ -413,10 +414,10 @@ fn head(
     let title = painter.layout_job(tracked(
         "WORKTREES",
         fonts::side_title(),
-        FG,
+        t().fg,
         FONT_SIDE_TITLE_TRACKING,
     ));
-    painter.galley(head.min + vec2(PAD, 14.0), title, FG);
+    painter.galley(head.min + vec2(PAD, 14.0), title, t().fg);
     let meta_y = head.max.y - 18.0;
     let counts = counts_line(totals.repos, totals.trees);
     let refresh_w = 22.0 + 4.0;
@@ -441,7 +442,7 @@ fn head(
         pos2(head.min.x + PAD, meta_y),
         Align2::LEFT_CENTER,
         &meta,
-        FAINT,
+        t().faint,
     );
     let button = Rect::from_center_size(pos2(head.max.x - PAD - 11.0, meta_y), vec2(22.0, 22.0));
     let resp = controls::in_rect(ui, button, true, |ui| {
@@ -450,7 +451,7 @@ fn head(
     if resp.on_hover_text("Refresh repos").clicked() {
         actions.push(SidebarAction::Refresh);
     }
-    hline(painter, head.max.y - 0.5, head.x_range(), HAIRLINE);
+    hline(painter, head.max.y - 0.5, head.x_range(), t().rule);
 }
 
 /// The list rows inside the scroll area.
@@ -482,9 +483,9 @@ fn list_rows(
                     Align2::LEFT_CENTER,
                     draw::ellipsize(err, 34),
                     mono(11.0),
-                    YELLOW,
+                    t().waiting,
                 );
-                hline(painter, r.max.y - 0.5, r.x_range(), RULE2);
+                hline(painter, r.max.y - 0.5, r.x_range(), t().rule2);
             }
             ListRow::Worktree(i, j) => {
                 let repo = &model.repos[i];
@@ -494,27 +495,27 @@ fn list_rows(
                 }
                 worktree_row(ui, painter, r, wt, Some(repo), actions);
                 if j + 1 == repo.worktrees.len() {
-                    hline(painter, r.max.y - 0.5, r.x_range(), HAIRLINE);
+                    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
                 }
             }
             ListRow::OtherHead => {
                 let galley = painter.layout_no_wrap(
                     "other".to_owned(),
                     fonts::strong(fonts::side().size),
-                    DIM,
+                    t().dim,
                 );
                 painter.galley(
                     pos2(r.min.x + PAD, r.center().y - galley.size().y / 2.0),
                     galley,
-                    DIM,
+                    t().dim,
                 );
-                hline(painter, r.max.y - 0.5, r.x_range(), HAIRLINE);
+                hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
             }
             ListRow::Other(j) => {
                 let wt = &model.other[j];
                 worktree_row(ui, painter, r, wt, None, actions);
                 if j + 1 == model.other.len() {
-                    hline(painter, r.max.y - 0.5, r.x_range(), HAIRLINE);
+                    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
                 }
             }
             ListRow::AddRepo => add_repo_row(ui, painter, r, actions),
@@ -532,9 +533,9 @@ fn add_repo_row(ui: &mut egui::Ui, painter: &Painter, r: Rect, actions: &mut Vec
         Align2::RIGHT_CENTER,
         "⌘O",
         mono(11.0),
-        FAINT,
+        t().faint,
     );
-    hline(painter, r.max.y - 0.5, r.x_range(), HAIRLINE);
+    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
     if clicked {
         actions.push(SidebarAction::AddRepo);
     }
@@ -553,19 +554,19 @@ fn repo_row(
         egui::Id::unique(("22nd-sidebar-repo", &repo.root)),
         Sense::click(),
     );
-    hline(painter, row.min.y + 0.5, row.x_range(), HAIRLINE);
+    hline(painter, row.min.y + 0.5, row.x_range(), t().rule);
     // Folder icon: open repos show the git folder, collapsed ones a chevron.
     let icon = match (repo.collapsed, repo.can_branch) {
         (true, _) => Icon::ChevronRight,
         (false, true) => Icon::FolderGit2,
         (false, false) => Icon::Folder,
     };
-    let icon_g = painter.layout_no_wrap(icon.to_string(), fonts::icon(13.0), FAINT);
+    let icon_g = painter.layout_no_wrap(icon.to_string(), fonts::icon(13.0), t().faint);
     let icon_x = row.min.x + PAD;
     painter.galley(
         pos2(icon_x, row.center().y - icon_g.size().y / 2.0),
         icon_g,
-        FAINT,
+        t().faint,
     );
     let name_x = icon_x + 13.0 + 7.0;
     let mut right = row.max.x - PAD;
@@ -587,7 +588,7 @@ fn repo_row(
             Align2::RIGHT_CENTER,
             lang,
             mono(11.0),
-            FAINT,
+            t().faint,
         );
         right = r.min.x - 8.0;
     }
@@ -597,13 +598,13 @@ fn repo_row(
         fonts::strong(fonts::side().size),
         right - name_x,
     );
-    let galley = painter.layout_no_wrap(name, fonts::strong(fonts::side().size), FG);
+    let galley = painter.layout_no_wrap(name, fonts::strong(fonts::side().size), t().fg);
     painter.galley(
         pos2(name_x, row.center().y - galley.size().y / 2.0),
         galley,
-        FG,
+        t().fg,
     );
-    hline(painter, row.max.y - 0.5, row.x_range(), HAIRLINE);
+    hline(painter, row.max.y - 0.5, row.x_range(), t().rule);
     if resp.clicked() && !plus_clicked {
         actions.push(SidebarAction::ToggleCollapse(repo.root.clone()));
     }
@@ -655,16 +656,16 @@ fn worktree_row(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &wt.label));
     let hovered = resp.contains_pointer();
     if wt.selected {
-        painter.rect_filled(row, 0.0, SEL);
+        painter.rect_filled(row, 0.0, t().selection);
         painter.rect_filled(
             Rect::from_min_size(row.min, vec2(LAYOUT_SIDE_SELECT_BAR, row.height())),
             0.0,
-            FG,
+            t().fg,
         );
     } else if hovered {
-        painter.rect_filled(row, 0.0, ROW_HOVER);
+        painter.rect_filled(row, 0.0, t().surface);
     }
-    let text_color = if wt.selected { FG } else { DIM };
+    let text_color = if wt.selected { t().fg } else { t().dim };
     let font = fonts::side();
     let label = fit(
         painter,
@@ -681,7 +682,7 @@ fn worktree_row(
 
     if wt.unread {
         let c = pos2(row.min.x + INDENT * 0.5, row.center().y);
-        painter.rect_filled(Rect::from_center_size(c, vec2(5.0, 5.0)), 0.0, YELLOW);
+        painter.rect_filled(Rect::from_center_size(c, vec2(5.0, 5.0)), 0.0, t().waiting);
     }
 
     let agent_right = row.max.x - PAD;
@@ -753,7 +754,7 @@ fn worktree_row(
             )
         });
     }
-    hline(painter, row.max.y - 0.5, row.x_range(), RULE2);
+    hline(painter, row.max.y - 0.5, row.x_range(), t().rule2);
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if let (true, Some(repo)) = (delete_clicked, repo) {
         actions.push(SidebarAction::DeleteWorktree {
@@ -951,19 +952,19 @@ mod tests {
 
     #[test]
     fn totals_zero_pad() {
-        let t = Totals {
+        let totals = Totals {
             running: 3,
             waiting: 3,
             idle: 6,
             dirty: 28,
             ..Totals::default()
         };
-        let rows = totals_rows(&t);
+        let rows = totals_rows(&totals);
         let values: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         assert_eq!(values, ["03", "03", "06", "28"]);
         assert_eq!(rows[0].0, "AGENTS RUNNING");
-        assert_eq!(rows[0].2, GREEN);
-        assert_eq!(rows[1].2, YELLOW);
+        assert_eq!(rows[0].2, t().running);
+        assert_eq!(rows[1].2, t().waiting);
         let big = Totals {
             dirty: 120,
             ..Totals::default()
@@ -1133,9 +1134,9 @@ mod tests {
             .collect();
         let row = fills
             .iter()
-            .find(|(rect, c)| *c == SEL && rect.width() >= 298.0)
+            .find(|(rect, c)| *c == t().selection && rect.width() >= 298.0)
             .expect("selected fill spans the row");
-        assert!(fills.iter().any(|(rect, c)| *c == FG
+        assert!(fills.iter().any(|(rect, c)| *c == t().fg
             && rect.width() == LAYOUT_SIDE_SELECT_BAR
             && rect.min == row.0.min));
     }

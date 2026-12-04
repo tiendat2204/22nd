@@ -20,7 +20,7 @@ use twenty2nd_proto::paths::Paths;
 use crate::daemon_link::DaemonLink;
 use crate::workspace_view::{identity_scope, EpochFn, ScopeFn};
 
-/// Shown (in `YELLOW`) while terminals run in the app process (the owner chose to run
+/// Shown (in the waiting colour) while terminals run in the app process (the owner chose to run
 /// without the daemon, or `--in-process`).
 pub const IN_PROCESS_BANNER: &str =
     "running without the daemon: terminals close when the app quits";

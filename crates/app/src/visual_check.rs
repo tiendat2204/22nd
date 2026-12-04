@@ -4,7 +4,6 @@
 use super::*;
 use eframe::egui::{Color32, Shape};
 use twenty2nd_ui::paint::hair_width;
-use twenty2nd_ui::tokens::{COLOR_HATCH, COLOR_RULE, COLOR_RULE_SOFT};
 
 /// Run a few frames of `h` at `size` and `ppp`; return the last output.
 pub(super) fn shot(h: &mut Harness, size: egui::Vec2, ppp: f32) -> egui::FullOutput {
@@ -52,7 +51,7 @@ fn assert_hairlines(out: &egui::FullOutput, ppp: f32) {
     let want = hair_width(ppp);
     for s in flat(out) {
         if let Shape::LineSegment { stroke, .. } = s {
-            if [COLOR_RULE, COLOR_RULE_SOFT, COLOR_HATCH].contains(&stroke.color) {
+            if [t().rule, t().rule2, t().hatch].contains(&stroke.color) {
                 assert!(
                     (stroke.width - want).abs() < 1e-3,
                     "hairline {} at ppp {ppp}, want {want}",

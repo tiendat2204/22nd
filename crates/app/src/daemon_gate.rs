@@ -19,7 +19,7 @@ use twenty2nd_client::Workspace;
 #[cfg(unix)]
 use twenty2nd_proto::paths::Paths;
 
-use crate::theme::{BG, DIM, FG, SURFACE};
+use crate::theme::t;
 #[cfg(unix)]
 use crate::wiring::{self, DaemonFailure, FailureKind, Wiring};
 
@@ -169,18 +169,18 @@ impl DaemonGate {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, BG);
+        ui.painter().rect_filled(full, 0.0, t().bg);
         let (headline, body) = self.copy();
         let mut action = None;
         egui::Frame::NONE
             .fill(BAND_BG)
-            .stroke(egui::Stroke::new(1.0, SURFACE))
+            .stroke(egui::Stroke::new(1.0, t().surface))
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(full.width() - 32.0);
                 ui.label(RichText::new(headline).color(BAND_ACCENT).strong());
-                ui.label(RichText::new(body).color(FG));
-                ui.label(RichText::new(&self.failure.message).color(DIM).small());
+                ui.label(RichText::new(body).color(t().fg));
+                ui.label(RichText::new(&self.failure.message).color(t().dim).small());
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let busy = self.busy();
@@ -257,14 +257,14 @@ impl QuitGuard {
         egui::Modal::new(egui::Id::unique("22nd-quit-in-process"))
             .frame(
                 egui::Frame::NONE
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0, SURFACE))
+                    .fill(t().bg)
+                    .stroke(egui::Stroke::new(1.0, t().surface))
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.label(RichText::new("Quit 22nd?").color(FG).strong());
-                ui.label(RichText::new(quit_message(n)).color(DIM));
+                ui.label(RichText::new("Quit 22nd?").color(t().fg).strong());
+                ui.label(RichText::new(quit_message(n)).color(t().dim));
                 ui.horizontal(|ui| {
                     if ui.button("Quit").clicked() {
                         choice = Some(true);

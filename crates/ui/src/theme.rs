@@ -1,4 +1,7 @@
-//! Runtime colour themes: 22nd Dark and 22nd Light.
+//! Runtime colour themes: 22nd Dark and 22nd Light, and the current one ([`t`]) chosen from a
+//! [`Scheme`] once per frame by [`apply`].
+
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use egui::Color32;
 
@@ -26,6 +29,19 @@ pub struct Theme {
     pub error: Color32,
     pub claude: Color32,
     pub codex_ink: Color32,
+    /// Hatch diagonals, and the base under hatched (unknown, disabled) plates and badges.
+    pub hatch: Color32,
+    pub hatch_base: Color32,
+    /// Plate fills on hover and press, per filled variant (label colour: the higher-contrast of
+    /// `bg` and `fg`).
+    pub primary_hover: Color32,
+    pub primary_pressed: Color32,
+    pub secondary_hover: Color32,
+    pub secondary_pressed: Color32,
+    pub running_hover: Color32,
+    pub running_pressed: Color32,
+    pub waiting_hover: Color32,
+    pub waiting_pressed: Color32,
     pub term_fg: Color32,
     pub term_bg: Color32,
     pub ansi: [Color32; 16],
@@ -69,6 +85,16 @@ static DARK: Theme = Theme {
     error: rgb(0xf87171),
     claude: rgb(0xd97757),
     codex_ink: Color32::WHITE,
+    hatch: rgb(0x1f1f22),
+    hatch_base: rgb(0x0f0f11),
+    primary_hover: rgb(0xd4d4d8),
+    primary_pressed: rgb(0xa1a1aa),
+    secondary_hover: rgb(0x3f3f46),
+    secondary_pressed: rgb(0x18181b),
+    running_hover: rgb(0x86efac),
+    running_pressed: rgb(0x16a34a),
+    waiting_hover: rgb(0xfde047),
+    waiting_pressed: rgb(0xca8a04),
     term_fg: rgb(0xfafafa),
     term_bg: rgb(0x09090b),
     ansi: [
@@ -114,6 +140,16 @@ static LIGHT: Theme = Theme {
     error: rgb(0xdc2626),
     claude: rgb(0xc2410c),
     codex_ink: rgb(0x111111),
+    hatch: rgb(0xd9d9df),
+    hatch_base: rgb(0xf1f1f4),
+    primary_hover: rgb(0x3f3f46),
+    primary_pressed: rgb(0x52525b),
+    secondary_hover: rgb(0xd4d4d8),
+    secondary_pressed: rgb(0xc4c4cc),
+    running_hover: rgb(0x22c55e),
+    running_pressed: rgb(0x4ade80),
+    waiting_hover: rgb(0x92400e),
+    waiting_pressed: rgb(0x78350f),
     term_fg: rgb(0x18181b),
     term_bg: rgb(0xffffff),
     ansi: [
@@ -147,6 +183,71 @@ pub fn light() -> &'static Theme {
     &LIGHT
 }
 
+/// Which theme the app wants: follow the OS (`Auto`), or always light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scheme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// The current theme; null means [`dark`] (before any [`apply`]). Only ever holds a
+/// `&'static Theme`, so reading it on the paint path is one atomic load, no lock.
+static CURRENT: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The current theme: [`dark`] until [`apply`] (or [`set_for_test`]) picks another.
+pub fn t() -> &'static Theme {
+    let ptr = CURRENT.load(Ordering::Relaxed);
+    if ptr.is_null() {
+        dark()
+    } else {
+        // SAFETY: `set` only stores pointers made from `&'static Theme`, never freed or mutated.
+        unsafe { &*ptr }
+    }
+}
+
+fn set(theme: &'static Theme) {
+    CURRENT.store(std::ptr::from_ref(theme).cast_mut(), Ordering::Relaxed);
+}
+
+/// The theme `scheme` stands for in `ctx`: `Auto` follows the OS theme, or `ctx`'s fallback
+/// theme (dark unless changed) while the OS theme is unknown. Pure: changes nothing.
+pub fn resolve(ctx: &egui::Context, scheme: Scheme) -> &'static Theme {
+    let dark_wanted = match scheme {
+        Scheme::Dark => true,
+        Scheme::Light => false,
+        Scheme::Auto => {
+            let os = ctx.system_theme();
+            os.unwrap_or_else(|| ctx.options(|o| o.fallback_theme)) == egui::Theme::Dark
+        }
+    };
+    if dark_wanted {
+        dark()
+    } else {
+        light()
+    }
+}
+
+/// Make `resolve(ctx, scheme)` the current theme and give `ctx` its style. Call once per frame;
+/// it only touches `ctx`'s style when the theme there differs.
+pub fn apply(ctx: &egui::Context, scheme: Scheme) {
+    let theme = resolve(ctx, scheme);
+    set(theme);
+    let id = egui::Id::unique("twenty2nd_ui::theme::applied");
+    let applied = ctx.data(|d| d.get_temp::<&'static str>(id));
+    if applied != Some(theme.name) {
+        crate::style::apply(ctx, theme);
+        ctx.data_mut(|d| d.insert_temp(id, theme.name));
+    }
+}
+
+/// Make `theme` current, for tests that need a known theme.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_for_test(theme: &'static Theme) {
+    set(theme);
+}
+
 fn linear(c: u8) -> f32 {
     let s = c as f32 / 255.0;
     if s <= 0.04045 {
@@ -158,6 +259,17 @@ fn linear(c: u8) -> f32 {
 
 fn luminance(c: Color32) -> f32 {
     0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
+impl Theme {
+    /// Text on a solid `fill`: whichever of `bg` and `fg` reads better on it.
+    pub fn ink_on(&self, fill: Color32) -> Color32 {
+        if contrast(self.bg, fill) >= contrast(self.fg, fill) {
+            self.bg
+        } else {
+            self.fg
+        }
+    }
 }
 
 /// WCAG 2.x contrast ratio between two colours (1.0 to 21.0, order-independent).
