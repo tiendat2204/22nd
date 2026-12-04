@@ -1,14 +1,16 @@
 //! File permission helpers (owner: task O2).
 //!
-//! Unix: real mode bits. Windows: documented stand-ins (plain create / no-op); the per-user
-//! data root under %APPDATA% is already private, and DACLs come in W2.
+//! Unix: real mode bits. Windows: documented stand-ins (plain create / no-op). On Windows these
+//! functions apply NO protection at all; privacy relies on the per-user %APPDATA% ACL being
+//! inherited by everything under it. Real DACLs come in W2.
 
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
-/// Create `dir` (and parents); Unix sets 0700 on the leaf only. Windows: plain `create_dir_all`
-/// (the data root is under %APPDATA%, already per-user; DACLs come in W2).
+/// Create `dir` (and parents). Unix: every newly created component gets 0700; pre-existing
+/// components keep their mode. Windows: plain `create_dir_all`, no protection applied (relies on
+/// the per-user %APPDATA% ACL; DACLs come in W2).
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -24,7 +26,8 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Create one private dir (Unix mode 0700; Windows default). Errors as `DirBuilder::create`.
+/// Create one private dir (Unix mode 0700; Windows default, no protection applied beyond the
+/// inherited per-user %APPDATA% ACL). Errors as `DirBuilder::create`.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -37,7 +40,10 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// `OpenOptions` with Unix mode `mode` applied (0600 for secrets); Windows: unchanged options.
+/// `OpenOptions` with Unix mode `mode` (0600 for secrets). The mode applies only when the file is
+/// created; an existing file is untouched (use [`set_mode`] to tighten it). Use `create_new` for
+/// secrets so an existing file or symlink is never opened. Windows: unchanged options, no
+/// protection applied.
 pub fn private_open_options(mode: u32) -> OpenOptions {
     #[cfg(unix)]
     {
@@ -53,7 +59,8 @@ pub fn private_open_options(mode: u32) -> OpenOptions {
     }
 }
 
-/// Set Unix permission bits; Windows: no-op returning Ok (documented stand-in).
+/// Set Unix permission bits; follows symlinks (chmod semantics). Windows: no-op returning Ok,
+/// which does NOT mean the mode was enforced.
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -67,7 +74,7 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
-/// Unix permission bits, `None` on Windows.
+/// Unix `st_mode` (includes file-type bits; mask with `0o777` for permissions), `None` on Windows.
 pub fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -129,14 +136,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn private_dir_all_sets_leaf_only() {
+    fn private_dir_all_sets_new_components_only() {
         use std::os::unix::fs::PermissionsExt;
         let t = tmp();
         let parent = t.path().join("a");
         std::fs::create_dir(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let leaf = parent.join("b");
+        let leaf = parent.join("mid").join("b");
         create_private_dir_all(&leaf).unwrap();
+        assert_eq!(
+            mode_of(&std::fs::metadata(parent.join("mid")).unwrap()).unwrap() & 0o777,
+            0o700
+        );
         assert_eq!(
             mode_of(&std::fs::metadata(&parent).unwrap()).unwrap() & 0o777,
             0o755
