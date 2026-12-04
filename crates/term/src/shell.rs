@@ -1,0 +1,320 @@
+//! Windows shell choice and the PowerShell integration launch line. Pure: file existence goes
+//! through [`FileProbe`], nothing here spawns anything.
+
+use crate::session::{CommandSpec, FOREIGN_TERMINAL_VARS};
+use twenty2nd_os::which::{env_get, which_windows, FileProbe};
+use twenty2nd_os::winpath;
+
+/// The shell a Windows terminal starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsShell {
+    /// Absolute `pwsh.exe` from PATH (Store alias stubs skipped).
+    Pwsh(String),
+    /// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+    WindowsPowerShell(String),
+    /// `%ComSpec%`, else `%SystemRoot%\System32\cmd.exe`.
+    Cmd(String),
+}
+
+/// Orca's cap on the encoded script; CreateProcess allows 32 767 characters.
+pub const MAX_ENCODED_LEN: usize = 24_000;
+
+/// Order: pwsh on PATH, then System32 `powershell.exe` if it exists, then `%ComSpec%`. `env` is
+/// the environment block (case-insensitive keys).
+pub fn choose_windows_shell(env: &[(String, String)], probe: &dyn FileProbe) -> WindowsShell {
+    let pathext = env_get(env, "PATHEXT");
+    if let Some(p) = which_windows(
+        "pwsh",
+        env_get(env, "PATH").unwrap_or(""),
+        pathext,
+        Some(&[".exe"]),
+        probe,
+    ) {
+        return WindowsShell::Pwsh(p);
+    }
+    let root = env_get(env, "SystemRoot");
+    let ps = winpath::system32_exe(root, "WindowsPowerShell\\v1.0\\powershell.exe");
+    if probe.file_len(&ps).is_some() {
+        return WindowsShell::WindowsPowerShell(ps);
+    }
+    let cmd = env_get(env, "ComSpec")
+        .map(str::trim)
+        .filter(|c| winpath::is_rooted(c))
+        .map(str::to_string)
+        .unwrap_or_else(|| winpath::system32_exe(root, "cmd.exe"));
+    WindowsShell::Cmd(cmd)
+}
+
+/// The integration script (UTF-8 source of truth, `assets/pwsh-integration.ps1`).
+pub fn pwsh_integration_script() -> &'static str {
+    include_str!("../assets/pwsh-integration.ps1")
+}
+
+/// Base64 of the UTF-16LE bytes, what `-EncodedCommand` expects.
+pub fn encode_command(script: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// argv after the program: PowerShell gets `-NoLogo -NoExit -EncodedCommand <b64>` (the profile
+/// still loads); cmd gets nothing.
+pub fn windows_shell_args(shell: &WindowsShell) -> Vec<String> {
+    match shell {
+        WindowsShell::Pwsh(_) | WindowsShell::WindowsPowerShell(_) => vec![
+            "-NoLogo".into(),
+            "-NoExit".into(),
+            "-EncodedCommand".into(),
+            encode_command(pwsh_integration_script()),
+        ],
+        WindowsShell::Cmd(_) => Vec::new(),
+    }
+}
+
+fn spec_with(shell: &WindowsShell, python_utf8_set: bool) -> CommandSpec {
+    let (WindowsShell::Pwsh(program)
+    | WindowsShell::WindowsPowerShell(program)
+    | WindowsShell::Cmd(program)) = shell;
+    let mut env = vec![
+        ("TERM_PROGRAM".to_string(), "22nd".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+    ];
+    if !python_utf8_set {
+        env.push(("PYTHONUTF8".to_string(), "1".to_string()));
+    }
+    CommandSpec {
+        program: program.clone(),
+        args: windows_shell_args(shell),
+        cwd: None,
+        env,
+        env_remove: FOREIGN_TERMINAL_VARS
+            .iter()
+            .map(|v| (*v).to_owned())
+            .collect(),
+    }
+}
+
+/// Full spec: program, args, `TERM_PROGRAM=22nd`, `COLORTERM=truecolor`, `PYTHONUTF8=1` (when
+/// unset in this process). `cwd` stays `None`; callers set it.
+pub fn windows_shell_spec(shell: &WindowsShell) -> CommandSpec {
+    spec_with(shell, std::env::var_os("PYTHONUTF8").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MapProbe(HashMap<String, u64>);
+
+    impl MapProbe {
+        fn new(items: &[(&str, u64)]) -> Self {
+            Self(
+                items
+                    .iter()
+                    .map(|(p, l)| (p.to_ascii_lowercase(), *l))
+                    .collect(),
+            )
+        }
+    }
+
+    impl FileProbe for MapProbe {
+        fn file_len(&self, path: &str) -> Option<u64> {
+            self.0.get(&path.to_ascii_lowercase()).copied()
+        }
+    }
+
+    fn env(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    const PS5: &str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+    #[test]
+    fn prefers_pwsh_on_path() {
+        let e = env(&[("Path", "C:\\Tools;C:\\Program Files\\PowerShell\\7")]);
+        let p = MapProbe::new(&[("C:\\Program Files\\PowerShell\\7\\pwsh.exe", 9), (PS5, 9)]);
+        let WindowsShell::Pwsh(got) = choose_windows_shell(&e, &p) else {
+            panic!("expected pwsh");
+        };
+        // The extension keeps PATHEXT's spelling; Windows paths compare case-insensitively.
+        assert!(winpath::eq_ignore_case(
+            &got,
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+        ));
+    }
+
+    #[test]
+    fn skips_store_alias_pwsh() {
+        let e = env(&[(
+            "PATH",
+            "C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps",
+        )]);
+        let p = MapProbe::new(&[
+            (
+                "C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe",
+                0,
+            ),
+            (PS5, 9),
+        ]);
+        assert_eq!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::WindowsPowerShell(PS5.into())
+        );
+    }
+
+    #[test]
+    fn falls_back_to_system32_powershell() {
+        let e = env(&[("PATH", "C:\\Tools"), ("SystemRoot", "D:\\Win")]);
+        let ps = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        let p = MapProbe::new(&[(ps, 9)]);
+        assert_eq!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::WindowsPowerShell(ps.into())
+        );
+    }
+
+    #[test]
+    fn falls_back_to_comspec_then_cmd_exe() {
+        let p = MapProbe::new(&[]);
+        let e = env(&[("PATH", "C:\\Tools"), ("COMSPEC", "D:\\Win\\cmd.exe")]);
+        assert_eq!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::Cmd("D:\\Win\\cmd.exe".into())
+        );
+        let e = env(&[("PATH", "C:\\Tools"), ("SystemRoot", "D:\\Win")]);
+        assert_eq!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::Cmd("D:\\Win\\System32\\cmd.exe".into())
+        );
+        assert_eq!(
+            choose_windows_shell(&[], &p),
+            WindowsShell::Cmd("C:\\Windows\\System32\\cmd.exe".into())
+        );
+    }
+
+    #[test]
+    fn system32_path_is_absolute_not_path_lookup() {
+        let e = env(&[("PATH", "C:\\Evil")]);
+        let p = MapProbe::new(&[("C:\\Evil\\powershell.exe", 9), (PS5, 9)]);
+        assert_eq!(
+            choose_windows_shell(&e, &p),
+            WindowsShell::WindowsPowerShell(PS5.into())
+        );
+    }
+
+    #[test]
+    fn encode_known_vector() {
+        assert_eq!(encode_command("dir"), "ZABpAHIA");
+        assert_eq!(encode_command(""), "");
+        assert_eq!(encode_command("a"), "YQA=");
+    }
+
+    fn b64_decode(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let mut out = Vec::new();
+        for ch in s.as_bytes().chunks(4) {
+            let n = ch
+                .iter()
+                .take_while(|c| **c != b'=')
+                .enumerate()
+                .fold(0u32, |a, (i, c)| a | (u32::from(val(*c)) << (18 - 6 * i)));
+            let bytes = ch.iter().take_while(|c| **c != b'=').count() - 1;
+            for i in 0..bytes {
+                out.push((n >> (16 - 8 * i)) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn encode_non_ascii() {
+        for s in ["Việt", "日本語 😀", "x"] {
+            let u: Vec<u16> = b64_decode(&encode_command(s))
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&u).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn script_fits_cap() {
+        assert!(encode_command(pwsh_integration_script()).len() < MAX_ENCODED_LEN);
+    }
+
+    #[test]
+    fn script_has_no_profile_writes() {
+        let s = pwsh_integration_script();
+        for bad in [
+            "Out-File",
+            "Set-Content",
+            "Add-Content",
+            ">",
+            "-NoProfile",
+            "Set-PSReadLineKeyHandler",
+            "$PROFILE",
+        ] {
+            assert!(!s.contains(bad), "script contains {bad}");
+        }
+    }
+
+    #[test]
+    fn script_emits_osc_set() {
+        let s = pwsh_integration_script();
+        for want in ["133;A", "133;B", "133;D", "]7;file://", "$function:prompt"] {
+            assert!(s.contains(want), "script lacks {want}");
+        }
+        assert!(!s.contains("`e"));
+    }
+
+    #[test]
+    fn args_for_powershell_and_cmd() {
+        let a = windows_shell_args(&WindowsShell::Pwsh("p".into()));
+        assert_eq!(&a[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+        assert_eq!(a[3], encode_command(pwsh_integration_script()));
+        assert_eq!(a.len(), 4);
+        assert_eq!(
+            windows_shell_args(&WindowsShell::WindowsPowerShell("p".into())),
+            a
+        );
+        assert!(windows_shell_args(&WindowsShell::Cmd("c".into())).is_empty());
+    }
+
+    #[test]
+    fn spec_env() {
+        let sh = WindowsShell::Cmd("C:\\Windows\\System32\\cmd.exe".into());
+        let s = spec_with(&sh, false);
+        assert_eq!(s.program, "C:\\Windows\\System32\\cmd.exe");
+        assert!(s.cwd.is_none());
+        assert!(s.env.contains(&("TERM_PROGRAM".into(), "22nd".into())));
+        assert!(s.env.contains(&("COLORTERM".into(), "truecolor".into())));
+        assert!(s.env.contains(&("PYTHONUTF8".into(), "1".into())));
+        assert!(s.env_remove.iter().any(|v| v == "ITERM_SESSION_ID"));
+        let s = spec_with(&sh, true);
+        assert!(!s.env.iter().any(|(k, _)| k == "PYTHONUTF8"));
+    }
+}

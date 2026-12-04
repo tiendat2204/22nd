@@ -5,6 +5,7 @@ pub mod kill;
 mod screen;
 mod search;
 mod session;
+pub mod shell;
 pub mod state;
 
 pub use input::{encode_key, encode_paste, encode_text, Key, Mods};
