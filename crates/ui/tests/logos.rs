@@ -35,3 +35,11 @@ fn texture_is_cached_per_size() {
     assert_eq!(a.id(), b.id());
     assert_eq!(a.resolution(), [32, 32]);
 }
+
+#[test]
+fn texture_ids_follow_the_theme_only_for_openai() {
+    let ctx = egui::Context::default();
+    let id = |logo, dark| texture(&ctx, logo, 16, dark).id();
+    assert_ne!(id(Logo::OpenAi, true), id(Logo::OpenAi, false));
+    assert_eq!(id(Logo::Claude, true), id(Logo::Claude, false));
+}
