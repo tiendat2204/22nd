@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,30 +15,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use twenty2nd_notify::{
-    Context, Event, KeepAwake, Notification, Notifier, NotifyConfig, Policy, PowerBackend,
+    default_notifier, default_power, Context, Event, KeepAwake, Notification, Notifier,
+    NotifyConfig, NullNotifier, NullPower, Policy, PowerBackend,
 };
 use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 
 use super::{dir_name, is_provisional, tag_of, WorkspaceView};
 use crate::status_line::{NotifyChip, StatusAction};
-
-/// Never posts and never holds anything: the default until `main` installs the real glue.
-struct NullNotifier;
-
-impl Notifier for NullNotifier {
-    fn notify(&self, _: &Notification) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct NullPower;
-
-impl PowerBackend for NullPower {
-    fn acquire(&mut self) -> bool {
-        true
-    }
-    fn release(&mut self) {}
-}
 
 /// `KeepAwake` over a boxed backend (the trait is foreign, so `Box<dyn _>` cannot impl it).
 struct DynPower(Box<dyn PowerBackend + Send>);
@@ -274,13 +258,14 @@ pub struct NotifyGlue {
 }
 
 impl NotifyGlue {
-    /// The real thing: osascript delivery and an IOKit assertion, config from `root`.
+    /// The real thing for this platform (osascript and IOKit on macOS, stand-ins on Windows
+    /// until W4), config from `root`.
     pub fn start(root: &Path) -> Self {
         Self::new(
             NotifyConfig::load(root),
             Some(root.to_owned()),
-            Box::new(twenty2nd_notify::OsascriptNotifier),
-            Box::new(twenty2nd_notify::keepawake::IoKitBackend::default()),
+            default_notifier(),
+            default_power(),
         )
     }
 

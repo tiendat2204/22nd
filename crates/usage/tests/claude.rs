@@ -1,5 +1,6 @@
 //! Claude fetch through a fake `security` and a fake `curl`: correct wiring, token only on
 //! curl's stdin, never in argv, errors, Debug output or files.
+#![cfg(unix)]
 
 mod common;
 

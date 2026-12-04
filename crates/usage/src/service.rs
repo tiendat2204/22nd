@@ -25,10 +25,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use twenty2nd_accounts::{Layout, Tool};
 
-use crate::claude::{claude_config_dir, ClaudeFetcher};
+#[cfg(unix)]
+use crate::claude::claude_config_dir;
+use crate::claude::ClaudeFetcher;
 use crate::codex::CodexFetcher;
 use crate::control::FetchControl;
-use crate::model::{AccountRef, UsageReport, UsageStatus, UsageTarget};
+#[cfg(unix)]
+use crate::model::AccountRef;
+use crate::model::{UsageReport, UsageStatus, UsageTarget};
 
 /// Fetches one report; called on the service thread only. Must not panic on bad data.
 /// Must stop (returning a `Disabled` report) once `ctl.should_stop()`.
@@ -56,7 +60,22 @@ impl LiveFetcher {
     }
 }
 
+/// Fixed short reason shown while quota is not available on Windows (never subprocess output).
+pub const WINDOWS_PENDING: &str = "not on Windows yet";
+
+/// What every fetch returns on Windows until W3 (Claude credentials) and the Codex port land:
+/// no network, no subprocess, no credential read. The status bar shows `—`.
+pub fn windows_fetch(target: &UsageTarget) -> UsageReport {
+    UsageReport::unknown(target, WINDOWS_PENDING)
+}
+
 impl Fetcher for LiveFetcher {
+    #[cfg(not(unix))]
+    fn fetch(&self, target: &UsageTarget, _ctl: &FetchControl) -> UsageReport {
+        windows_fetch(target)
+    }
+
+    #[cfg(unix)]
     fn fetch(&self, target: &UsageTarget, ctl: &FetchControl) -> UsageReport {
         match target.tool {
             Tool::Claude => {

@@ -7,9 +7,10 @@ use std::path::Path;
 
 use twenty2nd_usage::claude::{claude_config_dir, keychain_service, parse_claude_usage};
 use twenty2nd_usage::codex::parse_codex_rate_limits;
+use twenty2nd_usage::service::windows_fetch;
 use twenty2nd_usage::time::parse_timestamp;
-use twenty2nd_usage::AccountId;
 use twenty2nd_usage::Window;
+use twenty2nd_usage::{AccountId, AccountRef, Tool, UsageStatus, UsageTarget, WINDOWS_PENDING};
 
 fn at(secs: u64) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(secs))
@@ -245,4 +246,19 @@ fn codex_rate_limits_malformed_is_err() {
     ] {
         assert!(parse_codex_rate_limits(&v).is_err(), "{v}");
     }
+}
+
+#[test]
+fn windows_fetch_is_unknown_pending() {
+    for tool in [Tool::Claude, Tool::Codex] {
+        let target = UsageTarget {
+            tool,
+            account: AccountRef::System,
+        };
+        let r = windows_fetch(&target);
+        assert_eq!(r.status, UsageStatus::Unknown(WINDOWS_PENDING.to_owned()));
+        assert!(r.windows.is_empty());
+        assert_eq!(r.target(), target);
+    }
+    assert_eq!(WINDOWS_PENDING, "not on Windows yet");
 }

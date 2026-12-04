@@ -8,16 +8,23 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::Value;
 use twenty2nd_accounts::{AccountId, Tool};
 
+#[cfg(unix)]
 use crate::control::FetchControl;
-use crate::model::{pct, AccountRef, UsageReport, UsageTarget, Window, LABEL_5H, LABEL_WEEK};
+use crate::model::{pct, Window, LABEL_5H, LABEL_WEEK};
+#[cfg(unix)]
+use crate::model::{AccountRef, UsageReport, UsageTarget};
+#[cfg(unix)]
 use crate::proc::{run, RunError};
+#[cfg(unix)]
 use crate::secret::SecretBuf;
 use crate::sha256::{hex, sha256};
 use crate::time::parse_timestamp;
@@ -27,9 +34,13 @@ pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Claude Code's Keychain service name for the default config dir.
 pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
+#[cfg(unix)]
 const SAFE_PATH: &str = "/usr/bin:/bin";
+#[cfg(unix)]
 const MAX_KEYCHAIN_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
+#[cfg(unix)]
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// The `CLAUDE_CONFIG_DIR` string the 22nd `claude` shim exports for account `id`, built the
@@ -109,6 +120,7 @@ fn window(v: &Value, label: &str) -> Option<Window> {
     })
 }
 
+#[cfg(unix)]
 /// Copies the `claudeAiOauth.accessToken` string out of Claude Code's Keychain JSON without
 /// building any `String`/`Value` from it. Tokens with escapes or odd bytes are refused.
 pub(crate) fn extract_access_token(item: &[u8]) -> Option<SecretBuf> {
@@ -154,6 +166,7 @@ pub(crate) fn extract_access_token(item: &[u8]) -> Option<SecretBuf> {
     Some(out)
 }
 
+#[cfg(unix)]
 /// Position of `key` (quoted) as a direct member key of the object opening at `open`.
 /// Walks strings (with escapes) and nesting without copying anything.
 fn member_key(b: &[u8], open: usize, key: &[u8]) -> Option<usize> {
@@ -199,6 +212,7 @@ fn member_key(b: &[u8], open: usize, key: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(unix)]
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while b.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
@@ -265,12 +279,16 @@ impl Default for ClaudeFetcher {
     }
 }
 
+#[cfg(unix)]
 /// `security` exits with the low byte of the `OSStatus`: `errSecItemNotFound` (-25300) is 44.
+#[cfg(unix)]
 const EXIT_NOT_FOUND: i32 = 44;
 /// `errSecUserCanceled` (-128), `errSecAuthFailed` (-25293, "Deny"), and
 /// `errSecInteractionNotAllowed` (-25308, no UI allowed): the item exists, access was refused.
+#[cfg(unix)]
 const EXIT_DENIED: [i32; 3] = [128, 51, 36];
 
+#[cfg(unix)]
 impl ClaudeFetcher {
     /// `config_dir` is the account's `CLAUDE_CONFIG_DIR` exactly as the shim exports it
     /// ([`claude_config_dir`]), or `None` for the owner's default login. `ctl` is checked
@@ -407,18 +425,21 @@ impl ClaudeFetcher {
     }
 }
 
+#[cfg(unix)]
 enum Fail {
     /// Cancelled or switched off mid-fetch.
     Stopped,
     Reason(&'static str),
 }
 
+#[cfg(unix)]
 impl From<&'static str> for Fail {
     fn from(r: &'static str) -> Fail {
         Fail::Reason(r)
     }
 }
 
+#[cfg(unix)]
 fn http_reason(code: u16) -> &'static str {
     match code {
         400..=499 => "http 4xx",
@@ -430,6 +451,7 @@ fn http_reason(code: u16) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn build_headers(token: &[u8]) -> Option<SecretBuf> {
     const PRE: &[u8] = b"Authorization: Bearer ";
     const REST: &[u8] = b"\nanthropic-beta: oauth-2025-04-20\nUser-Agent: claude-code/2.1.0\nAccept: application/json\n";
@@ -440,7 +462,7 @@ fn build_headers(token: &[u8]) -> Option<SecretBuf> {
     Some(h)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -480,6 +502,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn headers_layout() {
         let h = build_headers(b"T0K").unwrap();
