@@ -360,6 +360,9 @@ enum DialogOutcome {
 pub mod notify_glue;
 
 pub struct WorkspaceView {
+    /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
+    /// Mac so their Cmd chords mean the same on any host).
+    platform: Platform,
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
     jobs: Jobs,
@@ -471,6 +474,7 @@ impl WorkspaceView {
             .unwrap_or_else(|| "zsh".to_owned());
         let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
+            platform: Platform::CURRENT,
             backend,
             ws,
             jobs: Jobs::new(ctx.clone()),
@@ -732,7 +736,7 @@ impl WorkspaceView {
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             // While the launcher is open the shortcuts are still taken (the field and the
             // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
-            for command in take_commands(ui) {
+            for command in take_commands(ui, self.platform) {
                 if self.epoch_pending {
                     continue;
                 }
@@ -2380,10 +2384,12 @@ impl WorkspaceView {
             // The terminal takes the whole body; the agent facts live in the status line.
             let term_rect = body;
             let backend = Arc::clone(&self.scoped);
-            let view = self
-                .views
-                .entry(session)
-                .or_insert_with(|| TerminalView::new(backend, session));
+            let platform = self.platform;
+            let view = self.views.entry(session).or_insert_with(|| {
+                let mut v = TerminalView::new(backend, session);
+                v.set_platform(platform);
+                v
+            });
             let keyboard =
                 self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
             let resp = view.ui(ui, term_rect, focused && keyboard);
@@ -3578,7 +3584,7 @@ pub fn pane_header_right(
 
 /// Remove this frame's app shortcuts from the input (so terminals never see them) and return
 /// them.
-fn take_commands(ui: &egui::Ui) -> Vec<Command> {
+fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
     ui.ctx().input_mut(|i| {
         let mut out = Vec::new();
         i.events.retain(|e| match e {
@@ -3589,10 +3595,10 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
                 repeat,
                 modifiers,
             } => match command_for_on(
-                Platform::CURRENT,
+                platform,
                 // macOS Option changes the logical key (⌥T types `†`): with Option held the
                 // physical key is the one the shortcut names. Windows chords use the logical key.
-                if Platform::CURRENT == Platform::Mac && modifiers.alt {
+                if platform == Platform::Mac && modifiers.alt {
                     physical_key.unwrap_or(*key)
                 } else {
                     *key
@@ -3754,6 +3760,8 @@ mod tests {
             let epoch_of = Arc::clone(&backend);
             let mut view =
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
+            // The tests press Mac chords: pin the Mac table whatever the host.
+            view.platform = Platform::Mac;
             let scope_of = Arc::clone(&backend);
             view.set_epoch_source(
                 Arc::new(move || *lock(&epoch_of.epoch)),

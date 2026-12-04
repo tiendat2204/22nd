@@ -216,7 +216,7 @@ fn taken(events: Vec<Event>) -> Vec<Command> {
         events,
         ..Default::default()
     };
-    let mut full = ctx.run_ui(input, |ui| out = take_commands(ui));
+    let mut full = ctx.run_ui(input, |ui| out = take_commands(ui, Platform::Mac));
     full.textures_delta.clear();
     out
 }
