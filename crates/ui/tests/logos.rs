@@ -1,6 +1,6 @@
 //! Build-time rasterised provider logos.
 
-use twenty2nd_ui::logos::{raster, texture, Logo};
+use twenty2nd_ui::logos::{raster, snap, texture, Logo};
 
 #[test]
 fn logos_are_square_and_have_transparent_corners() {
@@ -42,4 +42,20 @@ fn texture_ids_follow_the_theme_only_for_openai() {
     let id = |logo, dark| texture(&ctx, logo, 16, dark).id();
     assert_ne!(id(Logo::OpenAi, true), id(Logo::OpenAi, false));
     assert_eq!(id(Logo::Claude, true), id(Logo::Claude, false));
+}
+
+#[test]
+fn unsupported_sizes_snap_to_the_nearest() {
+    for (px, want) in [
+        (0, 16),
+        (23, 16),
+        (24, 32),
+        (39, 32),
+        (40, 48),
+        (41, 48),
+        (100, 48),
+    ] {
+        assert_eq!(snap(px), want, "snap({px})");
+    }
+    assert_eq!(raster(Logo::Claude, 40, true).len(), 48 * 48 * 4);
 }

@@ -12,21 +12,18 @@ pub enum Logo {
     OpenAi,
 }
 
-/// The nearest rasterised size to `px` (ties go to the larger one).
-fn snap(px: u32) -> u32 {
-    debug_assert!(
-        matches!(px, 16 | 32 | 48),
-        "logo size {px} is not one of 16, 32, 48"
-    );
+/// The nearest rasterised size to `px` (16, 32 or 48); ties go to the larger one, so 24 is 32 and
+/// 40 is 48. Never panics: any `px` falls back to the nearest size.
+pub fn snap(px: u32) -> u32 {
     match px {
         0..=23 => 16,
-        24..=40 => 32,
+        24..=39 => 32,
         _ => 48,
     }
 }
 
-/// Straight-alpha RGBA of `logo` at `px` x `px`. `px` should be 16, 32 or 48; in release builds
-/// any other size snaps to the nearest of those (ties go larger), in debug builds it asserts.
+/// Straight-alpha RGBA of `logo`, square at `snap(px)`. `px` is snapped with [`snap`]: 16, 32 and 48 are exact,
+/// any other size uses the nearest of those (ties go larger).
 /// `dark` picks the white OpenAI mark; Claude's is the same on both themes.
 pub fn raster(logo: Logo, px: u32, dark: bool) -> &'static [u8] {
     match (logo, dark, snap(px)) {
@@ -43,7 +40,7 @@ pub fn raster(logo: Logo, px: u32, dark: bool) -> &'static [u8] {
     }
 }
 
-/// The logo as an egui texture, uploaded once per (logo, size, theme) and cached in `ctx`.
+/// The logo as an egui texture at `snap(px)`, uploaded once per (logo, size, theme) and cached in `ctx`.
 pub fn texture(ctx: &egui::Context, logo: Logo, px: u32, dark: bool) -> egui::TextureHandle {
     let px = snap(px);
     let dark = dark && logo == Logo::OpenAi; // Claude's mark is theme-independent
