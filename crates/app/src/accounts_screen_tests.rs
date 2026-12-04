@@ -348,7 +348,7 @@ fn the_screen_passes_the_square_shape_audit() {
 
 #[cfg(unix)]
 #[test]
-fn an_adopted_agent_gets_no_quota_not_the_pickers() {
+fn active_usage_follows_the_pickers_selection() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     // `add` selected the new account; the owner picks the system login again.
     h.view.accounts.act(AccountAction::Select(
@@ -356,15 +356,10 @@ fn an_adopted_agent_gets_no_quota_not_the_pickers() {
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
-    // Claude's system login (the picker's choice) has a 42% report: without a focused
-    // agent that is what shows...
-    let q = h.view.accounts.status_quota(None).expect("picker quota");
-    assert_eq!(q.text, "CLAUDE 5h 42%");
-    // ...but an agent whose account is unknown must not borrow it.
-    assert_eq!(h.view.accounts.status_quota(Some((Tool::Claude, None))), None);
-    // A known account shows its own.
-    let own = Some((Tool::Claude, Some(AccountRef::System)));
-    assert_eq!(h.view.accounts.status_quota(own).unwrap().text, "CLAUDE 5h 42%");
+    // Claude's system login (the picker's choice) has a 42% report: that is the bar.
+    let usage = h.view.accounts.active_usage();
+    let claude = usage.iter().find(|u| u.tool == Tool::Claude).expect("claude usage");
+    assert_eq!(claude.five_h.as_ref().unwrap().pct, Some(42));
 }
 
 #[cfg(unix)]
