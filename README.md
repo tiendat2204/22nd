@@ -1,10 +1,23 @@
 # 22nd
 
-A lightweight native workspace for coding agents, written in Rust with egui. No webview, no Chromium: two small native binaries that host terminals and agent sessions on macOS (Apple Silicon).
+A lightweight native workspace for coding agents, written in Rust with egui. No webview, no Chromium: two small native binaries that host terminals and agent sessions on macOS (Apple Silicon), with a Windows preview.
 
 Inspired by Orca (stablyai/orca, MIT).
 
 ![Two tab groups with four shells](docs/screens/workspace-groups.png)
+
+## Download
+
+Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/releases/latest)**:
+
+| Platform | File | Status |
+|---|---|---|
+| macOS (Apple Silicon) | `22nd-<version>-macos-arm64.zip` | daily driver |
+| Windows 10 1809+ / 11 (x64) | `22nd-<version>-windows-x64.zip` | preview (W1): PowerShell terminals in the app, no daemon yet |
+
+**macOS:** unzip, move `22nd.app` to Applications. The build is ad-hoc signed, not notarized: the first time, right-click → Open (or run `xattr -dr com.apple.quarantine /Applications/22nd.app`).
+
+**Windows:** unzip anywhere and run `22nd.exe`. SmartScreen may warn on an unsigned download: More info → Run anyway. The W1 limits (terminals close with the app until W2, accounts and quota in W3, notifications in W4) and the hand-check list are in [`docs/windows/w1-checklist.md`](docs/windows/w1-checklist.md).
 
 ## Features
 
@@ -108,6 +121,7 @@ Options:
 - M3: accounts, owner check with real accounts pending (`docs/m3-report.md`).
 - M4: portfolio UI, icon and `.app` (`docs/m4-report.md`).
 - M5: groups, launcher, find, CHANGES, quota, notifications (`docs/m5-report.md`).
+- Windows W1: native PowerShell terminals via ConPTY, Windows shortcuts, git, packaging (`docs/superpowers/specs/2026-12-04-windows-design.md`, checklist `docs/windows/w1-checklist.md`). W2 daemon, W3 accounts and quota, W4 notifications and installer come next.
 
 Not yet verified by the owner: Telex typing, real `claude` / `codex` sessions, icon in Finder and Dock, notification permission, Keychain prompt, ⌘⌥ keys on a real keyboard. Known limits are listed in the reports (for example, clicking a notification opens Script Editor).
 
