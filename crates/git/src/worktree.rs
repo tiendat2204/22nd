@@ -207,8 +207,16 @@ fn find_entry<'a>(
     canon: &Path,
     wt: &Path,
 ) -> Option<&'a Worktree> {
-    all.iter()
-        .find(|w| same_as(style, &w.path, canon) || same_as(style, &w.path, wt))
+    // Exact match first; a case-insensitive match only when it is the only one, so two
+    // worktrees that differ only in case (case-sensitive NTFS dirs) are never confused.
+    if let Some(w) = all.iter().find(|w| w.path == canon || w.path == wt) {
+        return Some(w);
+    }
+    let mut hits = all
+        .iter()
+        .filter(|w| same_as(style, &w.path, canon) || same_as(style, &w.path, wt));
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
 }
 
 fn count(wt: &Path, rest: &[&str]) -> Result<u32, WorkspaceError> {
@@ -412,6 +420,22 @@ mod tests {
         let l = parse_list_as(Style::Windows, WIN_LIST);
         assert_eq!(l[0].path, PathBuf::from("C:\\Users\\A\\repo"));
         assert_eq!(l[1].path, PathBuf::from("C:\\Users\\A\\repo-feat"));
+    }
+
+    #[test]
+    fn windows_case_only_twins_are_never_confused() {
+        let twins = "worktree C:/w/App\0HEAD aaa\0detached\0\0\
+                     worktree C:/w/app\0HEAD aaa\0detached\0\0";
+        let l = parse_list_as(Style::Windows, twins);
+        // Exact spelling wins.
+        let exact = Path::new("C:\\w\\app");
+        assert_eq!(
+            find_entry(Style::Windows, &l, exact, exact).unwrap().path,
+            l[1].path
+        );
+        // A case-insensitive-only match that is ambiguous resolves to nothing.
+        let fuzzy = Path::new("C:\\w\\APP");
+        assert!(find_entry(Style::Windows, &l, fuzzy, fuzzy).is_none());
     }
 
     #[test]
