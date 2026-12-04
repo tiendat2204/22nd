@@ -219,7 +219,16 @@ impl AccountsHome {
         name: &str,
         now_unix: u64,
     ) -> Result<PathBuf, AccountError> {
+        // Windows: refuse before touching the registry (a load may rename a bad file).
+        #[cfg(windows)]
+        #[allow(clippy::needless_return)]
+        {
+            let _ = (tool, id, name, now_unix);
+            return Err(windows_unsupported());
+        }
+        #[cfg(unix)]
         let _g = self.guard();
+        #[cfg(unix)]
         if !self.accounts(tool)?.iter().any(|a| &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
@@ -233,11 +242,6 @@ impl AccountsHome {
                 name,
                 now_unix,
             )
-        }
-        #[cfg(windows)]
-        {
-            let _ = (name, now_unix);
-            Err(windows_unsupported())
         }
     }
 
@@ -267,8 +271,18 @@ impl AccountsHome {
         id: &AccountId,
         path_env: &OsStr,
     ) -> Result<bool, AccountError> {
+        // Windows: refuse before touching the registry (a load may rename a bad file).
+        #[cfg(windows)]
+        #[allow(clippy::needless_return)]
+        {
+            let _ = (tool, id, path_env);
+            return Err(windows_unsupported());
+        }
+        #[cfg(unix)]
         let _g = self.guard();
+        #[cfg(unix)]
         let reg = load_registry(&self.layout)?;
+        #[cfg(unix)]
         if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
@@ -283,11 +297,6 @@ impl AccountsHome {
                 SIGN_OUT_TIMEOUT,
             )
             .is_ok())
-        }
-        #[cfg(windows)]
-        {
-            let _ = path_env;
-            Err(windows_unsupported())
         }
     }
 
