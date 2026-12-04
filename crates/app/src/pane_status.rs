@@ -1,5 +1,15 @@
-//! Per-pane agent status shown in the pane header and tab marks. Adds a "Done" state on top
-//! of the daemon's `AgentStatus`: an agent that stopped running while nobody was looking.
+//! Per-pane agent status shown in the pane header and tab marks, derived from what the
+//! detector really emits while an agent is present: `Running` (spinner title or recent output),
+//! `Waiting` (quiet), and `attention` (it rang the bell and nobody typed since).
+//!
+//! Mapping:
+//! - no agent: `None` (any latch is forgotten);
+//! - `attention`: `Waiting` (needs you: permission or question);
+//! - `Running`: `Running` (remembered as having run);
+//! - quiet after running while the pane was unfocused: `Done`, latched until the first update
+//!   with the pane focused, then `Idle`;
+//! - quiet after running while focused, or quiet with no running seen: `Idle`;
+//! - running again clears the `Done` latch.
 
 use std::collections::HashMap;
 
@@ -44,23 +54,31 @@ impl StatusTracker {
     /// `focused`: the pane currently has keyboard focus.
     pub fn update(&mut self, id: SessionId, status: &AgentStatus, focused: bool) -> PaneStatus {
         let t = self.sessions.entry(id).or_default();
-        let running = status.agent.is_some() && status.state == AgentState::Running;
-        if t.was_running && !running && !focused {
-            t.done = true;
-        }
-        if focused || running {
-            t.done = false;
-        }
-        t.was_running = running;
         if status.agent.is_none() {
-            t.done = false;
+            *t = Tracked::default();
             return PaneStatus::None;
         }
-        if status.state == AgentState::Waiting || status.attention {
-            PaneStatus::Waiting
-        } else if running {
-            PaneStatus::Running
-        } else if t.done {
+        if status.state == AgentState::Running {
+            t.was_running = true;
+            if !status.attention {
+                t.done = false;
+                return PaneStatus::Running;
+            }
+        }
+        if status.attention {
+            return PaneStatus::Waiting;
+        }
+        // Quiet, no attention.
+        if t.was_running {
+            t.was_running = false;
+            if !focused {
+                t.done = true;
+            }
+        }
+        if focused {
+            t.done = false;
+        }
+        if t.done {
             PaneStatus::Done
         } else {
             PaneStatus::Idle
@@ -77,83 +95,102 @@ mod tests {
     use super::*;
     use twenty2nd_proto::AgentKind;
 
-    fn st(agent: bool, state: AgentState, attention: bool) -> AgentStatus {
+    fn st(state: AgentState, attention: bool) -> AgentStatus {
         AgentStatus {
-            agent: agent.then_some(AgentKind::Claude),
+            agent: Some(AgentKind::Claude),
             state,
             attention,
         }
     }
-    const RUN: fn() -> AgentStatus = || st(true, AgentState::Running, false);
-    const STOP: fn() -> AgentStatus = || st(true, AgentState::NoAgent, false);
+    fn run() -> AgentStatus {
+        st(AgentState::Running, false)
+    }
+    fn quiet() -> AgentStatus {
+        st(AgentState::Waiting, false)
+    }
 
     #[test]
-    fn running_then_stopped_unfocused_is_done() {
+    fn running_then_quiet_unfocused_is_done() {
         let mut t = StatusTracker::default();
-        assert_eq!(t.update(1, &RUN(), false), PaneStatus::Running);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
+        assert_eq!(t.update(1, &run(), false), PaneStatus::Running);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
     }
 
     #[test]
     fn done_clears_to_idle_on_focus() {
         let mut t = StatusTracker::default();
-        t.update(1, &RUN(), false);
-        t.update(1, &STOP(), false);
-        assert_eq!(t.update(1, &STOP(), true), PaneStatus::Idle);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
+        t.update(1, &run(), false);
+        t.update(1, &quiet(), false);
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
     }
 
     #[test]
     fn finishing_while_focused_is_idle() {
         let mut t = StatusTracker::default();
-        t.update(1, &RUN(), true);
-        assert_eq!(t.update(1, &STOP(), true), PaneStatus::Idle);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
+        t.update(1, &run(), true);
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
     }
 
     #[test]
     fn attention_is_waiting_even_when_running() {
         let mut t = StatusTracker::default();
-        let s = st(true, AgentState::Running, true);
-        assert_eq!(t.update(1, &s, false), PaneStatus::Waiting);
-        let w = st(true, AgentState::Waiting, false);
-        assert_eq!(t.update(2, &w, false), PaneStatus::Waiting);
+        assert_eq!(
+            t.update(1, &st(AgentState::Running, true), false),
+            PaneStatus::Waiting
+        );
+        assert_eq!(
+            t.update(2, &st(AgentState::Waiting, true), false),
+            PaneStatus::Waiting
+        );
     }
 
     #[test]
-    fn no_agent_is_none() {
+    fn attention_while_quiet_is_waiting_then_done_when_cleared_unfocused() {
+        let mut t = StatusTracker::default();
+        t.update(1, &run(), false);
+        assert_eq!(
+            t.update(1, &st(AgentState::Waiting, true), false),
+            PaneStatus::Waiting
+        );
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+    }
+
+    #[test]
+    fn no_agent_is_none_and_forgets() {
         let mut t = StatusTracker::default();
         assert_eq!(
             t.update(1, &AgentStatus::default(), false),
             PaneStatus::None
         );
+        t.update(1, &run(), false);
+        assert_eq!(
+            t.update(1, &AgentStatus::default(), false),
+            PaneStatus::None
+        );
+        // The latch was forgotten: quiet with no running seen is Idle.
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
+        t.update(1, &run(), false);
         t.forget(1);
-        // After forget a fresh update starts clean: no stale Done.
-        let mut t = StatusTracker::default();
-        t.update(1, &RUN(), false);
-        t.forget(1);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
     }
 
     #[test]
     fn done_then_running_again_clears_done() {
         let mut t = StatusTracker::default();
-        t.update(1, &RUN(), false);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
-        assert_eq!(t.update(1, &RUN(), false), PaneStatus::Running);
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Done);
+        t.update(1, &run(), false);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+        assert_eq!(t.update(1, &run(), false), PaneStatus::Running);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
     }
 
     #[test]
-    fn agent_removed_while_done_is_none() {
+    fn quiet_without_running_is_idle() {
         let mut t = StatusTracker::default();
-        t.update(1, &RUN(), false);
-        assert_eq!(
-            t.update(1, &AgentStatus::default(), false),
-            PaneStatus::None
-        );
-        assert_eq!(t.update(1, &STOP(), false), PaneStatus::Idle);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
     }
 
     #[test]

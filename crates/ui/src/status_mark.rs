@@ -29,7 +29,8 @@ const SWEEP_TURNS: f32 = 0.75;
 const SPINNER_FRAME: Duration = Duration::from_millis(50);
 
 /// Paints the mark centred on `center`. Running animates from `time` (seconds) and asks for a
-/// repaint, so it only keeps the UI awake while it is drawn.
+/// repaint only while the spinner is actually visible (painter visible and the spinner inside
+/// its clip rect), so it never keeps the UI awake for an invisible mark.
 pub fn status_mark(painter: &Painter, center: Pos2, kind: MarkKind, time: f64, theme: &Theme) {
     match kind {
         MarkKind::Running => {
@@ -43,7 +44,10 @@ pub fn status_mark(painter: &Painter, center: Pos2, kind: MarkKind, time: f64, t
                 })
                 .collect();
             painter.add(Shape::line(points, Stroke::new(2.0, theme.running)));
-            painter.ctx().request_repaint_after(SPINNER_FRAME);
+            let bounds = egui::Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE));
+            if painter.is_visible() && bounds.intersects(painter.clip_rect()) {
+                painter.ctx().request_repaint_after(SPINNER_FRAME);
+            }
         }
         MarkKind::Waiting => {
             painter.circle_filled(

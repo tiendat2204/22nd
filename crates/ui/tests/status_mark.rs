@@ -52,3 +52,38 @@ fn running_paints_a_path() {
         .iter()
         .any(|s| matches!(s, Shape::Path(_) | Shape::LineSegment { .. })));
 }
+
+/// Repaint delay egui reports after a few settled frames (egui's first frames always ask for
+/// an immediate repaint of their own).
+fn repaint_delay(clip: egui::Rect) -> std::time::Duration {
+    let ctx = egui::Context::default();
+    let mut delay = std::time::Duration::ZERO;
+    for i in 0..4 {
+        let raw = egui::RawInput {
+            time: Some(i as f64 * 0.1),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let p = ui
+                .ctx()
+                .layer_painter(egui::LayerId::background())
+                .with_clip_rect(clip);
+            status_mark(&p, pos2(20.0, 20.0), MarkKind::Running, 0.3, theme::dark());
+        });
+        out.textures_delta.clear();
+        delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    delay
+}
+
+#[test]
+fn running_outside_clip_schedules_no_repaint() {
+    let clip = egui::Rect::from_min_size(pos2(200.0, 200.0), egui::vec2(50.0, 50.0));
+    assert!(repaint_delay(clip) > std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn running_inside_clip_schedules_a_repaint() {
+    let clip = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(100.0, 100.0));
+    assert!(repaint_delay(clip) <= std::time::Duration::from_millis(100));
+}
