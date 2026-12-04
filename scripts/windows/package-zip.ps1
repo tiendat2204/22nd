@@ -21,14 +21,6 @@ if (-not $NoBuild) {
     } finally { Pop-Location }
 }
 
-Push-Location $root
-try {
-    $pkg = (& cargo pkgid -p twenty2nd) | Select-Object -First 1
-    if ($LASTEXITCODE -ne 0 -or -not $pkg) { Fail 'cargo pkgid failed' }
-} finally { Pop-Location }
-$version = ($pkg.Trim() -split '[@#]')[-1]
-if (-not $version) { Fail "cannot derive version from '$pkg'" }
-
 # destination name -> source (same licence set as scripts/bundle.sh, plus Lucide)
 $files = [ordered]@{
     '22nd.exe'                        = Join-Path $targetDir "$profileDir\22nd.exe"
@@ -42,6 +34,14 @@ $files = [ordered]@{
 foreach ($k in $files.Keys) {
     if (-not (Test-Path -LiteralPath $files[$k] -PathType Leaf)) { Fail "missing input: $($files[$k])" }
 }
+
+Push-Location $root
+try {
+    $pkg = (& cargo pkgid -p twenty2nd) | Select-Object -First 1
+    if ($LASTEXITCODE -ne 0 -or -not $pkg) { Fail 'cargo pkgid failed' }
+} finally { Pop-Location }
+$version = ($pkg.Trim() -split '[@#]')[-1]
+if (-not $version) { Fail "cannot derive version from '$pkg'" }
 
 if (-not [System.IO.Path]::IsPathRooted($OutDir)) { $OutDir = Join-Path (Get-Location).Path $OutDir }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
