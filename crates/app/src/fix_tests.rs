@@ -221,6 +221,116 @@ fn taken(events: Vec<Event>) -> Vec<Command> {
     out
 }
 
+/// `take_commands` on `p` over one frame: the commands, and the events left for the views.
+fn taken_on(p: Platform, events: Vec<Event>) -> (Vec<Command>, Vec<Event>) {
+    let ctx = egui::Context::default();
+    let mut out = Vec::new();
+    let mut rest = Vec::new();
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut full = ctx.run_ui(input, |ui| {
+        out = take_commands(ui, p);
+        rest = ui.input(|i| i.events.clone());
+    });
+    full.textures_delta.clear();
+    (out, rest)
+}
+
+fn alt_shift() -> egui::Modifiers {
+    egui::Modifiers {
+        alt: true,
+        shift: true,
+        ..egui::Modifiers::NONE
+    }
+}
+
+/// Windows (M2a): winit types the character of a left-Alt chord, so an Alt chord taken as a
+/// command also takes the `Text` that follows it in the frame: Alt+Shift+= splits and no `+`
+/// reaches the shell.
+#[test]
+fn windows_alt_command_drops_its_text() {
+    let w = Platform::Windows;
+    for (key, text, command) in [
+        (egui::Key::Equals, "+", Command::SplitRight),
+        (egui::Key::Plus, "+", Command::SplitRight),
+        (egui::Key::Minus, "_", Command::SplitDown),
+    ] {
+        let (got, rest) = taken_on(
+            w,
+            vec![
+                key_event(key, None, alt_shift(), false),
+                Event::Text(text.into()),
+                key_event(egui::Key::A, None, egui::Modifiers::NONE, false),
+                Event::Text("a".into()),
+            ],
+        );
+        assert_eq!(got, vec![command], "{key:?}");
+        assert_eq!(
+            rest,
+            vec![
+                key_event(egui::Key::A, None, egui::Modifiers::NONE, false),
+                Event::Text("a".into()),
+            ],
+            "{key:?}: only the chord's own text is dropped"
+        );
+    }
+    // An Alt chord that is no command keeps its text (the terminal sends it as meta).
+    let alt = egui::Modifiers::ALT;
+    let (got, rest) = taken_on(
+        w,
+        vec![
+            key_event(egui::Key::B, None, alt, false),
+            Event::Text("b".into()),
+        ],
+    );
+    assert!(got.is_empty());
+    assert_eq!(rest.len(), 2);
+    // A Ctrl command never had text to drop: a later Text is someone else's.
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..egui::Modifiers::NONE
+    };
+    let (got, rest) = taken_on(
+        w,
+        vec![
+            key_event(egui::Key::W, None, ctrl_shift, false),
+            Event::Text("x".into()),
+        ],
+    );
+    assert_eq!(got, vec![Command::ClosePane]);
+    assert_eq!(rest, vec![Event::Text("x".into())]);
+}
+
+/// macOS keeps its Option handling: a command never removes a `Text`.
+#[test]
+fn mac_commands_leave_text_alone() {
+    let cmd_alt_shift = egui::Modifiers {
+        alt: true,
+        shift: true,
+        ..cmd_only()
+    };
+    let (got, rest) = taken_on(
+        Platform::Mac,
+        vec![
+            key_event(egui::Key::C, None, cmd_alt(), false),
+            Event::Text("ç".into()),
+            key_event(egui::Key::D, None, cmd_alt_shift, false),
+            Event::Text("Î".into()),
+        ],
+    );
+    assert_eq!(got.first(), Some(&Command::NewCodexTab));
+    assert_eq!(
+        rest.iter()
+            .filter(|e| matches!(e, Event::Text(_)))
+            .count(),
+        2
+    );
+}
+
 #[test]
 fn held_launcher_and_agent_keys_fire_once() {
     // A press, then the key repeating: only the press counts.
@@ -612,7 +722,13 @@ fn deferred_accounts_are_quiet_and_agents_run_with_the_system_login() {
         .tool_exe(Tool::Claude)
         .expect("claude found on the login PATH")
         .to_owned();
-    assert_eq!(exe.file_name().unwrap(), exe_name);
+    // Windows builds the name from the `PATHEXT` entry, whose case varies (`claude.CMD`).
+    let found = exe.file_name().unwrap().to_string_lossy().into_owned();
+    if cfg!(windows) {
+        assert!(found.eq_ignore_ascii_case(exe_name), "{found}");
+    } else {
+        assert_eq!(found, exe_name);
+    }
     let before = wait_writes(&mut h, 0).len();
     h.view.launch_agent(Tool::Claude, None);
     let w = wait_writes(&mut h, before + 1);

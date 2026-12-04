@@ -261,7 +261,9 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
                 (true, false, true, Key::F) => Some(ViewKey::Find),
                 (false, false, false, Key::F3) => Some(ViewKey::FindNext),
                 (false, false, true, Key::F3) => Some(ViewKey::FindPrev),
-                // Ctrl+Insert never arrives as a key: egui-winit turns it into `Event::Copy`.
+                // egui-winit turns Ctrl+Shift+C (and Ctrl+Insert) into `Event::Copy`, which the
+                // terminal handles with the frame's Shift. Kept so a Ctrl+Shift+C key, should
+                // one arrive, stays an app chord that copies (never ^C).
                 (true, false, true, Key::C) => Some(ViewKey::CopySelection),
                 (false, true, false, Key::F4) => Some(ViewKey::Quit),
                 _ => None,

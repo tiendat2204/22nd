@@ -297,14 +297,28 @@ pub fn bare_launch_line(tool: Tool) -> String {
 
 /// The line typed into PowerShell to start `tool` when accounts are deferred (Windows before
 /// W3) and discovery found the file `exe`: the call operator with the full path, single-quoted
-/// (`'` doubled). A bare name would let PowerShell pick a sibling (`codex.ps1`) that a
-/// Restricted execution policy blocks, instead of the `codex.cmd` discovery found. No path, or
-/// one that cannot be typed on one line: the bare name.
+/// (every quote PowerShell reads as `'`, the curly ‘ ’ ‚ ‛ included, doubled). A bare name
+/// would let PowerShell pick a sibling (`codex.ps1`) that a Restricted execution policy blocks,
+/// instead of the `codex.cmd` discovery found. No path, or one that cannot be typed on one
+/// line: the bare name.
 pub fn deferred_launch_line(tool: Tool, exe: Option<&Path>) -> String {
     match exe.map(|p| p.to_string_lossy()) {
-        Some(p) if !p.contains(['\n', '\r']) => format!("& '{}'\r", p.replace('\'', "''")),
+        Some(p) if !p.contains(['\n', '\r']) => format!("& '{}'\r", ps_single_quoted(&p)),
         _ => bare_launch_line(tool),
     }
+}
+
+/// `s` for the inside of a PowerShell single-quoted string. PowerShell ends such a string at
+/// `'` and at the curly quotes U+2018..U+201B alike, so each of them is doubled.
+fn ps_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What spawned shells need from accounts, cheap to clone into a spawn job. Shells get the
@@ -681,6 +695,21 @@ mod tests {
         for var in ["PATH", "ZDOTDIR", "TWENTY2ND_SHIM_DIR"] {
             assert_eq!(env_of(&spec, var), None, "{var}");
         }
+    }
+
+    /// PowerShell treats the curly quotes ‘ ’ ‚ ‛ as `'` too, so they are doubled as well.
+    #[test]
+    fn deferred_launch_line_doubles_curly_single_quotes() {
+        let exe = Path::new("C:\\Tools\\O\u{2019}Brien\\codex.cmd");
+        assert_eq!(
+            deferred_launch_line(Tool::Codex, Some(exe)),
+            "& 'C:\\Tools\\O\u{2019}\u{2019}Brien\\codex.cmd'\r"
+        );
+        let all = Path::new("a\u{2018}b\u{2019}c\u{201A}d\u{201B}e'f");
+        assert_eq!(
+            deferred_launch_line(Tool::Claude, Some(all)),
+            "& 'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e''f'\r"
+        );
     }
 
     #[test]

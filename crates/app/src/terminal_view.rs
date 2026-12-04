@@ -66,6 +66,8 @@ pub struct TerminalView {
     bar_pressed: bool,
     /// Whose key conventions apply (always `Platform::CURRENT` outside tests).
     platform: Platform,
+    /// The modifiers held when the last frame ended: this frame starts from them.
+    held: Modifiers,
 }
 
 /// Text shown once the session's process has ended.
@@ -89,6 +91,7 @@ impl TerminalView {
             find: None,
             bar_pressed: false,
             platform: Platform::CURRENT,
+            held: Modifiers::NONE,
         }
     }
 
@@ -348,10 +351,13 @@ impl TerminalView {
     ) -> bool {
         // A visible selection decides "copy, not ^C", even when its text trims to nothing.
         let has_selection = self.selection.is_some();
+        let held = self.held;
         let mut input = ui.input(|i| {
+            self.held = i.modifiers;
             translate(
                 self.platform,
                 &i.events,
+                held,
                 screen,
                 has_selection,
                 hovered,
@@ -419,7 +425,7 @@ struct Input {
     wheel_lines: f32,
     /// The platform's quit key was pressed (Cmd+Q; Alt+F4, which winit normally keeps).
     quit: bool,
-    /// Copy the selection (Cmd+C; on Windows Ctrl+Shift+C, or Ctrl+C with a selection).
+    /// Copy the selection (Cmd+C; on Windows Ctrl+Shift+C, or Ctrl+C, with a selection).
     copy: bool,
 }
 
@@ -433,17 +439,25 @@ pub enum ClipAction {
 }
 
 /// egui's clipboard events per platform. Mac: Copy -> CopySelection, Cut -> None, Paste -> Paste
-/// (today's behaviour). Windows: Copy -> CopySelection if `has_selection` else Send([0x03]);
-/// Cut -> Send([0x18]); Paste -> Paste.
+/// (today's behaviour). Windows: Copy -> CopySelection if `has_selection`, else nothing with
+/// Shift `held`, else Send([0x03]); Cut -> Send([0x18]); Paste -> Paste.
 ///
-/// On Windows egui-winit turns Ctrl+C and Ctrl+Insert into `Copy`, Ctrl+X and Shift+Delete into
-/// `Cut`, Ctrl+V and Shift+Insert into `Paste`, with no key event saying which. So Ctrl+Insert
-/// without a selection also sends ^C, and Shift+Delete sends ^X (PSReadLine's Cut either way).
-pub fn clipboard_action(p: Platform, ev: &Event, has_selection: bool) -> ClipAction {
+/// On Windows egui-winit turns Ctrl+C, Ctrl+Shift+C and Ctrl+Insert into `Copy`, Ctrl+X and
+/// Shift+Delete into `Cut`, Ctrl+V and Shift+Insert into `Paste`, with no key event saying
+/// which. `held` (the frame's modifiers) tells Ctrl+Shift+C apart: Windows Terminal's safe copy,
+/// which never interrupts. Ctrl+Insert cannot be told from Ctrl+C, so without a selection it
+/// also sends ^C, and Shift+Delete sends ^X (PSReadLine's Cut either way).
+pub fn clipboard_action(
+    p: Platform,
+    ev: &Event,
+    has_selection: bool,
+    held: Modifiers,
+) -> ClipAction {
     match (p, ev) {
         (_, Event::Paste(text)) => ClipAction::Paste(text.clone()),
         (Platform::Mac, Event::Copy) => ClipAction::CopySelection,
         (Platform::Windows, Event::Copy) if has_selection => ClipAction::CopySelection,
+        (Platform::Windows, Event::Copy) if held.shift => ClipAction::None,
         (Platform::Windows, Event::Copy) => ClipAction::Send(vec![0x03]),
         (Platform::Windows, Event::Cut) => ClipAction::Send(vec![0x18]),
         _ => ClipAction::None,
@@ -487,11 +501,14 @@ fn ime_duplicate_texts(events: &[Event]) -> Vec<bool> {
     duplicate
 }
 
-/// One frame of `events` for the terminal, with `p`'s key conventions. `has_selection`: a
-/// non-empty selection exists (on Windows Ctrl+C then copies instead of sending ^C).
+/// One frame of `events` for the terminal, with `p`'s key conventions. `held`: the modifiers
+/// held as the frame starts, followed through its `ModifiersChanged` events (Windows: Shift
+/// held at a `Copy` means Ctrl+Shift+C). `has_selection`: a non-empty selection exists (on
+/// Windows Ctrl+C then copies instead of sending ^C).
 fn translate(
     p: Platform,
     events: &[Event],
+    held: Modifiers,
     screen: &Screen,
     has_selection: bool,
     hovered: bool,
@@ -503,26 +520,38 @@ fn translate(
     let has_copy = events.iter().any(|e| matches!(e, Event::Copy));
     let has_cut = events.iter().any(|e| matches!(e, Event::Cut));
     let mut input = Input::default();
+    // Windows: the last key pressed was Alt+character (not AltGr, which is Ctrl+Alt). winit
+    // reports its text, which goes out as ESC + text (xterm meta, as Windows Terminal sends).
+    let mut meta = false;
+    let mut held = held;
     for (i, event) in events.iter().enumerate() {
         match event {
+            Event::ModifiersChanged(m) => held = *m,
             Event::Text(_) if duplicate[i] => {}
-            Event::Text(text) => input.bytes.extend(encode_text(text)),
+            Event::Text(text) => {
+                if std::mem::take(&mut meta) {
+                    input.bytes.push(0x1b);
+                }
+                input.bytes.extend(encode_text(text));
+            }
             Event::Ime(ImeEvent::Commit(text)) => {
                 input.preedit = Some(String::new());
                 input.bytes.extend(encode_text(text));
             }
             Event::Ime(ImeEvent::Preedit { text, .. }) => input.preedit = Some(text.clone()),
             Event::Copy | Event::Cut | Event::Paste(_) => {
-                match clipboard_action(p, event, has_selection) {
+                match clipboard_action(p, event, has_selection, held) {
                     ClipAction::CopySelection => input.copy = true,
                     ClipAction::Send(bytes) => {
                         // ^C / ^X go to the shell; an uncommitted composition is abandoned.
                         input.preedit = Some(String::new());
                         input.bytes.extend(bytes);
                     }
-                    ClipAction::Paste(text) => input
-                        .bytes
-                        .extend(encode_paste(&text, screen.bracketed_paste)),
+                    ClipAction::Paste(text) => input.bytes.extend(encode_paste(
+                        &text,
+                        screen.bracketed_paste,
+                        p == Platform::Windows,
+                    )),
                     ClipAction::None => {}
                 }
             }
@@ -532,9 +561,11 @@ fn translate(
                 modifiers,
                 ..
             } => {
+                meta = false;
                 if is_app_chord(p, *key, *modifiers) {
                     // App chords are dropped rather than typed. Mac: Cmd+V/C arrive as
-                    // Paste/Copy and Cmd+Q quits. Windows: Ctrl+Shift+C copies, Alt+F4 quits.
+                    // Paste/Copy and Cmd+Q quits. Windows: Alt+F4 quits (Ctrl+Shift+C arrives
+                    // as `Copy`; should it come as a key, it copies too, never ^C).
                     match p {
                         Platform::Mac => input.quit |= *key == egui::Key::Q,
                         Platform::Windows => match view_key_on(p, *key, *modifiers) {
@@ -556,6 +587,11 @@ fn translate(
                     input
                         .bytes
                         .extend(encode_key(k, mods(*modifiers), screen.app_cursor));
+                } else {
+                    meta = p == Platform::Windows
+                        && modifiers.alt
+                        && !modifiers.ctrl
+                        && !modifiers.mac_cmd;
                 }
             }
             Event::MouseWheel { unit, delta, .. } if hovered => {
@@ -993,7 +1029,16 @@ mod tests {
     }
 
     fn bytes(events: &[Event]) -> Vec<u8> {
-        translate(Platform::Mac, events, &screen(), false, true, 16.0).bytes
+        translate(
+            Platform::Mac,
+            events,
+            Modifiers::NONE,
+            &screen(),
+            false,
+            true,
+            16.0,
+        )
+        .bytes
     }
 
     #[test]
@@ -1072,7 +1117,128 @@ mod tests {
     }
 
     fn translate_on(p: Platform, events: &[Event], has_selection: bool) -> Input {
-        translate(p, events, &screen(), has_selection, true, 16.0)
+        translate_held(p, events, has_selection, Modifiers::NONE)
+    }
+
+    /// `translate_on` with `held` as the frame's modifiers.
+    fn translate_held(
+        p: Platform,
+        events: &[Event],
+        has_selection: bool,
+        held: Modifiers,
+    ) -> Input {
+        translate(p, events, held, &screen(), has_selection, true, 16.0)
+    }
+
+    /// Windows (M3): egui-winit reports Ctrl+Shift+C as the same `Copy` as Ctrl+C; Shift held
+    /// in the frame makes it copy-or-nothing, never ^C.
+    #[test]
+    fn windows_ctrl_shift_c_copies_or_does_nothing() {
+        assert_eq!(
+            clipboard_action(W, &Event::Copy, false, ctrl_shift()),
+            ClipAction::None
+        );
+        assert_eq!(
+            clipboard_action(W, &Event::Copy, true, ctrl_shift()),
+            ClipAction::CopySelection
+        );
+        let input = translate_held(W, &[Event::Copy], false, ctrl_shift());
+        assert!(input.bytes.is_empty() && !input.copy && input.preedit.is_none());
+        let input = translate_held(W, &[Event::Copy], true, ctrl_shift());
+        assert!(input.copy && input.bytes.is_empty());
+        // Twice in one frame, nothing selected: still nothing.
+        let input = translate_held(W, &[Event::Copy, Event::Copy], false, ctrl_shift());
+        assert!(input.bytes.is_empty());
+        // What counts is Shift at the `Copy`, as egui-winit reported it, not at the frame's end.
+        let changed = |m| Event::ModifiersChanged(m);
+        let tap = [changed(ctrl_shift()), Event::Copy, changed(Modifiers::NONE)];
+        assert!(translate_held(W, &tap, false, Modifiers::NONE)
+            .bytes
+            .is_empty());
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let shift_let_go = [changed(ctrl), Event::Copy];
+        assert_eq!(
+            translate_held(W, &shift_let_go, false, ctrl_shift()).bytes,
+            b"\x03"
+        );
+        // Plain Ctrl+C keeps interrupting.
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        assert_eq!(
+            translate_held(W, &[Event::Copy], false, ctrl).bytes,
+            b"\x03"
+        );
+        // macOS ignores the frame's modifiers: Copy is always a copy.
+        for sel in [false, true] {
+            assert_eq!(
+                clipboard_action(Platform::Mac, &Event::Copy, sel, ctrl_shift()),
+                ClipAction::CopySelection
+            );
+        }
+    }
+
+    fn alt_key(k: egui::Key, shift: bool) -> Event {
+        let m = Modifiers {
+            alt: true,
+            shift,
+            ..Modifiers::NONE
+        };
+        key(k, m)
+    }
+
+    /// Windows (M2b): Alt+key text goes out as ESC + text (xterm meta, as Windows Terminal).
+    #[test]
+    fn windows_alt_text_is_meta_prefixed() {
+        let ev = [alt_key(egui::Key::B, false), Event::Text("b".into())];
+        assert_eq!(translate_on(W, &ev, false).bytes, b"\x1bb");
+        let ev = [alt_key(egui::Key::V, true), Event::Text("V".into())];
+        assert_eq!(translate_on(W, &ev, false).bytes, b"\x1bV");
+        let ev = [alt_key(egui::Key::Period, false), Event::Text(".".into())];
+        assert_eq!(translate_on(W, &ev, false).bytes, b"\x1b.");
+        // Only the chord's own text: the next plain key types plainly.
+        let ev = [
+            alt_key(egui::Key::F, false),
+            Event::Text("f".into()),
+            key(egui::Key::A, Modifiers::NONE),
+            Event::Text("a".into()),
+        ];
+        assert_eq!(translate_on(W, &ev, false).bytes, b"\x1bfa");
+        // A named Alt key keeps its own encoding and marks no text.
+        let ev = [
+            alt_key(egui::Key::ArrowLeft, false),
+            Event::Text("x".into()),
+        ];
+        assert_eq!(translate_on(W, &ev, false).bytes, b"\x1b[Dx");
+        // Text with no key before it (an IME, a dead key) is plain.
+        assert_eq!(
+            translate_on(W, &[Event::Text("é".into())], false).bytes,
+            "é".as_bytes()
+        );
+    }
+
+    /// AltGr arrives as Ctrl+Alt: never a meta prefix for its character.
+    #[test]
+    fn windows_altgr_text_is_untouched() {
+        let altgr = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ev = [key(egui::Key::E, altgr), Event::Text("€".into())];
+        let bytes = translate_on(W, &ev, false).bytes;
+        assert!(bytes.ends_with("€".as_bytes()), "{bytes:?}");
+        assert!(!bytes.ends_with("\x1b€".as_bytes()), "{bytes:?}");
+        assert_eq!(
+            bytes,
+            translate_on(Platform::Mac, &ev, false).bytes,
+            "same bytes as before M2"
+        );
+    }
+
+    /// macOS: Option composes characters; its text is never meta-prefixed.
+    #[test]
+    fn mac_option_text_is_plain() {
+        let ev = [alt_key(egui::Key::B, false), Event::Text("∫".into())];
+        assert_eq!(bytes(&ev), "∫".as_bytes());
     }
 
     #[test]
@@ -1080,17 +1246,20 @@ mod tests {
         let m = Platform::Mac;
         for sel in [false, true] {
             assert_eq!(
-                clipboard_action(m, &Event::Copy, sel),
+                clipboard_action(m, &Event::Copy, sel, Modifiers::NONE),
                 ClipAction::CopySelection
             );
-            assert_eq!(clipboard_action(m, &Event::Cut, sel), ClipAction::None);
+            assert_eq!(
+                clipboard_action(m, &Event::Cut, sel, Modifiers::NONE),
+                ClipAction::None
+            );
         }
         assert_eq!(
-            clipboard_action(m, &Event::Paste("x".into()), false),
+            clipboard_action(m, &Event::Paste("x".into()), false, Modifiers::NONE),
             ClipAction::Paste("x".into())
         );
         assert_eq!(
-            clipboard_action(m, &Event::Text("c".into()), true),
+            clipboard_action(m, &Event::Text("c".into()), true, Modifiers::NONE),
             ClipAction::None
         );
         let input = translate_on(m, &[Event::Copy, Event::Cut], false);
@@ -1113,7 +1282,7 @@ mod tests {
     #[test]
     fn windows_ctrl_c_without_selection_sends_etx() {
         assert_eq!(
-            clipboard_action(W, &Event::Copy, false),
+            clipboard_action(W, &Event::Copy, false, Modifiers::NONE),
             ClipAction::Send(vec![0x03])
         );
         let input = translate_on(W, &[Event::Copy], false);
@@ -1124,14 +1293,17 @@ mod tests {
     #[test]
     fn windows_ctrl_c_with_selection_copies() {
         assert_eq!(
-            clipboard_action(W, &Event::Copy, true),
+            clipboard_action(W, &Event::Copy, true, Modifiers::NONE),
             ClipAction::CopySelection
         );
         let input = translate_on(W, &[Event::Copy], true);
         assert!(input.copy && input.bytes.is_empty());
-        // Ctrl+Shift+C copies too (a key event: egui only maps Ctrl+C alone to Copy).
-        let input = translate_on(W, &[key(egui::Key::C, ctrl_shift())], false);
+        // egui-winit sends Ctrl+Shift+C as `Copy`; should it ever arrive as a key, it copies
+        // too, and without a selection does nothing (never ^C).
+        let input = translate_on(W, &[key(egui::Key::C, ctrl_shift())], true);
         assert!(input.copy && input.bytes.is_empty());
+        let input = translate_on(W, &[key(egui::Key::C, ctrl_shift())], false);
+        assert!(input.bytes.is_empty());
     }
 
     #[test]
@@ -1170,7 +1342,7 @@ mod tests {
     fn windows_cut_sends_ctrl_x() {
         for sel in [false, true] {
             assert_eq!(
-                clipboard_action(W, &Event::Cut, sel),
+                clipboard_action(W, &Event::Cut, sel, Modifiers::NONE),
                 ClipAction::Send(vec![0x18])
             );
         }
@@ -1181,7 +1353,7 @@ mod tests {
     fn windows_paste_bracketed() {
         let paste = Event::Paste("a\nb".into());
         assert_eq!(
-            clipboard_action(W, &paste, false),
+            clipboard_action(W, &paste, false, Modifiers::NONE),
             ClipAction::Paste("a\nb".into())
         );
         assert_eq!(
@@ -1196,11 +1368,11 @@ mod tests {
         let mut plain = screen();
         plain.bracketed_paste = false;
         assert_eq!(
-            translate(W, &[crlf], &plain, false, true, 16.0).bytes,
+            translate(W, &[crlf], Modifiers::NONE, &plain, false, true, 16.0).bytes,
             b"a\rb"
         );
         assert_eq!(
-            translate(W, &[paste], &plain, false, true, 16.0).bytes,
+            translate(W, &[paste], Modifiers::NONE, &plain, false, true, 16.0).bytes,
             b"a\rb"
         );
     }
@@ -1257,6 +1429,15 @@ mod tests {
     }
 
     #[test]
+    fn mac_bracketed_paste_keeps_crlf_as_m4() {
+        // Only Windows folds CRLF inside the markers; macOS bytes are the m4 bytes.
+        assert_eq!(
+            bytes(&[Event::Paste("a\r\nb".into())]),
+            b"\x1b[200~a\r\nb\x1b[201~"
+        );
+    }
+
+    #[test]
     fn wheel_points_become_lines_only_when_hovered() {
         let wheel = Event::MouseWheel {
             unit: MouseWheelUnit::Point,
@@ -1270,6 +1451,7 @@ mod tests {
             translate(
                 Platform::Mac,
                 std::slice::from_ref(&wheel),
+                Modifiers::NONE,
                 &s,
                 false,
                 true,
@@ -1279,7 +1461,16 @@ mod tests {
             3.0
         );
         assert_eq!(
-            translate(Platform::Mac, &[wheel], &s, false, false, 16.0).wheel_lines,
+            translate(
+                Platform::Mac,
+                &[wheel],
+                Modifiers::NONE,
+                &s,
+                false,
+                false,
+                16.0
+            )
+            .wheel_lines,
             0.0
         );
     }
@@ -1357,6 +1548,27 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 view.ui(ui, area, focused);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        /// `frame` with `held` as the frame's modifiers.
+        fn frame_held(
+            ctx: &egui::Context,
+            view: &mut TerminalView,
+            events: Vec<Event>,
+            held: egui::Modifiers,
+        ) -> egui::FullOutput {
+            // egui-winit reports a modifier change as an event ahead of the keys.
+            let mut all = vec![Event::ModifiersChanged(held)];
+            all.extend(events);
+            let input = egui::RawInput {
+                events: all,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, rect(800.0, 600.0), true);
             });
             out.textures_delta.clear();
             out
@@ -1478,6 +1690,29 @@ mod tests {
                     "{copy:?}"
                 );
             }
+        }
+
+        /// M3: Ctrl+Shift+C twice (egui-winit: `Copy` with Shift held) copies, then does
+        /// nothing: the agent is never interrupted.
+        #[test]
+        fn windows_double_ctrl_shift_c_never_interrupts() {
+            let ctrl_shift = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            };
+            let (backend, mut view, ctx) = windows_view(true);
+            let out = frame_held(&ctx, &mut view, vec![Event::Copy], ctrl_shift);
+            assert_eq!(copied(&out).as_deref(), Some("ell"));
+            assert!(view.selection.is_none());
+            let out = frame_held(&ctx, &mut view, vec![Event::Copy], ctrl_shift);
+            assert_eq!(copied(&out), None);
+            assert!(writes(&backend).is_empty(), "no ^C");
+            // Without Shift, Ctrl+C with nothing selected still interrupts.
+            let ctrl = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+            frame_held(&ctx, &mut view, vec![Event::Copy], ctrl);
+            assert_eq!(writes(&backend), vec![Call::Write(7, vec![0x03])]);
         }
 
         #[test]
