@@ -294,7 +294,9 @@ impl Theme {
 
     /// A terminal cell colour as this theme paints it. The daemon resolves default and ANSI
     /// colours (and their dim shades) to 22nd Dark's palette; those map to this theme's colour
-    /// at the same slot. Any other colour (256-colour cube, true colour) passes through.
+    /// at the same slot. The remap is keyed by value: a true colour exactly equal to one of
+    /// those Dark entries is remapped too. Every other colour passes through unchanged,
+    /// including the 256-colour cube and greys (a known limit: they do not adapt to Light).
     pub fn term_color(&self, c: Rgb8) -> Color32 {
         static SLOTS: OnceLock<HashMap<Rgb8, usize>> = OnceLock::new();
         let slots = SLOTS.get_or_init(|| {

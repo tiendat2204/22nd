@@ -182,9 +182,12 @@ fn truecolor_passes_through() {
 #[test]
 fn light_ansi_readable_on_light_pane() {
     let l = theme::light();
+    // The grid paints on `term_bg`. Slots 0, 7, 8 and 15 (black/white/greys) are exempt: they
+    // are meant as backgrounds and neutrals, and the cell painter swaps in a readable ink
+    // wherever text would vanish on its own background.
     for i in (1..=6).chain(9..=14) {
-        let r = theme::contrast(l.ansi[i], l.pane);
-        assert!(r >= 3.0, "ansi[{i}] on pane: {r:.2}");
+        let r = theme::contrast(l.ansi[i], l.term_bg);
+        assert!(r >= 3.0, "ansi[{i}] on term_bg: {r:.2}");
     }
 }
 

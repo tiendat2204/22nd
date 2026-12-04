@@ -285,7 +285,8 @@ impl TerminalView {
             }
         }
         let selected = self.selection.as_ref().and_then(Anchored::visible);
-        renderer.glyphs(&screen, block, selected);
+        let plate = cursor.filter(|_| block.is_none());
+        renderer.glyphs(&screen, block, plate, selected);
         renderer.current_match_glyphs(&screen, &find_spans);
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
@@ -700,6 +701,14 @@ fn cell_colors_in(theme: &Theme, cell: &Cell) -> (Color32, Color32) {
     } else {
         fg
     };
+    // Text that all but vanishes on its own background (Light's default text on SGR 40, whose
+    // slot colour is also its foreground) is drawn in whichever ink reads. Concealed text stays
+    // concealed.
+    let fg = if !cell.hidden && contrast(fg, bg) < 1.5 {
+        theme.ink_on(bg)
+    } else {
+        fg
+    };
     (fg, bg)
 }
 
@@ -740,10 +749,11 @@ enum Glyph {
     },
 }
 
-/// `fg` where it reads on the selection fill (which replaces the cell's own background, so an
-/// inverse cell's light text would vanish), else the theme's terminal foreground.
-fn readable_on_selection(theme: &Theme, fg: Color32) -> Color32 {
-    if contrast(fg, theme.selection) >= 4.5 {
+/// `fg` where it reads on `fill` (a selection or unfocused-cursor plate, which replaces the
+/// cell's own background, so an inverse cell's light text would vanish), else the theme's
+/// terminal foreground.
+fn readable_on(theme: &Theme, fg: Color32, fill: Color32) -> Color32 {
+    if contrast(fg, fill) >= 4.5 {
         fg
     } else {
         theme.term_fg
@@ -758,6 +768,7 @@ fn row_glyphs(
     cells: &[Cell],
     cursor_col: Option<usize>,
     selected: Option<std::ops::Range<u16>>,
+    plate_col: Option<usize>,
 ) -> Vec<Glyph> {
     let mut out = Vec::new();
     let mut run: Option<(usize, RunStyle, String)> = None;
@@ -780,7 +791,10 @@ fn row_glyphs(
         }
         let (mut fg, _) = cell_colors_in(theme, cell);
         if selected.as_ref().is_some_and(|r| r.contains(&(col as u16))) {
-            fg = readable_on_selection(theme, fg);
+            fg = readable_on(theme, fg, theme.selection);
+        }
+        if plate_col == Some(col) {
+            fg = readable_on(theme, fg, theme.surface);
         }
         if cursor_col == Some(col) {
             fg = theme.term_bg;
@@ -937,15 +951,19 @@ impl Renderer<'_> {
         &self,
         screen: &Screen,
         cursor: Option<(u16, u16)>,
+        plate: Option<(u16, u16)>,
         selection: Option<(Point, Point)>,
     ) {
         for (row, cells) in self.rows(screen) {
             let cursor_col = cursor
                 .filter(|&(_, r)| r as usize == row)
                 .map(|(c, _)| c as usize);
+            let plate_col = plate
+                .filter(|&(_, r)| r as usize == row)
+                .map(|(c, _)| c as usize);
             let selected =
                 selection.and_then(|(a, b)| row_span(a, b, row as u16, screen.size.cols));
-            for glyph in row_glyphs(t(), cells, cursor_col, selected) {
+            for glyph in row_glyphs(t(), cells, cursor_col, selected, plate_col) {
                 match glyph {
                     Glyph::Underline { col, cells, fg } => {
                         let p = self.pos(col, row);
@@ -1981,7 +1999,7 @@ mod tests {
             ..plain(' ')
         });
         assert_eq!(
-            texts(&row_glyphs(dark(), &row, None, None)),
+            texts(&row_glyphs(dark(), &row, None, None, None)),
             vec!["ab cd", "中"]
         );
     }
@@ -1998,7 +2016,7 @@ mod tests {
         // Selection only paints the background, so the glyph list is what decides visibility;
         // the cursor sits on a concealed cell.
         for cursor in [None, Some(1), Some(2)] {
-            let glyphs = row_glyphs(dark(), &row, cursor, None);
+            let glyphs = row_glyphs(dark(), &row, cursor, None, None);
             assert!(!glyphs.iter().any(|g| matches!(g, Glyph::Underline { .. })));
             let all: String = texts(&glyphs).concat();
             assert!(!all.contains('p') && !all.contains('w'), "{all:?}");
@@ -2009,7 +2027,7 @@ mod tests {
             hidden: true,
             ..plain('中')
         };
-        assert!(row_glyphs(dark(), &[wide], Some(0), None).is_empty());
+        assert!(row_glyphs(dark(), &[wide], Some(0), None, None).is_empty());
     }
 
     #[test]
@@ -2059,6 +2077,7 @@ mod tests {
                 std::slice::from_ref(&inv),
                 None,
                 sel,
+                None,
             )[0]
             {
                 Glyph::Run { style, .. } => style.fg,
@@ -2074,11 +2093,48 @@ mod tests {
                 assert_eq!(selected, theme.term_fg);
             }
             // An ordinary cell keeps its own colour under the selection.
-            let plain_fg = match &row_glyphs(theme, &[plain('p')], None, Some(0..1))[0] {
+            let plain_fg = match &row_glyphs(theme, &[plain('p')], None, Some(0..1), None)[0] {
                 Glyph::Run { style, .. } => style.fg,
                 g => panic!("{g:?}"),
             };
             assert_eq!(plain_fg, theme.term_fg);
+        }
+    }
+
+    #[test]
+    fn default_text_on_ansi_black_background_is_readable() {
+        // SGR 40: the daemon gives the cell Dark's ansi[0] as its background.
+        for theme in [dark(), light()] {
+            let black = Cell {
+                bg: Rgb(0x3f, 0x3f, 0x46),
+                ..plain('v')
+            };
+            let (fg, bg) = cell_colors_in(theme, &black);
+            let r = contrast(fg, bg);
+            assert!(r >= 4.5, "{} {r:.2}", theme.name);
+            // Concealed text on the same background stays invisible.
+            let hidden = Cell {
+                hidden: true,
+                ..black
+            };
+            let (fg, bg) = cell_colors_in(theme, &hidden);
+            assert_eq!(fg, bg, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn unfocused_cursor_plate_keeps_inverse_text_readable() {
+        for theme in [dark(), light()] {
+            let inv = Cell {
+                inverse: true,
+                ..plain('R')
+            };
+            let g = row_glyphs(theme, std::slice::from_ref(&inv), None, None, Some(0));
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            let r = contrast(style.fg, theme.surface);
+            assert!(r >= 4.5, "{} {r:.2}", theme.name);
         }
     }
 }
