@@ -654,7 +654,7 @@ fn paint_plate(painter: &egui::Painter, at: egui::Pos2, status: &FileStatus) {
         rect.center(),
         Align2::CENTER_CENTER,
         letter,
-        fonts::strong(10.5),
+        fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().ink_on(color),
     );
 }

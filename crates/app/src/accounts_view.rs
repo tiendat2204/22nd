@@ -335,7 +335,7 @@ impl AccountsView {
                 egui::pos2(r.min.x + PAD, r.center().y),
                 egui::Align2::LEFT_CENTER,
                 format!("{} {busy}", Icon::LoaderCircle),
-                mono(10.5),
+                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
                 t().faint,
             );
             rule(ui.painter(), r, t().rule2);

@@ -513,8 +513,13 @@ fn quota_cell(ui: &mut Ui, rect: Rect, cell: &QuotaCell, now: SystemTime, _syste
             ui.painter().text(
                 pos2(x0 + 22.0, rect.min.y + 20.0),
                 Align2::LEFT_CENTER,
-                crate::sidebar::fit(ui.painter(), reason, mono(10.0), QUOTA_W - 40.0),
-                mono(10.0),
+                crate::sidebar::fit(
+                    ui.painter(),
+                    reason,
+                    mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+                    QUOTA_W - 40.0,
+                ),
+                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
                 t().faint,
             );
         }
@@ -558,7 +563,7 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
         pos2(bar.max.x + 48.0, y),
         Align2::LEFT_CENTER,
         reset,
-        mono(10.0),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().faint,
     );
 }
