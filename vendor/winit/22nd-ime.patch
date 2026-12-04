@@ -1,0 +1,54 @@
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -130,6 +130,9 @@
+     /// True if the current key event should be forwarded
+     /// to the application, even during IME
+     forward_key_to_app: Cell<bool>,
++
++    /// 22nd patch: the input method committed text during the current `keyDown`.
++    committed_in_key_down: Cell<bool>,
+ 
+     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+     accepts_first_mouse: bool,
+@@ -412,6 +415,17 @@
+                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                 self.ivars().ime_state.set(ImeState::Committed);
++                self.ivars().committed_in_key_down.set(true);
++            } else if self.ivars().committed_in_key_down.get()
++                && self.is_ime_enabled()
++                && !is_control
++            {
++                // 22nd patch: an input method can commit its marked text and then insert the
++                // key's own character in the same keystroke. Vietnamese Telex on Space calls
++                // insertText("git"), setMarkedText(""), insertText(" "). The key event is
++                // suppressed after a commit, so this second insertion is the only report of
++                // that character.
++                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+             }
+         }
+ 
+@@ -455,6 +469,7 @@
+             // Get the characters from the event.
+             let old_ime_state = self.ivars().ime_state.get();
+             self.ivars().forward_key_to_app.set(false);
++            self.ivars().committed_in_key_down.set(false);
+             let event = replace_event(event, self.option_as_alt());
+ 
+             // The `interpretKeyEvents` function might call
+@@ -495,6 +510,7 @@
+                     is_synthetic: false,
+                 });
+             }
++            self.ivars().committed_in_key_down.set(false);
+         }
+ 
+         #[method(keyUp:)]
+@@ -803,6 +819,7 @@
+             input_source: Default::default(),
+             ime_allowed: Default::default(),
+             forward_key_to_app: Default::default(),
++            committed_in_key_down: Default::default(),
+             marked_text: Default::default(),
+             accepts_first_mouse,
+             _ns_window: WeakId::new(&window.retain()),

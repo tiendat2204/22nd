@@ -186,6 +186,9 @@ impl TerminalView {
         };
 
         let mut find_scrolled = false;
+        // The bar closed this frame: the frame's typing was the field's (an input method
+        // commits the field's composition together with the Escape that closes it).
+        let mut find_closed = false;
         let platform = self.platform;
         if focused && ui.input_mut(|i| consume_view_key(i, platform, ViewKey::Find)) {
             self.find
@@ -198,6 +201,7 @@ impl TerminalView {
             if out.close {
                 self.close_find(&response);
                 keyboard = focused;
+                find_closed = true;
             }
             find_scrolled = out.scrolled;
         }
@@ -209,7 +213,8 @@ impl TerminalView {
 
         self.follow_selection(&screen);
         self.track_selection(ui, &response, &screen, origin, cell, size);
-        if self.handle_input(ui, &screen, keyboard, response.hovered(), cell.y) {
+        let typing = keyboard && !find_closed;
+        if self.handle_input(ui, &screen, typing, response.hovered(), cell.y) {
             if let Some(s) = self.backend.screen(self.id) {
                 screen = s;
                 self.follow_selection(&screen);
@@ -1767,6 +1772,46 @@ mod tests {
             }
             assert!(view.find().is_none(), "F3 does not open the bar");
             assert!(writes(&backend).is_empty(), "F3 is not typed");
+        }
+
+        /// Vietnamese Telex commits the field's composition when Escape closes the find bar:
+        /// the commit and the Escape arrive in one frame, and the text was the field's.
+        #[test]
+        fn text_committed_as_the_find_bar_closes_stays_out_of_the_shell() {
+            let (backend, mut view) = setup();
+            let ctx = egui::Context::default();
+            let r = rect(800.0, 600.0);
+            frame(&ctx, &mut view, r, true, vec![]);
+            let key = |key, modifiers| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let cmd = egui::Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            };
+            frame(&ctx, &mut view, r, true, vec![key(egui::Key::F, cmd)]);
+            frame(&ctx, &mut view, r, true, vec![]);
+            assert!(view.find().is_some(), "Cmd+F opened the bar");
+            frame(
+                &ctx,
+                &mut view,
+                r,
+                true,
+                vec![
+                    Event::Ime(egui::ImeEvent::Commit("fix".into())),
+                    key(egui::Key::Escape, egui::Modifiers::NONE),
+                ],
+            );
+            assert!(view.find().is_none(), "Escape closed the bar");
+            assert!(writes(&backend).is_empty(), "nothing reached the shell");
+            // The next frame's typing is the terminal's again.
+            frame(&ctx, &mut view, r, true, vec![Event::Text("a".into())]);
+            assert_eq!(writes(&backend), vec![Call::Write(7, b"a".to_vec())]);
         }
 
         #[test]
