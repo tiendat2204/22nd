@@ -302,9 +302,3 @@ pub(crate) fn parse_loop(
         notify();
     }
 }
-
-// TEMP(W1 T3): placeholder until T1's `osc::ShellState` lands; at merge delete this type, the
-// `pub use session::ShellState` line in lib.rs, and import `crate::ShellState` in `unix.rs`.
-/// Shell integration state (placeholder, see above).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ShellState {}

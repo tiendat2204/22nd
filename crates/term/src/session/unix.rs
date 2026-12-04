@@ -15,11 +15,12 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 
 use super::{
     lock, normalize, parse_loop, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
-    Parts, ShellState, TermEvent, Wakeup, WriterMsg,
+    Parts, TermEvent, Wakeup, WriterMsg,
 };
 use crate::screen::{self, Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::state;
+use crate::ShellState;
 
 /// A session taken out of its threads for handing to another process: the PTY master, the
 /// child's pid and the serialized terminal state. Produced and consumed by
