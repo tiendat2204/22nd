@@ -5,6 +5,8 @@ Run
 ---
 Unzip anywhere and double-click 22nd.exe. Nothing is installed; 22nd.ico is
 the app icon, kept alongside for shortcuts.
+The C runtime is linked into 22nd.exe (static MSVC CRT), so the
+"VC++ Redistributable" is not needed.
 
 Build from source
 -----------------
@@ -15,6 +17,10 @@ Build from source
 3. To produce this zip:
      pwsh scripts\windows\package-zip.ps1
    (output: dist\22nd-<version>-windows-x64.zip)
+   The static C runtime comes from .cargo\config.toml
+   (target-feature=+crt-static). Do not set RUSTFLAGS when building a
+   release: it replaces that setting and 22nd.exe would then need
+   VCRUNTIME140.dll.
 
 Limits in this W1 release
 -------------------------

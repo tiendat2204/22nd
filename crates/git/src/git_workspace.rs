@@ -8,6 +8,7 @@ use twenty2nd_client::workspace::{
     Worktree, WorktreeStatus,
 };
 
+use crate::pathnorm::same_path;
 use crate::registry::Registry;
 use crate::{diffstat, status, worktree};
 
@@ -30,7 +31,7 @@ impl GitWorkspace {
         guard(&self.registry)
             .repos()
             .iter()
-            .find(|r| r.root == repo)
+            .find(|r| same_path(&r.root, repo))
             .map(|r| r.kind)
     }
 
@@ -39,7 +40,7 @@ impl GitWorkspace {
         guard(&self.registry)
             .repos()
             .iter()
-            .find(|r| r.kind == RepoKind::Folder && r.root == path)
+            .find(|r| r.kind == RepoKind::Folder && same_path(&r.root, path))
             .map(|r| r.kind)
     }
 

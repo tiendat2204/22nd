@@ -69,8 +69,9 @@ pub fn commit_file(dir: &Path, name: &str, body: &str) {
     sh(dir, &["commit", "-q", "-m", name]);
 }
 
+/// What the crate reports for `p`: canonical, never a `\\?\` path on Windows.
 pub fn canon(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap()
+    twenty2nd_git::pathnorm::canonicalize(p).unwrap()
 }
 
 /// Repo at `<t>/repo` with a bare remote `<t>/remote.git` as `origin`, main pushed.

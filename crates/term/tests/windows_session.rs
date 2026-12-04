@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use twenty2nd_term::kill::terminate_session;
+use twenty2nd_term::shell::{encode_command, pwsh_integration_script};
 use twenty2nd_term::{CommandSpec, Exit, Screen, Session, Size};
 
-/// PowerShell with a profile can take a while to show its first prompt on a loaded runner.
+/// PowerShell can take a while to show its first prompt on a loaded runner.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn row_text(scr: &Screen, row: usize) -> String {
@@ -56,12 +57,39 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The default shell (PowerShell with the integration script) in `cwd`, at its first
-/// integrated prompt.
+/// Test-only, run before the integration script: nothing typed in a test reaches the owner's
+/// PSReadLine history file. Guarded: PSReadLine may be absent (or the option unknown).
+const NO_HISTORY: &str =
+    "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction Stop } catch {}\n";
+
+/// The default shell's program and environment, but isolated from the owner: `-NoProfile`
+/// (no `$PROFILE`) and history off, then the unchanged production integration script.
+/// Production still loads the profile; only these tests skip it.
+fn isolated_default_shell() -> CommandSpec {
+    let spec = CommandSpec::default_shell();
+    assert!(
+        spec.args.iter().any(|a| a == "-EncodedCommand"),
+        "default shell is not PowerShell: {spec:?}"
+    );
+    let script = format!("{NO_HISTORY}{}", pwsh_integration_script());
+    CommandSpec {
+        args: vec![
+            "-NoProfile".into(),
+            "-NoLogo".into(),
+            "-NoExit".into(),
+            "-EncodedCommand".into(),
+            encode_command(&script),
+        ],
+        ..spec
+    }
+}
+
+/// The default shell (PowerShell with the integration script, no profile, no history) in
+/// `cwd`, at its first integrated prompt.
 fn shell_in(cwd: &Path) -> Session {
     let spec = CommandSpec {
         cwd: Some(cwd.to_path_buf()),
-        ..CommandSpec::default_shell()
+        ..isolated_default_shell()
     };
     let s = Session::spawn(spec, Size { cols: 80, rows: 24 }).expect("spawn");
     wait(&s, "the integrated prompt", || {

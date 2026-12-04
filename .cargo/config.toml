@@ -1,0 +1,5 @@
+# Windows: link the MSVC C runtime statically, so 22nd.exe runs on a PC without the
+# "VC++ 2015-2022 Redistributable" (VCRUNTIME140.dll). No effect on macOS builds.
+# Note: a RUSTFLAGS environment variable replaces these flags entirely.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
