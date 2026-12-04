@@ -46,9 +46,7 @@ impl ShellState {
             ShellMark::CommandExecuted => self.phase = ShellPhase::Running,
             ShellMark::CommandFinished(code) => {
                 self.phase = ShellPhase::Unknown;
-                if code.is_some() {
-                    self.last_exit = *code;
-                }
+                self.last_exit = *code;
             }
         }
         self.integrated = true;
@@ -130,6 +128,7 @@ impl OscScanner {
 
                 (St::Overflow, BEL) => St::Ground,
                 (St::Overflow, ESC) => St::OverflowEsc,
+                (St::Overflow, 0x18 | 0x1a) => St::Ground,
                 (St::Overflow, _) => St::Overflow,
                 (St::OverflowEsc, b'\\') => St::Ground,
                 (St::OverflowEsc, b']') => {
@@ -137,7 +136,7 @@ impl OscScanner {
                     St::Osc
                 }
                 (St::OverflowEsc, ESC) => St::OverflowEsc,
-                (St::OverflowEsc, _) => St::Overflow,
+                (St::OverflowEsc, _) => St::Ground,
             };
         }
     }
@@ -155,7 +154,10 @@ fn parse_payload(p: &[u8]) -> Option<ShellMark> {
     let s = std::str::from_utf8(p).ok()?;
     let (ps, rest) = s.split_once(';')?;
     match ps {
-        "7" => parse_osc7(rest).map(ShellMark::Cwd),
+        "7" => is_local_osc7(rest)
+            .then(|| parse_osc7(rest))
+            .flatten()
+            .map(ShellMark::Cwd),
         "9" => {
             let path = rest.strip_prefix("9;")?;
             let path = match path.strip_prefix('"') {
@@ -170,14 +172,38 @@ fn parse_payload(p: &[u8]) -> Option<ShellMark> {
                 "A" => Some(ShellMark::PromptStart),
                 "B" => Some(ShellMark::CommandStart),
                 "C" => Some(ShellMark::CommandExecuted),
-                "D" => Some(ShellMark::CommandFinished(
-                    it.next().and_then(|c| c.trim().parse().ok()),
-                )),
+                "D" => Some(ShellMark::CommandFinished(it.next().and_then(|c| {
+                    // Clamp codes outside i32; u32-style codes wrap as on Windows.
+                    let c = c.trim();
+                    c.parse::<i32>()
+                        .ok()
+                        .or_else(|| c.parse::<u32>().ok().map(|u| u as i32))
+                        .or_else(|| {
+                            c.parse::<i64>()
+                                .ok()
+                                .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                        })
+                }))),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// True when the OSC 7 URI names this machine: empty host, `localhost`, or the machine
+/// hostname (from `COMPUTERNAME` / `HOSTNAME` when set). Remote (ssh) cwds are not usable.
+fn is_local_osc7(uri: &str) -> bool {
+    let Some(rest) = uri.get(7..) else {
+        return true; // parse_osc7 rejects it anyway
+    };
+    let host = &rest[..rest.find('/').unwrap_or(rest.len())];
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || ["COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(host))
 }
 
 /// `file://host/C:/Users/x%20y` -> `C:\Users\x y`; `file://host/Users/x` -> `/Users/x`;
@@ -189,6 +215,7 @@ pub fn parse_osc7(uri: &str) -> Option<String> {
     }
     let rest = &uri[7..];
     let path = &rest[rest.find('/')?..];
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
     let bytes = path.as_bytes();
     let mut dec = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -206,6 +233,9 @@ pub fn parse_osc7(uri: &str) -> Option<String> {
         }
     }
     let dec = String::from_utf8(dec).ok()?;
+    if dec.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let b = dec.as_bytes();
     if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
         let drive = (b[1] as char).to_ascii_uppercase();
@@ -305,7 +335,7 @@ mod tests {
 
     #[test]
     fn split_across_chunks_byte_by_byte() {
-        let data = b"ab\x1b]7;file://h/C:/a\x1b\\cd\x1b]133;D;2\x07";
+        let data = b"ab\x1b]7;file://localhost/C:/a\x1b\\cd\x1b]133;D;2\x07";
         let chunks: Vec<&[u8]> = data.chunks(1).collect();
         assert_eq!(
             scan(&chunks),
@@ -318,13 +348,13 @@ mod tests {
 
     #[test]
     fn oversized_payload_dropped_then_resync() {
-        let mut data = b"\x1b]7;file://h/".to_vec();
+        let mut data = b"\x1b]7;file://localhost/".to_vec();
         data.extend(std::iter::repeat_n(b'a', 5000));
         data.extend_from_slice(b"\x07\x1b]133;A\x07");
         assert_eq!(scan(&[&data]), vec![ShellMark::PromptStart]);
         // Exactly at the cap still works.
-        let mut ok = b"\x1b]7;file://h/".to_vec();
-        ok.extend(std::iter::repeat_n(b'a', MAX_PAYLOAD - 11));
+        let mut ok = b"\x1b]7;file://localhost/".to_vec();
+        ok.extend(std::iter::repeat_n(b'a', MAX_PAYLOAD - 19));
         ok.push(0x07);
         assert_eq!(scan(&[&ok]).len(), 1);
     }
@@ -351,8 +381,6 @@ mod tests {
         s.apply(&ShellMark::CommandFinished(Some(1)));
         assert_eq!(s.last_exit, Some(1));
         assert_ne!(s.phase, ShellPhase::Running);
-        s.apply(&ShellMark::CommandFinished(None));
-        assert_eq!(s.last_exit, Some(1));
     }
 
     #[test]
@@ -363,5 +391,121 @@ mod tests {
         s.apply(&ShellMark::PromptStart);
         s.apply(&ShellMark::CommandFinished(Some(0)));
         assert_eq!(s.cwd.as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn overflow_resyncs_on_esc_cancel_and_can() {
+        let long = |n: usize| {
+            let mut d = b"\x1b]7;file://localhost/".to_vec();
+            d.extend(std::iter::repeat_n(b'a', n));
+            d
+        };
+        // Unterminated overlong OSC, then a fresh OSC 7.
+        let mut d = long(5000);
+        d.extend_from_slice(b"\x1b]7;file://localhost/x\x07");
+        assert_eq!(scan(&[&d]), vec![ShellMark::Cwd("/x".into())]);
+        // ESC + non-backslash aborts the overflow; the following OSC is seen.
+        let mut d = long(5000);
+        d.extend_from_slice(b"\x1bX\x1b]133;A\x07");
+        assert_eq!(scan(&[&d]), vec![ShellMark::PromptStart]);
+        // CAN aborts the overflow; a bare 133 needs its own ESC ].
+        for c in [0x18u8, 0x1a] {
+            let mut d = long(5000);
+            d.push(c);
+            d.extend_from_slice(b"\x1b]133;B\x07");
+            assert_eq!(scan(&[&d]), vec![ShellMark::CommandStart]);
+        }
+    }
+
+    #[test]
+    fn fuzz_never_panics_and_finds_valid_sequences() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let valid: [(&[u8], ShellMark); 4] = [
+            (
+                b"\x1b]7;file://localhost/C:/a%20b\x07",
+                ShellMark::Cwd(r"C:\a b".into()),
+            ),
+            (b"\x1b]133;A\x1b\\", ShellMark::PromptStart),
+            (b"\x1b]133;D;3\x07", ShellMark::CommandFinished(Some(3))),
+            (b"\x1b]9;9;\"C:\\z\"\x07", ShellMark::Cwd(r"C:\z".into())),
+        ];
+        let specials = [
+            0x1bu8, b']', 0x07, b'\\', b'%', 0x18, 0x1a, b';', 0xc3, 0xa0, b'7',
+        ];
+        for _round in 0..300 {
+            let mut s = OscScanner::new();
+            let mut out = Vec::new();
+            // Garbage, sometimes huge.
+            let n = (rnd() % 6000) as usize;
+            let junk: Vec<u8> = (0..n)
+                .map(|_| {
+                    let r = rnd();
+                    if r % 3 == 0 {
+                        specials[(r >> 8) as usize % specials.len()]
+                    } else {
+                        (r >> 16) as u8
+                    }
+                })
+                .collect();
+            // Reset sequence (CAN, then a terminated ST), then a valid sequence.
+            let (seq, mark) = &valid[rnd() as usize % valid.len()];
+            let mut data = junk;
+            data.extend_from_slice(b"\x18\x18\x1b\\\x07");
+            data.extend_from_slice(seq);
+            let mut rest: &[u8] = &data;
+            while !rest.is_empty() {
+                let k = ((rnd() % 700) as usize + 1).min(rest.len());
+                s.feed(&rest[..k], &mut out);
+                assert!(s.buf.len() <= MAX_PAYLOAD);
+                rest = &rest[k..];
+            }
+            assert_eq!(out.last(), Some(mark));
+            let _ = parse_osc7(&String::from_utf8_lossy(&data));
+        }
+    }
+
+    #[test]
+    fn osc7_hardening() {
+        assert_eq!(parse_osc7("file://h/a%00b"), None);
+        assert_eq!(parse_osc7("file://h/a%1bb"), None);
+        assert_eq!(parse_osc7("file://h/a%0Ab"), None);
+        assert_eq!(parse_osc7("file://h/a/b?x=1#f").as_deref(), Some("/a/b"));
+        assert_eq!(parse_osc7("file://h/a/b#f").as_deref(), Some("/a/b"));
+    }
+
+    #[test]
+    fn osc7_remote_host_ignored_by_scanner() {
+        assert_eq!(
+            scan(&[b"\x1b]7;file://some.remote.example/home/x\x07"]),
+            vec![]
+        );
+        assert_eq!(
+            scan(&[b"\x1b]7;file:///home/x\x07\x1b]7;file://LocalHost/y\x07"]),
+            vec![
+                ShellMark::Cwd("/home/x".into()),
+                ShellMark::Cwd("/y".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn finished_without_code_clears_last_exit_and_big_codes_clamp() {
+        let mut s = ShellState::default();
+        s.apply(&ShellMark::CommandFinished(Some(1)));
+        s.apply(&ShellMark::CommandFinished(None));
+        assert_eq!(s.last_exit, None);
+        assert_eq!(
+            scan(&[b"\x1b]133;D;4294967295\x07\x1b]133;D;99999999999999\x07"]),
+            vec![
+                ShellMark::CommandFinished(Some(-1)),
+                ShellMark::CommandFinished(Some(i32::MAX))
+            ]
+        );
     }
 }
