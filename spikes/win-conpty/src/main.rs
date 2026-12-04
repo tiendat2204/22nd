@@ -86,18 +86,25 @@ fn encode_command(script: &str) -> String {
     out
 }
 
-/// `pwsh.exe` from PATH (zero-byte Store alias stubs skipped), else System32 Windows PowerShell.
+/// `pwsh.exe` from rooted PATH entries (zero-byte Store alias stubs skipped), else System32 Windows PowerShell.
 fn choose_shell() -> String {
     let name = if cfg!(windows) { "pwsh.exe" } else { "pwsh" };
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
+            // Rooted entries only: a relative or empty PATH entry would resolve against the cwd.
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(name);
             if std::fs::metadata(&cand).is_ok_and(|m| m.is_file() && m.len() > 0) {
                 return cand.to_string_lossy().into_owned();
             }
         }
     }
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|r| std::path::Path::new(r).is_absolute())
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
     format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
@@ -484,7 +491,12 @@ impl Spike {
             }
             let ch = cell_ref.c;
             if ch != ' ' && !cell_ref.flags.contains(Flags::HIDDEN) {
-                painter.text(pos, egui::Align2::LEFT_TOP, ch, font.clone(), fg);
+                // Base char plus combining marks (decomposed Vietnamese, e + U+0323).
+                let mut text = String::from(ch);
+                if let Some(marks) = cell_ref.zerowidth() {
+                    text.extend(marks);
+                }
+                painter.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), fg);
                 if cell_ref.flags.contains(Flags::UNDERLINE) {
                     painter.hline(r.x_range(), r.bottom() - 1.0, egui::Stroke::new(1.0, fg));
                 }
