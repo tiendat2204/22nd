@@ -13,9 +13,8 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
     # Vectors (OSC 7 URL for a ProviderPath, COMPUTERNAME=PC):
     #   C:\Users\a b        file://PC/C:/Users/a%20b
     #   C:\Việt              file://PC/C:/Vi%E1%BB%87t
-    #   \\srv\share\d       file://srv/share/d
-    #   \\srv\share         file://srv/share
-    #   \\srv                file://srv/
+    # UNC ProviderPath (OSC 9;9 instead of OSC 7, quoted, backslashes kept):
+    #   \\srv\share\d       ESC]9;9;"\\srv\share\d"BEL
     function global:__22nd_uri($s) {
         $enc = New-Object System.Text.StringBuilder
         foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($s)) {
@@ -55,18 +54,17 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
             try {
                 $loc = $executionContext.SessionState.Path.CurrentLocation
                 if ($loc.Provider.Name -eq 'FileSystem') {
-                    $p = $loc.ProviderPath.Replace('\', '/')
-                    if ($p.StartsWith('//')) {
-                        $rest = $p.Substring(2)
-                        $i = $rest.IndexOf('/')
-                        if ($i -lt 0) { $host22 = __22nd_uri $rest; $p = '' }
-                        else { $host22 = __22nd_uri $rest.Substring(0, $i); $p = $rest.Substring($i + 1) }
+                    $raw = $loc.ProviderPath
+                    if ($raw.StartsWith('\\')) {
+                        # UNC: OSC 7 with a remote host is ignored by the scanner, so use the
+                        # Windows Terminal form, which carries the full path.
+                        [void]$out.Append("$esc]9;9;`"$raw`"$bel")
                     } else {
+                        $p = $raw.Replace('\', '/').TrimStart('/')
                         $host22 = __22nd_uri ([string]$env:COMPUTERNAME)
-                        $p = $p.TrimStart('/')
+                        $encp = __22nd_uri $p
+                        [void]$out.Append("$esc]7;file://$host22/$encp$bel")
                     }
-                    $encp = __22nd_uri $p
-                    [void]$out.Append("$esc]7;file://$host22/$encp$bel")
                 }
             } catch {}
 

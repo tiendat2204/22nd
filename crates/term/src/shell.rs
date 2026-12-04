@@ -330,8 +330,8 @@ mod tests {
         assert!(s[call..].contains("$global:LASTEXITCODE = $lec"));
     }
 
-    /// Reference for the script's `__22nd_uri` and OSC 7 host/path split.
-    fn osc7_url(computer: &str, provider_path: &str) -> String {
+    /// Reference for what the script writes for a cwd (the OSC 7 or 9;9 sequence, BEL ended).
+    fn cwd_osc(computer: &str, provider_path: &str) -> String {
         fn enc(s: &str) -> String {
             s.bytes()
                 .map(|b| match b {
@@ -341,31 +341,27 @@ mod tests {
                 })
                 .collect()
         }
+        if provider_path.starts_with("\\\\") {
+            return format!("\x1b]9;9;\"{provider_path}\"\x07");
+        }
         let p = provider_path.replace('\\', "/");
-        let (host, path) = match p.strip_prefix("//") {
-            Some(rest) => match rest.split_once('/') {
-                Some((h, r)) => (enc(h), r.to_string()),
-                None => (enc(rest), String::new()),
-            },
-            None => (enc(computer), p.trim_start_matches('/').to_string()),
-        };
-        format!("file://{host}/{}", enc(&path))
+        format!(
+            "\x1b]7;file://{}/{}\x07",
+            enc(computer),
+            enc(p.trim_start_matches('/'))
+        )
     }
 
-    const OSC7_VECTORS: &[(&str, &str)] = &[
+    const CWD_VECTORS: &[(&str, &str)] = &[
         ("C:\\Users\\a b", "file://PC/C:/Users/a%20b"),
         ("C:\\Việt", "file://PC/C:/Vi%E1%BB%87t"),
-        ("\\\\srv\\share\\d", "file://srv/share/d"),
-        ("\\\\srv\\share", "file://srv/share"),
-        ("\\\\srv", "file://srv/"),
     ];
 
     #[test]
-    fn osc7_vectors_match_reference_and_script_comment() {
+    fn local_cwd_vectors_match_reference_and_script_comment() {
         let s = pwsh_integration_script();
-        for (path, url) in OSC7_VECTORS {
-            assert_eq!(osc7_url("PC", path), *url, "{path}");
-            // The script documents the same vector, with the same spacing-insensitive text.
+        for (path, url) in CWD_VECTORS {
+            assert_eq!(cwd_osc("PC", path), format!("\x1b]7;{url}\x07"), "{path}");
             assert!(s.contains(path) && s.contains(url), "script lacks {url}");
         }
         for want in [
@@ -373,10 +369,25 @@ mod tests {
             "UTF8.GetBytes($s)",
             "'[A-Za-z0-9._~/:-]'",
             "'%{0:X2}'",
-            "$host22 = __22nd_uri $rest.Substring(0, $i); $p = $rest.Substring($i + 1)",
             "$host22 = __22nd_uri ([string]$env:COMPUTERNAME)",
         ] {
             assert!(s.contains(want), "script lacks {want}");
+        }
+    }
+
+    #[test]
+    fn unc_cwd_uses_osc_9_9_and_the_scanner_keeps_the_full_path() {
+        let s = pwsh_integration_script();
+        // The script's exact emission for UNC, and its documented vector.
+        assert!(s.contains(r#"[void]$out.Append("$esc]9;9;`"$raw`"$bel")"#));
+        assert!(s.contains(r#"ESC]9;9;"\\srv\share\d"BEL"#));
+        assert!(s.contains(r"$raw.StartsWith('\\')"));
+        for path in [r"\\srv\share\d", r"\\srv\share", r"\\srv\share\Việt nam"] {
+            let bytes = cwd_osc("PC", path);
+            let mut sc = crate::OscScanner::new();
+            let mut out = Vec::new();
+            sc.feed(bytes.as_bytes(), &mut out);
+            assert_eq!(out, vec![crate::ShellMark::Cwd(path.into())], "{path}");
         }
     }
 
@@ -389,11 +400,10 @@ mod tests {
     }
 
     #[test]
-    fn script_skips_d_without_new_command_and_keeps_unc_host() {
+    fn script_skips_d_without_new_command_and_skips_d_check() {
         let s = pwsh_integration_script();
         assert!(s.contains("Get-History -Count 1"));
         assert!(s.contains("$id -ne $global:__22nd_last_id"));
-        assert!(s.contains("StartsWith('//')"));
         assert!(s.contains("$exit = 0"));
     }
 
