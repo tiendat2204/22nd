@@ -306,12 +306,12 @@ pub fn consume_view_key(input: &mut InputState, p: Platform, vk: ViewKey) -> boo
 }
 
 /// A key with the modifiers that trigger it.
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
+#[cfg_attr(not(test), allow(dead_code))] // test helper
 pub type Chord = (Key, Modifiers);
 
 /// The chord tests press for `c` on `p` (the first binding when there are two). `None` for
 /// commands without a shortcut (`NewTab`: the launcher lists it).
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
+#[cfg_attr(not(test), allow(dead_code))] // test helper
 pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     let cmd = Modifiers {
         mac_cmd: true,

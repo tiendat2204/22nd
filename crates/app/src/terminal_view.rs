@@ -380,6 +380,10 @@ impl TerminalView {
                     ui.ctx().copy_text(text);
                 }
             }
+            // Windows Terminal dismisses the selection on copy, so the next Ctrl+C interrupts.
+            if self.platform == Platform::Windows {
+                self.selection = None;
+            }
         }
 
         let mut scrolled = false;
@@ -497,6 +501,10 @@ fn translate(
     cell_h: f32,
 ) -> Input {
     let duplicate = ime_duplicate_texts(events);
+    // egui-winit 0.38 reports Ctrl+C / Ctrl+X as Copy / Cut with no key event. Should a frame
+    // ever carry both, the key is the same press: drop it so ^C / ^X go out once.
+    let has_copy = events.iter().any(|e| matches!(e, Event::Copy));
+    let has_cut = events.iter().any(|e| matches!(e, Event::Cut));
     let mut input = Input::default();
     for (i, event) in events.iter().enumerate() {
         match event {
@@ -510,7 +518,11 @@ fn translate(
             Event::Copy | Event::Cut | Event::Paste(_) => {
                 match clipboard_action(p, event, has_selection) {
                     ClipAction::CopySelection => input.copy = true,
-                    ClipAction::Send(bytes) => input.bytes.extend(bytes),
+                    ClipAction::Send(bytes) => {
+                        // ^C / ^X go to the shell; an uncommitted composition is abandoned.
+                        input.preedit = Some(String::new());
+                        input.bytes.extend(bytes);
+                    }
                     ClipAction::Paste(text) => input
                         .bytes
                         .extend(encode_paste(&text, screen.bracketed_paste)),
@@ -534,6 +546,13 @@ fn translate(
                             _ => {}
                         },
                     }
+                    continue;
+                }
+                let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+                if p == Platform::Windows
+                    && ctrl_only
+                    && (*key == egui::Key::C && has_copy || *key == egui::Key::X && has_cut)
+                {
                     continue;
                 }
                 if let Some(k) = map_key(*key, *modifiers) {
@@ -1119,6 +1138,38 @@ mod tests {
     }
 
     #[test]
+    fn windows_copy_and_key_in_one_frame_send_etx_once() {
+        let ctrl_c = key(egui::Key::C, Modifiers::COMMAND | Modifiers::CTRL);
+        let ctrl_x = key(egui::Key::X, Modifiers::COMMAND | Modifiers::CTRL);
+        for events in [
+            vec![Event::Copy, ctrl_c.clone()],
+            vec![ctrl_c.clone(), Event::Copy],
+        ] {
+            assert_eq!(translate_on(W, &events, false).bytes, b"\x03", "{events:?}");
+            let input = translate_on(W, &events, true);
+            assert!(input.copy && input.bytes.is_empty(), "{events:?}");
+        }
+        assert_eq!(translate_on(W, &[Event::Cut, ctrl_x], false).bytes, b"\x18");
+        // Without a clipboard event in the frame, Ctrl+C is still the plain control byte.
+        assert_eq!(translate_on(W, &[ctrl_c], false).bytes, b"\x03");
+    }
+
+    #[test]
+    fn windows_interrupt_clears_the_preedit() {
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "vi".into(),
+            active_range_chars: None,
+        });
+        for ev in [Event::Copy, Event::Cut] {
+            let input = translate_on(W, &[preedit.clone(), ev.clone()], false);
+            assert_eq!(input.preedit.as_deref(), Some(""), "{ev:?}");
+        }
+        // A copy that only copies leaves the composition alone.
+        let input = translate_on(W, &[preedit, Event::Copy], true);
+        assert_eq!(input.preedit.as_deref(), Some("vi"));
+    }
+
+    #[test]
     fn windows_cut_sends_ctrl_x() {
         for sel in [false, true] {
             assert_eq!(
@@ -1140,8 +1191,17 @@ mod tests {
             translate_on(W, std::slice::from_ref(&paste), false).bytes,
             b"\x1b[200~a\nb\x1b[201~"
         );
+        let crlf = Event::Paste("a\r\nb".into());
+        assert_eq!(
+            translate_on(W, std::slice::from_ref(&crlf), false).bytes,
+            b"\x1b[200~a\rb\x1b[201~"
+        );
         let mut plain = screen();
         plain.bracketed_paste = false;
+        assert_eq!(
+            translate(W, &[crlf], &plain, false, true, 16.0).bytes,
+            b"a\rb"
+        );
         assert_eq!(
             translate(W, &[paste], &plain, false, true, 16.0).bytes,
             b"a\rb"
@@ -1383,6 +1443,77 @@ mod tests {
             let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
             assert_eq!(copied(&out), None);
             assert_eq!(writes(&backend), vec![Call::Write(7, vec![0x03])]);
+        }
+
+        #[test]
+        fn windows_copy_clears_the_selection_so_the_next_ctrl_c_interrupts() {
+            let ctrl_shift = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            };
+            let ctrl_shift_c = Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_shift,
+            };
+            for copy in [Event::Copy, ctrl_shift_c] {
+                let (backend, mut view, ctx) = windows_view(true);
+                let out = frame(
+                    &ctx,
+                    &mut view,
+                    rect(800.0, 600.0),
+                    true,
+                    vec![copy.clone()],
+                );
+                assert_eq!(copied(&out).as_deref(), Some("ell"), "{copy:?}");
+                assert!(
+                    view.selection.is_none(),
+                    "{copy:?}: copy dismisses the selection"
+                );
+                frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+                assert_eq!(
+                    writes(&backend),
+                    vec![Call::Write(7, vec![0x03])],
+                    "{copy:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn mac_copy_keeps_the_selection() {
+            let (backend, mut view) = setup();
+            view.set_platform(twenty2nd_os::Platform::Mac);
+            let screen = text_screen(&["hello"], 0);
+            backend.screens.lock().unwrap().insert(7, screen.clone());
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            let mut sel = crate::selection::Anchored::start(&screen, (1, 0));
+            sel.drag_to(&screen, (3, 0));
+            view.selection = Some(sel);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![Event::Copy]);
+            assert_eq!(copied(&out).as_deref(), Some("ell"));
+            assert!(view.selection.is_some());
+        }
+
+        #[test]
+        fn windows_f3_with_the_find_bar_closed_does_nothing() {
+            let (backend, mut view, ctx) = windows_view(false);
+            for m in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+                let f3 = Event::Key {
+                    key: egui::Key::F3,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: m,
+                };
+                frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![f3]);
+            }
+            assert!(view.find().is_none(), "F3 does not open the bar");
+            assert!(writes(&backend).is_empty(), "F3 is not typed");
         }
 
         #[test]

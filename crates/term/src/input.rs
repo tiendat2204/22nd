@@ -93,7 +93,8 @@ pub fn encode_text(text: &str) -> Vec<u8> {
 }
 
 /// Paste: wrapped in bracketed-paste markers when the program asked for it,
-/// otherwise newlines become CR like typed Enter.
+/// otherwise newlines become CR like typed Enter. Inside the markers CRLF becomes
+/// one CR (as unbracketed) and a lone LF or CR is kept as it is.
 ///
 /// C0 controls and DEL (except tab, LF, CR) are always stripped, so pasted text
 /// cannot contain the end marker, signal characters (Ctrl+C/D/Z) or any other
@@ -105,7 +106,7 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
         .collect();
     if bracketed {
         let mut out = b"\x1b[200~".to_vec();
-        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(text.replace("\r\n", "\r").as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -196,6 +197,17 @@ mod tests {
             encode_paste("a\u{3}b\u{4}c\td", true),
             b"\x1b[200~abc\td\x1b[201~"
         );
+    }
+
+    #[test]
+    fn bracketed_paste_folds_crlf_to_cr_and_keeps_lf() {
+        // CRLF is one line break (as unbracketed), a lone CR stays CR, and LF is unchanged
+        // so macOS sends the same bytes as before.
+        assert_eq!(
+            encode_paste("a\r\nb\rc\nd", true),
+            b"\x1b[200~a\rb\rc\nd\x1b[201~"
+        );
+        assert_eq!(encode_paste("a\r\nb\rc", false), b"a\rb\rc");
     }
 
     #[test]
