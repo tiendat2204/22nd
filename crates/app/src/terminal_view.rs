@@ -265,6 +265,7 @@ impl TerminalView {
         renderer.find_matches(&screen, &find_spans);
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
+            renderer.current_match_outline(t(), &find_spans);
         }
         // Focused pane in a focused window: filled block with the glyph in the terminal
         // background. Otherwise hollow.
@@ -765,6 +766,24 @@ struct Marks {
     plate_col: Option<usize>,
     /// Columns of the current find match (a solid `waiting` plate).
     matched: Option<std::ops::Range<u16>>,
+    /// Columns of the other find matches (a translucent `waiting` tint).
+    tinted: Vec<std::ops::Range<u16>>,
+}
+
+/// The tint the other find matches are painted with.
+fn match_tint(theme: &Theme) -> Color32 {
+    theme.waiting.gamma_multiply(0.3)
+}
+
+/// `tint` (premultiplied) painted over the opaque `under`.
+fn composite(tint: Color32, under: Color32) -> Color32 {
+    let keep = 255 - tint.a() as u16;
+    let mix = |t: u8, u: u8| (t as u16 + (u as u16 * keep + 127) / 255).min(255) as u8;
+    Color32::from_rgb(
+        mix(tint.r(), under.r()),
+        mix(tint.g(), under.g()),
+        mix(tint.b(), under.b()),
+    )
 }
 
 /// `fg` where it reads on `fill` (a selection or unfocused-cursor plate, which replaces the
@@ -791,6 +810,7 @@ fn row_glyphs(
         selected,
         plate_col,
         matched,
+        tinted,
     } = marks;
     let mut out = Vec::new();
     let mut run: Option<(usize, RunStyle, String)> = None;
@@ -811,7 +831,15 @@ fn row_glyphs(
             flush(&mut run, &mut out);
             continue;
         }
-        let (mut fg, _) = cell_colors_in(theme, cell);
+        let (mut fg, cell_bg) = cell_colors_in(theme, cell);
+        // The tint of a non-current match gets the same floor as a remapped pair: it must not
+        // push the text below 3:1 unless it already was.
+        if tinted.iter().any(|r| r.contains(&(col as u16))) {
+            let under = composite(match_tint(theme), cell_bg);
+            if !cell.hidden && contrast(fg, under) < contrast(fg, cell_bg).min(3.0) {
+                fg = theme.ink_on(under);
+            }
+        }
         // Topmost background under the glyph wins: cursor, then selection, then the current
         // find match (they paint over each other in that order).
         if matched.as_ref().is_some_and(|r| r.contains(&(col as u16))) {
@@ -940,10 +968,25 @@ impl Renderer<'_> {
             let fill = if s.current {
                 t().waiting
             } else {
-                t().waiting.gamma_multiply(0.3)
+                match_tint(t())
             };
             self.painter
                 .rect_filled(Rect::from_min_max(min, max), 0.0, fill);
+        }
+    }
+
+    /// An outline around the current match, drawn above the selection so it stays findable
+    /// when the selection's opaque fill covers its plate.
+    fn current_match_outline(&self, theme: &Theme, spans: &[find_bar::Span]) {
+        for s in spans.iter().filter(|s| s.current) {
+            let min = self.pos(s.col_start as usize, s.row as usize);
+            let max = self.pos(s.col_end as usize, s.row as usize) + egui::vec2(0.0, self.cell.y);
+            self.painter.rect_stroke(
+                Rect::from_min_max(min, max),
+                0.0,
+                Stroke::new(1.5, theme.waiting),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -969,10 +1012,16 @@ impl Renderer<'_> {
                 .iter()
                 .find(|s| s.current && s.row as usize == row)
                 .map(|s| s.col_start..s.col_end);
+            let tinted = spans
+                .iter()
+                .filter(|s| !s.current && s.row as usize == row)
+                .map(|s| s.col_start..s.col_end)
+                .collect();
             let marks = Marks {
                 selected,
                 plate_col,
                 matched,
+                tinted,
             };
             for glyph in row_glyphs(t(), cells, cursor_col, marks) {
                 match glyph {
@@ -2251,6 +2300,86 @@ mod tests {
                 .collect();
             let b = all.iter().find(|(t, _)| t == "b").expect("b drawn once");
             assert!(contrast(b.1, theme.waiting) >= 4.5, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn light_ansi_green_on_a_secondary_match_keeps_three_to_one() {
+        // SGR 32: Dark's ansi[2] on the default background.
+        let green = Cell {
+            fg: Rgb(0x4a, 0xde, 0x80),
+            ..plain('g')
+        };
+        for theme in [dark(), light()] {
+            let g = row_glyphs(
+                theme,
+                std::slice::from_ref(&green),
+                None,
+                Marks {
+                    tinted: std::iter::once(0..1).collect(),
+                    ..Marks::default()
+                },
+            );
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            let (own, bg) = cell_colors_in(theme, &green);
+            let under = composite(match_tint(theme), bg);
+            let floor = contrast(own, bg).min(3.0);
+            assert!(contrast(style.fg, under) >= floor, "{}", theme.name);
+            if theme.dark {
+                assert_eq!(style.fg, own, "Dark already passes: unchanged");
+            }
+        }
+        let l = light();
+        let (own, bg) = cell_colors_in(l, &green);
+        assert!(
+            contrast(own, composite(match_tint(l), bg)) < 3.0,
+            "needs the fix"
+        );
+    }
+
+    #[test]
+    fn current_match_outline_is_painted_over_a_selection() {
+        for theme in [dark(), light()] {
+            let ctx = egui::Context::default();
+            let mut strokes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter().clone();
+                let r = Renderer {
+                    painter: &painter,
+                    origin: egui::pos2(0.0, 0.0),
+                    cell: egui::vec2(8.0, 16.0),
+                    text_dy: 0.0,
+                    font: FontId::monospace(12.0),
+                    bold: FontId::monospace(12.0),
+                };
+                let spans = [find_bar::Span {
+                    row: 0,
+                    col_start: 1,
+                    col_end: 4,
+                    current: true,
+                }];
+                r.current_match_outline(theme, &spans);
+            });
+            out.textures_delta.clear();
+            for c in &out.shapes {
+                collect_rects(&c.shape, &mut strokes);
+            }
+            let hit: Vec<_> = strokes
+                .iter()
+                .filter(|r| r.stroke.color == theme.waiting && r.stroke.width > 1.0)
+                .collect();
+            assert_eq!(hit.len(), 1, "{}", theme.name);
+            assert!((hit[0].rect.width() - 24.0).abs() < 0.01);
+        }
+    }
+
+    fn collect_rects(s: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            _ => {}
         }
     }
 }
