@@ -64,13 +64,19 @@ pub fn data_root_for(p: Platform, env: &dyn Fn(&str) -> Option<OsString>) -> io:
     }
     match p {
         Platform::Mac => {
-            let home = PathBuf::from(get("HOME").ok_or_else(|| {
+            let mut home = get("HOME").ok_or_else(|| {
                 invalid(
                     io::ErrorKind::NotFound,
                     "neither TWENTY2ND_HOME nor HOME is set".into(),
                 )
-            })?);
-            Ok(home.join("Library/Application Support/22nd"))
+            })?;
+            // macOS separators on every host (the rules are testable from Windows too);
+            // byte-identical to `Path::join` on macOS.
+            if !home.to_string_lossy().ends_with('/') {
+                home.push("/");
+            }
+            home.push("Library/Application Support/22nd");
+            Ok(PathBuf::from(home))
         }
         Platform::Windows => {
             let appdata = get("APPDATA").ok_or_else(|| {
