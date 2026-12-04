@@ -24,9 +24,14 @@ pub fn isolate_git() {
 
 pub fn tmp() -> TempDir {
     isolate_git();
+    // macOS keeps /tmp (short paths); Windows has no /tmp, so its temp dir.
+    #[cfg(not(windows))]
+    let root = std::path::PathBuf::from("/tmp");
+    #[cfg(windows)]
+    let root = std::env::temp_dir();
     tempfile::Builder::new()
         .prefix("t22-")
-        .tempdir_in("/tmp")
+        .tempdir_in(root)
         .unwrap()
 }
 

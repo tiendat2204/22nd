@@ -707,6 +707,7 @@ mod tests {
         assert!(w.truncated);
     }
 
+    #[cfg(unix)]
     #[test]
     fn untracked_skips_fifo_and_symlink() {
         let d = repo();
