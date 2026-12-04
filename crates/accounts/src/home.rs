@@ -152,6 +152,10 @@ impl AccountsHome {
         let report = match sel {
             Selection::System => SyncReport::default(),
             Selection::Account(id) => {
+                // Windows: refuse before touching the registry (a load may rename a bad file).
+                if cfg!(windows) {
+                    return Err(windows_unsupported());
+                }
                 if !self.accounts(tool)?.iter().any(|a| &a.id == id) {
                     return Err(AccountError::NotFound(id.clone()));
                 }
