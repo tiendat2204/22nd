@@ -482,13 +482,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
 
 /// Bar colour by how full the window is.
 pub fn bar_color(pct: u8) -> Color32 {
-    if pct >= quota::DANGER_PCT {
-        t().error
-    } else if pct >= quota::WARN_PCT {
-        t().waiting
-    } else {
-        t().fg
-    }
+    quota::level_color(pct)
 }
 
 fn quota_cell(ui: &mut Ui, rect: Rect, cell: &QuotaCell, now: SystemTime, _system_claude: bool) {

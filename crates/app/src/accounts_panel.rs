@@ -810,35 +810,23 @@ impl AccountsPanel {
         }
     }
 
-    /// The status-line quota: the tightest window of the account the owner uses for `tool`
-    /// (`None`: the first installed tool with a report). Nothing while quota is off or unknown.
-    pub fn status_quota(
-        &self,
-        focus: Option<(Tool, Option<AccountRef>)>,
-    ) -> Option<crate::quota::StatusQuota> {
-        let usage = self.usage.as_ref()?;
-        let candidates: Vec<(Tool, Option<AccountRef>)> = match focus {
-            // An agent runs in the focused pane: its own account. When that account is not
-            // known (an adopted agent) there is no quota: the picker's choice is not it.
-            Some((_, None)) => return None,
-            Some(f) => vec![f],
-            None => Tool::ALL
-                .into_iter()
-                .filter(|t| self.is_installed(*t))
-                .map(|t| (t, None))
-                .collect(),
+    /// One usage entry per installed provider, for its selected account. A provider whose
+    /// quota is off or not fetched yet has none.
+    pub fn active_usage(&self) -> Vec<crate::quota::ProviderUsage> {
+        let Some(usage) = self.usage.as_ref() else {
+            return Vec::new();
         };
-        candidates.into_iter().find_map(|(tool, account)| {
-            let account = match account {
-                Some(a) => a,
-                None => match self.selection_of(tool)? {
+        Tool::ALL
+            .into_iter()
+            .filter(|t| self.is_installed(*t))
+            .filter_map(|tool| {
+                let account = match self.selection_of(tool)? {
                     Selection::System => AccountRef::System,
                     Selection::Account(id) => AccountRef::Account(id),
-                },
-            };
-            let entry = usage.entry(&UsageTarget { tool, account })?;
-            crate::quota::status_quota(entry.latest.as_ref()?)
-        })
+                };
+                crate::quota::provider_usage(&usage.entry(&UsageTarget { tool, account })?)
+            })
+            .collect()
     }
 
     /// The tool is set up here: config dir or accounts, or its binary is on the login `PATH`.

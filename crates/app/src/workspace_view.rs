@@ -2726,11 +2726,7 @@ impl WorkspaceView {
         let mut m = self.status_model(model);
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
-        m.quota = self.accounts.status_quota(match m.focus.agent {
-            Some("claude") => Some((Tool::Claude, m.focus.account_ref.clone())),
-            Some("codex") => Some((Tool::Codex, m.focus.account_ref.clone())),
-            _ => None,
-        });
+        m.quota = self.accounts.active_usage();
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.

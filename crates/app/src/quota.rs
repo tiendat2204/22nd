@@ -4,22 +4,26 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Painter, Rect};
 use twenty2nd_accounts::{AccountsHome, Tool};
+use twenty2nd_ui::theme::t;
 use twenty2nd_usage::{
     FetchControl, Fetcher, LiveFetcher, ServiceConfig, UsageEntry, UsageReport, UsageService,
-    UsageStatus, UsageTarget, Window,
+    UsageStatus, UsageTarget, Window, LABEL_5H, LABEL_WEEK,
 };
 
 use crate::accounts_panel::PathProbe;
 use crate::wiring::ShellEnvSource;
 
-/// A window at or above this percent is drawn in the warning colour.
-pub const WARN_PCT: u8 = 80;
-/// At or above this percent the bar is red.
-pub const DANGER_PCT: u8 = 95;
+/// A window at or above this percent is drawn in the warning (yellow) colour.
+pub const WARN_PCT: u8 = 60;
+/// Above this percent (86 and up) the bar is red; 60 to 85 is yellow.
+pub const DANGER_PCT: u8 = 85;
+/// At or above this percent the ⚙ button shows its attention dot.
+#[allow(dead_code, reason = "lights the gear dot in the usage popover task")]
+pub const BADGE_PCT: u8 = 80;
 
 /// The live fetcher, built the first time the service asks (on the service thread, which may
 /// block): it needs the owner's login-shell `PATH`. Kept once that `PATH` was read; until then
@@ -77,31 +81,107 @@ pub fn tightest(report: &UsageReport) -> Option<&Window> {
     report.windows.iter().max_by_key(|w| w.used_pct)
 }
 
-/// What the status line says: the tool in CAPS, the window and its percent
-/// (`CLAUDE 5h 42%`).
-pub fn status_text(tool: Tool, window: &Window) -> String {
-    format!(
-        "{} {} {}%",
-        tool.name().to_uppercase(),
-        window.label,
-        window.used_pct
-    )
+/// Bar and percent colour by how full the window is: under [`WARN_PCT`] running (green),
+/// up to [`DANGER_PCT`] waiting (yellow), above it error (red).
+pub fn level_color(pct: u8) -> Color32 {
+    if pct > DANGER_PCT {
+        t().error
+    } else if pct >= WARN_PCT {
+        t().waiting
+    } else {
+        t().running
+    }
 }
 
-/// The status-line segment for `report`, when it has a window.
-pub fn status_quota(report: &UsageReport) -> Option<StatusQuota> {
-    let w = tightest(report)?;
-    Some(StatusQuota {
-        text: status_text(report.tool, w),
-        pct: w.used_pct,
+/// One usage window as a bar. `pct: None` is unknown: an empty grey bar and "—".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bar {
+    pub label: String,
+    pub pct: Option<u8>,
+    pub resets_at: Option<SystemTime>,
+}
+
+impl Bar {
+    fn known(w: &Window) -> Bar {
+        Bar {
+            label: w.label.clone(),
+            pct: Some(w.used_pct),
+            resets_at: w.resets_at,
+        }
+    }
+
+    fn unknown(label: &str) -> Bar {
+        Bar {
+            label: label.to_owned(),
+            pct: None,
+            resets_at: None,
+        }
+    }
+}
+
+/// What one provider's selected account has: the 5 h and weekly bars the status line draws,
+/// and every window for the popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderUsage {
+    pub tool: Tool,
+    pub five_h: Option<Bar>,
+    pub week: Option<Bar>,
+    pub all: Vec<Bar>,
+}
+
+/// The bars for `entry`. `None` when quota is off or nothing was fetched yet. A failed fetch
+/// keeps the last good windows; with none, the 5 h and weekly bars are unknown (`pct: None`).
+pub fn provider_usage(entry: &UsageEntry) -> Option<ProviderUsage> {
+    let latest = entry.latest.as_ref()?;
+    let tool = entry.target.tool;
+    let windows = match &latest.status {
+        UsageStatus::Disabled => return None,
+        UsageStatus::Ok => Some(&latest.windows),
+        UsageStatus::Unknown(_) => entry.last_ok.as_ref().map(|r| &r.windows),
+    };
+    let Some(windows) = windows else {
+        let (five, week) = (Bar::unknown(LABEL_5H), Bar::unknown(LABEL_WEEK));
+        return Some(ProviderUsage {
+            tool,
+            five_h: Some(five.clone()),
+            week: Some(week.clone()),
+            all: vec![five, week],
+        });
+    };
+    let by_label = |label: &str| windows.iter().find(|w| w.label == label).map(Bar::known);
+    Some(ProviderUsage {
+        tool,
+        five_h: by_label(LABEL_5H),
+        week: by_label(LABEL_WEEK),
+        all: windows.iter().map(Bar::known).collect(),
     })
 }
 
-/// A status-line quota segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusQuota {
-    pub text: String,
-    pub pct: u8,
+/// A bar: `surface` track, `level_color` fill, radius 3. `None` is an empty track.
+pub fn draw_bar(painter: &Painter, rect: Rect, pct: Option<u8>) {
+    painter.rect_filled(rect, 3.0, t().surface);
+    if let Some(pct) = pct {
+        let w = rect.width() * f32::from(pct.min(100)) / 100.0;
+        if w > 0.0 {
+            // At least a rounded dot wide, so a low percent still shows.
+            let w = w.max(rect.height());
+            let fill = Rect::from_min_size(rect.min, egui::vec2(w, rect.height()));
+            painter.rect_filled(fill, 3.0, level_color(pct));
+        }
+    }
+}
+
+/// `3d 4h`, `2h 10m` or `12m` (`sep` between the units); minutes round up.
+fn span(left: Duration, sep: &str) -> String {
+    let mins = left.as_secs().div_ceil(60);
+    let (d, h, m) = (mins / 1440, mins / 60 % 24, mins % 60);
+    if d > 0 {
+        format!("{d}d{sep}{h}h")
+    } else if h > 0 {
+        format!("{h}h{sep}{m}m")
+    } else {
+        format!("{m}m")
+    }
 }
 
 /// `resets in 2h 10m`, `resets in 3d 4h`, `resets in 12m`; empty when unknown.
@@ -112,16 +192,14 @@ pub fn reset_text(resets_at: Option<SystemTime>, now: SystemTime) -> String {
     let Ok(left) = at.duration_since(now) else {
         return "resetting".to_owned();
     };
-    let mins = left.as_secs().div_ceil(60);
-    let (d, h, m) = (mins / 1440, mins / 60 % 24, mins % 60);
-    let span = if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 {
-        format!("{h}h {m}m")
-    } else {
-        format!("{m}m")
-    };
-    format!("resets in {span}")
+    format!("resets in {}", span(left, " "))
+}
+
+/// `3h35m`, `2d7h`, `12m` for the status line; empty when unknown or already past.
+pub fn reset_compact(resets_at: Option<SystemTime>, now: SystemTime) -> String {
+    resets_at
+        .and_then(|at| at.duration_since(now).ok())
+        .map_or_else(String::new, |left| span(left, ""))
 }
 
 /// `hh:mm` in local time.
@@ -202,8 +280,9 @@ pub fn last_updated(entries: &[UsageEntry]) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::t;
     use std::time::Duration;
-    use twenty2nd_usage::AccountRef;
+    use twenty2nd_usage::{AccountRef, LABEL_5H, LABEL_WEEK};
 
     fn target() -> UsageTarget {
         UsageTarget {
@@ -229,21 +308,63 @@ mod tests {
     }
 
     #[test]
-    fn status_text_is_tool_window_percent() {
-        assert_eq!(status_text(Tool::Claude, &w("5h", 42)), "CLAUDE 5h 42%");
-        assert_eq!(status_text(Tool::Codex, &w("week", 7)), "CODEX week 7%");
+    fn level_colors_at_59_60_85_86() {
+        assert_eq!(level_color(0), t().running);
+        assert_eq!(level_color(59), t().running);
+        assert_eq!(level_color(60), t().waiting);
+        assert_eq!(level_color(85), t().waiting);
+        assert_eq!(level_color(86), t().error);
+        assert_eq!(level_color(100), t().error);
     }
 
     #[test]
-    fn tightest_window_wins() {
-        let r = UsageReport::ok(&target(), vec![w("5h", 42), w("week", 61), w("Fable", 3)]);
-        assert_eq!(status_quota(&r).unwrap().text, "CLAUDE week 61%");
-        assert_eq!(
-            status_quota(&UsageReport::ok(&target(), vec![])),
-            None,
-            "no window, no segment"
-        );
-        assert_eq!(status_quota(&UsageReport::unknown(&target(), "x")), None);
+    fn picks_5h_and_week_by_label() {
+        let at = UNIX_EPOCH + Duration::from_secs(5);
+        let mut week = w(LABEL_WEEK, 61);
+        week.resets_at = Some(at);
+        let r = UsageReport::ok(&target(), vec![w("Fable", 3), week, w(LABEL_5H, 42)]);
+        let u = provider_usage(&entry(Some(r), None)).unwrap();
+        assert_eq!(u.tool, Tool::Claude);
+        let five = u.five_h.unwrap();
+        assert_eq!((five.label.as_str(), five.pct), ("5h", Some(42)));
+        let wk = u.week.unwrap();
+        assert_eq!((wk.pct, wk.resets_at), (Some(61), Some(at)));
+        assert_eq!(u.all.len(), 3, "every window, for the popover");
+        // A report with only a weekly window has no 5h bar.
+        let r = UsageReport::ok(&target(), vec![w(LABEL_WEEK, 9)]);
+        let u = provider_usage(&entry(Some(r), None)).unwrap();
+        assert!(u.five_h.is_none() && u.week.is_some());
+    }
+
+    #[test]
+    fn disabled_or_no_report_gives_no_usage() {
+        assert_eq!(provider_usage(&entry(None, None)), None);
+        let off = UsageReport::disabled(&target());
+        assert_eq!(provider_usage(&entry(Some(off), None)), None);
+    }
+
+    #[test]
+    fn unknown_without_last_ok_is_dash() {
+        let unknown = UsageReport::unknown(&target(), "network error");
+        let u = provider_usage(&entry(Some(unknown.clone()), None)).unwrap();
+        assert_eq!(u.five_h.as_ref().unwrap().pct, None);
+        assert_eq!(u.week.as_ref().unwrap().pct, None);
+        assert!(u.all.iter().all(|b| b.pct.is_none()));
+        // With a last good report the old windows stand in.
+        let ok = UsageReport::ok(&target(), vec![w(LABEL_5H, 42)]);
+        let u = provider_usage(&entry(Some(unknown), Some(ok))).unwrap();
+        assert_eq!(u.five_h.unwrap().pct, Some(42));
+    }
+
+    #[test]
+    fn compact_reset_spans() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |s| Some(now + Duration::from_secs(s));
+        assert_eq!(reset_compact(None, now), "");
+        assert_eq!(reset_compact(at(12 * 60), now), "12m");
+        assert_eq!(reset_compact(at(3 * 3600 + 35 * 60), now), "3h35m");
+        assert_eq!(reset_compact(at(2 * 86400 + 7 * 3600), now), "2d7h");
+        assert_eq!(reset_compact(Some(now - Duration::from_secs(5)), now), "");
     }
 
     #[test]
