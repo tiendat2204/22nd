@@ -151,9 +151,14 @@ impl Registry {
     }
 
     fn resolve(dir: &Path) -> Result<(PathBuf, RepoKind), WorkspaceError> {
-        let bare = cmd::run(dir, &["rev-parse", "--is-bare-repository"]);
-        let Ok(bare) = bare else {
-            return Ok((dir.to_owned(), RepoKind::Folder));
+        let bare = match cmd::run(dir, &["rev-parse", "--is-bare-repository"]) {
+            Ok(out) => out,
+            // Only git's own "not a git repository" makes a folder; a missing git.exe, a
+            // timeout or any other failure is reported, never saved as a Folder entry.
+            Err(WorkspaceError::Git { stderr, .. }) if stderr.contains("not a git repository") => {
+                return Ok((dir.to_owned(), RepoKind::Folder));
+            }
+            Err(e) => return Err(e),
         };
         if bare.trim() == "true" {
             return Err(WorkspaceError::BareRepo(dir.to_owned()));

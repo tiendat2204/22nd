@@ -37,7 +37,7 @@ Dùng lệnh này (không dùng zip) để thấy lỗi trong console. Log nằm
 | T1 | Mở app | Banner vàng "running without the daemon"; cửa sổ PowerShell có prompt | ☐ |
 | T2 | Nhìn header pane, rồi `cd` vài nơi | Header dạng `PS C:\…>` và đổi theo `cd` | ☐ |
 | T3 | `cd` vào `C:\Users\…\Tài liệu`, sang ổ `D:\`, vào UNC share (nếu có) | Header theo từng lần (UNC giữ `\\srv\share\path`) | ☐ |
-| T4 | Chạy `claude`, `codex` | Full-screen đúng: màu, spinner, cuộn, Esc; Shift+Tab đổi mode; Shift+Enter / Ctrl+Enter xuống dòng | ☐ |
+| T4 | Chạy `claude`, `codex` | Full-screen đúng: màu, spinner, cuộn, Esc; Shift+Tab đổi mode; Shift+Enter xuống dòng (Ctrl+Enter gửi Enter như trên macOS) | ☐ |
 | T5 | `ping -t localhost` rồi Ctrl+C | Dừng ping | ☐ |
 | T6 | Bôi chọn text, Ctrl+C; rồi Ctrl+C không chọn | Có chọn: copy, không gửi `^C`. Không chọn: ngắt lệnh | ☐ |
 | T7 | Bôi chọn, Ctrl+Shift+C (2 lần khi Claude đang chạy) | Copy; Claude **không** bị ngắt/thoát | ☐ |
