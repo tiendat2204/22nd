@@ -32,17 +32,24 @@ impl FileProbe for FsProbe {
 pub fn git_program() -> Result<&'static OsStr, WorkspaceError> {
     #[cfg(windows)]
     {
-        static GIT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static GIT: std::sync::OnceLock<Result<String, WorkspaceError>> =
+            std::sync::OnceLock::new();
         let found = GIT.get_or_init(|| {
-            let env: Vec<(String, String)> = std::env::vars().collect();
-            resolve_git_windows(&env, &FsProbe)
-        });
-        match found {
-            Some(p) => Ok(OsStr::new(p.as_str())),
-            None => Err(WorkspaceError::Git {
+            // var_os: `std::env::vars()` panics on a non-Unicode variable.
+            let env: Vec<(String, String)> = ["PATH"]
+                .iter()
+                .filter_map(|k| {
+                    std::env::var_os(k).map(|v| (k.to_string(), v.to_string_lossy().into_owned()))
+                })
+                .collect();
+            resolve_git_windows(&env, &FsProbe).ok_or_else(|| WorkspaceError::Git {
                 command: "git".into(),
                 stderr: "git.exe not found on PATH".into(),
-            }),
+            })
+        });
+        match found {
+            Ok(p) => Ok(OsStr::new(p.as_str())),
+            Err(e) => Err(e.clone()),
         }
     }
     #[cfg(not(windows))]

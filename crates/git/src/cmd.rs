@@ -167,9 +167,10 @@ pub fn git_env(p: Platform) -> &'static [(&'static str, &'static str)] {
 pub fn git(cwd: &Path, args: &[&str]) -> Command {
     let mut c = match program::git_program() {
         Ok(p) => Command::new(p),
-        // Never a PATH search (it could find a `git.exe` in the current directory): an absolute
-        // path that does not exist, so the spawn fails with NotFound.
-        Err(_) => Command::new("C:\\22nd-git-not-found\\git.exe"),
+        // Never a PATH search (it could find a `git.exe` in the current directory), and never a
+        // path anyone can create: `NUL` is a device name, so nothing can exist beneath it and
+        // the spawn fails. The text is `git_program().err()`, for the spawn site to map (G2).
+        Err(_) => Command::new("\\\\?\\NUL\\22nd-git-not-found"),
     };
     c.current_dir(cwd).args(args).stdin(Stdio::null());
     for (k, v) in git_env(Platform::CURRENT) {
@@ -346,8 +347,6 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    /// Final review S17: a reader whose pipe stays open (a daemonised helper holds it) is
-    /// stopped and joined once the grace ends, instead of being left blocked forever.
     #[test]
     fn windows_env_has_gcm_never() {
         assert!(git_env(Platform::Windows).contains(&("GCM_INTERACTIVE", "never")));
@@ -370,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn git_sets_exactly_the_platform_env() {
+    fn git_sets_the_platform_env() {
         let c = git(Path::new("."), &["status"]);
         for (k, v) in git_env(Platform::CURRENT) {
             assert!(c
@@ -390,6 +389,8 @@ mod tests {
         assert_eq!(v, std::ffi::OsStr::new(program::null_device()));
     }
 
+    /// Final review S17: a reader whose pipe stays open (a daemonised helper holds it) is
+    /// stopped and joined once the grace ends, instead of being left blocked forever.
     #[test]
     fn a_held_pipe_does_not_leak_its_reader() {
         let (held, read) = UnixStream::pair().unwrap();
