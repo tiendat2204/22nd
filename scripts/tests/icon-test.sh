@@ -66,3 +66,25 @@ pass "small_32_cells_are_2px"
 sips -z 32 32 "$T/rt.iconset/icon_512x512@2x.png" --out "$T/ds.png" >/dev/null
 cmp -s "$T/ds.png" "$T/rt.iconset/icon_32x32.png" && fail "small variant equals downscaled master"
 pass "small variant differs from master"
+
+# --- .ico ---
+ico="$T/a/22nd.ico"
+[ -f "$ico" ] || fail "ico missing"
+cmp "$T/a/22nd.ico" "$T/b/22nd.ico" || fail "ico not reproducible"
+cmp "$ico" "$root/crates/app/assets/icon/22nd.ico" || fail "committed 22nd.ico is stale (run make-icon.sh)"
+python3 - "$ico" <<'P' || fail "ico header"
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+assert d[:4] == b"\x00\x00\x01\x00", "magic"
+n = struct.unpack_from("<H", d, 4)[0]
+sizes = []
+for i in range(n):
+    w, h, _, _, planes, bpp, ln, off = struct.unpack_from("<BBBBHHII", d, 6 + 16 * i)
+    w = w or 256
+    assert w == (h or 256), "square"
+    assert d[off:off + 8] == b"\x89PNG\r\n\x1a\n", "png entry"
+    assert struct.unpack(">I", d[off + 16:off + 20])[0] == w, "png width matches entry"
+    sizes.append(w)
+assert sizes == [16, 24, 32, 48, 64, 128, 256], sizes
+P
+pass "ico header and 7 PNG entries (16 24 32 48 64 128 256)"
