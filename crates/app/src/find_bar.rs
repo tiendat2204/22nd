@@ -1019,7 +1019,7 @@ mod tests {
                 time: Some(self.time),
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
+                    egui::vec2(800.0, 700.0),
                 )),
                 ..Default::default()
             };

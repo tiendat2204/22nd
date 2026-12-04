@@ -7,9 +7,9 @@ use eframe::egui::{
 use crate::theme::MONO_BOLD;
 
 /// UI text size (chrome, not terminal cells).
-pub const UI: f32 = 12.5;
+pub const UI: f32 = twenty2nd_ui::tokens::FONT_BODY_SIZE;
 /// Small caps labels.
-pub const CAPS: f32 = 10.0;
+pub const CAPS: f32 = twenty2nd_ui::tokens::FONT_CAP_SIZE;
 
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)

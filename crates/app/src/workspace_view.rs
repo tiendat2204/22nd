@@ -2524,10 +2524,10 @@ impl WorkspaceView {
             }
             let text =
                 pane_header_right(session, info.and_then(|i| i.exit), is_provisional(session));
-            let g = ui.painter().layout_no_wrap(text, mono(UI), t().faint);
+            let label = pane_header_label_color();
+            let g = ui.painter().layout_no_wrap(text, mono(UI), label);
             let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
-            ui.painter()
-                .galley(r.min + egui::vec2(4.0, 0.0), g, t().faint);
+            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, label);
             if let Some(st) = &wt {
                 for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
                     .into_iter()
@@ -3634,6 +3634,11 @@ fn header_segs<'a>(
 
 /// Longest path (in characters) a Windows pane header shows whole.
 const PS_PATH_MAX_CHARS: usize = 32;
+
+/// Colour of the pane header's right-hand label (`[id]`): a label, so `dim`.
+pub(crate) fn pane_header_label_color() -> Color32 {
+    t().dim
+}
 
 /// The header's right text: `[id]`, `[id] exited 3`, `[…]` while the shell starts.
 pub fn pane_header_right(

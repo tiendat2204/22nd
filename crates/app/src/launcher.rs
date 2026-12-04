@@ -768,12 +768,12 @@ fn caption(ui: &mut Ui, text: &str, width: f32) {
     let galley = ui.painter().layout_job(fonts::tracked(
         &fonts::cap_text(text),
         fonts::cap(),
-        t().faint,
+        t().dim,
         FONT_CAP_TRACKING,
     ));
     let y = rect.center().y - galley.size().y / 2.0;
     ui.painter()
-        .galley(pos2(rect.min.x + PAD, y), galley, t().faint);
+        .galley(pos2(rect.min.x + PAD, y), galley, t().dim);
 }
 
 fn header(ui: &mut Ui, section: Section, width: f32) {

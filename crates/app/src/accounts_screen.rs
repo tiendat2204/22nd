@@ -127,7 +127,12 @@ impl Row<'_> {
 
 /// Caption: CAPS, tracked, faint.
 fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_job(tracked(&cap_text(text), mono(10.0), color, 1.4));
+    let galley = painter.layout_job(tracked(
+        &cap_text(text),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        color,
+        1.4,
+    ));
     let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
     painter.galley(rect.min, galley, color);
     rect
@@ -200,7 +205,7 @@ fn top_bar(ui: &mut Ui, bar: Rect, model: &ScreenModel, events: &mut Vec<ScreenE
             pos2(bar.max.x - PAD, bar.center().y),
             Align2::RIGHT_CENTER,
             format!("{} {busy}", Icon::LoaderCircle),
-            mono(10.5),
+            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
             t().faint,
         );
     }
@@ -260,7 +265,7 @@ fn tool_section(
         pos2(name.max.x + 12.0, head.center().y),
         Align2::LEFT_CENTER,
         state.tool.shared_display(),
-        mono(10.5),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().faint,
     );
     let add = controls::in_rect(ui, head, true, |ui| {
@@ -279,8 +284,13 @@ fn tool_section(
         ui.painter().text(
             pos2(note.min.x + 14.0, note.center().y),
             Align2::LEFT_CENTER,
-            crate::sidebar::fit(ui.painter(), MCP_NOTE, mono(10.5), note.width() - 28.0),
-            mono(10.5),
+            crate::sidebar::fit(
+                ui.painter(),
+                MCP_NOTE,
+                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+                note.width() - 28.0,
+            ),
+            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
             t().faint,
         );
         hline(ui.painter(), note.max.y - 0.5, note.x_range(), t().rule2);
@@ -375,7 +385,7 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
         if row.selected() {
             ui.label(
                 RichText::new(format!("{} default", Icon::Check))
-                    .font(mono(10.5))
+                    .font(mono(twenty2nd_ui::tokens::FONT_CAP_SIZE))
                     .color(t().fg),
             );
         }
@@ -393,10 +403,10 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
             crate::sidebar::fit(
                 ui.painter(),
                 &detail,
-                mono(10.5),
+                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
                 left.width() - 14.0 - 21.0 - 8.0,
             ),
-            mono(10.5),
+            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
             color,
         );
     }
@@ -523,8 +533,13 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
     painter.text(
         pos2(x0, y),
         Align2::LEFT_CENTER,
-        crate::sidebar::fit(painter, &w.label, mono(10.5), 52.0),
-        mono(10.5),
+        crate::sidebar::fit(
+            painter,
+            &w.label,
+            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+            52.0,
+        ),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().dim,
     );
     let bar = Rect::from_min_size(pos2(x0 + 58.0, y - BAR_H / 2.0), vec2(BAR_W, BAR_H));
@@ -535,7 +550,7 @@ fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
         pos2(bar.max.x + 8.0, y),
         Align2::LEFT_CENTER,
         format!("{}%", w.used_pct),
-        mono(10.5),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().fg,
     );
     let reset = quota::reset_text(w.resets_at, now);
@@ -569,7 +584,11 @@ fn settings_section(ui: &mut Ui, model: &ScreenModel, events: &mut Vec<ScreenEve
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
         ui.add_space(8.0);
-        ui.label(RichText::new(updated).font(mono(10.5)).color(t().faint));
+        ui.label(
+            RichText::new(updated)
+                .font(mono(twenty2nd_ui::tokens::FONT_CAP_SIZE))
+                .color(t().faint),
+        );
         clicked
     });
     if refresh {
@@ -623,9 +642,12 @@ fn switch_row(
         fonts::strong(12.5),
         t().fg,
     );
-    let galley = ui
-        .painter()
-        .layout(note.to_owned(), mono(10.5), t().faint, text_w);
+    let galley = ui.painter().layout(
+        note.to_owned(),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        t().faint,
+        text_w,
+    );
     ui.painter()
         .galley(pos2(c.min.x + 14.0, c.min.y + 32.0), galley, t().faint);
     let sw = Rect::from_min_size(
@@ -649,9 +671,12 @@ fn switch_row(
     };
     let fill = if enabled { fill } else { t().surface };
     ui.painter().rect_filled(sw, 0.0, fill);
-    let galley = ui
-        .painter()
-        .layout_job(tracked(text, fonts::strong(10.5), fg, FONT_CAP_TRACKING));
+    let galley = ui.painter().layout_job(tracked(
+        text,
+        fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        fg,
+        FONT_CAP_TRACKING,
+    ));
     let at = Align2::CENTER_CENTER.anchor_size(sw.center(), galley.size());
     ui.painter().galley(at.min, galley, fg);
     hline(ui.painter(), c.max.y - 0.5, c.x_range(), t().rule2);

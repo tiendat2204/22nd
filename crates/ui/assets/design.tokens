@@ -41,17 +41,17 @@ color.scrim = #09090b96           # band dim over the window behind it, rgba(9,9
 color.drop_zone = #fafafa14       # M5 tab groups: where a dragged tab lands, fg at 8 %
 
 # Type
-font.body_size = 12.5             # ui-2 html, body font size
+font.body_size = 13               # ui-2 html, body font size
 font.body_line = 20               # ui-2 html, body line height
-font.term_size = 12.5             # ui-2 .term font-size
-font.term_line = 19               # ui-2 .term line-height
-font.side_size = 12               # ui-1 html, body font size
-font.side_line = 18               # ui-1 html, body line height
-font.cap_size = 10                # ui-1 .cap font-size (uppercase)
+font.term_size = 14               # ui-2 .term font-size
+font.term_line = 22               # ui-2 .term line-height
+font.side_size = 13               # ui-1 html, body font size
+font.side_line = 20               # ui-1 html, body line height
+font.cap_size = 11                # ui-1 .cap font-size (uppercase)
 font.cap_tracking = 1.2           # ui-1 .cap letter-spacing .12em
-font.state_size = 10              # ui-1 .st font-size (RUN/WAIT/IDLE)
+font.state_size = 11              # ui-1 .st font-size (RUN/WAIT/IDLE)
 font.state_tracking = 0.8         # ui-1 .st letter-spacing .08em
-font.status_size = 12             # ui-2 .status font-size
+font.status_size = 13             # ui-2 .status font-size
 font.title_size = 18              # ui-2 .title .doto font-size (Doto 900)
 font.side_title_size = 26         # ui-1 .shead WORKTREES font-size (Doto 900)
 font.side_title_tracking = 0.52   # ui-1 .shead WORKTREES letter-spacing .02em

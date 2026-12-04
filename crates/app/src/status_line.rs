@@ -212,7 +212,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             prio::PID,
             false,
             vec![
-                Part::Text("pid".into(), t().faint),
+                Part::Text("pid".into(), t().dim),
                 Part::Text(pid.to_string().into(), t().dim),
             ],
         ));
@@ -500,7 +500,7 @@ pub fn usage_items(u: &ProviderUsage, detail: Detail, now: SystemTime) -> Vec<UI
         let reset = quota::reset_compact(bar.resets_at, now);
         if detail == Detail::Full && !reset.is_empty() {
             out.push(UItem::Gap(USAGE_GAP));
-            out.push(UItem::Text(reset, t().faint));
+            out.push(UItem::Text(reset, t().dim));
         }
     }
     out
@@ -799,7 +799,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
     if !m.tabs.is_empty() {
         let list = m.tabs.join("  ");
         if text_width(&painter, &list) <= left.available_width() {
-            text(&mut left, &list, t().faint);
+            text(&mut left, &list, t().dim);
         }
     }
     (diff_clicked, actions)
@@ -1203,6 +1203,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Text shapes of a render with the colour of their first section.
+    fn text_colors(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(t.fallback_color, |sec| sec.format.color),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_and_header_labels_use_dim() {
+        // Status line: the `pid` label and the tab list are labels, so `dim`, never `faint`.
+        let mut m = mockup();
+        m.focus = focused();
+        let cols = text_colors(&render(&m, 1400.0, 1.0));
+        let of = |s: &str| {
+            cols.iter()
+                .find(|(t, _)| t.contains(s))
+                .unwrap_or_else(|| panic!("no text containing {s:?}: {cols:?}"))
+                .1
+        };
+        assert_eq!(of("pid"), t().dim);
+        assert_eq!(of("1:claude*"), t().dim);
+        // Terminal pane header: its right-hand `[id]` label.
+        assert_eq!(crate::workspace_view::pane_header_label_color(), t().dim);
     }
 
     #[test]
