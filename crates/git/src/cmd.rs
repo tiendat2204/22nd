@@ -567,7 +567,7 @@ fn capture(
             ));
         }
     };
-    let kill = |child: &mut Child, notes: &mut Vec<String>| {
+    let kill = |child: &mut Child, notes: &mut Vec<String>| -> std::io::Result<ExitStatus> {
         end_job(notes);
         let _ = child.kill();
         match reap_bounded(child)? {
