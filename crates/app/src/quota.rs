@@ -287,6 +287,17 @@ mod tests {
     }
 
     #[test]
+    fn quota_cell_shows_dash_for_unavailable() {
+        let pending = UsageReport::unknown(&target(), twenty2nd_usage::WINDOWS_PENDING);
+        assert_eq!(
+            cell(Some(&entry(Some(pending), None))),
+            QuotaCell::Dash {
+                reason: "not on Windows yet".into()
+            }
+        );
+    }
+
+    #[test]
     fn unknown_keeps_the_last_good_value_in_the_reason() {
         let ok = UsageReport::ok(&target(), vec![w("5h", 42)]);
         let unknown = UsageReport::unknown(&target(), "network error");

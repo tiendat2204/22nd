@@ -56,6 +56,7 @@ impl FetchControl {
     }
 
     /// Cheap check for polling loops (no gate call).
+    #[cfg(unix)]
     pub(crate) fn flag(&self) -> &AtomicBool {
         &self.cancelled
     }

@@ -1,4 +1,5 @@
 //! Codex fetch through the real 22nd shim and a fake `codex` on PATH speaking JSON-RPC.
+#![cfg(unix)]
 
 mod common;
 

@@ -74,6 +74,24 @@ impl<B: PowerBackend> Drop for KeepAwake<B> {
     }
 }
 
+/// Holds nothing. The Windows stand-in until `SetThreadExecutionState` (W4).
+pub struct NullPower;
+
+impl PowerBackend for NullPower {
+    fn acquire(&mut self) -> bool {
+        true
+    }
+    fn release(&mut self) {}
+}
+
+/// The platform's power assertion: IOKit on macOS, [`NullPower`] elsewhere.
+pub fn default_power() -> Box<dyn PowerBackend + Send> {
+    #[cfg(target_os = "macos")]
+    return Box::new(IoKitBackend::default());
+    #[cfg(not(target_os = "macos"))]
+    return Box::new(NullPower);
+}
+
 #[cfg(target_os = "macos")]
 pub use iokit::IoKitBackend;
 
@@ -255,6 +273,21 @@ mod tests {
         l.borrow_mut().fail = false;
         k.set_running(2, true);
         assert!(k.is_held());
+    }
+
+    #[test]
+    fn null_backends_do_nothing() {
+        let mut p = NullPower;
+        assert!(p.acquire());
+        p.release();
+        let mut k = KeepAwake::new(NullPower, true);
+        k.set_running(1, true);
+        assert!(k.is_held());
+        k.set_running(1, false);
+        assert!(!k.is_held());
+        let mut d = default_power();
+        assert!(d.acquire());
+        d.release();
     }
 
     #[cfg(target_os = "macos")]

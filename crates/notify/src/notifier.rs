@@ -2,14 +2,21 @@
 
 use crate::policy::Notification;
 use std::io;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 /// Delivery may block (osascript takes ~100 ms, up to the 5 s kill timeout): call it from a
 /// background task, never the UI thread.
 pub trait Notifier {
     fn notify(&self, n: &Notification) -> io::Result<()>;
+
+    /// Short stable name of the delivery backend (tests and diagnostics).
+    fn name(&self) -> &'static str {
+        "custom"
+    }
 }
 
 /// Max chars of any text handed to the OS.
@@ -76,12 +83,15 @@ pub fn script(n: &Notification) -> String {
 }
 
 /// Kill osascript if it has not finished after this long.
+#[cfg(target_os = "macos")]
 pub const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The system `osascript`, by absolute path so `PATH` cannot substitute another program.
+#[cfg(target_os = "macos")]
 pub const OSASCRIPT: &str = "/usr/bin/osascript";
 
 /// The `osascript -e <script>` command for `n`, without a shell.
+#[cfg(target_os = "macos")]
 pub fn command(n: &Notification) -> Command {
     let mut c = Command::new(OSASCRIPT);
     c.arg("-e")
@@ -98,9 +108,15 @@ pub fn command(n: &Notification) -> Command {
 /// it shows (and a click on it opens) Script Editor, not 22nd. Avoiding that needs the
 /// UserNotifications framework from 22nd's own signed app bundle, which this crate does not
 /// do; a click on a banner therefore opens Script Editor.
+#[cfg(target_os = "macos")]
 pub struct OsascriptNotifier;
 
+#[cfg(target_os = "macos")]
 impl Notifier for OsascriptNotifier {
+    fn name(&self) -> &'static str {
+        "osascript"
+    }
+
     fn notify(&self, n: &Notification) -> io::Result<()> {
         let mut child = command(n).spawn()?;
         let start = Instant::now();
@@ -123,6 +139,28 @@ impl Notifier for OsascriptNotifier {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+}
+
+/// Posts nothing. The Windows stand-in until the WinRT toast notifier (W4), and the inert
+/// default elsewhere.
+pub struct NullNotifier;
+
+impl Notifier for NullNotifier {
+    fn notify(&self, _: &Notification) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "null"
+    }
+}
+
+/// The platform's delivery: `osascript` on macOS, [`NullNotifier`] elsewhere.
+pub fn default_notifier() -> Box<dyn Notifier + Send> {
+    #[cfg(target_os = "macos")]
+    return Box::new(OsascriptNotifier);
+    #[cfg(not(target_os = "macos"))]
+    return Box::new(NullNotifier);
 }
 
 /// Records notifications instead of posting them.
@@ -154,6 +192,7 @@ mod tests {
     }
 
     /// Final review S15: osascript runs by absolute path, with the script as one argument.
+    #[cfg(target_os = "macos")]
     #[test]
     fn runs_the_system_osascript_by_path() {
         let c = command(&n("t", "b"));
@@ -162,6 +201,23 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "-e");
         assert_eq!(args[1].to_str().unwrap(), script(&n("t", "b")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_notifier_is_osascript_on_mac() {
+        assert_eq!(default_notifier().name(), "osascript");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn default_notifier_is_null_off_mac() {
+        assert_eq!(default_notifier().name(), "null");
+    }
+
+    #[test]
+    fn null_notifier_does_nothing() {
+        assert!(NullNotifier.notify(&n("t", "b")).is_ok());
     }
 
     #[test]
