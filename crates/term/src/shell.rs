@@ -330,6 +330,64 @@ mod tests {
         assert!(s[call..].contains("$global:LASTEXITCODE = $lec"));
     }
 
+    /// Reference for the script's `__22nd_uri` and OSC 7 host/path split.
+    fn osc7_url(computer: &str, provider_path: &str) -> String {
+        fn enc(s: &str) -> String {
+            s.bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+                    b'.' | b'_' | b'~' | b'/' | b':' | b'-' => (b as char).to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect()
+        }
+        let p = provider_path.replace('\\', "/");
+        let (host, path) = match p.strip_prefix("//") {
+            Some(rest) => match rest.split_once('/') {
+                Some((h, r)) => (enc(h), r.to_string()),
+                None => (enc(rest), String::new()),
+            },
+            None => (enc(computer), p.trim_start_matches('/').to_string()),
+        };
+        format!("file://{host}/{}", enc(&path))
+    }
+
+    const OSC7_VECTORS: &[(&str, &str)] = &[
+        ("C:\\Users\\a b", "file://PC/C:/Users/a%20b"),
+        ("C:\\Việt", "file://PC/C:/Vi%E1%BB%87t"),
+        ("\\\\srv\\share\\d", "file://srv/share/d"),
+        ("\\\\srv\\share", "file://srv/share"),
+        ("\\\\srv", "file://srv/"),
+    ];
+
+    #[test]
+    fn osc7_vectors_match_reference_and_script_comment() {
+        let s = pwsh_integration_script();
+        for (path, url) in OSC7_VECTORS {
+            assert_eq!(osc7_url("PC", path), *url, "{path}");
+            // The script documents the same vector, with the same spacing-insensitive text.
+            assert!(s.contains(path) && s.contains(url), "script lacks {url}");
+        }
+        for want in [
+            "function global:__22nd_uri($s)",
+            "UTF8.GetBytes($s)",
+            "'[A-Za-z0-9._~/:-]'",
+            "'%{0:X2}'",
+            "$host22 = __22nd_uri $rest.Substring(0, $i); $p = $rest.Substring($i + 1)",
+            "$host22 = __22nd_uri ([string]$env:COMPUTERNAME)",
+        ] {
+            assert!(s.contains(want), "script lacks {want}");
+        }
+    }
+
+    #[test]
+    fn saved_prompt_is_never_called_twice() {
+        let s = pwsh_integration_script();
+        assert!(s.contains("try { $text = (& $global:__22nd_prompt) -join '' } catch {}"));
+        assert!(s.contains("$global:__22nd_prompt -and -not $called"));
+        assert_eq!(s.matches("& $global:__22nd_prompt").count(), 2);
+    }
+
     #[test]
     fn script_skips_d_without_new_command_and_keeps_unc_host() {
         let s = pwsh_integration_script();

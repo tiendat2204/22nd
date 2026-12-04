@@ -9,8 +9,26 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
     $global:__22nd_first = $true
     $global:__22nd_last_id = 0
 
+    # Percent-encodes UTF-8 bytes except A-Za-z0-9 . _ ~ / : -
+    # Vectors (OSC 7 URL for a ProviderPath, COMPUTERNAME=PC):
+    #   C:\Users\a b        file://PC/C:/Users/a%20b
+    #   C:\Việt              file://PC/C:/Vi%E1%BB%87t
+    #   \\srv\share\d       file://srv/share/d
+    #   \\srv\share         file://srv/share
+    #   \\srv                file://srv/
+    function global:__22nd_uri($s) {
+        $enc = New-Object System.Text.StringBuilder
+        foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($s)) {
+            $c = [char]$b
+            if ($c -match '[A-Za-z0-9._~/:-]') { [void]$enc.Append($c) }
+            else { [void]$enc.Append(('%{0:X2}' -f $b)) }
+        }
+        $enc.ToString()
+    }
+
     function global:prompt {
         $ok = $?
+        $called = $false
         $lec = Get-Variable -Scope Global -Name LASTEXITCODE -ValueOnly -ErrorAction Ignore
         try {
             $esc = [char]27
@@ -38,15 +56,17 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
                 $loc = $executionContext.SessionState.Path.CurrentLocation
                 if ($loc.Provider.Name -eq 'FileSystem') {
                     $p = $loc.ProviderPath.Replace('\', '/')
-                    if ($p.StartsWith('//')) { $host22 = ''; $p = $p.Substring(2) }
-                    else { $host22 = [string]$env:COMPUTERNAME; $p = $p.TrimStart('/') }
-                    $enc = New-Object System.Text.StringBuilder
-                    foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($p)) {
-                        $c = [char]$b
-                        if ($c -match '[A-Za-z0-9._~/:-]') { [void]$enc.Append($c) }
-                        else { [void]$enc.Append(('%{0:X2}' -f $b)) }
+                    if ($p.StartsWith('//')) {
+                        $rest = $p.Substring(2)
+                        $i = $rest.IndexOf('/')
+                        if ($i -lt 0) { $host22 = __22nd_uri $rest; $p = '' }
+                        else { $host22 = __22nd_uri $rest.Substring(0, $i); $p = $rest.Substring($i + 1) }
+                    } else {
+                        $host22 = __22nd_uri ([string]$env:COMPUTERNAME)
+                        $p = $p.TrimStart('/')
                     }
-                    [void]$out.Append("$esc]7;file://$host22/$($enc.ToString())$bel")
+                    $encp = __22nd_uri $p
+                    [void]$out.Append("$esc]7;file://$host22/$encp$bel")
                 }
             } catch {}
 
@@ -57,7 +77,8 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
                 # Give the saved prompt the failure state it would have seen unwrapped.
                 $global:LASTEXITCODE = $lec
                 if (-not $ok) { Write-Error 'x' -ErrorAction Ignore }
-                $text = (& $global:__22nd_prompt) -join ''
+                $called = $true
+                try { $text = (& $global:__22nd_prompt) -join '' } catch {}
                 $global:LASTEXITCODE = $lec
             }
             if ($null -eq $text) {
@@ -68,7 +89,7 @@ if (-not (Get-Variable -Scope Global -Name __22nd_integrated -ErrorAction Ignore
             $out.ToString()
         } catch {
             $fb = $null
-            try { if ($global:__22nd_prompt) { $fb = (& $global:__22nd_prompt) -join '' } } catch {}
+            try { if ($global:__22nd_prompt -and -not $called) { $fb = (& $global:__22nd_prompt) -join '' } } catch {}
             if ($null -eq $fb) { $fb = 'PS ' + $PWD.Path + [char]62 + ' ' }
             $fb
         }
