@@ -26,3 +26,5 @@ UI wiring later (status bar quota segment, Accounts screen quota, Cmd+F bar, dif
   3. inactive group's find field keeps egui focus after group switch.
   4. narrow group tab bar drops Close Group → compact/overflow controls.
 - Owner decision 2026-12-03: closing a group merges its tabs into the neighbour, kills nothing (kept).
+- 2026-12-04: full workspace 966/0 x2 on m4 4724ea9. Owner asked for a Windows version; brainstorming started (open question: native PowerShell vs WSL for claude/codex).
+- Codex (find, deferred): #2 daemon-mode Find doesn't refresh when the match arrives off-screen while scrolled back over identical rows (needs a buffer revision on screen updates, protocol change); #3 in-process Find one-row shift when output lands between the last tracker update and an Enter-triggered search. Both narrow; queued for the next Find round.
