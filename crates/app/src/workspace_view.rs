@@ -28,7 +28,7 @@ use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
-use crate::shortcuts::{command_for_typed, Command, Platform};
+use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
@@ -3581,8 +3581,6 @@ pub fn pane_header_right(
 fn take_commands(ui: &egui::Ui) -> Vec<Command> {
     ui.ctx().input_mut(|i| {
         let mut out = Vec::new();
-        // Windows AltGr is Ctrl+Alt: a press that typed a character is text, not a command.
-        let typed = i.events.iter().any(|e| matches!(e, Event::Text(_)));
         i.events.retain(|e| match e {
             Event::Key {
                 key,
@@ -3590,17 +3588,16 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
                 pressed: true,
                 repeat,
                 modifiers,
-            } => match command_for_typed(
+            } => match command_for_on(
                 Platform::CURRENT,
                 // macOS Option changes the logical key (⌥T types `†`): with Option held the
-                // physical key is the one the shortcut names.
-                if modifiers.alt {
+                // physical key is the one the shortcut names. Windows chords use the logical key.
+                if Platform::CURRENT == Platform::Mac && modifiers.alt {
                     physical_key.unwrap_or(*key)
                 } else {
                     *key
                 },
                 *modifiers,
-                typed,
             ) {
                 // A held key must not close pane after pane, nor open or start tab after
                 // tab: only a fresh press counts.

@@ -38,8 +38,8 @@ pub enum Command {
     NewCodexTab,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 /// Keys handled by views, not by `take_commands`.
+#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKey {
     Find,
@@ -189,7 +189,10 @@ fn mac_command(key: Key, m: Modifiers) -> Option<Command> {
     Some(command)
 }
 
-/// Windows: plain Ctrl+letter belongs to the terminal. Ctrl+C/Ctrl+X never reach here as keys
+/// Windows: plain Ctrl+letter belongs to the terminal. AltGr layouts report AltGr as Ctrl+Alt,
+/// so Ctrl+Alt+T/C/digit may shadow an AltGr character there: egui-winit emits no `Text`
+/// while Ctrl is held, so this cannot be told apart per event. Owner hand-check item.
+/// Ctrl+C/Ctrl+X never reach here as keys
 /// (egui-winit turns them into `Event::Copy` / `Event::Cut`), so they are not mapped. Avoids
 /// Ctrl+Alt+arrows (GPU drivers rotate the screen) and Ctrl+Shift+C/V/X (clipboard).
 fn windows_command(key: Key, m: Modifiers) -> Option<Command> {
@@ -235,8 +238,8 @@ fn windows_command(key: Key, m: Modifiers) -> Option<Command> {
     Some(command)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 /// The view-level key bound to `key` with `m` on platform `p`, if any.
+#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
     match p {
         Platform::Mac => {
@@ -260,9 +263,8 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
                 (true, false, true, Key::F) => Some(ViewKey::Find),
                 (false, false, false, Key::F3) => Some(ViewKey::FindNext),
                 (false, false, true, Key::F3) => Some(ViewKey::FindPrev),
-                (true, false, true, Key::C) | (true, false, false, Key::Insert) => {
-                    Some(ViewKey::CopySelection)
-                }
+                // Ctrl+Insert never arrives as a key: egui-winit turns it into `Event::Copy`.
+                (true, false, true, Key::C) => Some(ViewKey::CopySelection),
                 (false, true, false, Key::F4) => Some(ViewKey::Quit),
                 _ => None,
             }
@@ -270,23 +272,13 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 /// A key with the modifiers that trigger it.
+#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 pub type Chord = (Key, Modifiers);
 
-/// Like [`command_for_on`], for a real key event. `typed_text` is whether egui reported a
-/// `Text` event in the same frame. On Windows AltGr is Ctrl+Alt, so a Ctrl+Alt chord that
-/// produced a character belongs to the text field, not to the app.
-pub fn command_for_typed(p: Platform, key: Key, m: Modifiers, typed_text: bool) -> Option<Command> {
-    if p == Platform::Windows && m.ctrl && m.alt && typed_text {
-        return None;
-    }
-    command_for_on(p, key, m)
-}
-
-#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 /// The chord tests press for `c` on `p` (the first binding when there are two). `None` for
 /// commands without a shortcut (`NewTab`: the launcher lists it).
+#[cfg_attr(not(test), allow(dead_code))] // view dispatch lands in W1 K2
 pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     let cmd = Modifiers {
         mac_cmd: true,
@@ -724,7 +716,7 @@ mod tests {
         assert_eq!(v(Key::F3, Modifiers::NONE), Some(ViewKey::FindNext));
         assert_eq!(v(Key::F3, Modifiers::SHIFT), Some(ViewKey::FindPrev));
         assert_eq!(v(Key::C, cs), Some(ViewKey::CopySelection));
-        assert_eq!(v(Key::Insert, ctrl()), Some(ViewKey::CopySelection));
+        assert_eq!(v(Key::Insert, ctrl()), None);
         assert_eq!(v(Key::F4, Modifiers::ALT), Some(ViewKey::Quit));
     }
 
@@ -768,27 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_altgr_text_is_not_a_command() {
-        let ca = win(true, true, false);
-        assert_eq!(
-            command_for_typed(W, Key::T, ca, false),
-            Some(Command::NewClaudeTab)
-        );
-        assert_eq!(command_for_typed(W, Key::T, ca, true), None);
-        assert_eq!(command_for_typed(W, Key::Num1, ca, true), None);
-        // Other chords and macOS are unaffected by stray text.
-        let cs = win(true, false, true);
-        assert_eq!(
-            command_for_typed(W, Key::T, cs, true),
-            Some(Command::OpenLauncher)
-        );
-        assert_eq!(
-            command_for_typed(Platform::Mac, Key::D, cmd(), true),
-            Some(Command::SplitRight)
-        );
-    }
-
-    #[test]
     fn no_chord_is_bound_twice_on_either_platform() {
         for p in [Platform::Mac, Platform::Windows] {
             // Brute force every key x modifier combination: a chord is never both a command
@@ -809,16 +780,46 @@ mod tests {
                     );
                 }
             }
-            // Every command's first chord is distinct from every other command's.
-            let mut seen = std::collections::HashMap::new();
+            // Every chord, alternates included: collect which commands claim it, compare with
+            // each command's primary chord. Aliases differ from the primary only by key and
+            // never equal another command's primary chord.
+            let mut primaries = std::collections::HashMap::new();
             for c in bound_commands()
                 .into_iter()
                 .filter(|c| *c != Command::NewTab)
             {
                 let (k, m) = chord_for(p, c).expect("bound");
                 let key = (k, m.ctrl, m.alt, m.shift, m.mac_cmd);
-                let clash = seen.insert(key, c);
+                let clash = primaries.insert(key, c);
                 assert!(clash.is_none(), "{p:?}: {c:?} and {clash:?} share a chord");
+            }
+            for &k in Key::ALL {
+                for bits in 0..16u8 {
+                    let ctrl_ = bits & 1 != 0;
+                    let m = Modifiers {
+                        ctrl: ctrl_,
+                        alt: bits & 2 != 0,
+                        shift: bits & 4 != 0,
+                        mac_cmd: bits & 8 != 0,
+                        command: ctrl_ || bits & 8 != 0,
+                    };
+                    let Some(c) = command_for_on(p, k, m) else {
+                        continue;
+                    };
+                    let key = (k, m.ctrl, m.alt, m.shift, m.mac_cmd);
+                    match primaries.get(&key) {
+                        Some(owner) => assert_eq!(*owner, c, "{p:?} {k:?} {m:?}"),
+                        None => {
+                            let (pk, pm) = chord_for(p, c).expect("bound");
+                            assert!(
+                                (pm.ctrl, pm.alt, pm.shift, pm.mac_cmd)
+                                    == (m.ctrl, m.alt, m.shift, m.mac_cmd)
+                                    && pk != k,
+                                "{p:?}: alias {k:?} {m:?} of {c:?} differs by more than the key"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
