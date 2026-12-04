@@ -127,21 +127,30 @@ impl JobControl for Job {
 mod tests {
     use super::super::terminate_confirmed;
     use super::*;
+    use std::io::Write;
     use std::os::windows::io::AsHandle;
     use std::process::{Child, Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    /// `cmd /c ping -n 30 127.0.0.1` assigned to a fresh job, with cmd and ping both inside.
+    /// `cmd` assigned to a fresh job, then told over stdin to run `ping -n 30 127.0.0.1`, so ping
+    /// is always started by a job member and is inside the job too (no spawn->assign race).
     fn ping_tree_in(job: &Job) -> Child {
-        let child = Command::new("cmd")
-            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
+        // /d: skip AutoRun commands; /q: no echo. With piped stdin cmd only runs what we write.
+        let mut child = Command::new("cmd")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn cmd");
         job.assign(child.as_handle()).expect("assign");
+        // Only now, with cmd in the job, ask for ping. stdin stays open in `child`.
+        let stdin = child.stdin.as_mut().expect("cmd stdin");
+        stdin
+            .write_all(b"ping -n 30 127.0.0.1\r\n")
+            .expect("write ping command");
+        stdin.flush().expect("flush cmd stdin");
         // Wait for cmd to start ping (which inherits the job). Retrying, not one fixed sleep,
         // so a loaded runner that is slow to start ping does not flake.
         let deadline = Instant::now() + Duration::from_secs(10);
