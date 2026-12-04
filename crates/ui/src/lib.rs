@@ -12,6 +12,7 @@ pub mod fonts;
 pub mod icons;
 pub mod paint;
 pub mod plate;
+pub mod status_mark;
 pub mod style;
 pub mod theme;
 pub mod tokens_schema;
