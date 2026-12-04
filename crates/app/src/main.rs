@@ -145,12 +145,67 @@ fn fail_open_log(root: &std::path::Path, message: &str) {
         .and_then(|mut f| writeln!(f, "{now} {message}"));
 }
 
+/// The log line for a panic: where, and the message flattened to one line and capped, so a
+/// payload cannot flood the log. Only the panic's own message is written (no environment, no
+/// arguments), so no credential reaches the log unless code put one in a panic message.
+#[cfg(any(windows, test))]
+fn panic_line(
+    payload: &(dyn std::any::Any + Send),
+    location: Option<&std::panic::Location<'_>>,
+) -> String {
+    const MAX: usize = 500;
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "(no message)"
+    };
+    let mut flat: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX)
+        .collect();
+    if message.chars().count() > MAX {
+        flat.push('…');
+    }
+    match location {
+        Some(at) => format!("panic at {}:{}: {flat}", at.file(), at.line()),
+        None => format!("panic: {flat}"),
+    }
+}
+
+/// A release Windows build has no console: panics also go to `<root>/22nd.log`, after the
+/// default hook has run.
+#[cfg(windows)]
+fn install_panic_log(root: std::path::PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        fail_open_log(&root, &panic_line(info.payload(), info.location()));
+    }));
+}
+
+/// `result` of the event loop, its error also written to `<root>/22nd.log` (a release Windows
+/// build has no console to show it; e.g. no usable graphics adapter).
+#[cfg(any(windows, test))]
+fn log_run_result(root: &std::path::Path, result: eframe::Result) -> eframe::Result {
+    if let Err(e) = &result {
+        fail_open_log(root, &format!("eframe stopped: {e}"));
+    }
+    result
+}
+
 /// The 256 px app icon (the bundle uses `22nd.icns`; this one is for `cargo run`).
 fn app_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/22nd-256.png"))
         .unwrap_or_default()
 }
 
+#[cfg_attr(
+    not(windows),
+    allow(clippy::let_and_return, reason = "Windows logs the result first")
+)]
 fn main() -> eframe::Result {
     // Before anything can load a DLL by bare name (portable-pty's `conpty.dll` on the first
     // terminal): only System32 and the app's own directory are searched.
@@ -175,6 +230,10 @@ fn main() -> eframe::Result {
         eprintln!("22nd: {line}");
         fail_open_log(&paths.root, &line);
     }
+    #[cfg(windows)]
+    install_panic_log(paths.root.clone());
+    #[cfg(windows)]
+    let log_root = paths.root.clone();
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
     #[cfg_attr(
@@ -200,7 +259,7 @@ fn main() -> eframe::Result {
             builder.with_default_menu(false);
         }));
     }
-    eframe::run_native(
+    let result = eframe::run_native(
         "22nd",
         options,
         Box::new(move |cc| {
@@ -226,7 +285,10 @@ fn main() -> eframe::Result {
             };
             Ok(Box::new(app))
         }),
-    )
+    );
+    #[cfg(windows)]
+    let result = log_run_result(&log_root, result);
+    result
 }
 
 #[cfg(test)]
@@ -242,6 +304,34 @@ mod fail_open_log_tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].ends_with(" first") && lines[1].ends_with(" second"));
+    }
+
+    #[test]
+    fn panic_lines_name_the_message_and_place_on_one_line() {
+        use super::panic_line;
+        let here = std::panic::Location::caller();
+        let line = panic_line(&"boom\nsecond", Some(here));
+        assert!(line.starts_with("panic at "), "{line}");
+        assert!(line.contains("main.rs:"), "{line}");
+        assert!(line.ends_with(": boom second"), "{line}");
+        let owned = String::from("owned");
+        assert_eq!(panic_line(&owned, None), "panic: owned");
+        assert_eq!(panic_line(&42_u8, None), "panic: (no message)");
+        let long: &'static str = "x".repeat(5000).leak();
+        assert!(panic_line(&long, None).chars().count() < 600);
+    }
+
+    #[test]
+    fn run_errors_are_logged() {
+        use super::log_run_result;
+        let dir = crate::test_env::tempdir();
+        let err: eframe::Result = Err(eframe::Error::AppCreation("no adapter".into()));
+        assert!(log_run_result(dir.path(), err).is_err());
+        assert!(log_run_result(dir.path(), Ok(())).is_ok());
+        let text = std::fs::read_to_string(dir.path().join("22nd.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains("eframe stopped: ") && lines[0].contains("no adapter"));
     }
 
     #[test]
