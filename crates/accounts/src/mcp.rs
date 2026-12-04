@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -84,10 +83,9 @@ fn write_private(path: &Path, value: &Value) -> Result<(), AccountError> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|_| AccountError::Io("could not encode .claude.json".into()))?;
     let result = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
+        let mut file = twenty2nd_os::perms::private_open_options(0o600)
             .write(true)
             .create_new(true)
-            .mode(0o600)
             .open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.write_all(b"\n")?;

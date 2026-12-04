@@ -3,7 +3,6 @@
 use crate::{Account, AccountError, AccountId, Layout, Selection, Tool};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,10 +21,7 @@ impl Default for Registry {
 }
 
 fn mkdir_private(dir: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    twenty2nd_os::perms::create_private_dir_all(dir)
 }
 
 fn tmp_path(target: &Path) -> PathBuf {
@@ -39,10 +35,9 @@ fn write_atomic(target: &Path, data: &[u8], mode: u32) -> Result<(), AccountErro
     let tmp = tmp_path(target);
     let _ = std::fs::remove_file(&tmp);
     let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
+        let mut f = twenty2nd_os::perms::private_open_options(mode)
             .write(true)
             .create_new(true)
-            .mode(mode)
             .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
@@ -160,7 +155,7 @@ pub fn create_account_dir(
 ) -> Result<PathBuf, AccountError> {
     mkdir_private(&layout.tool_dir(tool))?;
     let dir = layout.account_dir(tool, id);
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+    match twenty2nd_os::perms::create_private_dir(&dir) {
         Ok(()) => Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(AccountError::Io("exists".into()))

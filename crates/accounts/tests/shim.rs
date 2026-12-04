@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! W1: `claude`/`codex` shim scripts. Fake tools only; temp root, HOME and PATH.
 
 mod common;

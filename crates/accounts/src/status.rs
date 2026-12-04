@@ -1,11 +1,15 @@
 //! Owned by Track X (account status and sign-out).
 
+#[cfg(unix)]
 use crate::runner::run_with_timeout;
-use crate::{AccountError, AccountId, AccountStatus, Tool};
+#[cfg(unix)]
+use crate::AccountError;
+use crate::{AccountId, AccountStatus, Tool};
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -47,6 +51,7 @@ pub fn tool_command(
     cmd
 }
 
+#[cfg(unix)]
 pub fn check_status(
     program: &Path,
     tool: Tool,
@@ -74,6 +79,7 @@ pub fn check_status(
     }
 }
 
+#[cfg(unix)]
 pub fn sign_out(
     program: &Path,
     tool: Tool,

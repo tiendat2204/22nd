@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use twenty2nd_accounts::store::*;
 use twenty2nd_accounts::*;
@@ -277,4 +278,23 @@ fn invalid_utf8_registry_is_backed_up() {
         [0xff, 0xfe, 0x80, b'{']
     );
     assert!(!l.registry_file().exists());
+}
+
+#[test]
+fn store_files_still_0600() {
+    let (_t, l) = layout();
+    save_registry(&l, &Registry::default()).unwrap();
+    let f = std::fs::metadata(l.registry_file()).unwrap();
+    assert_eq!(twenty2nd_os::perms::mode_of(&f).unwrap() & 0o777, 0o600);
+}
+
+#[test]
+fn account_dir_still_0700() {
+    let (_t, l) = layout();
+    let id = AccountId::parse("work").unwrap();
+    let p = create_account_dir(&l, Tool::Claude, &id).unwrap();
+    for d in [&p, &l.tool_dir(Tool::Claude), &l.accounts_dir()] {
+        let m = std::fs::metadata(d).unwrap();
+        assert_eq!(twenty2nd_os::perms::mode_of(&m).unwrap() & 0o777, 0o700);
+    }
 }
