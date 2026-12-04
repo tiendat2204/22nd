@@ -131,7 +131,8 @@ pub struct ProviderUsage {
 }
 
 /// The bars for `entry`. `None` when quota is off or nothing was fetched yet. A failed fetch
-/// keeps the last good windows; with none, the 5 h and weekly bars are unknown (`pct: None`).
+/// (`Unknown`) makes the 5 h and weekly bars unknown (`pct: None`), even after an earlier
+/// success: stale percentages are never shown as current.
 pub fn provider_usage(entry: &UsageEntry) -> Option<ProviderUsage> {
     let latest = entry.latest.as_ref()?;
     let tool = entry.target.tool;
@@ -139,7 +140,7 @@ pub fn provider_usage(entry: &UsageEntry) -> Option<ProviderUsage> {
         UsageStatus::Disabled => return None,
         UsageStatus::Ok if !latest.windows.is_empty() => Some(&latest.windows),
         UsageStatus::Ok => None,
-        UsageStatus::Unknown(_) => entry.last_ok.as_ref().map(|r| &r.windows),
+        UsageStatus::Unknown(_) => None,
     };
     let Some(windows) = windows else {
         let (five, week) = (Bar::unknown(LABEL_5H), Bar::unknown(LABEL_WEEK));
@@ -352,16 +353,28 @@ mod tests {
         assert_eq!(u.five_h.as_ref().unwrap().pct, None);
         assert_eq!(u.week.as_ref().unwrap().pct, None);
         assert!(u.all.iter().all(|b| b.pct.is_none()));
-        // With a last good report the old windows stand in.
-        let ok = UsageReport::ok(&target(), vec![w(LABEL_5H, 42)]);
-        let u = provider_usage(&entry(Some(unknown), Some(ok))).unwrap();
-        assert_eq!(u.five_h.unwrap().pct, Some(42));
         // An Ok report without windows is a dash too, not an empty group.
         let empty = UsageReport::ok(&target(), vec![]);
         let u = provider_usage(&entry(Some(empty), None)).unwrap();
         assert_eq!(u.five_h.unwrap().pct, None);
         assert_eq!(u.week.unwrap().pct, None);
         assert_eq!(u.all.len(), 2);
+    }
+
+    #[test]
+    fn unknown_after_success_is_dash() {
+        let unknown = UsageReport::unknown(&target(), "network error");
+        let ok = UsageReport::ok(&target(), vec![w(LABEL_5H, 42), w(LABEL_WEEK, 9)]);
+        let u = provider_usage(&entry(Some(unknown), Some(ok))).unwrap();
+        assert_eq!(u.five_h.as_ref().unwrap().pct, None);
+        assert_eq!(u.week.as_ref().unwrap().pct, None);
+        assert!(u.all.iter().all(|b| b.pct.is_none()));
+        // The status line then has no bar for that provider.
+        assert!(
+            !crate::status_line::usage_items(&u, crate::status_line::Detail::Full, UNIX_EPOCH)
+                .iter()
+                .any(|i| matches!(i, crate::status_line::UItem::Bar(_)))
+        );
     }
 
     #[test]

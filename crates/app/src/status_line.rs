@@ -496,7 +496,7 @@ pub fn usage_items(u: &ProviderUsage, detail: Detail, now: SystemTime) -> Vec<UI
         out.push(UItem::Gap(if i == 0 { USAGE_GAP } else { USAGE_GROUP_GAP }));
         out.push(UItem::Bar(pct));
         out.push(UItem::Gap(USAGE_GAP));
-        out.push(UItem::Text(format!("{pct}%"), t().dim));
+        out.push(UItem::Text(format!("{pct}%"), quota::level_color(pct)));
         let reset = quota::reset_compact(bar.resets_at, now);
         if detail == Detail::Full && !reset.is_empty() {
             out.push(UItem::Gap(USAGE_GAP));
@@ -989,6 +989,20 @@ mod tests {
         // A provider with nothing to draw (unknown, no last good value) gets no part.
         m.quota = vec![usage(Tool::Claude, None, None)];
         assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
+    }
+
+    #[test]
+    fn usage_percent_text_has_the_bar_level_colour() {
+        use twenty2nd_accounts::Tool;
+        for pct in [59u8, 60, 85, 86] {
+            let u = usage(Tool::Claude, Some(pct), None);
+            let items = usage_items(&u, Detail::Full, SystemTime::UNIX_EPOCH);
+            let text = items.iter().find_map(|i| match i {
+                UItem::Text(s, c) if *s == format!("{pct}%") => Some(*c),
+                _ => None,
+            });
+            assert_eq!(text, Some(quota::level_color(pct)), "{pct}");
+        }
     }
 
     #[test]
