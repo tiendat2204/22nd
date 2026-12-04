@@ -685,6 +685,11 @@ fn cell_colors(cell: &Cell) -> (Color32, Color32) {
 /// theme's background.
 fn cell_colors_in(theme: &Theme, cell: &Cell) -> (Color32, Color32) {
     let (fg, bg) = blended(theme, cell);
+    // Dark is the palette the daemon resolves to: the remap is the identity and the floor below
+    // can never fire, so the per-cell contrast maths is skipped (this runs per cell per frame).
+    if std::ptr::eq(theme, dark()) {
+        return (fg, bg);
+    }
     // Remapping must never leave a pair less readable than 3:1 unless the program's own pair
     // (22nd Dark's palette, where the remap is the identity) already was: Light maps the default
     // text colour onto SGR 40's background, and black on white onto grey. Such text is drawn in

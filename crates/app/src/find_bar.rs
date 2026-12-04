@@ -1513,6 +1513,8 @@ mod tests {
 
     #[test]
     fn highlights_are_painted_with_the_token_colour() {
+        // Pin Dark (also the default) so the expected colours are Dark's whatever else runs.
+        twenty2nd_ui::theme::set_for_test(twenty2nd_ui::theme::dark());
         let mut r = rig(GRID, None);
         // The cursor sits on the current match ("Foo", row 2): its fill must not hide the outline.
         if let Some(sc) = lock(&r.probe.inner.screens).get_mut(&SESSION) {
@@ -1532,8 +1534,8 @@ mod tests {
         for c in &out.shapes {
             walk(&c.shape, &mut rects);
         }
-        // Find marks follow the current theme (nothing in the app tests switches it).
-        let waiting = twenty2nd_ui::theme::t().waiting;
+        // Find marks follow the current theme, pinned to Dark above.
+        let waiting = twenty2nd_ui::theme::dark().waiting;
         let solid: Vec<_> = rects.iter().filter(|r| r.fill == waiting).collect();
         let tint: Vec<_> = rects
             .iter()
