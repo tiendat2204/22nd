@@ -28,7 +28,7 @@ use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
-use crate::shortcuts::{command_for, Command};
+use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
@@ -3588,10 +3588,11 @@ fn take_commands(ui: &egui::Ui) -> Vec<Command> {
                 pressed: true,
                 repeat,
                 modifiers,
-            } => match command_for(
+            } => match command_for_on(
+                Platform::CURRENT,
                 // macOS Option changes the logical key (⌥T types `†`): with Option held the
-                // physical key is the one the shortcut names.
-                if modifiers.alt {
+                // physical key is the one the shortcut names. Windows chords use the logical key.
+                if Platform::CURRENT == Platform::Mac && modifiers.alt {
                     physical_key.unwrap_or(*key)
                 } else {
                     *key
