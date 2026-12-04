@@ -1,0 +1,11 @@
+[package]
+name = "twenty2nd-os"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_os"
+
+[lints]
+workspace = true

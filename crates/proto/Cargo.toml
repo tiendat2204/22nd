@@ -8,6 +8,7 @@ license = "MIT"
 name = "twenty2nd_proto"
 
 [dependencies]
+twenty2nd-os = { path = "../os" }
 twenty2nd-term = { path = "../term" }
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.2", features = ["use-std"] }

@@ -3587,6 +3587,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-os",
  "twenty2nd-term",
 ]
 
@@ -3633,6 +3634,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "twenty2nd-client",
+ "twenty2nd-os",
 ]
 
 [[package]]
@@ -3646,12 +3648,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-os"
+version = "0.1.0"
+
+[[package]]
 name = "twenty2nd-proto"
 version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
  "tempfile",
+ "twenty2nd-os",
  "twenty2nd-term",
 ]
 
@@ -3667,6 +3674,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-os",
  "unicode-normalization",
 ]
 
@@ -3686,6 +3694,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "twenty2nd-accounts",
+ "twenty2nd-os",
 ]
 
 [[package]]

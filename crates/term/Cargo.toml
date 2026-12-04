@@ -8,13 +8,16 @@ license = "MIT"
 name = "twenty2nd_term"
 
 [dependencies]
+twenty2nd-os = { path = "../os" }
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
 anyhow = "1"
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.2", features = ["use-std"] }
-libc = "0.2"
 unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1.0"

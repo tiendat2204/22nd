@@ -10,6 +10,8 @@ name = "twenty2nd_agent"
 [dependencies]
 twenty2nd-term = { path = "../term" }
 twenty2nd-proto = { path = "../proto" }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

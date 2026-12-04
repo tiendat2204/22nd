@@ -8,10 +8,12 @@ license = "MIT"
 name = "twenty2nd_usage"
 
 [dependencies]
+twenty2nd-os = { path = "../os" }
 twenty2nd-accounts = { path = "../accounts" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-# Already in the workspace (agent/client/daemon): process groups, waitid, poll.
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
