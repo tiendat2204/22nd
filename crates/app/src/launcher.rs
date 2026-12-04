@@ -23,7 +23,7 @@ use twenty2nd_ui::widgets;
 use crate::accounts_view::{picker_rows, selected_label, ToolState};
 use crate::draw;
 use crate::panes::PaneId;
-use crate::shortcuts::{Command, LISTED};
+use crate::shortcuts::{hint, Command, Platform, LISTED};
 use crate::theme::{DIM, FAINT, FG, HAIRLINE, PANEL, SEL, SURFACE};
 
 /// Popup width.
@@ -222,12 +222,12 @@ fn command_icon(c: Command) -> Icon {
 pub fn command_entries() -> Vec<Entry> {
     LISTED
         .iter()
-        .map(|&(c, label, hint)| Entry {
+        .map(|&(c, label)| Entry {
             target: Target::Command(c),
             icon: command_icon(c),
             label: label.to_owned(),
             detail: String::new(),
-            hint: hint.to_owned(),
+            hint: hint(Platform::CURRENT, c).to_owned(),
             state: None,
         })
         .collect()
