@@ -1528,8 +1528,8 @@ mod tests {
         for c in &out.shapes {
             walk(&c.shape, &mut rects);
         }
-        // Find marks sit on the terminal grid, which paints in 22nd Dark's terminal palette.
-        let waiting = twenty2nd_ui::theme::dark().waiting;
+        // Find marks follow the current theme (nothing in the app tests switches it).
+        let waiting = twenty2nd_ui::theme::t().waiting;
         let solid: Vec<_> = rects.iter().filter(|r| r.fill == waiting).collect();
         let tint: Vec<_> = rects
             .iter()

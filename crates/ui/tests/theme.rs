@@ -124,3 +124,78 @@ fn auto_follows_system_theme() {
 fn scheme_defaults_to_auto() {
     assert_eq!(Scheme::default(), Scheme::Auto);
 }
+
+/// Every colour the daemon can resolve to from the terminal palette: default fg/bg, the 16
+/// ANSI colours and the dim shade of each, as 22nd Dark defines them.
+fn dark_slots() -> Vec<(theme::Rgb8, Color32)> {
+    let d = theme::dark();
+    let mut base = vec![d.term_fg, d.term_bg];
+    base.extend(d.ansi);
+    let dim = |c: Color32| {
+        let f = |v: u8| (v as u16 * 2 / 3) as u8;
+        Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+    };
+    let all: Vec<Color32> = base
+        .iter()
+        .copied()
+        .chain(base.iter().map(|&c| dim(c)))
+        .collect();
+    all.into_iter()
+        .map(|c| (theme::Rgb8(c.r(), c.g(), c.b()), c))
+        .collect()
+}
+
+#[test]
+fn dark_theme_maps_colours_to_themselves() {
+    for (rgb, c) in dark_slots() {
+        assert_eq!(theme::dark().term_color(rgb), c, "{rgb:?}");
+    }
+}
+
+#[test]
+fn light_theme_remaps_default_bg_and_ansi() {
+    let (d, l) = (theme::dark(), theme::light());
+    let rgb = |c: Color32| theme::Rgb8(c.r(), c.g(), c.b());
+    assert_eq!(l.term_color(rgb(d.term_bg)), l.term_bg);
+    assert_eq!(l.term_color(rgb(d.term_fg)), l.term_fg);
+    assert_eq!(l.term_color(rgb(d.ansi[3])), l.ansi[3]);
+    // Dim shades follow the slot too: two thirds of light's colour.
+    let dim = |c: Color32| {
+        Color32::from_rgb(
+            (c.r() as u16 * 2 / 3) as u8,
+            (c.g() as u16 * 2 / 3) as u8,
+            (c.b() as u16 * 2 / 3) as u8,
+        )
+    };
+    let d3 = dim(d.ansi[3]);
+    assert_eq!(l.term_color(rgb(d3)), dim(l.ansi[3]));
+}
+
+#[test]
+fn truecolor_passes_through() {
+    assert_eq!(
+        theme::light().term_color(theme::Rgb8(1, 2, 3)),
+        Color32::from_rgb(1, 2, 3)
+    );
+}
+
+#[test]
+fn light_ansi_readable_on_light_pane() {
+    let l = theme::light();
+    for i in (1..=6).chain(9..=14) {
+        let r = theme::contrast(l.ansi[i], l.pane);
+        assert!(r >= 3.0, "ansi[{i}] on pane: {r:.2}");
+    }
+}
+
+/// Terminal text and the selection fill it sits on, in both themes.
+#[test]
+fn terminal_text_reads_on_term_bg_and_selection() {
+    for t in [theme::dark(), theme::light()] {
+        for bg in [t.term_bg, t.selection] {
+            let r = theme::contrast(t.term_fg, bg);
+            assert!(r >= 7.0, "{} term_fg: {r:.2}", t.name);
+        }
+        assert!(theme::contrast(t.ink_on(t.waiting), t.waiting) >= 4.5);
+    }
+}

@@ -1,7 +1,9 @@
 //! Runtime colour themes: 22nd Dark and 22nd Light, and the current one ([`t`]) chosen from a
 //! [`Scheme`] once per frame by [`apply`].
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::OnceLock;
 
 use egui::Color32;
 
@@ -263,7 +265,54 @@ fn luminance(c: Color32) -> f32 {
     0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
 }
 
+/// An 8-bit RGB colour as the daemon resolves terminal cells (`twenty2nd_term::Rgb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgb8(pub u8, pub u8, pub u8);
+
+/// The terminal's palette slots: 0 `term_fg`, 1 `term_bg`, 2..18 `ansi`, then the dim
+/// (two thirds) shade of each of those 18, which the daemon uses for SGR-dim named colours.
+const TERM_SLOTS: usize = 36;
+
+fn dim_shade(c: Color32) -> Color32 {
+    let f = |v: u8| (v as u16 * 2 / 3) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
 impl Theme {
+    fn term_slot(&self, slot: usize) -> Color32 {
+        let base = match slot % 18 {
+            0 => self.term_fg,
+            1 => self.term_bg,
+            n => self.ansi[n - 2],
+        };
+        if slot < 18 {
+            base
+        } else {
+            dim_shade(base)
+        }
+    }
+
+    /// A terminal cell colour as this theme paints it. The daemon resolves default and ANSI
+    /// colours (and their dim shades) to 22nd Dark's palette; those map to this theme's colour
+    /// at the same slot. Any other colour (256-colour cube, true colour) passes through.
+    pub fn term_color(&self, c: Rgb8) -> Color32 {
+        static SLOTS: OnceLock<HashMap<Rgb8, usize>> = OnceLock::new();
+        let slots = SLOTS.get_or_init(|| {
+            let d = dark();
+            let mut m = HashMap::with_capacity(TERM_SLOTS);
+            for slot in 0..TERM_SLOTS {
+                let k = d.term_slot(slot);
+                // First slot wins, so a dim shade never shadows a real palette colour.
+                m.entry(Rgb8(k.r(), k.g(), k.b())).or_insert(slot);
+            }
+            m
+        });
+        match slots.get(&c) {
+            Some(&slot) => self.term_slot(slot),
+            None => Color32::from_rgb(c.0, c.1, c.2),
+        }
+    }
+
     /// Text on a solid `fill`: whichever of `bg` and `fg` reads better on it.
     pub fn ink_on(&self, fill: Color32) -> Color32 {
         if contrast(self.bg, fill) >= contrast(self.fg, fill) {
