@@ -3,6 +3,8 @@
 mod input;
 pub mod kill;
 mod osc;
+#[cfg(any(windows, test))]
+mod port;
 mod screen;
 mod search;
 mod session;
@@ -14,6 +16,12 @@ pub use osc::{parse_osc7, OscScanner, ShellMark, ShellPhase, ShellState};
 pub use screen::{palette, Cell, Rgb, Screen, Size};
 pub use search::{Match, SearchOpts};
 pub use session::{CommandSpec, Exit, Frozen, Session, TermEvent};
+
+/// Proves a crate-level `pub type` over `PortSession` (as T5's Windows `Session` will be)
+/// passes the `private_bounds` / `private_interfaces` lints.
+#[cfg(test)]
+#[doc(hidden)]
+pub type FakePortSession = port::PortSession<port::fake::FakePort>;
 
 /// Lines of scrollback each terminal keeps (owner decision: 5000, as Orca's
 /// `terminalScrollbackRows`; alacritty's default is 10000, about 38 MB for a full session).
