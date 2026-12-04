@@ -3650,6 +3650,10 @@ pub fn pane_header_right(
 fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
     ui.ctx().input_mut(|i| {
         let mut out = Vec::new();
+        // Windows: winit also reports the character of a left-Alt chord (Alt+Shift+= types
+        // `+`), and egui-winit drops it only while Ctrl is held. A command taken from an Alt
+        // chord takes that `Text` too, so nothing is typed.
+        let mut drop_text = false;
         i.events.retain(|e| match e {
             Event::Key {
                 key,
@@ -3657,32 +3661,44 @@ fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
                 pressed: true,
                 repeat,
                 modifiers,
-            } => match command_for_on(
-                platform,
-                // macOS Option changes the logical key (⌥T types `†`): with Option held the
-                // physical key is the one the shortcut names. Windows chords use the logical key.
-                if platform == Platform::Mac && modifiers.alt {
-                    physical_key.unwrap_or(*key)
-                } else {
-                    *key
-                },
-                *modifiers,
-            ) {
-                // A held key must not close pane after pane, nor open or start tab after
-                // tab: only a fresh press counts.
-                Some(
-                    Command::CloseTab
-                    | Command::ClosePane
-                    | Command::OpenLauncher
-                    | Command::NewClaudeTab
-                    | Command::NewCodexTab,
-                ) if *repeat => false,
-                Some(c) => {
-                    out.push(c);
-                    false
+            } => {
+                drop_text = false;
+                let command = command_for_on(
+                    platform,
+                    // macOS Option changes the logical key (⌥T types `†`): with Option held the
+                    // physical key is the one the shortcut names. Windows chords use the
+                    // logical key.
+                    if platform == Platform::Mac && modifiers.alt {
+                        physical_key.unwrap_or(*key)
+                    } else {
+                        *key
+                    },
+                    *modifiers,
+                );
+                if command.is_some() {
+                    drop_text = platform == Platform::Windows && modifiers.alt && !modifiers.ctrl;
                 }
-                None => true,
-            },
+                match command {
+                    // A held key must not close pane after pane, nor open or start tab after
+                    // tab: only a fresh press counts.
+                    Some(
+                        Command::CloseTab
+                        | Command::ClosePane
+                        | Command::OpenLauncher
+                        | Command::NewClaudeTab
+                        | Command::NewCodexTab,
+                    ) if *repeat => false,
+                    Some(c) => {
+                        out.push(c);
+                        false
+                    }
+                    None => true,
+                }
+            }
+            Event::Text(_) if drop_text => {
+                drop_text = false;
+                false
+            }
             _ => true,
         });
         out

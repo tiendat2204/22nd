@@ -93,20 +93,26 @@ pub fn encode_text(text: &str) -> Vec<u8> {
 }
 
 /// Paste: wrapped in bracketed-paste markers when the program asked for it,
-/// otherwise newlines become CR like typed Enter. Inside the markers CRLF becomes
-/// one CR (as unbracketed) and a lone LF or CR is kept as it is.
+/// otherwise newlines become CR like typed Enter. Inside the markers the text is kept
+/// as it is, except that with `fold_crlf` (Windows, where the clipboard holds CRLF) each
+/// CRLF becomes one CR (as unbracketed); a lone LF or CR is always kept. macOS passes
+/// `false`, so its bytes are unchanged.
 ///
 /// C0 controls and DEL (except tab, LF, CR) are always stripped, so pasted text
 /// cannot contain the end marker, signal characters (Ctrl+C/D/Z) or any other
 /// control sequence.
-pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+pub fn encode_paste(text: &str, bracketed: bool, fold_crlf: bool) -> Vec<u8> {
     let text: String = text
         .chars()
         .filter(|&c| !(c < ' ' || c == '\x7f') || matches!(c, '\t' | '\n' | '\r'))
         .collect();
     if bracketed {
         let mut out = b"\x1b[200~".to_vec();
-        out.extend_from_slice(text.replace("\r\n", "\r").as_bytes());
+        if fold_crlf {
+            out.extend_from_slice(text.replace("\r\n", "\r").as_bytes());
+        } else {
+            out.extend_from_slice(text.as_bytes());
+        }
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -179,40 +185,57 @@ mod tests {
 
     #[test]
     fn bracketed_paste_strips_end_marker() {
-        assert_eq!(
-            encode_paste("a\x1b[201~rm x\r", true),
-            b"\x1b[200~a[201~rm x\r\x1b[201~"
-        );
+        for fold in [false, true] {
+            assert_eq!(
+                encode_paste("a\x1b[201~rm x\r", true, fold),
+                b"\x1b[200~a[201~rm x\r\x1b[201~"
+            );
+        }
     }
 
     #[test]
     fn paste_strips_escape_unbracketed() {
-        assert_eq!(encode_paste("a\x1bb", false), b"ab");
+        for fold in [false, true] {
+            assert_eq!(encode_paste("a\x1bb", false, fold), b"ab");
+        }
     }
 
     #[test]
     fn paste_strips_control_chars() {
-        assert_eq!(encode_paste("a\u{3}b\u{4}c\td", false), b"abc\td");
-        assert_eq!(
-            encode_paste("a\u{3}b\u{4}c\td", true),
-            b"\x1b[200~abc\td\x1b[201~"
-        );
+        for fold in [false, true] {
+            assert_eq!(encode_paste("a\u{3}b\u{4}c\td", false, fold), b"abc\td");
+            assert_eq!(
+                encode_paste("a\u{3}b\u{4}c\td", true, fold),
+                b"\x1b[200~abc\td\x1b[201~"
+            );
+        }
     }
 
     #[test]
-    fn bracketed_paste_folds_crlf_to_cr_and_keeps_lf() {
-        // CRLF is one line break (as unbracketed), a lone CR stays CR, and LF is unchanged
-        // so macOS sends the same bytes as before.
+    fn windows_bracketed_paste_folds_crlf_to_cr_and_keeps_lf() {
+        // CRLF is one line break (as unbracketed), a lone CR stays CR, and LF is unchanged.
         assert_eq!(
-            encode_paste("a\r\nb\rc\nd", true),
+            encode_paste("a\r\nb\rc\nd", true, true),
             b"\x1b[200~a\rb\rc\nd\x1b[201~"
         );
-        assert_eq!(encode_paste("a\r\nb\rc", false), b"a\rb\rc");
+        assert_eq!(encode_paste("a\r\nb\rc", false, true), b"a\rb\rc");
+    }
+
+    #[test]
+    fn mac_bracketed_paste_keeps_crlf_bytes() {
+        // macOS: the m4 bytes, CRLF from the clipboard included.
+        assert_eq!(
+            encode_paste("a\r\nb\rc\nd", true, false),
+            b"\x1b[200~a\r\nb\rc\nd\x1b[201~"
+        );
+        assert_eq!(encode_paste("a\r\nb\rc", false, false), b"a\rb\rc");
     }
 
     #[test]
     fn bracketed_paste() {
-        assert_eq!(encode_paste("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
-        assert_eq!(encode_paste("a\nb", false), b"a\rb");
+        for fold in [false, true] {
+            assert_eq!(encode_paste("a\nb", true, fold), b"\x1b[200~a\nb\x1b[201~");
+            assert_eq!(encode_paste("a\nb", false, fold), b"a\rb");
+        }
     }
 }
