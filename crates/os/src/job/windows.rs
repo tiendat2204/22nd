@@ -65,6 +65,18 @@ impl Job {
 
     /// AssignProcessToJobObject on a process handle we own (portable-pty Child::as_raw_handle,
     /// std Child::as_raw_handle). Never called with a handle opened from a bare pid.
+    ///
+    /// Call it immediately after spawn. Membership starts at assignment: anything the process
+    /// started before that is not in the job, so `terminate` does not end it and
+    /// `active_processes` does not count it. Spawning with CREATE_SUSPENDED and calling
+    /// ResumeThread after `assign`, or using `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10 1607
+    /// and later), closes that gap. portable-pty and std `Child` currently allow neither.
+    ///
+    /// If this returns `Err`, the process runs outside any 22nd job. The caller may only end it
+    /// through its own direct child handle (for example `Child::kill`); it must never fall
+    /// back to killing by pid (no taskkill, no OpenProcess on a pid), and its descendants are
+    /// not 22nd's to kill. A caller that cannot accept that should kill the child it just
+    /// spawned (through that handle) and refuse to start the work.
     pub fn assign(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
         // SAFETY: both handles are valid for the call: the job via `self`, the process via the
         // borrow. Neither is closed or retained here.
@@ -118,7 +130,7 @@ mod tests {
     use std::os::windows::io::AsHandle;
     use std::process::{Child, Command, Stdio};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// `cmd /c ping -n 30 127.0.0.1` assigned to a fresh job, with cmd and ping both inside.
     fn ping_tree_in(job: &Job) -> Child {
@@ -130,12 +142,20 @@ mod tests {
             .spawn()
             .expect("spawn cmd");
         job.assign(child.as_handle()).expect("assign");
-        // Let cmd start ping (inherits the job) so the whole tree is counted.
-        thread::sleep(Duration::from_millis(500));
-        assert!(
-            job.active_processes().expect("query") >= 2,
-            "cmd and ping in the job"
-        );
+        // Wait for cmd to start ping (which inherits the job). Retrying, not one fixed sleep,
+        // so a loaded runner that is slow to start ping does not flake.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let active = job.active_processes().expect("query");
+            if active >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cmd and ping in the job: {active} active"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
         child
     }
 
@@ -154,7 +174,7 @@ mod tests {
         let mut child = ping_tree_in(&job);
         drop(job);
         // KILL_ON_JOB_CLOSE ends the tree; a ping left alive would keep cmd waiting ~30 s.
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         child.wait().expect("wait");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
