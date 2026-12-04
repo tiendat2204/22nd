@@ -265,7 +265,6 @@ impl TerminalView {
         renderer.find_matches(&screen, &find_spans);
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
-            renderer.current_match_outline(t(), &find_spans);
         }
         // Focused pane in a focused window: filled block with the glyph in the terminal
         // background. Otherwise hollow.
@@ -285,6 +284,8 @@ impl TerminalView {
                 painter.rect_filled(rect, 0.0, t().surface);
             }
         }
+        // After the selection and the cursor fills, which are opaque and would hide the match.
+        renderer.current_match_outline(t(), &find_spans);
         let selected = self.selection.as_ref().and_then(Anchored::visible);
         let plate = cursor.filter(|_| block.is_none());
         renderer.glyphs(&screen, block, plate, selected, &find_spans);

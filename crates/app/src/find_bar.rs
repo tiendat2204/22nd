@@ -1514,6 +1514,10 @@ mod tests {
     #[test]
     fn highlights_are_painted_with_the_token_colour() {
         let mut r = rig(GRID, None);
+        // The cursor sits on the current match ("Foo", row 2): its fill must not hide the outline.
+        if let Some(sc) = lock(&r.probe.inner.screens).get_mut(&SESSION) {
+            sc.cursor = (0, 2);
+        }
         r.cmd_f();
         r.type_query("foo");
         let out = r.frame(vec![]);
@@ -1536,6 +1540,18 @@ mod tests {
             .filter(|r| r.fill == waiting.gamma_multiply(0.3))
             .collect();
         assert_eq!(solid.len(), 1, "the current match");
+        // The outline marks the current match above every opaque fill (selection, cursor).
+        let outline = rects
+            .iter()
+            .rposition(|r| r.stroke.color == waiting && r.stroke.width > 1.0)
+            .expect("current match outline");
+        let m = rects[outline].rect;
+        assert!(
+            rects[outline..]
+                .iter()
+                .all(|r| r.fill == egui::Color32::TRANSPARENT || !r.rect.intersects(m)),
+            "no fill is painted over the outlined match"
+        );
         assert_eq!(tint.len(), 2, "the other matches");
         // Current match is the last (row 2, col 0..3); the others are on row 0.
         let cw = solid[0].rect.width() / 3.0;
