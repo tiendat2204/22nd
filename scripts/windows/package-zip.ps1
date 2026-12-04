@@ -38,8 +38,10 @@ foreach ($k in $files.Keys) {
     if (-not (Test-Path -LiteralPath $files[$k] -PathType Leaf)) { Fail "missing input: $($files[$k])" }
 }
 
-# Refuse a stale exe (matters for -NoBuild): it must be newer than every source file.
+# -NoBuild only: refuse an exe older than the sources (a heuristic; after our own successful
+# cargo build the exe is current by definition, even if a test-only file is newer).
 $exe = Get-Item -LiteralPath $files['22nd.exe']
+if ($NoBuild) {
 $newest = Get-ChildItem -Path (Join-Path $root 'crates') -Recurse -File -Include '*.rs', 'Cargo.toml' |
     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
 foreach ($extra in 'Cargo.toml', 'Cargo.lock') {
@@ -48,6 +50,7 @@ foreach ($extra in 'Cargo.toml', 'Cargo.lock') {
 }
 if ($newest -and $exe.LastWriteTimeUtc -lt $newest.LastWriteTimeUtc) {
     Fail "stale exe: $($exe.FullName) is older than $($newest.FullName); rebuild"
+}
 }
 
 Push-Location $root
