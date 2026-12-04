@@ -1,7 +1,7 @@
 //! A child process on a PTY, parsed into an alacritty `Term`.
 //!
-//! The platform-neutral pieces live here; the PTY and process handling is in `unix` (and, later,
-//! `windows`).
+//! The platform-neutral pieces live here; the PTY and process handling is in `unix`, and on
+//! Windows in the port session (`crate::port`) over ConPTY.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -15,6 +15,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
+use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::screen::{self, Size};
@@ -25,6 +26,21 @@ use crate::state;
 mod unix;
 #[cfg(unix)]
 pub use unix::{Frozen, Session};
+
+/// A child on a ConPTY pseudoconsole, inside its own Job Object (see `crate::port`).
+#[cfg(windows)]
+pub type Session = crate::port::PortSession<crate::port::conpty::ConPtyPort>;
+
+#[cfg(windows)]
+impl crate::port::PortSession<crate::port::conpty::ConPtyPort> {
+    /// Spawn `cmd` on a new pseudoconsole of `size` (clamped to at least 2x1), inside a new Job
+    /// Object, and start reading its output.
+    pub fn spawn(cmd: CommandSpec, size: Size) -> anyhow::Result<Session> {
+        let size = normalize(size);
+        let port = crate::port::conpty::ConPtyPort::spawn(&cmd, size)?;
+        crate::port::PortSession::start(port, size)
+    }
+}
 
 /// What to run inside the PTY.
 ///
@@ -94,6 +110,37 @@ impl CommandSpec {
     pub fn default_shell() -> Self {
         Self::login_shell()
     }
+
+    /// The platform's default interactive shell: on Windows pwsh, else Windows PowerShell (both
+    /// with the 22nd integration script), else cmd; see [`crate::shell::windows_shell_spec`].
+    #[cfg(windows)]
+    pub fn default_shell() -> Self {
+        crate::shell::current_windows_shell_spec()
+    }
+}
+
+/// The child's command line, cwd and environment: the inherited environment minus
+/// `env_remove`, then `TERM`, `TERM_PROGRAM`, `COLORTERM` and `LANG` (when given; Windows sets
+/// none, ConPTY is UTF-16 inside), then the spec's own `env`, which wins.
+pub(crate) fn command_builder(cmd: &CommandSpec, lang: Option<&str>) -> CommandBuilder {
+    let mut builder = CommandBuilder::new(&cmd.program);
+    builder.args(&cmd.args);
+    if let Some(cwd) = &cmd.cwd {
+        builder.cwd(cwd);
+    }
+    for k in &cmd.env_remove {
+        builder.env_remove(k);
+    }
+    builder.env("TERM", "xterm-256color");
+    builder.env("TERM_PROGRAM", "22nd");
+    builder.env("COLORTERM", "truecolor");
+    if let Some(lang) = lang {
+        builder.env("LANG", lang);
+    }
+    for (k, v) in &cmd.env {
+        builder.env(k, v);
+    }
+    builder
 }
 
 /// How a session's child ended.
@@ -256,6 +303,7 @@ impl Parts {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn parse_loop(
     chunks: Receiver<Vec<u8>>,
     term: Arc<Mutex<Term<EventProxy>>>,
@@ -313,5 +361,54 @@ pub(crate) fn parse_loop_with(
             }
         }
         notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn spec() -> CommandSpec {
+        CommandSpec {
+            program: "prog".into(),
+            args: vec!["-a".into(), "b c".into()],
+            cwd: Some(PathBuf::from("/some/dir")),
+            env: vec![
+                ("TERM_PROGRAM".into(), "mine".into()),
+                ("DROPPED_THEN_SET".into(), "kept".into()),
+            ],
+            env_remove: vec!["DROPPED_THEN_SET".into(), "HOME".into()],
+        }
+    }
+
+    #[test]
+    fn builder_sets_terminal_vars_then_the_spec_env() {
+        let b = command_builder(&spec(), None);
+        assert_eq!(b.get_argv(), &["prog", "-a", "b c"]);
+        assert_eq!(
+            b.get_cwd().map(|c| c.as_os_str()),
+            Some(OsStr::new("/some/dir"))
+        );
+        assert_eq!(b.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(b.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        // The spec's env wins over ours, and is applied after `env_remove`.
+        assert_eq!(b.get_env("TERM_PROGRAM"), Some(OsStr::new("mine")));
+        assert_eq!(b.get_env("DROPPED_THEN_SET"), Some(OsStr::new("kept")));
+        assert_eq!(b.get_env("HOME"), None);
+        // No LANG of our own (Windows): whatever the base environment had is kept.
+        assert_eq!(b.get_env("LANG"), std::env::var_os("LANG").as_deref());
+    }
+
+    #[test]
+    fn builder_sets_lang_when_given() {
+        let b = command_builder(&spec(), Some("vi_VN.UTF-8"));
+        assert_eq!(b.get_env("LANG"), Some(OsStr::new("vi_VN.UTF-8")));
+        let mut s = spec();
+        s.env.push(("LANG".into(), "C".into()));
+        assert_eq!(
+            command_builder(&s, Some("vi_VN.UTF-8")).get_env("LANG"),
+            Some(OsStr::new("C"))
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! executable's basename, from the kernel's process table (`proc_pidinfo`, `proc_pidpath`).
 //! Never from agent configs, and never argv (it may hold secrets).
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 use twenty2nd_proto::SessionDetail;
