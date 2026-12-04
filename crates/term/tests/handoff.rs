@@ -1,4 +1,5 @@
 //! Freeze a live session and adopt it again, as a daemon upgrade does (in one process here).
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

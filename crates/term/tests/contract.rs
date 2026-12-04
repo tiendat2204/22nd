@@ -1,4 +1,5 @@
 //! Track 0 contract: serde snapshots, exit info, bell/title events, pids.
+#![cfg(unix)]
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

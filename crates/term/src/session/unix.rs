@@ -1,105 +1,25 @@
-//! A child process on a PTY, parsed into an alacritty `Term`.
+//! The Unix session: a child on a PTY from `portable-pty`, polled with `poll(2)`.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::Term;
-use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
-use serde::{Deserialize, Serialize};
 
+use super::{
+    lock, normalize, parse_loop, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
+    Parts, ShellState, TermEvent, Wakeup, WriterMsg,
+};
 use crate::screen::{self, Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::state;
-
-/// What to run inside the PTY.
-///
-/// `Debug` is redacted so it is safe to log: program basename, argument count and env keys
-/// only (argv and env values may hold credentials).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSpec {
-    pub program: String,
-    pub args: Vec<String>,
-    pub cwd: Option<PathBuf>,
-    /// Extra variables set on top of the inherited environment.
-    pub env: Vec<(String, String)>,
-    /// Inherited variables to drop before `env` is applied.
-    pub env_remove: Vec<String>,
-}
-
-/// Variables that identify the terminal 22nd was launched from (or a Claude Code session
-/// around it); left in place they would make programs think they run there.
-const FOREIGN_TERMINAL_VARS: &[&str] = &[
-    "TERM_PROGRAM_VERSION",
-    "LC_TERMINAL",
-    "LC_TERMINAL_VERSION",
-    "ITERM_SESSION_ID",
-    "ITERM_PROFILE",
-    "TERM_SESSION_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-];
-
-impl std::fmt::Debug for CommandSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let program = std::path::Path::new(&self.program)
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
-        f.debug_struct("CommandSpec")
-            .field("program", &program)
-            .field("args", &self.args.len())
-            .field("env_keys", &env_keys)
-            .field("env_remove", &self.env_remove)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CommandSpec {
-    /// The user's login shell (`$SHELL -l`, falling back to `/bin/zsh`).
-    pub fn login_shell() -> Self {
-        let program = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/zsh".to_owned());
-        Self {
-            program,
-            args: vec!["-l".to_owned()],
-            cwd: None,
-            env: Vec::new(),
-            env_remove: FOREIGN_TERMINAL_VARS
-                .iter()
-                .map(|v| (*v).to_owned())
-                .collect(),
-        }
-    }
-}
-
-/// How a session's child ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Exit {
-    /// Exit code; `None` when unknown (e.g. a session adopted from another daemon, which is not
-    /// the child's parent).
-    pub code: Option<i32>,
-}
-
-/// Terminal events forwarded to the hook set with [`Session::set_event_hook`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TermEvent {
-    Bell,
-    Title(String),
-    ResetTitle,
-}
 
 /// A session taken out of its threads for handing to another process: the PTY master, the
 /// child's pid and the serialized terminal state. Produced and consumed by
@@ -119,9 +39,6 @@ pub struct Frozen {
     pub leader_group_owned: bool,
 }
 
-type Wakeup = Box<dyn Fn() + Send + Sync>;
-type EventHook = Box<dyn Fn(TermEvent) + Send + Sync>;
-
 /// Raw PTY chunks buffered between the reader and the parser.
 const READ_QUEUE_CHUNKS: usize = 4;
 
@@ -130,111 +47,6 @@ const WRITER_DRAIN: Duration = Duration::from_millis(500);
 
 /// Grace period between SIGHUP and SIGKILL when an adopted session is dropped.
 const ADOPTED_KILL_GRACE: Duration = Duration::from_millis(200);
-
-/// Commands for the writer thread.
-enum WriterMsg {
-    Bytes(Vec<u8>),
-    /// Finish: everything queued before this has been written.
-    Stop,
-}
-
-/// Forwards bytes the terminal wants written back to the PTY (e.g. device-attribute replies)
-/// to the writer thread. Sending never blocks, so it is safe under the `Term` lock.
-///
-/// Bell and title changes are recorded and passed to the event hook; the hook runs under the
-/// `Term` lock and must not block.
-#[derive(Clone)]
-pub(crate) struct EventProxy {
-    input: Sender<WriterMsg>,
-    title: Arc<Mutex<Option<String>>>,
-    hook: Arc<Mutex<Option<EventHook>>>,
-}
-
-impl EventProxy {
-    fn emit(&self, event: TermEvent) {
-        if let Some(f) = lock(&self.hook).as_ref() {
-            f(event);
-        }
-    }
-}
-
-impl EventListener for EventProxy {
-    fn send_event(&self, event: Event) {
-        let reply = match event {
-            Event::Bell => return self.emit(TermEvent::Bell),
-            Event::Title(title) => {
-                *lock(&self.title) = Some(title.clone());
-                return self.emit(TermEvent::Title(title));
-            }
-            Event::ResetTitle => {
-                *lock(&self.title) = None;
-                return self.emit(TermEvent::ResetTitle);
-            }
-            Event::PtyWrite(text) => text,
-            Event::ColorRequest(index, format) => {
-                let c = screen::default_color(index);
-                format(VteRgb {
-                    r: c.0,
-                    g: c.1,
-                    b: c.2,
-                })
-            }
-            _ => return,
-        };
-        let _ = self.input.send(WriterMsg::Bytes(reply.into_bytes()));
-    }
-}
-
-/// Smallest grid we run: 2 columns so a wide character always has room for its spacer.
-/// Also caps the grid at `state::MAX_COLS` columns and `state::MAX_CELLS` cells (dropping rows,
-/// never below 1), so the PTY and the `Term` always get the same, bounded size.
-fn normalize(s: Size) -> Size {
-    let cols = s.cols.clamp(2, state::MAX_COLS as u16);
-    let max_rows = (state::MAX_CELLS / cols as usize).max(1);
-    Size {
-        cols,
-        rows: (s.rows as usize).clamp(1, max_rows) as u16,
-    }
-}
-
-/// Grid dimensions for `Term`; built only from a normalized `Size`.
-pub(crate) struct Dims {
-    pub(crate) cols: usize,
-    pub(crate) rows: usize,
-}
-
-impl Dimensions for Dims {
-    fn total_lines(&self) -> usize {
-        self.rows
-    }
-    fn screen_lines(&self) -> usize {
-        self.rows
-    }
-    fn columns(&self) -> usize {
-        self.cols
-    }
-}
-
-impl From<Size> for Dims {
-    fn from(s: Size) -> Self {
-        Dims {
-            cols: s.cols as usize,
-            rows: s.rows as usize,
-        }
-    }
-}
-
-/// Lock ignoring poisoning: a panicked reader must not take the UI down with it.
-fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> anyhow::Result<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(f)
-        .with_context(|| format!("spawn {name} thread"))
-}
 
 /// A pipe used to wake a thread blocked in `poll(2)`. Once signalled it stays readable.
 struct StopPipe {
@@ -482,39 +294,6 @@ pub struct Session {
     disarmed: bool,
     /// Why the handed-over terminal state could not be restored (adopted sessions only).
     restore_error: Option<String>,
-}
-
-/// Everything a session needs besides its PTY master and child.
-struct Parts {
-    term: Arc<Mutex<Term<EventProxy>>>,
-    input: Sender<WriterMsg>,
-    input_rx: Receiver<WriterMsg>,
-    title: Arc<Mutex<Option<String>>>,
-    hook: Arc<Mutex<Option<EventHook>>>,
-}
-
-impl Parts {
-    /// Builds the terminal through `make_term`, which receives the event proxy.
-    fn new(
-        make_term: impl FnOnce(EventProxy) -> anyhow::Result<(Term<EventProxy>, Option<String>)>,
-    ) -> anyhow::Result<Parts> {
-        let (input, input_rx) = mpsc::channel::<WriterMsg>();
-        let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let hook: Arc<Mutex<Option<EventHook>>> = Arc::new(Mutex::new(None));
-        let (term, restored_title) = make_term(EventProxy {
-            input: input.clone(),
-            title: Arc::clone(&title),
-            hook: Arc::clone(&hook),
-        })?;
-        *lock(&title) = restored_title;
-        Ok(Parts {
-            term: Arc::new(Mutex::new(term)),
-            input,
-            input_rx,
-            title,
-            hook,
-        })
-    }
 }
 
 impl Session {
@@ -959,6 +738,12 @@ impl Session {
         lock(&self.title).clone()
     }
 
+    /// Shell integration state. Unix sessions do not track it yet (it is read by the Windows
+    /// session), so this is always the default.
+    pub fn shell_state(&self) -> ShellState {
+        ShellState::default()
+    }
+
     /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
     /// must not block and must not call back into this session.
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
@@ -1082,53 +867,6 @@ fn read_loop(
         }
     }
     hung_up.store(true, Ordering::Release);
-}
-
-fn parse_loop(
-    chunks: Receiver<Vec<u8>>,
-    term: Arc<Mutex<Term<EventProxy>>>,
-    wakeup: Arc<Mutex<Option<Wakeup>>>,
-    scrolled: Arc<AtomicU64>,
-) {
-    // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
-    let piece = crate::scrollback_lines().clamp(64, 4096);
-    let mut parser: Processor = Processor::new();
-    let notify = || {
-        if let Some(f) = lock(&wakeup).as_ref() {
-            f();
-        }
-    };
-    loop {
-        // A synchronized update (CSI ?2026h) is buffered by the parser until it ends or its
-        // deadline passes; we must enforce the deadline ourselves.
-        let next = match parser.sync_timeout().sync_timeout() {
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    Err(RecvTimeoutError::Timeout)
-                } else {
-                    chunks.recv_timeout(deadline - now)
-                }
-            }
-            None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match next {
-            Ok(chunk) => {
-                search::advance_counted(&mut parser, &mut lock(&term), &chunk, &scrolled, piece)
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                if parser.sync_timeout().sync_timeout().is_some() {
-                    search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t));
-                }
-                notify();
-                return;
-            }
-        }
-        notify();
-    }
 }
 
 #[cfg(test)]
