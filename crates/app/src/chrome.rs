@@ -40,16 +40,27 @@ pub struct FrameLayout {
 /// Split `window` into the frame: a `LAYOUT_TITLE_HEIGHT` row (title cell over the sidebar,
 /// tab bar beside it), the `LAYOUT_SIDEBAR_WIDTH` sidebar, the main column and the
 /// `LAYOUT_STATUS_HEIGHT` status line. Never yields a negative rect.
-pub fn frame_layout(window: Rect) -> FrameLayout {
+///
+/// On Windows the native title bar already sits above the window, so
+/// the app draws no title cell: it is empty, and the sidebar runs from the top of the window.
+/// The tab bar keeps its row beside the sidebar.
+pub fn frame_layout(window: Rect, p: Platform) -> FrameLayout {
     let side_w = LAYOUT_SIDEBAR_WIDTH.min(window.width()).max(0.0);
     let title_h = LAYOUT_TITLE_HEIGHT.min(window.height());
     let status_top = (window.max.y - LAYOUT_STATUS_HEIGHT).max(window.min.y + title_h);
     let split_x = window.min.x + side_w;
     let top = window.min.y + title_h;
+    let (title_cell, side_top) = match p {
+        Platform::Mac => (Rect::from_min_max(window.min, pos2(split_x, top)), top),
+        Platform::Windows => (
+            Rect::from_min_max(window.min, pos2(split_x, window.min.y)),
+            window.min.y,
+        ),
+    };
     FrameLayout {
-        title_cell: Rect::from_min_max(window.min, pos2(split_x, top)),
+        title_cell,
         tabbar: Rect::from_min_max(pos2(split_x, window.min.y), pos2(window.max.x, top)),
-        sidebar: Rect::from_min_max(pos2(window.min.x, top), pos2(split_x, status_top)),
+        sidebar: Rect::from_min_max(pos2(window.min.x, side_top), pos2(split_x, status_top)),
         main: Rect::from_min_max(pos2(split_x, top), pos2(window.max.x, status_top)),
         status: Rect::from_min_max(pos2(window.min.x, status_top), window.max),
     }
@@ -120,7 +131,7 @@ mod tests {
 
     #[test]
     fn frame_layout_mockup() {
-        let l = frame_layout(window(1440.0, 900.0));
+        let l = frame_layout(window(1440.0, 900.0), Platform::Mac);
         assert_eq!(l.title_cell, r(0.0, 0.0, 300.0, 36.0));
         assert_eq!(l.tabbar, r(300.0, 0.0, 1440.0, 36.0));
         assert_eq!(l.sidebar, r(0.0, 36.0, 300.0, 876.0));
@@ -129,14 +140,34 @@ mod tests {
     }
 
     #[test]
+    fn frame_layout_windows_has_no_title_cell() {
+        let l = frame_layout(window(1440.0, 900.0), Platform::Windows);
+        assert_eq!(l.title_cell.height(), 0.0);
+        assert_eq!(l.sidebar, r(0.0, 0.0, 300.0, 876.0));
+        assert_eq!(l.tabbar, r(300.0, 0.0, 1440.0, 36.0));
+        assert_eq!(l.main, r(300.0, 36.0, 1440.0, 876.0));
+        assert_eq!(l.status, r(0.0, 876.0, 1440.0, 900.0));
+        let tiny = frame_layout(window(100.0, 20.0), Platform::Windows);
+        for rect in [
+            tiny.title_cell,
+            tiny.tabbar,
+            tiny.sidebar,
+            tiny.main,
+            tiny.status,
+        ] {
+            assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{rect:?}");
+        }
+    }
+
+    #[test]
     fn frame_layout_minimum() {
-        let l = frame_layout(window(800.0, 500.0));
+        let l = frame_layout(window(800.0, 500.0), Platform::Mac);
         assert_eq!(l.main.width(), 500.0);
         for rect in [l.title_cell, l.tabbar, l.sidebar, l.main, l.status] {
             assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{rect:?}");
         }
         // A window smaller than the frame still gives no negative rect.
-        let tiny = frame_layout(window(100.0, 20.0));
+        let tiny = frame_layout(window(100.0, 20.0), Platform::Mac);
         for rect in [
             tiny.title_cell,
             tiny.tabbar,
@@ -206,7 +237,7 @@ mod tests {
     fn frame_passes_audit() {
         for ppp in [1.0, 1.5, 2.0] {
             let out = run(ppp, |ui| {
-                let l = frame_layout(window(1440.0, 900.0));
+                let l = frame_layout(window(1440.0, 900.0), Platform::Mac);
                 title_cell(ui, l.title_cell);
                 sidebar_marks(ui.painter(), &l);
             });

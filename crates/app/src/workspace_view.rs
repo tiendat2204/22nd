@@ -750,8 +750,11 @@ impl WorkspaceView {
             }
         }
 
-        let frame = chrome::frame_layout(ui.max_rect());
-        chrome::title_cell(ui, frame.title_cell);
+        let frame = chrome::frame_layout(ui.max_rect(), self.platform);
+        if self.platform == Platform::Mac {
+            // Windows keeps its native title bar: no second title row.
+            chrome::title_cell(ui, frame.title_cell);
+        }
         let side = frame.sidebar;
         let model = self.sidebar_model();
         self.reveal_selected = false;
@@ -2425,6 +2428,14 @@ impl WorkspaceView {
         }
     }
 
+    /// The shell's own cwd (OSC 7 / 9;9) for a pane header. Only Windows headers show it.
+    fn shell_cwd(&self, session: SessionId) -> Option<String> {
+        if self.platform != Platform::Windows || is_provisional(session) {
+            return None;
+        }
+        self.backend.shell_state(session)?.cwd
+    }
+
     /// `(repo name, branch, dirty)` for a worktree's pane headers.
     fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
         match self.snapshot.find(wt) {
@@ -2438,7 +2449,7 @@ impl WorkspaceView {
     }
 
     /// The pane header reads like the prompt that started it:
-    /// `➜ repo git:(branch) ✗ claude` on the left; the agent, Δ and ahead badges, `[id]` and
+    /// `➜ repo git:(branch) ✗ claude` on the left (`PS C:\…\repo [branch ✗]> name` on Windows); the agent, Δ and ahead badges, `[id]` and
     /// (for an agent pane) the stop plate on the right. Returns true when the stop plate was
     /// clicked.
     fn pane_header(
@@ -2454,7 +2465,14 @@ impl WorkspaceView {
         painter.rect_filled(head, 0.0, BG);
         twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), HAIRLINE);
         let name = self.name_of(session);
-        let mut segs = twenty2nd_ui::widgets::prompt_segs(repo, branch.as_deref(), *dirty, &name);
+        let shell = self.shell_cwd(session);
+        let mut segs = header_segs(
+            self.platform,
+            (repo, branch.as_deref(), *dirty),
+            &name,
+            shell.as_deref(),
+            self.layout.selected.as_deref(),
+        );
         if !focused {
             // Only the focused pane's arrow is live.
             segs[0].color = FAINT;
@@ -3571,6 +3589,28 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
     );
 }
 
+/// Pane header segments: the zsh-style prompt on Mac; on Windows the PowerShell one from the
+/// shell's cwd, else the worktree path, else the repo name.
+fn header_segs<'a>(
+    platform: Platform,
+    (repo, branch, dirty): (&'a str, Option<&'a str>, bool),
+    name: &'a str,
+    shell_cwd: Option<&'a str>,
+    worktree: Option<&'a Path>,
+) -> Vec<twenty2nd_ui::widgets::Seg<'a>> {
+    match platform {
+        Platform::Mac => twenty2nd_ui::widgets::prompt_segs(repo, branch, dirty, name),
+        Platform::Windows => {
+            let wt = worktree.and_then(Path::to_str);
+            let cwd = shell_cwd.or(wt).unwrap_or(repo);
+            twenty2nd_ui::widgets::ps_prompt_segs(cwd, branch, dirty, name, PS_PATH_MAX_CHARS)
+        }
+    }
+}
+
+/// Longest path (in characters) a Windows pane header shows whole.
+const PS_PATH_MAX_CHARS: usize = 32;
+
 /// The header's right text: `[id]`, `[id] exited 3`, `[…]` while the shell starts.
 pub fn pane_header_right(
     id: SessionId,
@@ -3940,6 +3980,60 @@ mod tests {
             )),
             _ => None,
         }
+    }
+
+    #[test]
+    fn mac_header_unchanged() {
+        use twenty2nd_ui::tokens::{
+            COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RUNNING, COLOR_WAITING,
+        };
+        let segs = header_segs(
+            Platform::Mac,
+            ("repo", Some("feat/x"), true),
+            "zsh",
+            Some("C:/ignored"),
+            Some(Path::new("/ignored")),
+        );
+        let got: Vec<(&str, _)> = segs.iter().map(|s| (s.text.as_ref(), s.color)).collect();
+        assert_eq!(
+            got,
+            [
+                ("➜", COLOR_RUNNING),
+                (" repo", COLOR_DIM),
+                (" git:(", COLOR_FAINT),
+                ("feat/x", COLOR_FG),
+                (")", COLOR_FAINT),
+                (" ✗", COLOR_WAITING),
+                (" zsh", COLOR_FG),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_header_prefers_shell_cwd_then_worktree_then_repo() {
+        let wt = Path::new(r"C:\wt\repo");
+        let b = ("repo", Some("main"), false);
+        let text = |s: Vec<twenty2nd_ui::widgets::Seg>| {
+            s.iter().map(|s| s.text.to_string()).collect::<String>()
+        };
+        assert_eq!(
+            text(header_segs(
+                Platform::Windows,
+                b,
+                "pwsh",
+                Some(r"D:\x"),
+                Some(wt)
+            )),
+            r"PS D:\x [main]> pwsh"
+        );
+        assert_eq!(
+            text(header_segs(Platform::Windows, b, "pwsh", None, Some(wt))),
+            r"PS C:\wt\repo [main]> pwsh"
+        );
+        assert_eq!(
+            text(header_segs(Platform::Windows, b, "pwsh", None, None)),
+            "PS repo [main]> pwsh"
+        );
     }
 
     #[test]
