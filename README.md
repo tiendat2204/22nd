@@ -8,7 +8,7 @@ Inspired by Orca (stablyai/orca, MIT).
 
 ## Download
 
-Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/releases/latest)**:
+Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/releases/latest)** or **[tiendat.work/22nd](https://tiendat.work/22nd)**:
 
 | Platform | File | Status |
 |---|---|---|
