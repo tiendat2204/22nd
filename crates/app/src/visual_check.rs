@@ -220,7 +220,10 @@ fn whole_app_audit_at_scales() {
 #[test]
 fn narrow_window_layout() {
     let size = egui::vec2(800.0, 500.0);
-    let frame = chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size));
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        twenty2nd_os::Platform::CURRENT,
+    );
     let parts = [frame.title_cell, frame.tabbar, frame.sidebar, frame.main, frame.status];
     for (i, a) in parts.iter().enumerate() {
         for b in &parts[i + 1..] {

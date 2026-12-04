@@ -73,6 +73,51 @@ pub fn prompt_segs<'a>(
     out
 }
 
+/// The Windows pane header, PowerShell style: `PS C:\…\repo [branch ✗]> name`. Forward slashes
+/// (OSC 7) read as backslashes. A path longer than `max_chars` *characters* (not bytes) with more
+/// than two components shows `…\` + its last two components. No branch drops the `[…]`; a clean
+/// tree drops `✗`.
+pub fn ps_prompt_segs<'a>(
+    cwd: &'a str,
+    branch: Option<&'a str>,
+    dirty: bool,
+    name: &'a str,
+    max_chars: usize,
+) -> Vec<Seg<'a>> {
+    fn seg<'a>(text: impl Into<Cow<'a, str>>, color: Color32) -> Seg<'a> {
+        Seg {
+            text: text.into(),
+            color,
+        }
+    }
+    let path = cwd.replace('/', "\\");
+    let shown = if path.chars().count() > max_chars {
+        let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 2 {
+            format!("…\\{}", parts[parts.len() - 2..].join("\\"))
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+    let mut out = vec![
+        seg("PS", COLOR_RUNNING),
+        seg(format!(" {shown}"), COLOR_DIM),
+    ];
+    if let Some(branch) = branch {
+        out.push(seg(" [", COLOR_FAINT));
+        out.push(seg(branch, COLOR_FG));
+        if dirty {
+            out.push(seg(" ✗", COLOR_WAITING));
+        }
+        out.push(seg("]", COLOR_FAINT));
+    }
+    out.push(seg(">", COLOR_FAINT));
+    out.push(seg(format!(" {name}"), COLOR_FG));
+    out
+}
+
 /// Inverted chip: `FG` fill, `BG` text in `font`, `STATUS_PAD` either side, status-line tall.
 pub fn chip(ui: &mut Ui, text: &str, font: FontId) -> Response {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, COLOR_BG);

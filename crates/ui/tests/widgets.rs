@@ -276,3 +276,92 @@ fn band_dialog_passes_audit() {
         assert!(lines > 50, "hatch scrim and rules: {lines}");
     }
 }
+
+fn texts(segs: &[Seg]) -> Vec<String> {
+    segs.iter().map(|s| s.text.to_string()).collect()
+}
+
+#[test]
+fn ps_prompt_basic() {
+    let segs = ps_prompt_segs(r"C:\code\repo", Some("main"), true, "pwsh", 40);
+    assert_eq!(
+        texts(&segs),
+        [
+            "PS",
+            r" C:\code\repo",
+            " [",
+            "main",
+            " ✗",
+            "]",
+            ">",
+            " pwsh"
+        ]
+    );
+    let colors: Vec<_> = segs.iter().map(|s| s.color).collect();
+    assert_eq!(
+        colors,
+        [
+            COLOR_RUNNING,
+            COLOR_DIM,
+            COLOR_FAINT,
+            COLOR_FG,
+            COLOR_WAITING,
+            COLOR_FAINT,
+            COLOR_FAINT,
+            COLOR_FG
+        ]
+    );
+    let clean = ps_prompt_segs(r"C:\code\repo", Some("main"), false, "pwsh", 40);
+    assert_eq!(
+        texts(&clean),
+        ["PS", r" C:\code\repo", " [", "main", "]", ">", " pwsh"]
+    );
+    let no_branch = ps_prompt_segs(r"C:\code\repo", None, true, "pwsh", 40);
+    assert_eq!(texts(&no_branch), ["PS", r" C:\code\repo", ">", " pwsh"]);
+    // OSC 7 style forward slashes read as Windows paths.
+    let slashes = ps_prompt_segs("C:/code/repo", None, false, "pwsh", 40);
+    assert_eq!(slashes[1].text, r" C:\code\repo");
+}
+
+#[test]
+fn ps_prompt_shortens_long_paths() {
+    let long = r"C:\Users\someone\work\clients\repo";
+    let segs = ps_prompt_segs(long, None, false, "pwsh", 20);
+    assert_eq!(segs[1].text, r" …\clients\repo");
+    // Exactly at the limit stays whole; two components never shorten.
+    let at = ps_prompt_segs(r"C:\a\b", None, false, "x", 6);
+    assert_eq!(at[1].text, r" C:\a\b");
+    let two = ps_prompt_segs(r"D:\averyveryverylongname", None, false, "x", 3);
+    assert_eq!(two[1].text, r" D:\averyveryverylongname");
+}
+
+#[test]
+fn ps_prompt_unc_path() {
+    let unc = r"\\server\share\team\project\repo";
+    let segs = ps_prompt_segs(unc, None, false, "pwsh", 20);
+    assert_eq!(segs[1].text, r" …\project\repo");
+    let short = ps_prompt_segs(r"\\server\share", None, false, "pwsh", 40);
+    assert_eq!(short[1].text, r" \\server\share");
+}
+
+#[test]
+fn ps_prompt_vietnamese_path_char_count() {
+    // 24 chars but far more bytes: not shortened at max_chars = 24.
+    let path = r"C:\Người dùng\Tài liệu\ă";
+    assert_eq!(path.chars().count(), 24);
+    assert!(path.len() > 24);
+    let kept = ps_prompt_segs(path, None, false, "pwsh", 24);
+    assert_eq!(kept[1].text, format!(" {path}"));
+    let cut = ps_prompt_segs(path, None, false, "pwsh", 23);
+    assert_eq!(cut[1].text, r" …\Tài liệu\ă");
+}
+
+#[test]
+fn ps_prompt_shapes_pass_audit() {
+    let ctx = ctx();
+    let segs_line = ps_prompt_segs(r"C:\Users\x\work\repo", Some("main"), true, "pwsh", 12);
+    let out = run(&ctx, vec![], |ui| {
+        segs(ui, &segs_line, body());
+    });
+    assert_portfolio_shapes(&out.shapes);
+}
