@@ -130,12 +130,12 @@ pub fn band<R>(
             y += title_h + 8.0;
             let caption = painter.layout_job(tracked(
                 &cap_text(spec.caption),
-                egui::FontId::monospace(10.0),
-                t().faint,
+                egui::FontId::monospace(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+                t().dim,
                 FONT_CAP_TRACKING,
             ));
             let caption_h = caption.size().y;
-            painter.galley(pos2(x, y), caption, t().faint);
+            painter.galley(pos2(x, y), caption, t().dim);
             let label_used = y + caption_h + 14.0 - rect.min.y;
 
             let content = Rect::from_min_max(

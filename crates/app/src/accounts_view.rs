@@ -698,16 +698,16 @@ const HEAD_H: f32 = 30.0;
 const TOOL_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
 
-/// Spec-sheet caption (CAPS, tracked, faint).
+/// Spec-sheet caption (CAPS, tracked, dim).
 fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
     let galley = painter.layout_job(fonts::tracked(
         &fonts::cap_text(text),
-        mono(9.5),
-        t().faint,
+        fonts::cap(),
+        t().dim,
         1.3,
     ));
     let rect = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, t().faint);
+    painter.galley(rect.min, galley, t().dim);
 }
 
 /// Hairline under `r`.

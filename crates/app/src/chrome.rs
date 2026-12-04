@@ -72,7 +72,7 @@ pub fn title_x(rect: Rect) -> f32 {
 }
 
 /// The title cell: empty at the left for the native traffic lights, then Doto `22nd`, the
-/// version on the right in faint caps, rules right and bottom. The empty part drags the window.
+/// version on the right in dim caps, rules right and bottom. The empty part drags the window.
 pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
@@ -82,14 +82,14 @@ pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
     let version = painter.layout_job(tracked(
         &format!("V{}", env!("CARGO_PKG_VERSION")),
         egui::FontId::monospace(FONT_CAP_SIZE),
-        t().faint,
+        t().dim,
         FONT_CAP_TRACKING,
     ));
     let at = Align2::RIGHT_CENTER.anchor_size(
         pos2(rect.max.x - LAYOUT_SIDE_PAD, rect.center().y),
         version.size(),
     );
-    painter.galley(at.min, version, t().faint);
+    painter.galley(at.min, version, t().dim);
     vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
     hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     drag_area(ui, rect, egui::Id::unique("22nd-title-drag"));

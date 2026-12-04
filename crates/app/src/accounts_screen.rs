@@ -127,7 +127,12 @@ impl Row<'_> {
 
 /// Caption: CAPS, tracked, faint.
 fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_job(tracked(&cap_text(text), mono(10.0), color, 1.4));
+    let galley = painter.layout_job(tracked(
+        &cap_text(text),
+        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        color,
+        1.4,
+    ));
     let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
     painter.galley(rect.min, galley, color);
     rect
