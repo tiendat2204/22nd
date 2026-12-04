@@ -1070,21 +1070,24 @@ mod tests {
         assert!(has_shims(&panel, dir.path()));
     }
 
+    /// A real install error (not Windows' quiet `Unsupported`) shows the banner on every
+    /// platform.
     #[test]
     fn failed_install_shows_banner_and_plain_shells() {
         let dir = crate::test_env::tempdir();
-        // The data root is a file: nothing can be created under it.
-        let root = dir.path().join("root");
-        std::fs::write(&root, b"").unwrap();
-        let home = Arc::new(AccountsHome::new(
-            root,
-            SharedDirs::from_home(&dir.path().join("home")),
-        ));
-        let mut panel = AccountsPanel::start(&egui::Context::default(), home, Arc::new(|| None));
-        settle(&mut panel);
+        let panel = plain_start(
+            dir.path(),
+            Startup {
+                install: |_| Err(AccountError::Io("disk full".into())),
+                sync: |_| panic!("no sync after a failed install"),
+            },
+        );
         let banner = panel.banner().unwrap();
         assert!(banner.starts_with("accounts unavailable: "), "{banner}");
+        assert!(banner.contains("disk full"), "{banner}");
         assert!(!has_shims(&panel, dir.path()));
+        assert!(!panel.available());
+        assert!(!panel.deferred());
     }
 
     #[test]
