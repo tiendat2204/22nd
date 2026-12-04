@@ -58,8 +58,14 @@ impl StatusTracker {
             *t = Tracked::default();
             return PaneStatus::None;
         }
+        // A focused update means the user has seen the pane: acknowledge any Done latch and
+        // any unseen run, even when attention keeps the status at Waiting.
+        if focused {
+            t.done = false;
+            t.was_running = false;
+        }
         if status.state == AgentState::Running {
-            t.was_running = true;
+            t.was_running = !focused;
             if !status.attention {
                 t.done = false;
                 return PaneStatus::Running;
@@ -156,6 +162,28 @@ mod tests {
             PaneStatus::Waiting
         );
         assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+    }
+
+    #[test]
+    fn done_then_focused_attention_then_cleared_unfocused_is_idle() {
+        let mut t = StatusTracker::default();
+        t.update(1, &run(), false);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+        assert_eq!(
+            t.update(1, &st(AgentState::Waiting, true), true),
+            PaneStatus::Waiting
+        );
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
+    }
+
+    #[test]
+    fn running_attention_focused_then_quiet_unfocused_is_idle() {
+        let mut t = StatusTracker::default();
+        assert_eq!(
+            t.update(1, &st(AgentState::Running, true), true),
+            PaneStatus::Waiting
+        );
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
     }
 
     #[test]
