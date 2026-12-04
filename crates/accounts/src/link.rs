@@ -85,21 +85,7 @@ pub fn is_private(tool: Tool, name: &str) -> bool {
         || lower.contains(".tmp")
 }
 
-/// What one `sync_links` run did. Names are entry names in the account dir.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SyncReport {
-    /// Links created or re-pointed.
-    pub linked: Vec<String>,
-    /// Links already pointing at the right shared entry.
-    pub unchanged: usize,
-    /// Links into the shared dir whose target no longer exists, removed.
-    pub pruned: Vec<String>,
-    /// Entries that should be links but are something else (regular file,
-    /// real dir, foreign symlink). Left as they are.
-    pub diverged: Vec<String>,
-    /// The shared dir is not a directory; nothing was changed.
-    pub shared_missing: bool,
-}
+pub use crate::model::SyncReport;
 
 /// Make `account_dir` hold one symlink per non-private entry of `shared`.
 pub fn sync_links(

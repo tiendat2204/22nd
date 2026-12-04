@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -143,20 +142,25 @@ fn mcp_corrupt_account_file_is_not_overwritten() {
     assert_eq!(fs::read_to_string(&f.account).unwrap(), "garbage");
 }
 
+/// Unix: mode 0600. Windows has no mode bits (`mode_of` is `None`), so nothing to assert.
+fn assert_private(path: &std::path::Path) {
+    if let Some(mode) = twenty2nd_os::perms::mode_of(&fs::metadata(path).unwrap()) {
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
 #[test]
 fn mcp_file_is_private() {
     let f = fixture();
     write_json(&f.home, &json!({"mcpServers": home_servers()}));
     assert!(sync_mcp_servers(&f.home, &f.account).unwrap());
-    let mode = fs::metadata(&f.account).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert_private(&f.account);
 
     // An existing, world-readable account file ends up 0600 after an update.
     write_json(&f.account, &json!({"oauthAccount": {"e": "x"}}));
-    fs::set_permissions(&f.account, fs::Permissions::from_mode(0o644)).unwrap();
+    twenty2nd_os::perms::set_mode(&f.account, 0o644).unwrap();
     assert!(sync_mcp_servers(&f.home, &f.account).unwrap());
-    let mode = fs::metadata(&f.account).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert_private(&f.account);
     // No temp file left behind.
     let leftovers: Vec<_> = fs::read_dir(f.account.parent().unwrap())
         .unwrap()

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! W2: zsh `ZDOTDIR` wrapper, driven through a PTY. Temp HOME/ZDOTDIR only; fake tools only.
 
 mod common;

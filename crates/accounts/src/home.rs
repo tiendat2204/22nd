@@ -3,23 +3,41 @@
 //! Never logs `AccountStatus` or `mcpServers` content, never reads credentials.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+#[cfg(unix)]
 use std::time::Duration;
 
-use crate::link::{relink, sync_links, SyncReport};
+#[cfg(unix)]
+use crate::link::{relink, sync_links};
+#[cfg(unix)]
 use crate::mcp::sync_mcp_servers;
+#[cfg(unix)]
 use crate::shim::install_shims;
+#[cfg(unix)]
 use crate::status::{check_status, sign_out};
 use crate::store::{
     create_account_dir, load_registry, make_id, read_selection, remove_account_dir, save_registry,
     validate_label, write_selection,
 };
+#[cfg(unix)]
 use crate::zsh::{install_zsh, SHIM_DIR_ENV, USER_ZDOTDIR_ENV};
-use crate::{Account, AccountError, AccountId, AccountStatus, Layout, Selection, SharedDirs, Tool};
+use crate::{
+    Account, AccountError, AccountId, AccountStatus, Layout, Selection, SharedDirs, SyncReport,
+    Tool,
+};
 
+#[cfg(unix)]
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What every account operation that would touch a profile returns on Windows (until W3).
+fn windows_unsupported() -> AccountError {
+    AccountError::Unsupported("accounts on Windows arrive in W3")
+}
 
 /// Env edits for a spawned shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +56,8 @@ pub type SyncOutcome = (Tool, AccountId, Result<SyncReport, AccountError>);
 
 pub struct AccountsHome {
     layout: Layout,
+    /// Unused on Windows until W3 (accounts there link nothing from the shared dirs yet).
+    #[cfg_attr(windows, allow(dead_code))]
     shared: SharedDirs,
     lock: Mutex<()>,
 }
@@ -56,8 +76,28 @@ impl AccountsHome {
     }
 
     /// The tool's shared config directory exists (it is set up on this machine).
+    #[cfg(unix)]
     pub fn tool_present(&self, tool: Tool) -> bool {
         self.shared.dir(tool).exists()
+    }
+
+    /// Windows: the tool is on `PATH` (honouring `PATHEXT`). Never looks at `~/.claude` or
+    /// `~/.codex`.
+    #[cfg(windows)]
+    pub fn tool_present(&self, tool: Tool) -> bool {
+        struct FsProbe;
+        impl twenty2nd_os::which::FileProbe for FsProbe {
+            fn file_len(&self, path: &str) -> Option<u64> {
+                std::fs::metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+            }
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let pathext = std::env::var("PATHEXT").ok();
+        twenty2nd_os::which::which_windows(tool.name(), &path, pathext.as_deref(), None, &FsProbe)
+            .is_some()
     }
 
     fn guard(&self) -> MutexGuard<'_, ()> {
@@ -65,13 +105,19 @@ impl AccountsHome {
     }
 
     /// `accounts/` (0700), the shims and the zsh wrapper.
+    #[cfg(unix)]
     pub fn install(&self) -> Result<(), AccountError> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = self.layout.accounts_dir();
         std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        twenty2nd_os::perms::set_mode(&dir, 0o700)?;
         install_shims(&self.layout)?;
         install_zsh(&self.layout)
+    }
+
+    /// Windows: accounts arrive in W3; creates nothing.
+    #[cfg(windows)]
+    pub fn install(&self) -> Result<(), AccountError> {
+        Err(windows_unsupported())
     }
 
     pub fn accounts(&self, tool: Tool) -> Result<Vec<Account>, AccountError> {
@@ -86,6 +132,12 @@ impl AccountsHome {
         read_selection(&self.layout, tool)
     }
 
+    #[cfg(windows)]
+    fn sync_one(&self, _tool: Tool, _id: &AccountId) -> Result<SyncReport, AccountError> {
+        Err(windows_unsupported())
+    }
+
+    #[cfg(unix)]
     fn sync_one(&self, tool: Tool, id: &AccountId) -> Result<SyncReport, AccountError> {
         validate_account_path(&self.layout, tool, id)?;
         let dir = self.layout.account_dir(tool, id);
@@ -116,6 +168,9 @@ impl AccountsHome {
     }
 
     pub fn add(&self, tool: Tool, label: &str, now_unix: u64) -> Result<Account, AccountError> {
+        if cfg!(windows) {
+            return Err(windows_unsupported());
+        }
         let _g = self.guard();
         let label = validate_label(label)?;
         let mut reg = load_registry(&self.layout)?;
@@ -168,19 +223,35 @@ impl AccountsHome {
         if !self.accounts(tool)?.iter().any(|a| &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
-        validate_account_path(&self.layout, tool, id)?;
-        relink(
-            tool,
-            self.shared.dir(tool),
-            &self.layout.account_dir(tool, id),
-            name,
-            now_unix,
-        )
+        #[cfg(unix)]
+        {
+            validate_account_path(&self.layout, tool, id)?;
+            relink(
+                tool,
+                self.shared.dir(tool),
+                &self.layout.account_dir(tool, id),
+                name,
+                now_unix,
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = (name, now_unix);
+            Err(windows_unsupported())
+        }
     }
 
     /// Runs the shim (never the real binary) with the owner's login-shell `PATH`.
     pub fn status(&self, tool: Tool, id: &AccountId, path_env: &OsStr) -> AccountStatus {
-        check_status(&self.layout.shim(tool), tool, id, path_env, STATUS_TIMEOUT)
+        #[cfg(unix)]
+        {
+            check_status(&self.layout.shim(tool), tool, id, path_env, STATUS_TIMEOUT)
+        }
+        #[cfg(windows)]
+        {
+            let _ = (tool, id, path_env);
+            AccountStatus::Unknown
+        }
     }
 
     /// Signs the account out (the tool's own logout through the shim) and keeps the account.
@@ -201,17 +272,37 @@ impl AccountsHome {
         if !reg.accounts.iter().any(|a| a.tool == tool && &a.id == id) {
             return Err(AccountError::NotFound(id.clone()));
         }
-        validate_account_path(&self.layout, tool, id)?;
-        Ok(sign_out(
-            &self.layout.shim(tool),
-            tool,
-            id,
-            path_env,
-            SIGN_OUT_TIMEOUT,
-        )
-        .is_ok())
+        #[cfg(unix)]
+        {
+            validate_account_path(&self.layout, tool, id)?;
+            Ok(sign_out(
+                &self.layout.shim(tool),
+                tool,
+                id,
+                path_env,
+                SIGN_OUT_TIMEOUT,
+            )
+            .is_ok())
+        }
+        #[cfg(windows)]
+        {
+            let _ = path_env;
+            Err(windows_unsupported())
+        }
     }
 
+    /// Windows: no accounts exist before W3, so there is nothing to remove.
+    #[cfg(windows)]
+    pub fn remove(
+        &self,
+        _tool: Tool,
+        _id: &AccountId,
+        _path_env: &OsStr,
+    ) -> Result<RemoveOutcome, AccountError> {
+        Err(windows_unsupported())
+    }
+
+    #[cfg(unix)]
     pub fn remove(
         &self,
         tool: Tool,
@@ -226,15 +317,18 @@ impl AccountsHome {
             return Err(AccountError::NotFound(id.clone()));
         }
         // Never run the tool's logout through a path that could lead into another profile.
-        validate_account_path(&self.layout, tool, id)?;
-        let signed_out = sign_out(
-            &self.layout.shim(tool),
-            tool,
-            id,
-            path_env,
-            SIGN_OUT_TIMEOUT,
-        )
-        .is_ok();
+        #[cfg(unix)]
+        let signed_out = {
+            validate_account_path(&self.layout, tool, id)?;
+            sign_out(
+                &self.layout.shim(tool),
+                tool,
+                id,
+                path_env,
+                SIGN_OUT_TIMEOUT,
+            )
+            .is_ok()
+        };
         // Delete the private dir (credentials) first; on failure keep the registry
         // entry so the owner can retry. A dir that is already gone counts as removed.
         remove_account_dir(&self.layout, tool, id)?;
@@ -256,6 +350,21 @@ impl AccountsHome {
         )
     }
 
+    /// Windows: no shims and no zsh wrapper until W3, so the shell env is left as inherited.
+    #[cfg(windows)]
+    pub fn shell_env(
+        &self,
+        _shell_program: &str,
+        _inherited_path: &OsStr,
+        _user_zdotdir: Option<&OsStr>,
+    ) -> ShellEnv {
+        ShellEnv {
+            set: Vec::new(),
+            remove: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
     pub fn shell_env(
         &self,
         shell_program: &str,
@@ -300,6 +409,12 @@ impl AccountsHome {
         ShellEnv { set, remove }
     }
 
+    #[cfg(windows)]
+    pub fn path_with_shims(&self, user_path: &OsStr) -> OsString {
+        user_path.to_os_string()
+    }
+
+    #[cfg(unix)]
     pub fn path_with_shims(&self, user_path: &OsStr) -> OsString {
         let bin = self.layout.bin_dir();
         let mut parts = vec![bin.clone()];
@@ -310,6 +425,7 @@ impl AccountsHome {
 
 /// `accounts/` and `accounts/<tool>/` must be real directories and the account dir, when
 /// present, a real directory: never a symlink into another profile tree.
+#[cfg(unix)]
 fn validate_account_path(layout: &Layout, tool: Tool, id: &AccountId) -> Result<(), AccountError> {
     let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
     let dir = layout.account_dir(tool, id);

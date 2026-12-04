@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! F1: `AccountsHome` facade. Temp root and shared dirs, fake tools only.
 
 use std::ffi::OsString;

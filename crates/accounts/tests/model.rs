@@ -110,6 +110,7 @@ fn layout_paths() {
 }
 
 #[test]
+#[cfg(unix)]
 fn layout_keeps_root_verbatim() {
     let layout = Layout {
         root: PathBuf::from("/tmp/a b/../c"),
@@ -119,4 +120,10 @@ fn layout_keeps_root_verbatim() {
     let s = dir.to_str().unwrap();
     assert!(s.starts_with("/tmp/a b/../c/"), "{s}");
     assert_eq!(s, "/tmp/a b/../c/accounts/claude/work");
+}
+
+#[test]
+fn unsupported_error_text() {
+    let e = AccountError::Unsupported("accounts on Windows arrive in W3");
+    assert_eq!(e.to_string(), "accounts on Windows arrive in W3");
 }

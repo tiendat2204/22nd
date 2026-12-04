@@ -167,6 +167,8 @@ pub enum AccountError {
     UnsafePath(PathBuf),
     Io(String),
     Command(String),
+    /// Accounts are not available on this platform (Windows until W3).
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for AccountError {
@@ -178,6 +180,7 @@ impl fmt::Display for AccountError {
             AccountError::UnsafePath(p) => write!(f, "refusing unsafe path {}", p.display()),
             AccountError::Io(e) => write!(f, "i/o error: {e}"),
             AccountError::Command(e) => write!(f, "command failed: {e}"),
+            AccountError::Unsupported(why) => f.write_str(why),
         }
     }
 }
@@ -188,4 +191,20 @@ impl From<std::io::Error> for AccountError {
     fn from(e: std::io::Error) -> Self {
         AccountError::Io(e.to_string())
     }
+}
+
+/// What one `sync_links` run did. Names are entry names in the account dir.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Links created or re-pointed.
+    pub linked: Vec<String>,
+    /// Links already pointing at the right shared entry.
+    pub unchanged: usize,
+    /// Links into the shared dir whose target no longer exists, removed.
+    pub pruned: Vec<String>,
+    /// Entries that should be links but are something else (regular file,
+    /// real dir, foreign symlink). Left as they are.
+    pub diverged: Vec<String>,
+    /// The shared dir is not a directory; nothing was changed.
+    pub shared_missing: bool,
 }

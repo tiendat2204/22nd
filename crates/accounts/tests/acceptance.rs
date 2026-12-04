@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! F2: the spec's two M3 rules through a real zsh on a PTY. Temp HOME, fake tools only.
 //! 1. `claude`/`codex` typed in an old tab follow the current selection.
 //! 2. An already running agent keeps the account it started with.

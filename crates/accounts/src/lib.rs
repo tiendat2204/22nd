@@ -5,13 +5,17 @@
 
 pub mod home;
 pub mod layout;
+#[cfg(unix)]
 pub mod link;
 pub mod mcp;
 pub mod model;
+#[cfg(unix)]
 pub mod runner;
+#[cfg(unix)]
 pub mod shim;
 pub mod status;
 pub mod store;
+#[cfg(unix)]
 pub mod zsh;
 
 pub use home::{AccountsHome, RemoveOutcome, ShellEnv};
