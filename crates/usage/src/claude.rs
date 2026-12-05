@@ -231,6 +231,11 @@ impl ProxyEnv {
     /// The names passed through.
     pub const NAMES: [&'static str; 4] = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
 
+    /// The kept variables, for `Command::envs`.
+    pub fn vars(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
     /// From this process's environment.
     pub fn from_env() -> ProxyEnv {
         ProxyEnv::from_vars(std::env::vars_os())
