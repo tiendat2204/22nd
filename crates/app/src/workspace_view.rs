@@ -31,6 +31,7 @@ use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
 use crate::settings::{Prefs, Settings, SharedSettings};
+use crate::settings_window::SettingsWindow;
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
@@ -71,6 +72,18 @@ pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// The placeholder Settings title's place: on the Mac beside the traffic lights, which sit
+/// over the window's content.
+const SETTINGS_TITLE_TOP: f32 = if cfg!(target_os = "macos") {
+    10.0
+} else {
+    16.0
+};
+const SETTINGS_TITLE_LEFT: f32 = if cfg!(target_os = "macos") {
+    84.0
+} else {
+    16.0
+};
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
 const EPOCH_RETRY: Duration = Duration::from_millis(250);
@@ -496,6 +509,8 @@ pub struct WorkspaceView {
     popover: QuotaPopover,
     /// The group whose `+` it hangs under.
     launcher_group: Option<GroupId>,
+    /// The Settings window (drawn last in `ui`, while open).
+    settings_window: SettingsWindow,
     ctx: egui::Context,
 }
 
@@ -584,8 +599,13 @@ impl WorkspaceView {
             launcher: None,
             popover: QuotaPopover::default(),
             launcher_group: None,
+            settings_window: SettingsWindow::new(),
             ctx: ctx.clone(),
         };
+        // Screenshots and `scripts/measure-rss.sh`: Settings open from the first frame.
+        if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
+            view.settings_window.open();
+        }
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
         let running: Vec<(SessionId, Option<Tool>)> = view
@@ -858,6 +878,8 @@ impl WorkspaceView {
             self.accounts.screen_ui(ui, ui.max_rect());
             // Esc / back closed it: draw the workspace in this same frame (no blank frame).
             if self.accounts.screen_open() {
+                // A viewport not shown in a pass closes: Settings stays up behind it.
+                self.settings_window_ui(&ctx);
                 return;
             }
         }
@@ -912,6 +934,23 @@ impl WorkspaceView {
         self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
+        self.settings_window_ui(&ctx);
+    }
+
+    /// The Settings window, last so it draws over everything (placeholder body until the
+    /// pages land).
+    fn settings_window_ui(&mut self, ctx: &egui::Context) {
+        self.settings_window.show_with(ctx, |ui| {
+            ui.add_space(SETTINGS_TITLE_TOP);
+            ui.horizontal(|ui| {
+                ui.add_space(SETTINGS_TITLE_LEFT);
+                ui.label(
+                    egui::RichText::new("Settings")
+                        .font(twenty2nd_ui::fonts::strong(15.0))
+                        .color(t().fg),
+                );
+            });
+        });
     }
 
     fn maybe_save(&mut self, now: Instant, ctx: &egui::Context) {

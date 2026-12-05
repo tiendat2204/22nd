@@ -34,6 +34,7 @@ mod raster;
 mod selection;
 mod session_accounts;
 mod settings;
+mod settings_window;
 mod shortcuts;
 mod sidebar;
 mod status_line;
