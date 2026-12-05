@@ -1,5 +1,5 @@
 //! Usage-quota glue for the UI: starts the one `UsageService`, and turns its reports into
-//! what the Accounts screen shows (cells, reset texts) and the usage bars (levels, [`Bar`]s,
+//! what the Accounts page shows (cells, reset texts) and the usage bars (levels, [`Bar`]s,
 //! [`draw_bar`]) the status line and popover draw. Pure functions here; nothing in
 //! this file reads credentials (the Keychain read lives in `twenty2nd-usage`).
 
@@ -22,15 +22,13 @@ use crate::wiring::ShellEnvSource;
 pub const WARN_PCT: u8 = 60;
 /// Above this percent (86 and up) the bar is red; 60 to 85 is yellow.
 pub const DANGER_PCT: u8 = 85;
-/// At or above this percent the ⚙ button shows its attention dot.
-pub const BADGE_PCT: u8 = 80;
-
-/// Any window of the active accounts at or above [`BADGE_PCT`]: the ⚙ attention dot.
-pub fn needs_attention(usage: &[ProviderUsage]) -> bool {
+/// Any window of the active accounts at or above `warn_pct` (the Settings "Quota warning
+/// level"): the ⚙ attention dot.
+pub fn needs_attention(usage: &[ProviderUsage], warn_pct: u8) -> bool {
     usage
         .iter()
         .flat_map(|u| u.all.iter().chain(&u.five_h).chain(&u.week))
-        .any(|b| b.pct.is_some_and(|p| p >= BADGE_PCT))
+        .any(|b| b.pct.is_some_and(|p| p >= warn_pct))
 }
 
 /// The live fetcher, built the first time the service asks (on the service thread, which may
@@ -353,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn gear_badge_at_80_percent() {
+    fn gear_badge_at_the_warning_level() {
         let usage = |pct: Option<u8>| ProviderUsage {
             tool: Tool::Claude,
             five_h: Some(Bar {
@@ -364,10 +362,13 @@ mod tests {
             week: None,
             all: Vec::new(),
         };
-        assert!(!needs_attention(&[]));
-        assert!(!needs_attention(&[usage(Some(79))]));
-        assert!(!needs_attention(&[usage(None)]));
-        assert!(needs_attention(&[usage(Some(79)), usage(Some(80))]));
+        assert!(!needs_attention(&[], 80));
+        assert!(!needs_attention(&[usage(Some(79))], 80));
+        assert!(!needs_attention(&[usage(None)], 80));
+        assert!(needs_attention(&[usage(Some(79)), usage(Some(80))], 80));
+        // The level moves the dot.
+        assert!(needs_attention(&[usage(Some(70))], 70));
+        assert!(!needs_attention(&[usage(Some(89))], 90));
     }
 
     /// The last refresh is the last successful report: a later failure does not move it.

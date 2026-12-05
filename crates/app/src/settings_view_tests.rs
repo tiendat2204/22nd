@@ -178,15 +178,6 @@ fn popover_buttons_open_settings() {
     }
 }
 
-/// The accounts screen no longer covers the window (Task 7 moves it into the page).
-#[test]
-fn the_accounts_screen_does_not_replace_the_window() {
-    let mut h = Harness::new();
-    h.view.accounts.open_screen();
-    let out = h.frame(vec![]);
-    assert!(find_text(&out, "WORKTREES").is_some());
-}
-
 #[test]
 fn daemon_row_follows_the_view() {
     let mut h = Harness::new();

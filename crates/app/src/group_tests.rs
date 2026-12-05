@@ -674,20 +674,18 @@ fn a_run_ending_behind_changes_is_done() {
     assert_eq!(selected_mark(&h), Some(MarkKind::Done));
 }
 
+/// Settings is its own window: with the main window focused, a run ending while Settings is
+/// open is seen at once (nothing covers the terminals any more).
 #[test]
-fn a_run_ending_behind_the_accounts_screen_stays_done_until_seen() {
+fn a_run_ending_while_settings_is_open_is_seen() {
     use twenty2nd_ui::status_mark::MarkKind;
     let (mut h, id) = running_selected_pane();
-    h.view.accounts.open_screen();
+    h.view.settings_window.open(Some(Page::Accounts));
     h.frame(vec![]);
     set_agent(&mut h, id, AgentState::Waiting);
     h.frame(vec![]);
-    assert!(h.view.accounts.screen_open());
-    h.view.accounts.close_screen();
-    // The model built for the first frame after closing still shows Done.
-    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
     h.frame(vec![]);
-    // That frame showed the pane focused again: now it has been seen.
+    assert!(h.view.settings_window.is_open());
     assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
 }
 

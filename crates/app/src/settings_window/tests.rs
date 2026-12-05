@@ -384,6 +384,12 @@ fn every_drawn_label_is_searchable() {
                 seen.insert(*label);
             }
         }
+        // The Accounts page's rows follow the accounts' state (tools, notices, the usage
+        // service), which this fixture's disabled panel has none of:
+        // `accounts_screen_tests::every_accounts_label_is_drawn` covers that direction.
+        if page == Page::Accounts {
+            continue;
+        }
         for label in page.labels() {
             assert!(
                 seen.contains(label),

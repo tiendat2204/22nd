@@ -843,7 +843,7 @@ impl WorkspaceView {
         self.poll_closing();
         self.poll_typing(&ctx);
         self.poll_jobs();
-        self.poll_accounts();
+        self.poll_accounts(&ctx);
         let focus_gained = ui.input(|i| {
             i.events
                 .iter()
@@ -930,12 +930,17 @@ impl WorkspaceView {
             chrome::sidebar_marks(ui.painter(), &frame);
         }
         self.dialog_ui(&ctx);
-        // An accounts dialog takes its Esc before the popover sees it.
-        self.accounts.dialog_ui(&ctx, self.panes_area);
         self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
         self.settings_window_ui(&ctx);
+        // The accounts bands belong to the Settings Accounts page (it draws them); leaving
+        // the page or closing Settings cancels an open one.
+        let accounts_page =
+            self.settings_window.is_open() && self.settings_window.page() == Page::Accounts;
+        if self.accounts.has_dialog() && !accounts_page {
+            self.accounts.cancel_dialog();
+        }
     }
 
     /// The Settings window, last so it draws over everything. A changed setting is saved
@@ -1011,18 +1016,19 @@ impl WorkspaceView {
         }
     }
 
-    fn poll_accounts(&mut self) {
+    fn poll_accounts(&mut self, ctx: &egui::Context) {
         self.accounts.poll();
         if let Some(m) = self.accounts.take_messages().pop() {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            // An accepted login closes the Accounts screen so its prompts are visible; a
-            // refusal leaves the screen up with the reason.
+            // An accepted login brings the main window (its new tab) in front of Settings,
+            // which stays open; a refusal leaves the reason on the Accounts page.
             match self.login_tab(tool, id) {
                 Ok(()) => {
                     self.accounts.login_started();
                     self.changes = None; // the login tab's prompts must be visible
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 }
                 Err(why) => {
                     self.message = Some(why.clone());
@@ -2322,7 +2328,7 @@ impl WorkspaceView {
 
     /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
     /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
-    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// behind CHANGES, and the window is focused (unknown counts as
     /// focused, as for notifications).
     fn update_pane_statuses(&mut self, ctx: &egui::Context) {
         let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
@@ -2448,7 +2454,8 @@ impl WorkspaceView {
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&quota) || self.accounts.needs_attention(),
+            gear_badge: crate::quota::needs_attention(&quota, self.prefs.quota_warning_level)
+                || self.accounts.needs_attention(),
             quota,
         }
     }
@@ -3232,6 +3239,7 @@ impl WorkspaceView {
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
         m.quota = model.quota.clone();
+        m.show_quota = self.prefs.show_quota_in_status_bar;
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -6316,7 +6324,7 @@ mod tests {
         include!("settings_view_tests.rs");
     }
 
-    /// The Accounts screen, the quota switches and the per-session account.
+    /// The Settings Accounts page, the quota switches and the per-session account.
     mod accounts_screen_tests {
         include!("accounts_screen_tests.rs");
     }
