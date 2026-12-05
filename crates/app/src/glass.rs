@@ -24,8 +24,8 @@ pub const PASSED_MACOS: bool = true;
 /// runs the spike there and records the row.
 pub const PASSED_WINDOWS: bool = false;
 
-/// The sidebar and title row fill in Glass: the theme's `bg` at this alpha (drawn through
-/// `twenty2nd_ui::style::set_glass_tint`, which owns the value).
+/// The least alpha of the Glass tint (the theme's `bg`); `twenty2nd_ui::style::glass_alpha`
+/// raises it per theme so text stays >= 4.5:1 over any desktop (R6, ruling R10).
 #[cfg_attr(not(test), allow(dead_code, reason = "the ui crate applies it"))]
 pub const GLASS_TINT_ALPHA: u8 = twenty2nd_ui::style::GLASS_TINT_ALPHA;
 
@@ -317,7 +317,10 @@ impl Vibrancy for PlatformVibrancy {
     fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ()> {
         use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
         let view = mac::content_view(frame).ok_or(())?;
+        // This apply covers the current window and surfaces: no re-apply for them later
+        // (`again`, the follow-up for a surface being recreated, is left to run).
         self.view = view as usize;
+        self.surfaces = SURFACES_RECREATED.load(Ordering::Relaxed);
         // SAFETY: `view` is winit's live content view and this runs on the main thread (from
         // `App::ui`); every message is an AppKit / Core Animation getter or setter.
         unsafe {

@@ -370,7 +370,7 @@ fn glass_fills_keep_panes_opaque() {
         t().bg.r(),
         t().bg.g(),
         t().bg.b(),
-        crate::glass::GLASS_TINT_ALPHA,
+        twenty2nd_ui::style::glass_alpha(t()),
     );
     let shapes = flat(&out);
     let rects: Vec<&egui::epaint::RectShape> = shapes
@@ -384,7 +384,7 @@ fn glass_fills_keep_panes_opaque() {
         .iter()
         .find(|r| r.fill == tint && r.rect.contains_rect(frame.sidebar))
         .expect("the tinted fill behind the sidebar");
-    assert_eq!(sidebar.fill.a(), 140);
+    assert!(sidebar.fill.a() >= crate::glass::GLASS_TINT_ALPHA && sidebar.fill.a() < 255);
     // Nothing opaque covers the sidebar or the title row: the chrome's own `bg` gives way.
     for area in [frame.sidebar, frame.title_cell, frame.tabbar] {
         assert!(
@@ -437,7 +437,11 @@ fn classic_frame_unchanged() {
     let shapes = flat(&out);
     for s in &shapes {
         if let Shape::Rect(r) = s {
-            assert_ne!(r.fill.a(), crate::glass::GLASS_TINT_ALPHA, "a Glass tint in Classic: {s:?}");
+            let a = r.fill.a();
+            assert!(
+                !(crate::glass::GLASS_TINT_ALPHA..255).contains(&a),
+                "a Glass tint in Classic: {s:?}"
+            );
         }
     }
     let column = frame.tabbar.union(frame.main);

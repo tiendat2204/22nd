@@ -388,7 +388,6 @@ impl Settings {
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
             app_icon: self.app_icon,
             interface_style: self.interface_style,
-            tint_with_theme: self.tint_with_theme,
         }
     }
 }
@@ -420,8 +419,6 @@ pub struct Prefs {
     pub themes: ThemePair,
     pub app_icon: AppIcon,
     pub interface_style: InterfaceStyle,
-    /// Already folded into `themes`; Glass also reads it (no tint: the material alone).
-    pub tint_with_theme: bool,
 }
 
 impl Prefs {

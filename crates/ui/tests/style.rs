@@ -114,25 +114,25 @@ fn apply_sets_context_style() {
     assert_eq!(ctx.global_style().visuals, visuals(light()));
 }
 
-/// Glass: the sidebar/title fill is `bg` at 140 (clear without the tint), menus and windows
-/// stay opaque, and turning Glass off restores Classic's fill.
+/// Glass: the sidebar/title fill is `bg` at the theme's safe alpha (never clear, also with
+/// "Tint with theme" off), menus and windows stay opaque, and turning Glass off restores
+/// Classic's fill.
 #[test]
 fn glass_fills() {
-    use twenty2nd_ui::style::{set_glass, set_glass_tint, GLASS_TINT_ALPHA};
+    use twenty2nd_ui::style::{glass_alpha, set_glass, GLASS_TINT_ALPHA};
     assert_eq!(GLASS_TINT_ALPHA, 140);
     let ctx = egui::Context::default();
     for theme in [dark(), light()] {
         apply(&ctx, theme);
         set_glass(&ctx, theme, true);
         let v = ctx.global_style().visuals.clone();
-        assert_eq!(v.panel_fill.a(), 140);
+        let a = glass_alpha(theme);
+        assert!(a >= GLASS_TINT_ALPHA, "{}: {a}", theme.name);
         assert_eq!(
             v.panel_fill,
-            egui::Color32::from_rgba_unmultiplied(theme.bg.r(), theme.bg.g(), theme.bg.b(), 140)
+            egui::Color32::from_rgba_unmultiplied(theme.bg.r(), theme.bg.g(), theme.bg.b(), a)
         );
         assert_eq!(v.window_fill, theme.bg, "menus and popups stay opaque");
-        set_glass_tint(&ctx, theme, true, false);
-        assert_eq!(ctx.global_style().visuals.panel_fill.a(), 0);
         set_glass(&ctx, theme, false);
         assert_eq!(
             ctx.global_style().visuals,
@@ -140,4 +140,70 @@ fn glass_fills() {
             "Classic unchanged"
         );
     }
+}
+
+/// R6 under Glass: every UI text colour of every built-in theme (and its untinted variant,
+/// "Tint with theme" off) stays >= 4.5:1 on its tint at the chosen alpha, composited over the
+/// measured material behind a white and a black desktop, active and inactive window.
+#[test]
+fn glass_text_readable_over_any_desktop() {
+    use twenty2nd_ui::style::{glass_alpha, glass_backdrop, glass_materials};
+    use twenty2nd_ui::theme::contrast;
+    use twenty2nd_ui::themes::{builtins, untinted};
+    for def in builtins() {
+        for theme in [def.theme, untinted(def.theme)] {
+            let a = glass_alpha(theme);
+            for m in glass_materials(theme.dark) {
+                let behind = glass_backdrop(theme, a, *m);
+                for (name, c) in [
+                    ("fg", theme.fg),
+                    ("dim", theme.dim),
+                    ("faint", theme.faint),
+                    ("running", theme.running),
+                    ("waiting", theme.waiting),
+                    ("error", theme.error),
+                    ("accent_text", theme.accent_text),
+                ] {
+                    let k = contrast(c, behind);
+                    assert!(
+                        k >= 4.5,
+                        "{} {name} {k:.2} on {behind:?} (alpha {a}, material {m:?})",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The material model reproduces the live measurements (macOS 27, see `glass_materials`):
+/// 22nd Dark at alpha 140 over the white desktop read #333334, over black #19191a; 22nd Light
+/// #f0f0f0 / #e7e7e7.
+#[test]
+fn glass_model_matches_measurements() {
+    use twenty2nd_ui::style::{glass_backdrop, glass_materials};
+    let near = |a: egui::Color32, b: egui::Color32| {
+        (a.r() as i32 - b.r() as i32).abs() <= 2
+            && (a.g() as i32 - b.g() as i32).abs() <= 2
+            && (a.b() as i32 - b.b() as i32).abs() <= 2
+    };
+    let rgb = egui::Color32::from_rgb;
+    let [black, white] = [glass_materials(true)[0], glass_materials(true)[2]];
+    assert!(near(
+        glass_backdrop(dark(), 140, white),
+        rgb(0x33, 0x33, 0x34)
+    ));
+    assert!(near(
+        glass_backdrop(dark(), 140, black),
+        rgb(0x19, 0x19, 0x1a)
+    ));
+    let [lblack, lwhite] = [glass_materials(false)[0], glass_materials(false)[1]];
+    assert!(near(
+        glass_backdrop(light(), 140, lwhite),
+        rgb(0xf0, 0xf0, 0xf0)
+    ));
+    assert!(near(
+        glass_backdrop(light(), 140, lblack),
+        rgb(0xe7, 0xe7, 0xe7)
+    ));
 }

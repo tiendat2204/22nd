@@ -909,12 +909,7 @@ impl WorkspaceView {
         let ctx = ui.ctx().clone();
         self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
         theme::apply_with(&ctx, self.prefs.scheme, self.prefs.themes);
-        twenty2nd_ui::style::set_glass_tint(
-            &ctx,
-            theme::t(),
-            self.glass,
-            self.prefs.tint_with_theme,
-        );
+        twenty2nd_ui::style::set_glass(&ctx, theme::t(), self.glass);
         let want = crate::app_icon::effective(self.prefs.app_icon, theme::t().dark);
         self.icon_sync
             .sync(&ctx, want, &mut crate::app_icon::PlatformSink);
