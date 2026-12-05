@@ -114,6 +114,10 @@ pub enum ApplyError {
     Unavailable,
     /// The effect is there but the window's new surface is not yet (macOS: no Metal layer to
     /// raise right after a surface was recreated): try again next frame.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        allow(dead_code, reason = "only the macOS Metal layer can be late")
+    )]
     NotYet,
 }
 
