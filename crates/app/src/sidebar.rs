@@ -998,8 +998,6 @@ pub(crate) fn assert_frame_shapes(
     sidebar_hidden: bool,
     popover: Option<Rect>,
 ) {
-    use crate::quota::{BAR_MAX_H, BAR_RADIUS};
-    use crate::quota_popover::{INNER_RADII, RADIUS as CARD_RADIUS};
     let screen = shapes
         .iter()
         .map(|s| s.clip_rect)
@@ -1007,6 +1005,23 @@ pub(crate) fn assert_frame_shapes(
         .unwrap_or(Rect::NOTHING);
     // The frame as drawn: with the sidebar hidden its area is the main column.
     let frame = crate::chrome::frame_layout(screen, platform, sidebar_hidden);
+    assert_frame_shapes_in(shapes, &frame, platform, popover, &[]);
+}
+
+/// [`assert_frame_shapes`] for the frame as drawn (`frame`: its title strip follows the tab
+/// bar settings) with the Left / Right tab columns at `side_bars`, where the tab capsules are
+/// allowed too.
+#[cfg(test)]
+pub(crate) fn assert_frame_shapes_in(
+    shapes: &[egui::epaint::ClippedShape],
+    frame: &crate::chrome::FrameLayout,
+    platform: crate::shortcuts::Platform,
+    popover: Option<Rect>,
+    side_bars: &[Rect],
+) {
+    use crate::quota::{BAR_MAX_H, BAR_RADIUS};
+    use crate::quota_popover::{INNER_RADII, RADIUS as CARD_RADIUS};
+    let frame = *frame;
     let status = frame.status;
     let main = frame.main.expand(0.5);
     let toggle_area = {
@@ -1119,12 +1134,22 @@ pub(crate) fn assert_frame_shapes(
             s
         })
         .collect();
-    assert_shapes_with_sidebar(&shapes, frame.sidebar);
+    assert_shapes_with_sidebar_in(&shapes, frame.sidebar, side_bars);
 }
 
 /// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
 #[cfg(test)]
 pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], sidebar: Rect) {
+    assert_shapes_with_sidebar_in(shapes, sidebar, &[]);
+}
+
+/// [`assert_shapes_with_sidebar`] with Left / Right tab columns at `side_bars`.
+#[cfg(test)]
+pub(crate) fn assert_shapes_with_sidebar_in(
+    shapes: &[egui::epaint::ClippedShape],
+    sidebar: Rect,
+    side_bars: &[Rect],
+) {
     use twenty2nd_ui::audit::{audit, Violation};
     let sidebar = sidebar.expand(0.5);
     let (side, rest): (Vec<_>, Vec<_>) = shapes
@@ -1132,7 +1157,7 @@ pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], 
         .cloned()
         .partition(|s| sidebar.contains_rect(s.clip_rect));
     // Outside the sidebar: square, except the tab capsules inside tab bars.
-    crate::tabs::assert_tab_bar_shapes(&rest);
+    crate::tabs::assert_tab_bar_shapes_in(&rest, side_bars);
     // Rects rounded by the sidebar radius are fine: square them for the audit.
     fn square_ours(shape: &mut egui::Shape) {
         match shape {

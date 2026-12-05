@@ -1790,3 +1790,298 @@ fn header_buttons_still_work_in_compact() {
     assert_eq!(h.tab().leaves().len(), 3);
     assert!(h.tab().leaves().iter().any(|(p, _)| *p == left));
 }
+
+// Tab bar preferences (UI refresh phase 3, Task 5): position, behaviour.
+
+use crate::settings::TabBarPosition;
+
+/// One worktree with `n` shells in one group, drawn once more after the last spawn.
+fn tabs_harness(platform: Platform, n: usize) -> Harness {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.platform = platform;
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    for _ in 1..n {
+        h.new_tab();
+        h.settle();
+    }
+    h.frame(vec![]);
+    h
+}
+
+/// The tab capsules painted (radius 15, 30 tall) whose rect meets `area`.
+fn capsules_in(out: &egui::FullOutput, area: Rect) -> Vec<Rect> {
+    fn walk(s: &egui::Shape, area: Rect, v: &mut Vec<Rect>) {
+        match s {
+            egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, area, v)),
+            egui::Shape::Rect(r)
+                if r.corner_radius == egui::CornerRadius::same(tabs::CAP_RADIUS)
+                    && r.blur_width == 0.0
+                    && (r.rect.height() - tabs::CAP_H).abs() < 0.01
+                    && r.rect.intersects(area) =>
+            {
+                v.push(r.rect)
+            }
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, area, &mut v));
+    v
+}
+
+/// The frame audit for the frame as drawn, with the Left / Right columns as tab bars.
+fn audit_view(h: &Harness, out: &egui::FullOutput) {
+    let vertical = matches!(
+        h.view.prefs.tab_bar_position,
+        TabBarPosition::Left | TabBarPosition::Right
+    );
+    let side: Vec<Rect> = if vertical {
+        h.view.group_bars.iter().map(|(_, r)| *r).collect()
+    } else {
+        Vec::new()
+    };
+    crate::sidebar::assert_frame_shapes_in(&out.shapes, &h.view.frame, h.view.platform, None, &side);
+}
+
+/// Window drags a press at `pos` (moved a little, released) starts.
+fn drags_from(h: &mut Harness, pos: egui::Pos2) -> usize {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let mut starts = 0;
+    for events in [
+        vec![button(true)],
+        vec![Event::PointerMoved(pos + egui::vec2(2.0, 0.0))],
+        vec![Event::PointerMoved(pos + egui::vec2(6.0, 1.0))],
+        vec![Event::PointerMoved(pos + egui::vec2(12.0, 1.0))],
+        vec![button(false)],
+    ] {
+        let out = h.frame(events);
+        starts += out
+            .viewport_output
+            .values()
+            .flat_map(|v| v.commands.iter())
+            .filter(|c| matches!(c, egui::ViewportCommand::StartDrag))
+            .count();
+    }
+    starts
+}
+
+#[test]
+fn hover_bar_reserves_space_and_draws_on_hover() {
+    let mut h = tabs_harness(Platform::Mac, 1);
+    let s = h.tab().leaves()[0].1;
+    let body = h.view.group_bodies[0].1;
+    let grid = grid_of(&h, s);
+    let away = body.center();
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let always_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::OnHover);
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let out_idle = h.frame(vec![]);
+    let bar = h.view.group_bars[0].1;
+    assert!(capsules_in(&out, bar).is_empty(), "no capsules off-hover");
+    assert!(capsules_in(&out_idle, bar).is_empty(), "no capsules off-hover");
+    assert_eq!(h.view.group_bodies[0].1, body, "the bar's room stays reserved");
+    assert_eq!(grid_of(&h, s), grid, "the grid never resizes");
+    // Resting off the bar schedules nothing sooner than the bar shown always does.
+    let idle_delay = out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        idle_delay.saturating_add(Duration::from_millis(250)) >= always_delay,
+        "{idle_delay:?} < {always_delay:?}"
+    );
+    // Off-hover the empty title row drags the window.
+    assert!(drags_from(&mut h, egui::pos2(bar.max.x - 200.0, bar.center().y)) > 0);
+    // Hovered: the capsules show; the grid stays.
+    let out = h.frame(vec![Event::PointerMoved(bar.center())]);
+    assert_eq!(capsules_in(&out, bar).len(), 1, "capsules on hover");
+    assert_eq!(grid_of(&h, s), grid);
+    audit_view(&h, &out);
+    // A tab being dragged keeps the bars drawn after the pointer leaves them.
+    let cap = capsules_in(&out, bar)[0].center();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(cap)]);
+    h.frame(vec![button(cap, true)]);
+    // The drag starts inside the bar (past egui's click distance), then leaves it.
+    for dx in [4.0, 10.0] {
+        h.frame(vec![Event::PointerMoved(cap + egui::vec2(dx, 0.0))]);
+    }
+    for k in 1..=4 {
+        h.frame(vec![Event::PointerMoved(cap.lerp(away, k as f32 / 4.0))]);
+    }
+    let out = h.frame(vec![]);
+    assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert_eq!(capsules_in(&out, bar).len(), 1, "capsules while a tab drags");
+    h.frame(vec![button(away, false)]);
+    let out = h.frame(vec![]);
+    assert!(capsules_in(&out, bar).is_empty());
+}
+
+#[test]
+fn hidden_bars_keep_a_12px_drag_strip() {
+    use chrome::title_strip_height as strip;
+    for p in [TabBarPosition::Above, TabBarPosition::Left, TabBarPosition::Right, TabBarPosition::Below] {
+        for shown in [Visibility::Always, Visibility::OnHover] {
+            for platform in [Platform::Mac, Platform::Windows] {
+                for hidden in [false, true] {
+                    assert_eq!(strip(p, shown, platform, hidden), 36.0, "{p:?} {shown:?}");
+                }
+            }
+        }
+        assert_eq!(strip(p, Visibility::Hidden, Platform::Mac, false), 12.0);
+        assert_eq!(strip(p, Visibility::Hidden, Platform::Mac, true), 36.0);
+        assert_eq!(strip(p, Visibility::Hidden, Platform::Windows, false), 12.0);
+        assert_eq!(strip(p, Visibility::Hidden, Platform::Windows, true), 12.0);
+    }
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = tabs_harness(platform, 2);
+        let s = h.tab().leaves()[0].1;
+        let grid = grid_of(&h, s);
+        set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+        let out = h.frame(vec![]);
+        let main = h.view.frame.main;
+        assert_eq!(main.min.y, 12.0, "{platform:?}");
+        assert_eq!(h.view.frame.tabbar.height(), 12.0);
+        assert!(capsules_in(&out, Rect::EVERYTHING).is_empty(), "{platform:?}: no bars");
+        assert!(h.view.group_bars.iter().all(|(_, b)| !b.is_positive()));
+        assert_eq!(h.view.group_bodies[0].1.min.y, 12.0);
+        assert!(grid_of(&h, s).rows > grid.rows, "{platform:?}: the panes take the room");
+        audit_view(&h, &out);
+        // The strip drags the window.
+        let strip_at = egui::pos2(main.center().x, 6.0);
+        assert!(drags_from(&mut h, strip_at) > 0, "{platform:?}: the strip drags");
+        // Shortcuts still switch tabs.
+        h.command(Command::NextTab);
+        let first = wt_of(&h).groups()[0].active;
+        h.command(Command::NextTab);
+        assert_ne!(wt_of(&h).groups()[0].active, first, "{platform:?}: ⌘⇧] switches");
+    }
+    // Mac with the sidebar hidden: the strip stays 36 for the traffic lights and the toggle.
+    let mut h = tabs_harness(Platform::Mac, 1);
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+    h.command(Command::ToggleSidebar);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    assert_eq!(h.view.frame.main.min.y, 36.0);
+    audit_view(&h, &out);
+    h.click(toggle_center(&h));
+    assert!(!h.view.sidebar_hidden(), "the toggle still shows the sidebar");
+}
+
+#[test]
+fn side_positions_keep_toggle_and_corner_buttons() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        for position in [TabBarPosition::Left, TabBarPosition::Right] {
+            let what = format!("{platform:?} {position:?}");
+            let mut h = tabs_harness(platform, 2);
+            set_prefs(&mut h, |s| s.tab_bar_position = position);
+            let out = h.frame(vec![]);
+            let strip = h.view.frame.tabbar;
+            assert_eq!(strip.height(), 36.0, "{what}");
+            // The title row: toggle, eye and ⌘ (at its right end); no capsules.
+            let toggle = toggle_center(&h);
+            assert!(
+                texts(&out, &Icon::PanelLeft.to_string()).iter().any(|(r, _, _)| r.contains(toggle)),
+                "{what}: no toggle"
+            );
+            for icon in [Icon::Eye, Icon::Command] {
+                let at = glyphs_in(&out, strip, icon);
+                assert_eq!(at.len(), 1, "{what}: {icon:?}");
+                assert!(at[0].x > strip.max.x - 100.0, "{what}: {icon:?} at {at:?}");
+            }
+            assert!(capsules_in(&out, strip).is_empty(), "{what}: tabs moved out");
+            // The tabs: a column on that side of the main area, under the strip.
+            let main = h.view.frame.main;
+            let bar = h.view.group_bars[0].1;
+            assert_eq!(bar.width(), group_view::SIDE_TABS_W, "{what}");
+            assert!(bar.min.y >= strip.max.y);
+            match position {
+                TabBarPosition::Left => assert_eq!(bar.min.x, main.min.x, "{what}"),
+                _ => assert_eq!(bar.max.x, main.max.x, "{what}"),
+            }
+            let caps = capsules_in(&out, bar);
+            assert_eq!(caps.len(), 2, "{what}");
+            assert!(caps.iter().all(|c| bar.contains_rect(*c)), "{what}");
+            assert!(!h.view.group_bodies[0].1.intersects(bar.shrink(1.0)), "{what}");
+            audit_view(&h, &out);
+            // They work, and the eye / ⌘ leave the keyboard where it was.
+            let cmd = glyphs_in(&out, strip, Icon::Command)[0];
+            h.click(cmd);
+            assert!(h.view.launcher.is_some(), "{what}: ⌘ opens the launcher");
+            h.press(egui::Key::Escape, egui::Modifiers::NONE);
+            let eye = glyphs_in(&out, strip, Icon::Eye)[0];
+            h.click(eye);
+            assert!(h.view.changes.is_some(), "{what}: the eye opens the changes");
+            h.press(egui::Key::Escape, egui::Modifiers::NONE);
+            h.click(toggle);
+            assert!(h.view.sidebar_hidden(), "{what}: the toggle hides");
+            let out = h.frame(vec![]);
+            audit_view(&h, &out);
+            h.click(toggle_center(&h));
+            assert!(!h.view.sidebar_hidden(), "{what}: the toggle shows");
+        }
+    }
+}
+
+#[test]
+fn drag_region_excludes_buttons_in_every_position() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        for position in [
+            TabBarPosition::Above,
+            TabBarPosition::Left,
+            TabBarPosition::Right,
+            TabBarPosition::Below,
+        ] {
+            let what = format!("{platform:?} {position:?}");
+            let mut h = tabs_harness(platform, 1);
+            set_prefs(&mut h, |s| s.tab_bar_position = position);
+            let out = h.frame(vec![]);
+            let row = Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(h.size.x, twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT),
+            );
+            let eye = glyphs_in(&out, row, Icon::Eye)[0];
+            let cmd = glyphs_in(&out, row, Icon::Command)[0];
+            for pos in [toggle_center(&h), eye, cmd] {
+                assert_eq!(drags_from(&mut h, pos), 0, "{what}: {pos:?} drags the window");
+                // Undo what the click did.
+                if h.view.sidebar_hidden() {
+                    h.command(Command::ToggleSidebar);
+                }
+                h.press(egui::Key::Escape, egui::Modifiers::NONE);
+                h.frame(vec![]);
+            }
+            // The empty rest of the title row does drag.
+            let free = egui::pos2(eye.x - 150.0, row.center().y);
+            assert!(drags_from(&mut h, free) > 0, "{what}: the title row's free part");
+        }
+    }
+}
+
+#[test]
+fn dragging_a_tab_down_the_left_column_reorders_it() {
+    let mut h = tabs_harness(Platform::Mac, 3);
+    set_prefs(&mut h, |s| s.tab_bar_position = TabBarPosition::Left);
+    h.frame(vec![]);
+    let before = group_sessions(&h)[0].clone();
+    assert_eq!(before.len(), 3);
+    let gid = wt_of(&h).groups()[0].id;
+    let seen = tabs::visible_tabs(&h.ctx, &bar_opts(gid));
+    assert_eq!(seen.len(), 3);
+    // The first tab, dropped just above the third one's centre: it lands second.
+    let from = seen[0].1.center();
+    let to = egui::pos2(from.x, seen[2].1.center().y - 2.0);
+    drag(&mut h, from, to);
+    let after = group_sessions(&h)[0].clone();
+    assert_eq!(after, vec![before[1], before[0], before[2]]);
+}
