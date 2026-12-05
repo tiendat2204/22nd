@@ -818,7 +818,9 @@ impl WorkspaceView {
         let frame = chrome::frame_layout(ui.max_rect(), self.platform, hidden);
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
-            chrome::title_cell(ui, frame.title_cell);
+            if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
+                self.run(Command::ToggleSidebar);
+            }
         }
         let side = frame.sidebar;
         let model = self.sidebar_model();
@@ -2328,9 +2330,18 @@ impl WorkspaceView {
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
         for (id, rect) in rects {
-            let (bar, body) = group_view::bar_and_body(rect);
+            let (mut bar, body) = group_view::bar_and_body(rect);
             let top_row = bar.min.y <= column.min.y + 0.5;
-            let (opts, count, action) = self.group_bar(ui, bar, id, n, id == focused, top_row);
+            if top_row {
+                // Mac with the sidebar hidden: the title cell (traffic lights, toggle) holds
+                // the top row's left end; the bar starts after it, the body keeps full width.
+                bar.min.x = bar.min.x.max(bar_row.min.x);
+            }
+            // Windows: the first group's bar holds the sidebar toggle at its left.
+            let toggle =
+                self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
+            let (opts, count, action) =
+                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle));
             if let Some(a) = action {
                 actions.push((id, a));
             }
@@ -2365,7 +2376,7 @@ impl WorkspaceView {
         group: GroupId,
         groups: usize,
         focused: bool,
-        top_row: bool,
+        (top_row, toggle): (bool, bool),
     ) -> (tabs::TabBarOptions, usize, Option<TabAction>) {
         let (infos, active) = match self
             .layout
@@ -2390,7 +2401,20 @@ impl WorkspaceView {
             (_, true) => tabs::BarFocus::Focused,
             (_, false) => tabs::BarFocus::Unfocused,
         };
+        if toggle {
+            opts.leading = chrome::TOGGLE_LEADING;
+        }
         let action = tabs::show(ui, rect, &infos, active, &opts);
+        if toggle {
+            let slot =
+                Rect::from_min_size(rect.min, egui::vec2(chrome::TOGGLE_LEADING, rect.height()));
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                && !self.epoch_pending
+            {
+                self.run(Command::ToggleSidebar);
+            }
+        }
         (opts, infos.len(), action)
     }
 

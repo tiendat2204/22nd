@@ -219,6 +219,19 @@ fn whole_app_audit_at_scales() {
 }
 
 #[test]
+fn hidden_sidebar_audit_at_scales() {
+    let size = egui::vec2(1440.0, 900.0);
+    for platform in [crate::shortcuts::Platform::Mac, crate::shortcuts::Platform::Windows] {
+        let mut h = main_state();
+        h.view.platform = platform;
+        h.view.layout.sidebar_hidden = true;
+        for ppp in [1.0, 1.5, 2.0] {
+            check(&shot(&mut h, size, ppp), ppp, platform);
+        }
+    }
+}
+
+#[test]
 fn narrow_window_layout() {
     let size = egui::vec2(800.0, 500.0);
     let frame = chrome::frame_layout(

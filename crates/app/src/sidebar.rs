@@ -1001,7 +1001,20 @@ pub(crate) fn assert_frame_shapes(
         .unwrap_or(Rect::NOTHING);
     let frame = crate::chrome::frame_layout(screen, platform, false);
     let status = frame.status;
-    let main = frame.main.expand(0.5);
+    // The sidebar may be hidden: the main column and the toggle's slot then start further left.
+    let hidden_frame = crate::chrome::frame_layout(screen, platform, true);
+    let main = frame.main.union(hidden_frame.main).expand(0.5);
+    let toggle_area = [&frame, &hidden_frame]
+        .into_iter()
+        .map(|f| {
+            let slot = crate::chrome::toggle_slot(f, platform);
+            Rect::from_min_size(
+                slot.min,
+                egui::vec2(crate::chrome::TOGGLE_LEADING + 4.0, slot.height()),
+            )
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap();
     fn square(
         shape: &mut egui::Shape,
         ok: &dyn Fn(&egui::epaint::RectShape) -> bool,
@@ -1043,7 +1056,14 @@ pub(crate) fn assert_frame_shapes(
             && r.blur_width == 0.0
             && r.stroke.width == 0.0
             && main.contains_rect(r.rect);
-        bar || card || inner || pane
+        // The sidebar toggle's hover plate: 28x28, radius 6, in the Mac title cell or at the
+        // left end of the Windows tab bar only.
+        let toggle = radius(crate::chrome::TOGGLE_RADIUS)
+            && r.blur_width == 0.0
+            && (r.rect.width() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
+            && (r.rect.height() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
+            && toggle_area.contains_rect(r.rect);
+        bar || card || inner || pane || toggle
     };
     let shapes: Vec<_> = shapes
         .iter()

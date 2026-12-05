@@ -835,3 +835,111 @@ fn sidebar_hidden_round_trips_in_layout_json() {
     std::fs::write(&path, old.to_string()).unwrap();
     assert!(!layout::load(&path).sidebar_hidden);
 }
+
+// Sidebar toggle (Task 6).
+
+fn toggle_center(h: &Harness) -> egui::Pos2 {
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, h.size),
+        h.view.platform,
+        h.view.sidebar_hidden(),
+    );
+    let slot = match h.view.platform {
+        Platform::Mac => chrome::toggle_slot(&frame, Platform::Mac),
+        Platform::Windows => Rect::from_min_size(
+            frame.tabbar.min,
+            egui::vec2(chrome::TOGGLE_LEADING, frame.tabbar.height()),
+        ),
+    };
+    chrome::toggle_rect(slot).center()
+}
+
+#[test]
+fn toggle_button_hides_and_shows_sidebar() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.platform = platform;
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.frame(vec![]);
+        assert!(!h.view.sidebar_hidden());
+        let pos = toggle_center(&h);
+        h.click(pos);
+        assert!(h.view.sidebar_hidden(), "{platform:?}: click hides");
+        let out = h.frame(vec![]);
+        crate::sidebar::assert_frame_shapes(&out.shapes, platform, None);
+        // The toggle stays put to show the sidebar again.
+        let pos = toggle_center(&h);
+        h.click(pos);
+        assert!(!h.view.sidebar_hidden(), "{platform:?}: click shows");
+    }
+}
+
+#[test]
+fn hidden_sidebar_keeps_traffic_lights_room() {
+    let size = egui::vec2(1280.0, 800.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        Platform::Mac,
+        true,
+    );
+    assert_eq!(frame.sidebar.width(), 0.0);
+    let toggle = chrome::toggle_rect(chrome::toggle_slot(&frame, Platform::Mac));
+    assert!(toggle.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH, "{toggle:?}");
+    assert!(frame.title_cell.contains_rect(toggle), "{toggle:?}");
+    assert!(frame.tabbar.min.x >= toggle.max.x, "{toggle:?}");
+    // Drawn: the first tab still starts clear of the traffic lights.
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::B, false);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    for s in &out.shapes {
+        if let egui::Shape::Text(t) = &s.shape {
+            let r = t.visual_bounding_rect();
+            if r.max.y <= 36.0 && r.max.x <= frame.title_cell.max.x {
+                assert!(
+                    r.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH,
+                    "{:?} under the traffic lights",
+                    t.galley.text()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn drag_region_excludes_toggle() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.platform = platform;
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.frame(vec![]);
+        let pos = toggle_center(&h);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let mut starts = 0;
+        for events in [
+            vec![button(true)],
+            vec![Event::PointerMoved(pos + egui::vec2(1.0, 0.0))],
+            vec![Event::PointerMoved(pos + egui::vec2(3.0, 1.0))],
+            vec![button(false)],
+        ] {
+            let out = h.frame(events);
+            starts += out
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter())
+                .filter(|c| matches!(c, egui::ViewportCommand::StartDrag))
+                .count();
+        }
+        assert_eq!(starts, 0, "{platform:?}: pressing the toggle drags the window");
+    }
+}
