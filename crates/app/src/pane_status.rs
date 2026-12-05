@@ -40,6 +40,14 @@ impl From<PaneStatus> for Option<MarkKind> {
 }
 
 impl PaneStatus {
+    /// A tab capsule shows a mark for it: Running, Waiting or Done (not Idle or no agent).
+    pub fn shows_mark(self) -> bool {
+        matches!(
+            self,
+            PaneStatus::Running | PaneStatus::Waiting | PaneStatus::Done
+        )
+    }
+
     /// Higher is more urgent: Waiting > Running > Done > Idle > None.
     fn urgency(self) -> u8 {
         match self {

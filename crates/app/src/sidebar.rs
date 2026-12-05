@@ -1091,7 +1091,8 @@ pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], 
         .iter()
         .cloned()
         .partition(|s| sidebar.contains_rect(s.clip_rect));
-    twenty2nd_ui::audit::assert_portfolio_shapes(&rest);
+    // Outside the sidebar: square, except the tab capsules inside tab bars.
+    crate::tabs::assert_tab_bar_shapes(&rest);
     // Rects rounded by the sidebar radius are fine: square them for the audit.
     fn square_ours(shape: &mut egui::Shape) {
         match shape {

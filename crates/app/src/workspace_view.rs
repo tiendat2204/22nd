@@ -2292,10 +2292,15 @@ impl WorkspaceView {
     }
 
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
+    /// Its title and program follow the focused session; its status is the most urgent of its
+    /// sessions'.
     fn tab_info(&self, t: &Tab) -> tabs::TabInfo {
-        let name = t
-            .focused_session()
-            .map_or_else(String::new, |s| self.name_of(s));
+        let focused = t.focused_session();
+        let name = focused.map_or_else(String::new, |s| self.name_of(s));
+        let focused_info = focused.and_then(|s| self.infos.get(&s));
+        let title = focused.map_or_else(String::new, |_| {
+            tabs::display_title(focused_info, &self.shell)
+        });
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
@@ -2305,7 +2310,13 @@ impl WorkspaceView {
         tabs::TabInfo {
             key: leaves.first().map_or(0, |(p, _)| p.0),
             name,
-            agent: statuses.iter().any(|s| s.agent.is_some()),
+            title,
+            program: tabs::Program::of(focused_info.and_then(|i| i.status.agent)),
+            status: pane_status::most_urgent(
+                leaves
+                    .iter()
+                    .filter_map(|(_, s)| self.pane_statuses.get(s).copied()),
+            ),
             agent_running: dialogs::close_needs_confirm(&statuses),
         }
     }
@@ -4400,6 +4411,45 @@ mod tests {
             "[3] exited"
         );
         assert_eq!(pane_header_right(7, None, true), "[…]");
+    }
+
+    /// A tab's capsule carries its focused session's display title and program, and the most
+    /// urgent status of all its sessions.
+    #[test]
+    fn tab_info_carries_title_program_and_status() {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        let first = h.tab().leaves()[0].1;
+        let running = twenty2nd_proto::AgentStatus {
+            agent: Some(AgentKind::Codex),
+            state: AgentState::Running,
+            attention: false,
+        };
+        let set = |i: &mut SessionInfo| {
+            i.status = running;
+            i.title = Some("⠋ Theme colours".into());
+        };
+        if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
+            set(i);
+        }
+        if let Some(i) = h.view.infos.get_mut(&first) {
+            set(i);
+        }
+        h.frame(vec![]);
+        let info = h.view.tab_info(&h.tab());
+        assert_eq!(info.title, "Theme colours");
+        assert_eq!(info.program, tabs::Program::Codex);
+        assert_eq!(info.status, PaneStatus::Running);
+        assert!(info.agent_running);
+        // A shell split off and focused: its title and icon, the agent's status.
+        h.cmd(egui::Key::D, true);
+        h.settle();
+        assert_ne!(h.tab().focused_session(), Some(first));
+        let info = h.view.tab_info(&h.tab());
+        assert_eq!(info.program, tabs::Program::Shell);
+        assert_ne!(info.title, "Theme colours");
+        assert_eq!(info.status, PaneStatus::Running);
     }
 
     /// A destructive band starts with focus on Cancel, shown by `+` marks, not a ring.
