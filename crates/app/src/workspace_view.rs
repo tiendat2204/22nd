@@ -517,9 +517,11 @@ impl WorkspaceView {
         backend: Arc<dyn Backend>,
         ws: Arc<dyn Workspace>,
         layout_path: PathBuf,
+        reopen: bool,
     ) -> Self {
-        // Matched to `sessions` only once the epoch is known (`bind_layout`).
-        let layout = layout::load(&layout_path);
+        // Matched to `sessions` only once the epoch is known (`bind_layout`). With `reopen`
+        // off the saved tabs are not read; live terminals still come back as tabs.
+        let layout = layout::load_for_launch(&layout_path, reopen);
         let sessions = backend.sessions().unwrap_or_default();
         let shell = std::env::var("SHELL")
             .ok()
@@ -4714,8 +4716,13 @@ mod tests {
             backend.set_epoch(Some(1));
             seed(&dir.path().join("layout.json"), &backend);
             let epoch_of = Arc::clone(&backend);
-            let mut view =
-                WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
+            let mut view = WorkspaceView::new(
+                &ctx,
+                backend.clone(),
+                ws,
+                dir.path().join("layout.json"),
+                true,
+            );
             // The tests press Mac chords: pin the Mac table whatever the host.
             view.platform = Platform::Mac;
             // Tests see 22nd Dark whatever `TWENTY2ND_SCHEME` says.
