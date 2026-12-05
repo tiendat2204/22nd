@@ -382,9 +382,55 @@ pub fn dim_toward(c: Color32, bg: Color32, level: f32) -> Color32 {
     Color32::from_rgb(mix(c.r(), bg.r()), mix(c.g(), bg.g()), mix(c.b(), bg.b()))
 }
 
+/// `fg` made readable on `bg`: unchanged when `contrast(fg, bg) >= min`, else mixed toward
+/// white (dark `bg`) or black (light `bg`) by the smallest amount that reaches `min` (binary
+/// search, 8 steps), so the hue holds as far as the mix allows. When the nearer pole cannot
+/// reach `min` (a mid-grey `bg`) the other one is used.
+pub fn lift_contrast(fg: Color32, bg: Color32, min: f32) -> Color32 {
+    if contrast(fg, bg) >= min {
+        return fg;
+    }
+    let toward = |pole: Color32, k: f32| dim_toward(pole, fg, k);
+    let (white, black) = (Color32::WHITE, Color32::BLACK);
+    let mut pole = if luminance(bg) < 0.5 { white } else { black };
+    if contrast(pole, bg) < min {
+        pole = if pole == white { black } else { white };
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(toward(pole, mid), bg) >= min {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    toward(pole, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lift_contrast_reaches_three_to_one() {
+        let (grey, dark_bg) = (rgb(0x555555), rgb(0x16181d));
+        let lifted = lift_contrast(grey, dark_bg, 3.0);
+        assert!(contrast(lifted, dark_bg) >= 3.0, "{lifted:?}");
+        assert!(luminance(lifted) > luminance(grey), "lighter on dark");
+        let on_white = lift_contrast(rgb(0xaaaaaa), Color32::WHITE, 3.0);
+        assert!(contrast(on_white, Color32::WHITE) >= 3.0);
+        assert!(
+            luminance(on_white) < luminance(rgb(0xaaaaaa)),
+            "darker on white"
+        );
+        // Already readable: unchanged.
+        let fine = rgb(0xdddddd);
+        assert_eq!(lift_contrast(fine, dark_bg, 3.0), fine);
+        // A mid-grey background still gets there, via the far pole.
+        let mid = rgb(0x808080);
+        assert!(contrast(lift_contrast(rgb(0x888888), mid, 3.0), mid) >= 3.0);
+    }
 
     #[test]
     fn dim_toward_endpoints() {
