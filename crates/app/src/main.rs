@@ -33,6 +33,7 @@ mod quota_popover;
 mod raster;
 mod selection;
 mod session_accounts;
+mod settings_window;
 mod shortcuts;
 mod sidebar;
 mod status_line;
