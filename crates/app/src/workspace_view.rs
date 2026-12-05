@@ -814,8 +814,9 @@ impl WorkspaceView {
         }
         let side = frame.sidebar;
         let model = self.sidebar_model();
+        // A pending reveal is dropped while hidden too (nothing to scroll).
+        self.reveal_selected = false;
         if !hidden {
-            self.reveal_selected = false;
             for action in sidebar::show(ui, side, &model) {
                 if !self.epoch_pending {
                     self.sidebar_action(action);
@@ -1438,6 +1439,8 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        // A split while zoomed is a split of the restored layout, refused or not.
+        tab.zoomed = None;
         let mut trial = tab.clone();
         if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
             self.message = Some("pane too small to split".to_owned());

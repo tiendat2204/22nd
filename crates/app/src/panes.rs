@@ -202,6 +202,8 @@ impl Tab {
 
     /// Split the focused pane in `dir`, putting `pane` (running `session`) in the new half and
     /// focusing it. Refuses (false) when either half would be smaller than `min` along `dir`.
+    /// A zoomed tab is restored first, and the size check is against the restored split
+    /// (exactly as a split after un-zooming); a refusal leaves it restored.
     pub fn split(
         &mut self,
         dir: Dir,
@@ -210,6 +212,7 @@ impl Tab {
         area: Rect,
         min: egui::Vec2,
     ) -> bool {
+        self.zoomed = None;
         let Some(rect) = self.rect_of(self.focused, area) else {
             return false;
         };
@@ -233,7 +236,6 @@ impl Tab {
             });
         if done {
             self.focused = pane;
-            self.zoomed = None;
         }
         done
     }
@@ -576,6 +578,26 @@ mod tests {
         // A zoom on a pane the tree no longer holds shows the whole tree.
         t.zoomed = Some(PaneId(99));
         assert_eq!(t.layout(area()), t.rects(area()));
+    }
+
+    #[test]
+    fn split_while_zoomed_unzooms_then_splits_normally() {
+        let mut t = three();
+        let mut after_unzoom = t.clone();
+        t.toggle_zoom();
+        assert!(t.split(Dir::Down, PaneId(4), 40, area(), MIN));
+        assert!(after_unzoom.split(Dir::Down, PaneId(4), 40, area(), MIN));
+        assert_eq!(t, after_unzoom);
+        assert_eq!(t.zoomed, None);
+        // Pane 4 is a quarter-height slice: too small to split again unzoomed, so the zoomed
+        // split is refused too, and the zoom does not stay on.
+        let tall = egui::vec2(MIN.x, 200.0);
+        t.toggle_zoom();
+        assert_eq!(t.zoomed, Some(PaneId(4)));
+        let before = t.root.clone();
+        assert!(!t.split(Dir::Down, PaneId(5), 50, area(), tall));
+        assert_eq!(t.zoomed, None);
+        assert_eq!(t.root, before);
     }
 
     #[test]

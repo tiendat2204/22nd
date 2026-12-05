@@ -803,8 +803,11 @@ fn exited_zoomed_session_clears_zoom() {
         let sel = v.layout.selected.as_ref().unwrap();
         v.layout.worktrees[sel]
             .active_tab()
-            .is_none_or(|t| t.zoomed.is_none())
+            .is_some_and(|t| t.leaves().len() == 1)
     });
+    // The tab is still there, down to its one pane, and unzoomed.
+    assert_eq!(h.tab().leaves().len(), 1);
+    assert_eq!(h.tab().zoomed, None);
 }
 
 #[test]
