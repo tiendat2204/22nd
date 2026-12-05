@@ -146,10 +146,12 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
         Drop::Insert { group, slot } => {
             let g = groups.iter().find(|g| g.id == group)?;
             let x = tabs::slot_x(&g.tabs, slot, g.bar);
-            let x = x.clamp(g.bar.min.x, g.bar.max.x - MARK_W);
+            // A bar narrower than the mark gets a mark as wide as the bar: clamp needs min <= max.
+            let w = MARK_W.min(g.bar.width().max(0.0));
+            let x = x.clamp(g.bar.min.x, g.bar.max.x - w);
             Some(Rect::from_min_size(
                 pos2(x, g.bar.min.y),
-                vec2(MARK_W, g.bar.height()),
+                vec2(w, g.bar.height()),
             ))
         }
         Drop::Join { group } => Some(groups.iter().find(|g| g.id == group)?.body),
@@ -406,5 +408,28 @@ mod tests {
             drop_zone(Drop::Join { group: GroupId(2) }, &g),
             Some(g[1].body)
         );
+    }
+
+    #[test]
+    fn an_insertion_mark_in_a_bar_narrower_than_the_mark_stays_inside_it() {
+        for w in [0.0, 1.0] {
+            let bar = r(50.0, 0.0, 50.0 + w, BAR_H);
+            let g = vec![GroupGeom {
+                id: GroupId(1),
+                bar,
+                body: r(50.0, BAR_H, 50.0 + w, 600.0),
+                tabs: vec![],
+                count: 0,
+            }];
+            let mark = drop_zone(
+                Drop::Insert {
+                    group: GroupId(1),
+                    slot: 0,
+                },
+                &g,
+            )
+            .unwrap();
+            assert_eq!((mark.min.x, mark.max.x), (bar.min.x, bar.max.x));
+        }
     }
 }
