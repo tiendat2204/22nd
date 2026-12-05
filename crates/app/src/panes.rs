@@ -38,6 +38,11 @@ pub enum Node {
 pub struct Tab {
     pub root: Node,
     pub focused: PaneId,
+    /// The pane shown alone over the whole tab area, while zoomed. A drawing override only:
+    /// the tree keeps every pane. Not saved; cleared by a split, any close, moving the focus
+    /// to another pane and the zoomed session exiting.
+    #[serde(skip)]
+    pub zoomed: Option<PaneId>,
 }
 
 /// What `Tab::close` removed.
@@ -191,11 +196,14 @@ impl Tab {
         Tab {
             root: Node::Leaf { pane, session },
             focused: pane,
+            zoomed: None,
         }
     }
 
     /// Split the focused pane in `dir`, putting `pane` (running `session`) in the new half and
     /// focusing it. Refuses (false) when either half would be smaller than `min` along `dir`.
+    /// A zoomed tab is restored first, and the size check is against the restored split
+    /// (exactly as a split after un-zooming); a refusal leaves it restored.
     pub fn split(
         &mut self,
         dir: Dir,
@@ -204,6 +212,7 @@ impl Tab {
         area: Rect,
         min: egui::Vec2,
     ) -> bool {
+        self.zoomed = None;
         let Some(rect) = self.rect_of(self.focused, area) else {
             return false;
         };
@@ -243,6 +252,7 @@ impl Tab {
         let (rest, hit) = remove(root, pane);
         self.root = rest.expect("a split root keeps at least one side");
         let (session, next) = hit?;
+        self.zoomed = None;
         if self.focused == pane {
             self.focused = next.unwrap_or_else(|| self.root.first());
         }
@@ -256,6 +266,24 @@ impl Tab {
         let mut out = Vec::new();
         self.root.rects(area, &mut out);
         out
+    }
+
+    /// The panes to draw in `area`: only the zoomed pane, over all of it, while zoomed;
+    /// otherwise every pane as [`Tab::rects`] cuts them.
+    pub fn layout(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        match self.zoomed {
+            Some(z) if self.leaves().iter().any(|(p, _)| *p == z) => vec![(z, area)],
+            _ => self.rects(area),
+        }
+    }
+
+    /// Zoom the focused pane, or restore the split when zoomed. A tab of one pane has
+    /// nothing to zoom.
+    pub fn toggle_zoom(&mut self) {
+        self.zoomed = match self.zoomed {
+            None if self.leaves().len() > 1 => Some(self.focused),
+            _ => None,
+        };
     }
 
     fn rect_of(&self, pane: PaneId, area: Rect) -> Option<Rect> {
@@ -317,7 +345,11 @@ impl Tab {
             .iter()
             .position(|(p, _)| *p == self.focused)
             .unwrap_or(0) as isize;
-        self.focused = leaves[(i + by).rem_euclid(n) as usize].0;
+        let next = leaves[(i + by).rem_euclid(n) as usize].0;
+        if next != self.focused {
+            self.zoomed = None;
+        }
+        self.focused = next;
     }
 
     /// Panes in reading order (left to right, top to bottom).
@@ -497,6 +529,86 @@ mod tests {
         assert!(!t.split(Dir::Right, PaneId(2), 20, small, MIN));
         assert!(!t.split(Dir::Down, PaneId(2), 20, small, MIN));
         assert_eq!(t, Tab::new(PaneId(1), 10));
+    }
+
+    #[test]
+    fn zoom_shows_only_the_focused_pane() {
+        let mut t = three();
+        t.toggle_zoom();
+        assert_eq!(t.zoomed, Some(PaneId(3)));
+        assert_eq!(t.layout(area()), vec![(PaneId(3), area())]);
+        // The tree itself is untouched: the unzoomed rects still hold all three.
+        assert_eq!(t.rects(area()).len(), 3);
+        assert_eq!(t.leaves().len(), 3);
+    }
+
+    #[test]
+    fn toggle_zoom_restores() {
+        let mut t = three();
+        let before = t.layout(area());
+        assert_eq!(before, t.rects(area()));
+        t.toggle_zoom();
+        t.toggle_zoom();
+        assert_eq!(t.zoomed, None);
+        assert_eq!(t.layout(area()), before);
+        // One pane: nothing to zoom.
+        let mut one = Tab::new(PaneId(1), 10);
+        one.toggle_zoom();
+        assert_eq!(one.zoomed, None);
+    }
+
+    #[test]
+    fn split_or_close_clears_zoom() {
+        let mut t = three();
+        t.toggle_zoom();
+        assert!(t.split(Dir::Right, PaneId(4), 40, area(), MIN));
+        assert_eq!(t.zoomed, None);
+        // Closing any pane, not only the zoomed one.
+        t.toggle_zoom();
+        assert_eq!(t.zoomed, Some(PaneId(4)));
+        t.close(PaneId(1)).unwrap();
+        assert_eq!(t.zoomed, None);
+        // Moving the focus to another pane.
+        t.toggle_zoom();
+        t.focus_next();
+        assert_eq!(t.zoomed, None);
+        t.toggle_zoom();
+        t.focus_prev();
+        assert_eq!(t.zoomed, None);
+        // A zoom on a pane the tree no longer holds shows the whole tree.
+        t.zoomed = Some(PaneId(99));
+        assert_eq!(t.layout(area()), t.rects(area()));
+    }
+
+    #[test]
+    fn split_while_zoomed_unzooms_then_splits_normally() {
+        let mut t = three();
+        let mut after_unzoom = t.clone();
+        t.toggle_zoom();
+        assert!(t.split(Dir::Down, PaneId(4), 40, area(), MIN));
+        assert!(after_unzoom.split(Dir::Down, PaneId(4), 40, area(), MIN));
+        assert_eq!(t, after_unzoom);
+        assert_eq!(t.zoomed, None);
+        // Pane 4 is a quarter-height slice: too small to split again unzoomed, so the zoomed
+        // split is refused too, and the zoom does not stay on.
+        let tall = egui::vec2(MIN.x, 200.0);
+        t.toggle_zoom();
+        assert_eq!(t.zoomed, Some(PaneId(4)));
+        let before = t.root.clone();
+        assert!(!t.split(Dir::Down, PaneId(5), 50, area(), tall));
+        assert_eq!(t.zoomed, None);
+        assert_eq!(t.root, before);
+    }
+
+    #[test]
+    fn zoom_is_not_persisted() {
+        let mut t = three();
+        t.toggle_zoom();
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("zoomed"), "{json}");
+        let back: Tab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.zoomed, None);
+        assert_eq!(back.root, t.root);
     }
 
     #[test]

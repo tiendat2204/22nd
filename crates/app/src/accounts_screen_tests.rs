@@ -434,7 +434,7 @@ fn gear_rect() -> Rect {
 
 fn gear_rect_in(size: egui::Vec2) -> Rect {
     let window = Rect::from_min_size(egui::Pos2::ZERO, size);
-    let side = chrome::frame_layout(window, Platform::Mac).sidebar;
+    let side = chrome::frame_layout(window, Platform::Mac, false).sidebar;
     sidebar::footer_buttons(sidebar::side_regions(side).foot).0
 }
 
@@ -781,7 +781,7 @@ fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
     for ppp in [1.0, 2.0] {
         let out = super::visual_check::shot(&mut h, size, ppp);
         let popover = h.view.popover.rect().expect("the popover is open");
-        let status = crate::chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size), h.view.platform).status;
+        let status = crate::chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size), h.view.platform, false).status;
         let bars = |area: Rect| {
             let mut n = 0;
             let mut walk = |s: &egui::Shape| {

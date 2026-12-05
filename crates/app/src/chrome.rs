@@ -24,6 +24,10 @@ pub fn traffic_lights_width(p: Platform) -> f32 {
         Platform::Windows => 0.0,
     }
 }
+/// Width of the Mac title cell while the sidebar is hidden: the traffic lights and the
+/// sidebar toggle.
+pub const HIDDEN_TITLE_WIDTH: f32 = TRAFFIC_LIGHTS_WIDTH + 36.0;
+
 /// Gap between the traffic lights and the Doto `22nd` (context-a `.title .doto` margin).
 const TITLE_GAP: f32 = 8.0;
 
@@ -44,22 +48,37 @@ pub struct FrameLayout {
 /// On Windows the native title bar already sits above the window, so
 /// the app draws no title cell: it is empty, and the sidebar runs from the top of the window.
 /// The tab bar keeps its row beside the sidebar.
-pub fn frame_layout(window: Rect, p: Platform) -> FrameLayout {
-    let side_w = LAYOUT_SIDEBAR_WIDTH.min(window.width()).max(0.0);
+///
+/// `sidebar_hidden`: the sidebar gets width 0 and the main column runs from the left edge. On
+/// Mac the title cell keeps `HIDDEN_TITLE_WIDTH` for the traffic lights and the sidebar
+/// toggle; on Windows the tab bar takes the whole row.
+pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLayout {
+    let side_w = if sidebar_hidden {
+        0.0
+    } else {
+        LAYOUT_SIDEBAR_WIDTH.min(window.width()).max(0.0)
+    };
     let title_h = LAYOUT_TITLE_HEIGHT.min(window.height());
     let status_top = (window.max.y - LAYOUT_STATUS_HEIGHT).max(window.min.y + title_h);
     let split_x = window.min.x + side_w;
     let top = window.min.y + title_h;
+    // Where the title cell ends and the tab bar starts.
+    let cell_x = match p {
+        Platform::Mac if sidebar_hidden => {
+            window.min.x + HIDDEN_TITLE_WIDTH.min(window.width()).max(0.0)
+        }
+        _ => split_x,
+    };
     let (title_cell, side_top) = match p {
-        Platform::Mac => (Rect::from_min_max(window.min, pos2(split_x, top)), top),
+        Platform::Mac => (Rect::from_min_max(window.min, pos2(cell_x, top)), top),
         Platform::Windows => (
-            Rect::from_min_max(window.min, pos2(split_x, window.min.y)),
+            Rect::from_min_max(window.min, pos2(cell_x, window.min.y)),
             window.min.y,
         ),
     };
     FrameLayout {
         title_cell,
-        tabbar: Rect::from_min_max(pos2(split_x, window.min.y), pos2(window.max.x, top)),
+        tabbar: Rect::from_min_max(pos2(cell_x, window.min.y), pos2(window.max.x, top)),
         sidebar: Rect::from_min_max(pos2(window.min.x, side_top), pos2(split_x, status_top)),
         main: Rect::from_min_max(pos2(split_x, top), pos2(window.max.x, status_top)),
         status: Rect::from_min_max(pos2(window.min.x, status_top), window.max),
@@ -78,7 +97,12 @@ pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
     painter.rect_filled(rect, 0.0, t().bg);
     let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), t().fg);
     let y = rect.center().y - title.size().y / 2.0;
-    painter.galley(pos2(title_x(rect), y), title, t().fg);
+    let title_end = title_x(rect) + title.size().x;
+    // The narrow cell of a hidden sidebar has no room for the words: rules and drag only.
+    let words = title_end <= rect.max.x - LAYOUT_SIDE_PAD;
+    if words {
+        painter.galley(pos2(title_x(rect), y), title, t().fg);
+    }
     let version = painter.layout_job(tracked(
         &format!("V{}", env!("CARGO_PKG_VERSION")),
         egui::FontId::monospace(FONT_CAP_SIZE),
@@ -89,7 +113,9 @@ pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
         pos2(rect.max.x - LAYOUT_SIDE_PAD, rect.center().y),
         version.size(),
     );
-    painter.galley(at.min, version, t().dim);
+    if words && at.min.x >= title_end + TITLE_GAP {
+        painter.galley(at.min, version, t().dim);
+    }
     vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
     hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     drag_area(ui, rect, egui::Id::unique("22nd-title-drag"));
@@ -131,7 +157,7 @@ mod tests {
 
     #[test]
     fn frame_layout_mockup() {
-        let l = frame_layout(window(1440.0, 900.0), Platform::Mac);
+        let l = frame_layout(window(1440.0, 900.0), Platform::Mac, false);
         assert_eq!(l.title_cell, r(0.0, 0.0, 300.0, 36.0));
         assert_eq!(l.tabbar, r(300.0, 0.0, 1440.0, 36.0));
         assert_eq!(l.sidebar, r(0.0, 36.0, 300.0, 876.0));
@@ -141,13 +167,13 @@ mod tests {
 
     #[test]
     fn frame_layout_windows_has_no_title_cell() {
-        let l = frame_layout(window(1440.0, 900.0), Platform::Windows);
+        let l = frame_layout(window(1440.0, 900.0), Platform::Windows, false);
         assert_eq!(l.title_cell.height(), 0.0);
         assert_eq!(l.sidebar, r(0.0, 0.0, 300.0, 876.0));
         assert_eq!(l.tabbar, r(300.0, 0.0, 1440.0, 36.0));
         assert_eq!(l.main, r(300.0, 36.0, 1440.0, 876.0));
         assert_eq!(l.status, r(0.0, 876.0, 1440.0, 900.0));
-        let tiny = frame_layout(window(100.0, 20.0), Platform::Windows);
+        let tiny = frame_layout(window(100.0, 20.0), Platform::Windows, false);
         for rect in [
             tiny.title_cell,
             tiny.tabbar,
@@ -160,14 +186,47 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_hidden_frame_has_no_sidebar() {
+        let mac = frame_layout(window(1440.0, 900.0), Platform::Mac, true);
+        let cell = TRAFFIC_LIGHTS_WIDTH + 36.0;
+        assert_eq!(mac.sidebar.width(), 0.0);
+        assert_eq!(mac.title_cell, r(0.0, 0.0, cell, 36.0));
+        assert_eq!(mac.tabbar, r(cell, 0.0, 1440.0, 36.0));
+        assert_eq!(mac.main, r(0.0, 36.0, 1440.0, 876.0));
+        assert_eq!(mac.status, r(0.0, 876.0, 1440.0, 900.0));
+        let win = frame_layout(window(1440.0, 900.0), Platform::Windows, true);
+        assert_eq!(win.sidebar.width(), 0.0);
+        assert_eq!(win.title_cell.width(), 0.0);
+        assert_eq!(win.title_cell.height(), 0.0);
+        assert_eq!(win.tabbar, r(0.0, 0.0, 1440.0, 36.0));
+        assert_eq!(win.main, r(0.0, 36.0, 1440.0, 876.0));
+        assert_eq!(win.status, r(0.0, 876.0, 1440.0, 900.0));
+        for p in [Platform::Mac, Platform::Windows] {
+            let tiny = frame_layout(window(60.0, 20.0), p, true);
+            for rect in [
+                tiny.title_cell,
+                tiny.tabbar,
+                tiny.sidebar,
+                tiny.main,
+                tiny.status,
+            ] {
+                assert!(
+                    rect.width() >= 0.0 && rect.height() >= 0.0,
+                    "{p:?} {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn frame_layout_minimum() {
-        let l = frame_layout(window(800.0, 500.0), Platform::Mac);
+        let l = frame_layout(window(800.0, 500.0), Platform::Mac, false);
         assert_eq!(l.main.width(), 500.0);
         for rect in [l.title_cell, l.tabbar, l.sidebar, l.main, l.status] {
             assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{rect:?}");
         }
         // A window smaller than the frame still gives no negative rect.
-        let tiny = frame_layout(window(100.0, 20.0), Platform::Mac);
+        let tiny = frame_layout(window(100.0, 20.0), Platform::Mac, false);
         for rect in [
             tiny.title_cell,
             tiny.tabbar,
@@ -228,6 +287,14 @@ mod tests {
     }
 
     #[test]
+    fn narrow_title_cell_draws_no_words() {
+        let out = run(1.0, |ui| {
+            title_cell(ui, r(0.0, 0.0, HIDDEN_TITLE_WIDTH, 36.0))
+        });
+        assert!(text_rects(&out).is_empty(), "{:?}", text_rects(&out));
+    }
+
+    #[test]
     fn traffic_lights_zero_on_windows() {
         assert_eq!(traffic_lights_width(Platform::Mac), TRAFFIC_LIGHTS_WIDTH);
         assert_eq!(traffic_lights_width(Platform::Windows), 0.0);
@@ -237,7 +304,7 @@ mod tests {
     fn frame_passes_audit() {
         for ppp in [1.0, 1.5, 2.0] {
             let out = run(ppp, |ui| {
-                let l = frame_layout(window(1440.0, 900.0), Platform::Mac);
+                let l = frame_layout(window(1440.0, 900.0), Platform::Mac, false);
                 title_cell(ui, l.title_cell);
                 sidebar_marks(ui.painter(), &l);
             });

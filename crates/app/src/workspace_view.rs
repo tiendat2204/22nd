@@ -703,6 +703,30 @@ impl WorkspaceView {
         self.changed_at = Some(Instant::now());
     }
 
+    /// The sidebar is hidden (saved in `layout.json`).
+    pub fn sidebar_hidden(&self) -> bool {
+        self.layout.sidebar_hidden
+    }
+
+    /// A tab zoomed on a pane whose session has exited shows its split again.
+    fn clear_exited_zooms(&mut self) {
+        let infos = &self.infos;
+        for wt in self.layout.worktrees.values_mut() {
+            for tab in wt.tabs_mut() {
+                let Some(zoomed) = tab.zoomed else { continue };
+                let exited = tab
+                    .leaves()
+                    .into_iter()
+                    .find(|(p, _)| *p == zoomed)
+                    .and_then(|(_, s)| infos.get(&s))
+                    .is_some_and(|i| i.exit.is_some());
+                if exited {
+                    tab.zoomed = None;
+                }
+            }
+        }
+    }
+
     fn save_now(&mut self) {
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
@@ -733,6 +757,7 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
+        self.clear_exited_zooms();
         self.poll_details(now);
         self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
@@ -781,17 +806,21 @@ impl WorkspaceView {
             }
         }
 
-        let frame = chrome::frame_layout(ui.max_rect(), self.platform);
+        let hidden = self.sidebar_hidden();
+        let frame = chrome::frame_layout(ui.max_rect(), self.platform, hidden);
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
             chrome::title_cell(ui, frame.title_cell);
         }
         let side = frame.sidebar;
         let model = self.sidebar_model();
+        // A pending reveal is dropped while hidden too (nothing to scroll).
         self.reveal_selected = false;
-        for action in sidebar::show(ui, side, &model) {
-            if !self.epoch_pending {
-                self.sidebar_action(action);
+        if !hidden {
+            for action in sidebar::show(ui, side, &model) {
+                if !self.epoch_pending {
+                    self.sidebar_action(action);
+                }
             }
         }
         let panes = frame.main;
@@ -800,7 +829,9 @@ impl WorkspaceView {
             self.groups_ui(ui, frame.tabbar, panes);
         }
         self.status_line(ui, frame.status, &model);
-        chrome::sidebar_marks(ui.painter(), &frame);
+        if !hidden {
+            chrome::sidebar_marks(ui.painter(), &frame);
+        }
         self.dialog_ui(&ctx);
         // An accounts dialog takes its Esc before the popover sees it.
         self.accounts.dialog_ui(&ctx, self.panes_area);
@@ -1313,6 +1344,9 @@ impl WorkspaceView {
             }
         }
         if let Some(t) = self.group_tab_mut(group) {
+            if t.focused != pane {
+                t.zoomed = None;
+            }
             t.focused = pane;
         }
     }
@@ -1405,6 +1439,8 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        // A split while zoomed is a split of the restored layout, refused or not.
+        tab.zoomed = None;
         let mut trial = tab.clone();
         if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
             self.message = Some("pane too small to split".to_owned());
@@ -1696,7 +1732,8 @@ impl WorkspaceView {
                 | Command::AddRepo
                 | Command::NewWorktree
                 | Command::OpenLauncher
-                | Command::OpenAccounts => {}
+                | Command::OpenAccounts
+                | Command::ToggleSidebar => {}
                 _ => self.changes = None,
             }
         }
@@ -1736,6 +1773,17 @@ impl WorkspaceView {
             Command::ToggleChanges if self.changes.is_some() => self.changes = None,
             Command::ToggleChanges => self.open_changes(),
             Command::OpenAccounts => self.accounts.open_screen(),
+            Command::ZoomPane => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.toggle_zoom();
+                }
+            }
+            Command::ToggleSidebar => {
+                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                // The ⚙ popover hangs off the sidebar's footer.
+                self.popover.close();
+                self.mark_changed();
+            }
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -2478,7 +2526,7 @@ impl WorkspaceView {
         let header = self.header_parts(&sel);
         let mut focus_to = None;
         let mut close_pane = None;
-        for (pane, rect) in tab.rects(area) {
+        for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
                 .leaves()
                 .into_iter()
@@ -2532,8 +2580,13 @@ impl WorkspaceView {
             self.focus_pane(group, pane);
             self.mark_changed();
         }
-        // Dividers last so their drag strips sit above the terminals.
-        for (path, div, dir) in tab.dividers(area) {
+        // Dividers last so their drag strips sit above the terminals. A zoomed tab has none.
+        let dividers = if tab.zoomed.is_some() {
+            Vec::new()
+        } else {
+            tab.dividers(area)
+        };
+        for (path, div, dir) in dividers {
             painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
             if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
