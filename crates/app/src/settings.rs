@@ -309,13 +309,6 @@ impl Settings {
 
     /// Change the terminal font size by `by` points within `FONT_MIN..=FONT_MAX`; false when
     /// that leaves it unchanged.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "read by the Settings pages and the panes (phase 3)"
-        )
-    )]
     pub fn step_font_size(&mut self, by: f32) -> bool {
         let next = clamp_font(self.font_size + by);
         let changed = next != self.font_size;

@@ -915,6 +915,13 @@ impl AccountsPanel {
         self.screen_open
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "phase 3 task 7 moves the screen into the Settings Accounts page"
+        )
+    )]
     pub fn open_screen(&mut self) {
         self.screen_open = true;
         self.problem = None;
@@ -937,6 +944,10 @@ impl AccountsPanel {
 
     /// Draw the Accounts screen over `rect` (the whole window) and run what was asked. Esc
     /// closes an open add / remove band first, then the screen.
+    #[allow(
+        dead_code,
+        reason = "phase 3 task 7 moves the screen into the Settings Accounts page"
+    )]
     pub fn screen_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if esc {

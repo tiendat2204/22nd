@@ -49,15 +49,13 @@ const LOGO: f32 = 16.0;
 const GAP: f32 = 8.0;
 /// How often the open popover redraws on its own (its times are in minutes).
 const TICK: Duration = Duration::from_secs(60);
-/// "Open Settings" waits for the Settings window (phase 3).
-const SHOW_OPEN_SETTINGS: bool = false;
 
 /// What the owner asked for in the popover; the caller runs it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PopoverOut {
-    /// "Manage accounts": open the Accounts screen.
+    /// "Manage accounts": open Settings on its Accounts page.
     pub manage: bool,
-    /// "Open Settings" (hidden until the Settings window exists).
+    /// "Open Settings".
     pub open_settings: bool,
 }
 
@@ -445,7 +443,7 @@ fn bar_ui(ui: &mut egui::Ui, b: &Bar, now: SystemTime) {
     );
 }
 
-/// "Manage accounts" (and, from phase 3, "Open Settings"): (manage, open settings) clicked.
+/// "Manage accounts" and "Open Settings": (manage, open settings) clicked.
 fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
     ui.add_space(10.0);
     let (row, _) = ui.allocate_exact_size(vec2(WIDTH, BTN_H), Sense::hover());
@@ -481,7 +479,7 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     };
     let manage = button(ui, "Manage accounts");
-    let settings = SHOW_OPEN_SETTINGS && button(ui, "Open Settings");
+    let settings = button(ui, "Open Settings");
     (manage, settings)
 }
 
@@ -547,6 +545,76 @@ mod tests {
                 let r = contrast(c, theme.surface);
                 assert!(r >= 4.5, "{} {name} on surface: {r:.2}", theme.name);
             }
+        }
+    }
+
+    /// Both buttons show and report their click; either closes the popover.
+    #[test]
+    fn popover_buttons_open_settings() {
+        let ctx = egui::Context::default();
+        let mut accounts = AccountsPanel::disabled();
+        let anchor = Rect::from_min_size(pos2(10.0, 700.0), vec2(30.0, 28.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let mut run = |popover: &mut QuotaPopover, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut got = PopoverOut::default();
+            let mut out = ctx.run_ui(raw, |ui| {
+                got = popover.ui(ui.ctx(), anchor, &mut accounts, &[]);
+            });
+            out.textures_delta.clear();
+            (got, out)
+        };
+        let find = |out: &egui::FullOutput, text: &str| {
+            fn walk(s: &Shape, text: &str) -> Option<Rect> {
+                match s {
+                    Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                    Shape::Text(t) if t.galley.job.text == text => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|c| walk(&c.shape, text))
+        };
+        for (label, want) in [
+            (
+                "Open Settings",
+                PopoverOut {
+                    manage: false,
+                    open_settings: true,
+                },
+            ),
+            (
+                "Manage accounts",
+                PopoverOut {
+                    manage: true,
+                    open_settings: false,
+                },
+            ),
+        ] {
+            let mut popover = QuotaPopover::default();
+            popover.toggle();
+            // A new area is laid out unseen on its first pass.
+            run(&mut popover, vec![]);
+            let (_, out) = run(&mut popover, vec![]);
+            let at = find(&out, label)
+                .unwrap_or_else(|| panic!("{label} is shown"))
+                .center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(&mut popover, vec![egui::Event::PointerMoved(at)]);
+            run(&mut popover, vec![button(true)]);
+            let (got, _) = run(&mut popover, vec![button(false)]);
+            assert_eq!(got, want, "{label}");
+            assert!(!popover.is_open(), "{label} closes the popover");
         }
     }
 
