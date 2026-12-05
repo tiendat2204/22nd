@@ -51,6 +51,44 @@ pub fn session_name(info: Option<&SessionInfo>, shell: &str) -> String {
     draw::ellipsize(last, 18)
 }
 
+/// Title to show for a session: an agent's own (OSC) title with leading spinner/status glyphs
+/// stripped, else [`session_name`].
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used by the tab capsules / pane header tasks")
+)]
+pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
+    if let Some(info) = info.filter(|i| i.status.agent.is_some()) {
+        let title = strip_status_glyphs(info.title.as_deref().unwrap_or(""));
+        if !title.is_empty() {
+            return title.to_owned();
+        }
+    }
+    session_name(info, shell)
+}
+
+/// `title` without leading spinner/status glyphs (and the whitespace after them), trimmed.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used by the tab capsules / pane header tasks")
+)]
+pub fn strip_status_glyphs(title: &str) -> &str {
+    let is_glyph = |c: char| ('\u{2800}'..='\u{28FF}').contains(&c) || "✢✳✶✻✽✱*·●○".contains(c);
+    let title = title.trim();
+    let mut chars = title.chars();
+    match chars.next() {
+        Some(c) if is_glyph(c) => {
+            let rest = chars.as_str();
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                rest.trim()
+            } else {
+                title
+            }
+        }
+        _ => title,
+    }
+}
+
 /// What one tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
@@ -813,6 +851,40 @@ mod tests {
             "api"
         );
         assert_eq!(session_name(Some(&info(Some("vim"), None)), "zsh"), "vim");
+    }
+
+    #[test]
+    fn strips_spinner_and_status_glyphs() {
+        for (from, to) in [
+            ("⠋ Fix quota bars", "Fix quota bars"),
+            ("✳ Claude Code", "Claude Code"),
+            ("✻  Editing  ", "Editing"),
+            ("plain", "plain"),
+            ("⠋", ""),
+        ] {
+            assert_eq!(strip_status_glyphs(from), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn agent_uses_trimmed_osc_title() {
+        let i = info(Some("⠋ Fix quota bars "), Some(AgentKind::Claude));
+        assert_eq!(display_title(Some(&i), "zsh"), "Fix quota bars");
+    }
+
+    #[test]
+    fn shell_keeps_last_path_component() {
+        let i = info(Some("user@host:~/src/22nd"), None);
+        assert_eq!(display_title(Some(&i), "zsh"), "22nd");
+    }
+
+    #[test]
+    fn empty_agent_title_falls_back_to_session_name() {
+        for t in [None, Some(""), Some("  "), Some("⠋")] {
+            let i = info(t, Some(AgentKind::Codex));
+            assert_eq!(display_title(Some(&i), "zsh"), "codex", "{t:?}");
+        }
+        assert_eq!(display_title(None, "zsh"), "zsh");
     }
 
     fn tab(name: &str, agent: bool, running: bool) -> TabInfo {
