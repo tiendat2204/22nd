@@ -6,8 +6,6 @@
 //! short reasons ([`CheckError`]); a failed check never advances the stored last-check time.
 //! This module knows nothing about Settings or the UI: callers pass plain values.
 
-#![allow(dead_code, reason = "wired to Settings and the UI by the next task")]
-
 use std::cmp::Ordering;
 use std::fmt;
 use std::io::Read;
@@ -42,6 +40,13 @@ pub const RUNNING: &str = env!("CARGO_PKG_VERSION");
 pub const DOWNLOAD_URL: &str = "https://tiendat.work/22nd";
 /// Seconds between automatic checks.
 pub const DAY: u64 = 86_400;
+
+/// Seconds since the Unix epoch (0 before it).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// The GitHub API URL for a channel.
 pub fn endpoint(c: UpdateChannel) -> &'static str {
@@ -434,8 +439,16 @@ impl UpdateChecker {
         }
     }
 
-    /// Show the stored result without a request.
-    pub fn restore(&self, last: Option<&LastCheck>) {
+    /// Show the stored result for channel `c` without a request. A stored result from another
+    /// channel says nothing about `c` (Stable's "up to date" is not Preview's), so it is
+    /// ignored: the card reads "Not checked yet".
+    pub fn restore_for(&self, last: Option<&LastCheck>, c: UpdateChannel) {
+        self.restore(last.filter(|l| l.channel == c));
+    }
+
+    /// Show the stored result without a request (whatever channel it was for; callers use
+    /// [`UpdateChecker::restore_for`]).
+    fn restore(&self, last: Option<&LastCheck>) {
         let mut g = lock(&self.inner);
         if g.state == UpdateState::Checking {
             return;
@@ -451,8 +464,10 @@ impl UpdateChecker {
     }
 
     /// Start a check on its own thread; does nothing while one is running. `wake` runs once the
-    /// state changed.
+    /// state changed, also when the thread could not be started.
     pub fn check(&self, c: UpdateChannel, now_unix: u64, wake: impl Fn() + Send + 'static) {
+        let wake = Arc::new(Mutex::new(wake));
+        let job_wake = Arc::clone(&wake);
         {
             let mut g = lock(&self.inner);
             if g.state == UpdateState::Checking {
@@ -487,7 +502,7 @@ impl UpdateChecker {
                     }
                 }
             }
-            wake();
+            (job_wake.lock().unwrap_or_else(|e| e.into_inner()))();
         };
         let inner = Arc::clone(&self.inner);
         if std::thread::Builder::new()
@@ -500,6 +515,8 @@ impl UpdateChecker {
                 error: CheckError::Offline,
                 at_unix: g.last_ok,
             };
+            drop(g);
+            (wake.lock().unwrap_or_else(|e| e.into_inner()))();
         }
     }
 
@@ -514,6 +531,69 @@ impl UpdateChecker {
     /// The result of a successful check, once. Failures never produce one.
     pub fn take_finished(&self) -> Option<LastCheck> {
         lock(&self.inner).finished.take()
+    }
+}
+
+/// A source that never reaches the network: what a view has until the app hands it the real
+/// one, so nothing in a test (or before startup) can send a request.
+pub struct NoSource;
+
+impl ReleaseSource for NoSource {
+    fn get(&self, _url: &str) -> Result<HttpReply, CheckError> {
+        Err(CheckError::Offline)
+    }
+}
+
+/// A fake source for tests in other modules: records every URL, answers with one release tag.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+
+    pub struct FakeSource {
+        pub urls: Mutex<Vec<String>>,
+        pub tag: Mutex<String>,
+    }
+
+    impl FakeSource {
+        pub fn new(tag: &str) -> Arc<FakeSource> {
+            Arc::new(FakeSource {
+                urls: Mutex::default(),
+                tag: Mutex::new(tag.to_owned()),
+            })
+        }
+
+        pub fn urls(&self) -> Vec<String> {
+            self.urls.lock().unwrap().clone()
+        }
+    }
+
+    impl ReleaseSource for FakeSource {
+        fn get(&self, url: &str) -> Result<HttpReply, CheckError> {
+            self.urls.lock().unwrap().push(url.to_owned());
+            let tag = self.tag.lock().unwrap().clone();
+            let body = if url.contains("per_page") {
+                format!(r#"[{{"tag_name":"{tag}"}}]"#)
+            } else {
+                format!(r#"{{"tag_name":"{tag}"}}"#)
+            };
+            Ok(HttpReply {
+                status: 200,
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    /// The checker's state once the running check ended (≤ 5 s).
+    pub fn settle(c: &UpdateChecker) -> UpdateState {
+        let t = std::time::Instant::now();
+        loop {
+            let s = c.state();
+            if s != UpdateState::Checking {
+                return s;
+            }
+            assert!(t.elapsed().as_secs() < 5, "check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 

@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use twenty2nd_ui::theme::Theme;
 
+use crate::update_check::{LastCheck, UpdateChannel};
+
 pub use twenty2nd_ui::fonts::UiTextSize;
 pub use twenty2nd_ui::theme::Scheme;
 
@@ -152,6 +154,12 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub show_quota_in_status_bar: bool,
     pub quota_warning_level: u8,
+    // Phase 4: updates. Not in `Prefs`: the General page reads these, and the view reads the
+    // update checker.
+    pub update_channel: UpdateChannel,
+    pub auto_update_check: bool,
+    /// The last successful check; `None` until one worked.
+    pub last_update_check: Option<LastCheck>,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -178,6 +186,9 @@ impl Default for Settings {
             cursor_blink: false,
             show_quota_in_status_bar: true,
             quota_warning_level: 80,
+            update_channel: UpdateChannel::Stable,
+            auto_update_check: true,
+            last_update_check: None,
             extra: Map::new(),
         }
     }
@@ -279,6 +290,9 @@ impl Settings {
                 .map_or(d.quota_warning_level, |v| {
                     clamp_percent(v, QUOTA_MIN, QUOTA_MAX)
                 }),
+            update_channel: take_as(&mut m, "update_channel").unwrap_or(d.update_channel),
+            auto_update_check: take_as(&mut m, "auto_update_check").unwrap_or(d.auto_update_check),
+            last_update_check: take_as(&mut m, "last_update_check"),
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -414,6 +428,48 @@ mod tests {
         assert!(s.show_quota_in_status_bar);
         assert_eq!(s.quota_warning_level, 80);
         assert!(s.extra.is_empty());
+    }
+
+    #[test]
+    fn unknown_channel_value_defaults_to_stable() {
+        let dir = tempdir();
+        write(
+            dir.path(),
+            r#"{"update_channel":"nightly","auto_update_check":false,"font_size":18,
+                "last_update_check":{"at_unix":5,"channel":"preview","latest_tag":"v1.0.0"}}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.update_channel, UpdateChannel::Stable);
+        assert!(!s.auto_update_check, "the other fields are kept");
+        assert_eq!(s.font_size, 18.0);
+        assert_eq!(
+            s.last_update_check,
+            Some(LastCheck {
+                at_unix: 5,
+                channel: UpdateChannel::Preview,
+                latest_tag: "v1.0.0".into()
+            })
+        );
+        // A wrong-typed record is dropped alone.
+        write(
+            dir.path(),
+            r#"{"update_channel":"preview","last_update_check":{"at_unix":"x"}}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.update_channel, UpdateChannel::Preview);
+        assert_eq!(s.last_update_check, None);
+        // It round-trips.
+        let s = Settings {
+            update_channel: UpdateChannel::Preview,
+            last_update_check: Some(LastCheck {
+                at_unix: 9,
+                channel: UpdateChannel::Preview,
+                latest_tag: "v2.0.0-rc.1".into(),
+            }),
+            ..Default::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), s);
     }
 
     #[test]

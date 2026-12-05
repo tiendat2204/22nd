@@ -420,6 +420,8 @@ pub enum ButtonKind {
     Primary,
     /// `surface` fill (mockup `.btn`).
     Plain,
+    /// `surface` fill, `dim` text, no hover and no click (a check already running).
+    Disabled,
 }
 
 /// A row of buttons (mockup `.btn`); the index of the one clicked.
@@ -434,6 +436,19 @@ pub fn button_row(
     sub: Option<&str>,
     buttons: &[(&str, ButtonKind)],
 ) -> Option<usize> {
+    titled_button_row(ui, rows, label, label, sub, buttons)
+}
+
+/// [`button_row`] whose drawn `title` changes while its search `label` stays fixed (the
+/// update card: "22nd is up to date" is found by searching "Updates").
+pub fn titled_button_row(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    label: &'static str,
+    title: &str,
+    sub: Option<&str>,
+    buttons: &[(&str, ButtonKind)],
+) -> Option<usize> {
     if !rows.shows(label) {
         return None;
     }
@@ -445,33 +460,36 @@ pub fn button_row(
         .collect();
     let gap = 8.0;
     let total = widths.iter().sum::<f32>() + gap * buttons.len().saturating_sub(1) as f32;
-    let r = row_frame(ui, rows, label, sub, vec2(total, btn_h));
+    let r = row_frame(ui, rows, title, sub, vec2(total, btn_h));
     let painter = ui.painter().clone();
     let mut x = r.control.min.x;
     let mut clicked = None;
     for (i, ((text, kind), w)) in buttons.iter().zip(&widths).enumerate() {
         let b = Rect::from_min_size(pos2(x, r.control.min.y), vec2(*w, btn_h));
         x += w + gap;
+        let disabled = *kind == ButtonKind::Disabled;
         let resp = ui.interact(
             b,
             Id::unique(("22nd-settings-btn", label, i)),
-            Sense::click(),
+            if disabled {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
         );
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *text));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !disabled, *text));
         let fill = match (kind, resp.hovered()) {
             (ButtonKind::Primary, false) => t().accent,
             (ButtonKind::Primary, true) => t().primary_hover,
-            (ButtonKind::Plain, false) => t().surface,
+            (ButtonKind::Plain, false) | (ButtonKind::Disabled, _) => t().surface,
             (ButtonKind::Plain, true) => t().secondary_hover,
         };
         painter.rect_filled(b, BUTTON_RADIUS, fill);
-        painter.text(
-            b.center(),
-            Align2::CENTER_CENTER,
-            *text,
-            font.clone(),
-            t().ink_on(fill),
-        );
+        let ink = if disabled { t().dim } else { t().ink_on(fill) };
+        painter.text(b.center(), Align2::CENTER_CENTER, *text, font.clone(), ink);
+        if disabled {
+            continue;
+        }
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             clicked = Some(i);
         }

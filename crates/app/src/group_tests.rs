@@ -2085,3 +2085,155 @@ fn dragging_a_tab_down_the_left_column_reorders_it() {
     let after = group_sessions(&h)[0].clone();
     assert_eq!(after, vec![before[1], before[0], before[2]]);
 }
+
+// ---- the update check (phase 4, task 6) ----
+
+mod update_view {
+    use super::*;
+    use crate::settings_window::Page;
+    use crate::update_check::fake::{settle, FakeSource};
+    use crate::update_check::{endpoint, now_unix, LastCheck, UpdateChannel, UpdateChecker};
+
+    fn with_source(h: &mut Harness, tag: &str) -> Arc<FakeSource> {
+        let source = FakeSource::new(tag);
+        h.view.set_updates(UpdateChecker::new(source.clone()));
+        source
+    }
+
+    fn stored(at_unix: u64, channel: UpdateChannel, tag: &str) -> LastCheck {
+        LastCheck {
+            at_unix,
+            channel,
+            latest_tag: tag.into(),
+        }
+    }
+
+    fn rect_of(out: &egui::FullOutput, text: &str) -> Option<Rect> {
+        fn walk(s: &egui::Shape, text: &str) -> Option<Rect> {
+            match s {
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                egui::Shape::Text(t) if t.galley.job.text == text => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| walk(&c.shape, text))
+    }
+
+    #[test]
+    fn auto_off_skips_launch_check() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v999.0.0");
+        lock_settings(&h.view.settings).auto_update_check = false;
+        h.view.start_update_check(now_unix());
+        h.frame(vec![]);
+        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
+        assert!(source.urls().is_empty());
+    }
+
+    #[test]
+    fn due_launch_checks_once() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        assert_eq!(source.urls(), [endpoint(UpdateChannel::Stable)]);
+        assert!(h.view.updates.update_available());
+    }
+
+    #[test]
+    fn fresh_last_check_restores_without_a_request() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v0.0.1");
+        let now = now_unix();
+        lock_settings(&h.view.settings).last_update_check =
+            Some(stored(now - 3600, UpdateChannel::Stable, "v999.0.0"));
+        h.view.start_update_check(now);
+        h.frame(vec![]);
+        assert!(source.urls().is_empty(), "no request within a day");
+        assert!(h.view.updates.update_available(), "the stored result shows");
+    }
+
+    /// A stored result for the other channel is not this channel's result, even with
+    /// automatic checks off (no request either).
+    #[test]
+    fn stored_result_of_another_channel_is_not_shown() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v0.0.1");
+        let now = now_unix();
+        {
+            let mut s = lock_settings(&h.view.settings);
+            s.auto_update_check = false;
+            s.last_update_check = Some(stored(now - 60, UpdateChannel::Preview, "v999.0.0"));
+        }
+        h.view.start_update_check(now);
+        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
+        assert!(!h.view.updates.update_available());
+        assert!(source.urls().is_empty());
+    }
+
+    #[test]
+    fn finished_check_is_saved_to_settings_json() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v999.0.0");
+        let root = h.view.settings_root.clone().expect("harness root");
+        h.view.start_update_check(1_700_000_000);
+        settle(&h.view.updates);
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_some(), "a save is pending");
+        h.view.save_settings_now();
+        assert_eq!(
+            Settings::load(&root).last_update_check,
+            Some(stored(1_700_000_000, UpdateChannel::Stable, "v999.0.0"))
+        );
+    }
+
+    /// A failed check writes nothing.
+    #[test]
+    fn failed_check_is_not_saved() {
+        let mut h = Harness::new();
+        // The view's own source never reaches the network and always fails.
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_none());
+        assert_eq!(lock_settings(&h.view.settings).last_update_check, None);
+    }
+
+    #[test]
+    fn gear_badge_lights_for_update() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v0.0.1");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        assert!(!h.view.sidebar_model().gear_badge, "up to date: no badge");
+        with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix() + 2 * 86_400);
+        settle(&h.view.updates);
+        assert!(h.view.sidebar_model().gear_badge);
+    }
+
+    #[test]
+    fn popover_update_row_opens_general() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        h.view.popover.toggle();
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert!(
+            rect_of(&out, "Update available: v999.0.0").is_some(),
+            "the row is shown"
+        );
+        let details = rect_of(&out, "Details").expect("Details button");
+        h.click(details.center());
+        assert!(h.view.settings_window.is_open());
+        assert_eq!(h.view.settings_window.page(), Page::General);
+        assert!(!h.view.popover.is_open(), "the popover gave way");
+    }
+}
