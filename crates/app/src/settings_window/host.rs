@@ -132,6 +132,10 @@ fn show_viewport(
 
         if quit_key {
             // Quit through the main window's close request, so the quit guard still asks.
+            // The main window comes forward too: the guard's prompt is drawn there, and
+            // would sit hidden behind this window.
+            ui.ctx()
+                .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
             ui.ctx()
                 .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
         }
@@ -393,6 +397,8 @@ mod tests {
         let out = frame(&ctx, &mut win);
         // Through the main window's close request, so the quit guard still asks.
         assert!(commands(&out, ViewportId::ROOT).contains(&ViewportCommand::Close));
+        // And brings it forward: the guard's prompt is drawn there, not behind Settings.
+        assert!(commands(&out, ViewportId::ROOT).contains(&ViewportCommand::Focus));
         assert!(win.is_open(), "Settings goes when the app goes");
     }
 
