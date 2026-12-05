@@ -105,7 +105,7 @@ fn two_groups_have_their_own_bars_without_id_clash() {
     h.settle();
     let out = h.frame(vec![]);
     no_id_clash(&out);
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let (left, right) = (
         tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
@@ -214,7 +214,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
                 && r.rect.max.y == body.max.y)
     });
     assert!(tinted, "drop zone over the bottom half");
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     assert_eq!(wt_of(&h).group_count(), 3);
@@ -285,7 +285,7 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // One group left: its bar has no close plate and no accent.
     let out = h.frame(vec![]);
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
 }
 
 #[test]
@@ -855,14 +855,7 @@ fn toggle_center(h: &Harness) -> egui::Pos2 {
         h.view.platform,
         h.view.sidebar_hidden(),
     );
-    let slot = match h.view.platform {
-        Platform::Mac => chrome::toggle_slot(&frame, Platform::Mac),
-        Platform::Windows => Rect::from_min_size(
-            frame.tabbar.min,
-            egui::vec2(chrome::TOGGLE_LEADING, frame.tabbar.height()),
-        ),
-    };
-    chrome::toggle_rect(slot).center()
+    chrome::toggle_rect(chrome::toggle_slot(&frame, h.view.platform)).center()
 }
 
 #[test]
@@ -878,7 +871,7 @@ fn toggle_button_hides_and_shows_sidebar() {
         h.click(pos);
         assert!(h.view.sidebar_hidden(), "{platform:?}: click hides");
         let out = h.frame(vec![]);
-        crate::sidebar::assert_frame_shapes(&out.shapes, platform, None);
+        crate::sidebar::assert_frame_shapes(&out.shapes, platform, h.view.sidebar_hidden(), None);
         // The toggle stays put to show the sidebar again.
         let pos = toggle_center(&h);
         h.click(pos);
@@ -895,6 +888,7 @@ fn hidden_sidebar_keeps_traffic_lights_room() {
         true,
     );
     assert_eq!(frame.sidebar.width(), 0.0);
+    assert_eq!(frame.title_cell.width(), chrome::HIDDEN_TITLE_WIDTH);
     let toggle = chrome::toggle_rect(chrome::toggle_slot(&frame, Platform::Mac));
     assert!(toggle.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH, "{toggle:?}");
     assert!(frame.title_cell.contains_rect(toggle), "{toggle:?}");
@@ -909,7 +903,9 @@ fn hidden_sidebar_keeps_traffic_lights_room() {
     for s in &out.shapes {
         if let egui::Shape::Text(t) = &s.shape {
             let r = t.visual_bounding_rect();
-            if r.max.y <= 36.0 && r.max.x <= frame.title_cell.max.x {
+            if r.max.y <= twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT
+                && r.max.x <= frame.title_cell.max.x
+            {
                 assert!(
                     r.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH,
                     "{:?} under the traffic lights",
@@ -1149,7 +1145,7 @@ fn header_shows_icon_title_status_and_buttons() {
         _ => false,
     });
     assert!(plate, "no hover plate");
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
 }
 
 #[test]
@@ -1168,7 +1164,7 @@ fn header_status_texts_follow_pane_status() {
     let needs = texts(&out, "needs you");
     assert_eq!(needs.len(), 1);
     assert_eq!(needs[0].1, t().waiting);
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     // The texts: running (with the run's age when known), needs you, done; nothing quiet.
     use crate::pane_status::PaneStatus as P;
     let text = |s, age| pane_header_right(s, age);
@@ -1608,7 +1604,7 @@ fn title_bar_shows_eye_and_command_buttons() {
         })
     };
     assert!(!accent_dot(&out));
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     // ⌘ opens the launcher.
     let cmd = glyphs_in(&out, bar(&h, right), Icon::Command)[0];
     h.click(cmd);
@@ -1640,5 +1636,42 @@ fn title_bar_shows_eye_and_command_buttons() {
     // Hovered, the eye shows its plate; the frame keeps the approved shapes.
     h.frame(vec![Event::PointerMoved(eye)]);
     let out = h.frame(vec![]);
-    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
+}
+
+#[test]
+fn windows_toggle_stays_reachable_over_changes() {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.platform = Platform::Windows;
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.command(Command::ToggleChanges);
+    assert!(h.view.changes.is_some());
+    for hidden in [false, true] {
+        let out = h.frame(vec![]);
+        let pos = toggle_center(&h);
+        let glyph = texts(&out, &Icon::PanelLeft.to_string());
+        assert!(
+            glyph.iter().any(|(r, _, _)| r.contains(pos)),
+            "hidden {hidden}: no toggle at {pos:?}: {glyph:?}"
+        );
+        // The CHANGES header starts right of the toggle's slot.
+        let frame = chrome::frame_layout(
+            Rect::from_min_size(egui::Pos2::ZERO, h.size),
+            Platform::Windows,
+            hidden,
+        );
+        let slot = chrome::bar_toggle_slot(frame.tabbar);
+        let back = texts_in(&out, frame.tabbar)
+            .into_iter()
+            .find(|(s, _, _)| s.contains("BACK"))
+            .expect("the back button");
+        assert!(back.1.min.x >= slot.max.x, "{back:?} under the toggle");
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let out = h.frame(vec![]);
+        crate::sidebar::assert_frame_shapes(&out.shapes, Platform::Windows, hidden, None);
+        h.click(pos);
+        assert_eq!(h.view.sidebar_hidden(), !hidden, "the toggle works over CHANGES");
+        assert!(h.view.changes.is_some(), "CHANGES stays open");
+    }
 }

@@ -84,9 +84,19 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
 }
 
 /// The shape, hairline and default-look audits of a frame drawn for `platform` (the
-/// harness's pinned one).
+/// harness's pinned one) with the sidebar shown.
 pub(super) fn check(out: &egui::FullOutput, ppp: f32, platform: crate::shortcuts::Platform) {
-    crate::sidebar::assert_frame_shapes(&out.shapes, platform, None);
+    check_frame(out, ppp, platform, false);
+}
+
+/// [`check`] for a frame whose sidebar is shown or `sidebar_hidden`.
+fn check_frame(
+    out: &egui::FullOutput,
+    ppp: f32,
+    platform: crate::shortcuts::Platform,
+    sidebar_hidden: bool,
+) {
+    crate::sidebar::assert_frame_shapes(&out.shapes, platform, sidebar_hidden, None);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);
 }
@@ -226,7 +236,7 @@ fn hidden_sidebar_audit_at_scales() {
         h.view.platform = platform;
         h.view.layout.sidebar_hidden = true;
         for ppp in [1.0, 1.5, 2.0] {
-            check(&shot(&mut h, size, ppp), ppp, platform);
+            check_frame(&shot(&mut h, size, ppp), ppp, platform, true);
         }
     }
 }

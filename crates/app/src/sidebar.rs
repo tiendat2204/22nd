@@ -964,7 +964,7 @@ fn worktree_row(
 }
 
 /// The shape audit for a frame drawn for `platform` (the one the harness pins) that includes
-/// the sidebar: everything outside it must be square;
+/// the (shown) sidebar: everything outside it must be square;
 /// inside the sidebar (clip rect within the frame's sidebar rect, both axes) the only
 /// exceptions are rects rounded by exactly [`RADIUS`] and the status-mark circles (mockup v5).
 #[cfg(test)]
@@ -982,7 +982,9 @@ pub(crate) fn assert_sidebar_shapes(
     assert_shapes_with_sidebar(shapes, sidebar);
 }
 
-/// [`assert_sidebar_shapes`] plus the approved radii outside the sidebar: quota bars
+/// [`assert_sidebar_shapes`] for a frame whose sidebar is shown or `sidebar_hidden` (then the
+/// sidebar rules apply nowhere and its area is the main column), plus the approved radii
+/// outside the sidebar: quota bars
 /// ([`crate::quota::BAR_RADIUS`], at most [`crate::quota::BAR_MAX_H`] tall) in the status line
 /// or in the open `popover`, and inside the popover its card and shadow
 /// ([`crate::quota_popover::RADIUS`]) and its buttons' radii; in the main area the pane
@@ -993,6 +995,7 @@ pub(crate) fn assert_sidebar_shapes(
 pub(crate) fn assert_frame_shapes(
     shapes: &[egui::epaint::ClippedShape],
     platform: crate::shortcuts::Platform,
+    sidebar_hidden: bool,
     popover: Option<Rect>,
 ) {
     use crate::quota::{BAR_MAX_H, BAR_RADIUS};
@@ -1002,22 +1005,17 @@ pub(crate) fn assert_frame_shapes(
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let frame = crate::chrome::frame_layout(screen, platform, false);
+    // The frame as drawn: with the sidebar hidden its area is the main column.
+    let frame = crate::chrome::frame_layout(screen, platform, sidebar_hidden);
     let status = frame.status;
-    // The sidebar may be hidden: the main column and the toggle's slot then start further left.
-    let hidden_frame = crate::chrome::frame_layout(screen, platform, true);
-    let main = frame.main.union(hidden_frame.main).expand(0.5);
-    let toggle_area = [&frame, &hidden_frame]
-        .into_iter()
-        .map(|f| {
-            let slot = crate::chrome::toggle_slot(f, platform);
-            Rect::from_min_size(
-                slot.min,
-                egui::vec2(crate::chrome::TOGGLE_LEADING + 4.0, slot.height()),
-            )
-        })
-        .reduce(|a, b| a.union(b))
-        .unwrap();
+    let main = frame.main.expand(0.5);
+    let toggle_area = {
+        let slot = crate::chrome::toggle_slot(&frame, platform);
+        Rect::from_min_size(
+            slot.min,
+            egui::vec2(crate::chrome::TOGGLE_LEADING + 4.0, slot.height()),
+        )
+    };
     fn square(
         shape: &mut egui::Shape,
         ok: &dyn Fn(&egui::epaint::RectShape) -> bool,
@@ -1115,17 +1113,13 @@ pub(crate) fn assert_frame_shapes(
         .iter()
         .cloned()
         .map(|mut s| {
-            if !crate::chrome::frame_layout(screen, platform, false)
-                .sidebar
-                .expand(0.5)
-                .contains_rect(s.clip_rect)
-            {
+            if !frame.sidebar.expand(0.5).contains_rect(s.clip_rect) {
                 square(&mut s.shape, &ok, &pane_outline, &header_mark);
             }
             s
         })
         .collect();
-    assert_sidebar_shapes(&shapes, platform);
+    assert_shapes_with_sidebar(&shapes, frame.sidebar);
 }
 
 /// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
@@ -1706,7 +1700,7 @@ mod tests {
         let popover = Rect::from_min_size(frame.main.min + vec2(10.0, 10.0), vec2(330.0, 200.0));
         let passes = |shapes: Vec<ClippedShape>| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_frame_shapes(&shapes, platform, Some(popover))
+                assert_frame_shapes(&shapes, platform, false, Some(popover))
             }))
             .is_ok()
         };
@@ -1725,6 +1719,45 @@ mod tests {
             Rect::from_min_size(frame.main.max - vec2(400.0, 300.0), vec2(330.0, 200.0)),
             10
         )]));
+    }
+
+    #[test]
+    fn frame_audit_follows_the_sidebar_state() {
+        use egui::epaint::{ClippedShape, RectShape};
+        let platform = crate::shortcuts::Platform::Mac;
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let shown = crate::chrome::frame_layout(screen, platform, false);
+        // A sidebar-radius row where the sidebar would be.
+        let row = ClippedShape {
+            clip_rect: shown.sidebar,
+            shape: egui::Shape::Rect(RectShape::filled(
+                Rect::from_min_size(shown.sidebar.min + vec2(8.0, 40.0), vec2(200.0, 24.0)),
+                radius(),
+                t().surface,
+            )),
+            transform_after_tessellation: Default::default(),
+        };
+        let root = ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Noop,
+            transform_after_tessellation: Default::default(),
+        };
+        let passes = |hidden: bool| {
+            let shapes = vec![root.clone(), row.clone()];
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_frame_shapes(&shapes, platform, hidden, None)
+            }))
+            .is_ok()
+        };
+        assert!(
+            passes(false),
+            "the sidebar's own radius in the shown sidebar"
+        );
+        // Hidden, that area is the main column: the sidebar rules no longer apply there.
+        assert!(
+            !passes(true),
+            "sidebar rules applied to a hidden-sidebar frame"
+        );
     }
 
     #[test]
@@ -1753,7 +1786,7 @@ mod tests {
         let pane = frame.main.shrink(8.0);
         let passes = |shapes: Vec<ClippedShape>| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_frame_shapes(&shapes, platform, None)
+                assert_frame_shapes(&shapes, platform, false, None)
             }))
             .is_ok()
         };

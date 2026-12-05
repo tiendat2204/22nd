@@ -2075,7 +2075,8 @@ impl WorkspaceView {
     }
 
     /// Draw the CHANGES view when open (true), following the selected worktree; it closes
-    /// on Esc or its back button and drops its buffers.
+    /// on Esc or its back button and drops its buffers. On Windows its header keeps the
+    /// sidebar toggle at its left end.
     fn changes_ui(&mut self, ui: &mut egui::Ui, rect: Rect) -> bool {
         if self.changes.is_none() {
             return false;
@@ -2109,11 +2110,26 @@ impl WorkspaceView {
             && !self.accounts.has_dialog()
             && self.launcher.is_none()
             && !self.popover.is_open();
+        let windows = self.platform == Platform::Windows;
         let Some(view) = &mut self.changes else {
             return false;
         };
+        // Windows: the view covers the tab bar row, so the sidebar toggle moves to the left
+        // end of its header (the slot the first tab bar keeps for it).
+        view.set_leading(if windows { chrome::TOGGLE_LEADING } else { 0.0 });
         if view.ui(ui, rect, keys) == Outcome::Close {
             self.changes = None;
+        }
+        if windows {
+            let head = Rect::from_min_size(
+                rect.min,
+                egui::vec2(rect.width(), twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT),
+            );
+            let slot = chrome::toggle_rect(chrome::bar_toggle_slot(head));
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, slot, self.platform, hidden) && !self.epoch_pending {
+                self.run(Command::ToggleSidebar);
+            }
         }
         true
     }
@@ -2476,8 +2492,7 @@ impl WorkspaceView {
         }
         let action = tabs::show(ui, rect, &infos, active, &opts);
         if toggle {
-            let slot =
-                Rect::from_min_size(rect.min, egui::vec2(chrome::TOGGLE_LEADING, rect.height()));
+            let slot = chrome::bar_toggle_slot(rect);
             let hidden = self.sidebar_hidden();
             if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
                 && !self.epoch_pending
@@ -4651,7 +4666,12 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+        crate::sidebar::assert_frame_shapes(
+            &out.shapes,
+            h.view.platform,
+            h.view.sidebar_hidden(),
+            None,
+        );
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,

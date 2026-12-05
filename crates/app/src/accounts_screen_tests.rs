@@ -805,6 +805,6 @@ fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
         };
         assert!(bars(status) > 0, "status-line bars at {ppp}");
         assert!(bars(popover) > 0, "popover bars at {ppp}");
-        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, Some(popover));
+        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), Some(popover));
     }
 }

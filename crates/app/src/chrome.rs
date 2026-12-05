@@ -106,6 +106,12 @@ pub fn toggle_rect(slot: Rect) -> Rect {
     )
 }
 
+/// The Windows toggle's slot at the left end of `bar` (the title row's first tab bar, or the
+/// CHANGES header over it): `TOGGLE_LEADING` wide, as tall as the bar.
+pub fn bar_toggle_slot(bar: Rect) -> Rect {
+    Rect::from_min_size(bar.min, vec2(TOGGLE_LEADING.min(bar.width()), bar.height()))
+}
+
 /// Where the toggle sits on `platform`: after the traffic lights in the Mac title cell, at the
 /// left end of the tab bar on Windows.
 #[cfg(test)]
@@ -115,7 +121,7 @@ pub fn toggle_slot(layout: &FrameLayout, p: Platform) -> Rect {
             let c = layout.title_cell;
             Rect::from_min_max(pos2(c.min.x + TRAFFIC_LIGHTS_WIDTH, c.min.y), c.max)
         }
-        Platform::Windows => layout.tabbar,
+        Platform::Windows => bar_toggle_slot(layout.tabbar),
     }
 }
 
