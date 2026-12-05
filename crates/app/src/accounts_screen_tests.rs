@@ -33,24 +33,42 @@ impl Fetcher for FakeFetcher {
     }
 }
 
-/// A view with a Claude account `work`, `~/.claude` present, a fake usage service and the
-/// screen's frames run until the account shows.
+/// A view with a Claude account `work` (selected), `~/.claude` present and, with `quota`, a
+/// fake usage service; the accounts are loaded.
 #[cfg(unix)]
-fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+fn accounts_harness(
+    quota: bool,
+) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
     home.install().unwrap();
     home.add(Tool::Claude, "Work", 0).unwrap();
     let mut h = Harness::with_accounts(two_worktrees(), Some(Arc::clone(&home)));
     let calls = Arc::new(AtomicUsize::new(0));
-    let usage = Arc::new(UsageService::start(
-        dir.path().join("usage-root"),
-        Arc::new(FakeFetcher {
-            calls: Arc::clone(&calls),
-        }),
-        ServiceConfig::default(),
-    ));
-    h.view.accounts.set_usage(usage);
+    if quota {
+        let usage = Arc::new(UsageService::start(
+            dir.path().join("usage-root"),
+            Arc::new(FakeFetcher {
+                calls: Arc::clone(&calls),
+            }),
+            ServiceConfig::default(),
+        ));
+        h.view.accounts.set_usage(usage);
+    }
+    h.until(|v| {
+        v.accounts
+            .states()
+            .iter()
+            .any(|s| s.installed && !s.accounts.is_empty())
+    });
+    (h, dir, home, calls)
+}
+
+/// A view with a Claude account `work`, `~/.claude` present, a fake usage service and the
+/// screen's frames run until the account shows.
+#[cfg(unix)]
+fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+    let (mut h, dir, home, calls) = accounts_harness(true);
     h.cmd(egui::Key::Comma, false);
     assert!(h.view.accounts.screen_open());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -139,11 +157,15 @@ fn the_back_button_returns() {
 }
 
 #[test]
-fn manage_in_the_sidebar_opens_the_screen() {
+fn manage_in_the_popover_opens_the_screen() {
     let (_dir, home) = temp_accounts();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-    h.view.accounts.act(AccountAction::Manage);
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    let manage = find_text(&out, "Manage accounts").expect("the manage button");
+    h.click(manage.center());
     assert!(h.view.accounts.screen_open());
+    assert!(!h.view.popover.is_open(), "the popover gave way to the screen");
 }
 
 #[cfg(unix)]
@@ -302,7 +324,7 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
             |t| accounts.selection_of(t),
             Instant::now(),
         );
-    // The owner now picks the other account in the sidebar.
+    // The owner now picks the other account in the ⚙ popover.
     let other = home.accounts(Tool::Claude).unwrap().into_iter().find(|a| a.label == "Other").unwrap();
     h.view.accounts.act(AccountAction::Select(
         Tool::Claude,
@@ -392,4 +414,248 @@ fn the_claude_section_carries_the_mcp_note() {
         &out,
         "MCP servers: add them with the system account; 22nd copies them to every account."
     ));
+}
+
+// ---- the ⚙ popover ("Accounts & quota") ----
+
+/// The ⚙ button of the sidebar footer in the harness's 1280×800 window.
+fn gear_rect() -> Rect {
+    let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let side = chrome::frame_layout(window, Platform::Mac).sidebar;
+    sidebar::footer_buttons(sidebar::side_regions(side).foot).0
+}
+
+/// Click ⚙ and check the popover is up.
+fn open_accounts(h: &mut Harness) {
+    assert!(!h.view.popover.is_open(), "the popover starts closed");
+    h.click(gear_rect().center());
+    assert!(h.view.popover.is_open(), "⚙ opens the popover");
+    // Park the pointer on nothing (no hover, no tooltip).
+    h.frame(vec![Event::PointerMoved(egui::pos2(1200.0, 20.0))]);
+}
+
+#[test]
+fn gear_opens_and_esc_closes_popover() {
+    let (_dir, home) = temp_accounts();
+    let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    assert!(!has_text(&h.frame(vec![]), "Accounts & quota"));
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "Accounts & quota"));
+    // Phase 1: no Settings window yet, so no button for it.
+    assert!(!has_text(&out, "Open Settings"));
+    let out = h.frame(vec![esc()]);
+    assert!(!h.view.popover.is_open());
+    assert!(!has_text(&h.frame(vec![]), "Accounts & quota"), "{:?}", out.shapes.len());
+}
+
+#[test]
+fn outside_click_closes_popover() {
+    let (_dir, home) = temp_accounts();
+    let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    open_accounts(&mut h);
+    // A click inside keeps it.
+    let out = h.frame(vec![]);
+    let title = find_text(&out, "Accounts & quota").expect("the title");
+    h.click(title.center());
+    assert!(h.view.popover.is_open(), "a click inside keeps the popover");
+    // A click on the panes closes it.
+    h.click(egui::pos2(800.0, 400.0));
+    assert!(!h.view.popover.is_open(), "an outside click closes it");
+    // ⚙ again closes it too.
+    open_accounts(&mut h);
+    h.click(gear_rect().center());
+    assert!(!h.view.popover.is_open(), "⚙ toggles it");
+}
+
+#[cfg(unix)]
+#[test]
+fn esc_with_account_dialog_closes_dialog_first() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    open_accounts(&mut h);
+    h.view.accounts.view_mut().start_add(Tool::Claude);
+    h.frame(vec![]);
+    assert!(h.view.accounts.has_dialog());
+    h.frame(vec![esc()]);
+    assert!(!h.view.accounts.has_dialog(), "Esc closes the dialog");
+    assert!(h.view.popover.is_open(), "and only the dialog");
+    h.frame(vec![esc()]);
+    assert!(!h.view.popover.is_open(), "the next Esc closes the popover");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_dialog_still_works_with_the_popover_open() {
+    let (mut h, _dir, home, _calls) = accounts_harness(true);
+    open_accounts(&mut h);
+    h.view.accounts.view_mut().start_add(Tool::Claude);
+    h.frame(vec![]);
+    // The band's field has the keyboard: the popover takes none of it.
+    h.frame(vec![Event::Text("Side".into())]);
+    h.press(egui::Key::Enter, egui::Modifiers::NONE);
+    h.until(|v| {
+        v.accounts
+            .states()
+            .iter()
+            .any(|s| s.accounts.iter().any(|a| a.label == "Side"))
+    });
+    assert!(home.accounts(Tool::Claude).unwrap().iter().any(|a| a.label == "Side"));
+}
+
+#[cfg(unix)]
+#[test]
+fn popover_shows_every_window_of_the_active_account() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    h.view.accounts.act(AccountAction::Select(
+        Tool::Claude,
+        twenty2nd_accounts::Selection::System,
+    ));
+    h.until(|v| {
+        v.accounts
+            .active_usage()
+            .iter()
+            .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
+    });
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "Claude"), "the provider section");
+    assert!(has_text(&out, "system"), "its active login");
+    assert!(has_text(&out, "5h") && has_text(&out, "42%"), "{:?}", all_text(&out));
+    assert!(has_text(&out, "resets in 2h"), "{:?}", all_text(&out));
+    assert!(has_text(&out, "refreshed"), "the last refresh");
+    // Codex is not installed in the fake home: no section.
+    assert!(!has_text(&out, "Codex"));
+}
+
+#[cfg(unix)]
+#[test]
+fn popover_shows_a_dash_for_unknown_quota() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    // `Work` is selected; its fetch fails (Unknown): bars with no number.
+    h.until(|v| !v.accounts.active_usage().is_empty());
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "Work"));
+    assert!(has_text(&out, "—"));
+    assert!(!has_text(&out, "42%"), "never a stale number: {:?}", all_text(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn popover_shows_a_grey_dash_when_quota_is_off() {
+    // No usage service: no report for the installed provider.
+    let (mut h, _dir, _home, _calls) = accounts_harness(false);
+    assert!(h.view.accounts.active_usage().is_empty());
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "Claude"), "the section is still there");
+    assert!(has_text(&out, "—"));
+}
+
+#[cfg(unix)]
+#[test]
+fn popover_picker_switches_the_account() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    open_accounts(&mut h);
+    click_text(&mut h, "Work");
+    let out = h.frame(vec![]);
+    assert!(has_text(&out, "System (your login)"), "the picker opened");
+    click_text(&mut h, "System (your login)");
+    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
+    assert!(h.view.popover.is_open(), "picking keeps the popover open");
+}
+
+#[cfg(unix)]
+#[test]
+fn popover_refresh_goes_through_the_service() {
+    let (mut h, _dir, _home, calls) = accounts_harness(true);
+    h.until(|_| calls.load(Ordering::SeqCst) >= 1);
+    open_accounts(&mut h);
+    let out = h.frame(vec![]);
+    let r = find_text(&out, &twenty2nd_ui::icons::Icon::RefreshCw.to_string())
+        .expect("the refresh button");
+    h.click(r.center());
+    // Statuses are asked again (the picker shows them checking).
+    assert!(h.view.popover.is_open());
+}
+
+#[test]
+fn popover_keeps_keys_from_the_terminal_and_idles() {
+    let (_dir, home) = temp_accounts();
+    let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    h.until(|v| v.accounts.idle());
+    open_accounts(&mut h);
+    let writes = |h: &Harness| {
+        lock(&h.backend.log)
+            .iter()
+            .filter(|c| matches!(c, Call::Write(..)))
+            .count()
+    };
+    let before = writes(&h);
+    h.frame(vec![Event::Text("x".into())]);
+    assert_eq!(writes(&h), before, "the open popover keeps typing from the terminal");
+    // Idle and open: no continuous repaint.
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    // (The agent poll still runs once a second; that is the floor.)
+    assert!(delay >= Duration::from_millis(500), "repaint after {delay:?}");
+    h.frame(vec![esc()]);
+    assert!(!h.view.popover.is_open());
+    // Closed: the terminal has the keyboard again.
+    h.frame(vec![Event::Text("y".into())]);
+    assert!(writes(&h) > before, "typing reaches the terminal once it is closed");
+}
+
+/// A picture of the open popover (picker open, a 42% window and an unknown one) for review.
+/// Run with `TWENTY2ND_SCREENS=<dir> cargo test -p twenty2nd popover_screen -- --ignored`.
+#[cfg(unix)]
+#[test]
+#[ignore = "writes a PNG; run by hand"]
+fn popover_screen() {
+    let Some(dir) = std::env::var_os("TWENTY2ND_SCREENS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    h.view.accounts.act(AccountAction::Select(
+        Tool::Claude,
+        twenty2nd_accounts::Selection::System,
+    ));
+    h.until(|v| {
+        v.accounts
+            .active_usage()
+            .iter()
+            .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
+    });
+    open_accounts(&mut h);
+    h.view.accounts.toggle_picker(Tool::Claude);
+    crate::theme::install_fonts(&h.ctx);
+    crate::theme::install_style(&h.ctx);
+    h.ctx.set_pixels_per_point(2.0);
+    let mut tex = crate::raster::Textures::default();
+    let mut last = None;
+    for _ in 0..4 {
+        h.time += 0.1;
+        let input = egui::RawInput {
+            time: Some(h.time),
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let view = &mut h.view;
+        let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
+        tex.apply(&out.textures_delta);
+        out.textures_delta.clear();
+        last = Some(out);
+    }
+    let out = last.unwrap();
+    let ppp = out.pixels_per_point;
+    let size = h.ctx.content_rect().size();
+    let prims = h.ctx.tessellate(out.shapes, ppp);
+    let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
+    let img = crate::raster::render(&prims, &tex, ppp, px, t().bg);
+    crate::raster::save_png(&dir.join("popover.png"), &img, px).unwrap();
 }

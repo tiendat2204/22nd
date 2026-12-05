@@ -212,6 +212,21 @@ pub fn reset_compact(resets_at: Option<SystemTime>, now: SystemTime) -> String {
         .map_or_else(String::new, |left| span(left, ""))
 }
 
+/// `refreshed just now`, `refreshed 2m ago`, `refreshed 3h ago`, `refreshed 2d ago` for the
+/// ⚙ popover; `not refreshed yet` when nothing arrived.
+pub fn refreshed_text(at: Option<SystemTime>, now: SystemTime) -> String {
+    let Some(at) = at else {
+        return "not refreshed yet".to_owned();
+    };
+    let mins = now.duration_since(at).map_or(0, |d| d.as_secs() / 60);
+    match mins {
+        0 => "refreshed just now".to_owned(),
+        1..=59 => format!("refreshed {mins}m ago"),
+        60..=1439 => format!("refreshed {}h ago", mins / 60),
+        _ => format!("refreshed {}d ago", mins / 1440),
+    }
+}
+
 /// `hh:mm` in local time.
 pub fn clock_of(t: SystemTime) -> String {
     let unix = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -333,6 +348,22 @@ mod tests {
         assert!(!needs_attention(&[usage(Some(79))]));
         assert!(!needs_attention(&[usage(None)]));
         assert!(needs_attention(&[usage(Some(79)), usage(Some(80))]));
+    }
+
+    #[test]
+    fn refreshed_text_cases() {
+        let now = UNIX_EPOCH + Duration::from_secs(10_000_000);
+        let ago = |s: u64| Some(now - Duration::from_secs(s));
+        assert_eq!(refreshed_text(None, now), "not refreshed yet");
+        assert_eq!(refreshed_text(ago(30), now), "refreshed just now");
+        assert_eq!(refreshed_text(ago(120), now), "refreshed 2m ago");
+        assert_eq!(refreshed_text(ago(3 * 3600 + 5), now), "refreshed 3h ago");
+        assert_eq!(refreshed_text(ago(2 * 86_400), now), "refreshed 2d ago");
+        // A clock that went back: just now, never a negative age.
+        assert_eq!(
+            refreshed_text(Some(now + Duration::from_secs(60)), now),
+            "refreshed just now"
+        );
     }
 
     #[test]
