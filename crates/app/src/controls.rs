@@ -52,10 +52,9 @@ pub enum Action {
     GroupMenu,
     NewWorktreeRow,
     RefreshIcon,
-    // icon-only·danger: close with a running agent, row-hover delete, stop the pane's agent
+    // icon-only·danger: close with a running agent, row-hover delete
     CloseTabWithAgent,
     DeleteWorktreeRow,
-    StopPane,
 }
 
 /// Variant, icon and label of `action`'s plate.
@@ -90,7 +89,6 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
         A::CloseTabWithAgent => (V::IconOnlyDanger, Icon::X, "close tab"),
         A::DeleteWorktreeRow => (V::IconOnlyDanger, Icon::Trash2, "delete worktree"),
-        A::StopPane => (V::IconOnlyDanger, Icon::CircleStop, "close pane"),
     }
 }
 
@@ -205,7 +203,6 @@ mod tests {
             A::RemoveAccountInline,
             A::CloseTabWithAgent,
             A::DeleteWorktreeRow,
-            A::StopPane,
         ];
         for a in red {
             assert!(matches!(

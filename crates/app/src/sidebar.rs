@@ -985,7 +985,10 @@ pub(crate) fn assert_sidebar_shapes(
 /// [`assert_sidebar_shapes`] plus the approved radii outside the sidebar: quota bars
 /// ([`crate::quota::BAR_RADIUS`], at most [`crate::quota::BAR_MAX_H`] tall) in the status line
 /// or in the open `popover`, and inside the popover its card and shadow
-/// ([`crate::quota_popover::RADIUS`]) and its buttons' radii. Anything else rounded fails.
+/// ([`crate::quota_popover::RADIUS`]) and its buttons' radii; in the main area the pane
+/// cards and the focus outline, and inside pane header rows the buttons' hover plates
+/// ([`crate::workspace_view::HEADER_BTN`] square, radius 6) and the status-mark dots.
+/// Anything else rounded fails.
 #[cfg(test)]
 pub(crate) fn assert_frame_shapes(
     shapes: &[egui::epaint::ClippedShape],
@@ -1019,11 +1022,14 @@ pub(crate) fn assert_frame_shapes(
         shape: &mut egui::Shape,
         ok: &dyn Fn(&egui::epaint::RectShape) -> bool,
         outline: &dyn Fn(&egui::epaint::RectShape) -> bool,
+        mark: &dyn Fn(&egui::epaint::CircleShape) -> bool,
     ) {
         match shape {
-            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok, outline)),
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok, outline, mark)),
             // The focused pane's accent outline: approved, so out of the audit.
             egui::Shape::Rect(r) if outline(r) => *shape = egui::Shape::Noop,
+            // A pane header's status mark (dot, halo): approved, so out of the audit.
+            egui::Shape::Circle(c) if mark(c) => *shape = egui::Shape::Noop,
             egui::Shape::Rect(r) if ok(r) => {
                 r.corner_radius = CornerRadius::ZERO;
                 r.blur_width = 0.0;
@@ -1032,6 +1038,40 @@ pub(crate) fn assert_frame_shapes(
         }
     }
     let pane_radius = CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8);
+    // Pane header rows: the top of every pane fill in the main area.
+    let mut headers = Vec::new();
+    fn pane_fills(shape: &egui::Shape, radius: CornerRadius, main: Rect, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| pane_fills(s, radius, main, out)),
+            egui::Shape::Rect(r)
+                if r.corner_radius == radius
+                    && r.fill.a() > 0
+                    && r.stroke.width == 0.0
+                    && main.contains_rect(r.rect) =>
+            {
+                out.push(Rect::from_min_size(
+                    r.rect.min,
+                    egui::vec2(
+                        r.rect.width(),
+                        twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT,
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    shapes
+        .iter()
+        .for_each(|s| pane_fills(&s.shape, pane_radius, main, &mut headers));
+    let in_header = |r: Rect| headers.iter().any(|h| h.contains_rect(r));
+    // Status marks in pane headers: the dot (4 pt) and the Waiting halo (7 pt).
+    let header_mark = |c: &egui::epaint::CircleShape| {
+        c.radius <= 7.0
+            && in_header(Rect::from_center_size(
+                c.center,
+                egui::Vec2::splat(2.0 * c.radius),
+            ))
+    };
     // Panes in the main area: rounded fills, and the focus outline (1.5 pt accent, inside).
     let pane_outline = |r: &egui::epaint::RectShape| {
         r.corner_radius == pane_radius
@@ -1063,7 +1103,13 @@ pub(crate) fn assert_frame_shapes(
             && (r.rect.width() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
             && (r.rect.height() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
             && toggle_area.contains_rect(r.rect);
-        bar || card || inner || pane || toggle
+        // A pane header button's hover plate: 26x26, radius 6, inside a pane header only.
+        let header_plate = radius(crate::workspace_view::HEADER_BTN_RADIUS)
+            && r.blur_width == 0.0
+            && (r.rect.width() - crate::workspace_view::HEADER_BTN).abs() < 0.01
+            && (r.rect.height() - crate::workspace_view::HEADER_BTN).abs() < 0.01
+            && in_header(r.rect);
+        bar || card || inner || pane || toggle || header_plate
     };
     let shapes: Vec<_> = shapes
         .iter()
@@ -1074,7 +1120,7 @@ pub(crate) fn assert_frame_shapes(
                 .expand(0.5)
                 .contains_rect(s.clip_rect)
             {
-                square(&mut s.shape, &ok, &pane_outline);
+                square(&mut s.shape, &ok, &pane_outline, &header_mark);
             }
             s
         })

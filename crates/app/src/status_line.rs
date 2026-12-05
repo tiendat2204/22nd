@@ -1225,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_header_labels_use_dim() {
+    fn status_labels_use_dim() {
         // Status line: the `pid` label and the tab list are labels, so `dim`, never `faint`.
         let mut m = mockup();
         m.focus = focused();
@@ -1238,8 +1238,6 @@ mod tests {
         };
         assert_eq!(of("pid"), t().dim);
         assert_eq!(of("1:claude*"), t().dim);
-        // Terminal pane header: its right-hand `[id]` label.
-        assert_eq!(crate::workspace_view::pane_header_label_color(), t().dim);
     }
 
     #[test]
