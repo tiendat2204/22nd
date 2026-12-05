@@ -165,6 +165,8 @@ fn update_card(ui: &mut egui::Ui, cx: &mut PageCx) {
 
 /// Preview size of an icon tile.
 const TILE_PREVIEW: f32 = 56.0;
+/// Height under the preview: the name and Auto's two-line caption must stay inside the card.
+const TILE_TEXT_H: f32 = 58.0;
 /// Width of a tile (preview and the text under it) and the gap between two.
 const TILE_W: f32 = 84.0;
 const TILE_GAP: f32 = 8.0;
@@ -197,7 +199,7 @@ fn icon_section(ui: &mut egui::Ui, rows: &mut Rows, value: &mut AppIcon) {
                 ui.spacing_mut().item_spacing = egui::vec2(TILE_GAP, 0.0);
                 for (i, (icon, name, sub, variant)) in choices.into_iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(TILE_W, TILE_PREVIEW + 40.0),
+                        egui::vec2(TILE_W, TILE_PREVIEW + TILE_TEXT_H),
                         egui::Sense::click(),
                     );
                     resp.widget_info(|| {
