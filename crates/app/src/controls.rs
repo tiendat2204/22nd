@@ -17,30 +17,14 @@ pub enum Action {
     CreateWorktree,
     AddRepo,
     AddAccount,
-    LogIn,
     // secondary
     Cancel,
     // destructive: loses data or kills work
     DeleteWorktree,
     RemoveAccount,
     StopAgentTerminal,
-    // warning
-    Reshare,
     // ghost: inline row actions and hints
     AddRepoRow,
-    /// The picker's add-account row (the picker's one primary is log in).
-    AddAccountRow,
-    LogInInline,
-    /// Accounts screen: make this the default account of its tool.
-    SetDefault,
-    /// Accounts screen: sign the account out (keeps the account).
-    LogOutInline,
-    /// Accounts screen: leave for the workspace.
-    BackFromScreen,
-    /// Accounts screen: ask for fresh quota numbers.
-    RefreshQuota,
-    // ghost·danger: inline remove
-    RemoveAccountInline,
     // icon-only
     NewTab,
     CloseTab,
@@ -61,20 +45,11 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::CreateWorktree => (V::Primary, Icon::GitBranchPlus, "create"),
         A::AddRepo => (V::Primary, Icon::FolderPlus, "add repo"),
         A::AddAccount => (V::Primary, Icon::UserPlus, "add account"),
-        A::LogIn => (V::Primary, Icon::LogIn, "log in"),
         A::Cancel => (V::Secondary, Icon::X, "cancel"),
         A::DeleteWorktree => (V::Destructive, Icon::Trash2, "delete"),
         A::RemoveAccount => (V::Destructive, Icon::UserX, "remove"),
         A::StopAgentTerminal => (V::Destructive, Icon::CircleStop, "stop"),
-        A::Reshare => (V::Warning, Icon::Link2, "re-share"),
         A::AddRepoRow => (V::Ghost, Icon::FolderPlus, "add repo"),
-        A::AddAccountRow => (V::Secondary, Icon::UserPlus, "add account"),
-        A::LogInInline => (V::Ghost, Icon::LogIn, "log in"),
-        A::SetDefault => (V::Ghost, Icon::Check, "set default"),
-        A::LogOutInline => (V::Ghost, Icon::LogOut, "log out"),
-        A::BackFromScreen => (V::Secondary, Icon::CornerDownLeft, "back"),
-        A::RefreshQuota => (V::Secondary, Icon::RefreshCw, "refresh"),
-        A::RemoveAccountInline => (V::GhostDanger, Icon::UserX, "remove"),
         A::NewTab => (V::IconOnly, Icon::Plus, "new tab"),
         A::CloseTab => (V::IconOnly, Icon::X, "close tab"),
         A::GroupMenu => (V::IconOnly, Icon::Ellipsis, "group actions"),
@@ -163,14 +138,11 @@ mod tests {
             (A::CreateWorktree, V::Primary, Icon::GitBranchPlus),
             (A::AddRepo, V::Primary, Icon::FolderPlus),
             (A::AddAccount, V::Primary, Icon::UserPlus),
-            (A::LogIn, V::Primary, Icon::LogIn),
             (A::Cancel, V::Secondary, Icon::X),
             (A::DeleteWorktree, V::Destructive, Icon::Trash2),
             (A::RemoveAccount, V::Destructive, Icon::UserX),
             (A::StopAgentTerminal, V::Destructive, Icon::CircleStop),
-            (A::Reshare, V::Warning, Icon::Link2),
             (A::AddRepoRow, V::Ghost, Icon::FolderPlus),
-            (A::RemoveAccountInline, V::GhostDanger, Icon::UserX),
             (A::NewTab, V::IconOnly, Icon::Plus),
             (A::CloseTab, V::IconOnly, Icon::X),
             (A::CloseTabWithAgent, V::IconOnlyDanger, Icon::X),
@@ -190,7 +162,6 @@ mod tests {
             A::DeleteWorktree,
             A::RemoveAccount,
             A::StopAgentTerminal,
-            A::RemoveAccountInline,
             A::CloseTabWithAgent,
             A::DeleteWorktreeRow,
         ];
@@ -200,7 +171,7 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-        for a in [A::Cancel, A::AddRepo, A::LogIn, A::Reshare, A::NewTab] {
+        for a in [A::Cancel, A::AddRepo, A::NewTab] {
             assert!(!matches!(
                 spec(a).0,
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger

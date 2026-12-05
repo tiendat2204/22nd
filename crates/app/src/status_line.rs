@@ -66,6 +66,8 @@ pub struct StatusModel {
     pub notices: Vec<Notice>,
     /// One entry per provider with usage to show; a provider without one has no bars.
     pub quota: Vec<ProviderUsage>,
+    /// Settings "Show quota in status bar": false draws no provider groups.
+    pub show_quota: bool,
     /// The notification / keep-awake chip; `None` hides it.
     pub notify: Option<NotifyChip>,
 }
@@ -146,7 +148,12 @@ fn seg(priority: u8, sep_before: bool, parts: Vec<Part<'_>>) -> Segment<'_> {
 pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     let f = &m.focus;
     let mut out = Vec::new();
-    for u in m.quota.iter().filter(|u| has_bars(u)) {
+    let quota = if m.show_quota {
+        m.quota.as_slice()
+    } else {
+        &[]
+    };
+    for u in quota.iter().filter(|u| has_bars(u)) {
         // A `│` between providers; the first one has nothing to its left.
         let sep_before = out.iter().any(|s: &Segment| s.priority == prio::QUOTA);
         out.push(seg(prio::QUOTA, sep_before, vec![Part::Usage(u.clone())]));
@@ -873,6 +880,7 @@ mod tests {
             clock: clock_text(9, 44),
             notices: Vec::new(),
             quota: Vec::new(),
+            show_quota: true,
             notify: None,
         }
     }
@@ -990,6 +998,20 @@ mod tests {
         // A provider with nothing to draw (unknown, no last good value) gets no part.
         m.quota = vec![usage(Tool::Claude, None, None)];
         assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
+    }
+
+    /// Settings "Show quota in status bar" off: no provider groups, the rest unchanged.
+    #[test]
+    fn quota_hidden_from_status_bar_when_off() {
+        use twenty2nd_accounts::Tool;
+        let mut m = mockup();
+        m.quota = vec![usage(Tool::Claude, Some(42), Some(84))];
+        assert!(segments(&m).iter().any(|s| s.priority == prio::QUOTA));
+        let with = flat(&segments(&m));
+        m.show_quota = false;
+        assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
+        assert_eq!(flat(&segments(&m)), "│ [3] [3] [6] │ pty 14 │ 09:44");
+        assert_ne!(with, flat(&segments(&m)));
     }
 
     #[test]

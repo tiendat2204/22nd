@@ -152,7 +152,6 @@ impl Page {
 pub struct PageCx<'a> {
     pub settings: &'a mut Settings,
     pub rows: &'a mut Rows,
-    #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     pub accounts: &'a mut AccountsPanel,
     #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     pub notify: &'a mut NotifyGlue,
@@ -623,6 +622,11 @@ impl SettingsWindow {
 
     pub fn is_open(&self) -> bool {
         self.state.is_some()
+    }
+
+    /// Where the window is drawn: its own native window, or a sheet over the main one.
+    pub fn host(&self) -> Host {
+        self.host
     }
 
     #[cfg(test)]

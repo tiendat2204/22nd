@@ -20,6 +20,7 @@ pub const TRAFFIC_LIGHTS_WIDTH: f32 = 62.0;
 
 /// Room left free for the native window controls at the left of the title row: the traffic
 /// lights on Mac; nothing on Windows (its caption buttons sit in the native title bar).
+#[cfg(test)]
 pub fn traffic_lights_width(p: Platform) -> f32 {
     match p {
         Platform::Mac => TRAFFIC_LIGHTS_WIDTH,

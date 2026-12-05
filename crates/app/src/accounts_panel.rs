@@ -18,9 +18,10 @@ use twenty2nd_accounts::{
 };
 use twenty2nd_usage::{AccountRef, UsageService, UsageTarget};
 
-use crate::accounts_screen::{self, ScreenEvent, ScreenModel, UsageModel};
+use crate::accounts_screen::{self, QuotaOptions, ScreenEvent, ScreenModel, UsageModel};
 use crate::accounts_view::{AccountAction, AccountsView, ToolState};
 use crate::jobs::{JobHandle, JobPoll, Jobs};
+use crate::settings_window::rows::Rows;
 use crate::wiring::ShellEnvSource;
 
 /// How long reading the owner's login-shell `PATH` may take.
@@ -78,7 +79,7 @@ enum Installed {
     /// Shims and wrapper are in place: accounts are managed.
     Yes,
     /// Accounts do not exist on this platform yet (Windows before W3). Expected, so quiet: no
-    /// status-line banner; the Accounts screen shows this text instead of the tools.
+    /// status-line banner; the Accounts page shows this text instead of the tools.
     Deferred(&'static str),
 }
 
@@ -131,7 +132,7 @@ pub struct AccountsPanel {
     status_again: bool,
     /// Accounts to log in (in a new terminal tab), taken by the view.
     logins: Vec<(Tool, AccountId)>,
-    /// Tools set up on this machine (the Accounts screen lists only these).
+    /// Tools set up on this machine (the Accounts page lists only these).
     installed: Vec<Tool>,
     /// Tools whose binary is on the owner's login `PATH`, with the file found.
     on_path: Vec<(Tool, PathBuf)>,
@@ -140,9 +141,7 @@ pub struct AccountsPanel {
     usage: Option<Arc<UsageService>>,
     /// What the service was last told to poll.
     targets: Vec<UsageTarget>,
-    /// The full-window Accounts screen is open.
-    screen_open: bool,
-    /// Why the last login could not start, shown on the screen.
+    /// Why the last login could not start, shown on the Accounts page.
     problem: Option<String>,
 }
 
@@ -233,7 +232,6 @@ impl AccountsPanel {
             path_job: None,
             usage: None,
             targets: Vec::new(),
-            screen_open: false,
             problem: None,
         }
     }
@@ -360,7 +358,7 @@ impl AccountsPanel {
         self.deferred.is_some()
     }
 
-    /// What the Accounts screen shows instead of the tools: the setup problem, or why accounts
+    /// What the Accounts page shows instead of the tools: the setup problem, or why accounts
     /// are not here yet.
     pub fn screen_notice(&self) -> Option<&str> {
         self.banner.as_deref().or(self.deferred)
@@ -911,53 +909,26 @@ impl AccountsPanel {
         self.usage.as_ref().unwrap()
     }
 
-    pub fn screen_open(&self) -> bool {
-        self.screen_open
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "phase 3 task 7 moves the screen into the Settings Accounts page"
-        )
-    )]
-    pub fn open_screen(&mut self) {
-        self.screen_open = true;
-        self.problem = None;
-    }
-
-    /// A login tab could not be started: the screen stays open and says why.
+    /// A login tab could not be started: the Accounts page says why (and ⚙ shows its dot).
     pub fn login_failed(&mut self, why: String) {
         self.problem = Some(why);
     }
 
-    /// A login tab was started: the screen has done its job, show the terminal.
+    /// A login tab was started: an earlier failure is over. (The view brings the main
+    /// window, where the tab is, to the front; Settings stays open.)
     pub fn login_started(&mut self) {
-        self.close_screen();
+        self.problem = None;
     }
 
-    pub fn close_screen(&mut self) {
-        self.screen_open = false;
+    /// Close the open add / remove / log-out band (the Accounts page it belongs to is gone).
+    pub fn cancel_dialog(&mut self) {
         self.view.cancel();
     }
 
-    /// Draw the Accounts screen over `rect` (the whole window) and run what was asked. Esc
-    /// closes an open add / remove band first, then the screen.
-    #[allow(
-        dead_code,
-        reason = "phase 3 task 7 moves the screen into the Settings Accounts page"
-    )]
-    pub fn screen_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if esc {
-            if self.view.has_dialog() {
-                self.view.cancel();
-            } else {
-                self.close_screen();
-                return;
-            }
-        }
+    /// Draw the Settings Accounts page with `rows`, run what was asked, then the open band
+    /// docked at the bottom of the page's visible content. Esc closes an open band (and is
+    /// consumed, so Settings stays open).
+    pub fn page_ui(&mut self, ui: &mut egui::Ui, rows: &mut Rows, options: &mut QuotaOptions) {
         let states: Vec<ToolState> = self.states().into_iter().filter(|s| s.installed).collect();
         let usage = self.usage.as_ref().map(|u| {
             let settings = u.settings();
@@ -974,20 +945,25 @@ impl AccountsPanel {
             busy: busy.as_deref(),
             banner: self.screen_notice(),
             problem: self.problem.as_deref(),
-            now: std::time::SystemTime::now(),
+            now: SystemTime::now(),
+            options: *options,
         };
-        let events = accounts_screen::show(ui, rect, &model);
+        let events = accounts_screen::page(ui, rows, &model);
         for event in events {
-            self.screen_event(event);
+            match event {
+                ScreenEvent::ShowQuota(on) => options.show_in_status_bar = on,
+                ScreenEvent::WarningLevel(pct) => options.warning_level = pct,
+                event => self.screen_event(event),
+            }
         }
-        // The bands dock at the bottom of the window and dim what is behind them.
+        // The visible part of the page (the scroll area's viewport), not its whole content.
+        let area = ui.clip_rect();
         let ctx = ui.ctx().clone();
-        self.dialog_ui(&ctx, rect);
+        self.dialog_ui(&ctx, area);
     }
 
     fn screen_event(&mut self, event: ScreenEvent) {
         match event {
-            ScreenEvent::Back => self.close_screen(),
             // Signing out under running agents asks first.
             ScreenEvent::Action(AccountAction::LogOut(tool, id)) => {
                 let account = self
@@ -1020,6 +996,9 @@ impl AccountsPanel {
                     }
                 }
             }
+            ScreenEvent::DismissProblem => self.problem = None,
+            // The page's own settings: `page_ui` applies them.
+            ScreenEvent::ShowQuota(_) | ScreenEvent::WarningLevel(_) => {}
         }
     }
 

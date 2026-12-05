@@ -48,8 +48,9 @@ pub struct Rows {
     pub recorded: Vec<&'static str>,
     /// Rows shown this pass.
     pub hits: usize,
-    /// A section title waiting for its card (drawn only when the card shows).
-    section: Option<String>,
+    /// A section title, and its faint sub text, waiting for its card (drawn only when the
+    /// card shows).
+    section: Option<(String, Option<String>)>,
     /// Rows shown so far in the card being drawn (the first one has no rule above it).
     card_rows: usize,
     /// Cards drawn so far on this page.
@@ -87,7 +88,12 @@ impl Rows {
 
 /// A section title (mockup `.sec`) over the next card; it shows only when that card does.
 pub fn section(_ui: &mut Ui, rows: &mut Rows, title: &str) {
-    rows.section = Some(title.to_owned());
+    rows.section = Some((title.to_owned(), None));
+}
+
+/// A section title with a faint note after it (mockup `.sec span`).
+pub fn section_sub(_ui: &mut Ui, rows: &mut Rows, title: &str, sub: &str) {
+    rows.section = Some((title.to_owned(), Some(sub.to_owned())));
 }
 
 /// A card (mockup `.card`) around the rows `body` draws, with rules between them. Draws
@@ -131,15 +137,54 @@ pub fn card(ui: &mut Ui, rows: &mut Rows, body: impl FnOnce(&mut Ui, &mut Rows))
             StrokeKind::Inside,
         ),
     );
-    if let Some(title) = title {
+    if let Some((title, sub)) = title {
         let galley = ui
             .painter()
             .layout_no_wrap(title, fonts::strong(LABEL_SIZE), t().fg);
         let pos = pos2(top.x + 4.0, top.y + SECTION_TOP);
-        ui.painter()
-            .set(title_slot, Shape::galley(pos, galley, t().fg));
+        let mut shapes = Vec::with_capacity(2);
+        if let Some(sub) = sub {
+            let sub = ui.painter().layout_no_wrap(sub, mono(SUB_SIZE), t().faint);
+            let at = pos2(
+                pos.x + galley.size().x + 8.0,
+                pos.y + galley.size().y - sub.size().y,
+            );
+            shapes.push(Shape::galley(at, sub, t().faint));
+        }
+        shapes.push(Shape::galley(pos, galley, t().fg));
+        ui.painter().set(title_slot, Shape::Vec(shapes));
     }
     ui.advance_cursor_after_rect(Rect::from_min_max(top, card.max));
+}
+
+/// A free-form row (the Accounts page's account blocks): `body` draws in the card's width,
+/// inside the row padding, with the rule above it that every row but the first has. Hidden
+/// (nothing drawn, `None`) when `label` does not match the search.
+pub fn block<R>(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    label: &'static str,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    if !rows.shows(label) {
+        return None;
+    }
+    let top = ui.cursor().min.y;
+    if rows.card_rows > 0 {
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            top + 0.5,
+            Stroke::new(1.0, t().rule2),
+        );
+    }
+    rows.card_rows += 1;
+    let inner = egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(PAD_X as i8, PAD_Y as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui)
+        });
+    Some(inner.inner)
 }
 
 /// Where a shown row's parts go.
@@ -380,6 +425,8 @@ pub fn dropdown_row<T: Copy + PartialEq>(
                 });
         },
     );
+    // `scope_builder` moved the cursor to the control's bottom: back to the row's.
+    ui.advance_cursor_after_rect(r.row);
     changed
 }
 
@@ -727,6 +774,32 @@ mod tests {
         });
         assert_eq!(value, Ab::Beta);
         assert!(changed);
+    }
+
+    /// A dropdown row with a sub line takes its whole height: the next row starts below it.
+    #[test]
+    fn dropdown_row_leaves_the_cursor_under_the_row() {
+        let ctx = Context::default();
+        let mut v = 80u8;
+        pass(&ctx, vec![], &mut |ui| {
+            let mut rows = Rows::new("");
+            card(ui, &mut rows, |ui, rows| {
+                let top = ui.cursor().min.y;
+                dropdown_row(
+                    ui,
+                    rows,
+                    "Quota warning level",
+                    Some("Yellow dot on ⚙"),
+                    &mut v,
+                    &[(70, "70%"), (80, "80%")],
+                );
+                assert!(
+                    ui.cursor().min.y - top >= ROW_MIN_H,
+                    "{}",
+                    ui.cursor().min.y - top
+                );
+            });
+        });
     }
 
     #[test]

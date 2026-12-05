@@ -853,7 +853,7 @@ impl WorkspaceView {
         self.poll_closing();
         self.poll_typing(&ctx);
         self.poll_jobs();
-        self.poll_accounts();
+        self.poll_accounts(&ctx);
         let focus_gained = ui.input(|i| {
             i.events
                 .iter()
@@ -889,7 +889,7 @@ impl WorkspaceView {
             self.agent_accounts.unknown_counts(),
         );
         self.update_pane_statuses(ui.ctx());
-        if self.dialog.is_none() && !self.accounts.has_dialog() {
+        if self.dialog.is_none() && !self.accounts_band_here() {
             // While the launcher is open the shortcuts are still taken (the field and the
             // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui, self.platform) {
@@ -954,12 +954,25 @@ impl WorkspaceView {
             chrome::sidebar_marks(ui.painter(), &frame);
         }
         self.dialog_ui(&ctx);
-        // An accounts dialog takes its Esc before the popover sees it.
-        self.accounts.dialog_ui(&ctx, self.panes_area);
         self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
         self.settings_window_ui(&ctx);
+        // The accounts bands belong to the Settings Accounts page (it draws them); leaving
+        // the page or closing Settings cancels an open one.
+        let accounts_page =
+            self.settings_window.is_open() && self.settings_window.page() == Page::Accounts;
+        if self.accounts.has_dialog() && !accounts_page {
+            self.accounts.cancel_dialog();
+        }
+    }
+
+    /// An accounts band (add, remove, log out) is open over this window, so it takes the
+    /// keyboard. The bands live on the Settings Accounts page: in Settings' own native window
+    /// they leave the main window's keys alone; the in-window sheet covers this window.
+    fn accounts_band_here(&self) -> bool {
+        self.accounts.has_dialog()
+            && self.settings_window.host() == crate::settings_window::host::Host::Sheet
     }
 
     /// The Settings window, last so it draws over everything. A changed setting is saved
@@ -1035,18 +1048,19 @@ impl WorkspaceView {
         }
     }
 
-    fn poll_accounts(&mut self) {
+    fn poll_accounts(&mut self, ctx: &egui::Context) {
         self.accounts.poll();
         if let Some(m) = self.accounts.take_messages().pop() {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            // An accepted login closes the Accounts screen so its prompts are visible; a
-            // refusal leaves the screen up with the reason.
+            // An accepted login brings the main window (its new tab) in front of Settings,
+            // which stays open; a refusal leaves the reason on the Accounts page.
             match self.login_tab(tool, id) {
                 Ok(()) => {
                     self.accounts.login_started();
                     self.changes = None; // the login tab's prompts must be visible
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 }
                 Err(why) => {
                     self.message = Some(why.clone());
@@ -2062,7 +2076,7 @@ impl WorkspaceView {
         if self.launcher.is_none() {
             return;
         }
-        if self.dialog.is_some() || self.accounts.has_dialog() || self.epoch_pending {
+        if self.dialog.is_some() || self.accounts_band_here() || self.epoch_pending {
             self.launcher = None;
             return;
         }
@@ -2249,7 +2263,7 @@ impl WorkspaceView {
             self.changes_retarget = None;
         }
         let keys = self.dialog.is_none()
-            && !self.accounts.has_dialog()
+            && !self.accounts_band_here()
             && self.launcher.is_none()
             && !self.popover.is_open();
         let windows = self.platform == Platform::Windows;
@@ -2346,7 +2360,7 @@ impl WorkspaceView {
 
     /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
     /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
-    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// behind CHANGES, and the window is focused (unknown counts as
     /// focused, as for notifications).
     fn update_pane_statuses(&mut self, ctx: &egui::Context) {
         let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
@@ -2472,7 +2486,8 @@ impl WorkspaceView {
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&quota) || self.accounts.needs_attention(),
+            gear_badge: crate::quota::needs_attention(&quota, self.prefs.quota_warning_level)
+                || self.accounts.needs_attention(),
             quota,
         }
     }
@@ -2976,6 +2991,7 @@ impl WorkspaceView {
             let term_rect = body;
             let backend = Arc::clone(&self.scoped);
             let platform = self.platform;
+            let band_here = self.accounts_band_here();
             let view = self.views.entry(session).or_insert_with(|| {
                 let mut v = TerminalView::new(backend, session);
                 v.set_platform(platform);
@@ -2983,7 +2999,7 @@ impl WorkspaceView {
             });
             // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
             let keyboard = self.dialog.is_none()
-                && !self.accounts.has_dialog()
+                && !band_here
                 && self.launcher.is_none()
                 && !self.popover.is_open();
             let level = if focused { 1.0 } else { prefs.dim_level(t()) };
@@ -3343,6 +3359,7 @@ impl WorkspaceView {
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
         m.quota = model.quota.clone();
+        m.show_quota = self.prefs.show_quota_in_status_bar;
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -6434,7 +6451,7 @@ mod tests {
         include!("settings_view_tests.rs");
     }
 
-    /// The Accounts screen, the quota switches and the per-session account.
+    /// The Settings Accounts page, the quota switches and the per-session account.
     mod accounts_screen_tests {
         include!("accounts_screen_tests.rs");
     }
