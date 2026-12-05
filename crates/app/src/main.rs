@@ -4,6 +4,7 @@
 mod accounts_panel;
 mod accounts_screen;
 mod accounts_view;
+mod app_icon;
 mod band;
 mod bundle_paths;
 mod chrome;
@@ -229,10 +230,11 @@ fn log_run_result(root: &std::path::Path, result: eframe::Result) -> eframe::Res
     result
 }
 
-/// The 256 px app icon (the bundle uses `22nd.icns`; this one is for `cargo run`).
-fn app_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/22nd-256.png"))
-        .unwrap_or_default()
+/// The window icon at start (the bundle's Finder icon is `22nd.icns`). Auto assumes dark here;
+/// the first frame corrects it when the scheme is light.
+fn startup_icon(settings: &settings::SharedSettings) -> egui::IconData {
+    let icon = settings.lock().unwrap_or_else(|e| e.into_inner()).app_icon;
+    app_icon::icon_data(app_icon::effective(icon, true))
 }
 
 #[cfg_attr(
@@ -285,7 +287,7 @@ fn main() -> eframe::Result {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_icon(app_icon()),
+            .with_icon(startup_icon(&settings)),
         ..Default::default()
     };
     #[cfg(target_os = "macos")]

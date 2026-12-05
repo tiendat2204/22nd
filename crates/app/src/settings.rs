@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::app_icon::AppIcon;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use twenty2nd_ui::theme::Theme;
@@ -162,6 +163,8 @@ pub struct Settings {
     pub light_theme: String,
     /// Off: the chosen themes' terminal colours and accent on 22nd Dark's or Light's chrome.
     pub tint_with_theme: bool,
+    /// The app icon (Dock / taskbar); Auto follows the colour scheme.
+    pub app_icon: AppIcon,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -191,6 +194,7 @@ impl Default for Settings {
             dark_theme: "22nd-dark".to_owned(),
             light_theme: "22nd-light".to_owned(),
             tint_with_theme: true,
+            app_icon: AppIcon::Auto,
             extra: Map::new(),
         }
     }
@@ -295,6 +299,7 @@ impl Settings {
             dark_theme: take_as(&mut m, "dark_theme").unwrap_or(d.dark_theme),
             light_theme: take_as(&mut m, "light_theme").unwrap_or(d.light_theme),
             tint_with_theme: take_as(&mut m, "tint_with_theme").unwrap_or(d.tint_with_theme),
+            app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -353,6 +358,7 @@ impl Settings {
             show_quota_in_status_bar: self.show_quota_in_status_bar,
             quota_warning_level: self.quota_warning_level,
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
+            app_icon: self.app_icon,
         }
     }
 }
@@ -382,6 +388,7 @@ pub struct Prefs {
     // Phase 4.
     /// The chosen dark and light themes (unknown ids already fallen back, tint applied).
     pub themes: ThemePair,
+    pub app_icon: AppIcon,
 }
 
 impl Prefs {
