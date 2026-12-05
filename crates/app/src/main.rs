@@ -41,6 +41,7 @@ mod terminal_view;
 #[cfg(test)]
 mod test_env;
 mod theme;
+mod update_check;
 mod wiring;
 mod workspace_view;
 
