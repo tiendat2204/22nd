@@ -364,6 +364,27 @@ fn active_usage_follows_the_pickers_selection() {
 
 #[cfg(unix)]
 #[test]
+fn footer_names_the_active_login_per_provider() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    let claude = |v: &WorkspaceView| {
+        v.accounts
+            .footer_accounts()
+            .into_iter()
+            .find(|(t, _)| *t == Tool::Claude)
+            .map(|(_, name)| name)
+    };
+    // `add` selected the new account: its label is shown.
+    let added = claude(&h.view).expect("claude in the footer");
+    assert_eq!(added, "Work");
+    h.view.accounts.act(AccountAction::Select(
+        Tool::Claude,
+        twenty2nd_accounts::Selection::System,
+    ));
+    h.until(|v| claude(v).as_deref() == Some("system"));
+}
+
+#[cfg(unix)]
+#[test]
 fn the_claude_section_carries_the_mcp_note() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let out = h.frame(vec![]);

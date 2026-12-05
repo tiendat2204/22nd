@@ -1,43 +1,83 @@
-//! Repo → worktree sidebar ("spec sheet" direction with direction-A badges): pure status
-//! helpers, layout math and drawing.
+//! Repo → worktree sidebar (mockup v5): pure status helpers, layout math and drawing. Repos
+//! carry a colour square, worktrees a branch glyph, Δ and a status mark; a counts block and a
+//! footer (⚙, ?, the active account per provider) sit at the bottom.
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Painter, Rangef, Rect, Sense};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Painter, Rangef, Rect, Sense,
+};
+use twenty2nd_accounts::Tool;
 use twenty2nd_proto::{AgentState, AgentStatus};
-use twenty2nd_ui::badge::{badge, BadgeKind};
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
+use twenty2nd_ui::logos::Logo;
+use twenty2nd_ui::paint::hline;
+use twenty2nd_ui::status_mark::{status_mark, MarkKind};
+use twenty2nd_ui::theme::Theme;
 use twenty2nd_ui::tokens::{
-    COLOR_G5, FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_TITLE_TRACKING, LAYOUT_SIDE_COLS_HEIGHT,
-    LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_FOOT_ROW_HEIGHT, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
-    LAYOUT_SIDE_REPO_HEIGHT, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_SIDE_ROW_INDENT,
-    LAYOUT_SIDE_SELECT_BAR,
+    FONT_CAP_TRACKING, FONT_SIDE_LINE, FONT_SIDE_TITLE_TRACKING, LAYOUT_SIDE_COLS_HEIGHT,
+    LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
 };
 
 use crate::controls::{self, Action};
-use crate::draw::{self, mono};
+use crate::draw;
 use crate::theme::t;
 
 /// Horizontal padding inside the sidebar.
 pub const PAD: f32 = LAYOUT_SIDE_PAD;
-const INDENT: f32 = LAYOUT_SIDE_ROW_INDENT;
+/// The narrowest the sidebar is laid out for: the footer still fits ⚙, ? and two (cut) names.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the phase-2 sidebar resize clamps to it")
+)]
+pub const MIN_W: f32 = 200.0;
 const HEAD_H: f32 = LAYOUT_SIDE_HEAD_HEIGHT;
 const COLS_H: f32 = LAYOUT_SIDE_COLS_HEIGHT;
-const REPO_H: f32 = LAYOUT_SIDE_REPO_HEIGHT;
-const ROW_H: f32 = LAYOUT_SIDE_ROW_HEIGHT;
+/// Repo row (mockup `.repo`: 9 + 22 px square + 6).
+const REPO_H: f32 = 36.0;
+/// Worktree row: a 13 px line plus the `.wt` padding.
+const ROW_H: f32 = 30.0;
+// Rows grow with the text tokens: a worktree row holds a line with room to spare, a repo row
+// its colour square.
+const _: () = assert!(ROW_H >= FONT_SIDE_LINE + 8.0);
+const _: () = assert!(REPO_H >= SQUARE + 8.0);
 /// The add-repo row (context-a `.addrow`).
 const ADD_H: f32 = 30.0;
-const FOOT_ROW_H: f32 = LAYOUT_SIDE_FOOT_ROW_HEIGHT;
-/// Height of the totals table at the bottom.
-pub const FOOT_H: f32 = FOOT_ROW_H * 4.0;
-/// Δ column (right-aligned badge).
+/// Worktree rows are inset from the sidebar edges (`.wt` margin) for their rounded fill.
+const ROW_INSET_X: f32 = 8.0;
+const ROW_INSET_Y: f32 = 1.0;
+/// Inside the row fill: left padding before the branch glyph, right padding after the mark.
+const ROW_PAD_L: f32 = 14.0;
+const ROW_PAD_R: f32 = 8.0;
+/// Corner radius of row fills, repo squares and footer buttons.
+const RADIUS: f32 = 6.0;
+/// Repo colour square (`.fi`).
+const SQUARE: f32 = 22.0;
+/// Glyph size inside squares and before branch names.
+const GLYPH: f32 = 13.0;
+/// Status mark cell at the right of a worktree row (also the hover trash plate).
+const MARK_W: f32 = 22.0;
+/// Δ cell, right-aligned before the mark.
 const DELTA_W: f32 = LAYOUT_SIDE_DELTA_WIDTH;
-/// AGENT column: context-a widens the spec sheet's 58 to fit the 18 px `IDLE` plate.
-pub const AGENT_W: f32 = 72.0;
+/// Gap between cells.
+const GAP: f32 = 8.0;
 /// Gap between the branch text and the Δ column.
 const NAME_GAP: f32 = 6.0;
+/// One line of the counts block.
+const COUNT_ROW_H: f32 = 24.0;
+/// Counts block: three lines and 4 px padding above and below.
+pub const COUNTS_H: f32 = COUNT_ROW_H * 3.0 + 8.0;
+/// Footer: 28 px buttons with 6 px padding.
+pub const FOOT_H: f32 = 40.0;
+/// Footer button (`.ib`).
+const FOOT_BTN: egui::Vec2 = vec2(30.0, 28.0);
+/// Footer padding left and right (`.foot` padding 8, `.acct` padding-right 4 more).
+const FOOT_PAD: f32 = 8.0;
+/// Logo + name of one footer account, and the gap between accounts.
+const ACCT_LOGO: f32 = 13.0;
+const ACCT_LOGO_GAP: f32 = 5.0;
+const ACCT_GAP: f32 = 10.0;
 
 /// Worktree-level agent state from its sessions: Waiting beats Running beats NoAgent;
 /// attention when any session wants it.
@@ -65,6 +105,8 @@ pub struct WorktreeRow {
     pub dirty: Option<u32>,
     pub state: AgentState,
     pub attention: bool,
+    /// The most urgent status mark of the worktree's sessions; `None` without an agent.
+    pub mark: Option<MarkKind>,
     pub selected: bool,
     /// Unread notifications for this worktree: a dot beside the label.
     pub unread: bool,
@@ -86,6 +128,14 @@ pub struct RepoRow {
     pub lang: Option<&'static str>,
 }
 
+/// Sessions per status mark, across every session (the counts block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatusCounts {
+    pub running: usize,
+    pub waiting: usize,
+    pub done: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SidebarModel {
     pub repos: Vec<RepoRow>,
@@ -95,6 +145,11 @@ pub struct SidebarModel {
     pub root_label: Option<String>,
     /// Scroll the selected row into view (selection moved by keyboard).
     pub reveal_selected: bool,
+    pub counts: StatusCounts,
+    /// The active account label per installed provider (`system` for the system login).
+    pub footer_accounts: Vec<(Tool, String)>,
+    /// The ⚙ button shows its attention dot.
+    pub gear_badge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -147,6 +202,10 @@ pub enum SidebarAction {
     AddRepo,
     /// Re-read the repos now (head refresh button).
     Refresh,
+    /// The footer ⚙ button: accounts and quota.
+    OpenSettingsPopover,
+    /// The footer ? button.
+    Help,
 }
 
 /// Two-digit, zero-padded count (`03`, `12`, `128`).
@@ -159,15 +218,27 @@ pub fn counts_line(repos: usize, trees: usize) -> String {
     format!("{} REPOS · {} TREES", two_digits(repos), two_digits(trees))
 }
 
-/// The four totals rows: label, two-digit value, value colour.
-pub fn totals_rows(totals: &Totals) -> [(&'static str, String, Color32); 4] {
-    let theme = t();
-    [
-        ("AGENTS RUNNING", two_digits(totals.running), theme.running),
-        ("WAITING ON YOU", two_digits(totals.waiting), theme.waiting),
-        ("IDLE", two_digits(totals.idle), theme.dim),
-        ("DIRTY FILES", two_digits(totals.dirty as usize), theme.dim),
-    ]
+/// 64-bit FNV-1a.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The repo's colour: one of the theme's repo hues, picked by a hash of its path, so it stays
+/// the same across runs.
+pub fn repo_hue(path: &Path) -> Color32 {
+    let hues = &t().repo_hues;
+    hues[(fnv1a(path.as_os_str().as_encoded_bytes()) % hues.len() as u64) as usize]
+}
+
+/// Colour of a worktree's Δ text: `waiting` when it has uncommitted files, `faint` otherwise.
+pub fn delta_color(dirty: Option<u32>, theme: &Theme) -> Color32 {
+    if dirty.is_some_and(|d| d > 0) {
+        theme.waiting
+    } else {
+        theme.faint
+    }
 }
 
 /// Main language of the repo at `root` from marker files, first match in this order:
@@ -205,29 +276,29 @@ pub fn repo_language(root: &Path) -> Option<&'static str> {
 pub struct SideRegions {
     pub head: Rect,
     pub cols: Rect,
-    /// Scrolling list; the hatch spacer fills what the rows leave.
+    /// Scrolling list; it runs down to the counts.
     pub list: Rect,
-    /// Accounts section (its height is what it took last frame).
-    pub accounts: Rect,
-    /// Totals table, four rows at the bottom.
-    pub totals: Rect,
+    /// Running / Waiting / Done counts.
+    pub counts: Rect,
+    /// ⚙, ? and the active accounts.
+    pub foot: Rect,
 }
 
-/// Split the sidebar `area` (rule column excluded by the caller) into its regions. When the
-/// accounts and totals do not fit, the list gets zero height (never a negative rect).
-pub fn side_regions(area: Rect, accounts_h: f32) -> SideRegions {
+/// Split the sidebar `area` into its regions. When the counts and footer do not fit, the
+/// list gets zero height (never a negative rect).
+pub fn side_regions(area: Rect) -> SideRegions {
     let x = area.x_range();
     let band = |top: f32, bottom: f32| Rect::from_x_y_ranges(x, Rangef::new(top, bottom.max(top)));
     let head_bottom = (area.min.y + HEAD_H).min(area.max.y);
     let cols_bottom = (head_bottom + COLS_H).min(area.max.y);
-    let totals_top = (area.max.y - FOOT_H).max(cols_bottom);
-    let accounts_top = (totals_top - accounts_h.max(0.0)).max(cols_bottom);
+    let foot_top = (area.max.y - FOOT_H).max(cols_bottom);
+    let counts_top = (foot_top - COUNTS_H).max(cols_bottom);
     SideRegions {
         head: band(area.min.y, head_bottom),
         cols: band(head_bottom, cols_bottom),
-        list: band(cols_bottom, accounts_top),
-        accounts: band(accounts_top, totals_top),
-        totals: band(totals_top, area.max.y),
+        list: band(cols_bottom, counts_top),
+        counts: band(counts_top, foot_top),
+        foot: band(foot_top, area.max.y),
     }
 }
 
@@ -243,8 +314,8 @@ pub enum ListRow {
     AddRepo,
 }
 
-/// The list rows from `top`, each with its y range: per repo a 28 pt row then (unless
-/// collapsed) its error and 24 pt worktree rows, the `other` group, then the add-repo row.
+/// The list rows from `top`, each with its y range: per repo a repo row then (unless
+/// collapsed) its error and worktree rows, the `other` group, then the add-repo row.
 pub fn list_layout(top: f32, model: &SidebarModel) -> Vec<(ListRow, Rangef)> {
     let mut out = Vec::new();
     let mut y = top;
@@ -273,67 +344,127 @@ pub fn list_layout(top: f32, model: &SidebarModel) -> Vec<(ListRow, Rangef)> {
     out
 }
 
-/// Right edge of a worktree row's branch text (the Δ and AGENT columns come after it).
+/// A worktree row's rounded fill (selected or hovered).
+fn row_fill(row: Rect) -> Rect {
+    row.shrink2(vec2(ROW_INSET_X, ROW_INSET_Y))
+}
+
+/// A worktree row's Δ cell and status-mark cell, right to left.
+pub fn worktree_cells(row: Rect) -> (Rect, Rect) {
+    let fill = row_fill(row);
+    let mark_right = fill.max.x - ROW_PAD_R;
+    let mark = Rect::from_x_y_ranges(Rangef::new(mark_right - MARK_W, mark_right), row.y_range());
+    let delta_right = mark.min.x - GAP;
+    let delta = Rect::from_x_y_ranges(
+        Rangef::new(delta_right - DELTA_W, delta_right),
+        row.y_range(),
+    );
+    (delta, mark)
+}
+
+/// Right edge of a worktree row's branch text (the Δ and mark cells come after it).
 pub fn branch_max_x(row: Rect) -> f32 {
-    row.max.x - PAD - AGENT_W - DELTA_W - NAME_GAP
+    worktree_cells(row).0.min.x - NAME_GAP
+}
+
+/// The footer's ⚙ and ? buttons.
+pub fn footer_buttons(foot: Rect) -> (Rect, Rect) {
+    let y = foot.center().y - FOOT_BTN.y / 2.0;
+    let gear = Rect::from_min_size(pos2(foot.min.x + FOOT_PAD, y), FOOT_BTN);
+    let help = Rect::from_min_size(pos2(gear.max.x + 2.0, y), FOOT_BTN);
+    (gear, help)
+}
+
+/// Widths for entries of `natural` widths sharing `room`: all of them when they fit,
+/// otherwise the narrow ones keep theirs and the rest split what is left evenly.
+pub fn fit_widths(natural: &[f32], room: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= room {
+        return natural.to_vec();
+    }
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
+    let mut out = vec![0.0; natural.len()];
+    let mut left = room.max(0.0);
+    for (k, &i) in order.iter().enumerate() {
+        let share = left / (natural.len() - k) as f32;
+        out[i] = natural[i].min(share);
+        left -= out[i];
+    }
+    out
 }
 
 /// Caption text in `cap` size with the caption tracking.
+fn caption_job(text: &str, color: Color32) -> egui::text::LayoutJob {
+    tracked(&cap_text(text), fonts::cap(), color, FONT_CAP_TRACKING)
+}
+
+fn caption_width(painter: &Painter, text: &str) -> f32 {
+    painter.layout_job(caption_job(text, t().dim)).size().x
+}
+
+/// `text` cut from the left (`…tail`) until its caption width fits `max_w`.
+fn fit_caption_left(painter: &Painter, text: &str, max_w: f32) -> String {
+    if caption_width(painter, text) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for start in 1..chars.len() {
+        let s: String = std::iter::once('…')
+            .chain(chars[start..].iter().copied())
+            .collect();
+        if caption_width(painter, &s) <= max_w {
+            return s;
+        }
+    }
+    String::new()
+}
+
+/// Caption text (caps, tracked) at `pos`.
 fn caption(painter: &Painter, pos: egui::Pos2, align: Align2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_job(tracked(
-        &cap_text(text),
-        mono(FONT_CAP_SIZE),
-        color,
-        FONT_CAP_TRACKING,
-    ));
+    let galley = painter.layout_job(caption_job(text, color));
     let rect = align.anchor_size(pos, galley.size());
     painter.galley(rect.min, galley, color);
     rect
 }
 
-/// Draw the sidebar into `rect` and report clicks. `accounts_h` points above the totals are
-/// left to the caller (the accounts section).
-pub fn show(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    model: &SidebarModel,
-    accounts_h: f32,
-) -> Vec<SidebarAction> {
+/// A glyph centred in `rect`.
+fn glyph(painter: &Painter, rect: Rect, icon: Icon, size: f32, color: Color32) {
+    let g = painter.layout_no_wrap(icon.to_string(), fonts::icon(size), color);
+    painter.galley(rect.center() - g.size() / 2.0, g, color);
+}
+
+fn radius() -> CornerRadius {
+    CornerRadius::same(RADIUS as u8)
+}
+
+/// Draw the sidebar into `rect` and report clicks.
+pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
-    vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
-    let inner = Rect::from_min_max(rect.min, pos2(rect.max.x - 1.0, rect.max.y));
-    let regions = side_regions(inner, accounts_h);
+    let regions = side_regions(rect);
     let totals = model.totals();
 
     head(ui, &painter, regions.head, model, &totals, &mut actions);
 
     // Column captions.
     let cols = regions.cols;
-    let agent_right = cols.max.x - PAD;
     caption(
         &painter,
         pos2(cols.min.x + PAD, cols.center().y),
         Align2::LEFT_CENTER,
         "Branch",
-        t().faint,
+        t().dim,
     );
+    let (delta_cell, _) = worktree_cells(cols);
     caption(
         &painter,
-        pos2(agent_right - AGENT_W, cols.center().y),
+        pos2(delta_cell.max.x, cols.center().y),
         Align2::RIGHT_CENTER,
         "Δ",
-        t().faint,
+        t().dim,
     );
-    caption(
-        &painter,
-        pos2(agent_right, cols.center().y),
-        Align2::RIGHT_CENTER,
-        "Agent",
-        t().faint,
-    );
-    hline(&painter, cols.max.y - 0.5, cols.x_range(), t().rule);
+    hline(&painter, cols.max.y - 0.5, cols.x_range(), t().rule2);
 
     let list_rect = regions.list;
     let rows = list_layout(0.0, model);
@@ -354,53 +485,153 @@ pub fn show(
                 let painter = ui.painter().clone();
                 list_rows(ui, &painter, content, &rows, model, &mut actions);
             });
-        // Hatched spacer between the list and the accounts.
-        if list_rect.min.y + content_h < list_rect.max.y {
-            hatch_clipped(
-                &painter,
-                Rect::from_min_max(
-                    pos2(inner.min.x, list_rect.min.y + content_h),
-                    list_rect.max,
-                ),
-            );
-        }
     }
 
-    // Rule on top of the accounts + totals block.
-    hline(
-        &painter,
-        regions.accounts.min.y + 0.5,
-        inner.x_range(),
-        t().rule,
-    );
-    // Totals table.
-    let foot = regions.totals;
-    painter.rect_filled(foot, 0.0, t().bg);
-    hline(&painter, foot.min.y + 0.5, foot.x_range(), t().rule);
-    for (i, (label, value, color)) in totals_rows(&totals).into_iter().enumerate() {
+    counts_block(ui, &painter, regions.counts, model.counts);
+    footer(ui, &painter, regions.foot, model, &mut actions);
+    actions
+}
+
+/// Running / Waiting / Done, each with its mark and count.
+fn counts_block(ui: &egui::Ui, painter: &Painter, rect: Rect, counts: StatusCounts) {
+    hline(painter, rect.min.y + 0.5, rect.x_range(), t().rule);
+    let time = ui.input(|i| i.time);
+    let rows = [
+        (MarkKind::Running, "Running", counts.running, t().running),
+        (MarkKind::Waiting, "Waiting", counts.waiting, t().waiting),
+        (MarkKind::Done, "Done", counts.done, t().fg),
+    ];
+    for (i, (kind, label, n, color)) in rows.into_iter().enumerate() {
         let r = Rect::from_min_size(
-            pos2(foot.min.x, foot.min.y + i as f32 * FOOT_ROW_H),
-            vec2(foot.width(), FOOT_ROW_H),
+            pos2(rect.min.x, rect.min.y + 4.0 + i as f32 * COUNT_ROW_H),
+            vec2(rect.width(), COUNT_ROW_H),
         );
-        caption(
-            &painter,
-            pos2(r.min.x + PAD, r.center().y),
+        if r.max.y > rect.max.y + 0.5 {
+            break;
+        }
+        // Colour only with meaning: a zero count gets the faint idle dot (and no spinner).
+        let kind = if n == 0 { MarkKind::Idle } else { kind };
+        status_mark(
+            painter,
+            pos2(r.min.x + PAD + 6.0, r.center().y),
+            kind,
+            time,
+            t(),
+        );
+        painter.text(
+            pos2(r.min.x + PAD + 20.0, r.center().y),
             Align2::LEFT_CENTER,
             label,
-            t().faint,
+            fonts::side(),
+            t().dim,
         );
         painter.text(
             pos2(r.max.x - PAD, r.center().y),
             Align2::RIGHT_CENTER,
-            value,
-            fonts::side(),
+            n.to_string(),
+            fonts::strong(fonts::side().size),
             color,
         );
-        if i < 3 {
-            hline(&painter, r.max.y - 0.5, r.x_range(), t().rule2);
-        }
     }
-    actions
+}
+
+/// A footer icon button: rounded `surface` fill under the pointer.
+fn foot_button(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    rect: Rect,
+    icon: Icon,
+    name: &str,
+) -> egui::Response {
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique(("22nd-sidebar-foot", name)),
+        Sense::click(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let hovered = resp.hovered();
+    if hovered {
+        painter.rect_filled(rect, radius(), t().surface);
+    }
+    let color = if hovered { t().fg } else { t().dim };
+    glyph(painter, rect, icon, 15.0, color);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// ⚙ (with its badge dot), ? and the active account per provider, right-aligned.
+fn footer(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    foot: Rect,
+    model: &SidebarModel,
+    actions: &mut Vec<SidebarAction>,
+) {
+    hline(painter, foot.min.y + 0.5, foot.x_range(), t().rule);
+    if foot.height() < FOOT_BTN.y {
+        return;
+    }
+    let (gear, help) = footer_buttons(foot);
+    if foot_button(ui, painter, gear, Icon::Settings, "Settings")
+        .on_hover_text("Accounts & quota")
+        .clicked()
+    {
+        actions.push(SidebarAction::OpenSettingsPopover);
+    }
+    if model.gear_badge {
+        painter.circle_filled(pos2(gear.max.x - 7.0, gear.min.y + 7.0), 3.0, t().waiting);
+    }
+    if foot_button(ui, painter, help, Icon::CircleHelp, "Help")
+        .on_hover_text("Commands and shortcuts")
+        .clicked()
+    {
+        actions.push(SidebarAction::Help);
+    }
+
+    let right = foot.max.x - FOOT_PAD - 4.0;
+    let left = help.max.x + FOOT_PAD;
+    let n = model.footer_accounts.len();
+    if n == 0 || right <= left {
+        return;
+    }
+    let font = fonts::cap();
+    let natural: Vec<f32> = model
+        .footer_accounts
+        .iter()
+        .map(|(_, name)| ACCT_LOGO + ACCT_LOGO_GAP + draw::width(painter, name, font.clone()))
+        .collect();
+    let room = right - left - ACCT_GAP * (n - 1) as f32;
+    let widths = fit_widths(&natural, room);
+    let mut x = right - widths.iter().sum::<f32>() - ACCT_GAP * (n - 1) as f32;
+    let cy = foot.center().y;
+    let ctx = ui.ctx().clone();
+    for ((tool, name), w) in model.footer_accounts.iter().zip(widths) {
+        if w >= ACCT_LOGO {
+            let logo = match tool {
+                Tool::Claude => Logo::Claude,
+                Tool::Codex => Logo::OpenAi,
+            };
+            let px = if ctx.pixels_per_point() >= 1.5 {
+                32
+            } else {
+                16
+            };
+            let tex = twenty2nd_ui::logos::texture(&ctx, logo, px, t().dark);
+            let r = Rect::from_min_size(pos2(x, cy - ACCT_LOGO / 2.0), vec2(ACCT_LOGO, ACCT_LOGO));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(tex.id(), r, uv, Color32::WHITE);
+            let text = fit(painter, name, font.clone(), w - ACCT_LOGO - ACCT_LOGO_GAP);
+            if !text.is_empty() {
+                painter.text(
+                    pos2(r.max.x + ACCT_LOGO_GAP, cy),
+                    Align2::LEFT_CENTER,
+                    text,
+                    font.clone(),
+                    t().faint,
+                );
+            }
+        }
+        x += w + ACCT_GAP;
+    }
 }
 
 fn head(
@@ -424,14 +655,14 @@ fn head(
     let meta = match &model.root_label {
         Some(root) => {
             let room = head.width() - 2.0 * PAD - refresh_w;
-            let with_root = format!("{counts} · {}", cap_text(root));
-            if draw::caps_width(painter, &with_root) <= room {
+            let with_root = format!("{counts} · {root}");
+            if caption_width(painter, &with_root) <= room {
                 with_root
             } else {
-                let rest = room - draw::caps_width(painter, &format!("{counts} · "));
+                let rest = room - caption_width(painter, &format!("{counts} · "));
                 format!(
                     "{counts} · {}",
-                    draw::fit_caps_left(painter, root, rest.max(0.0))
+                    fit_caption_left(painter, root, rest.max(0.0))
                 )
             }
         }
@@ -442,7 +673,7 @@ fn head(
         pos2(head.min.x + PAD, meta_y),
         Align2::LEFT_CENTER,
         &meta,
-        t().faint,
+        t().dim,
     );
     let button = Rect::from_center_size(pos2(head.max.x - PAD - 11.0, meta_y), vec2(22.0, 22.0));
     let resp = controls::in_rect(ui, button, true, |ui| {
@@ -451,7 +682,6 @@ fn head(
     if resp.on_hover_text("Refresh repos").clicked() {
         actions.push(SidebarAction::Refresh);
     }
-    hline(painter, head.max.y - 0.5, head.x_range(), t().rule);
 }
 
 /// The list rows inside the scroll area.
@@ -478,14 +708,14 @@ fn list_rows(
             ListRow::Repo(i) => repo_row(ui, painter, r, &model.repos[i], actions),
             ListRow::RepoError(i) => {
                 let err = model.repos[i].error.as_deref().unwrap_or("");
+                let x = r.min.x + ROW_INSET_X + ROW_PAD_L;
                 painter.text(
-                    pos2(r.min.x + INDENT, r.center().y),
+                    pos2(x, r.center().y),
                     Align2::LEFT_CENTER,
-                    draw::ellipsize(err, 34),
-                    mono(11.0),
+                    fit(painter, err, fonts::cap(), r.max.x - PAD - x),
+                    fonts::cap(),
                     t().waiting,
                 );
-                hline(painter, r.max.y - 0.5, r.x_range(), t().rule2);
             }
             ListRow::Worktree(i, j) => {
                 let repo = &model.repos[i];
@@ -494,9 +724,6 @@ fn list_rows(
                     ui.scroll_to_rect(r, None);
                 }
                 worktree_row(ui, painter, r, wt, Some(repo), actions);
-                if j + 1 == repo.worktrees.len() {
-                    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
-                }
             }
             ListRow::OtherHead => {
                 let galley = painter.layout_no_wrap(
@@ -509,14 +736,13 @@ fn list_rows(
                     galley,
                     t().dim,
                 );
-                hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
             }
             ListRow::Other(j) => {
                 let wt = &model.other[j];
-                worktree_row(ui, painter, r, wt, None, actions);
-                if j + 1 == model.other.len() {
-                    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
+                if wt.selected && model.reveal_selected {
+                    ui.scroll_to_rect(r, None);
                 }
+                worktree_row(ui, painter, r, wt, None, actions);
             }
             ListRow::AddRepo => add_repo_row(ui, painter, r, actions),
         }
@@ -532,10 +758,9 @@ fn add_repo_row(ui: &mut egui::Ui, painter: &Painter, r: Rect, actions: &mut Vec
         pos2(r.max.x - PAD, r.center().y),
         Align2::RIGHT_CENTER,
         "⌘O",
-        mono(11.0),
+        fonts::cap(),
         t().faint,
     );
-    hline(painter, r.max.y - 0.5, r.x_range(), t().rule);
     if clicked {
         actions.push(SidebarAction::AddRepo);
     }
@@ -554,21 +779,20 @@ fn repo_row(
         egui::Id::unique(("22nd-sidebar-repo", &repo.root)),
         Sense::click(),
     );
-    hline(painter, row.min.y + 0.5, row.x_range(), t().rule);
-    // Folder icon: open repos show the git folder, collapsed ones a chevron.
-    let icon = match (repo.collapsed, repo.can_branch) {
-        (true, _) => Icon::ChevronRight,
-        (false, true) => Icon::FolderGit2,
-        (false, false) => Icon::Folder,
-    };
-    let icon_g = painter.layout_no_wrap(icon.to_string(), fonts::icon(13.0), t().faint);
-    let icon_x = row.min.x + PAD;
-    painter.galley(
-        pos2(icon_x, row.center().y - icon_g.size().y / 2.0),
-        icon_g,
-        t().faint,
+    // Colour square: a folder while open, a chevron while collapsed.
+    let square = Rect::from_min_size(
+        pos2(row.min.x + PAD, row.center().y - SQUARE / 2.0),
+        vec2(SQUARE, SQUARE),
     );
-    let name_x = icon_x + 13.0 + 7.0;
+    painter.rect_filled(square, radius(), repo_hue(&repo.root));
+    let icon = if repo.collapsed {
+        Icon::ChevronRight
+    } else {
+        Icon::Folder
+    };
+    // White on the hue, as in the mockup (`.fi { color:#fff }`); a glyph, not text.
+    glyph(painter, square, icon, GLYPH, Color32::WHITE);
+    let name_x = square.max.x + 9.0;
     let mut right = row.max.x - PAD;
     let mut plus_clicked = false;
     if repo.can_branch && resp.contains_pointer() {
@@ -587,24 +811,19 @@ fn repo_row(
             pos2(right, row.center().y),
             Align2::RIGHT_CENTER,
             lang,
-            mono(11.0),
+            fonts::cap(),
             t().faint,
         );
         right = r.min.x - 8.0;
     }
-    let name = fit(
-        painter,
-        &repo.name,
-        fonts::strong(fonts::side().size),
-        right - name_x,
-    );
-    let galley = painter.layout_no_wrap(name, fonts::strong(fonts::side().size), t().fg);
+    let font = fonts::strong(fonts::side().size);
+    let name = fit(painter, &repo.name, font.clone(), right - name_x);
+    let galley = painter.layout_no_wrap(name, font, t().fg);
     painter.galley(
         pos2(name_x, row.center().y - galley.size().y / 2.0),
         galley,
         t().fg,
     );
-    hline(painter, row.max.y - 0.5, row.x_range(), t().rule);
     if resp.clicked() && !plus_clicked {
         actions.push(SidebarAction::ToggleCollapse(repo.root.clone()));
     }
@@ -655,76 +874,65 @@ fn worktree_row(
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &wt.label));
     let hovered = resp.contains_pointer();
+    let fill = row_fill(row);
     if wt.selected {
-        painter.rect_filled(row, 0.0, t().selection);
-        painter.rect_filled(
-            Rect::from_min_size(row.min, vec2(LAYOUT_SIDE_SELECT_BAR, row.height())),
-            0.0,
-            t().fg,
-        );
+        painter.rect_filled(fill, radius(), t().selection);
     } else if hovered {
-        painter.rect_filled(row, 0.0, t().surface);
+        painter.rect_filled(fill, radius(), t().surface);
     }
+    let icon_rect = Rect::from_center_size(
+        pos2(fill.min.x + ROW_PAD_L + GLYPH / 2.0, row.center().y),
+        vec2(GLYPH, GLYPH),
+    );
+    glyph(painter, icon_rect, Icon::GitBranch, GLYPH, t().faint);
     let text_color = if wt.selected { t().fg } else { t().dim };
     let font = fonts::side();
+    let label_x = icon_rect.max.x + GAP;
     let label = fit(
         painter,
         &wt.label,
         font.clone(),
-        branch_max_x(row) - (row.min.x + INDENT),
+        branch_max_x(row) - label_x,
     );
     let galley = painter.layout_no_wrap(label, font, text_color);
     painter.galley(
-        pos2(row.min.x + INDENT, row.center().y - galley.size().y / 2.0),
+        pos2(label_x, row.center().y - galley.size().y / 2.0),
         galley,
         text_color,
     );
 
     if wt.unread {
-        let c = pos2(row.min.x + INDENT * 0.5, row.center().y);
+        let c = pos2(fill.min.x + ROW_PAD_L / 2.0, row.center().y);
         painter.rect_filled(Rect::from_center_size(c, vec2(5.0, 5.0)), 0.0, t().waiting);
     }
 
-    let agent_right = row.max.x - PAD;
-    let delta = Rect::from_min_max(
-        pos2(agent_right - AGENT_W - DELTA_W, row.min.y),
-        pos2(agent_right - AGENT_W, row.max.y),
-    );
-    let agent = Rect::from_min_max(
-        pos2(agent_right - AGENT_W, row.min.y),
-        pos2(agent_right, row.max.y),
-    );
+    let (delta, mark) = worktree_cells(row);
     let mut delete_clicked = false;
     let mut changes_clicked = false;
     let can_delete = wt.deletable && repo.is_some_and(|r| r.can_branch);
-    // Δ keeps its own cell: the trash plate takes the AGENT cell (far right) under the pointer.
-    match controls::dirty_badge(wt.dirty) {
-        Some(kind) => {
-            controls::in_rect(ui, delta, true, |ui| badge(ui, kind));
-            if wt.dirty.is_some_and(|d| d > 0) {
-                let r = ui.interact(
-                    delta.intersect(painter.clip_rect()),
-                    egui::Id::unique(("22nd-sidebar-wt-changes", &wt.path)),
-                    Sense::click(),
-                );
-                changes_clicked = r
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Show changes")
-                    .clicked();
-            }
-        }
-        None => {
-            painter.text(
-                pos2(delta.max.x - 6.0, row.center().y),
-                Align2::RIGHT_CENTER,
-                "–",
-                mono(11.0),
-                COLOR_G5,
-            );
-        }
+    let delta_text = wt.dirty.map_or_else(|| "–".to_owned(), |d| format!("Δ{d}"));
+    painter.text(
+        pos2(delta.max.x, row.center().y),
+        Align2::RIGHT_CENTER,
+        delta_text,
+        fonts::cap(),
+        delta_color(wt.dirty, t()),
+    );
+    if wt.dirty.is_some_and(|d| d > 0) {
+        let r = ui.interact(
+            delta.intersect(painter.clip_rect()),
+            egui::Id::unique(("22nd-sidebar-wt-changes", &wt.path)),
+            Sense::click(),
+        );
+        changes_clicked = r
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Show changes")
+            .clicked();
     }
+    // The trash plate takes the mark cell under the pointer.
     if can_delete && hovered {
-        let p = controls::in_rect(ui, agent, true, |ui| {
+        let plate = Rect::from_center_size(mark.center(), vec2(MARK_W, MARK_W));
+        let p = controls::in_rect(ui, plate, true, |ui| {
             controls::button(ui, Action::DeleteWorktreeRow, true)
         });
         if p.on_hover_text("Delete worktree…").clicked() {
@@ -734,7 +942,7 @@ fn worktree_row(
         if can_delete {
             // The trash plate only shows under the pointer; assistive tech can still reach it.
             let r = ui.interact(
-                agent.intersect(painter.clip_rect()),
+                mark.intersect(painter.clip_rect()),
                 egui::Id::unique(("22nd-sidebar-wt-delete", &wt.path)),
                 Sense::click(),
             );
@@ -747,14 +955,10 @@ fn worktree_row(
             });
             delete_clicked |= r.clicked();
         }
-        controls::in_rect(ui, agent, true, |ui| {
-            badge(
-                ui,
-                BadgeKind::Agent(controls::agent_state(wt.state, wt.attention)),
-            )
-        });
+        if let Some(kind) = wt.mark {
+            status_mark(painter, mark.center(), kind, ui.input(|i| i.time), t());
+        }
     }
-    hline(painter, row.max.y - 0.5, row.x_range(), t().rule2);
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if let (true, Some(repo)) = (delete_clicked, repo) {
         actions.push(SidebarAction::DeleteWorktree {
@@ -783,10 +987,61 @@ fn worktree_row(
     }
 }
 
+/// The shape audit for a frame that includes the sidebar: everything outside it must be square;
+/// inside the sidebar (clip rect within the frame's sidebar rect, both axes) the only
+/// exceptions are rects rounded by exactly [`RADIUS`] and the status-mark circles (mockup v5).
+#[cfg(test)]
+pub(crate) fn assert_sidebar_shapes(shapes: &[egui::epaint::ClippedShape]) {
+    // The window is the union of the clip rects (the root layer clips to the screen).
+    let screen = shapes
+        .iter()
+        .map(|s| s.clip_rect)
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let sidebar = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+    assert_shapes_with_sidebar(shapes, sidebar);
+}
+
+/// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
+#[cfg(test)]
+pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], sidebar: Rect) {
+    use twenty2nd_ui::audit::{audit, Violation};
+    let sidebar = sidebar.expand(0.5);
+    let (side, rest): (Vec<_>, Vec<_>) = shapes
+        .iter()
+        .cloned()
+        .partition(|s| sidebar.contains_rect(s.clip_rect));
+    twenty2nd_ui::audit::assert_portfolio_shapes(&rest);
+    // Rects rounded by the sidebar radius are fine: square them for the audit.
+    fn square_ours(shape: &mut egui::Shape) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter_mut().for_each(square_ours),
+            egui::Shape::Rect(r) if r.corner_radius == radius() => {
+                r.corner_radius = CornerRadius::ZERO;
+            }
+            _ => {}
+        }
+    }
+    let side: Vec<_> = side
+        .into_iter()
+        .map(|mut s| {
+            square_ours(&mut s.shape);
+            s
+        })
+        .collect();
+    let bad: Vec<Violation> = audit(&side)
+        .into_iter()
+        .filter(|v| !matches!(v, Violation::Circle(_)))
+        .collect();
+    assert!(bad.is_empty(), "sidebar shapes: {bad:?}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use twenty2nd_proto::AgentKind;
+    use twenty2nd_ui::theme::{contrast, dark, light};
+    use twenty2nd_ui::tokens::FONT_CAP_SIZE;
 
     fn st(state: AgentState, attention: bool) -> AgentStatus {
         AgentStatus {
@@ -826,6 +1081,7 @@ mod tests {
             dirty,
             state,
             attention,
+            mark: None,
             selected: false,
             unread: false,
             deletable: true,
@@ -845,8 +1101,7 @@ mod tests {
                 lang: None,
             }],
             other: vec![row(AgentState::Waiting, false, Some(0))],
-            root_label: None,
-            reveal_selected: false,
+            ..SidebarModel::default()
         };
         assert_eq!(
             model.totals(),
@@ -862,13 +1117,19 @@ mod tests {
         assert_eq!(two_digits(3), "03");
     }
 
-    fn wt_row(label: &str, selected: bool, state: AgentState, dirty: Option<u32>) -> WorktreeRow {
+    fn wt_row(
+        label: &str,
+        selected: bool,
+        mark: Option<MarkKind>,
+        dirty: Option<u32>,
+    ) -> WorktreeRow {
         WorktreeRow {
             path: format!("/w/{label}").into(),
             label: label.into(),
             dirty,
-            state,
+            state: AgentState::NoAgent,
             attention: false,
+            mark,
             selected,
             unread: false,
             deletable: true,
@@ -892,10 +1153,11 @@ mod tests {
                                 &format!("b{i}-{j}"),
                                 i == 0 && j == 1,
                                 [
-                                    AgentState::Running,
-                                    AgentState::Waiting,
-                                    AgentState::NoAgent,
-                                ][j % 3],
+                                    Some(MarkKind::Running),
+                                    Some(MarkKind::Waiting),
+                                    Some(MarkKind::Done),
+                                    None,
+                                ][j % 4],
                                 Some(j as u32),
                             )
                         })
@@ -906,6 +1168,16 @@ mod tests {
             other: Vec::new(),
             root_label: Some("~/code".into()),
             reveal_selected: false,
+            counts: StatusCounts {
+                running: 1,
+                waiting: 1,
+                done: 1,
+            },
+            footer_accounts: vec![
+                (Tool::Claude, "system".into()),
+                (Tool::Codex, "work".into()),
+            ],
+            gear_badge: false,
         }
     }
 
@@ -914,62 +1186,77 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_layout_mockup() {
-        let g = side_regions(r(0.0, 36.0, 300.0, 876.0), 48.0);
-        assert_eq!(g.head, r(0.0, 36.0, 300.0, 114.0));
-        assert_eq!(g.cols, r(0.0, 114.0, 300.0, 138.0));
-        assert_eq!(g.list, r(0.0, 138.0, 300.0, 732.0));
-        assert_eq!(g.accounts, r(0.0, 732.0, 300.0, 780.0));
-        assert_eq!(g.totals, r(0.0, 780.0, 300.0, 876.0));
-        let rows = list_layout(138.0, &demo_model(&[3, 3, 2, 2, 1]));
-        assert_eq!(rows[0], (ListRow::Repo(0), Rangef::new(138.0, 166.0)));
-        assert_eq!(
-            rows[1],
-            (ListRow::Worktree(0, 0), Rangef::new(166.0, 190.0))
-        );
-        assert_eq!(
-            rows[2],
-            (ListRow::Worktree(0, 1), Rangef::new(190.0, 214.0))
-        );
-        assert_eq!(
-            rows[3],
-            (ListRow::Worktree(0, 2), Rangef::new(214.0, 238.0))
-        );
-        assert_eq!(rows.last().unwrap().0, ListRow::AddRepo);
-    }
-
-    #[test]
-    fn sidebar_layout_overflow() {
-        // More than fits: the list gets no room, totals stay at the bottom, nothing negative.
-        let g = side_regions(r(0.0, 36.0, 300.0, 300.0), 400.0);
+    fn regions_have_no_accounts_block() {
+        let g = side_regions(r(0.0, 36.0, 300.0, 876.0));
+        assert_eq!(g.head, r(0.0, 36.0, 300.0, 36.0 + HEAD_H));
+        assert_eq!(g.cols.min.y, g.head.max.y);
+        assert_eq!(g.list.min.y, g.cols.max.y);
+        // The list runs straight down to the counts: nothing is reserved between them.
+        assert_eq!(g.list.max.y, g.counts.min.y);
+        assert_eq!(g.counts.height(), COUNTS_H);
+        assert_eq!(g.counts.max.y, g.foot.min.y);
+        assert_eq!(g.foot, r(0.0, 876.0 - FOOT_H, 300.0, 876.0));
+        // Too short: the list gets no room, the footer stays at the bottom, nothing negative.
+        let g = side_regions(r(0.0, 36.0, 300.0, 200.0));
         assert_eq!(g.list.height(), 0.0);
-        assert_eq!(g.totals.max.y, 300.0);
-        for rect in [g.head, g.cols, g.list, g.accounts, g.totals] {
+        assert_eq!(g.foot.max.y, 200.0);
+        for rect in [g.head, g.cols, g.list, g.counts, g.foot] {
             assert!(rect.height() >= 0.0, "{rect:?}");
         }
-        assert!(g.accounts.max.y <= g.totals.min.y);
     }
 
     #[test]
-    fn totals_zero_pad() {
-        let totals = Totals {
-            running: 3,
-            waiting: 3,
-            idle: 6,
-            dirty: 28,
-            ..Totals::default()
-        };
-        let rows = totals_rows(&totals);
-        let values: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
-        assert_eq!(values, ["03", "03", "06", "28"]);
-        assert_eq!(rows[0].0, "AGENTS RUNNING");
-        assert_eq!(rows[0].2, t().running);
-        assert_eq!(rows[1].2, t().waiting);
-        let big = Totals {
-            dirty: 120,
-            ..Totals::default()
-        };
-        assert_eq!(totals_rows(&big)[3].1, "120");
+    fn list_rows_fit_13_px_text() {
+        let rows = list_layout(0.0, &demo_model(&[3, 2]));
+        assert_eq!(rows[0], (ListRow::Repo(0), Rangef::new(0.0, REPO_H)));
+        assert_eq!(
+            rows[1],
+            (ListRow::Worktree(0, 0), Rangef::new(REPO_H, REPO_H + ROW_H))
+        );
+        assert_eq!(rows.last().unwrap().0, ListRow::AddRepo);
+        // A worktree row holds a 13 px line with room to spare.
+    }
+
+    #[test]
+    fn repo_hue_is_stable_and_in_palette() {
+        // FNV-1a 64 of "a".
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        let a = repo_hue(Path::new("/Users/me/code/22nd"));
+        assert_eq!(a, repo_hue(Path::new("/Users/me/code/22nd")));
+        assert!(t().repo_hues.contains(&a));
+        let all: std::collections::HashSet<_> = (0..64)
+            .map(|i| repo_hue(Path::new(&format!("/r/repo-{i}"))))
+            .collect();
+        assert!(all.len() > 4, "hues spread over the palette: {}", all.len());
+        assert!(all.iter().all(|c| t().repo_hues.contains(c)));
+    }
+
+    #[test]
+    fn fit_widths_shares_the_room() {
+        assert_eq!(fit_widths(&[40.0, 50.0], 100.0), vec![40.0, 50.0]);
+        // The short entry keeps its width, the long one gets what is left.
+        assert_eq!(fit_widths(&[20.0, 200.0], 100.0), vec![20.0, 80.0]);
+        assert_eq!(fit_widths(&[200.0, 200.0], 100.0), vec![50.0, 50.0]);
+        assert_eq!(fit_widths(&[200.0], -5.0), vec![0.0]);
+    }
+
+    #[test]
+    fn delta_text_reads_on_selected_and_hovered_rows() {
+        for theme in [dark(), light()] {
+            for fill in [theme.selection, theme.surface, theme.bg] {
+                for dirty in [None, Some(0), Some(7)] {
+                    let c = delta_color(dirty, theme);
+                    let ratio = contrast(c, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} Δ {dirty:?} on {fill:?}: {ratio:.2}",
+                        theme.name
+                    );
+                }
+            }
+        }
+        assert_eq!(delta_color(Some(0), dark()), dark().faint);
+        assert_eq!(delta_color(Some(3), dark()), dark().waiting);
     }
 
     #[test]
@@ -1003,7 +1290,14 @@ mod tests {
         assert_eq!(repo_language(dir.path()), Some("rust"));
     }
 
-    fn render(model: &SidebarModel, ppp: f32, hover: Option<egui::Pos2>) -> egui::FullOutput {
+    const SIDE: f32 = 300.0;
+
+    fn render_at(
+        model: &SidebarModel,
+        width: f32,
+        ppp: f32,
+        hover: Option<egui::Pos2>,
+    ) -> egui::FullOutput {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::install_style(&ctx);
@@ -1016,7 +1310,7 @@ mod tests {
                 ..Default::default()
             };
             let mut o = ctx.run_ui(input, |ui| {
-                show(ui, r(0.0, 36.0, 300.0, 876.0), model, 48.0);
+                show(ui, r(0.0, 36.0, width, 876.0), model);
             });
             o.textures_delta.clear();
             out = Some(o);
@@ -1024,12 +1318,37 @@ mod tests {
         out.unwrap()
     }
 
-    fn texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
-        out.shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
+    fn render(model: &SidebarModel, ppp: f32, hover: Option<egui::Pos2>) -> egui::FullOutput {
+        render_at(model, SIDE, ppp, hover)
+    }
+
+    fn flat(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Shape> {
+        fn walk(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                s => out.push(s.clone()),
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    /// Every painted text with its bounds and colour.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+        flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
                 egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    let color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .filter(|c| *c != Color32::PLACEHOLDER)
+                        .unwrap_or(t.fallback_color);
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect(), color))
                 }
                 _ => None,
             })
@@ -1061,34 +1380,160 @@ mod tests {
                 ..Default::default()
             };
             let mut o = ctx.run_ui(input, |ui| {
-                actions.extend(show(ui, r(0.0, 36.0, 300.0, 876.0), model, 48.0));
+                actions.extend(show(ui, r(0.0, 36.0, SIDE, 876.0), model));
             });
             o.textures_delta.clear();
         }
         actions
     }
 
+    fn row_center_y(model: &SidebarModel, which: ListRow) -> f32 {
+        let regions = side_regions(r(0.0, 36.0, SIDE, 876.0));
+        let (_, y) = list_layout(0.0, model)
+            .into_iter()
+            .find(|(row, _)| *row == which)
+            .unwrap();
+        regions.list.min.y + y.center()
+    }
+
     #[test]
     fn delta_and_trash_have_separate_hit_areas() {
         let model = demo_model(&[3]);
-        let inner = r(0.0, 36.0, 299.0, 876.0);
-        let regions = side_regions(inner, 48.0);
-        let rows = list_layout(0.0, &model);
-        let (_, y) = rows
-            .iter()
-            .find(|(row, _)| matches!(row, ListRow::Worktree(0, 2)))
-            .unwrap();
-        let cy = regions.list.min.y + y.center();
-        let agent_right = regions.list.max.x - PAD;
-        let delta = pos2(agent_right - AGENT_W - DELTA_W / 2.0, cy);
-        let trash = pos2(agent_right - 11.0, cy);
+        let cy = row_center_y(&model, ListRow::Worktree(0, 2));
+        let row = r(0.0, cy - ROW_H / 2.0, SIDE, cy + ROW_H / 2.0);
+        let (delta, mark) = worktree_cells(row);
         let path = model.repos[0].worktrees[2].path.clone();
-        assert_eq!(click(&model, delta), vec![SidebarAction::OpenChanges(path)]);
-        let got = click(&model, trash);
+        assert_eq!(
+            click(&model, delta.center()),
+            vec![SidebarAction::OpenChanges(path)]
+        );
+        let got = click(&model, mark.center());
         assert!(
             matches!(got.as_slice(), [SidebarAction::DeleteWorktree { .. }]),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn gear_click_emits_open_settings_popover() {
+        let model = demo_model(&[1]);
+        let foot = side_regions(r(0.0, 36.0, SIDE, 876.0)).foot;
+        let (gear, help) = footer_buttons(foot);
+        assert_eq!(
+            click(&model, gear.center()),
+            vec![SidebarAction::OpenSettingsPopover]
+        );
+        assert_eq!(click(&model, help.center()), vec![SidebarAction::Help]);
+    }
+
+    #[test]
+    fn gear_badge_dot_shows_only_when_asked() {
+        let waiting_dots = |model: &SidebarModel| {
+            let foot = side_regions(r(0.0, 36.0, SIDE, 876.0)).foot;
+            flat(&render(model, 1.0, None).shapes)
+                .into_iter()
+                .filter(|s| {
+                    matches!(s, egui::Shape::Circle(c)
+                        if c.fill == t().waiting && foot.contains(c.center))
+                })
+                .count()
+        };
+        let mut model = demo_model(&[1]);
+        assert_eq!(waiting_dots(&model), 0);
+        model.gear_badge = true;
+        assert_eq!(waiting_dots(&model), 1);
+    }
+
+    #[test]
+    fn counts_show_done() {
+        let mut model = demo_model(&[1]);
+        model.counts = StatusCounts {
+            running: 4,
+            waiting: 2,
+            done: 3,
+        };
+        let out = render(&model, 1.0, None);
+        let t = texts(&out);
+        let row = |label: &str| {
+            t.iter()
+                .find(|(s, ..)| s == label)
+                .unwrap_or_else(|| panic!("{label} drawn"))
+                .1
+        };
+        let value = |label: &str, v: &str| {
+            let y = row(label).center().y;
+            t.iter()
+                .find(|(s, rect, _)| s == v && (rect.center().y - y).abs() < 2.0)
+                .unwrap_or_else(|| panic!("{v} beside {label}"))
+                .2
+        };
+        assert_eq!(value("Running", "4"), crate::theme::t().running);
+        assert_eq!(value("Waiting", "2"), crate::theme::t().waiting);
+        assert_eq!(value("Done", "3"), crate::theme::t().fg);
+        // The old totals table is gone.
+        assert!(!t.iter().any(|(s, ..)| s.contains("DIRTY FILES")));
+    }
+
+    #[test]
+    fn caps_labels_use_dim() {
+        let out = render(&demo_model(&[1]), 1.0, None);
+        let t = texts(&out);
+        for label in ["BRANCH", "Δ", "Running", "Waiting", "Done"] {
+            let (_, _, color) = t
+                .iter()
+                .find(|(s, ..)| s == label)
+                .unwrap_or_else(|| panic!("{label} drawn"));
+            assert_eq!(*color, crate::theme::t().dim, "{label}");
+        }
+        // Sizes come from the tokens.
+        let branch = t.iter().find(|(s, ..)| s == "BRANCH").unwrap();
+        assert!(branch.1.height() <= FONT_CAP_SIZE + 2.0, "{:?}", branch.1);
+    }
+
+    #[test]
+    fn footer_truncates_at_min_width() {
+        let mut model = demo_model(&[1]);
+        model.footer_accounts = vec![
+            (Tool::Claude, "a-very-long-account-name".into()),
+            (Tool::Codex, "a-very-long-account-name".into()),
+        ];
+        let out = render_at(&model, MIN_W, 1.0, None);
+        let foot = side_regions(r(0.0, 36.0, MIN_W, 876.0)).foot;
+        let (_, help) = footer_buttons(foot);
+        let names: Vec<(String, Rect, Color32)> = texts(&out)
+            .into_iter()
+            .filter(|(s, rect, _)| s.starts_with("a-") && foot.contains(rect.center()))
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        for (s, rect, _) in &names {
+            assert!(s.ends_with('…'), "{s}");
+            assert!(rect.max.x <= MIN_W, "{rect:?}");
+            assert!(rect.min.x >= help.max.x, "{rect:?} overlaps ? {help:?}");
+        }
+        assert!(names[0].1.max.x <= names[1].1.min.x, "{names:?}");
+        // Logos sit left of their names and never under the buttons.
+        let logos: Vec<Rect> = flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(
+                    Rect::from_points(&m.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()),
+                ),
+                _ => None,
+            })
+            .filter(|rect| foot.contains(rect.center()))
+            .collect();
+        assert_eq!(logos.len(), 2, "{logos:?}");
+        for (logo, (_, name, _)) in logos.iter().zip(&names) {
+            assert!(
+                logo.min.x >= help.max.x && logo.max.x <= name.min.x,
+                "{logo:?}"
+            );
+        }
+        // Wide enough: names are whole.
+        let out = render(&demo_model(&[1]), 1.0, None);
+        let t = texts(&out);
+        assert!(t.iter().any(|(s, ..)| s == "system"));
+        assert!(t.iter().any(|(s, ..)| s == "work"));
     }
 
     #[test]
@@ -1099,15 +1544,16 @@ mod tests {
         model.repos[0].worktrees[0].label = long.clone();
         let out = render(&model, 1.0, None);
         let t = texts(&out);
-        let (text, rect) = t
+        let (text, rect, _) = t
             .iter()
-            .find(|(s, _)| s.starts_with("feat/x"))
+            .find(|(s, ..)| s.starts_with("feat/x"))
             .expect("branch drawn");
         assert!(text.ends_with('…'), "{text}");
-        assert!(rect.max.x <= 300.0 - 14.0 - AGENT_W - DELTA_W, "{rect:?}");
+        let row = r(0.0, rect.min.y, SIDE, rect.max.y);
+        assert!(rect.max.x <= worktree_cells(row).0.min.x, "{rect:?}");
         let repo = t
             .iter()
-            .find(|(s, _)| s.contains("Dự án"))
+            .find(|(s, ..)| s.contains("Dự án"))
             .expect("repo drawn");
         assert!(!repo.0.contains('\u{fffd}'));
         // Every glyph exists in the fonts (no tofu).
@@ -1122,32 +1568,103 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_has_bar_and_fill() {
+    fn selected_row_has_rounded_fill() {
         let out = render(&demo_model(&[3]), 1.0, None);
-        let fills: Vec<(Rect, Color32)> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(rs) => Some((rs.rect, rs.fill)),
+        let fills: Vec<(Rect, Color32, egui::CornerRadius)> = flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(rs) => Some((rs.rect, rs.fill, rs.corner_radius)),
                 _ => None,
             })
             .collect();
-        let row = fills
+        let (rect, _, radius) = fills
             .iter()
-            .find(|(rect, c)| *c == t().selection && rect.width() >= 298.0)
-            .expect("selected fill spans the row");
-        assert!(fills.iter().any(|(rect, c)| *c == t().fg
-            && rect.width() == LAYOUT_SIDE_SELECT_BAR
-            && rect.min == row.0.min));
+            .find(|(_, c, _)| *c == t().selection)
+            .expect("selected fill");
+        assert_eq!(*radius, egui::CornerRadius::same(RADIUS as u8));
+        assert_eq!(rect.min.x, ROW_INSET_X);
+        assert_eq!(rect.max.x, SIDE - ROW_INSET_X);
+        // No left bar any more, no right border rule.
+        assert!(!fills
+            .iter()
+            .any(|(r, c, _)| *c == t().fg && r.width() <= 2.0));
+    }
+
+    #[test]
+    fn repo_square_takes_the_repo_hue() {
+        let model = demo_model(&[1]);
+        let out = render(&model, 1.0, None);
+        let hue = repo_hue(&model.repos[0].root);
+        assert!(flat(&out.shapes).iter().any(|s| matches!(s,
+            egui::Shape::Rect(rs) if rs.fill == hue
+                && rs.rect.width() == SQUARE
+                && rs.corner_radius == egui::CornerRadius::same(RADIUS as u8))));
+    }
+
+    #[test]
+    fn sidebar_audit_allows_only_its_radius_inside_the_sidebar() {
+        use egui::epaint::{ClippedShape, RectShape};
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let side = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+        let shape = |clip: Rect, radius: u8| ClippedShape {
+            clip_rect: clip,
+            shape: egui::Shape::Rect(RectShape::filled(
+                Rect::from_min_size(clip.min, vec2(10.0, 10.0)),
+                CornerRadius::same(radius),
+                t().surface,
+            )),
+            transform_after_tessellation: Default::default(),
+        };
+        let root = ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Noop,
+            transform_after_tessellation: Default::default(),
+        };
+        let ok = vec![root.clone(), shape(side, RADIUS as u8)];
+        assert_sidebar_shapes(&ok);
+        let fails = |shapes: Vec<ClippedShape>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_sidebar_shapes(&shapes)
+            }))
+            .is_err()
+        };
+        // Another radius in the sidebar, or the sidebar radius outside it (below it in y).
+        assert!(fails(vec![root.clone(), shape(side, 3)]));
+        let below = Rect::from_min_size(pos2(0.0, side.max.y + 1.0), vec2(200.0, 20.0));
+        assert!(fails(vec![root, shape(below, RADIUS as u8)]));
+    }
+
+    #[test]
+    fn zero_counts_get_the_idle_dot() {
+        let mut model = demo_model(&[1]);
+        model.repos[0].worktrees.clear();
+        model.counts = StatusCounts::default();
+        let counts = side_regions(r(0.0, 36.0, SIDE, 876.0)).counts;
+        let colored: Vec<Color32> = flat(&render(&model, 1.0, None).shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Circle(c) if counts.contains(c.center) => Some(c.fill),
+                egui::Shape::Path(p) if p.points.iter().any(|q| counts.contains(*q)) => {
+                    match p.stroke.color {
+                        egui::epaint::ColorMode::Solid(c) => Some(c),
+                        egui::epaint::ColorMode::UV(_) => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        let idle = t().faint.gamma_multiply(0.55);
+        assert_eq!(colored, vec![idle; 3], "{colored:?}");
     }
 
     #[test]
     fn sidebar_passes_audit() {
         let model = demo_model(&[3, 3, 2, 2, 1]);
         for ppp in [1.0, 1.5, 2.0] {
-            // Pointer over the third row of the first repo: hover fill and the trash plate.
-            let out = render(&model, ppp, Some(pos2(100.0, 226.0)));
-            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+            // Pointer over a row of the first repo: hover fill and the trash plate.
+            let y = row_center_y(&model, ListRow::Worktree(0, 2));
+            let out = render(&model, ppp, Some(pos2(100.0, y)));
+            assert_shapes_with_sidebar(&out.shapes, r(0.0, 36.0, SIDE, 876.0));
         }
     }
 }

@@ -27,9 +27,10 @@ use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
+use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
 use crate::shortcuts::{command_for_on, Command, Platform};
-use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
+use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
@@ -398,6 +399,10 @@ pub struct WorkspaceView {
     removing: Option<JobHandle<WsResult<()>>>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
+    /// Per-session Done latches for the status marks; updated every frame.
+    pane_tracker: StatusTracker,
+    /// Each session's status mark as of this frame.
+    pane_statuses: HashMap<SessionId, PaneStatus>,
     epoch_fn: EpochFn,
     scope_fn: ScopeFn,
     /// `backend` scoped to `epoch`: every command naming a session id goes through it.
@@ -507,6 +512,8 @@ impl WorkspaceView {
             pending_select: None,
             removing: None,
             reveal_selected: false,
+            pane_tracker: StatusTracker::default(),
+            pane_statuses: HashMap::new(),
             epoch_fn: Arc::new(|| Some(0)),
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
@@ -742,6 +749,8 @@ impl WorkspaceView {
             self.agent_accounts.counts(),
             self.agent_accounts.unknown_counts(),
         );
+        // Before the Accounts screen may return early: runs ending behind it still latch Done.
+        self.update_pane_statuses(ui.ctx());
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.accounts.screen_ui(ui, ui.max_rect());
@@ -775,18 +784,11 @@ impl WorkspaceView {
         let side = frame.sidebar;
         let model = self.sidebar_model();
         self.reveal_selected = false;
-        let accounts_h = self.accounts.height();
-        for action in sidebar::show(ui, side, &model, accounts_h) {
+        for action in sidebar::show(ui, side, &model) {
             if !self.epoch_pending {
                 self.sidebar_action(action);
             }
         }
-        let accounts_rect = Rect::from_min_max(
-            egui::pos2(side.min.x, side.max.y - sidebar::FOOT_H - accounts_h),
-            egui::pos2(side.max.x - 1.0, side.max.y - sidebar::FOOT_H),
-        );
-        self.accounts
-            .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let panes = frame.main;
         self.panes_area = panes;
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
@@ -2063,7 +2065,62 @@ impl WorkspaceView {
                     self.start_refresh();
                 }
             }
+            // Until the ⚙ popover lands, ⚙ opens the Accounts screen (accounts stay reachable).
+            SidebarAction::OpenSettingsPopover => self.accounts.open_screen(),
+            // The launcher lists every command with its shortcut.
+            SidebarAction::Help => {
+                if self.launcher.is_none() {
+                    self.run(Command::OpenLauncher);
+                }
+            }
         }
+    }
+
+    /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
+    /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
+    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// focused, as for notifications).
+    fn update_pane_statuses(&mut self, ctx: &egui::Context) {
+        let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let focused = self.focused_session_now().filter(|_| window);
+        let mut next = HashMap::with_capacity(self.infos.len());
+        for (id, info) in &self.infos {
+            let status = self
+                .pane_tracker
+                .update(*id, &info.status, Some(*id) == focused);
+            next.insert(*id, status);
+        }
+        for id in self.pane_statuses.keys() {
+            if !next.contains_key(id) {
+                self.pane_tracker.forget(*id);
+            }
+        }
+        self.pane_statuses = next;
+    }
+
+    /// The worktree's mark: the most urgent of its sessions'.
+    fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+        let tag = tag_of(wt);
+        pane_status::most_urgent(
+            self.infos
+                .values()
+                .filter(|i| i.tag == tag)
+                .filter_map(|i| self.pane_statuses.get(&i.id).copied()),
+        )
+        .into()
+    }
+
+    fn status_counts(&self) -> StatusCounts {
+        let mut c = StatusCounts::default();
+        for s in self.pane_statuses.values() {
+            match s {
+                PaneStatus::Running => c.running += 1,
+                PaneStatus::Waiting => c.waiting += 1,
+                PaneStatus::Done => c.done += 1,
+                PaneStatus::Idle | PaneStatus::None => {}
+            }
+        }
+        c
     }
 
     fn agent_of(&self, wt: &Path) -> (AgentState, bool) {
@@ -2086,6 +2143,7 @@ impl WorkspaceView {
                 dirty,
                 state,
                 attention,
+                mark: self.mark_of(path),
                 selected: selected == Some(path),
                 unread: self.notify.has_unread(&tag_of(path)),
                 deletable,
@@ -2133,6 +2191,9 @@ impl WorkspaceView {
             other,
             root_label,
             reveal_selected: self.reveal_selected,
+            counts: self.status_counts(),
+            footer_accounts: self.accounts.footer_accounts(),
+            gear_badge: crate::quota::needs_attention(&self.accounts.active_usage()),
         }
     }
 
@@ -4144,7 +4205,7 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+        crate::sidebar::assert_sidebar_shapes(&out.shapes);
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,
@@ -4797,10 +4858,10 @@ mod tests {
         for _ in 0..20 {
             h.frame(vec![]);
         }
-        // Scrolled to the end: the last worktree sits right above the add-repo row, which ends
-        // where the footer (4 rows of 24) starts, above the 24 pt status line.
-        let list_bottom = 800.0 - STATUS_H - 4.0 * 24.0;
-        h.click(egui::pos2(100.0, list_bottom - 24.0 - 12.0));
+        // Scrolled to the end: the last worktree (30 pt) sits right above the add-repo row
+        // (30 pt), which ends where the counts and footer start, above the status line.
+        let list_bottom = 800.0 - STATUS_H - sidebar::FOOT_H - sidebar::COUNTS_H;
+        h.click(egui::pos2(100.0, list_bottom - 30.0 - 15.0));
         assert_eq!(
             h.view.layout.selected.as_deref(),
             Some(Path::new("/r/app-39"))

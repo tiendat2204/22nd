@@ -130,11 +130,6 @@ pub fn account_badge(status: Option<&AccountStatus>) -> BadgeKind<'static> {
     }
 }
 
-/// Δ column: a plate for a known count (Δ0 has none), nothing when unknown.
-pub fn dirty_badge(dirty: Option<u32>) -> Option<BadgeKind<'static>> {
-    dirty.map(BadgeKind::Dirty)
-}
-
 /// Sync badges: ahead always when tracking an upstream, behind only when non-zero.
 pub fn sync_badges(has_upstream: bool, ahead: u32, behind: u32) -> Vec<BadgeKind<'static>> {
     if !has_upstream {
@@ -264,10 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_and_sync_badges() {
-        assert_eq!(dirty_badge(None), None);
-        assert_eq!(dirty_badge(Some(0)), Some(BadgeKind::Dirty(0)));
-        assert_eq!(dirty_badge(Some(3)), Some(BadgeKind::Dirty(3)));
+    fn sync_badges_follow_the_upstream() {
         assert!(sync_badges(false, 2, 1).is_empty());
         assert_eq!(sync_badges(true, 2, 0), vec![BadgeKind::Ahead(2)]);
         assert_eq!(

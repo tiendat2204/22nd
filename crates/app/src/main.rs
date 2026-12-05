@@ -25,8 +25,6 @@ mod groups;
 mod jobs;
 mod launcher;
 mod layout;
-// Used from Task 7.
-#[allow(dead_code)]
 mod pane_status;
 mod panes;
 mod quota;
