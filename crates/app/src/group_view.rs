@@ -148,7 +148,8 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
             let x = tabs::slot_x(&g.tabs, slot, g.bar);
             // A bar narrower than the mark gets a mark as wide as the bar: clamp needs min <= max.
             let w = MARK_W.min(g.bar.width().max(0.0));
-            let x = x.clamp(g.bar.min.x, g.bar.max.x - w);
+            // An inverted bar (min past max) gets a zero-width mark at its left edge.
+            let x = x.clamp(g.bar.min.x, (g.bar.max.x - w).max(g.bar.min.x));
             Some(Rect::from_min_size(
                 pos2(x, g.bar.min.y),
                 vec2(w, g.bar.height()),
@@ -431,5 +432,27 @@ mod tests {
             .unwrap();
             assert_eq!((mark.min.x, mark.max.x), (bar.min.x, bar.max.x));
         }
+    }
+
+    #[test]
+    fn an_insertion_mark_in_an_inverted_bar_does_not_panic() {
+        // A squeezed left group under the Mac title cell: the bar's left edge passed its right.
+        let bar = r(98.0, 0.0, 93.0, BAR_H);
+        let g = vec![GroupGeom {
+            id: GroupId(1),
+            bar,
+            body: r(50.0, BAR_H, 93.0, 600.0),
+            tabs: vec![],
+            count: 0,
+        }];
+        let mark = drop_zone(
+            Drop::Insert {
+                group: GroupId(1),
+                slot: 0,
+            },
+            &g,
+        )
+        .unwrap();
+        assert_eq!(mark.width(), 0.0);
     }
 }

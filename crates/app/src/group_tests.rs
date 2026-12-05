@@ -1619,6 +1619,15 @@ fn title_bar_shows_eye_and_command_buttons() {
     assert!(h.view.changes.is_some(), "the eye opens the changes");
     h.press(egui::Key::Escape, egui::Modifiers::NONE);
     assert!(h.view.changes.is_none());
+    // Window-wide buttons: the keyboard stays with the group that had it.
+    h.view.run(Command::FocusPrevGroup);
+    assert_eq!(wt_of(&h).focused, left);
+    let out = h.frame(vec![]);
+    for icon in [Icon::Command, Icon::Eye] {
+        h.click(glyphs_in(&out, bar(&h, right), icon)[0]);
+        h.press(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(wt_of(&h).focused, left, "{icon:?} moved the keyboard");
+    }
     // Uncommitted changes: the accent dot at the eye's top-right.
     ws.set_status(
         Path::new("/r/app-x"),

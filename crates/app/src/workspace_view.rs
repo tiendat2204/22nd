@@ -2392,7 +2392,7 @@ impl WorkspaceView {
             if top_row {
                 // Mac with the sidebar hidden: the title cell (traffic lights, toggle) holds
                 // the top row's left end; the bar starts after it, the body keeps full width.
-                bar.min.x = bar.min.x.max(bar_row.min.x);
+                bar.min.x = bar.min.x.max(bar_row.min.x).min(bar.max.x);
             }
             // Windows: the first group's bar holds the sidebar toggle at its left; the title
             // row's top-right bar holds the eye and ⌘ at its right.
@@ -2508,6 +2508,17 @@ impl WorkspaceView {
         if self.epoch_pending {
             return;
         }
+        // The eye and ⌘ are window-wide: the keyboard stays with the group that had it.
+        match action {
+            TabAction::Changes => return self.run(Command::ToggleChanges),
+            TabAction::Launcher => {
+                if self.launcher.is_none() {
+                    self.run(Command::OpenLauncher);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(wt) = self.selected_tabs_mut() {
             if wt.group(group).is_some() && wt.focused != group {
                 wt.focused = group;
@@ -2527,12 +2538,8 @@ impl WorkspaceView {
                 }
             }
             TabAction::CloseGroup => self.close_group(group),
-            TabAction::Changes => self.run(Command::ToggleChanges),
-            TabAction::Launcher => {
-                if self.launcher.is_none() {
-                    self.run(Command::OpenLauncher);
-                }
-            }
+            // Window-wide; run above without moving the focus.
+            TabAction::Changes | TabAction::Launcher => {}
         }
     }
 
