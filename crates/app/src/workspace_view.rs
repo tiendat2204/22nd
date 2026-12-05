@@ -37,7 +37,7 @@ use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
-use twenty2nd_ui::badge::{badge, AgentState as BadgeAgent, BadgeKind};
+use twenty2nd_ui::badge::AgentState as BadgeAgent;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
@@ -411,6 +411,9 @@ pub struct WorkspaceView {
     pane_tracker: StatusTracker,
     /// Each session's status mark as of this frame.
     pane_statuses: HashMap<SessionId, PaneStatus>,
+    /// When (egui time, seconds) each running agent's current run started, as first seen:
+    /// the pane header's `running · 4m`. Kept while it asks for you mid-run.
+    run_since: HashMap<SessionId, f64>,
     epoch_fn: EpochFn,
     scope_fn: ScopeFn,
     /// `backend` scoped to `epoch`: every command naming a session id goes through it.
@@ -525,6 +528,7 @@ impl WorkspaceView {
             reveal_selected: false,
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),
+            run_since: HashMap::new(),
             epoch_fn: Arc::new(|| Some(0)),
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
@@ -2185,6 +2189,18 @@ impl WorkspaceView {
                 self.pane_tracker.forget(*id);
             }
         }
+        let now = ctx.input(|i| i.time);
+        for (id, s) in &next {
+            if *s == PaneStatus::Running {
+                self.run_since.entry(*id).or_insert(now);
+            }
+        }
+        self.run_since.retain(|id, _| {
+            matches!(
+                next.get(id),
+                Some(PaneStatus::Running | PaneStatus::Waiting)
+            )
+        });
         self.pane_statuses = next;
     }
 
@@ -2596,9 +2612,8 @@ impl WorkspaceView {
                 );
             }
         }
-        let header = self.header_parts(&sel);
         let mut focus_to = None;
-        let mut close_pane = None;
+        let mut header_cmd = None;
         for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
                 .leaves()
@@ -2613,9 +2628,9 @@ impl WorkspaceView {
             painter.rect_filled(rect, pane_radius(), fill);
             let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
-            let info = self.infos.get(&session).cloned();
-            if self.pane_header(ui, head, &header, session, info.as_ref(), focused) {
-                close_pane = Some(pane);
+            let zoomed = tab.zoomed == Some(pane);
+            if let Some(cmd) = self.pane_header(ui, head, (group, pane), session, focused, zoomed) {
+                header_cmd = Some((pane, cmd));
             }
             if is_provisional(session) {
                 if focused {
@@ -2654,9 +2669,11 @@ impl WorkspaceView {
                 outline_pane(&painter, rect);
             }
         }
-        if let Some(pane) = close_pane {
+        if let Some((pane, cmd)) = header_cmd {
+            // The buttons act on their own pane: focus it, then run the command.
             self.focus_pane(group, pane);
-            self.request_close_pane();
+            self.mark_changed();
+            self.run(cmd);
         }
         if let Some(pane) = focus_to {
             self.focus_pane(group, pane);
@@ -2680,14 +2697,6 @@ impl WorkspaceView {
         }
     }
 
-    /// The shell's own cwd (OSC 7 / 9;9) for a pane header. Only Windows headers show it.
-    fn shell_cwd(&self, session: SessionId) -> Option<String> {
-        if self.platform != Platform::Windows || is_provisional(session) {
-            return None;
-        }
-        self.backend.shell_state(session)?.cwd
-    }
-
     /// `(repo name, branch, dirty)` for a worktree's pane headers.
     fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
         match self.snapshot.find(wt) {
@@ -2700,99 +2709,119 @@ impl WorkspaceView {
         }
     }
 
-    /// The pane header reads like the prompt that started it:
-    /// `➜ repo git:(branch) ✗ claude` on the left (`PS C:\…\repo [branch ✗]> name` on Windows); the agent, Δ and ahead badges, `[id]` and
-    /// (for an agent pane) the stop plate on the right. Returns true when the stop plate was
-    /// clicked.
+    /// The Rex pane header, on the pane's own background: program icon and title on the left;
+    /// status text and mark, then split right / split down / maximize (restore) / close on
+    /// the right. A narrow pane drops buttons from the left (see [`header_fit`]) before its
+    /// title is cut. Returns the command of the button clicked, for `pane` (in `group`).
     fn pane_header(
         &self,
         ui: &mut egui::Ui,
         head: Rect,
-        (repo, branch, dirty): &(String, Option<String>, bool),
+        (group, pane): (GroupId, PaneId),
         session: SessionId,
-        info: Option<&SessionInfo>,
         focused: bool,
-    ) -> bool {
+        zoomed: bool,
+    ) -> Option<Command> {
         let painter = ui.painter_at(head);
-        // No fill of its own: the header sits on the pane's rounded card.
-        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
-        let name = self.name_of(session);
-        let shell = self.shell_cwd(session);
-        let mut segs = header_segs(
-            self.platform,
-            (repo, branch.as_deref(), *dirty),
-            &name,
-            shell.as_deref(),
-            self.layout.selected.as_deref(),
-        );
-        if !focused {
-            // Only the focused pane's arrow is live.
-            segs[0].color = t().faint;
-        }
-        let parts: Vec<(&str, Color32, bool)> = segs
-            .iter()
-            .map(|s| (s.text.as_ref(), s.color, false))
-            .collect();
+        let info = self.infos.get(&session);
+        let status = if is_provisional(session) {
+            PaneStatus::None
+        } else {
+            self.pane_statuses
+                .get(&session)
+                .copied()
+                .unwrap_or(PaneStatus::None)
+        };
+        let now = ui.input(|i| i.time);
+        let age = self.run_since.get(&session).map(|t| (now - t).max(0.0));
+        let status_text = pane_header_right(status, age);
+        let mark: Option<twenty2nd_ui::status_mark::MarkKind> = status.into();
+        let title = tabs::display_title(info, &self.shell);
+        let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
+        let status_font = mono(HEADER_STATUS_SIZE);
+        let title_w = draw::width(&painter, &title, title_font.clone());
+        let status_w = status_text
+            .as_ref()
+            .map_or(0.0, |(s, _)| draw::width(&painter, s, status_font.clone()));
+        let fit = header_fit(head.width(), title_w, status_w, mark.is_some());
+        let y = head.center().y;
 
-        let right = Rect::from_min_max(
-            egui::pos2(head.min.x + head.width() * 0.4, head.min.y),
-            egui::pos2(head.max.x - 10.0, head.max.y),
+        // Right to left: buttons, mark, status text.
+        let mut x = head.max.x - HEADER_RIGHT_INSET;
+        let mut clicked = None;
+        for (i, b) in fit.buttons.iter().rev().enumerate() {
+            if i > 0 {
+                x -= HEADER_BTN_GAP;
+            }
+            let r = Rect::from_min_size(
+                egui::pos2(x - HEADER_BTN, y - HEADER_BTN / 2.0),
+                egui::Vec2::splat(HEADER_BTN),
+            );
+            x = r.min.x;
+            let (icon, tip, cmd) = b.spec(zoomed);
+            let id = egui::Id::unique(("22nd-pane-header", group.0, pane.0, *b as u8));
+            let resp = ui
+                .interact(r, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let color = if resp.hovered() {
+                painter.rect_filled(r, HEADER_BTN_RADIUS, t().surface);
+                t().fg
+            } else {
+                t().faint
+            };
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon.to_string(),
+                twenty2nd_ui::fonts::icon(HEADER_ICON_GLYPH),
+                color,
+            );
+            if resp.clicked() {
+                clicked = Some(cmd);
+            }
+        }
+        if !fit.buttons.is_empty() {
+            x -= HEADER_BTN_LEAD;
+        }
+        if let Some(kind) = mark {
+            let c = egui::pos2(x - HEADER_MARK / 2.0, y);
+            twenty2nd_ui::status_mark::status_mark(&painter, c, kind, now, t());
+            x -= HEADER_MARK + HEADER_MARK_GAP;
+        }
+        if let (true, Some((text, color))) = (fit.status, status_text) {
+            let g = painter.layout_no_wrap(text, status_font, color);
+            x -= g.size().x;
+            painter.galley(egui::pos2(x, y - g.size().y / 2.0), g, color);
+        }
+        // The title keeps clear of whatever is rightmost of it (as `header_fit` counts).
+        x -= HEADER_STATUS_GAP;
+
+        // Left: program icon, then the title cut to what is left.
+        let left = head.min.x + LAYOUT_PANE_PAD_X;
+        let icon_r = Rect::from_center_size(
+            egui::pos2(left + HEADER_ICON / 2.0, y),
+            egui::Vec2::splat(HEADER_ICON),
         );
-        let wt = self
-            .layout
-            .selected
-            .as_deref()
-            .and_then(|s| self.snapshot.find(s))
-            .and_then(|(_, w)| w.status.clone());
-        let mut stop = false;
-        let used = controls::in_rect(ui, right, true, |ui| {
-            ui.spacing_mut().item_spacing.x = twenty2nd_ui::tokens::BADGE_SPACING;
-            let has_agent = info.is_some_and(|i| i.status.agent.is_some());
-            if has_agent && !is_provisional(session) {
-                stop = controls::button(ui, controls::Action::StopPane, true)
-                    .on_hover_text("Close pane (⌘W)")
-                    .clicked();
-            }
-            let text =
-                pane_header_right(session, info.and_then(|i| i.exit), is_provisional(session));
-            let label = pane_header_label_color();
-            let g = ui.painter().layout_no_wrap(text, mono(UI), label);
-            let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
-            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, label);
-            if let Some(st) = &wt {
-                for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
-                    .into_iter()
-                    .rev()
-                {
-                    badge(ui, kind);
-                }
-                if st.dirty_files > 0 {
-                    badge(ui, BadgeKind::Dirty(st.dirty_files));
-                }
-            }
-            match info {
-                Some(i) if i.exit.is_none() => {
-                    if let Some(state) = self.pane_badge(session) {
-                        badge(ui, BadgeKind::Agent(state));
-                    }
-                }
-                None => {
-                    badge(ui, BadgeKind::Agent(BadgeAgent::Unknown));
-                }
-                _ => {}
-            }
-            ui.min_rect().min.x
-        });
-        let clip = painter.with_clip_rect(Rect::from_min_max(
-            head.min,
-            egui::pos2(used - 8.0, head.max.y),
-        ));
-        spans(
-            &clip,
-            egui::pos2(head.min.x + LAYOUT_PANE_PAD_X, head.center().y),
-            &parts,
+        paint_header_icon(
+            &painter,
+            icon_r,
+            crate::tabs::Program::of(info.and_then(|i| i.status.agent)),
         );
-        stop
+        let title_x = icon_r.max.x + HEADER_ICON_GAP;
+        let room = x - title_x;
+        if room > 0.0 {
+            let shown = draw::fit_width(&painter, &title, title_font.clone(), room);
+            let color = if focused { t().fg } else { t().dim };
+            painter.text(
+                egui::pos2(title_x, y),
+                Align2::LEFT_CENTER,
+                shown,
+                title_font,
+                color,
+            );
+        }
+        clicked
     }
 
     /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
@@ -3896,49 +3925,172 @@ fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
     );
 }
 
-/// Pane header segments: the zsh-style prompt on Mac; on Windows the PowerShell one from the
-/// shell's cwd, else the worktree path, else the repo name.
-fn header_segs<'a>(
-    platform: Platform,
-    (repo, branch, dirty): (&'a str, Option<&'a str>, bool),
-    name: &'a str,
-    shell_cwd: Option<&'a str>,
-    worktree: Option<&'a Path>,
-) -> Vec<twenty2nd_ui::widgets::Seg<'a>> {
-    match platform {
-        Platform::Mac => twenty2nd_ui::widgets::prompt_segs(repo, branch, dirty, name),
-        Platform::Windows => {
-            let wt = worktree.and_then(Path::to_str);
-            let cwd = shell_cwd.or(wt).unwrap_or(repo);
-            twenty2nd_ui::widgets::ps_prompt_segs(cwd, branch, dirty, name, PS_PATH_MAX_CHARS)
+/// Pane header button: 26 x 26, radius 6, `surface` plate on hover.
+pub(crate) const HEADER_BTN: f32 = 26.0;
+pub(crate) const HEADER_BTN_RADIUS: u8 = 6;
+/// Space between two header buttons.
+const HEADER_BTN_GAP: f32 = 2.0;
+/// Space between the status mark (or text) and the first button.
+const HEADER_BTN_LEAD: f32 = 8.0;
+/// The buttons' Lucide glyph size.
+const HEADER_ICON_GLYPH: f32 = 15.0;
+/// From the last button's plate to the pane's right edge.
+const HEADER_RIGHT_INSET: f32 = 10.0;
+/// The program icon (16 px logo or terminal glyph) and the space after it.
+const HEADER_ICON: f32 = 16.0;
+const HEADER_ICON_GAP: f32 = 8.0;
+/// The status mark's box (the spinner's diameter) and the space before it.
+const HEADER_MARK: f32 = 11.0;
+const HEADER_MARK_GAP: f32 = 6.0;
+/// Space between the title and whatever is right of it (status text, mark or a button).
+const HEADER_STATUS_GAP: f32 = 12.0;
+const HEADER_TITLE_SIZE: f32 = 14.0;
+const HEADER_STATUS_SIZE: f32 = 11.0;
+/// A title is cut only below this width (or its own, when shorter); buttons go first.
+const HEADER_TITLE_MIN: f32 = 96.0;
+/// Close stays on a pane at least this wide.
+const HEADER_CLOSE_MIN_W: f32 = 120.0;
+
+/// A pane header button, in the order they sit left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderButton {
+    SplitRight,
+    SplitDown,
+    Zoom,
+    Close,
+}
+
+impl HeaderButton {
+    /// Glyph, tooltip and command; the zoom button restores a `zoomed` pane.
+    fn spec(self, zoomed: bool) -> (Icon, &'static str, Command) {
+        match self {
+            HeaderButton::SplitRight => (Icon::Columns2, "Split right", Command::SplitRight),
+            HeaderButton::SplitDown => (Icon::Rows2, "Split down", Command::SplitDown),
+            HeaderButton::Zoom if zoomed => (Icon::Minimize2, "Restore", Command::ZoomPane),
+            HeaderButton::Zoom => (Icon::Maximize2, "Maximize", Command::ZoomPane),
+            HeaderButton::Close => (Icon::X, "Close pane", Command::ClosePane),
         }
     }
 }
 
-/// Longest path (in characters) a Windows pane header shows whole.
-const PS_PATH_MAX_CHARS: usize = 32;
-
-/// Colour of the pane header's right-hand label (`[id]`): a label, so `dim`.
-pub(crate) fn pane_header_label_color() -> Color32 {
-    t().dim
+/// What a pane header of a given width shows besides its icon and (possibly cut) title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeaderFit {
+    buttons: Vec<HeaderButton>,
+    /// The status text (the mark always stays).
+    status: bool,
 }
 
-/// The header's right text: `[id]`, `[id] exited 3`, `[…]` while the shell starts.
-pub fn pane_header_right(
-    id: SessionId,
-    exit: Option<twenty2nd_term::Exit>,
-    starting: bool,
-) -> String {
-    if starting {
-        return "[…]".to_owned();
+/// Fit a header `width` wide whose title is `title_w` and status text `status_w` wide
+/// (0: none), with a status mark or not. While the title would be cut below
+/// [`HEADER_TITLE_MIN`] (or its own width), split right, split down and maximize go in that
+/// order, then the status text; close stays on a pane at least [`HEADER_CLOSE_MIN_W`] wide.
+fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool) -> HeaderFit {
+    use HeaderButton as B;
+    let fixed = LAYOUT_PANE_PAD_X + HEADER_ICON + HEADER_ICON_GAP + HEADER_RIGHT_INSET;
+    let mark_w = if mark {
+        HEADER_MARK + HEADER_MARK_GAP
+    } else {
+        0.0
+    };
+    let want = title_w.min(HEADER_TITLE_MIN);
+    let close = width >= HEADER_CLOSE_MIN_W;
+    let all = [B::SplitRight, B::SplitDown, B::Zoom, B::Close];
+    let has_status = status_w > 0.0;
+    let mut tries: Vec<HeaderFit> = (0..4)
+        .map(|drop| HeaderFit {
+            buttons: all[drop..].to_vec(),
+            status: has_status,
+        })
+        .collect();
+    if has_status {
+        tries.push(HeaderFit {
+            buttons: vec![B::Close],
+            status: false,
+        });
     }
-    match exit {
-        Some(e) => match e.code {
-            Some(c) => format!("[{id}] exited {c}"),
-            None => format!("[{id}] exited"),
-        },
-        None => format!("[{id}]"),
+    let right = |f: &HeaderFit| {
+        let n = f.buttons.len() as f32;
+        let buttons = if n > 0.0 {
+            n * HEADER_BTN + (n - 1.0) * HEADER_BTN_GAP + HEADER_BTN_LEAD
+        } else {
+            0.0
+        };
+        let status = if f.status {
+            status_w + HEADER_STATUS_GAP
+        } else {
+            HEADER_STATUS_GAP
+        };
+        buttons + mark_w + status
+    };
+    let mut fit = tries
+        .iter()
+        .find(|f| width - fixed - right(f) >= want)
+        .unwrap_or_else(|| tries.last().expect("at least one try"))
+        .clone();
+    if !close {
+        fit.buttons.retain(|b| *b != B::Close);
     }
+    fit
+}
+
+/// The header's status text and its colour (ruling R7 via [`PaneStatus`]): `running`, with
+/// the run's age when known (`running · 4m`); `needs you`; `done`; nothing when quiet or
+/// without an agent.
+fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(String, Color32)> {
+    match status {
+        PaneStatus::Running => Some((
+            match age_secs {
+                Some(a) => format!("running · {}", short_age(a)),
+                None => "running".to_owned(),
+            },
+            t().running,
+        )),
+        PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
+        PaneStatus::Done => Some(("done".to_owned(), t().running)),
+        PaneStatus::Idle | PaneStatus::None => None,
+    }
+}
+
+/// `42s`, `4m`, `1h 2m`.
+fn short_age(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// The pane header's program icon in `rect` (16 px): the agent's logo, or the terminal
+/// glyph in `faint` for a plain shell.
+fn paint_header_icon(painter: &egui::Painter, rect: Rect, program: crate::tabs::Program) {
+    use crate::tabs::Program;
+    use twenty2nd_ui::logos::Logo;
+    let logo = match program {
+        Program::Claude => Logo::Claude,
+        Program::Codex => Logo::OpenAi,
+        Program::Shell => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                Icon::Terminal.to_string(),
+                twenty2nd_ui::fonts::icon(HEADER_ICON - 1.0),
+                t().faint,
+            );
+            return;
+        }
+    };
+    let ctx = painter.ctx();
+    // 32 px on a 2x display, so the 16 pt logo is never scaled up.
+    let px = if ctx.pixels_per_point() >= 1.5 {
+        32
+    } else {
+        16
+    };
+    let tex = twenty2nd_ui::logos::texture(ctx, logo, px, t().dark);
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
 }
 
 /// Remove this frame's app shortcuts from the input (so terminals never see them) and return
@@ -4346,71 +4498,6 @@ mod tests {
             )),
             _ => None,
         }
-    }
-
-    #[test]
-    fn mac_header_unchanged() {
-        let segs = header_segs(
-            Platform::Mac,
-            ("repo", Some("feat/x"), true),
-            "zsh",
-            Some("C:/ignored"),
-            Some(Path::new("/ignored")),
-        );
-        let got: Vec<(&str, _)> = segs.iter().map(|s| (s.text.as_ref(), s.color)).collect();
-        assert_eq!(
-            got,
-            [
-                ("➜", t().running),
-                (" repo", t().dim),
-                (" git:(", t().faint),
-                ("feat/x", t().fg),
-                (")", t().faint),
-                (" ✗", t().waiting),
-                (" zsh", t().fg),
-            ]
-        );
-    }
-
-    #[test]
-    fn windows_header_prefers_shell_cwd_then_worktree_then_repo() {
-        let wt = Path::new(r"C:\wt\repo");
-        let b = ("repo", Some("main"), false);
-        let text = |s: Vec<twenty2nd_ui::widgets::Seg>| {
-            s.iter().map(|s| s.text.to_string()).collect::<String>()
-        };
-        assert_eq!(
-            text(header_segs(
-                Platform::Windows,
-                b,
-                "pwsh",
-                Some(r"D:\x"),
-                Some(wt)
-            )),
-            r"PS D:\x [main]> pwsh"
-        );
-        assert_eq!(
-            text(header_segs(Platform::Windows, b, "pwsh", None, Some(wt))),
-            r"PS C:\wt\repo [main]> pwsh"
-        );
-        assert_eq!(
-            text(header_segs(Platform::Windows, b, "pwsh", None, None)),
-            "PS repo [main]> pwsh"
-        );
-    }
-
-    #[test]
-    fn pane_header_right_cases() {
-        assert_eq!(pane_header_right(1, None, false), "[1]");
-        assert_eq!(
-            pane_header_right(3, Some(twenty2nd_term::Exit { code: Some(3) }), false),
-            "[3] exited 3"
-        );
-        assert_eq!(
-            pane_header_right(3, Some(twenty2nd_term::Exit { code: None }), false),
-            "[3] exited"
-        );
-        assert_eq!(pane_header_right(7, None, true), "[…]");
     }
 
     /// A tab's capsule carries its focused session's display title and program, and the most
