@@ -12,6 +12,7 @@ use twenty2nd_ui::tokens::{
     LAYOUT_TITLE_HEIGHT,
 };
 
+use crate::settings::{TabBarPosition, Visibility};
 use crate::theme::t;
 
 /// Room the native traffic lights take at the left of the title row (macOS).
@@ -60,15 +61,29 @@ pub struct FrameLayout {
 /// Mac the title cell keeps `HIDDEN_TITLE_WIDTH` for the traffic lights and the sidebar
 /// toggle; on Windows the tab bar takes the whole row.
 pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLayout {
+    frame_layout_with(window, p, sidebar_hidden, LAYOUT_TITLE_HEIGHT)
+}
+
+/// [`frame_layout`] with a title strip `strip_h` tall over the main column (see
+/// [`title_strip_height`]): `tabbar` is that strip and `main` starts under it. The Mac title
+/// cell over the sidebar keeps `LAYOUT_TITLE_HEIGHT` for the traffic lights.
+pub fn frame_layout_with(
+    window: Rect,
+    p: Platform,
+    sidebar_hidden: bool,
+    strip_h: f32,
+) -> FrameLayout {
     let side_w = if sidebar_hidden {
         0.0
     } else {
         LAYOUT_SIDEBAR_WIDTH.min(window.width()).max(0.0)
     };
     let title_h = LAYOUT_TITLE_HEIGHT.min(window.height());
-    let status_top = (window.max.y - LAYOUT_STATUS_HEIGHT).max(window.min.y + title_h);
+    let strip_h = strip_h.clamp(0.0, window.height().max(0.0));
+    let status_top = (window.max.y - LAYOUT_STATUS_HEIGHT).max(window.min.y + title_h.max(strip_h));
     let split_x = window.min.x + side_w;
-    let top = window.min.y + title_h;
+    let cell_top = window.min.y + title_h;
+    let top = window.min.y + strip_h;
     // Where the title cell ends and the tab bar starts.
     let cell_x = match p {
         Platform::Mac if sidebar_hidden => {
@@ -77,7 +92,10 @@ pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLay
         _ => split_x,
     };
     let (title_cell, side_top) = match p {
-        Platform::Mac => (Rect::from_min_max(window.min, pos2(cell_x, top)), top),
+        Platform::Mac => (
+            Rect::from_min_max(window.min, pos2(cell_x, cell_top)),
+            cell_top,
+        ),
         Platform::Windows => (
             Rect::from_min_max(window.min, pos2(cell_x, window.min.y)),
             window.min.y,
@@ -91,6 +109,26 @@ pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLay
         status: Rect::from_min_max(pos2(window.min.x, status_top), window.max),
     }
 }
+
+/// Height of the title strip over the main column: the tab bar's row while it sits Above
+/// (Always / On hover); a 36 px strip (sidebar toggle, eye and ⌘, drag area) while the tabs
+/// sit Left / Right / Below; a 12 px drag strip while the bars are Hidden, except on Mac with
+/// the sidebar hidden, where the traffic lights and the toggle keep 36 px.
+pub fn title_strip_height(
+    _position: TabBarPosition,
+    behaviour: Visibility,
+    p: Platform,
+    sidebar_hidden: bool,
+) -> f32 {
+    match behaviour {
+        Visibility::Hidden if !(p == Platform::Mac && sidebar_hidden) => HIDDEN_STRIP_H,
+        // Above: the bar is the title row; elsewhere the strip keeps the bar's height.
+        _ => LAYOUT_TITLE_HEIGHT,
+    }
+}
+
+/// The title strip's height while the tab bars are hidden: a window drag strip.
+pub const HIDDEN_STRIP_H: f32 = 12.0;
 
 /// Left edge of the Doto `22nd` in the title cell.
 pub fn title_x(rect: Rect) -> f32 {
@@ -145,8 +183,10 @@ pub fn icon_button(
     icon: Icon,
     tip: &str,
 ) -> egui::Response {
+    // Click and drag: a press that moves on the button stays the button's, never falling
+    // through to a window drag area under it (the Mac title cell's toggle).
     let resp = ui
-        .interact(rect, id, Sense::click())
+        .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tip);
     if resp.hovered() {

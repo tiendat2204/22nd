@@ -30,7 +30,9 @@ use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
-use crate::settings::{Outline, PaneStyle, Prefs, Settings, SharedSettings, Visibility};
+use crate::settings::{
+    Outline, PaneStyle, Prefs, Settings, SharedSettings, TabBarPosition, Visibility,
+};
 use crate::settings_window::SettingsWindow;
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
@@ -417,8 +419,12 @@ pub struct WorkspaceView {
     panes_area: Rect,
     /// The main column (tab bars and panes) of the last frame, which the groups divide.
     groups_area: Rect,
-    /// Each group's body (below its bar) in the last frame.
+    /// Each group's body (beside its bar) in the last frame.
     group_bodies: Vec<(GroupId, Rect)>,
+    /// Each group's tab bar in the last frame (`Rect::NOTHING` while the bars are hidden).
+    group_bars: Vec<(GroupId, Rect)>,
+    /// The window frame as last drawn (its title strip follows the tab bar settings).
+    frame: chrome::FrameLayout,
     /// Each group's pane area (its body inside the gap) in the last frame, used to check
     /// in-tab splits.
     pane_areas: Vec<(GroupId, Rect)>,
@@ -553,6 +559,8 @@ impl WorkspaceView {
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
             group_bodies: Vec::new(),
+            group_bars: Vec::new(),
+            frame: chrome::frame_layout(Rect::ZERO, Platform::CURRENT, false),
             pane_areas: Vec::new(),
             message: None,
             shell,
@@ -901,7 +909,14 @@ impl WorkspaceView {
         }
 
         let hidden = self.sidebar_hidden();
-        let frame = chrome::frame_layout(ui.max_rect(), self.platform, hidden);
+        let strip_h = chrome::title_strip_height(
+            self.prefs.tab_bar_position,
+            self.prefs.tab_bar_behaviour,
+            self.platform,
+            hidden,
+        );
+        let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
+        self.frame = frame;
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
             if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
@@ -922,7 +937,14 @@ impl WorkspaceView {
         let panes = frame.main;
         self.panes_area = panes;
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
-            self.groups_ui(ui, frame.tabbar, panes);
+            if self.bars_in_title_row() {
+                self.groups_ui(ui, frame.tabbar, panes);
+            } else {
+                // Only the tabs move (spec call 3): the title row keeps its strip.
+                self.title_strip_ui(ui, frame.tabbar);
+                let top = Rect::from_min_max(panes.min, egui::pos2(panes.max.x, panes.min.y));
+                self.groups_ui(ui, top, panes);
+            }
         }
         self.status_line(ui, frame.status, &model);
         if !hidden {
@@ -2460,8 +2482,58 @@ impl WorkspaceView {
         }
     }
 
-    /// The main column: the selected worktree's tab groups, each a tab bar over its panes,
-    /// the dividers between groups, then tab drag-and-drop on top.
+    /// Whether the top groups' tab bars are the title row (tab bar Above, shown).
+    fn bars_in_title_row(&self) -> bool {
+        self.prefs.tab_bar_position == TabBarPosition::Above
+            && self.prefs.tab_bar_behaviour != Visibility::Hidden
+    }
+
+    /// The title strip while the tab bars are not the title row: Left / Right / Below keep a
+    /// bar-high strip with the sidebar toggle (Windows: at its left), the eye and ⌘ at its
+    /// right and a drag area elsewhere; Hidden keeps a plain drag strip.
+    fn title_strip_ui(&mut self, ui: &mut egui::Ui, strip: Rect) {
+        if self.prefs.tab_bar_behaviour == Visibility::Hidden {
+            ui.painter_at(strip).rect_filled(strip, 0.0, t().bg);
+            chrome::drag_area(ui, strip, egui::Id::unique("22nd-title-strip-drag"));
+            return;
+        }
+        let toggle = self.platform == Platform::Windows;
+        let mut opts = tabs::TabBarOptions::new("22nd-title-strip");
+        opts.new_tab_plate = false;
+        opts.platform = self.platform;
+        opts.title_buttons = Some(tabs::TitleButtons {
+            changes_dot: self
+                .layout
+                .selected
+                .as_deref()
+                .is_some_and(|wt| self.header_parts(wt).2),
+        });
+        if toggle {
+            opts.leading = chrome::TOGGLE_LEADING;
+        }
+        let action = tabs::title_strip(ui, strip, &opts);
+        if toggle {
+            let slot = chrome::bar_toggle_slot(strip);
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                && !self.epoch_pending
+            {
+                self.run(Command::ToggleSidebar);
+            }
+        }
+        // Window-wide: the keyboard stays with the group that had it.
+        if let Some(action) = action.filter(|_| !self.epoch_pending) {
+            match action {
+                TabAction::Changes => self.run(Command::ToggleChanges),
+                TabAction::Launcher if self.launcher.is_none() => self.run(Command::OpenLauncher),
+                _ => {}
+            }
+        }
+    }
+
+    /// The main column: the selected worktree's tab groups, each a tab bar beside its panes
+    /// (at the tab bar position; none while hidden), the dividers between groups, then tab
+    /// drag-and-drop on top. `bar_row` is the title row when the top bars are in it.
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
         self.groups_area = column;
@@ -2480,9 +2552,16 @@ impl WorkspaceView {
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
         let mut pane_clicks = Vec::new();
+        let title_row = self.bars_in_title_row();
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
         for (id, rect) in rects {
-            let (mut bar, body) = group_view::bar_and_body(rect);
-            let top_row = bar.min.y <= column.min.y + 0.5;
+            let (mut bar, body) = if hidden_bars {
+                // No bars at all: the body is the whole group; shortcuts still switch tabs.
+                (Rect::NOTHING, rect)
+            } else {
+                group_view::bar_and_body(rect, self.prefs.tab_bar_position)
+            };
+            let top_row = title_row && bar.min.y <= column.min.y + 0.5;
             if top_row {
                 // Mac with the sidebar hidden: the title cell (traffic lights, toggle) holds
                 // the top row's left end; the bar starts after it, the body keeps full width.
@@ -2493,14 +2572,19 @@ impl WorkspaceView {
             let toggle =
                 self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
             let corner = top_row && bar.max.x >= column.max.x - 0.5;
-            let (opts, count, action) =
-                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
-            if let Some(a) = action {
-                actions.push((id, a));
-            }
+            let (visible, count, vertical) = if hidden_bars {
+                (Vec::new(), self.group_tab_count(id), false)
+            } else {
+                let (opts, count, action) =
+                    self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
+                if let Some(a) = action {
+                    actions.push((id, a));
+                }
+                (tabs::visible_tabs(ui.ctx(), &opts), count, opts.vertical)
+            };
             #[cfg(test)]
             let before = self.group_shape();
-            let clicks = self.panes(ui, body, pane_area(body, column), id, id == focused);
+            let clicks = self.panes(ui, body, pane_area(body, column, bar), id, id == focused);
             #[cfg(test)]
             assert_eq!(self.group_shape(), before, "group {id:?} changed mid-frame");
             pane_clicks.push((id, clicks));
@@ -2508,14 +2592,16 @@ impl WorkspaceView {
                 id,
                 bar,
                 body,
-                tabs: tabs::visible_tabs(ui.ctx(), &opts),
+                tabs: visible,
                 count,
+                vertical,
             });
         }
         self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        self.group_bars = geoms.iter().map(|g| (g.id, g.bar)).collect();
         self.pane_areas = geoms
             .iter()
-            .map(|g| (g.id, pane_area(g.body, column)))
+            .map(|g| (g.id, pane_area(g.body, column, g.bar)))
             .collect();
         self.group_dividers(ui, column);
         // Bar actions and pane clicks run after every group is drawn, so no group changes
@@ -2576,6 +2662,12 @@ impl WorkspaceView {
         });
         opts.drag_source = (!self.epoch_pending).then_some(group.0);
         opts.drag_window = top_row;
+        opts.show_status = self.prefs.status_on_tabs;
+        opts.icons = self.prefs.coloured_tab_icons;
+        opts.vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
         opts.focus = match (groups, focused) {
             (0 | 1, _) => tabs::BarFocus::Only,
             (_, true) => tabs::BarFocus::Focused,
@@ -2584,7 +2676,14 @@ impl WorkspaceView {
         if toggle {
             opts.leading = chrome::TOGGLE_LEADING;
         }
-        let action = tabs::show(ui, rect, &infos, active, &opts);
+        // "Show on hover": the room stays reserved (the grid never resizes); the tabs show
+        // while the pointer is in it or a tab is being dragged.
+        let action = if tabs::bar_shown(ui, rect, self.prefs.tab_bar_behaviour) {
+            tabs::show(ui, rect, &infos, active, &opts)
+        } else {
+            tabs::show_idle(ui, rect, &opts);
+            None
+        };
         if toggle {
             let slot = chrome::bar_toggle_slot(rect);
             let hidden = self.sidebar_hidden();
@@ -2595,6 +2694,16 @@ impl WorkspaceView {
             }
         }
         (opts, infos.len(), action)
+    }
+
+    /// How many tabs group `group` of the selected worktree holds.
+    fn group_tab_count(&self, group: GroupId) -> usize {
+        self.layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.group(group))
+            .map_or(0, |g| g.tabs.len())
     }
 
     /// A click on group `group`'s bar: it takes the focus, then the action runs there.
@@ -4119,23 +4228,25 @@ fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
 
 /// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
 /// meets another group, where the group divider already is that gap. `column` is the area
-/// the groups share.
-fn pane_area(body: Rect, column: Rect) -> Rect {
+/// the groups share; `bar` the group's tab bar (`Rect::NOTHING` when hidden), whose edge
+/// keeps the gap.
+fn pane_area(body: Rect, column: Rect, bar: Rect) -> Rect {
     let gap = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
-    let outer = |edge: f32, of_column: f32| {
-        if (edge - of_column).abs() <= 0.5 {
+    // A gap on the column's outer edges and on the edge the group's bar is on.
+    let outer = |edge: f32, of_column: f32, of_bar: f32| {
+        if (edge - of_column).abs() <= 0.5 || (edge - of_bar).abs() <= 0.5 {
             gap
         } else {
             0.0
         }
     };
     let min = egui::pos2(
-        body.min.x + outer(body.min.x, column.min.x),
-        body.min.y + gap,
+        body.min.x + outer(body.min.x, column.min.x, bar.max.x),
+        body.min.y + outer(body.min.y, column.min.y, bar.max.y),
     );
     let max = egui::pos2(
-        body.max.x - outer(body.max.x, column.max.x),
-        body.max.y - outer(body.max.y, column.max.y),
+        body.max.x - outer(body.max.x, column.max.x, bar.min.x),
+        body.max.y - outer(body.max.y, column.max.y, bar.min.y),
     );
     Rect::from_min_max(min, max.max(min))
 }

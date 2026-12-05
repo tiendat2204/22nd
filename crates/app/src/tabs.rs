@@ -4,7 +4,9 @@
 //! row's top-right bar, the changes eye and the ⌘ launcher). One bar per tab group: tabs drag
 //! between bars (see [`TabDrag`]).
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, PointerButton, Rect, Sense};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CursorIcon, PointerButton, Pos2, Rect, Sense,
+};
 use twenty2nd_proto::{AgentKind, SessionInfo};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
@@ -19,6 +21,7 @@ use crate::chrome;
 use crate::controls::{self, Action};
 use crate::draw;
 use crate::pane_status::PaneStatus;
+use crate::settings::{TabIcons, Visibility};
 use crate::shortcuts::{self, Command, Platform};
 use crate::theme::t;
 
@@ -255,6 +258,7 @@ fn paint_capsule(
     program: Program,
     fill: Color32,
     raised: bool,
+    coloured: bool,
 ) {
     if raised {
         let shade = if t().dark { t().term_bg } else { t().fg };
@@ -279,7 +283,11 @@ fn paint_capsule(
             t().fg.gamma_multiply(0.06),
         );
     }
-    let (plate, ink) = program_plate(t(), program);
+    let (plate, ink) = if coloured {
+        program_plate(t(), program)
+    } else {
+        (t().surface, t().faint)
+    };
     painter.rect_filled(l.icon, ICON_RADIUS, plate);
     paint_logo(painter, l.icon, program, LOGO, Some(ink));
 }
@@ -395,6 +403,12 @@ pub struct TabBarOptions {
     /// caller draws there.
     pub leading: f32,
     pub focus: BarFocus,
+    /// Capsules carry their status mark (Settings → "Status on tabs"); close on hover stays.
+    pub show_status: bool,
+    /// Which capsules draw their program plate in colour (Settings → "Coloured tab icons").
+    pub icons: TabIcons,
+    /// A vertical list beside the panes (tab bar position Left / Right).
+    pub vertical: bool,
 }
 
 impl TabBarOptions {
@@ -410,6 +424,9 @@ impl TabBarOptions {
             drag_window: true,
             leading: 0.0,
             focus: BarFocus::Only,
+            show_status: true,
+            icons: TabIcons::Always,
+            vertical: false,
         }
     }
 
@@ -520,6 +537,37 @@ pub fn drop_slot(visible: &[(usize, Rect)], count: usize, x: f32) -> usize {
         .map(|(i, _)| *i)
         .or_else(|| visible.last().map(|(i, _)| i + 1))
         .unwrap_or(count)
+}
+
+/// [`drop_slot`] along the bar's axis: `pos.y` in a vertical bar, `pos.x` otherwise.
+pub fn drop_slot_at(visible: &[(usize, Rect)], count: usize, pos: Pos2, vertical: bool) -> usize {
+    if !vertical {
+        return drop_slot(visible, count, pos.x);
+    }
+    visible
+        .iter()
+        .find(|(_, r)| pos.y < r.center().y)
+        .map(|(i, _)| *i)
+        .or_else(|| visible.last().map(|(i, _)| i + 1))
+        .unwrap_or(count)
+}
+
+/// [`slot_x`] along the bar's axis: the slot's top edge in a vertical bar.
+pub fn slot_pos(visible: &[(usize, Rect)], slot: usize, bar: Rect, vertical: bool) -> f32 {
+    if !vertical {
+        return slot_x(visible, slot, bar);
+    }
+    visible
+        .iter()
+        .find(|(i, _)| *i == slot)
+        .map(|(_, r)| r.min.y)
+        .or_else(|| {
+            visible
+                .iter()
+                .find(|(i, _)| i + 1 == slot)
+                .map(|(_, r)| r.max.y)
+        })
+        .unwrap_or(bar.min.y)
 }
 
 /// Where the insertion mark for `slot` goes: the left edge of that tab, or the right edge of
@@ -684,10 +732,182 @@ impl Plan {
     }
 }
 
+/// Whether a capsule draws its program plate in colour under `icons` (else a `surface` plate
+/// with a `faint` glyph).
+fn coloured_icon(icons: TabIcons, active: bool) -> bool {
+    match icons {
+        TabIcons::Always => true,
+        TabIcons::ActiveOnly => active,
+        TabIcons::Never => false,
+    }
+}
+
+/// Whether `info`'s capsule carries a status mark under `opts`.
+fn shows_mark(info: &TabInfo, opts: &TabBarOptions) -> bool {
+    opts.show_status && info.status.shows_mark()
+}
+
+/// What every capsule of one bar shares while it is drawn.
+struct Strip<'a> {
+    /// Clipped to the scrolling strip.
+    painter: &'a egui::Painter,
+    viewport: Rect,
+    font: egui::FontId,
+    sense: Sense,
+    time: f64,
+    active: usize,
+    opts: &'a TabBarOptions,
+}
+
+/// Tab `i` (`info`) at `tab` (its slot at the current scroll), clickable where `vis`: the
+/// capsule, title, status mark, close on hover, drag payload. Returns what was clicked.
+fn draw_tab(
+    ui: &mut egui::Ui,
+    s: &Strip,
+    i: usize,
+    info: &TabInfo,
+    tab: Rect,
+    vis: Rect,
+) -> Option<TabAction> {
+    let opts = s.opts;
+    let mark = Option::<MarkKind>::from(info.status).filter(|_| shows_mark(info, opts));
+    let l = CapsuleLayout::new(tab, mark.is_some());
+    let label = draw::fit_width(s.painter, &info.title, s.font.clone(), l.title.width());
+    let mut resp = ui
+        .interact(vis, opts.tab_id(i), s.sense)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if label != info.title {
+        resp = resp.on_hover_text(&info.title);
+    }
+    if let Some(source) = opts.drag_source {
+        if resp.drag_started_by(PointerButton::Primary) {
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                TabDrag {
+                    source,
+                    index: i,
+                    key: info.key,
+                    label: info.title.clone(),
+                },
+            );
+        }
+    }
+    // Hovered even while the pointer is on the close plate (a widget above the tab).
+    let hovered = ui.rect_contains_pointer(vis) && !egui::DragAndDrop::has_any_payload(ui.ctx());
+    let (fill, fg, raised) = capsule_style(i == s.active, opts.focus, hovered);
+    let coloured = coloured_icon(opts.icons, i == s.active);
+    paint_capsule(s.painter, &l, info.program, fill, raised, coloured);
+    if !label.is_empty() {
+        s.painter
+            .with_clip_rect(l.title.intersect(s.viewport))
+            .text(
+                pos2(l.title.min.x, l.title.center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                s.font.clone(),
+                fg,
+            );
+    }
+    if let (Some(kind), Some(m)) = (mark, l.mark) {
+        status_mark(s.painter, m.center(), kind, s.time, t());
+    }
+    // The close plate shows on hover; one cut by the strip's edge is not drawn (nor
+    // clickable).
+    let closed = hovered
+        && s.viewport.contains_rect(l.close)
+        && controls::in_rect(ui, l.close, false, |ui| {
+            controls::button(ui, close_action(info), true)
+                .on_hover_text("Close tab (⌘⇧W)")
+                .clicked()
+        });
+    let mut action = None;
+    if closed {
+        action = Some(TabAction::Close(i));
+    } else if resp.clicked() {
+        action = Some(TabAction::Select(i));
+    }
+    // Middle click closes. TODO(context menu): a right click may open one later.
+    if resp.clicked_by(PointerButton::Middle) {
+        action = Some(TabAction::Close(i));
+    }
+    action
+}
+
+/// The new-tab plate in `new` (its cell, padding included); records it for the launcher.
+fn draw_new_plate(ui: &mut egui::Ui, new: Rect, opts: &TabBarOptions) -> bool {
+    let at = new.shrink2(vec2(CELL_PAD, 0.0));
+    ui.data_mut(|d| d.insert_temp(opts.new_plate_id(), at));
+    controls::in_rect(ui, at, false, |ui| {
+        controls::button(ui, Action::NewTab, false)
+            .on_hover_text("Open (⌘T): new tab, tabs, worktrees, commands")
+            .clicked()
+    })
+}
+
+/// The bar's buttons in `tools_rect` (at its right end), as icons or one `…` menu, centred
+/// in its height. Painted with `painter` (clipped to the bar's row). Returns what was clicked.
+fn draw_tools(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    tools_rect: Rect,
+    (mode, tools_w): (ToolsMode, f32),
+    tools: &[Tool],
+    opts: &TabBarOptions,
+) -> Option<TabAction> {
+    let mut action = None;
+    if mode == ToolsMode::Overflow {
+        let inner = tools_rect.shrink2(vec2(10.0, 0.0));
+        controls::in_rect(ui, inner, false, |ui| {
+            let more =
+                controls::button(ui, Action::GroupMenu, false).on_hover_text("Group actions");
+            egui::Popup::menu(&more).show(|ui| {
+                for tool in tools {
+                    // The tooltip already names the key.
+                    if widgets::text_button(ui, &tool.tip).clicked() {
+                        action = Some(tool.action);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        return action;
+    }
+    let cy = tools_rect.center().y;
+    let mut x = tools_rect.max.x - tools_w + TOOL_PAD;
+    for (i, tool) in tools.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x, cy - TOOL / 2.0), vec2(TOOL, TOOL));
+        x += TOOL + TOOL_GAP;
+        let id = opts.id_salt.with(("tool", i));
+        if chrome::icon_button(ui, painter, r, id, tool.icon, &tool.tip).clicked() {
+            action = Some(tool.action);
+        }
+        if tool.dot {
+            painter.circle_filled(
+                pos2(r.max.x - DOT_INSET, r.min.y + DOT_INSET),
+                DOT_D / 2.0,
+                t().accent,
+            );
+        }
+    }
+    action
+}
+
+/// The focused group's accent rule along the top of `rect`.
+fn paint_accent(painter: &egui::Painter, rect: Rect, opts: &TabBarOptions) {
+    if opts.focus == BarFocus::Focused {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width(), ACCENT_H)),
+            0.0,
+            t().fg,
+        );
+    }
+}
+
 /// Draw the tab bar for `tabs` with `active` highlighted inside `rect`. Tabs shrink and
 /// ellipsize, then the strip scrolls (wheel / trackpad), keeping the active tab in view. The
-/// plain empty strip drags the window when `opts.drag_window`. Everything stays inside `rect`, right of `opts.leading`
-/// (that slot is the caller's: nothing is painted or sensed there).
+/// plain empty strip drags the window when `opts.drag_window`. Everything stays inside `rect`,
+/// right of `opts.leading` (that slot is the caller's: nothing is painted or sensed there).
+/// With `opts.vertical` the tabs stack top to bottom instead (see [`show_vertical`]).
 pub fn show(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -695,6 +915,9 @@ pub fn show(
     active: usize,
     opts: &TabBarOptions,
 ) -> Option<TabAction> {
+    if opts.vertical {
+        return show_vertical(ui, rect, tabs, active, opts);
+    }
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
@@ -703,7 +926,7 @@ pub fn show(
     let natural: Vec<f32> = tabs
         .iter()
         .map(|t| {
-            let w = fixed_w(t.status.shows_mark()) + draw::width(&painter, &t.title, font.clone());
+            let w = fixed_w(shows_mark(t, opts)) + draw::width(&painter, &t.title, font.clone());
             w.min(CAP_GAP + MAX_CAP_W)
         })
         .collect();
@@ -754,88 +977,30 @@ pub fn show(
     }
     ui.data_mut(|d| d.insert_temp(state_id, (offset, Some((active, tabs.len())))));
 
-    let strip = painter.with_clip_rect(plan.viewport);
-    let mut visible = Vec::new();
-    let sense = if opts.drag_source.is_some() {
-        Sense::click_and_drag()
-    } else {
-        Sense::click()
+    let strip_painter = painter.with_clip_rect(plan.viewport);
+    let strip = Strip {
+        painter: &strip_painter,
+        viewport: plan.viewport,
+        font,
+        sense: tab_sense(opts),
+        time: ui.input(|i| i.time),
+        active,
+        opts,
     };
-    let time = ui.input(|i| i.time);
+    let mut visible = Vec::new();
     for (i, info) in tabs.iter().enumerate() {
         let Some((tab, vis)) = plan.visible_tab(i, offset) else {
             continue;
         };
         visible.push((i, vis));
-        let mark = Option::<MarkKind>::from(info.status).filter(|_| info.status.shows_mark());
-        let l = CapsuleLayout::new(tab, mark.is_some());
-        let label = draw::fit_width(&painter, &info.title, font.clone(), l.title.width());
-        let mut resp = ui
-            .interact(vis, opts.tab_id(i), sense)
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if label != info.title {
-            resp = resp.on_hover_text(&info.title);
-        }
-        if let Some(source) = opts.drag_source {
-            if resp.drag_started_by(PointerButton::Primary) {
-                egui::DragAndDrop::set_payload(
-                    ui.ctx(),
-                    TabDrag {
-                        source,
-                        index: i,
-                        key: info.key,
-                        label: info.title.clone(),
-                    },
-                );
-            }
-        }
-        // Hovered even while the pointer is on the close plate (a widget above the tab).
-        let hovered =
-            ui.rect_contains_pointer(vis) && !egui::DragAndDrop::has_any_payload(ui.ctx());
-        let (fill, fg, raised) = capsule_style(i == active, opts.focus, hovered);
-        paint_capsule(&strip, &l, info.program, fill, raised);
-        if !label.is_empty() {
-            strip.with_clip_rect(l.title.intersect(plan.viewport)).text(
-                pos2(l.title.min.x, l.title.center().y),
-                Align2::LEFT_CENTER,
-                &label,
-                font.clone(),
-                fg,
-            );
-        }
-        if let (Some(kind), Some(m)) = (mark, l.mark) {
-            status_mark(&strip, m.center(), kind, time, t());
-        }
-        // The close plate shows on hover; one cut by the strip's edge is not drawn (nor
-        // clickable).
-        let closed = hovered
-            && plan.viewport.contains_rect(l.close)
-            && controls::in_rect(ui, l.close, false, |ui| {
-                controls::button(ui, close_action(info), true)
-                    .on_hover_text("Close tab (⌘⇧W)")
-                    .clicked()
-            });
-        if closed {
-            action = Some(TabAction::Close(i));
-        } else if resp.clicked() {
-            action = Some(TabAction::Select(i));
-        }
-        // Middle click closes. TODO(context menu): a right click may open one later.
-        if resp.clicked_by(PointerButton::Middle) {
-            action = Some(TabAction::Close(i));
+        if let Some(a) = draw_tab(ui, &strip, i, info, tab, vis) {
+            action = Some(a);
         }
     }
     ui.data_mut(|d| d.insert_temp(opts.rects_id(), visible));
     let after_tabs = plan.new.map_or(plan.viewport.max.x, |n| n.min.x);
     if let Some(new) = plan.new {
-        let at = new.shrink2(vec2(CELL_PAD, 0.0));
-        ui.data_mut(|d| d.insert_temp(opts.new_plate_id(), at));
-        let clicked = controls::in_rect(ui, new.shrink2(vec2(CELL_PAD, 0.0)), false, |ui| {
-            controls::button(ui, Action::NewTab, false)
-                .on_hover_text("Open (⌘T): new tab, tabs, worktrees, commands")
-                .clicked()
-        });
-        if clicked {
+        if draw_new_plate(ui, new, opts) {
             action = Some(TabAction::New);
         }
         vline(&painter, new.max.x - 0.5, new.y_range(), t().rule);
@@ -849,49 +1014,231 @@ pub fn show(
         chrome::drag_area(ui, fill, opts.drag_id());
     }
     if let Some(tools_rect) = plan.tools {
-        if mode == ToolsMode::Overflow {
-            let inner = tools_rect.shrink2(vec2(10.0, 0.0));
-            controls::in_rect(ui, inner, false, |ui| {
-                let more =
-                    controls::button(ui, Action::GroupMenu, false).on_hover_text("Group actions");
-                egui::Popup::menu(&more).show(|ui| {
-                    for tool in &tools {
-                        // The tooltip already names the key.
-                        if widgets::text_button(ui, &tool.tip).clicked() {
-                            action = Some(tool.action);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        } else {
-            let mut x = tools_rect.max.x - tools_w + TOOL_PAD;
-            for (i, tool) in tools.iter().enumerate() {
-                let r =
-                    Rect::from_min_size(pos2(x, rect.center().y - TOOL / 2.0), vec2(TOOL, TOOL));
-                x += TOOL + TOOL_GAP;
-                let id = opts.id_salt.with(("tool", i));
-                if chrome::icon_button(ui, &painter, r, id, tool.icon, &tool.tip).clicked() {
-                    action = Some(tool.action);
-                }
-                if tool.dot {
-                    painter.circle_filled(
-                        pos2(r.max.x - DOT_INSET, r.min.y + DOT_INSET),
-                        DOT_D / 2.0,
-                        t().accent,
-                    );
-                }
-            }
+        if let Some(a) = draw_tools(ui, &painter, tools_rect, (mode, tools_w), &tools, opts) {
+            action = Some(a);
         }
     }
     hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
-    if opts.focus == BarFocus::Focused {
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(rect.width(), ACCENT_H)),
-            0.0,
-            t().fg,
-        );
+    paint_accent(&painter, rect, opts);
+    action
+}
+
+/// Tabs sense clicks, and drags when they can be dragged.
+fn tab_sense(opts: &TabBarOptions) -> Sense {
+    if opts.drag_source.is_some() {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
     }
+}
+
+/// Height of one tab's slot in a vertical bar: a capsule and the gap after it.
+const V_SLOT: f32 = CAP_H + CAP_GAP;
+
+/// Where everything sits in a vertical bar (tab bar position Left / Right): the tabs stacked
+/// top to bottom in a scrolling strip, the `+` and the bar's buttons in a footer row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VPlan {
+    pub viewport: Rect,
+    /// Tab slots at scroll offset 0 (may run past `viewport`); each holds a capsule centred in
+    /// it, `CAP_GAP` in from the column's sides.
+    pub tabs: Vec<Rect>,
+    pub content_h: f32,
+    pub footer: Option<Rect>,
+}
+
+impl VPlan {
+    pub fn new(rect: Rect, count: usize, footer: bool) -> Self {
+        let footer_h = if footer {
+            twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT.min(rect.height().max(0.0))
+        } else {
+            0.0
+        };
+        let split = rect.max.y - footer_h;
+        let viewport = Rect::from_min_max(rect.min, pos2(rect.max.x, split.max(rect.min.y)));
+        let right = (rect.max.x - CAP_GAP).max(rect.min.x);
+        let tabs = (0..count)
+            .map(|i| {
+                let y = viewport.min.y + i as f32 * V_SLOT;
+                Rect::from_min_max(pos2(rect.min.x, y), pos2(right, y + V_SLOT))
+            })
+            .collect();
+        Self {
+            viewport,
+            tabs,
+            content_h: count as f32 * V_SLOT,
+            footer: footer.then(|| Rect::from_min_max(pos2(rect.min.x, split), rect.max)),
+        }
+    }
+
+    pub fn max_offset(&self) -> f32 {
+        (self.content_h - self.viewport.height()).max(0.0)
+    }
+
+    /// The offset that brings tab `i` fully into view from `offset`.
+    pub fn reveal(&self, i: usize, offset: f32) -> f32 {
+        let Some(t) = self.tabs.get(i) else {
+            return offset;
+        };
+        let (a, b) = (t.min.y - self.viewport.min.y, t.max.y - self.viewport.min.y);
+        let vh = self.viewport.height();
+        let o = if a < offset {
+            a
+        } else if b > offset + vh {
+            b - vh
+        } else {
+            offset
+        };
+        o.clamp(0.0, self.max_offset())
+    }
+
+    /// The part of tab `i` that is visible and so clickable at `offset`.
+    pub fn visible_tab(&self, i: usize, offset: f32) -> Option<(Rect, Rect)> {
+        let t = self.tabs[i].translate(vec2(0.0, -offset));
+        let vis = t.intersect(self.viewport);
+        (vis.height() > 0.0 && vis.width() > 0.0).then_some((t, vis))
+    }
+}
+
+/// A vertical tab bar in `rect` (a Left / Right column): 30 px capsules 6 px apart down the
+/// column's full width, scrolling (wheel / trackpad) past its height and keeping the active
+/// tab in view; the `+` and the bar's buttons in a footer row at its bottom. Drags reorder
+/// along y. Everything stays inside `rect`.
+pub fn show_vertical(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    tabs: &[TabInfo],
+    active: usize,
+    opts: &TabBarOptions,
+) -> Option<TabAction> {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, t().bg);
+    let mut action = None;
+    let tools = opts.tools();
+    let plan = VPlan::new(rect, tabs.len(), opts.new_tab_plate || !tools.is_empty());
+
+    let state_id = opts.scroll_id();
+    let (mut offset, seen): (f32, Option<(usize, usize)>) =
+        ui.data(|d| d.get_temp(state_id)).unwrap_or((0.0, None));
+    offset = offset.clamp(0.0, plan.max_offset());
+    if plan.max_offset() > 0.0 && ui.rect_contains_pointer(plan.viewport) {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        let d = if d.y.abs() >= d.x.abs() { d.y } else { d.x };
+        offset = (offset - d).clamp(0.0, plan.max_offset());
+    }
+    if seen != Some((active, tabs.len())) {
+        offset = plan.reveal(active, offset);
+    }
+    ui.data_mut(|d| d.insert_temp(state_id, (offset, Some((active, tabs.len())))));
+
+    let strip_painter = painter.with_clip_rect(plan.viewport);
+    let strip = Strip {
+        painter: &strip_painter,
+        viewport: plan.viewport,
+        font: title_font(),
+        sense: tab_sense(opts),
+        time: ui.input(|i| i.time),
+        active,
+        opts,
+    };
+    let mut visible = Vec::new();
+    for (i, info) in tabs.iter().enumerate() {
+        let Some((tab, vis)) = plan.visible_tab(i, offset) else {
+            continue;
+        };
+        visible.push((i, vis));
+        if let Some(a) = draw_tab(ui, &strip, i, info, tab, vis) {
+            action = Some(a);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(opts.rects_id(), visible));
+
+    if let Some(footer) = plan.footer {
+        // Its own clip, as tall as a bar row: the button plates are a bar's.
+        let row = ui.painter_at(footer);
+        hline(&row, footer.min.y + 0.5, footer.x_range(), t().rule);
+        let new_w = if opts.new_tab_plate {
+            PLATE_ICON_ONLY + 2.0 * CELL_PAD
+        } else {
+            0.0
+        };
+        if opts.new_tab_plate && new_w <= footer.width() {
+            let new = Rect::from_min_size(footer.min, vec2(new_w, footer.height()));
+            if draw_new_plate(ui, new, opts) {
+                action = Some(TabAction::New);
+            }
+        }
+        let room = footer.width() - new_w;
+        let mode = if tools.is_empty() {
+            None
+        } else if tools_w(tools.len()) <= room {
+            Some((ToolsMode::Icons, tools_w(tools.len())))
+        } else {
+            (OVERFLOW_W <= room).then_some((ToolsMode::Overflow, OVERFLOW_W))
+        };
+        if let Some((mode, w)) = mode {
+            let at = Rect::from_min_max(pos2(footer.max.x - w, footer.min.y), footer.max);
+            if let Some(a) = draw_tools(ui, &row, at, (mode, w), &tools, opts) {
+                action = Some(a);
+            }
+        }
+    }
+    paint_accent(&painter, rect, opts);
+    action
+}
+
+/// A bar while it is not shown (tab bar behaviour "Show on hover", pointer elsewhere): its
+/// room in the bar's `bg`, which drags the window in the title row (`opts.drag_window`); no
+/// tabs are clickable or drop targets.
+pub fn show_idle(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) {
+    let rect = after_leading(rect, opts.leading);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, t().bg);
+    ui.data_mut(|d| d.insert_temp(opts.rects_id(), Vec::<(usize, Rect)>::new()));
+    if opts.drag_window && rect.is_positive() {
+        chrome::drag_area(ui, rect, opts.drag_id());
+    }
+    if !opts.vertical {
+        hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
+    }
+}
+
+/// Whether a bar with `behaviour` shows its tabs this frame: always, never (Hidden), or with
+/// "Show on hover" while the pointer is in `rect` or a tab is being dragged. Reads the pointer
+/// only: nothing is scheduled.
+pub fn bar_shown(ui: &egui::Ui, rect: Rect, behaviour: Visibility) -> bool {
+    match behaviour {
+        Visibility::Always => true,
+        Visibility::Hidden => false,
+        Visibility::OnHover => {
+            ui.rect_contains_pointer(rect)
+                || egui::DragAndDrop::has_payload_of_type::<TabDrag>(ui.ctx())
+        }
+    }
+}
+
+/// The title strip over the main column while the tabs sit Left / Right / Below (spec call 3:
+/// only the tabs move): the bar's `bg`, the eye and ⌘ (`opts.title_buttons`) at its right end,
+/// and a window drag area everywhere else right of `opts.leading` (the Windows sidebar
+/// toggle's slot, the caller's).
+pub fn title_strip(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) -> Option<TabAction> {
+    let rect = after_leading(rect, opts.leading);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, t().bg);
+    let tools = opts.tools();
+    let w = tools_w(tools.len());
+    let tools_rect = (!tools.is_empty() && w <= rect.width())
+        .then(|| Rect::from_min_max(pos2(rect.max.x - w, rect.min.y), rect.max));
+    let free = Rect::from_min_max(
+        rect.min,
+        pos2(tools_rect.map_or(rect.max.x, |r| r.min.x), rect.max.y),
+    );
+    if free.is_positive() && opts.drag_window {
+        chrome::drag_area(ui, free, opts.drag_id());
+    }
+    let action =
+        tools_rect.and_then(|r| draw_tools(ui, &painter, r, (ToolsMode::Icons, w), &tools, opts));
+    hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     action
 }
 
@@ -905,9 +1252,24 @@ pub fn show(
 pub(crate) fn square_capsules(
     shapes: &[egui::epaint::ClippedShape],
 ) -> Vec<egui::epaint::ClippedShape> {
+    square_capsules_in(shapes, &[])
+}
+
+/// [`square_capsules`] that also allows the capsules inside the vertical tab columns at
+/// `side_bars` (Left / Right positions), and nowhere else.
+#[cfg(test)]
+pub(crate) fn square_capsules_in(
+    shapes: &[egui::epaint::ClippedShape],
+    side_bars: &[Rect],
+) -> Vec<egui::epaint::ClippedShape> {
     use egui::epaint::CornerRadius;
-    let in_bar =
-        |clip: Rect| (CAP_H - 0.5..=crate::group_view::BAR_H + 0.5).contains(&clip.height());
+    // A bar row's clip (a capsule's height up to a group bar's), or inside a tab column.
+    let in_bar = |clip: Rect| {
+        (CAP_H - 0.5..=crate::group_view::BAR_H + 0.5).contains(&clip.height())
+            || side_bars
+                .iter()
+                .any(|b| b.is_positive() && b.expand(0.5).contains_rect(clip))
+    };
     let is_capsule = |r: &egui::epaint::RectShape| {
         r.corner_radius == CornerRadius::same(CAP_RADIUS) && (r.rect.height() - CAP_H).abs() < 0.01
     };
@@ -994,7 +1356,13 @@ pub(crate) fn square_capsules(
 /// The portfolio shape audit with the tab capsules allowed (see [`square_capsules`]).
 #[cfg(test)]
 pub(crate) fn assert_tab_bar_shapes(shapes: &[egui::epaint::ClippedShape]) {
-    twenty2nd_ui::audit::assert_portfolio_shapes(&square_capsules(shapes));
+    assert_tab_bar_shapes_in(shapes, &[]);
+}
+
+/// [`assert_tab_bar_shapes`] with the Left / Right tab columns at `side_bars`.
+#[cfg(test)]
+pub(crate) fn assert_tab_bar_shapes_in(shapes: &[egui::epaint::ClippedShape], side_bars: &[Rect]) {
+    twenty2nd_ui::audit::assert_portfolio_shapes(&square_capsules_in(shapes, side_bars));
 }
 
 #[cfg(test)]
@@ -2087,5 +2455,289 @@ mod tests {
             _ => false,
         });
         assert!(!clash, "egui reported an id clash");
+    }
+
+    // Phase 3: tab bar preferences.
+
+    /// The `program`'s icon squares painted, left to right (top to bottom when vertical).
+    fn icon_squares(out: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        let mut v: Vec<_> = rounded(out, ICON_RADIUS)
+            .into_iter()
+            .filter(|r| (r.rect.width() - ICON_BOX).abs() < 0.01)
+            .collect();
+        v.sort_by(|a, b| {
+            (a.rect.min.y, a.rect.min.x)
+                .partial_cmp(&(b.rect.min.y, b.rect.min.x))
+                .unwrap()
+        });
+        v
+    }
+
+    #[test]
+    fn status_mark_hidden_when_setting_off() {
+        let ctx = ctx();
+        let tabs = [
+            cap("Fix quota bars", Program::Claude, PaneStatus::Running),
+            cap("Theme colours", Program::Codex, PaneStatus::Waiting),
+        ];
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 36.0));
+        let mut opts = TabBarOptions::new("no-status");
+        opts.show_status = false;
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, bar, &tabs, 0, &opts);
+            },
+            Vec::new(),
+        );
+        // No spinner arc, no status dot.
+        assert!(
+            !leaves(&out).iter().any(|(s, _)| matches!(s,
+            egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(t().running)))
+        );
+        assert!(!leaves(&out)
+            .iter()
+            .any(|(s, _)| matches!(s, egui::Shape::Circle(_))));
+        // The title gets the room the mark had; close still shows on hover and closes.
+        let seen = visible_tabs(&ctx, &opts);
+        let l = CapsuleLayout::new(seen[1].1, false);
+        assert!(l.mark.is_none());
+        let x = Icon::X.to_string();
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, bar, &tabs, 0, &opts);
+            },
+            vec![egui::Event::PointerMoved(l.title.center())],
+        );
+        assert!(text_rects(&out)
+            .iter()
+            .any(|(s, r)| *s == x && l.close.contains(r.center())));
+        let mut got = None;
+        let mut run = |ui: &mut egui::Ui| {
+            got = got.or(show(ui, bar, &tabs, 0, &opts));
+        };
+        click_at(&ctx, &mut run, l.close.center());
+        frame(&ctx, &mut run, Vec::new());
+        assert_eq!(got, Some(TabAction::Close(1)));
+    }
+
+    #[test]
+    fn icons_active_only_and_never() {
+        let tabs = [
+            cap("claude", Program::Claude, PaneStatus::Idle),
+            cap("zsh", Program::Shell, PaneStatus::None),
+            cap("codex", Program::Codex, PaneStatus::Idle),
+        ];
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 36.0));
+        let draw = |icons: TabIcons| {
+            let ctx = ctx();
+            let mut opts = TabBarOptions::new("icons");
+            opts.icons = icons;
+            frame(
+                &ctx,
+                |ui| {
+                    show(ui, bar, &tabs, 0, &opts);
+                },
+                Vec::new(),
+            )
+        };
+        let fills =
+            |out: &egui::FullOutput| icon_squares(out).iter().map(|r| r.fill).collect::<Vec<_>>();
+        // The terminal glyph's colour and the logos' tint.
+        let glyph = |out: &egui::FullOutput| {
+            leaves(out).into_iter().find_map(|(s, _)| match s {
+                egui::Shape::Text(t) if t.galley.text() == Icon::Terminal.to_string() => {
+                    Some(t.fallback_color)
+                }
+                _ => None,
+            })
+        };
+        let tints = |out: &egui::FullOutput| {
+            leaves(out)
+                .into_iter()
+                .filter_map(|(s, _)| match s {
+                    egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                        Some(m.vertices[0].color)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let out = draw(TabIcons::Always);
+        assert_eq!(fills(&out), vec![t().claude, t().running, t().dim]);
+        assert_eq!(glyph(&out), Some(t().ink_on(t().running)));
+        let out = draw(TabIcons::ActiveOnly);
+        assert_eq!(fills(&out), vec![t().claude, t().surface, t().surface]);
+        assert_eq!(glyph(&out), Some(t().faint));
+        assert_eq!(tints(&out), vec![t().ink_on(t().claude), t().faint]);
+        let out = draw(TabIcons::Never);
+        assert_eq!(fills(&out), vec![t().surface; 3]);
+        assert_eq!(glyph(&out), Some(t().faint));
+        assert_eq!(tints(&out), vec![t().faint, t().faint]);
+        assert_tab_bar_shapes(&out.shapes);
+    }
+
+    #[test]
+    fn left_and_right_stack_capsules_vertically() {
+        use crate::group_view::{bar_and_body, SIDE_TABS_W};
+        use crate::settings::TabBarPosition as P;
+        let group = Rect::from_min_max(pos2(300.0, 36.0), pos2(1300.0, 876.0));
+        let (bar, body) = bar_and_body(group, P::Left);
+        assert_eq!(
+            bar,
+            Rect::from_min_max(group.min, pos2(300.0 + SIDE_TABS_W, 876.0))
+        );
+        assert_eq!(
+            body,
+            Rect::from_min_max(pos2(300.0 + SIDE_TABS_W, 36.0), group.max)
+        );
+        let (bar, body) = bar_and_body(group, P::Right);
+        assert_eq!(
+            bar,
+            Rect::from_min_max(pos2(1300.0 - SIDE_TABS_W, 36.0), group.max)
+        );
+        assert_eq!(
+            body,
+            Rect::from_min_max(group.min, pos2(1300.0 - SIDE_TABS_W, 876.0))
+        );
+        // A narrow group: the column takes at most 40 % of it.
+        let narrow = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 600.0));
+        assert_eq!(bar_and_body(narrow, P::Left).0.width(), 120.0);
+        // Drawn: 30 px capsules, 6 px apart, the column's full width, top to bottom.
+        let column = Rect::from_min_max(pos2(0.0, 0.0), pos2(SIDE_TABS_W, 600.0));
+        let ctx = ctx();
+        let mut opts = TabBarOptions::new("vertical");
+        opts.vertical = true;
+        opts.drag_window = false;
+        let three = many(3);
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, column, &three, 0, &opts);
+            },
+            Vec::new(),
+        );
+        let mut caps: Vec<Rect> = rounded(&out, CAP_RADIUS).iter().map(|r| r.rect).collect();
+        caps.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert_eq!(caps.len(), 3, "{caps:?}");
+        for c in &caps {
+            assert!((c.height() - CAP_H).abs() < 0.01, "{c:?}");
+            assert!(
+                (c.min.x - CAP_GAP).abs() < 0.01
+                    && (c.max.x - (SIDE_TABS_W - CAP_GAP)).abs() < 0.01,
+                "{c:?}"
+            );
+        }
+        for w in caps.windows(2) {
+            assert!((w[1].min.y - w[0].max.y - CAP_GAP).abs() < 0.01, "{w:?}");
+        }
+        let squares = icon_squares(&out);
+        assert_eq!(squares.len(), 3);
+        for (sq, c) in squares.iter().zip(&caps) {
+            assert!(c.contains_rect(sq.rect));
+        }
+        assert_tab_bar_shapes_in(&out.shapes, &[column]);
+        // Twenty tabs: no overlap, everything inside the column, the strip scrolls.
+        let twenty = many(20);
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, column, &twenty, 0, &opts);
+            },
+            Vec::new(),
+        );
+        let seen = visible_tabs(&ctx, &opts);
+        assert!(seen.len() < 20 && seen[0].0 == 0, "{seen:?}");
+        for w in seen.windows(2) {
+            assert!(w[1].1.min.y >= w[0].1.max.y - 0.01, "{w:?}");
+        }
+        for s in &out.shapes {
+            let painted = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+            assert!(
+                painted.is_negative() || column.expand(0.5).contains_rect(painted),
+                "{painted:?}"
+            );
+        }
+        assert_tab_bar_shapes_in(&out.shapes, &[column]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut run = |ui: &mut egui::Ui| {
+            show(ui, column, &twenty, 0, &opts);
+        };
+        frame(
+            &ctx,
+            &mut run,
+            vec![egui::Event::PointerMoved(column.center())],
+        );
+        for _ in 0..10 {
+            frame(&ctx, &mut run, vec![wheel.clone()]);
+        }
+        let seen = visible_tabs(&ctx, &opts);
+        assert!(seen[0].0 > 0, "the column scrolled: {seen:?}");
+        // Right: the same column at the right edge of a group.
+        let right = column.translate(vec2(800.0, 0.0));
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, right, &three, 0, &opts);
+            },
+            Vec::new(),
+        );
+        assert!(rounded(&out, CAP_RADIUS)
+            .iter()
+            .all(|r| right.contains_rect(r.rect)));
+    }
+
+    #[test]
+    fn drag_reorder_works_in_vertical_bar() {
+        let ctx = ctx();
+        let mut tabs = many(3);
+        for (i, t) in tabs.iter_mut().enumerate() {
+            t.key = 100 + i as u64;
+        }
+        let column = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 600.0));
+        let mut opts = TabBarOptions::new("vdrag");
+        opts.drag_source = Some(7);
+        opts.vertical = true;
+        opts.drag_window = false;
+        let mut run = |ui: &mut egui::Ui| {
+            show(ui, column, &tabs, 0, &opts);
+        };
+        frame(&ctx, &mut run, Vec::new());
+        let seen = visible_tabs(&ctx, &opts);
+        assert_eq!(seen.len(), 3);
+        let from = seen[0].1.center();
+        let press = egui::Event::PointerButton {
+            pos: from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut run, vec![egui::Event::PointerMoved(from)]);
+        frame(&ctx, &mut run, vec![press]);
+        for dy in [10.0, 40.0, 80.0] {
+            frame(
+                &ctx,
+                &mut run,
+                vec![egui::Event::PointerMoved(from + vec2(0.0, dy))],
+            );
+        }
+        let drag = egui::DragAndDrop::payload::<TabDrag>(&ctx).expect("a tab is being dragged");
+        assert_eq!(drag.key, 100);
+        // Slots follow y in a vertical bar: below the second tab's centre is slot 2.
+        let seen = visible_tabs(&ctx, &opts);
+        let at = |y: f32| drop_slot_at(&seen, 3, pos2(seen[0].1.center().x, y), true);
+        assert_eq!(at(seen[0].1.min.y + 1.0), 0);
+        assert_eq!(at(seen[1].1.center().y + 1.0), 2);
+        assert_eq!(at(seen[2].1.max.y + 50.0), 3);
+        // The insertion mark spans the column at the slot's top edge.
+        assert_eq!(slot_pos(&seen, 1, column, true), seen[1].1.min.y);
+        assert_eq!(slot_pos(&seen, 3, column, true), seen[2].1.max.y);
     }
 }

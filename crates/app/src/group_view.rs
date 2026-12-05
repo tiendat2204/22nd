@@ -8,6 +8,7 @@ use twenty2nd_ui::paint::corner_marks;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_GAP, LAYOUT_TITLE_HEIGHT};
 
 use crate::groups::{GroupId, Side};
+use crate::settings::TabBarPosition;
 use crate::tabs;
 use crate::theme::t;
 
@@ -15,18 +16,60 @@ use crate::theme::t;
 pub const BAR_H: f32 = LAYOUT_TITLE_HEIGHT;
 /// Share of a body's width / height, from each edge, that splits instead of joining.
 pub const EDGE: f32 = 0.25;
-/// Width of the insertion mark in a bar.
+/// Width of the insertion mark in a bar (its height in a vertical one).
 const MARK_W: f32 = 2.0;
 /// Padding either side of the ghost's label.
 const GHOST_PAD: f32 = 8.0;
 
-/// A group's bar and body in `rect`.
-pub fn bar_and_body(rect: Rect) -> (Rect, Rect) {
-    let split = (rect.min.y + BAR_H).min(rect.max.y);
-    (
-        Rect::from_min_max(rect.min, pos2(rect.max.x, split)),
-        Rect::from_min_max(pos2(rect.min.x, split), rect.max),
-    )
+/// Width of a Left / Right tab column (at most 40 % of its group).
+pub const SIDE_TABS_W: f32 = 200.0;
+
+/// A Left / Right column never takes more than this share of its group's width.
+const SIDE_TABS_MAX: f32 = 0.4;
+
+/// A group's bar and body in `rect`, the bar at `position`: a `BAR_H` row over (Above) or
+/// under (Below) the body, or a `SIDE_TABS_W` column (at most 40 % of the group) beside it.
+pub fn bar_and_body(rect: Rect, position: TabBarPosition) -> (Rect, Rect) {
+    let side_w = SIDE_TABS_W.min(rect.width() * SIDE_TABS_MAX).max(0.0);
+    match position {
+        TabBarPosition::Above => {
+            let split = (rect.min.y + BAR_H).min(rect.max.y);
+            (
+                Rect::from_min_max(rect.min, pos2(rect.max.x, split)),
+                Rect::from_min_max(pos2(rect.min.x, split), rect.max),
+            )
+        }
+        TabBarPosition::Below => {
+            let split = (rect.max.y - BAR_H).max(rect.min.y);
+            (
+                Rect::from_min_max(pos2(rect.min.x, split), rect.max),
+                Rect::from_min_max(rect.min, pos2(rect.max.x, split)),
+            )
+        }
+        TabBarPosition::Left => {
+            let split = rect.min.x + side_w;
+            (
+                Rect::from_min_max(rect.min, pos2(split, rect.max.y)),
+                Rect::from_min_max(pos2(split, rect.min.y), rect.max),
+            )
+        }
+        TabBarPosition::Right => {
+            let split = rect.max.x - side_w;
+            (
+                Rect::from_min_max(pos2(split, rect.min.y), rect.max),
+                Rect::from_min_max(rect.min, pos2(split, rect.max.y)),
+            )
+        }
+    }
+}
+
+/// Whether `pos` is level with `g`'s bar: in its column (vertical) or its row.
+fn beside_bar(g: &GroupGeom, pos: Pos2) -> bool {
+    if g.vertical {
+        g.bar.x_range().contains(pos.x)
+    } else {
+        g.bar.y_range().contains(pos.y)
+    }
 }
 
 /// One group on screen, as the drop targeting needs it.
@@ -38,6 +81,8 @@ pub struct GroupGeom {
     /// Tabs the bar shows: (index, visible rect).
     pub tabs: Vec<(usize, Rect)>,
     pub count: usize,
+    /// A Left / Right column: slots run top to bottom.
+    pub vertical: bool,
 }
 
 /// Where a dragged tab would land.
@@ -65,7 +110,7 @@ pub fn drop_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
         if g.bar.contains(pos) {
             return Some(Drop::Insert {
                 group: g.id,
-                slot: tabs::drop_slot(&g.tabs, g.count, pos.x),
+                slot: tabs::drop_slot_at(&g.tabs, g.count, pos, g.vertical),
             });
         }
         if g.body.contains(pos) {
@@ -110,10 +155,10 @@ fn gap_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
         .filter(|(d, _)| *d <= LAYOUT_PANE_GAP)
         .min_by(|a, b| a.0.total_cmp(&b.0))?
         .1;
-    if g.bar.y_range().contains(pos.y) {
+    if beside_bar(g, pos) {
         return Some(Drop::Insert {
             group: g.id,
-            slot: tabs::drop_slot(&g.tabs, g.count, pos.x),
+            slot: tabs::drop_slot_at(&g.tabs, g.count, pos, g.vertical),
         });
     }
     let b = g.body;
@@ -142,6 +187,16 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
                 Side::Top => Rect::from_min_max(b.min, pos2(b.max.x, c.y)),
                 Side::Bottom => Rect::from_min_max(pos2(b.min.x, c.y), b.max),
             })
+        }
+        Drop::Insert { group, slot } if groups.iter().any(|g| g.id == group && g.vertical) => {
+            let g = groups.iter().find(|g| g.id == group)?;
+            let y = tabs::slot_pos(&g.tabs, slot, g.bar, true);
+            let h = MARK_W.min(g.bar.height().max(0.0));
+            let y = y.clamp(g.bar.min.y, (g.bar.max.y - h).max(g.bar.min.y));
+            Some(Rect::from_min_size(
+                pos2(g.bar.min.x, y),
+                vec2(g.bar.width().max(0.0), h),
+            ))
         }
         Drop::Insert { group, slot } => {
             let g = groups.iter().find(|g| g.id == group)?;
@@ -203,6 +258,10 @@ fn ghost(painter: &Painter, pointer: Pos2, label: &str) {
 mod tests {
     use super::*;
 
+    fn bar_and_body_above(rect: Rect) -> (Rect, Rect) {
+        bar_and_body(rect, TabBarPosition::Above)
+    }
+
     fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
         Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
     }
@@ -210,7 +269,7 @@ mod tests {
     /// Two groups side by side, 0..500 and 501..1000; tabs 100 wide.
     fn geoms() -> Vec<GroupGeom> {
         let g = |id: u64, x0: f32, x1: f32, n: usize| {
-            let (bar, body) = bar_and_body(r(x0, 0.0, x1, 600.0));
+            let (bar, body) = bar_and_body_above(r(x0, 0.0, x1, 600.0));
             GroupGeom {
                 id: GroupId(id),
                 bar,
@@ -222,6 +281,7 @@ mod tests {
                     })
                     .collect(),
                 count: n,
+                vertical: false,
             }
         };
         vec![g(1, 0.0, 500.0, 3), g(2, 501.0, 1000.0, 1)]
@@ -231,13 +291,14 @@ mod tests {
     fn a_drop_in_the_gap_between_groups_targets_the_nearer_group() {
         use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
         let g = |id: u64, x0: f32, x1: f32| {
-            let (bar, body) = bar_and_body(r(x0, 0.0, x1, 600.0));
+            let (bar, body) = bar_and_body_above(r(x0, 0.0, x1, 600.0));
             GroupGeom {
                 id: GroupId(id),
                 bar,
                 body,
                 tabs: vec![(0, r(x0, 0.0, x0 + 100.0, BAR_H))],
                 count: 1,
+                vertical: false,
             }
         };
         // 0..500, the gap, then 508..1000.
@@ -271,10 +332,10 @@ mod tests {
 
     #[test]
     fn bar_sits_over_body() {
-        let (bar, body) = bar_and_body(r(0.0, 0.0, 100.0, 300.0));
+        let (bar, body) = bar_and_body_above(r(0.0, 0.0, 100.0, 300.0));
         assert_eq!(bar, r(0.0, 0.0, 100.0, BAR_H));
         assert_eq!(body, r(0.0, BAR_H, 100.0, 300.0));
-        let (bar, body) = bar_and_body(r(0.0, 0.0, 100.0, 10.0));
+        let (bar, body) = bar_and_body_above(r(0.0, 0.0, 100.0, 10.0));
         assert_eq!(bar.height(), 10.0);
         assert_eq!(body.height(), 0.0);
     }
@@ -421,6 +482,7 @@ mod tests {
                 body: r(50.0, BAR_H, 50.0 + w, 600.0),
                 tabs: vec![],
                 count: 0,
+                vertical: false,
             }];
             let mark = drop_zone(
                 Drop::Insert {
@@ -444,6 +506,7 @@ mod tests {
             body: r(50.0, BAR_H, 93.0, 600.0),
             tabs: vec![],
             count: 0,
+            vertical: false,
         }];
         let mark = drop_zone(
             Drop::Insert {
@@ -454,5 +517,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mark.width(), 0.0);
+    }
+
+    #[test]
+    fn below_puts_bar_under_body() {
+        let group = r(0.0, 36.0, 800.0, 600.0);
+        let (bar, body) = bar_and_body(group, TabBarPosition::Below);
+        assert_eq!(bar, r(0.0, 600.0 - BAR_H, 800.0, 600.0));
+        assert_eq!(body, r(0.0, 36.0, 800.0, 600.0 - BAR_H));
+        // A group shorter than a bar: all bar, no negative body.
+        let (bar, body) = bar_and_body(r(0.0, 0.0, 100.0, 10.0), TabBarPosition::Below);
+        assert_eq!((bar.height(), body.height()), (10.0, 0.0));
+        // A drop in a Below bar inserts at the slot under the pointer.
+        let (bar, body) = bar_and_body(group, TabBarPosition::Below);
+        let g = vec![GroupGeom {
+            id: GroupId(1),
+            bar,
+            body,
+            tabs: vec![],
+            count: 2,
+            vertical: false,
+        }];
+        assert_eq!(
+            drop_target(pos2(400.0, 590.0), &g),
+            Some(Drop::Insert {
+                group: GroupId(1),
+                slot: 2
+            })
+        );
+        // The body's bottom edge (just over the bar) splits below.
+        assert_eq!(
+            drop_target(pos2(400.0, 550.0), &g),
+            Some(Drop::Split {
+                group: GroupId(1),
+                side: Side::Bottom
+            })
+        );
     }
 }
