@@ -388,6 +388,8 @@ pub struct WorkspaceView {
     settings_root: Option<PathBuf>,
     /// The settings as of the top of this frame (scheme resolved through `scheme_override`).
     prefs: Prefs,
+    /// Applies the chosen app icon once per change (never once per frame).
+    icon_sync: crate::app_icon::IconSync,
     /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
     scheme_override: Option<Scheme>,
     /// When a settings change started the save debounce.
@@ -537,6 +539,7 @@ impl WorkspaceView {
             settings: Arc::new(Mutex::new(Settings::default())),
             settings_root: None,
             prefs: Prefs::default(),
+            icon_sync: crate::app_icon::IconSync::default(),
             scheme_override: theme::scheme_override(),
             settings_changed_at: None,
             backend,
@@ -890,6 +893,9 @@ impl WorkspaceView {
         let ctx = ui.ctx().clone();
         self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
         theme::apply_with(&ctx, self.prefs.scheme, self.prefs.themes);
+        let want = crate::app_icon::effective(self.prefs.app_icon, theme::t().dark);
+        self.icon_sync
+            .sync(&ctx, want, &mut crate::app_icon::PlatformSink);
         fonts::set_ui_text_size(self.prefs.ui_text_size);
         self.check_epoch(&ctx);
         self.poll_spawns();

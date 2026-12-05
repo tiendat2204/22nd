@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::app_icon::AppIcon;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use twenty2nd_ui::theme::Theme;
@@ -170,6 +171,8 @@ pub struct Settings {
     pub auto_update_check: bool,
     /// The last successful check; `None` until one worked.
     pub last_update_check: Option<LastCheck>,
+    /// The app icon (Dock / taskbar); Auto follows the colour scheme.
+    pub app_icon: AppIcon,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -202,6 +205,7 @@ impl Default for Settings {
             update_channel: UpdateChannel::Stable,
             auto_update_check: true,
             last_update_check: None,
+            app_icon: AppIcon::Auto,
             extra: Map::new(),
         }
     }
@@ -309,6 +313,7 @@ impl Settings {
             update_channel: take_as(&mut m, "update_channel").unwrap_or(d.update_channel),
             auto_update_check: take_as(&mut m, "auto_update_check").unwrap_or(d.auto_update_check),
             last_update_check: take_as(&mut m, "last_update_check"),
+            app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -367,6 +372,7 @@ impl Settings {
             show_quota_in_status_bar: self.show_quota_in_status_bar,
             quota_warning_level: self.quota_warning_level,
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
+            app_icon: self.app_icon,
         }
     }
 }
@@ -396,6 +402,7 @@ pub struct Prefs {
     // Phase 4.
     /// The chosen dark and light themes (unknown ids already fallen back, tint applied).
     pub themes: ThemePair,
+    pub app_icon: AppIcon,
 }
 
 impl Prefs {
