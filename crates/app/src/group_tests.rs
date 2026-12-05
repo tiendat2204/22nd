@@ -606,6 +606,7 @@ fn frame_window(h: &mut Harness, focused: bool) -> egui::FullOutput {
 
 /// Set the agent status of `id` in the backend and the view.
 fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
+    h.no_refresh_in_flight();
     let status = twenty2nd_proto::AgentStatus {
         agent: Some(AgentKind::Claude),
         state,
