@@ -1,0 +1,28 @@
+[package]
+name = "twenty2nd-glass-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Throwaway P4 spike: translucent sidebar and title row over vibrancy / Mica in an eframe window"
+
+[[bin]]
+name = "glass"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+window-vibrancy = "0.8.1"
+# Both already in Cargo.lock through eframe/winit; used to hand window-vibrancy the
+# window's frame view instead of winit's content view (see `glass_view` in main.rs).
+raw-window-handle = "0.6.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+
+[features]
+# Off by default so workspace builds never compile eframe's OpenGL renderer; its crates are
+# already in Cargo.lock. For the Windows run, see README.
+glow = ["eframe/glow"]
+
+[lints]
+workspace = true

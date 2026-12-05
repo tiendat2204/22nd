@@ -14,6 +14,7 @@ members = [
     "crates/usage",
     "crates/os",
     "spikes/win-conpty",
+    "spikes/glass",
 ]
 # Vendored crates are patches, not members.
 exclude = ["vendor"]
