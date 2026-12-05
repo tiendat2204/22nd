@@ -978,7 +978,7 @@ pub(crate) fn assert_sidebar_shapes(
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let sidebar = crate::chrome::frame_layout(screen, platform).sidebar;
+    let sidebar = crate::chrome::frame_layout(screen, platform, false).sidebar;
     assert_shapes_with_sidebar(shapes, sidebar);
 }
 
@@ -999,7 +999,7 @@ pub(crate) fn assert_frame_shapes(
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let status = crate::chrome::frame_layout(screen, platform).status;
+    let status = crate::chrome::frame_layout(screen, platform, false).status;
     fn square(shape: &mut egui::Shape, ok: &dyn Fn(&egui::epaint::RectShape) -> bool) {
         match shape {
             egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok)),
@@ -1027,7 +1027,7 @@ pub(crate) fn assert_frame_shapes(
         .iter()
         .cloned()
         .map(|mut s| {
-            if !crate::chrome::frame_layout(screen, platform)
+            if !crate::chrome::frame_layout(screen, platform, false)
                 .sidebar
                 .expand(0.5)
                 .contains_rect(s.clip_rect)
@@ -1603,7 +1603,7 @@ mod tests {
         use egui::epaint::{ClippedShape, RectShape};
         let platform = crate::shortcuts::Platform::Mac;
         let screen = r(0.0, 0.0, 1440.0, 900.0);
-        let frame = crate::chrome::frame_layout(screen, platform);
+        let frame = crate::chrome::frame_layout(screen, platform, false);
         let rect = |at: Rect, radius: u8| ClippedShape {
             clip_rect: screen,
             shape: egui::Shape::Rect(RectShape::filled(
@@ -1643,7 +1643,7 @@ mod tests {
         use egui::epaint::{ClippedShape, RectShape};
         let screen = r(0.0, 0.0, 1440.0, 900.0);
         let platform = crate::shortcuts::Platform::Mac;
-        let side = crate::chrome::frame_layout(screen, platform).sidebar;
+        let side = crate::chrome::frame_layout(screen, platform, false).sidebar;
         let shape = |clip: Rect, radius: u8| ClippedShape {
             clip_rect: clip,
             shape: egui::Shape::Rect(RectShape::filled(

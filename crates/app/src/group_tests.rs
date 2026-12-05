@@ -759,3 +759,76 @@ fn gear_badge_lights_when_an_account_needs_attention() {
     h.view.accounts.login_failed("no terminal".into());
     assert!(h.view.sidebar_model().gear_badge);
 }
+
+#[test]
+fn zoom_command_shows_only_the_focused_pane() {
+    let mut h = Harness::new();
+    h.command(Command::SplitRight);
+    h.settle();
+    let focused = h.tab().focused;
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, Some(focused));
+    let body = h.view.focused_body();
+    assert_eq!(h.tab().layout(body), vec![(focused, body)]);
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, None);
+    // Focusing the other pane by command restores the split.
+    h.command(Command::ZoomPane);
+    h.command(Command::FocusNextPane);
+    assert_eq!(h.tab().zoomed, None);
+}
+
+#[test]
+fn exited_zoomed_session_clears_zoom() {
+    let mut h = Harness::new();
+    h.command(Command::SplitRight);
+    h.settle();
+    h.command(Command::ZoomPane);
+    let session = h.tab().focused_session().unwrap();
+    assert!(h.tab().zoomed.is_some());
+    if let Some(i) = lock(&h.backend.infos).get_mut(&session) {
+        i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
+    }
+    h.until(|v| {
+        let sel = v.layout.selected.as_ref().unwrap();
+        v.layout.worktrees[sel].active_tab().unwrap().zoomed.is_none()
+    });
+    // A zoomed session that disappears (its pane goes) clears it too.
+    h.command(Command::FocusPrevPane);
+    h.command(Command::ZoomPane);
+    let other = h.tab().focused_session().unwrap();
+    assert!(h.tab().zoomed.is_some());
+    lock(&h.backend.infos).remove(&other);
+    h.until(|v| {
+        let sel = v.layout.selected.as_ref().unwrap();
+        v.layout.worktrees[sel]
+            .active_tab()
+            .is_none_or(|t| t.zoomed.is_none())
+    });
+}
+
+#[test]
+fn sidebar_hidden_round_trips_in_layout_json() {
+    let mut h = Harness::new();
+    assert!(!h.view.sidebar_hidden());
+    let shown = h.view.panes_area;
+    h.command(Command::ToggleSidebar);
+    assert!(h.view.sidebar_hidden());
+    // The sidebar goes and the main column takes its width.
+    assert_eq!(h.view.panes_area.min.x, 0.0);
+    assert_eq!(h.view.panes_area.max.x, shown.max.x);
+    assert!(h.view.panes_area.width() > shown.width());
+    h.view.save_now();
+    let path = h._dir.path().join("layout.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"sidebar_hidden\": true"), "{text}");
+    assert!(layout::load(&path).sidebar_hidden);
+    h.command(Command::ToggleSidebar);
+    assert!(!h.view.sidebar_hidden());
+    assert_eq!(h.view.panes_area, shown);
+    // Files written before the field load with the sidebar shown.
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    old.as_object_mut().unwrap().remove("sidebar_hidden");
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(!layout::load(&path).sidebar_hidden);
+}

@@ -25,6 +25,8 @@ pub struct LayoutFile {
     /// Daemon epoch the session ids in `worktrees` belong to; `None` in files written before
     /// it was saved (then the ids are not trusted).
     pub epoch: Option<u64>,
+    /// The sidebar is hidden (the toggle-sidebar command); `false` in older files.
+    pub sidebar_hidden: bool,
     /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
     #[serde(skip)]
     pub keep_newer_file: bool,
@@ -39,6 +41,7 @@ impl Default for LayoutFile {
             worktrees: BTreeMap::new(),
             next_pane: 1,
             epoch: None,
+            sidebar_hidden: false,
             keep_newer_file: false,
         }
     }

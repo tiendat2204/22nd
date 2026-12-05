@@ -224,6 +224,7 @@ fn narrow_window_layout() {
     let frame = chrome::frame_layout(
         Rect::from_min_size(egui::Pos2::ZERO, size),
         twenty2nd_os::Platform::CURRENT,
+        false,
     );
     let parts = [frame.title_cell, frame.tabbar, frame.sidebar, frame.main, frame.status];
     for (i, a) in parts.iter().enumerate() {

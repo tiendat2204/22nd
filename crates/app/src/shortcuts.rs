@@ -36,6 +36,10 @@ pub enum Command {
     NewClaudeTab,
     /// A new tab running Codex with the account selected in the sidebar (⌘⌥C).
     NewCodexTab,
+    /// Show the focused pane alone over its tab, or restore the split (⌘⇧↩).
+    ZoomPane,
+    /// Hide or show the sidebar; the main column takes its width (⌘B).
+    ToggleSidebar,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -70,6 +74,8 @@ pub const LISTED: &[(Command, &str)] = &[
     (Command::NewWorktree, "New worktree"),
     (Command::ToggleChanges, "Show or hide changes"),
     (Command::OpenAccounts, "Open accounts"),
+    (Command::ZoomPane, "Zoom pane"),
+    (Command::ToggleSidebar, "Show or hide sidebar"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
@@ -98,6 +104,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::OpenLauncher => "⌘T",
             Command::NewClaudeTab => "⌘⌥T",
             Command::NewCodexTab => "⌘⌥C",
+            Command::ZoomPane => "⌘⇧↩",
+            Command::ToggleSidebar => "⌘B",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -122,6 +130,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::OpenLauncher => "Ctrl+Shift+T",
             Command::NewClaudeTab => "Ctrl+Alt+T",
             Command::NewCodexTab => "Ctrl+Alt+C",
+            Command::ZoomPane => "Ctrl+Shift+Enter",
+            Command::ToggleSidebar => "Ctrl+Shift+B",
         },
     }
 }
@@ -182,6 +192,8 @@ fn mac_command(key: Key, m: Modifiers) -> Option<Command> {
         (Key::Backslash | Key::Pipe, true) => Command::SplitGroupDown,
         (Key::C, true) => Command::ToggleChanges,
         (Key::Comma, false) => Command::OpenAccounts,
+        (Key::Enter, true) => Command::ZoomPane,
+        (Key::B, false) => Command::ToggleSidebar,
         (k, false) => Command::SelectTab(digit(k)?),
         _ => return None,
     };
@@ -215,6 +227,8 @@ fn windows_command(key: Key, m: Modifiers) -> Option<Command> {
             Key::O => Command::AddRepo,
             Key::N => Command::NewWorktree,
             Key::G => Command::ToggleChanges,
+            Key::Enter => Command::ZoomPane,
+            Key::B => Command::ToggleSidebar,
             _ => return None,
         },
         (true, false, false) => match key {
@@ -364,6 +378,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NewWorktree => (Key::N, cmd),
             Command::ToggleChanges => (Key::C, with(cmd, false, true)),
             Command::OpenAccounts => (Key::Comma, cmd),
+            Command::ZoomPane => (Key::Enter, with(cmd, false, true)),
+            Command::ToggleSidebar => (Key::B, cmd),
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -389,6 +405,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NewWorktree => (Key::N, with(ctrl, false, true)),
             Command::ToggleChanges => (Key::G, with(ctrl, false, true)),
             Command::OpenAccounts => (Key::Comma, ctrl),
+            Command::ZoomPane => (Key::Enter, with(ctrl, false, true)),
+            Command::ToggleSidebar => (Key::B, with(ctrl, false, true)),
         },
     })
 }
@@ -860,6 +878,47 @@ mod tests {
     }
 
     #[test]
+    fn new_chords_do_not_collide() {
+        let enter = |m: Modifiers| (Key::Enter, m);
+        let cases = [
+            (Platform::Mac, Command::ZoomPane, enter(cmd_shift()), "⌘⇧↩"),
+            (Platform::Mac, Command::ToggleSidebar, (Key::B, cmd()), "⌘B"),
+            (
+                W,
+                Command::ZoomPane,
+                enter(win(true, false, true)),
+                "Ctrl+Shift+Enter",
+            ),
+            (
+                W,
+                Command::ToggleSidebar,
+                (Key::B, win(true, false, true)),
+                "Ctrl+Shift+B",
+            ),
+        ];
+        for (p, c, (k, m), h) in cases {
+            assert_eq!(chord_for(p, c), Some((k, m)), "{p:?} {c:?}");
+            assert_eq!(command_for_on(p, k, m), Some(c), "{p:?} {c:?}");
+            assert_eq!(view_key_on(p, k, m), None, "{p:?} {c:?} is a view key");
+            assert_eq!(hint(p, c), h);
+            assert!(LISTED.iter().any(|&(l, _)| l == c), "{c:?} not listed");
+            // No other command claims the chord as its own.
+            for other in bound_commands().into_iter().filter(|o| *o != c) {
+                if let Some((ok, om)) = chord_for(p, other) {
+                    let same = (ok, om.ctrl, om.alt, om.shift, om.mac_cmd)
+                        == (k, m.ctrl, m.alt, m.shift, m.mac_cmd);
+                    assert!(!same, "{p:?}: {c:?} collides with {other:?}");
+                }
+            }
+        }
+        // The neighbours keep theirs: plain Enter and ⌘↩ reach the terminal; Ctrl+B is ^B.
+        assert_eq!(command_for_on(Platform::Mac, Key::Enter, cmd()), None);
+        assert_eq!(command_for_on(Platform::Mac, Key::B, cmd_shift()), None);
+        assert_eq!(wcmd(Key::B, ctrl()), None);
+        assert_eq!(wcmd(Key::Enter, ctrl()), None);
+    }
+
+    #[test]
     fn chord_for_roundtrips() {
         for p in [Platform::Mac, Platform::Windows] {
             assert_eq!(chord_for(p, Command::NewTab), None);
@@ -907,6 +966,8 @@ mod tests {
             "⌘N",
             "⌘⇧C",
             "⌘,",
+            "⌘⇧↩",
+            "⌘B",
         ];
         let got: Vec<_> = LISTED
             .iter()
