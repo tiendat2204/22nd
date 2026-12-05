@@ -36,7 +36,7 @@ use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
-use crate::terminal_view::TerminalView;
+use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
@@ -2850,6 +2850,12 @@ impl WorkspaceView {
                 && !self.popover.is_open();
             let level = if focused { 1.0 } else { prefs.dim_level(t()) };
             view.set_pane(fill, level, metrics.pad);
+            view.set_look(TermLook {
+                font_size: prefs.font_size,
+                improve_contrast: prefs.improve_contrast,
+                cursor: prefs.cursor_style,
+                blink: prefs.cursor_blink,
+            });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 out.focus = Some(pane);
