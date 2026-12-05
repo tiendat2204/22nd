@@ -2659,7 +2659,7 @@ impl WorkspaceView {
                 && !self.accounts.has_dialog()
                 && self.launcher.is_none()
                 && !self.popover.is_open();
-            view.set_pane(fill, if focused { 1.0 } else { INACTIVE_TEXT });
+            view.set_pane(fill, if focused { 1.0 } else { inactive_text(t()) });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
@@ -2694,6 +2694,16 @@ impl WorkspaceView {
                 }
                 self.mark_changed();
             }
+        }
+    }
+
+    /// How long `session`'s run has gone (seconds), for `running · 4m`: since its foreground
+    /// process started when its detail is known, else since the run was first seen. `now` is
+    /// egui time, `now_unix` the wall clock.
+    fn run_age(&self, session: SessionId, now: f64, now_unix: u64) -> Option<f64> {
+        match self.details.get(&session) {
+            Some(d) => Some(now_unix.saturating_sub(d.fg_started_unix) as f64),
+            None => self.run_since.get(&session).map(|t| (now - t).max(0.0)),
         }
     }
 
@@ -2733,7 +2743,7 @@ impl WorkspaceView {
                 .unwrap_or(PaneStatus::None)
         };
         let now = ui.input(|i| i.time);
-        let age = self.run_since.get(&session).map(|t| (now - t).max(0.0));
+        let age = self.run_age(session, now, status_line::now_unix());
         let status_text = pane_header_right(status, age);
         let mark: Option<twenty2nd_ui::status_mark::MarkKind> = status.into();
         let title = tabs::display_title(info, &self.shell);
@@ -3842,8 +3852,16 @@ fn pane_radius() -> egui::CornerRadius {
     egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
 }
 
-/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity).
-const INACTIVE_TEXT: f32 = 0.55;
+/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity):
+/// 55 % in Dark; 62 % in Light, where 55 % would leave the default text under 4.5:1 on the
+/// inactive pane (ruling R6 over spec §5).
+fn inactive_text(theme: &twenty2nd_ui::theme::Theme) -> f32 {
+    if theme.dark {
+        0.55
+    } else {
+        0.62
+    }
+}
 
 /// The keyboard focus: a 1.5 pt accent line just inside the pane's rounded edge.
 fn outline_pane(painter: &egui::Painter, rect: Rect) {

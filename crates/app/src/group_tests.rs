@@ -1383,3 +1383,53 @@ fn close_button_confirms_running_agent() {
     });
     assert_eq!(h.tab().leaves()[0].0, left);
 }
+
+// Phase-2 final fix wave.
+
+#[test]
+fn run_age_comes_from_the_process_start() {
+    let (mut h, [_, (_, right)]) = split_pair();
+    set_program(
+        &mut h,
+        right,
+        "Fix quota bars",
+        Some(AgentKind::Claude),
+        AgentState::Running,
+        false,
+    );
+    // The agent process started two hours ago (before this view existed).
+    let detail = twenty2nd_proto::SessionDetail {
+        fg_pid: 42,
+        fg_name: "claude".into(),
+        fg_started_unix: crate::status_line::now_unix() - 2 * 3600 - 5,
+    };
+    lock(&h.backend.details).insert(right, detail.clone());
+    h.view.details.insert(right, detail);
+    let out = h.frame(vec![]);
+    let status = texts(&out, "running · 2h 0m");
+    assert_eq!(status.len(), 1, "{:?}", texts_in(&out, header_of(pane_rects(&h)[1].1)));
+    // Without a detail: the first-seen time, else plain `running`.
+    h.view.details.clear();
+    lock(&h.backend.details).clear();
+    h.view.run_since.insert(right, h.time - 240.0);
+    let out = h.frame(vec![]);
+    assert_eq!(texts(&out, "running · 4m").len(), 1);
+    h.view.run_since.clear();
+    assert_eq!(h.view.run_age(right, h.time, 0), None);
+}
+
+#[test]
+fn inactive_pane_text_meets_contrast_in_both_themes() {
+    use twenty2nd_ui::theme::{contrast, dark, dim_toward, light};
+    for th in [dark(), light()] {
+        let c = dim_toward(th.term_fg, th.pane_inactive, inactive_text(th));
+        assert!(
+            contrast(c, th.pane_inactive) >= 4.5,
+            "{}: {:.2}",
+            th.name,
+            contrast(c, th.pane_inactive)
+        );
+    }
+    assert_eq!(inactive_text(dark()), 0.55);
+    assert_eq!(inactive_text(light()), 0.62);
+}
