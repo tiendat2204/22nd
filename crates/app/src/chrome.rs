@@ -128,29 +128,44 @@ pub fn toggle_tooltip(p: Platform, sidebar_hidden: bool) -> String {
     )
 }
 
-/// The sidebar toggle: a `TOGGLE_SIZE` plate with the panel icon, faint, on `surface` while
-/// hovered. `rect` is the plate. Returns true when clicked.
-pub fn sidebar_toggle(ui: &mut egui::Ui, rect: Rect, p: Platform, sidebar_hidden: bool) -> bool {
+/// An icon-only chrome button at `rect` (a `TOGGLE_SIZE` square): the `icon` in `faint`, a
+/// `surface` plate (radius `TOGGLE_RADIUS`) while hovered, `tip` on hover. Painted with
+/// `painter` (whose clip decides what shows).
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    rect: Rect,
+    id: egui::Id,
+    icon: Icon,
+    tip: &str,
+) -> egui::Response {
     let resp = ui
-        .interact(
-            rect,
-            ui.scope_id().with("22nd-sidebar-toggle"),
-            Sense::click(),
-        )
+        .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(toggle_tooltip(p, sidebar_hidden));
-    let painter = ui.painter_at(rect);
+        .on_hover_text(tip);
     if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(TOGGLE_RADIUS), t().surface);
     }
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        Icon::PanelLeft.char().to_string(),
-        fonts::icon(15.0),
+        icon.char().to_string(),
+        fonts::icon(ICON_GLYPH),
         t().faint,
     );
-    resp.clicked()
+    resp
+}
+
+/// The chrome buttons' Lucide glyph size.
+const ICON_GLYPH: f32 = 15.0;
+
+/// The sidebar toggle: an [`icon_button`] with the panel icon. `rect` is the plate. Returns
+/// true when clicked.
+pub fn sidebar_toggle(ui: &mut egui::Ui, rect: Rect, p: Platform, sidebar_hidden: bool) -> bool {
+    let painter = ui.painter_at(rect);
+    let id = ui.scope_id().with("22nd-sidebar-toggle");
+    let tip = toggle_tooltip(p, sidebar_hidden);
+    icon_button(ui, &painter, rect, id, Icon::PanelLeft, &tip).clicked()
 }
 
 /// The title cell: empty at the left for the native traffic lights, then Doto `22nd`, the

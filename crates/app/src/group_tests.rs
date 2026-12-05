@@ -266,10 +266,17 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     let mut h = two_groups();
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let before = group_sessions(&h);
-    // Click the right bar's close plate (the last plate at its right end).
+    // Click the right bar's close-group button (left of its eye and ⌘).
     let body = body_of(&h, ids[1]);
-    let plate = egui::pos2(body.max.x - 10.0 - 13.0, body.min.y - group_view::BAR_H / 2.0);
-    h.click(plate);
+    let bar = Rect::from_min_max(
+        egui::pos2(body.min.x, body.min.y - group_view::BAR_H),
+        egui::pos2(body.max.x, body.min.y),
+    );
+    let out = h.frame(vec![]);
+    let close = glyphs_in(&out, bar, Icon::X);
+    assert_eq!(close.len(), 1, "{close:?}");
+    assert!(close[0].x < glyphs_in(&out, bar, Icon::Eye)[0].x);
+    h.click(close[0]);
     assert_eq!(wt_of(&h).group_count(), 1);
     assert_eq!(
         group_sessions(&h),
@@ -1553,4 +1560,85 @@ fn idle_pane_header_shows_no_mark() {
         .filter(|(s, _, _)| s.starts_with("idle") || s.starts_with("running"))
         .collect();
     assert!(status.is_empty(), "{status:?}");
+}
+
+/// Centres of `icon`'s glyphs painted in `out` inside `area`.
+fn glyphs_in(out: &egui::FullOutput, area: Rect, icon: Icon) -> Vec<egui::Pos2> {
+    texts(out, &icon.to_string())
+        .into_iter()
+        .map(|(r, _, _)| r.center())
+        .filter(|c| area.contains(*c))
+        .collect()
+}
+
+#[test]
+fn title_bar_shows_eye_and_command_buttons() {
+    let ws = memory_ws();
+    let mut h = Harness::with_shared(Arc::clone(&ws));
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::Backslash, false);
+    h.settle();
+    assert_eq!(wt_of(&h).group_count(), 2);
+    let out = h.frame(vec![]);
+    let [left, right] = [wt_of(&h).groups()[0].id, wt_of(&h).groups()[1].id];
+    let bar = |h: &Harness, id| {
+        let body = body_of(h, id);
+        Rect::from_min_max(
+            egui::pos2(body.min.x, 0.0),
+            egui::pos2(body.max.x, body.min.y),
+        )
+    };
+    // Only the top-right bar has them; both bars keep a close-group X (two groups).
+    for icon in [Icon::Eye, Icon::Command] {
+        assert!(glyphs_in(&out, bar(&h, left), icon).is_empty(), "{icon:?}");
+        assert_eq!(glyphs_in(&out, bar(&h, right), icon).len(), 1, "{icon:?}");
+    }
+    for id in [left, right] {
+        assert_eq!(glyphs_in(&out, bar(&h, id), Icon::X).len(), 1);
+        for gone in [Icon::Columns2, Icon::Rows2] {
+            assert!(glyphs_in(&out, bar(&h, id), gone).is_empty(), "{gone:?}");
+        }
+    }
+    // A clean worktree: no dot on the eye.
+    let accent_dot = |out: &egui::FullOutput| {
+        out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Circle(k) => k.fill == t().accent && k.radius == 3.0,
+            _ => false,
+        })
+    };
+    assert!(!accent_dot(&out));
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
+    // ⌘ opens the launcher.
+    let cmd = glyphs_in(&out, bar(&h, right), Icon::Command)[0];
+    h.click(cmd);
+    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.view.launcher.is_none());
+    // The eye opens the changes.
+    let out = h.frame(vec![]);
+    let eye = glyphs_in(&out, bar(&h, right), Icon::Eye)[0];
+    h.click(eye);
+    assert!(h.view.changes.is_some(), "the eye opens the changes");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.view.changes.is_none());
+    // Uncommitted changes: the accent dot at the eye's top-right.
+    ws.set_status(
+        Path::new("/r/app-x"),
+        twenty2nd_client::WorktreeStatus {
+            branch: Some("x".into()),
+            dirty_files: 2,
+            ahead: 0,
+            behind: 0,
+            has_upstream: false,
+        },
+    );
+    h.view.start_refresh();
+    h.until(|v| v.header_parts(Path::new("/r/app-x")).2);
+    let out = h.frame(vec![]);
+    assert!(accent_dot(&out), "no changes dot");
+    // Hovered, the eye shows its plate; the frame keeps the approved shapes.
+    h.frame(vec![Event::PointerMoved(eye)]);
+    let out = h.frame(vec![]);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
 }

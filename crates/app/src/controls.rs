@@ -42,13 +42,9 @@ pub enum Action {
     // ghost·danger: inline remove
     RemoveAccountInline,
     // icon-only
-    SplitRight,
-    SplitDown,
     NewTab,
     CloseTab,
-    /// Close a tab group: its tabs move to the group beside it (nothing stops).
-    CloseGroup,
-    /// A narrow bar's `…`: the group's plates in a menu.
+    /// A narrow bar's `…`: the bar's buttons in a menu.
     GroupMenu,
     NewWorktreeRow,
     RefreshIcon,
@@ -79,11 +75,8 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::BackFromScreen => (V::Secondary, Icon::CornerDownLeft, "back"),
         A::RefreshQuota => (V::Secondary, Icon::RefreshCw, "refresh"),
         A::RemoveAccountInline => (V::GhostDanger, Icon::UserX, "remove"),
-        A::SplitRight => (V::IconOnly, Icon::Columns2, "split right"),
-        A::SplitDown => (V::IconOnly, Icon::Rows2, "split down"),
         A::NewTab => (V::IconOnly, Icon::Plus, "new tab"),
         A::CloseTab => (V::IconOnly, Icon::X, "close tab"),
-        A::CloseGroup => (V::IconOnly, Icon::X, "close group"),
         A::GroupMenu => (V::IconOnly, Icon::Ellipsis, "group actions"),
         A::NewWorktreeRow => (V::IconOnly, Icon::GitBranchPlus, "new worktree"),
         A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
@@ -178,11 +171,8 @@ mod tests {
             (A::Reshare, V::Warning, Icon::Link2),
             (A::AddRepoRow, V::Ghost, Icon::FolderPlus),
             (A::RemoveAccountInline, V::GhostDanger, Icon::UserX),
-            (A::SplitRight, V::IconOnly, Icon::Columns2),
-            (A::SplitDown, V::IconOnly, Icon::Rows2),
             (A::NewTab, V::IconOnly, Icon::Plus),
             (A::CloseTab, V::IconOnly, Icon::X),
-            (A::CloseGroup, V::IconOnly, Icon::X),
             (A::CloseTabWithAgent, V::IconOnlyDanger, Icon::X),
             (A::DeleteWorktreeRow, V::IconOnlyDanger, Icon::Trash2),
         ];
@@ -210,14 +200,7 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-        for a in [
-            A::Cancel,
-            A::AddRepo,
-            A::LogIn,
-            A::Reshare,
-            A::NewTab,
-            A::CloseGroup,
-        ] {
+        for a in [A::Cancel, A::AddRepo, A::LogIn, A::Reshare, A::NewTab] {
             assert!(!matches!(
                 spec(a).0,
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger

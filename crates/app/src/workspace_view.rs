@@ -2378,11 +2378,13 @@ impl WorkspaceView {
                 // the top row's left end; the bar starts after it, the body keeps full width.
                 bar.min.x = bar.min.x.max(bar_row.min.x);
             }
-            // Windows: the first group's bar holds the sidebar toggle at its left.
+            // Windows: the first group's bar holds the sidebar toggle at its left; the title
+            // row's top-right bar holds the eye and ⌘ at its right.
             let toggle =
                 self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
+            let corner = top_row && bar.max.x >= column.max.x - 0.5;
             let (opts, count, action) =
-                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle));
+                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
             if let Some(a) = action {
                 actions.push((id, a));
             }
@@ -2426,8 +2428,9 @@ impl WorkspaceView {
         self.tab_drop(ui, &geoms);
     }
 
-    /// Group `group`'s tab bar. Returns its options (for the drop targeting), its tab count
-    /// and what was clicked.
+    /// Group `group`'s tab bar; the `corner` one (top-right of the title row) carries the eye
+    /// and ⌘ buttons. Returns its options (for the drop targeting), its tab count and what was
+    /// clicked.
     fn group_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -2435,7 +2438,7 @@ impl WorkspaceView {
         group: GroupId,
         groups: usize,
         focused: bool,
-        (top_row, toggle): (bool, bool),
+        (top_row, toggle, corner): (bool, bool, bool),
     ) -> (tabs::TabBarOptions, usize, Option<TabAction>) {
         let (infos, active) = match self
             .layout
@@ -2453,6 +2456,14 @@ impl WorkspaceView {
         };
         let mut opts = tabs::TabBarOptions::new(("22nd-group-bar", group.0));
         opts.close_plate = groups > 1;
+        opts.platform = self.platform;
+        opts.title_buttons = corner.then(|| tabs::TitleButtons {
+            changes_dot: self
+                .layout
+                .selected
+                .as_deref()
+                .is_some_and(|wt| self.header_parts(wt).2),
+        });
         opts.drag_source = (!self.epoch_pending).then_some(group.0);
         opts.drag_window = top_row;
         opts.focus = match (groups, focused) {
@@ -2500,9 +2511,13 @@ impl WorkspaceView {
                     self.open_launcher(Some(group));
                 }
             }
-            TabAction::SplitRight => self.split_group(Side::Right),
-            TabAction::SplitDown => self.split_group(Side::Bottom),
             TabAction::CloseGroup => self.close_group(group),
+            TabAction::Changes => self.run(Command::ToggleChanges),
+            TabAction::Launcher => {
+                if self.launcher.is_none() {
+                    self.run(Command::OpenLauncher);
+                }
+            }
         }
     }
 
@@ -2868,10 +2883,12 @@ impl WorkspaceView {
             egui::pos2(left + HEADER_ICON / 2.0, y),
             egui::Vec2::splat(HEADER_ICON),
         );
-        paint_header_icon(
+        tabs::paint_logo(
             &painter,
             icon_r,
-            crate::tabs::Program::of(info.and_then(|i| i.status.agent)),
+            tabs::Program::of(info.and_then(|i| i.status.agent)),
+            HEADER_ICON,
+            None,
         );
         let title_x = icon_r.max.x + HEADER_ICON_GAP;
         let room = x - title_x;
@@ -4170,37 +4187,6 @@ fn short_age(secs: f64) -> String {
         60..=3599 => format!("{}m", s / 60),
         _ => format!("{}h {}m", s / 3600, s / 60 % 60),
     }
-}
-
-/// The pane header's program icon in `rect` (16 px): the agent's logo, or the terminal
-/// glyph in `faint` for a plain shell.
-fn paint_header_icon(painter: &egui::Painter, rect: Rect, program: crate::tabs::Program) {
-    use crate::tabs::Program;
-    use twenty2nd_ui::logos::Logo;
-    let logo = match program {
-        Program::Claude => Logo::Claude,
-        Program::Codex => Logo::OpenAi,
-        Program::Shell => {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                Icon::Terminal.to_string(),
-                twenty2nd_ui::fonts::icon(HEADER_ICON - 1.0),
-                t().faint,
-            );
-            return;
-        }
-    };
-    let ctx = painter.ctx();
-    // 32 px on a 2x display, so the 16 pt logo is never scaled up.
-    let px = if ctx.pixels_per_point() >= 1.5 {
-        32
-    } else {
-        16
-    };
-    let tex = twenty2nd_ui::logos::texture(ctx, logo, px, t().dark);
-    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    painter.image(tex.id(), rect, uv, Color32::WHITE);
 }
 
 /// Remove this frame's app shortcuts from the input (so terminals never see them) and return
