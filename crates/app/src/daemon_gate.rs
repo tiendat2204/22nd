@@ -19,15 +19,21 @@ use twenty2nd_client::Workspace;
 #[cfg(unix)]
 use twenty2nd_proto::paths::Paths;
 
-use crate::theme::{BG, DIM, FG, SURFACE};
+use crate::theme::t;
 #[cfg(unix)]
 use crate::wiring::{self, DaemonFailure, FailureKind, Wiring};
 
-/// Error band background (dark red) and its accent.
+/// Error band background (dark red), its accent, and its text: a self-consistent dark band in
+/// either theme (22nd Dark's `fg` and `dim` on the dark red), so it reads on Light's page too.
+/// The page around it and its border follow the theme.
 #[cfg(unix)]
 const BAND_BG: Color32 = Color32::from_rgb(0x3b, 0x0d, 0x0d);
 #[cfg(unix)]
 const BAND_ACCENT: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+#[cfg(unix)]
+const BAND_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
+#[cfg(unix)]
+const BAND_DETAIL: Color32 = Color32::from_rgb(0xc4, 0xc4, 0xcc);
 
 /// Label of the opt-in button; says what it costs.
 #[cfg(unix)]
@@ -169,18 +175,22 @@ impl DaemonGate {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, BG);
+        ui.painter().rect_filled(full, 0.0, t().bg);
         let (headline, body) = self.copy();
         let mut action = None;
         egui::Frame::NONE
             .fill(BAND_BG)
-            .stroke(egui::Stroke::new(1.0, SURFACE))
+            .stroke(egui::Stroke::new(1.0, t().surface))
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(full.width() - 32.0);
                 ui.label(RichText::new(headline).color(BAND_ACCENT).strong());
-                ui.label(RichText::new(body).color(FG));
-                ui.label(RichText::new(&self.failure.message).color(DIM).small());
+                ui.label(RichText::new(body).color(BAND_TEXT));
+                ui.label(
+                    RichText::new(&self.failure.message)
+                        .color(BAND_DETAIL)
+                        .small(),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let busy = self.busy();
@@ -257,14 +267,14 @@ impl QuitGuard {
         egui::Modal::new(egui::Id::unique("22nd-quit-in-process"))
             .frame(
                 egui::Frame::NONE
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0, SURFACE))
+                    .fill(t().bg)
+                    .stroke(egui::Stroke::new(1.0, t().surface))
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.label(RichText::new("Quit 22nd?").color(FG).strong());
-                ui.label(RichText::new(quit_message(n)).color(DIM));
+                ui.label(RichText::new("Quit 22nd?").color(t().fg).strong());
+                ui.label(RichText::new(quit_message(n)).color(t().dim));
                 ui.horizontal(|ui| {
                     if ui.button("Quit").clicked() {
                         choice = Some(true);
@@ -300,6 +310,17 @@ mod tests {
     use std::time::{Duration, Instant};
     #[cfg(unix)]
     use twenty2nd_client::MemoryWorkspace;
+
+    /// The band is a dark pair in both themes: Dark's text colours, readable on its red.
+    #[cfg(unix)]
+    #[test]
+    fn band_text_is_dark_themes_and_reads() {
+        use twenty2nd_ui::theme::{contrast, dark};
+        assert_eq!((BAND_TEXT, BAND_DETAIL), (dark().fg, dark().dim));
+        for c in [BAND_TEXT, BAND_DETAIL, BAND_ACCENT] {
+            assert!(contrast(c, BAND_BG) >= 4.5, "{c:?}");
+        }
+    }
 
     #[cfg(unix)]
     fn gate(kind: FailureKind, connect: ConnectFn) -> DaemonGate {

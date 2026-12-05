@@ -25,8 +25,10 @@ mod groups;
 mod jobs;
 mod launcher;
 mod layout;
+mod pane_status;
 mod panes;
 mod quota;
+mod quota_popover;
 #[cfg(test)]
 mod raster;
 mod selection;
@@ -62,6 +64,9 @@ struct App {
     #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
+    /// Light, Dark or Auto (`TWENTY2ND_SCHEME` until Settings), applied every frame whatever
+    /// the stage, so the daemon gate follows it too.
+    scheme: theme::Scheme,
 }
 
 impl App {
@@ -106,12 +111,13 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BG.to_normalized_gamma_f32()
+        theme::t().bg.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
+        theme::apply(&ctx, self.scheme);
         match &mut self.stage {
             #[cfg(unix)]
             Stage::Gate(gate) => {
@@ -282,6 +288,7 @@ fn main() -> eframe::Result {
                 #[cfg(unix)]
                 paths,
                 quit,
+                scheme: theme::scheme_from_env(),
             };
             Ok(Box::new(app))
         }),

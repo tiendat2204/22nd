@@ -4,8 +4,9 @@
 
 use eframe::egui::{self, Align, Layout, Rect, Response, Ui, UiBuilder};
 use twenty2nd_accounts::AccountStatus;
-use twenty2nd_proto::AgentState as ProtoState;
 use twenty2nd_ui::badge::{AgentState, BadgeKind};
+
+use crate::pane_status::PaneStatus;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::{PlateButton, Variant};
 
@@ -30,9 +31,6 @@ pub enum Action {
     /// The picker's add-account row (the picker's one primary is log in).
     AddAccountRow,
     LogInInline,
-    RefreshInline,
-    /// Opens the Accounts screen.
-    ManageAccounts,
     /// Accounts screen: make this the default account of its tool.
     SetDefault,
     /// Accounts screen: sign the account out (keeps the account).
@@ -77,8 +75,6 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::AddRepoRow => (V::Ghost, Icon::FolderPlus, "add repo"),
         A::AddAccountRow => (V::Secondary, Icon::UserPlus, "add account"),
         A::LogInInline => (V::Ghost, Icon::LogIn, "log in"),
-        A::RefreshInline => (V::Ghost, Icon::RefreshCw, "refresh"),
-        A::ManageAccounts => (V::Ghost, Icon::UserRound, "manage"),
         A::SetDefault => (V::Ghost, Icon::Check, "set default"),
         A::LogOutInline => (V::Ghost, Icon::LogOut, "log out"),
         A::BackFromScreen => (V::Secondary, Icon::CornerDownLeft, "back"),
@@ -111,13 +107,16 @@ pub fn button(ui: &mut Ui, action: Action, small: bool) -> Response {
     p.show(ui).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The agent badge for a pane or worktree: waiting or attention → WAIT, running → RUN,
-/// no agent → IDLE.
-pub fn agent_state(state: ProtoState, attention: bool) -> AgentState {
-    match (state, attention) {
-        (ProtoState::Waiting, _) | (_, true) => AgentState::Wait,
-        (ProtoState::Running, _) => AgentState::Run,
-        (ProtoState::NoAgent, false) => AgentState::Idle,
+/// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
+/// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
+/// DONE, quiet → IDLE, no agent → no badge.
+pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
+    match status {
+        PaneStatus::None => None,
+        PaneStatus::Running => Some(AgentState::Run),
+        PaneStatus::Waiting => Some(AgentState::Wait),
+        PaneStatus::Done => Some(AgentState::Done),
+        PaneStatus::Idle => Some(AgentState::Idle),
     }
 }
 
@@ -128,11 +127,6 @@ pub fn account_badge(status: Option<&AccountStatus>) -> BadgeKind<'static> {
         Some(AccountStatus::SignedOut) => BadgeKind::SignedOut,
         Some(AccountStatus::Checking | AccountStatus::Unknown) | None => BadgeKind::AccountUnknown,
     }
-}
-
-/// Δ column: a plate for a known count (Δ0 has none), nothing when unknown.
-pub fn dirty_badge(dirty: Option<u32>) -> Option<BadgeKind<'static>> {
-    dirty.map(BadgeKind::Dirty)
 }
 
 /// Sync badges: ahead always when tracking an upstream, behind only when non-zero.
@@ -180,7 +174,6 @@ mod tests {
             (A::AddAccount, V::Primary, Icon::UserPlus),
             (A::LogIn, V::Primary, Icon::LogIn),
             (A::Cancel, V::Secondary, Icon::X),
-            (A::RefreshInline, V::Ghost, Icon::RefreshCw),
             (A::DeleteWorktree, V::Destructive, Icon::Trash2),
             (A::RemoveAccount, V::Destructive, Icon::UserX),
             (A::StopAgentTerminal, V::Destructive, Icon::CircleStop),
@@ -237,11 +230,11 @@ mod tests {
 
     #[test]
     fn agent_badge_per_state() {
-        assert_eq!(agent_state(ProtoState::Running, false), AgentState::Run);
-        assert_eq!(agent_state(ProtoState::Running, true), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::Waiting, false), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::NoAgent, true), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::NoAgent, false), AgentState::Idle);
+        assert_eq!(agent_badge(PaneStatus::Running), Some(AgentState::Run));
+        assert_eq!(agent_badge(PaneStatus::Waiting), Some(AgentState::Wait));
+        assert_eq!(agent_badge(PaneStatus::Done), Some(AgentState::Done));
+        assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
+        assert_eq!(agent_badge(PaneStatus::None), None);
     }
 
     #[test]
@@ -264,10 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_and_sync_badges() {
-        assert_eq!(dirty_badge(None), None);
-        assert_eq!(dirty_badge(Some(0)), Some(BadgeKind::Dirty(0)));
-        assert_eq!(dirty_badge(Some(3)), Some(BadgeKind::Dirty(3)));
+    fn sync_badges_follow_the_upstream() {
         assert!(sync_badges(false, 2, 1).is_empty());
         assert_eq!(sync_badges(true, 2, 0), vec![BadgeKind::Ahead(2)]);
         assert_eq!(

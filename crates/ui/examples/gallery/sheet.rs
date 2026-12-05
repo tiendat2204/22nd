@@ -544,6 +544,14 @@ fn icon_use(icon: Icon) -> &'static str {
         Icon::CircleHelp => "unknown",
         Icon::CornerDownLeft => "confirm ↵",
         Icon::Ellipsis => "more",
+        Icon::Settings => "settings",
+        Icon::PanelLeft => "toggle sidebar",
+        Icon::Maximize2 => "maximise pane",
+        Icon::Minimize2 => "restore pane",
+        Icon::ChevronsUpDown => "picker",
+        Icon::Terminal => "terminal",
+        Icon::Eye => "view",
+        Icon::Command => "command key",
     }
 }
 

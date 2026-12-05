@@ -13,6 +13,7 @@ use twenty2nd_ui::audit::assert_portfolio_shapes;
 use twenty2nd_ui::fonts::with_ui_fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::*;
+use twenty2nd_ui::theme::t;
 use twenty2nd_ui::tokens::*;
 
 const SCREEN: Rect = Rect {
@@ -50,7 +51,7 @@ fn defs() -> FontDefinitions {
 fn ctx_at(ppp: f32) -> egui::Context {
     let ctx = egui::Context::default();
     ctx.set_fonts(defs());
-    twenty2nd_ui::style::apply(&ctx);
+    twenty2nd_ui::style::apply(&ctx, twenty2nd_ui::theme::t());
     ctx.set_pixels_per_point(ppp);
     ctx
 }
@@ -68,19 +69,20 @@ fn run(ctx: &egui::Context, events: Vec<Event>, ui_fn: impl FnMut(&mut Ui)) -> F
 }
 
 // ---------------------------------------------------------------- colours (pure)
+// Theme colours are 22nd Dark's: nothing in this file changes the current theme.
 
 #[test]
 fn default_colours_match_readme_table() {
     let table = [
-        (Variant::Primary, Some(hex(0xfafafa)), hex(0x09090b)),
-        (Variant::Secondary, Some(hex(0x27272a)), hex(0xfafafa)),
+        (Variant::Primary, Some(hex(0xf4f4f5)), hex(0x0b0b0e)),
+        (Variant::Secondary, Some(hex(0x24242b)), hex(0xf4f4f5)),
         (Variant::Destructive, Some(hex(0x7f1d1d)), hex(0xfef2f2)),
-        (Variant::Success, Some(hex(0x4ade80)), hex(0x09090b)),
-        (Variant::Warning, Some(hex(0xfacc15)), hex(0x09090b)),
-        (Variant::Ghost, None, hex(0xa1a1aa)),
+        (Variant::Success, Some(hex(0x4ade80)), hex(0x0b0b0e)),
+        (Variant::Warning, Some(hex(0xfacc15)), hex(0x0b0b0e)),
+        (Variant::Ghost, None, hex(0xc4c4cc)),
         (Variant::GhostDanger, None, hex(0xf87171)),
-        (Variant::IconOnly, None, hex(0xa1a1aa)),
-        (Variant::IconOnlyDanger, None, hex(0xa1a1aa)),
+        (Variant::IconOnly, None, hex(0xc4c4cc)),
+        (Variant::IconOnlyDanger, None, hex(0xc4c4cc)),
     ];
     for (variant, fill, text) in table {
         let look = plate_look(variant, PlateState::Default);
@@ -93,14 +95,14 @@ fn default_colours_match_readme_table() {
 #[test]
 fn hover_lightens_and_pressed_darkens() {
     let table = [
-        (Variant::Primary, 0xd4d4d8, 0xa1a1aa, 0x09090b),
-        (Variant::Secondary, 0x3f3f46, 0x18181b, 0xa1a1aa),
+        (Variant::Primary, 0xd4d4d8, 0xa1a1aa, 0x0b0b0e),
+        (Variant::Secondary, 0x3f3f46, 0x18181b, 0xc4c4cc),
         (Variant::Destructive, 0x991b1b, 0x450a0a, 0xfca5a5),
-        (Variant::Success, 0x86efac, 0x16a34a, 0x09090b),
-        (Variant::Warning, 0xfde047, 0xca8a04, 0x09090b),
-        (Variant::Ghost, 0x141416, 0x27272a, 0xfafafa),
+        (Variant::Success, 0x86efac, 0x16a34a, 0x0b0b0e),
+        (Variant::Warning, 0xfde047, 0xca8a04, 0x0b0b0e),
+        (Variant::Ghost, 0x1b2b47, 0x24242b, 0xf4f4f5),
         (Variant::GhostDanger, 0x2a0f0f, 0x7f1d1d, 0xfef2f2),
-        (Variant::IconOnly, 0x27272a, 0xfafafa, 0x09090b),
+        (Variant::IconOnly, 0x24242b, 0xf4f4f5, 0x0b0b0e),
         (Variant::IconOnlyDanger, 0x7f1d1d, 0x450a0a, 0xfca5a5),
     ];
     for (variant, hover, pressed, pressed_text) in table {
@@ -124,7 +126,7 @@ fn hover_lightens_and_pressed_darkens() {
     );
     assert_eq!(
         plate_look(Variant::Ghost, PlateState::Hover).text,
-        hex(0xfafafa)
+        hex(0xf4f4f5)
     );
     assert_eq!(
         plate_look(Variant::IconOnlyDanger, PlateState::Hover).text,
@@ -158,7 +160,11 @@ fn disabled_plates_are_hatched() {
             assert_eq!(look.fill, Some(hex(0x0f0f11)), "{variant:?}");
             assert!(look.hatch, "{variant:?}");
             assert_eq!(look.text, hex(0x52525b), "{variant:?}");
-            assert_eq!(look.key_rule, COLOR_RULE, "{variant:?}");
+            assert_eq!(
+                look.key_rule,
+                twenty2nd_ui::theme::dark().rule,
+                "{variant:?}"
+            );
         } else {
             // Ghost and icon-only plates have no block to hatch: g3 text only (sheet-a).
             assert_eq!(look.fill, None, "{variant:?}");
@@ -192,7 +198,7 @@ fn key_rules_per_variant() {
     assert_eq!(rule(Variant::Success), rule(Variant::Primary));
     assert_eq!(rule(Variant::Secondary), hex(0x3f3f46));
     assert_eq!(rule(Variant::Destructive), hex(0x450a0a));
-    assert_eq!(rule(Variant::Ghost), hex(0x27272a));
+    assert_eq!(rule(Variant::Ghost), hex(0x24242b));
 }
 
 #[test]
@@ -372,7 +378,7 @@ fn focus_marks_sit_outside_and_no_ring() {
         .shapes
         .iter()
         .filter_map(|c| match &c.shape {
-            Shape::LineSegment { points, stroke } if stroke.color == COLOR_FG => Some(*points),
+            Shape::LineSegment { points, stroke } if stroke.color == t().fg => Some(*points),
             _ => None,
         })
         .collect();
@@ -464,4 +470,42 @@ fn icons_render_as_glyphs_in_plates() {
     assert!(texts.contains(&Icon::Trash2.to_string()), "{texts:?}");
     assert!(texts.contains(&"DELETE".to_owned()), "{texts:?}");
     assert!(texts.contains(&"⌘⌫".to_owned()), "{texts:?}");
+}
+
+/// Every enabled plate state keeps its label readable (≥ 4.5:1) in both built-in themes; a
+/// plate without a fill is read against the theme background. Disabled plates are exempt.
+#[test]
+fn labels_stay_readable_in_both_themes() {
+    use twenty2nd_ui::theme::{contrast, dark, light};
+    for theme in [dark(), light()] {
+        for variant in Variant::ALL {
+            for state in [
+                PlateState::Default,
+                PlateState::Focus,
+                PlateState::Hover,
+                PlateState::Pressed,
+                PlateState::Busy,
+            ] {
+                let look = plate_look_in(theme, variant, state);
+                let behind = look.fill.unwrap_or(theme.bg);
+                let ratio = contrast(look.text, behind);
+                assert!(
+                    ratio >= 4.5,
+                    "{} {variant:?} {state:?}: {ratio:.2}",
+                    theme.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plate_look_reads_the_current_theme() {
+    let theme = twenty2nd_ui::theme::t();
+    for variant in Variant::ALL {
+        assert_eq!(
+            plate_look(variant, PlateState::Hover),
+            plate_look_in(theme, variant, PlateState::Hover)
+        );
+    }
 }

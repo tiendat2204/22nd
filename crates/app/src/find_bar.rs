@@ -20,10 +20,9 @@ use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, vline};
 use twenty2nd_ui::plate::{PlateButton, Variant};
-use twenty2nd_ui::tokens::{COLOR_BG, COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RULE, COLOR_SURFACE};
 
 use crate::shortcuts::{consume_view_key, Platform, ViewKey};
-use crate::theme::PANEL;
+use crate::theme::t;
 
 /// Quiet time after a query change or new output before searching again, in seconds.
 pub const DEBOUNCE: f64 = 0.15;
@@ -553,10 +552,10 @@ impl FindBar {
             Sense::click_and_drag(),
         );
         let painter = ui.painter();
-        painter.rect_filled(bar, 0.0, PANEL);
-        hline(painter, bar.bottom(), bar.x_range(), COLOR_RULE);
-        hline(painter, bar.top(), bar.x_range(), COLOR_RULE);
-        vline(painter, bar.left(), bar.y_range(), COLOR_RULE);
+        painter.rect_filled(bar, 0.0, t().card);
+        hline(painter, bar.bottom(), bar.x_range(), t().rule);
+        hline(painter, bar.top(), bar.x_range(), t().rule);
+        vline(painter, bar.left(), bar.y_range(), t().rule);
 
         let inner = bar.shrink2(vec2(BAR_PAD, (BAR_H - CELL_H) / 2.0));
         let mut row = ui.new_child(
@@ -593,11 +592,11 @@ impl FindBar {
             )
         });
         let (fill, ink) = if self.case_sensitive {
-            (COLOR_FG, COLOR_BG)
+            (t().fg, t().bg)
         } else if toggle.hovered() {
-            (COLOR_SURFACE, COLOR_FG)
+            (t().surface, t().fg)
         } else {
-            (egui::Color32::TRANSPARENT, COLOR_DIM)
+            (egui::Color32::TRANSPARENT, t().dim)
         };
         row.painter().rect_filled(rect, 0.0, fill);
         row.painter().text(
@@ -615,9 +614,9 @@ impl FindBar {
         let counter = self.counter();
         let (rect, _) = row.allocate_exact_size(vec2(COUNTER_W, CELL_H), Sense::hover());
         let color = if self.matches.is_empty() && !self.requested.0.is_empty() {
-            COLOR_FAINT
+            t().faint
         } else {
-            COLOR_DIM
+            t().dim
         };
         row.painter().text(
             rect.right_center(),
@@ -1020,7 +1019,7 @@ mod tests {
                 time: Some(self.time),
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
+                    egui::vec2(800.0, 700.0),
                 )),
                 ..Default::default()
             };
@@ -1514,8 +1513,13 @@ mod tests {
 
     #[test]
     fn highlights_are_painted_with_the_token_colour() {
-        use twenty2nd_ui::tokens::COLOR_WAITING;
+        // Pin Dark (also the default) so the expected colours are Dark's whatever else runs.
+        twenty2nd_ui::theme::set_for_test(twenty2nd_ui::theme::dark());
         let mut r = rig(GRID, None);
+        // The cursor sits on the current match ("Foo", row 2): its fill must not hide the outline.
+        if let Some(sc) = lock(&r.probe.inner.screens).get_mut(&SESSION) {
+            sc.cursor = (0, 2);
+        }
         r.cmd_f();
         r.type_query("foo");
         let out = r.frame(vec![]);
@@ -1530,12 +1534,26 @@ mod tests {
         for c in &out.shapes {
             walk(&c.shape, &mut rects);
         }
-        let solid: Vec<_> = rects.iter().filter(|r| r.fill == COLOR_WAITING).collect();
+        // Find marks follow the current theme, pinned to Dark above.
+        let waiting = twenty2nd_ui::theme::dark().waiting;
+        let solid: Vec<_> = rects.iter().filter(|r| r.fill == waiting).collect();
         let tint: Vec<_> = rects
             .iter()
-            .filter(|r| r.fill == COLOR_WAITING.gamma_multiply(0.3))
+            .filter(|r| r.fill == waiting.gamma_multiply(0.3))
             .collect();
         assert_eq!(solid.len(), 1, "the current match");
+        // The outline marks the current match above every opaque fill (selection, cursor).
+        let outline = rects
+            .iter()
+            .rposition(|r| r.stroke.color == waiting && r.stroke.width > 1.0)
+            .expect("current match outline");
+        let m = rects[outline].rect;
+        assert!(
+            rects[outline..]
+                .iter()
+                .all(|r| r.fill == egui::Color32::TRANSPARENT || !r.rect.intersects(m)),
+            "no fill is painted over the outlined match"
+        );
         assert_eq!(tint.len(), 2, "the other matches");
         // Current match is the last (row 2, col 0..3); the others are on row 0.
         let cw = solid[0].rect.width() / 3.0;
@@ -1730,7 +1748,7 @@ mod tests {
             let out = last.unwrap();
             let prims = r.ctx.tessellate(out.shapes, 2.0);
             let px = [(size.x * 2.0) as usize, (size.y * 2.0) as usize];
-            let fb = raster::render(&prims, &r.textures, px, 2.0, twenty2nd_ui::tokens::COLOR_BG);
+            let fb = raster::render(&prims, &r.textures, px, 2.0, t().bg);
             std::fs::write(std::path::Path::new(&dir).join(name), raster::png(&fb, px)).unwrap();
         };
         shot(&mut r, "find-matches.png");

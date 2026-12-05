@@ -494,16 +494,28 @@ fn launcher_passes_the_shape_audit() {
     let size = egui::vec2(1440.0, 900.0);
     h.cmd(egui::Key::T, false);
     for ppp in [1.0, 1.5, 2.0] {
-        super::visual_check::check(&super::visual_check::shot(&mut h, size, ppp), ppp);
+        super::visual_check::check(
+            &super::visual_check::shot(&mut h, size, ppp),
+            ppp,
+            h.view.platform,
+        );
     }
     h.press(egui::Key::ArrowDown, modifiers_none());
     h.press(egui::Key::ArrowRight, modifiers_none());
     assert!(h.view.launcher.as_ref().unwrap().submenu_open());
     for ppp in [1.0, 2.0] {
-        super::visual_check::check(&super::visual_check::shot(&mut h, size, ppp), ppp);
+        super::visual_check::check(
+            &super::visual_check::shot(&mut h, size, ppp),
+            ppp,
+            h.view.platform,
+        );
     }
     type_text(&mut h, "c");
-    super::visual_check::check(&super::visual_check::shot(&mut h, size, 1.0), 1.0);
+    super::visual_check::check(
+        &super::visual_check::shot(&mut h, size, 1.0),
+        1.0,
+        h.view.platform,
+    );
     // Text that fits: nothing runs past the popup's edge.
     let popup = h
         .ctx
@@ -540,7 +552,7 @@ fn save_frame(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput,
     let size = h.ctx.content_rect().size();
     let prims = h.ctx.tessellate(out.shapes, ppp);
     let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
-    let img = crate::raster::render(&prims, tex, ppp, px, crate::theme::BG);
+    let img = crate::raster::render(&prims, tex, ppp, px, t().bg);
     crate::raster::save_png(path, &img, px).unwrap();
 }
 

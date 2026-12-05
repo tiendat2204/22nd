@@ -10,6 +10,7 @@ use twenty2nd_ui::audit::assert_portfolio_shapes;
 use twenty2nd_ui::badge::*;
 use twenty2nd_ui::fonts::with_ui_fonts;
 use twenty2nd_ui::icons::Icon;
+use twenty2nd_ui::theme::t;
 use twenty2nd_ui::tokens::*;
 
 const SCREEN: Rect = Rect {
@@ -37,7 +38,7 @@ fn ctx_at(ppp: f32) -> egui::Context {
     }
     let ctx = egui::Context::default();
     ctx.set_fonts(with_ui_fonts(defs));
-    twenty2nd_ui::style::apply(&ctx);
+    twenty2nd_ui::style::apply(&ctx, twenty2nd_ui::theme::t());
     ctx.set_pixels_per_point(ppp);
     ctx
 }
@@ -60,6 +61,7 @@ fn all() -> Vec<BadgeKind<'static>> {
         Agent(Run),
         Agent(Wait),
         Agent(Idle),
+        Agent(Done),
         Agent(Unknown),
         Dirty(3),
         Dirty(0),
@@ -81,6 +83,7 @@ fn all() -> Vec<BadgeKind<'static>> {
         AgentCount(Run, 3),
         AgentCount(Wait, 3),
         AgentCount(Idle, 6),
+        AgentCount(Done, 2),
     ]
 }
 
@@ -89,64 +92,72 @@ fn colours_by_meaning_match_readme_table() {
     use AgentState::*;
     use BadgeKind::*;
     let solid = |c| BadgeFill::Solid(hex(c));
+    // Theme colours come from the current theme: 22nd Dark (nothing here changes it).
+    let d = twenty2nd_ui::theme::dark();
+    let surface = BadgeFill::Solid(d.surface);
     let table: Vec<(BadgeKind, BadgeFill, Color32, Option<Icon>)> = vec![
-        (Agent(Run), solid(0x4ade80), COLOR_BG, Some(Icon::Activity)),
-        (Agent(Wait), solid(0xfacc15), COLOR_BG, Some(Icon::BellDot)),
         (
-            Agent(Idle),
-            solid(0x27272a),
-            COLOR_DIM,
-            Some(Icon::CircleDashed),
+            Agent(Run),
+            BadgeFill::Solid(d.running),
+            d.bg,
+            Some(Icon::Activity),
         ),
+        (
+            Agent(Wait),
+            BadgeFill::Solid(d.waiting),
+            d.bg,
+            Some(Icon::BellDot),
+        ),
+        (Agent(Idle), surface, d.dim, Some(Icon::CircleDashed)),
         (
             Agent(Unknown),
             BadgeFill::Hatch,
-            COLOR_FAINT,
+            d.faint,
             Some(Icon::CircleHelp),
         ),
-        (Dirty(3), solid(0x27272a), COLOR_FG, None),
+        (Dirty(3), surface, d.fg, None),
         (Dirty(0), BadgeFill::None, hex(0x52525b), None),
-        (Ahead(2), solid(0x27272a), COLOR_FG, Some(Icon::ArrowUp)),
-        (Behind(1), solid(0x27272a), COLOR_FG, Some(Icon::ArrowDown)),
+        (Ahead(2), surface, d.fg, Some(Icon::ArrowUp)),
+        (Behind(1), surface, d.fg, Some(Icon::ArrowDown)),
         (
             Branch("main"),
-            solid(0x18181b),
-            COLOR_FG,
+            BadgeFill::Solid(d.rule2),
+            d.fg,
             Some(Icon::GitBranch),
         ),
         (
             AccountSelected("work"),
-            solid(0xfafafa),
-            COLOR_BG,
+            BadgeFill::Solid(d.fg),
+            d.bg,
             Some(Icon::Check),
         ),
-        (SignedIn, solid(0x27272a), COLOR_FG, Some(Icon::CircleCheck)),
-        (SignedOut, BadgeFill::Hatch, COLOR_FAINT, Some(Icon::LogOut)),
+        (SignedIn, surface, d.fg, Some(Icon::CircleCheck)),
+        (SignedOut, BadgeFill::Hatch, d.faint, Some(Icon::LogOut)),
         (
             AccountUnknown,
             BadgeFill::Hatch,
-            COLOR_FAINT,
+            d.faint,
             Some(Icon::CircleHelp),
         ),
-        (System, solid(0x27272a), COLOR_DIM, Some(Icon::Monitor)),
+        (System, surface, d.dim, Some(Icon::Monitor)),
+        (Upgrading, BadgeFill::Hatch, d.dim, Some(Icon::LoaderCircle)),
         (
-            Upgrading,
-            BadgeFill::Hatch,
-            COLOR_DIM,
-            Some(Icon::LoaderCircle),
+            Reconnecting,
+            BadgeFill::Solid(d.waiting),
+            d.bg,
+            Some(Icon::Unplug),
         ),
-        (Reconnecting, solid(0xfacc15), COLOR_BG, Some(Icon::Unplug)),
         (
             Error("error"),
             solid(0x7f1d1d),
             hex(0xfef2f2),
             Some(Icon::OctagonX),
         ),
-        (Session("[22nd]"), solid(0xfafafa), COLOR_BG, None),
+        (Session("[22nd]"), BadgeFill::Solid(d.fg), d.bg, None),
         (
             AgentCount(Run, 3),
-            solid(0x4ade80),
-            COLOR_BG,
+            BadgeFill::Solid(d.running),
+            d.bg,
             Some(Icon::Activity),
         ),
     ];
@@ -156,7 +167,7 @@ fn colours_by_meaning_match_readme_table() {
         assert_eq!(look.text, text, "{kind:?} text");
         assert_eq!(look.icon, icon, "{kind:?} icon");
     }
-    assert_eq!(badge_look(&SignedIn).dot, Some(COLOR_RUNNING));
+    assert_eq!(badge_look(&SignedIn).dot, Some(d.running));
     assert!(all()
         .iter()
         .filter(|k| **k != SignedIn)
@@ -249,7 +260,7 @@ fn unknown_and_absent_are_hatched_live_facts_are_solid() {
         match badge_look(&kind).fill {
             BadgeFill::None => assert!(plates.is_empty(), "{kind:?}"),
             BadgeFill::Solid(c) => assert_eq!(plates[0], (rect, c), "{kind:?}"),
-            BadgeFill::Hatch => assert_eq!(plates[0], (rect, COLOR_HATCH_BASE), "{kind:?}"),
+            BadgeFill::Hatch => assert_eq!(plates[0], (rect, t().hatch_base), "{kind:?}"),
         }
     }
 }
@@ -263,7 +274,7 @@ fn signed_in_shows_a_green_square() {
     });
     let dots: Vec<_> = rects_in(&out, *rect.borrow())
         .into_iter()
-        .filter(|(_, c)| *c == COLOR_RUNNING)
+        .filter(|(_, c)| *c == t().running)
         .collect();
     assert_eq!(dots.len(), 1);
     assert_eq!(dots[0].0.size(), egui::vec2(BADGE_DOT, BADGE_DOT));
@@ -289,4 +300,37 @@ fn badge_icons_are_glyphs() {
         }
         assert!(texts.contains(&badge_text(&kind)), "{kind:?}");
     }
+}
+
+/// Badge text reads (>= 4.5:1) on its own fill, hatch base or the background, in both themes.
+/// `Dirty(0)` is the deliberately muted "nothing changed" mark and is exempt.
+#[test]
+fn badge_text_reads_in_both_themes() {
+    use twenty2nd_ui::theme::{contrast, dark, light};
+    for theme in [dark(), light()] {
+        for kind in all().iter().filter(|k| **k != BadgeKind::Dirty(0)) {
+            let look = badge_look_in(theme, kind);
+            let behind = match look.fill {
+                BadgeFill::Solid(fill) => fill,
+                BadgeFill::Hatch => theme.hatch_base,
+                BadgeFill::None => theme.bg,
+            };
+            let ratio = contrast(look.text, behind);
+            assert!(ratio >= 4.5, "{} {kind:?}: {ratio:.2}", theme.name);
+        }
+    }
+    // DONE: the running colour (the agent finished while nobody looked), its own icon.
+    for theme in [dark(), light()] {
+        let done = badge_look_in(theme, &BadgeKind::Agent(AgentState::Done));
+        assert_eq!(done.fill, BadgeFill::Solid(theme.running), "{}", theme.name);
+        assert_eq!(done.text, theme.ink_on(theme.running), "{}", theme.name);
+        assert_eq!(done.icon, Some(Icon::CircleCheck));
+        let count = badge_look_in(theme, &BadgeKind::AgentCount(AgentState::Done, 2));
+        assert_eq!(count.fill, done.fill);
+    }
+    assert_eq!(badge_text(&BadgeKind::Agent(AgentState::Done)), "DONE");
+    // The RUN badge in 22nd Light: light ink on the dark green fill.
+    let run = badge_look_in(light(), &BadgeKind::Agent(AgentState::Run));
+    assert_eq!(run.fill, BadgeFill::Solid(light().running));
+    assert_eq!(run.text, light().bg);
 }

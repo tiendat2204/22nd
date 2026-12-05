@@ -12,7 +12,7 @@ use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
 };
-use twenty2nd_proto::{AgentKind, AgentState, SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{AgentKind, SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::Size;
 
 use crate::accounts_panel::{self, AccountsPanel};
@@ -27,17 +27,19 @@ use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
+use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
+use crate::quota_popover::QuotaPopover;
 use crate::shortcuts::{command_for_on, Command, Platform};
-use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, WorktreeRow};
+use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
-use crate::theme::{BG, DIM, FAINT, FG, GREEN, HAIRLINE, YELLOW};
+use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::{badge, AgentState as BadgeAgent, BadgeKind};
 use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::tokens::{COLOR_DANGER, LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
+use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
 const PANE_HEAD_H: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT;
 #[cfg(test)]
@@ -363,6 +365,9 @@ pub struct WorkspaceView {
     /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
     /// Mac so their Cmd chords mean the same on any host).
     platform: Platform,
+    /// Light, dark or follow the OS; applied at the top of every frame. From
+    /// `TWENTY2ND_SCHEME` until Settings chooses it.
+    scheme: Scheme,
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
     jobs: Jobs,
@@ -395,6 +400,10 @@ pub struct WorkspaceView {
     removing: Option<JobHandle<WsResult<()>>>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
+    /// Per-session Done latches for the status marks; updated every frame.
+    pane_tracker: StatusTracker,
+    /// Each session's status mark as of this frame.
+    pane_statuses: HashMap<SessionId, PaneStatus>,
     epoch_fn: EpochFn,
     scope_fn: ScopeFn,
     /// `backend` scoped to `epoch`: every command naming a session id goes through it.
@@ -456,6 +465,8 @@ pub struct WorkspaceView {
     notify: notify_glue::NotifyGlue,
     /// The quick-open launcher, while open.
     launcher: Option<Launcher>,
+    /// The ⚙ popover (accounts and quota).
+    popover: QuotaPopover,
     /// The group whose `+` it hangs under.
     launcher_group: Option<GroupId>,
     ctx: egui::Context,
@@ -479,6 +490,7 @@ impl WorkspaceView {
         let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
             platform: Platform::CURRENT,
+            scheme: theme::scheme_from_env(),
             backend,
             ws,
             jobs: Jobs::new(ctx.clone()),
@@ -503,6 +515,8 @@ impl WorkspaceView {
             pending_select: None,
             removing: None,
             reveal_selected: false,
+            pane_tracker: StatusTracker::default(),
+            pane_statuses: HashMap::new(),
             epoch_fn: Arc::new(|| Some(0)),
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
@@ -534,6 +548,7 @@ impl WorkspaceView {
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
+            popover: QuotaPopover::default(),
             launcher_group: None,
             ctx: ctx.clone(),
         };
@@ -698,6 +713,7 @@ impl WorkspaceView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        theme::apply(&ctx, self.scheme);
         self.check_epoch(&ctx);
         self.poll_spawns();
         self.poll_closing();
@@ -737,8 +753,11 @@ impl WorkspaceView {
             self.agent_accounts.counts(),
             self.agent_accounts.unknown_counts(),
         );
+        // Before the Accounts screen may return early: runs ending behind it still latch Done.
+        self.update_pane_statuses(ui.ctx());
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
+            self.popover.close();
             self.accounts.screen_ui(ui, ui.max_rect());
             // Esc / back closed it: draw the workspace in this same frame (no blank frame).
             if self.accounts.screen_open() {
@@ -770,18 +789,11 @@ impl WorkspaceView {
         let side = frame.sidebar;
         let model = self.sidebar_model();
         self.reveal_selected = false;
-        let accounts_h = self.accounts.height();
-        for action in sidebar::show(ui, side, &model, accounts_h) {
+        for action in sidebar::show(ui, side, &model) {
             if !self.epoch_pending {
                 self.sidebar_action(action);
             }
         }
-        let accounts_rect = Rect::from_min_max(
-            egui::pos2(side.min.x, side.max.y - sidebar::FOOT_H - accounts_h),
-            egui::pos2(side.max.x - 1.0, side.max.y - sidebar::FOOT_H),
-        );
-        self.accounts
-            .ui(ui, accounts_rect, (side.height() * 0.55).max(120.0));
         let panes = frame.main;
         self.panes_area = panes;
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
@@ -790,7 +802,9 @@ impl WorkspaceView {
         self.status_line(ui, frame.status, &model);
         chrome::sidebar_marks(ui.painter(), &frame);
         self.dialog_ui(&ctx);
+        // An accounts dialog takes its Esc before the popover sees it.
         self.accounts.dialog_ui(&ctx, self.panes_area);
+        self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
     }
@@ -1794,11 +1808,7 @@ impl WorkspaceView {
                     let Some(&(pane, session)) = tab.leaves().first() else {
                         continue;
                     };
-                    let state = self.infos.get(&session).and_then(|i| {
-                        i.status
-                            .agent
-                            .map(|_| controls::agent_state(i.status.state, i.status.attention))
-                    });
+                    let state = self.pane_badge(session);
                     tabs.push(launcher::Entry {
                         target: launcher::Target::Tab {
                             worktree: path.clone(),
@@ -1812,15 +1822,14 @@ impl WorkspaceView {
                     });
                 }
             }
-            let (state, attention) = self.agent_of(path);
+            let state = controls::agent_badge(self.status_of(path));
             worktrees.push(launcher::Entry {
                 target: launcher::Target::Worktree(path.clone()),
                 icon: Icon::FolderGit2,
                 label: branch.unwrap_or_else(|| dir_name(path)),
                 detail: repo,
                 hint: String::new(),
-                state: (state != AgentState::NoAgent)
-                    .then(|| controls::agent_state(state, attention)),
+                state,
             });
         }
         launcher::Input {
@@ -2021,7 +2030,10 @@ impl WorkspaceView {
         } else {
             self.changes_retarget = None;
         }
-        let keys = self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
+        let keys = self.dialog.is_none()
+            && !self.accounts.has_dialog()
+            && self.launcher.is_none()
+            && !self.popover.is_open();
         let Some(view) = &mut self.changes else {
             return false;
         };
@@ -2058,33 +2070,114 @@ impl WorkspaceView {
                     self.start_refresh();
                 }
             }
+            SidebarAction::OpenSettingsPopover => {
+                if self.popover.toggle() {
+                    // Opens with every picker folded, over a closed launcher.
+                    self.accounts.close_picker();
+                    self.launcher = None;
+                }
+            }
+            // The launcher lists every command with its shortcut.
+            SidebarAction::Help => {
+                if self.launcher.is_none() {
+                    self.run(Command::OpenLauncher);
+                }
+            }
         }
     }
 
-    fn agent_of(&self, wt: &Path) -> (AgentState, bool) {
+    /// The ⚙ popover above the sidebar's ⚙ button, when open. The launcher or a dialog band
+    /// (workspace or accounts), when one opens over it, closes it: the band is then the only
+    /// thing on top and takes the Esc alone.
+    fn popover_ui(
+        &mut self,
+        ctx: &egui::Context,
+        side: Rect,
+        usage: &[crate::quota::ProviderUsage],
+    ) {
+        if self.launcher.is_some() || self.dialog.is_some() || self.accounts.has_dialog() {
+            self.popover.close();
+            self.accounts.close_picker();
+        }
+        let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
+        let out = self.popover.ui(ctx, gear, &mut self.accounts, usage);
+        if out.manage || out.open_settings {
+            // The Settings window comes in phase 3; until then both open the Accounts screen.
+            self.run(Command::OpenAccounts);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
+    /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
+    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// focused, as for notifications).
+    fn update_pane_statuses(&mut self, ctx: &egui::Context) {
+        let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let focused = self.focused_session_now().filter(|_| window);
+        let mut next = HashMap::with_capacity(self.infos.len());
+        for (id, info) in &self.infos {
+            let status = self
+                .pane_tracker
+                .update(*id, &info.status, Some(*id) == focused);
+            next.insert(*id, status);
+        }
+        for id in self.pane_statuses.keys() {
+            if !next.contains_key(id) {
+                self.pane_tracker.forget(*id);
+            }
+        }
+        self.pane_statuses = next;
+    }
+
+    /// The worktree's status: the most urgent of its sessions'.
+    fn status_of(&self, wt: &Path) -> PaneStatus {
         let tag = tag_of(wt);
-        sidebar::worktree_agent_state(
+        pane_status::most_urgent(
             self.infos
                 .values()
                 .filter(|i| i.tag == tag)
-                .map(|i| &i.status),
+                .filter_map(|i| self.pane_statuses.get(&i.id).copied()),
         )
+    }
+
+    /// The worktree's mark: the most urgent of its sessions'.
+    fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+        self.status_of(wt).into()
+    }
+
+    /// The agent badge of session `id`'s pane (pane header, status-line fact, launcher), from
+    /// the same tracked status as the sidebar marks; `None` without an agent.
+    fn pane_badge(&self, id: SessionId) -> Option<BadgeAgent> {
+        self.pane_statuses
+            .get(&id)
+            .copied()
+            .and_then(controls::agent_badge)
+    }
+
+    fn status_counts(&self) -> StatusCounts {
+        let mut c = StatusCounts::default();
+        for s in self.pane_statuses.values() {
+            match s {
+                PaneStatus::Running => c.running += 1,
+                PaneStatus::Waiting => c.waiting += 1,
+                PaneStatus::Done => c.done += 1,
+                PaneStatus::Idle | PaneStatus::None => {}
+            }
+        }
+        c
     }
 
     fn sidebar_model(&self) -> SidebarModel {
         let selected = self.layout.selected.as_deref();
-        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| {
-            let (state, attention) = self.agent_of(path);
-            WorktreeRow {
-                path: path.to_owned(),
-                label,
-                dirty,
-                state,
-                attention,
-                selected: selected == Some(path),
-                unread: self.notify.has_unread(&tag_of(path)),
-                deletable,
-            }
+        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| WorktreeRow {
+            path: path.to_owned(),
+            label,
+            dirty,
+            mark: self.mark_of(path),
+            selected: selected == Some(path),
+            unread: self.notify.has_unread(&tag_of(path)),
+            deletable,
         };
         let repos = self
             .snapshot
@@ -2121,6 +2214,7 @@ impl WorkspaceView {
             .iter()
             .map(|p| row(p, tilde(p, self.home.as_deref()), None, false))
             .collect();
+        let quota = self.accounts.active_usage();
         let root_label = common_parent(self.snapshot.repos.iter().map(|r| r.repo.root.as_path()))
             .map(|p| tilde(&p, self.home.as_deref()));
         SidebarModel {
@@ -2128,6 +2222,10 @@ impl WorkspaceView {
             other,
             root_label,
             reveal_selected: self.reveal_selected,
+            counts: self.status_counts(),
+            footer_accounts: self.accounts.footer_accounts(),
+            gear_badge: crate::quota::needs_attention(&quota) || self.accounts.needs_attention(),
+            quota,
         }
     }
 
@@ -2277,7 +2375,7 @@ impl WorkspaceView {
         let wt = wt.clone();
         let painter = ui.painter_at(column);
         for (path, div, dir) in wt.dividers(column) {
-            painter.rect_filled(div, 0.0, HAIRLINE);
+            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-group-divider", &path));
             let area = wt.split_area(&path, column);
             if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
@@ -2397,13 +2495,13 @@ impl WorkspaceView {
                 close_pane = Some(pane);
             }
             if is_provisional(session) {
-                painter.rect_filled(body, 0.0, BG);
+                painter.rect_filled(body, 0.0, t().bg);
                 painter.text(
                     body.center(),
                     Align2::CENTER_CENTER,
                     "starting…",
                     mono(UI),
-                    FAINT,
+                    t().faint,
                 );
                 continue;
             }
@@ -2416,8 +2514,11 @@ impl WorkspaceView {
                 v.set_platform(platform);
                 v
             });
-            let keyboard =
-                self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
+            // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
+            let keyboard = self.dialog.is_none()
+                && !self.accounts.has_dialog()
+                && self.launcher.is_none()
+                && !self.popover.is_open();
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
@@ -2433,7 +2534,7 @@ impl WorkspaceView {
         }
         // Dividers last so their drag strips sit above the terminals.
         for (path, div, dir) in tab.dividers(area) {
-            painter.rect_filled(div, 0.0, HAIRLINE);
+            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
             if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
                 if let Some(t) = self.group_tab_mut(group) {
@@ -2478,8 +2579,8 @@ impl WorkspaceView {
         focused: bool,
     ) -> bool {
         let painter = ui.painter_at(head);
-        painter.rect_filled(head, 0.0, BG);
-        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), HAIRLINE);
+        painter.rect_filled(head, 0.0, t().bg);
+        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
         let name = self.name_of(session);
         let shell = self.shell_cwd(session);
         let mut segs = header_segs(
@@ -2491,7 +2592,7 @@ impl WorkspaceView {
         );
         if !focused {
             // Only the focused pane's arrow is live.
-            segs[0].color = FAINT;
+            segs[0].color = t().faint;
         }
         let parts: Vec<(&str, Color32, bool)> = segs
             .iter()
@@ -2519,9 +2620,10 @@ impl WorkspaceView {
             }
             let text =
                 pane_header_right(session, info.and_then(|i| i.exit), is_provisional(session));
-            let g = ui.painter().layout_no_wrap(text, mono(UI), FAINT);
+            let label = pane_header_label_color();
+            let g = ui.painter().layout_no_wrap(text, mono(UI), label);
             let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
-            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, FAINT);
+            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, label);
             if let Some(st) = &wt {
                 for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
                     .into_iter()
@@ -2534,11 +2636,10 @@ impl WorkspaceView {
                 }
             }
             match info {
-                Some(i) if i.status.agent.is_some() && i.exit.is_none() => {
-                    badge(
-                        ui,
-                        BadgeKind::Agent(controls::agent_state(i.status.state, i.status.attention)),
-                    );
+                Some(i) if i.exit.is_none() => {
+                    if let Some(state) = self.pane_badge(session) {
+                        badge(ui, BadgeKind::Agent(state));
+                    }
                 }
                 None => {
                     badge(ui, BadgeKind::Agent(BadgeAgent::Unknown));
@@ -2610,10 +2711,7 @@ impl WorkspaceView {
             return f;
         };
         if let Some(info) = self.infos.get(&id) {
-            f.state = Some(controls::agent_state(
-                info.status.state,
-                info.status.attention,
-            ));
+            f.state = self.pane_badge(id);
             if let Some(agent) = info.status.agent {
                 let (name, tool) = match agent {
                     AgentKind::Claude => ("claude", Tool::Claude),
@@ -2663,11 +2761,10 @@ impl WorkspaceView {
     }
 
     fn status_model(&self, model: &SidebarModel) -> StatusModel {
-        let totals = model.totals();
         let mut m = StatusModel {
-            running: totals.running,
-            waiting: totals.waiting,
-            idle: totals.idle,
+            running: model.counts.running,
+            waiting: model.counts.waiting,
+            done: model.counts.done,
             ptys: self.infos.len(),
             ..StatusModel::default()
         };
@@ -2720,11 +2817,7 @@ impl WorkspaceView {
         let mut m = self.status_model(model);
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
-        m.quota = self.accounts.status_quota(match m.focus.agent {
-            Some("claude") => Some((Tool::Claude, m.focus.account_ref.clone())),
-            Some("codex") => Some((Tool::Codex, m.focus.account_ref.clone())),
-            _ => None,
-        });
+        m.quota = model.quota.clone();
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -3148,7 +3241,7 @@ impl WorkspaceView {
 
 fn error_line(ui: &mut egui::Ui, error: &Option<String>) {
     if let Some(e) = error {
-        band::line(ui, Icon::TriangleAlert, YELLOW, e, YELLOW);
+        band::line(ui, Icon::TriangleAlert, t().waiting, e, t().waiting);
     }
 }
 
@@ -3233,9 +3326,9 @@ fn add_repo_ui(
     band::line(
         ui,
         Icon::Folder,
-        FAINT,
+        t().faint,
         "Path to a git repository or folder",
-        DIM,
+        t().dim,
     );
     let edit = wide_field(ui, input, "~/code/project");
     if fresh {
@@ -3325,7 +3418,13 @@ fn new_worktree_ui(
         wide_field(ui, f.filter, "filter branches");
         match f.branches {
             None => {
-                band::line(ui, Icon::LoaderCircle, FAINT, "loading branches…", FAINT);
+                band::line(
+                    ui,
+                    Icon::LoaderCircle,
+                    t().faint,
+                    "loading branches…",
+                    t().faint,
+                );
             }
             Some(Err(e)) => error_line(ui, &Some(e.to_string())),
             Some(Ok(list)) => {
@@ -3390,21 +3489,21 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 0.0, crate::theme::SEL);
+            painter.rect_filled(rect, 0.0, t().selection);
             painter.rect_filled(
                 Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
                 0.0,
-                FG,
+                t().fg,
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, 0.0, crate::theme::ROW_HOVER);
+            painter.rect_filled(rect, 0.0, t().surface);
         }
         painter.text(
             egui::pos2(rect.min.x + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             name,
             mono(UI),
-            if selected { FG } else { DIM },
+            if selected { t().fg } else { t().dim },
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -3413,15 +3512,15 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
 /// Icon and colour of one line of the delete preview (`dialogs::delete_message` copy).
 fn delete_line_style(index: usize, line: &str) -> (Icon, Color32, Color32) {
     if index == 0 {
-        (Icon::Folder, FAINT, FG)
+        (Icon::Folder, t().faint, t().fg)
     } else if line.starts_with("Branch ") || line.starts_with("Detached") {
-        (Icon::GitBranch, FAINT, DIM)
+        (Icon::GitBranch, t().faint, t().dim)
     } else if line.contains("terminal") {
-        (Icon::CircleStop, COLOR_DANGER, COLOR_DANGER)
+        (Icon::CircleStop, t().error, t().error)
     } else if line.contains("will be lost") {
-        (Icon::TriangleAlert, YELLOW, YELLOW)
+        (Icon::TriangleAlert, t().waiting, t().waiting)
     } else {
-        (Icon::Check, FAINT, DIM)
+        (Icon::Check, t().faint, t().dim)
     }
 }
 
@@ -3436,7 +3535,7 @@ fn delete_ui(
 ) -> DialogOutcome {
     let ready = match preview {
         None => {
-            band::line(ui, Icon::LoaderCircle, FAINT, "checking…", FAINT);
+            band::line(ui, Icon::LoaderCircle, t().faint, "checking…", t().faint);
             false
         }
         Some(Err(e)) => {
@@ -3484,9 +3583,9 @@ fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
     band::line(
         ui,
         Icon::CircleStop,
-        COLOR_DANGER,
+        t().error,
         &dialogs::close_message(agents),
-        COLOR_DANGER,
+        t().error,
     );
     let (cancel, act) = buttons(
         ui,
@@ -3568,14 +3667,14 @@ fn divider_drag(
     })
 }
 
-/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on `BG`.
+/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on the background.
 fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
-    painter.rect_filled(area, 0.0, BG);
+    painter.rect_filled(area, 0.0, t().bg);
     twenty2nd_ui::paint::hatch_clipped(painter, area);
     let parts: [(&str, Color32, bool); 3] = [
-        ("➜", GREEN, false),
-        (" ~ ", DIM, false),
-        (hint, FAINT, false),
+        ("➜", t().running, false),
+        (" ~ ", t().dim, false),
+        (hint, t().faint, false),
     ];
     let w = parts
         .iter()
@@ -3589,7 +3688,7 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
     if !area.contains_rect(line) {
         return;
     }
-    painter.rect_filled(line, 0.0, BG);
+    painter.rect_filled(line, 0.0, t().bg);
     let end = spans(
         painter,
         egui::pos2(line.min.x + 8.0, line.center().y),
@@ -3601,7 +3700,7 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
             egui::vec2(cell, 16.0),
         ),
         0.0,
-        FG,
+        t().fg,
     );
 }
 
@@ -3626,6 +3725,11 @@ fn header_segs<'a>(
 
 /// Longest path (in characters) a Windows pane header shows whole.
 const PS_PATH_MAX_CHARS: usize = 32;
+
+/// Colour of the pane header's right-hand label (`[id]`): a label, so `dim`.
+pub(crate) fn pane_header_label_color() -> Color32 {
+    t().dim
+}
 
 /// The header's right text: `[id]`, `[id] exited 3`, `[…]` while the shell starts.
 pub fn pane_header_right(
@@ -3708,6 +3812,7 @@ fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twenty2nd_proto::AgentState;
 
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {
@@ -3730,6 +3835,7 @@ mod tests {
     }
     use twenty2nd_client::MemoryWorkspace;
 
+    #[cfg(unix)]
     use crate::accounts_view::AccountAction;
     use crate::fake_backend::{lock, Call, FakeBackend};
     #[cfg(unix)]
@@ -3742,6 +3848,8 @@ mod tests {
         view: WorkspaceView,
         _dir: tempfile::TempDir,
         time: f64,
+        /// The window size every frame runs at.
+        size: egui::Vec2,
     }
 
     fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
@@ -3871,6 +3979,8 @@ mod tests {
                 WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
             // The tests press Mac chords: pin the Mac table whatever the host.
             view.platform = Platform::Mac;
+            // Tests see 22nd Dark whatever `TWENTY2ND_SCHEME` says.
+            view.scheme = Scheme::Dark;
             let scope_of = Arc::clone(&backend);
             view.set_epoch_source(
                 Arc::new(move || *lock(&epoch_of.epoch)),
@@ -3899,6 +4009,7 @@ mod tests {
                 view,
                 _dir: dir,
                 time: 0.0,
+                size: egui::vec2(1280.0, 800.0),
             }
         }
 
@@ -3907,10 +4018,7 @@ mod tests {
             let input = egui::RawInput {
                 events,
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 ..Default::default()
             };
             let view = &mut self.view;
@@ -4050,9 +4158,6 @@ mod tests {
 
     #[test]
     fn mac_header_unchanged() {
-        use twenty2nd_ui::tokens::{
-            COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RUNNING, COLOR_WAITING,
-        };
         let segs = header_segs(
             Platform::Mac,
             ("repo", Some("feat/x"), true),
@@ -4064,13 +4169,13 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("➜", COLOR_RUNNING),
-                (" repo", COLOR_DIM),
-                (" git:(", COLOR_FAINT),
-                ("feat/x", COLOR_FG),
-                (")", COLOR_FAINT),
-                (" ✗", COLOR_WAITING),
-                (" zsh", COLOR_FG),
+                ("➜", t().running),
+                (" repo", t().dim),
+                (" git:(", t().faint),
+                ("feat/x", t().fg),
+                (")", t().faint),
+                (" ✗", t().waiting),
+                (" zsh", t().fg),
             ]
         );
     }
@@ -4132,7 +4237,7 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+        crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,
@@ -4785,10 +4890,10 @@ mod tests {
         for _ in 0..20 {
             h.frame(vec![]);
         }
-        // Scrolled to the end: the last worktree sits right above the add-repo row, which ends
-        // where the footer (4 rows of 24) starts, above the 24 pt status line.
-        let list_bottom = 800.0 - STATUS_H - 4.0 * 24.0;
-        h.click(egui::pos2(100.0, list_bottom - 24.0 - 12.0));
+        // Scrolled to the end: the last worktree (30 pt) sits right above the add-repo row
+        // (30 pt), which ends where the counts and footer start, above the status line.
+        let list_bottom = 800.0 - STATUS_H - sidebar::FOOT_H - sidebar::COUNTS_H;
+        h.click(egui::pos2(100.0, list_bottom - 30.0 - 15.0));
         assert_eq!(
             h.view.layout.selected.as_deref(),
             Some(Path::new("/r/app-39"))

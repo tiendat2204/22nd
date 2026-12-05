@@ -13,7 +13,7 @@ use twenty2nd_ui::widgets;
 use crate::chrome;
 use crate::controls::{self, Action};
 use crate::draw;
-use crate::theme::{BG, DIM, FAINT, FG, HAIRLINE, SURFACE};
+use crate::theme::t;
 
 const PAD: f32 = LAYOUT_TAB_PAD;
 /// Gap between a tab's icon, label and close plate.
@@ -370,7 +370,7 @@ pub fn show(
     opts: &TabBarOptions,
 ) -> Option<TabAction> {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG);
+    painter.rect_filled(rect, 0.0, t().bg);
     let mut action = None;
     let icon_font = fonts::icon(13.0);
     let fixed_w = PAD + 13.0 + GAP + GAP + PLATE_SM_ICON_ONLY + CLOSE_PAD;
@@ -508,11 +508,11 @@ pub fn show(
             }
         }
         let (bg, fg) = if is_active && opts.focus != BarFocus::Unfocused {
-            (FG, BG)
+            (t().fg, t().bg)
         } else if is_active || resp.hovered() {
-            (SURFACE, FG)
+            (t().surface, t().fg)
         } else {
-            (BG, DIM)
+            (t().bg, t().dim)
         };
         strip.rect_filled(tab, 0.0, bg);
         let icon = strip.layout_no_wrap(tab_icon(info).to_string(), icon_font.clone(), fg);
@@ -539,7 +539,7 @@ pub fn show(
                     .on_hover_text("Close tab (⌘⇧W)")
                     .clicked()
             });
-        vline(&strip, tab.max.x - 0.5, tab.y_range(), HAIRLINE);
+        vline(&strip, tab.max.x - 0.5, tab.y_range(), t().rule);
         if closed {
             action = Some(TabAction::Close(i));
         } else if resp.clicked() {
@@ -563,7 +563,7 @@ pub fn show(
         if clicked {
             action = Some(TabAction::New);
         }
-        vline(&painter, new.max.x - 0.5, new.y_range(), HAIRLINE);
+        vline(&painter, new.max.x - 0.5, new.y_range(), t().rule);
     }
 
     // Right of the tabs: the hatched drag strip, then the split plates.
@@ -577,7 +577,7 @@ pub fn show(
         }
     }
     if let Some(tools_rect) = plan.tools {
-        vline(&painter, tools_rect.min.x + 0.5, rect.y_range(), HAIRLINE);
+        vline(&painter, tools_rect.min.x + 0.5, rect.y_range(), t().rule);
         let inner = tools_rect.shrink2(vec2(10.0, 0.0));
         controls::in_rect(ui, inner, false, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -607,19 +607,20 @@ pub fn show(
                 }
                 let g = ui
                     .painter()
-                    .layout_no_wrap(key.to_owned(), hint_font.clone(), FAINT);
+                    .layout_no_wrap(key.to_owned(), hint_font.clone(), t().faint);
                 let (r, _) =
                     ui.allocate_exact_size(vec2(g.size().x + 10.0, g.size().y), Sense::hover());
-                ui.painter().galley(pos2(r.min.x + 2.0, r.min.y), g, FAINT);
+                ui.painter()
+                    .galley(pos2(r.min.x + 2.0, r.min.y), g, t().faint);
             }
         });
     }
-    hline(&painter, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
+    hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     if opts.focus == BarFocus::Focused {
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(rect.width(), ACCENT_H)),
             0.0,
-            FG,
+            t().fg,
         );
     }
     action

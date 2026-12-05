@@ -16,7 +16,7 @@ use twenty2nd_ui::icons::Icon;
 fn passes(ppp: f32, n: usize) -> (egui::Context, Vec<FullOutput>, raster::Textures) {
     let ctx = egui::Context::default();
     ctx.set_fonts(sheet::font_definitions());
-    twenty2nd_ui::style::apply(&ctx);
+    twenty2nd_ui::style::apply(&ctx, twenty2nd_ui::theme::t());
     ctx.set_pixels_per_point(ppp);
     let mut textures = raster::Textures::default();
     let outs = (0..n)

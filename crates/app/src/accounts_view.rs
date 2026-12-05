@@ -1,7 +1,7 @@
-//! Per-tool account picker for the sidebar: pure state plus actions. The view never calls
+//! Per-tool account picker for the ⚙ popover: pure state plus actions. The view never calls
 //! `AccountsHome` (calls can block up to 15 s); it returns `AccountAction`s and the caller runs
-//! them on a background job. The picker is spec-sheet rows inline in the sidebar; add and
-//! remove are bands docked at the bottom of the main column.
+//! them on a background job. The picker is rows inline in the popover; add and remove are
+//! bands docked at the bottom of the main column.
 //! Statuses and e-mails are shown from memory only and never logged.
 
 use std::collections::HashMap;
@@ -16,8 +16,7 @@ use twenty2nd_ui::icons::Icon;
 use crate::band;
 use crate::controls::{self, Action};
 use crate::draw::mono;
-use crate::theme::{DIM, FAINT, FG, HAIRLINE, PANEL, ROW_HOVER, RULE2, SEL, YELLOW};
-use twenty2nd_ui::tokens::COLOR_DANGER;
+use crate::theme::t;
 
 /// What the owner asked for; the caller performs it off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,9 +28,8 @@ pub enum AccountAction {
     Relink(Tool, AccountId, String),
     /// Sign the account out, keep it (Accounts screen).
     LogOut(Tool, AccountId),
+    /// Fresh quota numbers and login states.
     Refresh,
-    /// Open the Accounts screen.
-    Manage,
 }
 
 /// Everything the view needs to draw one tool.
@@ -60,7 +58,7 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
     let mut rows = vec![PickerRow {
         text: "system".to_owned(),
         detail: state.tool.shared_display().to_owned(),
-        detail_color: FAINT,
+        detail_color: t().faint,
         selected: state.selection == Selection::System,
         select: Selection::System,
     }];
@@ -68,7 +66,7 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
         let (detail, detail_color) = state
             .statuses
             .get(&a.id)
-            .map_or((String::new(), FAINT), status_text);
+            .map_or((String::new(), t().faint), status_text);
         rows.push(PickerRow {
             text: a.label.clone(),
             detail,
@@ -82,11 +80,11 @@ pub fn picker_rows(state: &ToolState) -> Vec<PickerRow> {
 
 pub fn status_text(s: &AccountStatus) -> (String, Color32) {
     match s {
-        AccountStatus::Unknown => (String::new(), FAINT),
-        AccountStatus::Checking => ("checking…".to_owned(), FAINT),
-        AccountStatus::SignedOut => ("not signed in".to_owned(), YELLOW),
-        AccountStatus::SignedIn { email: Some(e), .. } => (format!("signed in · {e}"), DIM),
-        AccountStatus::SignedIn { email: None, .. } => ("signed in".to_owned(), DIM),
+        AccountStatus::Unknown => (String::new(), t().faint),
+        AccountStatus::Checking => ("checking…".to_owned(), t().faint),
+        AccountStatus::SignedOut => ("not signed in".to_owned(), t().waiting),
+        AccountStatus::SignedIn { email: Some(e), .. } => (format!("signed in · {e}"), t().dim),
+        AccountStatus::SignedIn { email: None, .. } => ("signed in".to_owned(), t().dim),
     }
 }
 
@@ -186,8 +184,6 @@ pub struct AccountsView {
     agents: HashMap<(Tool, AccountId), usize>,
     /// Running agents per tool whose account is unknown.
     unknown: HashMap<Tool, usize>,
-    /// What runs in the background right now (shown under the heading).
-    busy: Option<String>,
 }
 
 impl AccountsView {
@@ -284,10 +280,6 @@ impl AccountsView {
         Some(AccountAction::Remove(a.tool, a.id))
     }
 
-    pub fn set_busy(&mut self, busy: Option<String>) {
-        self.busy = busy;
-    }
-
     pub fn cancel(&mut self) {
         self.add = None;
         self.remove = None;
@@ -298,51 +290,26 @@ impl AccountsView {
         self.add.is_some() || self.remove.is_some() || self.logout.is_some()
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, states: &[ToolState]) -> Vec<AccountAction> {
+    /// The tool's picker is open.
+    pub fn is_open(&self, tool: Tool) -> bool {
+        self.open == Some(tool)
+    }
+
+    /// Close the open picker; `false` when none was open.
+    pub fn close_picker(&mut self) -> bool {
+        self.open.take().is_some()
+    }
+
+    /// The picker rows of `state`'s tool (`system` first, then its accounts) when its picker is
+    /// open; a click selects. It only selects: management lives on the Accounts screen.
+    pub fn picker_ui(&mut self, ui: &mut egui::Ui, state: &ToolState) -> Vec<AccountAction> {
         let mut actions = Vec::new();
-        if self.has_dialog() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.cancel();
+        if !self.is_open(state.tool) {
+            return actions;
         }
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        // Header: caption and the refresh plate.
-        let (head, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), HEAD_H), Sense::hover());
-        caption(
-            ui.painter(),
-            egui::pos2(head.min.x + PAD, head.center().y),
-            "Accounts",
-        );
-        let refresh = Rect::from_min_max(
-            egui::pos2(head.max.x - 200.0, head.min.y),
-            egui::pos2(head.max.x - 8.0, head.max.y),
-        );
-        let (refresh_clicked, manage_clicked) = controls::in_rect(ui, refresh, true, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let r = controls::button(ui, Action::RefreshInline, true).clicked();
-            let m = controls::button(ui, Action::ManageAccounts, true).clicked();
-            (r, m)
-        });
-        if refresh_clicked {
-            actions.push(AccountAction::Refresh);
-        }
-        if manage_clicked {
-            actions.push(AccountAction::Manage);
-        }
-        rule(ui.painter(), head, RULE2);
-        if let Some(busy) = &self.busy {
-            let (r, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
-            ui.painter().text(
-                egui::pos2(r.min.x + PAD, r.center().y),
-                egui::Align2::LEFT_CENTER,
-                format!("{} {busy}", Icon::LoaderCircle),
-                mono(10.5),
-                FAINT,
-            );
-            rule(ui.painter(), r, RULE2);
-        }
-        for state in states {
-            self.tool_ui(ui, state, &mut actions);
+        for row in picker_rows(state) {
+            self.row_ui(ui, state, &row, &mut actions);
         }
         actions
     }
@@ -358,78 +325,6 @@ impl AccountsView {
             self.logout_ui(ctx, area, &mut actions);
         }
         actions
-    }
-
-    fn tool_ui(&mut self, ui: &mut egui::Ui, state: &ToolState, actions: &mut Vec<AccountAction>) {
-        let open = self.open == Some(state.tool);
-        let (row, head) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), TOOL_H), Sense::click());
-        head.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                format!("{} accounts", state.tool.name()),
-            )
-        });
-        if ui.is_rect_visible(row) {
-            let painter = ui.painter();
-            if head.hovered() {
-                painter.rect_filled(row, 0.0, ROW_HOVER);
-            }
-            painter.text(
-                egui::pos2(row.min.x + PAD, row.center().y),
-                egui::Align2::LEFT_CENTER,
-                state.tool.name(),
-                fonts::body(),
-                DIM,
-            );
-            let label = selected_label(state);
-            let kind = match state.selection {
-                Selection::System => BadgeKind::System,
-                Selection::Account(_) => BadgeKind::AccountSelected(&label),
-            };
-            let cell = Rect::from_min_max(
-                egui::pos2(row.min.x + PAD + 60.0, row.min.y),
-                egui::pos2(row.max.x - 30.0, row.max.y),
-            );
-            controls::in_rect(ui, cell, false, |ui| badge(ui, kind));
-            let chevron = if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            };
-            let painter = ui.painter();
-            painter.text(
-                egui::pos2(row.max.x - 12.0, row.center().y),
-                egui::Align2::RIGHT_CENTER,
-                chevron.to_string(),
-                fonts::icon(13.0),
-                FAINT,
-            );
-            rule(painter, row, RULE2);
-        }
-        if head
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            self.toggle(state.tool);
-        }
-        if !open {
-            return;
-        }
-        let top = ui.cursor().min.y;
-        let bg = ui.painter().add(egui::Shape::Noop);
-        for row in picker_rows(state) {
-            self.row_ui(ui, state, &row, actions);
-        }
-        let bottom = ui.cursor().min.y;
-        let full = Rect::from_min_max(
-            egui::pos2(ui.max_rect().min.x, top),
-            egui::pos2(ui.max_rect().max.x, bottom),
-        );
-        ui.painter()
-            .set(bg, egui::Shape::rect_filled(full, 0.0, PANEL));
-        rule(ui.painter(), full, HAIRLINE);
     }
 
     fn row_ui(
@@ -448,14 +343,14 @@ impl AccountsView {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, row_name(row)));
         if row.selected {
-            ui.painter().rect_filled(r, 0.0, SEL);
+            ui.painter().rect_filled(r, 0.0, t().selection);
             ui.painter().rect_filled(
                 Rect::from_min_size(r.min, egui::vec2(2.0, r.height())),
                 0.0,
-                FG,
+                t().fg,
             );
         } else if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, ROW_HOVER);
+            ui.painter().rect_filled(r, 0.0, t().surface);
         }
         let lead = match (&row.select, row.selected) {
             (_, true) => Icon::Check,
@@ -468,7 +363,7 @@ impl AccountsView {
             egui::Align2::LEFT_CENTER,
             lead.to_string(),
             fonts::icon(13.0),
-            FAINT,
+            t().faint,
         );
         // Right part first: the name and detail are cut to what is left.
         let right = Rect::from_min_max(
@@ -498,7 +393,7 @@ impl AccountsView {
             egui::Align2::LEFT_CENTER,
             name,
             font,
-            if row.selected { FG } else { DIM },
+            if row.selected { t().fg } else { t().dim },
         );
         if id.is_none() {
             let detail_room = right_min - 8.0 - (name_r.max.x + 8.0);
@@ -508,11 +403,11 @@ impl AccountsView {
                     egui::Align2::LEFT_CENTER,
                     &row.detail,
                     mono(11.0),
-                    FAINT,
+                    t().faint,
                 );
             }
         }
-        rule(ui.painter(), r, RULE2);
+        rule(ui.painter(), r, t().rule2);
         if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -539,9 +434,9 @@ impl AccountsView {
             band::line(
                 ui,
                 Icon::UserRound,
-                FAINT,
+                t().faint,
                 "A label for the new account",
-                DIM,
+                t().dim,
             );
             let edit = ui
                 .scope(|ui| {
@@ -557,7 +452,7 @@ impl AccountsView {
                 submit = true;
             }
             if let Some(e) = &d.error {
-                band::line(ui, Icon::TriangleAlert, YELLOW, e, YELLOW);
+                band::line(ui, Icon::TriangleAlert, t().waiting, e, t().waiting);
             }
             band::foot(ui, "esc cancels · enter adds and logs in", |ui| {
                 submit |= controls::plate(Action::AddAccount, Some("add and log in"))
@@ -602,19 +497,19 @@ impl AccountsView {
             band::line(
                 ui,
                 Icon::LogOut,
-                FAINT,
+                t().faint,
                 &format!(
                     "Signs {} out of {}.",
                     d.account.label,
                     d.account.tool.name()
                 ),
-                FG,
+                t().fg,
             );
             for note in running_agents_note(agents)
                 .into_iter()
                 .chain(unknown_agents_note(d.account.tool, unknown))
             {
-                band::line(ui, Icon::CircleStop, FAINT, &note, COLOR_DANGER);
+                band::line(ui, Icon::CircleStop, t().faint, &note, t().error);
             }
             band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
                 confirm = controls::plate(Action::RemoveAccount, Some("log out"))
@@ -665,12 +560,12 @@ impl AccountsView {
             lines.extend(unknown_agents_note(d.account.tool, unknown));
             for (i, line) in lines.iter().enumerate() {
                 let (icon, color) = match i {
-                    0 => (Icon::UserX, FG),
-                    1 => (Icon::LogOut, DIM),
-                    n if n >= base => (Icon::CircleStop, COLOR_DANGER),
-                    _ => (Icon::Folder, DIM),
+                    0 => (Icon::UserX, t().fg),
+                    1 => (Icon::LogOut, t().dim),
+                    n if n >= base => (Icon::CircleStop, t().error),
+                    _ => (Icon::Folder, t().dim),
                 };
-                band::line(ui, icon, FAINT, line, color);
+                band::line(ui, icon, t().faint, line, color);
             }
             band::foot(ui, "esc cancels · focus starts on cancel", |ui| {
                 confirm = controls::plate(Action::RemoveAccount, None)
@@ -695,21 +590,7 @@ impl AccountsView {
 }
 
 const PAD: f32 = 14.0;
-const HEAD_H: f32 = 30.0;
-const TOOL_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
-
-/// Spec-sheet caption (CAPS, tracked, faint).
-fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
-    let galley = painter.layout_job(fonts::tracked(
-        &fonts::cap_text(text),
-        mono(9.5),
-        FAINT,
-        1.3,
-    ));
-    let rect = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, FAINT);
-}
 
 /// Hairline under `r`.
 fn rule(painter: &egui::Painter, r: Rect, color: Color32) {
@@ -764,27 +645,30 @@ mod tests {
 
     #[test]
     fn status_text_cases() {
-        assert_eq!(status_text(&AccountStatus::Unknown), (String::new(), FAINT));
+        assert_eq!(
+            status_text(&AccountStatus::Unknown),
+            (String::new(), t().faint)
+        );
         assert_eq!(
             status_text(&AccountStatus::Checking),
-            ("checking…".into(), FAINT)
+            ("checking…".into(), t().faint)
         );
         assert_eq!(
             status_text(&AccountStatus::SignedOut),
-            ("not signed in".into(), YELLOW)
+            ("not signed in".into(), t().waiting)
         );
         let some = AccountStatus::SignedIn {
             email: Some("a@b.c".into()),
             org: None,
             plan: None,
         };
-        assert_eq!(status_text(&some), ("signed in · a@b.c".into(), DIM));
+        assert_eq!(status_text(&some), ("signed in · a@b.c".into(), t().dim));
         let none = AccountStatus::SignedIn {
             email: None,
             org: None,
             plan: None,
         };
-        assert_eq!(status_text(&none), ("signed in".into(), DIM));
+        assert_eq!(status_text(&none), ("signed in".into(), t().dim));
     }
 
     fn band_text(v: &mut AccountsView) -> String {
@@ -934,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_draws_without_panicking_and_emits_nothing_idle() {
+    fn picker_draws_without_panicking_and_emits_nothing_idle() {
         let ctx = egui::Context::default();
         let mut v = AccountsView::new();
         v.toggle(Tool::Claude);
@@ -944,43 +828,31 @@ mod tests {
         ];
         let mut out = Vec::new();
         let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-            out = v.ui(ui, &states);
+            for s in &states {
+                out.extend(v.picker_ui(ui, s));
+            }
         });
         full.textures_delta.clear();
         assert!(out.is_empty());
     }
 
     #[test]
-    fn clicking_a_tool_row_opens_its_picker() {
+    fn only_the_open_tool_draws_its_rows() {
         let ctx = egui::Context::default();
         let mut v = AccountsView::new();
-        let states = [
-            state(Tool::Claude, Selection::System),
-            state(Tool::Codex, Selection::System),
-        ];
-        let mut frame = |events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut full = ctx.run_ui(input, |ui| {
-                v.ui(ui, &states);
-            });
-            full.textures_delta.clear();
-        };
-        frame(vec![]);
-        // The claude row sits under the hairline and the heading.
-        let pos = egui::pos2(20.0, 40.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(vec![egui::Event::PointerMoved(pos)]);
-        frame(vec![button(true)]);
-        frame(vec![button(false)]);
-        assert_eq!(v.open, Some(Tool::Claude));
+        v.toggle(Tool::Codex);
+        let claude = state(Tool::Claude, Selection::System);
+        let mut h = 0.0;
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let top = ui.cursor().min.y;
+            v.picker_ui(ui, &claude);
+            h = ui.cursor().min.y - top;
+        });
+        full.textures_delta.clear();
+        assert_eq!(h, 0.0, "a closed picker draws nothing");
+        assert!(v.is_open(Tool::Codex) && !v.is_open(Tool::Claude));
+        assert!(v.close_picker());
+        assert!(!v.close_picker(), "nothing left to close");
     }
 
     /// Click at `pos` (move, press, release) and return what the view asked for.
@@ -1010,13 +882,17 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut full = ctx.run_ui(input, |ui| out.extend(v.ui(ui, states)));
+            let mut full = ctx.run_ui(input, |ui| {
+                for s in states {
+                    out.extend(v.picker_ui(ui, s));
+                }
+            });
             full.textures_delta.clear();
         }
         out
     }
 
-    /// The sidebar picker only selects: management lives on the Accounts screen.
+    /// The popover picker only selects: management lives on the Accounts screen.
     #[test]
     fn picker_rows_select_and_never_manage() {
         let ctx = egui::Context::default();
@@ -1025,19 +901,14 @@ mod tests {
         let states = [state(Tool::Claude, Selection::System)];
         let a = AccountId::parse("a").unwrap();
         let mut selected = false;
-        for y in (20..260).step_by(3) {
+        for y in (0..240).step_by(3) {
             for x in (20..290).step_by(15) {
                 for act in click_at(&ctx, &mut v, &states, egui::pos2(x as f32, y as f32)) {
                     selected |=
                         act == AccountAction::Select(Tool::Claude, Selection::Account(a.clone()));
                     assert!(
-                        matches!(
-                            act,
-                            AccountAction::Select(..)
-                                | AccountAction::Manage
-                                | AccountAction::Refresh
-                        ),
-                        "management action {act:?} in the sidebar"
+                        matches!(act, AccountAction::Select(..)),
+                        "management action {act:?} in the picker"
                     );
                 }
                 if v.open.is_none() {
@@ -1046,6 +917,6 @@ mod tests {
             }
         }
         assert!(selected, "no row selects account a");
-        assert!(!v.has_dialog(), "the sidebar opens no add/remove band");
+        assert!(!v.has_dialog(), "the picker opens no add/remove band");
     }
 }

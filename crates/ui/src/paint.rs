@@ -6,7 +6,8 @@
 
 use egui::{pos2, Color32, Painter, Pos2, Rangef, Rect, Shape, Stroke};
 
-use crate::tokens::{COLOR_HATCH, HATCH_PITCH, MARK_ARM};
+use crate::theme::t;
+use crate::tokens::{HATCH_PITCH, MARK_ARM};
 
 /// Physical pixels of a hairline at `ppp` pixels per point.
 pub fn hair_px(ppp: f32) -> f32 {
@@ -71,9 +72,9 @@ pub fn hatch_segments(rect: Rect, pitch: f32) -> Vec<[Pos2; 2]> {
         .collect()
 }
 
-/// Hatch `rect` with `HATCH_PITCH` diagonals in `COLOR_HATCH`, one hairline wide.
+/// Hatch `rect` with `HATCH_PITCH` diagonals in the theme's `hatch`, one hairline wide.
 pub fn hatch(painter: &Painter, rect: Rect) {
-    let stroke = Stroke::new(hair_width(ppp(painter)), COLOR_HATCH);
+    let stroke = Stroke::new(hair_width(ppp(painter)), t().hatch);
     painter.extend(
         hatch_segments(rect, HATCH_PITCH)
             .into_iter()

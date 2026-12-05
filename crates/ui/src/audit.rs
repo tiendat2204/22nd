@@ -2,14 +2,15 @@
 //!
 //! Flags rounded rects, shadows (blurred rects), painted circles and ellipses, outline boxes
 //! (stroked rects or closed paths with no fill), framed fills (a filled rect or closed path
-//! with any stroke but the rule hairline: 1 hair in `COLOR_RULE`, kept for popups and menus) and
-//! dashed lines (six or more collinear, equal-length segments with equal gaps). Text glyphs are
-//! not shapes and always pass.
+//! with any stroke but the rule hairline: 1 hair in the theme's `rule`, kept for popups and
+//! menus) and dashed lines (six or more collinear, equal-length segments with equal gaps). Text
+//! glyphs are not shapes and always pass.
 
 use egui::epaint::{ClippedShape, ColorMode, CornerRadius, Shape};
 use egui::{Color32, Pos2, Rect, Stroke};
 
-use crate::tokens::{COLOR_BUSY_STRIPE, COLOR_HATCH, COLOR_RULE};
+use crate::theme::t;
+use crate::tokens::COLOR_BUSY_STRIPE;
 
 /// A shape the portfolio design language forbids.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,14 +85,15 @@ fn visit(shape: &Shape, found: &mut Vec<Violation>, segments: &mut Vec<[Pos2; 2]
 /// Hatch and busy-stripe diagonals are area fills: hatched plates side by side line up into
 /// equal pieces on one diagonal, which is not a dashed frame.
 fn is_pattern(color: Color32) -> bool {
-    color == COLOR_HATCH || color == COLOR_BUSY_STRIPE
+    color == t().hatch || color == COLOR_BUSY_STRIPE
 }
 
-/// No frame, or the rule hairline: `COLOR_RULE`, at most 1.5 points (one hair up to 1.5x).
+/// No frame, or the rule hairline: the current theme's `rule`, at most 1.5 points (one hair up
+/// to 1.5x).
 fn allowed_frame(stroke: Stroke) -> bool {
     stroke.width <= 0.0
         || stroke.color.a() == 0
-        || (stroke.color == COLOR_RULE && stroke.width <= 1.5)
+        || (stroke.color == t().rule && stroke.width <= 1.5)
 }
 
 /// Fewest equal dashes with equal gaps that make a dashed line.
@@ -222,7 +224,7 @@ mod tests {
     #[test]
     fn stroked_filled_rect_flagged() {
         let red = Stroke::new(1.0, Color32::RED);
-        let thick_rule = Stroke::new(2.0, crate::tokens::COLOR_RULE);
+        let thick_rule = Stroke::new(2.0, t().rule);
         let shapes = clipped([
             Shape::Rect(RectShape::new(square(), 0, FG, red, StrokeKind::Inside)),
             Shape::Rect(RectShape::new(
@@ -245,8 +247,8 @@ mod tests {
 
     #[test]
     fn rule_hairline_on_filled_rect_passes() {
-        // R2 ruling: popups and menus keep a 1 px hairline in COLOR_RULE (also the badge inset).
-        let rule = Stroke::new(1.0, crate::tokens::COLOR_RULE);
+        // R2 ruling: popups and menus keep a 1 px hairline in the rule colour (also the badge inset).
+        let rule = Stroke::new(1.0, t().rule);
         let shapes = clipped([Shape::Rect(RectShape::new(
             square(),
             0,
@@ -256,7 +258,7 @@ mod tests {
         ))]);
         assert!(audit(&shapes).is_empty());
         // At 1.5x a hairline is 2 physical pixels = 1.33 points.
-        let rule_15 = Stroke::new(2.0 / 1.5, crate::tokens::COLOR_RULE);
+        let rule_15 = Stroke::new(2.0 / 1.5, t().rule);
         let shapes = clipped([Shape::Rect(RectShape::new(
             square(),
             0,

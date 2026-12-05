@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui::{pos2, vec2, Event, FontDefinitions, FullOutput, Id, Pos2, RawInput, Rect, Shape, Ui};
 use twenty2nd_ui::audit::{assert_portfolio_shapes, audit};
 use twenty2nd_ui::fonts::{body, strong, with_ui_fonts};
+use twenty2nd_ui::theme::t;
 use twenty2nd_ui::tokens::*;
 use twenty2nd_ui::widgets::*;
 
@@ -17,7 +18,7 @@ const SCREEN: Rect = Rect {
 fn ctx() -> egui::Context {
     let ctx = egui::Context::default();
     ctx.set_fonts(with_ui_fonts(FontDefinitions::default()));
-    twenty2nd_ui::style::apply(&ctx);
+    twenty2nd_ui::style::apply(&ctx, twenty2nd_ui::theme::t());
     ctx
 }
 
@@ -114,13 +115,13 @@ fn prompt_segs_mockup_line() {
     assert_eq!(
         colors,
         [
-            COLOR_RUNNING,
-            COLOR_DIM,
-            COLOR_FAINT,
-            COLOR_FG,
-            COLOR_FAINT,
-            COLOR_WAITING,
-            COLOR_FG
+            t().running,
+            t().dim,
+            t().faint,
+            t().fg,
+            t().faint,
+            t().waiting,
+            t().fg
         ]
     );
 
@@ -190,7 +191,7 @@ fn idle_field_does_not_repaint() {
 fn has_block_cursor(out: &FullOutput) -> bool {
     out.shapes
         .iter()
-        .any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == COLOR_FG))
+        .any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == t().fg))
 }
 
 #[test]
@@ -301,14 +302,14 @@ fn ps_prompt_basic() {
     assert_eq!(
         colors,
         [
-            COLOR_RUNNING,
-            COLOR_DIM,
-            COLOR_FAINT,
-            COLOR_FG,
-            COLOR_WAITING,
-            COLOR_FAINT,
-            COLOR_FAINT,
-            COLOR_FG
+            t().running,
+            t().dim,
+            t().faint,
+            t().fg,
+            t().waiting,
+            t().faint,
+            t().faint,
+            t().fg
         ]
     );
     let clean = ps_prompt_segs(r"C:\code\repo", Some("main"), false, "pwsh", 40);

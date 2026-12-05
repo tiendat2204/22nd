@@ -15,7 +15,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
 use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
-use crate::theme::{BG, DIM, FAINT, FG, MONO_BOLD, SURFACE};
+use crate::theme::MONO_BOLD;
+use twenty2nd_ui::theme::{contrast, dark, t, Rgb8, Theme};
 
 const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
 /// Inset between the pane edge and the grid, in points.
@@ -173,14 +174,15 @@ impl TerminalView {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
+        // The terminal surface: the terminal background, which default cells match.
+        painter.rect_filled(rect, 0.0, t().term_bg);
         let Some(mut screen) = self.backend.screen(self.id) else {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "connecting…",
                 font,
-                FAINT,
+                t().faint,
             );
             return response;
         };
@@ -250,7 +252,9 @@ impl TerminalView {
             font,
             bold,
         };
-        renderer.backgrounds(&screen);
+        // Each cell's colours once per frame, shared by the backgrounds and the glyphs.
+        let colors = screen_colors(t(), &screen.cells);
+        renderer.backgrounds(&screen, &colors);
         let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
             find_bar::spans(
                 f.matches(),
@@ -264,7 +268,8 @@ impl TerminalView {
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
         }
-        // Focused pane in a focused window: filled block with the glyph in BG. Otherwise hollow.
+        // Focused pane in a focused window: filled block with the glyph in the terminal
+        // background. Otherwise hollow.
         let block = cursor.filter(|_| window_focused && focused);
         if cursor.is_some() {
             let (col, row) = screen.cursor;
@@ -274,15 +279,18 @@ impl TerminalView {
                 rect.max.x += cell.x;
             }
             if block.is_some() {
-                painter.rect_filled(rect, 0.0, FG);
+                painter.rect_filled(rect, 0.0, t().term_fg);
             } else {
                 // Unfocused: a flat surface block (no outline box), the glyph stays readable.
                 let _ = focused;
-                painter.rect_filled(rect, 0.0, SURFACE);
+                painter.rect_filled(rect, 0.0, t().surface);
             }
         }
-        renderer.glyphs(&screen, block);
-        renderer.current_match_glyphs(&screen, &find_spans);
+        // After the selection and the cursor fills, which are opaque and would hide the match.
+        renderer.current_match_outline(t(), &find_spans);
+        let selected = self.selection.as_ref().and_then(Anchored::visible);
+        let plate = cursor.filter(|_| block.is_none());
+        renderer.glyphs(&screen, &colors, block, plate, selected, &find_spans);
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
         }
@@ -292,7 +300,7 @@ impl TerminalView {
                 Align2::LEFT_BOTTOM,
                 exit_message(exit.code),
                 FontId::monospace(FONT_SIZE),
-                DIM,
+                t().dim,
             );
         }
         if let Some(find) = &mut self.find {
@@ -663,27 +671,76 @@ fn map_key(key: egui::Key, m: Modifiers) -> Option<Key> {
     Some(Key::Char(c))
 }
 
-fn color(c: Rgb) -> Color32 {
-    Color32::from_rgb(c.0, c.1, c.2)
+/// `c` (the daemon resolves cells to 22nd Dark's palette) as `theme` paints it.
+fn color(theme: &Theme, c: Rgb) -> Color32 {
+    theme.term_color(Rgb8(c.0, c.1, c.2))
 }
 
-/// Foreground and background after applying `inverse`, then `dim` (foreground two thirds of
-/// the way from the background to its colour) and `hidden` (foreground drawn as background).
-fn cell_colors(cell: &Cell) -> (Color32, Color32) {
+/// [`cell_colors_in`] for every cell, in order. Neighbouring cells usually share a style, so a
+/// cell with the previous cell's colours and flags reuses its result.
+fn screen_colors(theme: &Theme, cells: &[Cell]) -> Vec<(Color32, Color32)> {
+    let mut out = Vec::with_capacity(cells.len());
+    let mut prev = None;
+    for cell in cells {
+        let key = (cell.fg, cell.bg, cell.inverse, cell.dim, cell.hidden);
+        let colors = match prev {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = cell_colors_in(theme, cell);
+                prev = Some((key, c));
+                c
+            }
+        };
+        out.push(colors);
+    }
+    out
+}
+
+/// Foreground and background as `theme` paints them, after applying `inverse`, then `dim`
+/// (foreground two thirds of the way from the background to its colour) and `hidden`
+/// (foreground drawn as background). Colours are remapped first, so dim blends towards the
+/// theme's background.
+fn cell_colors_in(theme: &Theme, cell: &Cell) -> (Color32, Color32) {
+    let (fg, bg) = blended(theme, cell);
+    // Dark is the palette the daemon resolves to: the remap is the identity and the floor below
+    // can never fire, so the per-cell contrast maths is skipped (this runs per cell per frame).
+    if std::ptr::eq(theme, dark()) {
+        return (fg, bg);
+    }
+    // Remapping must never leave a pair less readable than 3:1 unless the program's own pair
+    // (22nd Dark's palette, where the remap is the identity) already was: Light maps the default
+    // text colour onto SGR 40's background, and black on white onto grey. Such text is drawn in
+    // whichever ink reads. Concealed text stays concealed.
+    if !cell.hidden {
+        let (ofg, obg) = blended(dark(), cell);
+        if contrast(fg, bg) < contrast(ofg, obg).min(3.0) {
+            return (theme.ink_on(bg), bg);
+        }
+    }
+    (fg, bg)
+}
+
+/// [`cell_colors_in`] before the readability check.
+fn blended(theme: &Theme, cell: &Cell) -> (Color32, Color32) {
     let (fg, bg) = if cell.inverse {
         (cell.bg, cell.fg)
     } else {
         (cell.fg, cell.bg)
     };
+    let (fg, bg) = (color(theme, fg), color(theme, bg));
     let fg = if cell.hidden {
         bg
     } else if cell.dim {
         let mix = |f: u8, b: u8| ((2 * f as u16 + b as u16 + 1) / 3) as u8;
-        Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+        Color32::from_rgb(
+            mix(fg.r(), bg.r()),
+            mix(fg.g(), bg.g()),
+            mix(fg.b(), bg.b()),
+        )
     } else {
         fg
     };
-    (color(fg), color(bg))
+    (fg, bg)
 }
 
 /// ASCII cells in the same style are drawn as one string; Plex Mono gives them all one advance.
@@ -723,10 +780,79 @@ enum Glyph {
     },
 }
 
+/// What is painted under a row's glyphs besides the cells' own backgrounds.
+#[derive(Default)]
+struct Marks {
+    /// Selected columns.
+    selected: Option<std::ops::Range<u16>>,
+    /// The unfocused cursor's `surface` plate.
+    plate_col: Option<usize>,
+    /// Columns of the current find match (a solid `waiting` plate).
+    matched: Option<std::ops::Range<u16>>,
+    /// Columns of the other find matches (a translucent `waiting` tint).
+    tinted: Vec<std::ops::Range<u16>>,
+}
+
+/// The tint the other find matches are painted with.
+fn match_tint(theme: &Theme) -> Color32 {
+    theme.waiting.gamma_multiply(0.3)
+}
+
+/// `tint` (premultiplied) painted over the opaque `under`.
+fn composite(tint: Color32, under: Color32) -> Color32 {
+    let keep = 255 - tint.a() as u16;
+    let mix = |t: u8, u: u8| (t as u16 + (u as u16 * keep + 127) / 255).min(255) as u8;
+    Color32::from_rgb(
+        mix(tint.r(), under.r()),
+        mix(tint.g(), under.g()),
+        mix(tint.b(), under.b()),
+    )
+}
+
+/// `fg` where it reads on `fill` (a selection or unfocused-cursor plate, which replaces the
+/// cell's own background, so an inverse cell's light text would vanish), else the theme's
+/// terminal foreground.
+fn readable_on(theme: &Theme, fg: Color32, fill: Color32) -> Color32 {
+    if contrast(fg, fill) >= 4.5 {
+        fg
+    } else {
+        theme.term_fg
+    }
+}
+
 /// What to paint for one row. The cell at `cursor_col` sits under a block cursor and is drawn
-/// in `BG`. Concealed (`hidden`) cells paint nothing at all, so a selection or cursor behind
-/// them cannot reveal their text.
-fn row_glyphs(cells: &[Cell], cursor_col: Option<usize>) -> Vec<Glyph> {
+/// in the terminal background. Concealed (`hidden`) cells paint nothing at all, so a selection
+/// or cursor behind them cannot reveal their text.
+#[cfg(test)]
+fn row_glyphs(
+    theme: &Theme,
+    cells: &[Cell],
+    cursor_col: Option<usize>,
+    marks: Marks,
+) -> Vec<Glyph> {
+    row_glyphs_with(
+        theme,
+        cells,
+        &screen_colors(theme, cells),
+        cursor_col,
+        marks,
+    )
+}
+
+/// [`row_glyphs`] with the cells' colours already worked out ([`screen_colors`]).
+fn row_glyphs_with(
+    theme: &Theme,
+    cells: &[Cell],
+    colors: &[(Color32, Color32)],
+    cursor_col: Option<usize>,
+    marks: Marks,
+) -> Vec<Glyph> {
+    let Marks {
+        selected,
+        plate_col,
+        matched,
+        tinted,
+    } = marks;
     let mut out = Vec::new();
     let mut run: Option<(usize, RunStyle, String)> = None;
     let flush = |run: &mut Option<(usize, RunStyle, String)>, out: &mut Vec<Glyph>| {
@@ -746,9 +872,28 @@ fn row_glyphs(cells: &[Cell], cursor_col: Option<usize>) -> Vec<Glyph> {
             flush(&mut run, &mut out);
             continue;
         }
-        let (mut fg, _) = cell_colors(cell);
+        let (mut fg, cell_bg) = colors[col];
+        // The tint of a non-current match gets the same floor as a remapped pair: it must not
+        // push the text below 3:1 unless it already was.
+        if tinted.iter().any(|r| r.contains(&(col as u16))) {
+            let under = composite(match_tint(theme), cell_bg);
+            if !cell.hidden && contrast(fg, under) < contrast(fg, cell_bg).min(3.0) {
+                fg = theme.ink_on(under);
+            }
+        }
+        // Topmost background under the glyph wins: cursor, then selection, then the current
+        // find match (they paint over each other in that order).
+        if matched.as_ref().is_some_and(|r| r.contains(&(col as u16))) {
+            fg = theme.ink_on(theme.waiting);
+        }
+        if selected.as_ref().is_some_and(|r| r.contains(&(col as u16))) {
+            fg = readable_on(theme, fg, theme.selection);
+        }
+        if plate_col == Some(col) {
+            fg = readable_on(theme, fg, theme.surface);
+        }
         if cursor_col == Some(col) {
-            fg = BG;
+            fg = theme.term_bg;
         }
         let style = RunStyle {
             fg,
@@ -821,15 +966,15 @@ impl Renderer<'_> {
         screen.cells.chunks(cols).enumerate()
     }
 
-    /// Fill runs of non-default background per row.
-    fn backgrounds(&self, screen: &Screen) {
+    /// Fill runs of non-default background per row; `colors` are the cells' ([`screen_colors`]).
+    fn backgrounds(&self, screen: &Screen, colors: &[(Color32, Color32)]) {
+        let term_bg = t().term_bg;
+        let cols = (screen.size.cols as usize).max(1);
         for (row, cells) in self.rows(screen) {
+            let colors = &colors[row * cols..row * cols + cells.len()];
             let mut run: Option<(usize, Color32)> = None;
             for col in 0..=cells.len() {
-                let bg = cells
-                    .get(col)
-                    .map(|c| cell_colors(c).1)
-                    .filter(|&bg| bg != BG);
+                let bg = colors.get(col).map(|c| c.1).filter(|&bg| bg != term_bg);
                 if let Some((start, run_bg)) = run {
                     if bg == Some(run_bg) {
                         continue;
@@ -851,7 +996,7 @@ impl Renderer<'_> {
                 let min = self.pos(span.start as usize, row as usize);
                 let max = self.pos(span.end as usize, row as usize) + egui::vec2(0.0, self.cell.y);
                 self.painter
-                    .rect_filled(Rect::from_min_max(min, max), 0.0, SURFACE);
+                    .rect_filled(Rect::from_min_max(min, max), 0.0, t().selection);
             }
         }
     }
@@ -862,48 +1007,67 @@ impl Renderer<'_> {
             let min = self.pos(s.col_start as usize, s.row as usize);
             let max = self.pos(s.col_end as usize, s.row as usize) + egui::vec2(0.0, self.cell.y);
             let fill = if s.current {
-                twenty2nd_ui::tokens::COLOR_WAITING
+                t().waiting
             } else {
-                twenty2nd_ui::tokens::COLOR_WAITING.gamma_multiply(0.3)
+                match_tint(t())
             };
             self.painter
                 .rect_filled(Rect::from_min_max(min, max), 0.0, fill);
         }
     }
 
-    /// The current match's glyphs again in `BG` so they read on the solid plate.
-    fn current_match_glyphs(&self, screen: &Screen, spans: &[find_bar::Span]) {
-        let cols = (screen.size.cols as usize).max(1);
+    /// An outline around the current match, drawn above the selection so it stays findable
+    /// when the selection's opaque fill covers its plate.
+    fn current_match_outline(&self, theme: &Theme, spans: &[find_bar::Span]) {
         for s in spans.iter().filter(|s| s.current) {
-            for col in s.col_start..s.col_end {
-                let Some(cell) = screen.cells.get(s.row as usize * cols + col as usize) else {
-                    continue;
-                };
-                if cell.ch == ' ' || cell.wide_spacer || cell.hidden {
-                    continue;
-                }
-                let style = RunStyle {
-                    fg: BG,
-                    bold: cell.bold,
-                };
-                self.draw_cell(
-                    &cluster(cell),
-                    cell.wide,
-                    col as usize,
-                    s.row as usize,
-                    style,
-                );
-            }
+            let min = self.pos(s.col_start as usize, s.row as usize);
+            let max = self.pos(s.col_end as usize, s.row as usize) + egui::vec2(0.0, self.cell.y);
+            self.painter.rect_stroke(
+                Rect::from_min_max(min, max),
+                0.0,
+                Stroke::new(1.5, theme.waiting),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
-    /// Glyphs and underlines. The cell under a block `cursor` is drawn in `BG`.
-    fn glyphs(&self, screen: &Screen, cursor: Option<(u16, u16)>) {
+    /// Glyphs and underlines. The cell under a block `cursor` is drawn in the terminal background.
+    fn glyphs(
+        &self,
+        screen: &Screen,
+        colors: &[(Color32, Color32)],
+        cursor: Option<(u16, u16)>,
+        plate: Option<(u16, u16)>,
+        selection: Option<(Point, Point)>,
+        spans: &[find_bar::Span],
+    ) {
+        let cols = (screen.size.cols as usize).max(1);
         for (row, cells) in self.rows(screen) {
+            let row_colors = &colors[row * cols..row * cols + cells.len()];
             let cursor_col = cursor
                 .filter(|&(_, r)| r as usize == row)
                 .map(|(c, _)| c as usize);
-            for glyph in row_glyphs(cells, cursor_col) {
+            let plate_col = plate
+                .filter(|&(_, r)| r as usize == row)
+                .map(|(c, _)| c as usize);
+            let selected =
+                selection.and_then(|(a, b)| row_span(a, b, row as u16, screen.size.cols));
+            let matched = spans
+                .iter()
+                .find(|s| s.current && s.row as usize == row)
+                .map(|s| s.col_start..s.col_end);
+            let tinted = spans
+                .iter()
+                .filter(|s| !s.current && s.row as usize == row)
+                .map(|s| s.col_start..s.col_end)
+                .collect();
+            let marks = Marks {
+                selected,
+                plate_col,
+                matched,
+                tinted,
+            };
+            for glyph in row_glyphs_with(t(), cells, row_colors, cursor_col, marks) {
                 match glyph {
                     Glyph::Underline { col, cells, fg } => {
                         let p = self.pos(col, row);
@@ -958,19 +1122,27 @@ impl Renderer<'_> {
     fn preedit(&self, text: &str, pos: Pos2) {
         let galley = self
             .painter
-            .layout_no_wrap(text.to_owned(), self.font.clone(), FG);
+            .layout_no_wrap(text.to_owned(), self.font.clone(), t().term_fg);
         let rect = Rect::from_min_size(pos, egui::vec2(galley.size().x, self.cell.y));
-        self.painter.rect_filled(rect, 0.0, BG);
+        self.painter.rect_filled(rect, 0.0, t().term_bg);
         self.painter
-            .galley(pos + egui::vec2(0.0, self.text_dy), galley, FG);
-        self.painter
-            .hline(rect.x_range(), rect.max.y - 1.0, Stroke::new(1.0, FG));
+            .galley(pos + egui::vec2(0.0, self.text_dy), galley, t().term_fg);
+        self.painter.hline(
+            rect.x_range(),
+            rect.max.y - 1.0,
+            Stroke::new(1.0, t().term_fg),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twenty2nd_ui::theme::light;
+
+    /// The fixture cells' default colours (the daemon's palette), whatever the UI scheme.
+    const TERM_FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+    const TERM_BG: Color32 = Color32::from_rgb(0x09, 0x09, 0x0b);
 
     #[test]
     fn exit_message_includes_code() {
@@ -1512,8 +1684,11 @@ mod tests {
             dim: true,
             ..plain('d')
         };
-        assert_eq!(cell_colors(&cell), (Color32::from_rgb(170, 170, 170), BG));
-        assert_eq!(cell_colors(&plain('d')), (FG, BG));
+        assert_eq!(
+            cell_colors_in(dark(), &cell),
+            (Color32::from_rgb(170, 170, 170), TERM_BG)
+        );
+        assert_eq!(cell_colors_in(dark(), &plain('d')), (TERM_FG, TERM_BG));
     }
 
     #[test]
@@ -1525,7 +1700,10 @@ mod tests {
         };
         // Inverse puts the light colour behind and the dark one in front; dim moves the
         // dark foreground a third of the way toward it.
-        assert_eq!(cell_colors(&cell), (Color32::from_rgb(89, 89, 91), FG));
+        assert_eq!(
+            cell_colors_in(dark(), &cell),
+            (Color32::from_rgb(89, 89, 91), TERM_FG)
+        );
     }
 
     mod on_backend {
@@ -1924,7 +2102,10 @@ mod tests {
             wide_spacer: true,
             ..plain(' ')
         });
-        assert_eq!(texts(&row_glyphs(&row, None)), vec!["ab cd", "中"]);
+        assert_eq!(
+            texts(&row_glyphs(dark(), &row, None, Marks::default())),
+            vec!["ab cd", "中"]
+        );
     }
 
     #[test]
@@ -1939,7 +2120,7 @@ mod tests {
         // Selection only paints the background, so the glyph list is what decides visibility;
         // the cursor sits on a concealed cell.
         for cursor in [None, Some(1), Some(2)] {
-            let glyphs = row_glyphs(&row, cursor);
+            let glyphs = row_glyphs(dark(), &row, cursor, Marks::default());
             assert!(!glyphs.iter().any(|g| matches!(g, Glyph::Underline { .. })));
             let all: String = texts(&glyphs).concat();
             assert!(!all.contains('p') && !all.contains('w'), "{all:?}");
@@ -1950,7 +2131,7 @@ mod tests {
             hidden: true,
             ..plain('中')
         };
-        assert!(row_glyphs(&[wide], Some(0)).is_empty());
+        assert!(row_glyphs(dark(), &[wide], Some(0), Marks::default()).is_empty());
     }
 
     #[test]
@@ -1959,6 +2140,290 @@ mod tests {
             hidden: true,
             ..plain('h')
         };
-        assert_eq!(cell_colors(&cell), (BG, BG));
+        assert_eq!(cell_colors_in(dark(), &cell), (TERM_BG, TERM_BG));
+    }
+
+    #[test]
+    fn light_theme_repaints_default_cells_and_blends_dim_towards_its_background() {
+        let l = light();
+        assert_eq!(cell_colors_in(l, &plain('a')), (l.term_fg, l.term_bg));
+        let dim = Cell {
+            dim: true,
+            ..plain('d')
+        };
+        let (fg, bg) = cell_colors_in(l, &dim);
+        assert_eq!(bg, l.term_bg);
+        // Two thirds of the way from white to near-black: still dark text, not Dark's grey.
+        assert!(
+            fg.r() < 0x80 && fg != Color32::from_rgb(170, 170, 170),
+            "{fg:?}"
+        );
+        // Truecolour is the program's own choice and is never remapped.
+        let tc = Cell {
+            fg: Rgb(1, 2, 3),
+            ..plain('t')
+        };
+        assert_eq!(cell_colors_in(l, &tc).0, Color32::from_rgb(1, 2, 3));
+    }
+
+    /// Selected cells keep their colours where those read on the selection fill; an inverse
+    /// cell (light text on the dark default fg, which Light remaps) would not, so it falls back
+    /// to the terminal foreground. Checked in both themes.
+    #[test]
+    fn selected_inverse_text_reads_on_the_selection_fill() {
+        for theme in [dark(), light()] {
+            let inv = Cell {
+                inverse: true,
+                ..plain('R')
+            };
+            let fg_of = |sel: Option<std::ops::Range<u16>>| match &row_glyphs(
+                theme,
+                std::slice::from_ref(&inv),
+                None,
+                Marks {
+                    selected: sel,
+                    ..Marks::default()
+                },
+            )[0]
+            {
+                Glyph::Run { style, .. } => style.fg,
+                g => panic!("{g:?}"),
+            };
+            let unselected = fg_of(None);
+            let selected = fg_of(Some(0..1));
+            assert_eq!(unselected, theme.term_bg, "{}", theme.name);
+            let r = contrast(selected, theme.selection);
+            assert!(r >= 4.5, "{} selected inverse: {r:.2}", theme.name);
+            if theme.dark {
+                // Dark text on Dark's selection would not read either; falls back too.
+                assert_eq!(selected, theme.term_fg);
+            }
+            // An ordinary cell keeps its own colour under the selection.
+            let plain_fg = match &row_glyphs(
+                theme,
+                &[plain('p')],
+                None,
+                Marks {
+                    selected: Some(0..1),
+                    ..Marks::default()
+                },
+            )[0]
+            {
+                Glyph::Run { style, .. } => style.fg,
+                g => panic!("{g:?}"),
+            };
+            assert_eq!(plain_fg, theme.term_fg);
+        }
+    }
+
+    #[test]
+    fn default_text_on_ansi_black_background_is_readable() {
+        // SGR 40: the daemon gives the cell Dark's ansi[0] as its background.
+        for theme in [dark(), light()] {
+            let black = Cell {
+                bg: Rgb(0x3f, 0x3f, 0x46),
+                ..plain('v')
+            };
+            let (fg, bg) = cell_colors_in(theme, &black);
+            let r = contrast(fg, bg);
+            assert!(r >= 4.5, "{} {r:.2}", theme.name);
+            // Concealed text on the same background stays invisible.
+            let hidden = Cell {
+                hidden: true,
+                ..black
+            };
+            let (fg, bg) = cell_colors_in(theme, &hidden);
+            assert_eq!(fg, bg, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn unfocused_cursor_plate_keeps_inverse_text_readable() {
+        for theme in [dark(), light()] {
+            let inv = Cell {
+                inverse: true,
+                ..plain('R')
+            };
+            let g = row_glyphs(
+                theme,
+                std::slice::from_ref(&inv),
+                None,
+                Marks {
+                    plate_col: Some(0),
+                    ..Marks::default()
+                },
+            );
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            let r = contrast(style.fg, theme.surface);
+            assert!(r >= 4.5, "{} {r:.2}", theme.name);
+        }
+    }
+
+    #[test]
+    fn remap_never_leaves_a_readable_pair_below_three_to_one() {
+        for theme in [dark(), light()] {
+            // SGR 30;47 (black on white-ish) and 0;40 (default text on black).
+            for (fg, bg) in [
+                (Rgb(0x3f, 0x3f, 0x46), Rgb(0xd4, 0xd4, 0xd8)),
+                (Rgb(0xfa, 0xfa, 0xfa), Rgb(0x3f, 0x3f, 0x46)),
+            ] {
+                let c = Cell {
+                    fg,
+                    bg,
+                    ..plain('x')
+                };
+                let (f, b) = cell_colors_in(theme, &c);
+                assert!(contrast(f, b) >= 3.0, "{} {fg:?}/{bg:?}", theme.name);
+            }
+        }
+        // A pair that was unreadable to begin with (bright black on ANSI black) is left alone.
+        let low = Cell {
+            fg: Rgb(0x71, 0x71, 0x7a),
+            bg: Rgb(0x3f, 0x3f, 0x46),
+            ..plain('x')
+        };
+        assert_eq!(
+            cell_colors_in(dark(), &low),
+            (
+                Color32::from_rgb(0x71, 0x71, 0x7a),
+                Color32::from_rgb(0x3f, 0x3f, 0x46)
+            )
+        );
+        let l = light();
+        // Light's remap makes that pair even worse than the program's own: ink takes over.
+        assert_eq!(cell_colors_in(l, &low), (l.ink_on(l.ansi[0]), l.ansi[0]));
+    }
+
+    #[test]
+    fn unfocused_cursor_on_a_current_match_cell_is_readable() {
+        for theme in [dark(), light()] {
+            let g = row_glyphs(
+                theme,
+                &[plain('a')],
+                None,
+                Marks {
+                    plate_col: Some(0),
+                    matched: Some(0..1),
+                    ..Marks::default()
+                },
+            );
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            assert!(contrast(style.fg, theme.surface) >= 4.5, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn selected_cell_inside_the_current_match_is_readable() {
+        for theme in [dark(), light()] {
+            let g = row_glyphs(
+                theme,
+                &[plain('a'), plain('b')],
+                None,
+                Marks {
+                    selected: Some(0..1),
+                    matched: Some(0..2),
+                    ..Marks::default()
+                },
+            );
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            assert!(contrast(style.fg, theme.selection) >= 4.5, "{}", theme.name);
+            // Both cells sit in one run only if they share a colour; unselected 'b' is on
+            // the match plate.
+            let all: Vec<_> = g
+                .iter()
+                .filter_map(|g| match g {
+                    Glyph::Run { style, text, .. } => Some((text.clone(), style.fg)),
+                    _ => None,
+                })
+                .collect();
+            let b = all.iter().find(|(t, _)| t == "b").expect("b drawn once");
+            assert!(contrast(b.1, theme.waiting) >= 4.5, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn light_ansi_green_on_a_secondary_match_keeps_three_to_one() {
+        // SGR 32: Dark's ansi[2] on the default background.
+        let green = Cell {
+            fg: Rgb(0x4a, 0xde, 0x80),
+            ..plain('g')
+        };
+        for theme in [dark(), light()] {
+            let g = row_glyphs(
+                theme,
+                std::slice::from_ref(&green),
+                None,
+                Marks {
+                    tinted: std::iter::once(0..1).collect(),
+                    ..Marks::default()
+                },
+            );
+            let Glyph::Run { style, .. } = &g[0] else {
+                panic!("{g:?}")
+            };
+            let (own, bg) = cell_colors_in(theme, &green);
+            let under = composite(match_tint(theme), bg);
+            let floor = contrast(own, bg).min(3.0);
+            assert!(contrast(style.fg, under) >= floor, "{}", theme.name);
+            if theme.dark {
+                assert_eq!(style.fg, own, "Dark already passes: unchanged");
+            }
+        }
+        let l = light();
+        let (own, bg) = cell_colors_in(l, &green);
+        assert!(
+            contrast(own, composite(match_tint(l), bg)) < 3.0,
+            "needs the fix"
+        );
+    }
+
+    #[test]
+    fn current_match_outline_is_painted_over_a_selection() {
+        for theme in [dark(), light()] {
+            let ctx = egui::Context::default();
+            let mut strokes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter().clone();
+                let r = Renderer {
+                    painter: &painter,
+                    origin: egui::pos2(0.0, 0.0),
+                    cell: egui::vec2(8.0, 16.0),
+                    text_dy: 0.0,
+                    font: FontId::monospace(12.0),
+                    bold: FontId::monospace(12.0),
+                };
+                let spans = [find_bar::Span {
+                    row: 0,
+                    col_start: 1,
+                    col_end: 4,
+                    current: true,
+                }];
+                r.current_match_outline(theme, &spans);
+            });
+            out.textures_delta.clear();
+            for c in &out.shapes {
+                collect_rects(&c.shape, &mut strokes);
+            }
+            let hit: Vec<_> = strokes
+                .iter()
+                .filter(|r| r.stroke.color == theme.waiting && r.stroke.width > 1.0)
+                .collect();
+            assert_eq!(hit.len(), 1, "{}", theme.name);
+            assert!((hit[0].rect.width() - 24.0).abs() < 0.01);
+        }
+    }
+
+    fn collect_rects(s: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            _ => {}
+        }
     }
 }

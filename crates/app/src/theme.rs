@@ -1,20 +1,25 @@
-//! Palette (aliases of the design tokens) and fonts.
+//! The runtime colour theme (read with [`t`], chosen each frame from a [`Scheme`]) and fonts.
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
-pub use twenty2nd_ui::tokens::{
-    COLOR_BG as BG, COLOR_DIM as DIM, COLOR_FAINT as FAINT, COLOR_FG as FG, COLOR_RULE as HAIRLINE,
-    COLOR_RULE_SOFT as RULE2, COLOR_RUNNING as GREEN, COLOR_SELECTED as SEL,
-    COLOR_SURFACE as SURFACE, COLOR_WAITING as YELLOW,
-};
+pub use twenty2nd_ui::theme::{apply, t, Scheme};
 
-/// Docked dialog bands and the open account picker sit on this, a step above `BG`
-/// (context-a `.band`, `.pick`).
-pub const PANEL: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0e);
-/// A hovered sidebar row (context-a `.row.hov`).
-pub const ROW_HOVER: Color32 = twenty2nd_ui::tokens::COLOR_HATCH_BASE;
+/// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
+/// anything else, or nothing, is `Auto`.
+pub fn scheme_from(value: Option<&str>) -> Scheme {
+    match value.map(str::to_ascii_lowercase).as_deref() {
+        Some("light") => Scheme::Light,
+        Some("dark") => Scheme::Dark,
+        _ => Scheme::Auto,
+    }
+}
+
+/// The scheme from the `TWENTY2ND_SCHEME` environment variable, until Settings chooses it.
+pub fn scheme_from_env() -> Scheme {
+    scheme_from(std::env::var("TWENTY2ND_SCHEME").ok().as_deref())
+}
 
 /// Font family name for IBM Plex Mono Bold (regular Plex Mono is `FontFamily::Monospace`).
 pub const MONO_BOLD: &str = "plex-mono-bold";
@@ -114,14 +119,46 @@ fn font_definitions((regular, bold_fallbacks): (Fallbacks, Fallbacks)) -> FontDe
     twenty2nd_ui::fonts::with_ui_fonts(fonts)
 }
 
-/// The design system's square, shadowless dark style (both themes).
+/// The design system's square, shadowless style in the current theme (both egui themes).
 pub fn install_style(ctx: &egui::Context) {
-    twenty2nd_ui::style::apply(ctx);
+    twenty2nd_ui::style::apply(ctx, t());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drift guard: 22nd Dark's terminal colours are the palette the daemon resolves cells to,
+    /// and the theme's dim shade is the daemon's, slot by slot (the Light remap is keyed on them).
+    #[test]
+    fn dark_terminal_colours_match_the_daemon_palette() {
+        use twenty2nd_term::palette;
+        use twenty2nd_term::Rgb;
+        use twenty2nd_ui::theme::{dark, dim_shade, light, Rgb8};
+        let c = |r: Rgb| egui::Color32::from_rgb(r.0, r.1, r.2);
+        let d = dark();
+        assert_eq!(d.term_fg, c(palette::DEFAULT_FG));
+        assert_eq!(d.term_bg, c(palette::DEFAULT_BG));
+        for (i, &a) in palette::ANSI.iter().enumerate() {
+            assert_eq!(d.ansi[i], c(a), "ansi {i}");
+        }
+        let slots = [palette::DEFAULT_FG, palette::DEFAULT_BG]
+            .into_iter()
+            .chain(palette::ANSI);
+        let theirs = [light().term_fg, light().term_bg]
+            .into_iter()
+            .chain(light().ansi);
+        for (i, (p, l)) in slots.zip(theirs).enumerate() {
+            let dim = palette::dim(p);
+            assert_eq!(dim_shade(c(p)), c(dim), "dim slot {i}");
+            // The daemon's dim colour is in the remap: Light paints its own dim shade.
+            assert_eq!(
+                light().term_color(Rgb8(dim.0, dim.1, dim.2)),
+                dim_shade(l),
+                "dim slot {i} not remapped"
+            );
+        }
+    }
 
     /// Characters Claude Code and other TUIs draw that IBM Plex Mono and egui's bundled fonts lack.
     const TUI_GLYPHS: &[char] = &['⎿', '✢', '✶', '✻', '✽', '✗', '⠋', '⧉', '中'];
@@ -149,23 +186,22 @@ mod tests {
     }
 
     #[test]
-    fn theme_aliases_tokens() {
-        use twenty2nd_ui::tokens as t;
-        assert_eq!(
-            [BG, FG, DIM, FAINT, SURFACE, HAIRLINE, GREEN, YELLOW],
-            [
-                t::COLOR_BG,
-                t::COLOR_FG,
-                t::COLOR_DIM,
-                t::COLOR_FAINT,
-                t::COLOR_SURFACE,
-                t::COLOR_RULE,
-                t::COLOR_RUNNING,
-                t::COLOR_WAITING
-            ]
-        );
-        assert_eq!(BG, Color32::from_rgb(0x09, 0x09, 0x0b));
-        assert_eq!(HAIRLINE, Color32::from_rgb(0x27, 0x27, 0x2a));
+    fn scheme_from_env_value() {
+        assert_eq!(scheme_from(Some("light")), Scheme::Light);
+        assert_eq!(scheme_from(Some("LIGHT")), Scheme::Light);
+        assert_eq!(scheme_from(Some("Dark")), Scheme::Dark);
+        assert_eq!(scheme_from(Some("auto")), Scheme::Auto);
+        assert_eq!(scheme_from(Some("sepia")), Scheme::Auto);
+        assert_eq!(scheme_from(Some("")), Scheme::Auto);
+        assert_eq!(scheme_from(None), Scheme::Auto);
+    }
+
+    /// Before any `apply` (and in every app test, which never picks another), the theme is
+    /// 22nd Dark.
+    #[test]
+    fn default_theme_is_dark() {
+        assert_eq!(t().name, "22nd Dark");
+        assert_eq!(t().bg, egui::Color32::from_rgb(0x0b, 0x0b, 0x0e));
     }
 
     /// The design system's families (Doto, Plex SemiBold, Lucide) sit on top of the app's

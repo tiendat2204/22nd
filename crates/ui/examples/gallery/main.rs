@@ -20,7 +20,7 @@ fn main() {
 
     let ctx = egui::Context::default();
     ctx.set_fonts(sheet::font_definitions());
-    twenty2nd_ui::style::apply(&ctx);
+    twenty2nd_ui::style::apply(&ctx, twenty2nd_ui::theme::t());
     let screen = Rect::from_min_size(Pos2::ZERO, sheet::SIZE);
     let mut textures = raster::Textures::default();
     let mut last = None;

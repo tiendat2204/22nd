@@ -17,13 +17,12 @@ use twenty2nd_git::diff::{changed_files, file_diff, ChangedFile, FileDiff, FileS
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
 use twenty2nd_ui::tokens::{
-    COLOR_BG, COLOR_DANGER, COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_HATCH_BASE, COLOR_RULE,
-    COLOR_RULE_SOFT, COLOR_RUNNING, COLOR_SELECTED, COLOR_WAITING, FONT_TERM_LINE,
-    LAYOUT_PANE_PAD_X, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_TITLE_HEIGHT,
+    FONT_TERM_LINE, LAYOUT_PANE_PAD_X, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_TITLE_HEIGHT,
 };
 use twenty2nd_ui::widgets::text_button;
 
 use crate::jobs::{JobHandle, JobPoll, Jobs};
+use crate::theme::t;
 
 /// Width of the file list (shrinks on a narrow window).
 const LIST_W: f32 = 340.0;
@@ -381,7 +380,7 @@ impl DiffView {
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, keys: bool) -> Outcome {
         self.poll();
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, COLOR_BG);
+        painter.rect_filled(rect, 0.0, t().bg);
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), LAYOUT_TITLE_HEIGHT));
         let body = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
         let list_w = LIST_W.min(body.width() * 0.45);
@@ -433,17 +432,17 @@ impl DiffView {
                 centered(&painter, body, &format!("Could not read changes: {e}"));
             }
             Files::Ready(list) if list.is_empty() => {
-                painter.rect_filled(body, 0.0, COLOR_BG);
+                painter.rect_filled(body, 0.0, t().bg);
                 hatch_clipped(&painter, body);
                 centered_plate(&painter, body, "No changes");
             }
             Files::Ready(_) => {
                 self.file_list(ui, list);
-                vline(&painter, list.max.x - 0.5, body.y_range(), COLOR_RULE);
+                vline(&painter, list.max.x - 0.5, body.y_range(), t().rule);
                 self.diff_pane(ui, pane);
             }
         }
-        hline(&painter, head.max.y - 0.5, head.x_range(), COLOR_RULE);
+        hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
         outcome
     }
 
@@ -460,11 +459,11 @@ impl DiffView {
         if text_button(&mut left, "← BACK").clicked() {
             outcome = Outcome::Close;
         }
-        let title = painter.layout_no_wrap("CHANGES".to_owned(), fonts::title(), COLOR_FG);
+        let title = painter.layout_no_wrap("CHANGES".to_owned(), fonts::title(), t().fg);
         let tx = left.min_rect().max.x + 14.0;
         let ty = head.center().y - title.size().y / 2.0;
         let title_w = title.size().x;
-        painter.galley(pos2(tx, ty), title, COLOR_FG);
+        painter.galley(pos2(tx, ty), title, t().fg);
 
         let (mut ins, mut del) = (0u32, 0u32);
         for f in self.list() {
@@ -487,7 +486,7 @@ impl DiffView {
                 Align2::RIGHT_CENTER,
                 &summary,
                 fonts::status(),
-                COLOR_DIM,
+                t().dim,
             );
             x = r.min.x - 14.0;
         }
@@ -498,7 +497,7 @@ impl DiffView {
             Align2::RIGHT_CENTER,
             label,
             fonts::status(),
-            COLOR_FAINT,
+            t().faint,
         );
         outcome
     }
@@ -550,7 +549,7 @@ impl DiffView {
         if let Some(file) = self.current() {
             paint_file_strip(ui, strip, file);
         }
-        hline(&painter, strip.max.y - 0.5, strip.x_range(), COLOR_RULE);
+        hline(&painter, strip.max.y - 0.5, strip.x_range(), t().rule);
         // A diff of another file (the selection just moved) is never shown as this one's.
         let stale = self.doc.path() != self.current().map(|f| f.path.as_str());
         match &self.doc {
@@ -624,26 +623,26 @@ fn centered(painter: &egui::Painter, area: Rect, text: &str) {
         Align2::CENTER_CENTER,
         text,
         fonts::body(),
-        COLOR_FAINT,
+        t().faint,
     );
 }
 
 /// Text over the hatch, on a plate of the background colour so it stays legible.
 fn centered_plate(painter: &egui::Painter, area: Rect, text: &str) {
-    let galley = painter.layout_no_wrap(text.to_owned(), fonts::body(), COLOR_DIM);
+    let galley = painter.layout_no_wrap(text.to_owned(), fonts::body(), t().dim);
     let plate = Rect::from_center_size(area.center(), galley.size() + vec2(24.0, 12.0));
-    painter.rect_filled(plate, 0.0, COLOR_BG);
-    painter.galley(plate.center() - galley.size() / 2.0, galley, COLOR_DIM);
+    painter.rect_filled(plate, 0.0, t().bg);
+    painter.galley(plate.center() - galley.size() / 2.0, galley, t().dim);
 }
 
 /// Letter and colour of a status plate.
 fn status_look(status: &FileStatus) -> (&'static str, Color32) {
     match status {
-        FileStatus::Added => ("A", COLOR_RUNNING),
-        FileStatus::Modified => ("M", COLOR_WAITING),
-        FileStatus::Deleted => ("D", COLOR_DANGER),
-        FileStatus::Renamed { .. } => ("R", COLOR_FG),
-        FileStatus::Untracked => ("?", COLOR_DIM),
+        FileStatus::Added => ("A", t().running),
+        FileStatus::Modified => ("M", t().waiting),
+        FileStatus::Deleted => ("D", t().error),
+        FileStatus::Renamed { .. } => ("R", t().fg),
+        FileStatus::Untracked => ("?", t().dim),
     }
 }
 
@@ -655,8 +654,8 @@ fn paint_plate(painter: &egui::Painter, at: egui::Pos2, status: &FileStatus) {
         rect.center(),
         Align2::CENTER_CENTER,
         letter,
-        fonts::strong(10.5),
-        COLOR_BG,
+        fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        t().ink_on(color),
     );
 }
 
@@ -673,13 +672,7 @@ fn paint_counts(painter: &egui::Painter, right: f32, y: f32, file: &ChangedFile)
     let font = fonts::status();
     if file.binary {
         return painter
-            .text(
-                pos2(right, y),
-                Align2::RIGHT_CENTER,
-                "bin",
-                font,
-                COLOR_FAINT,
-            )
+            .text(pos2(right, y), Align2::RIGHT_CENTER, "bin", font, t().faint)
             .min
             .x;
     }
@@ -688,7 +681,7 @@ fn paint_counts(painter: &egui::Painter, right: f32, y: f32, file: &ChangedFile)
         Align2::RIGHT_CENTER,
         format!("−{}", file.deletions),
         font.clone(),
-        COLOR_DANGER,
+        t().error,
     );
     painter
         .text(
@@ -696,7 +689,7 @@ fn paint_counts(painter: &egui::Painter, right: f32, y: f32, file: &ChangedFile)
             Align2::RIGHT_CENTER,
             format!("+{}", file.insertions),
             font,
-            COLOR_RUNNING,
+            t().running,
         )
         .min
         .x
@@ -731,22 +724,22 @@ fn paint_path(painter: &egui::Painter, left: f32, right: f32, y: f32, file: &Cha
         Align2::LEFT_CENTER,
         &dir,
         font.clone(),
-        COLOR_DIM,
+        t().dim,
     );
-    painter.text(pos2(d.max.x, y), Align2::LEFT_CENTER, name, font, COLOR_FG);
+    painter.text(pos2(d.max.x, y), Align2::LEFT_CENTER, name, font, t().fg);
 }
 
 fn paint_file_row(ui: &egui::Ui, rect: Rect, file: &ChangedFile, selected: bool, hovered: bool) {
     let painter = ui.painter_at(rect);
     if selected {
-        painter.rect_filled(rect, 0.0, COLOR_SELECTED);
+        painter.rect_filled(rect, 0.0, t().selection);
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
             0.0,
-            COLOR_FG,
+            t().fg,
         );
     } else if hovered {
-        painter.rect_filled(rect, 0.0, COLOR_HATCH_BASE);
+        painter.rect_filled(rect, 0.0, t().surface);
     }
     let y = rect.center().y;
     paint_plate(
@@ -762,7 +755,7 @@ fn paint_file_row(ui: &egui::Ui, rect: Rect, file: &ChangedFile, selected: bool,
         y,
         file,
     );
-    hline(&painter, rect.max.y - 0.5, rect.x_range(), COLOR_RULE_SOFT);
+    hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule2);
 }
 
 fn paint_file_strip(ui: &egui::Ui, strip: Rect, file: &ChangedFile) {
@@ -781,7 +774,7 @@ fn paint_file_strip(ui: &egui::Ui, strip: Rect, file: &ChangedFile) {
             Align2::LEFT_CENTER,
             format!("{from} →"),
             fonts::side(),
-            COLOR_FAINT,
+            t().faint,
         );
         left = r.max.x + 8.0;
     }
@@ -791,8 +784,8 @@ fn paint_file_strip(ui: &egui::Ui, strip: Rect, file: &ChangedFile) {
 fn row_tint(kind: LineKind) -> Option<Color32> {
     match kind {
         LineKind::Context => None,
-        LineKind::Add => Some(COLOR_RUNNING.gamma_multiply(0.14)),
-        LineKind::Del => Some(COLOR_DANGER.gamma_multiply(0.14)),
+        LineKind::Add => Some(t().running.gamma_multiply(0.14)),
+        LineKind::Del => Some(t().error.gamma_multiply(0.14)),
     }
 }
 
@@ -847,19 +840,19 @@ fn show_rows(
                     Align2::LEFT_CENTER,
                     text,
                     font.clone(),
-                    COLOR_WAITING,
+                    t().waiting,
                 );
                 continue;
             };
             match row {
                 Row::Hunk(header) => {
-                    painter.rect_filled(rect, 0.0, COLOR_HATCH_BASE);
+                    painter.rect_filled(rect, 0.0, t().hatch_base);
                     painter.text(
                         pos2(rect.min.x + text_x - cell, y),
                         Align2::LEFT_CENTER,
                         header,
                         font.clone(),
-                        COLOR_FAINT,
+                        t().faint,
                     );
                 }
                 Row::Line {
@@ -878,14 +871,14 @@ fn show_rows(
                                 Align2::RIGHT_CENTER,
                                 n.to_string(),
                                 font.clone(),
-                                COLOR_FAINT,
+                                t().faint,
                             );
                         }
                     }
                     let (mark, mark_color, text_color) = match kind {
-                        LineKind::Context => (" ", COLOR_DIM, COLOR_DIM),
-                        LineKind::Add => ("+", COLOR_RUNNING, COLOR_FG),
-                        LineKind::Del => ("-", COLOR_DANGER, COLOR_FG),
+                        LineKind::Context => (" ", t().dim, t().dim),
+                        LineKind::Add => ("+", t().running, t().fg),
+                        LineKind::Del => ("-", t().error, t().fg),
                     };
                     painter.text(
                         pos2(rect.min.x + old_w + new_w + cell * 0.5, y),

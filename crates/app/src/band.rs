@@ -6,9 +6,9 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Order, Rect, Sense,
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, vline};
-use twenty2nd_ui::tokens::{COLOR_DANGER, COLOR_DESTRUCTIVE, COLOR_SCRIM, FONT_CAP_TRACKING};
+use twenty2nd_ui::tokens::{COLOR_DESTRUCTIVE, COLOR_SCRIM, FONT_CAP_TRACKING};
 
-use crate::theme::{FAINT, FG, HAIRLINE, PANEL};
+use crate::theme::t;
 
 /// What the band's main action does to the user's work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +47,8 @@ const FIRST_GUESS: f32 = 150.0;
 /// Colour of the top rule and the kind label.
 pub fn tone_colors(tone: Tone) -> (Color32, Color32) {
     match tone {
-        Tone::Primary => (FG, FG),
-        Tone::Destructive => (COLOR_DESTRUCTIVE, COLOR_DANGER),
+        Tone::Primary => (t().fg, t().fg),
+        Tone::Destructive => (COLOR_DESTRUCTIVE, t().error),
     }
 }
 
@@ -86,7 +86,7 @@ pub fn band<R>(
             for r in dim_rects(screen, rect) {
                 painter.rect_filled(r, 0.0, COLOR_SCRIM);
             }
-            painter.rect_filled(rect, 0.0, PANEL);
+            painter.rect_filled(rect, 0.0, t().card);
             let (rule, kind_color) = tone_colors(spec.tone);
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(rect.width(), TOP_RULE)),
@@ -97,7 +97,7 @@ pub fn band<R>(
                 pos2(rect.min.x, rect.min.y + TOP_RULE),
                 pos2((rect.min.x + LABEL_W).min(rect.max.x), rect.max.y),
             );
-            vline(&painter, label.max.x - 0.5, label.y_range(), HAIRLINE);
+            vline(&painter, label.max.x - 0.5, label.y_range(), t().rule);
             // Kind: icon + CAPS word.
             let mut y = label.min.y + 14.0;
             let x = label.min.x + 16.0;
@@ -123,19 +123,19 @@ pub fn band<R>(
             let title = painter.layout_no_wrap(
                 cap_text(spec.title),
                 egui::FontId::new(TITLE_SIZE, egui::FontFamily::Name(fonts::DOTO.into())),
-                FG,
+                t().fg,
             );
             let title_h = title.size().y;
-            painter.galley(pos2(x, y), title, FG);
+            painter.galley(pos2(x, y), title, t().fg);
             y += title_h + 8.0;
             let caption = painter.layout_job(tracked(
                 &cap_text(spec.caption),
-                egui::FontId::monospace(10.0),
-                FAINT,
+                egui::FontId::monospace(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+                t().dim,
                 FONT_CAP_TRACKING,
             ));
             let caption_h = caption.size().y;
-            painter.galley(pos2(x, y), caption, FAINT);
+            painter.galley(pos2(x, y), caption, t().dim);
             let label_used = y + caption_h + 14.0 - rect.min.y;
 
             let content = Rect::from_min_max(
@@ -158,7 +158,7 @@ pub fn band<R>(
                 ctx.data_mut(|d| d.insert_temp(height_id, used));
                 ctx.request_discard("band height changed");
             }
-            hline(&painter, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
+            hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
             out
         })
         .inner
@@ -219,7 +219,7 @@ pub fn foot<R>(ui: &mut Ui, hint: &str, buttons: impl FnOnce(&mut Ui) -> R) -> R
         ui.label(
             egui::RichText::new(hint)
                 .font(egui::FontId::monospace(11.0))
-                .color(FAINT),
+                .color(t().faint),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn destructive_band_is_red() {
         assert_eq!(tone_colors(Tone::Destructive).0, COLOR_DESTRUCTIVE);
-        assert_eq!(tone_colors(Tone::Destructive).1, COLOR_DANGER);
-        assert_eq!(tone_colors(Tone::Primary).0, FG);
+        assert_eq!(tone_colors(Tone::Destructive).1, t().error);
+        assert_eq!(tone_colors(Tone::Primary).0, t().fg);
     }
 }

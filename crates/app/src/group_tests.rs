@@ -105,7 +105,7 @@ fn two_groups_have_their_own_bars_without_id_clash() {
     h.settle();
     let out = h.frame(vec![]);
     no_id_clash(&out);
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let (left, right) = (
         tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
@@ -209,12 +209,12 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
     let out = h.frame(vec![Event::PointerMoved(to)]);
     let tinted = out.shapes.iter().any(|s| {
         matches!(&s.shape, egui::Shape::Rect(r)
-            if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE
+            if r.fill == crate::group_view::drop_tint()
                 && (r.rect.min.y - body.center().y).abs() < 1.0
                 && r.rect.max.y == body.max.y)
     });
     assert!(tinted, "drop zone over the bottom half");
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     assert_eq!(wt_of(&h).group_count(), 3);
@@ -223,7 +223,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
     // Nothing is dragged any more: no overlay, no repaint request from the drop.
     let out = h.frame(vec![]);
     assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
-        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+        egui::Shape::Rect(r) if r.fill == crate::group_view::drop_tint())));
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // One group left: its bar has no close plate and no accent.
     let out = h.frame(vec![]);
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn save_shot(h: &Harness, tex: &crate::raster::Textures, out: egui::FullOutput, 
     let size = h.ctx.content_rect().size();
     let prims = h.ctx.tessellate(out.shapes, ppp);
     let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
-    let img = crate::raster::render(&prims, tex, ppp, px, crate::theme::BG);
+    let img = crate::raster::render(&prims, tex, ppp, px, t().bg);
     crate::raster::save_png(path, &img, px).unwrap();
 }
 
@@ -482,7 +482,7 @@ fn dropping_a_tab_on_its_own_body_does_nothing() {
         out = Some(h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]));
     }
     assert!(!out.unwrap().shapes.iter().any(|s| matches!(&s.shape,
-        egui::Shape::Rect(r) if r.fill == twenty2nd_ui::tokens::COLOR_DROP_ZONE)));
+        egui::Shape::Rect(r) if r.fill == crate::group_view::drop_tint())));
     h.frame(vec![Event::PointerButton {
         pos: to,
         button: egui::PointerButton::Primary,
@@ -536,4 +536,226 @@ fn notification_focus_is_the_focused_groups_pane() {
     let left = wt_of(&h).active_tab().unwrap().focused_session();
     assert!(s[0].contains(&left.unwrap()));
     assert_eq!(h.view.focused_session_now(), left);
+}
+
+#[test]
+fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
+    let mut h = two_groups();
+    // The left group's active session is not focused (the right group is).
+    let left = &wt_of(&h).groups()[0];
+    let unfocused = left.tabs[left.active].focused_session().unwrap();
+    let set = |h: &mut Harness, state: AgentState| {
+        let status = twenty2nd_proto::AgentStatus {
+            agent: Some(AgentKind::Claude),
+            state,
+            attention: false,
+        };
+        if let Some(i) = lock(&h.backend.infos).get_mut(&unfocused) {
+            i.status = status;
+        }
+        h.view.infos.get_mut(&unfocused).unwrap().status = status;
+        h.frame(vec![]);
+    };
+    let mark = |h: &Harness| {
+        let model = h.view.sidebar_model();
+        let wt = model.repos[0]
+            .worktrees
+            .iter()
+            .find(|w| w.path == Path::new("/r/app-x"))
+            .unwrap()
+            .clone();
+        (wt.mark, model.counts)
+    };
+    set(&mut h, AgentState::Running);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Running));
+    assert_eq!((c.running, c.done), (1, 0));
+    set(&mut h, AgentState::Waiting);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Done));
+    assert_eq!((c.running, c.waiting, c.done), (0, 0, 1));
+    // Focusing that pane acknowledges it: Idle, no longer counted.
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    h.frame(vec![]);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Idle));
+    assert_eq!(c.done, 0);
+}
+
+/// One frame with the OS window focused or not.
+fn frame_window(h: &mut Harness, focused: bool) -> egui::FullOutput {
+    h.time += 0.1;
+    let mut input = egui::RawInput {
+        time: Some(h.time),
+        screen_rect: Some(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(focused);
+    let view = &mut h.view;
+    let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
+    out.textures_delta.clear();
+    out
+}
+
+/// Set the agent status of `id` in the backend and the view.
+fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
+    let status = twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state,
+        attention: false,
+    };
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status = status;
+    }
+    h.view.infos.get_mut(&id).unwrap().status = status;
+}
+
+fn selected_mark(h: &Harness) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+    let model = h.view.sidebar_model();
+    model.repos[0]
+        .worktrees
+        .iter()
+        .find(|w| w.path == Path::new("/r/app-x"))
+        .and_then(|w| w.mark)
+}
+
+/// The selected worktree's focused pane, with a run in it.
+fn running_selected_pane() -> (Harness, SessionId) {
+    let mut h = two_groups();
+    let id = h.view.focused_pane_session().unwrap();
+    set_agent(&mut h, id, AgentState::Running);
+    h.frame(vec![]);
+    assert_eq!(
+        selected_mark(&h),
+        Some(twenty2nd_ui::status_mark::MarkKind::Running)
+    );
+    (h, id)
+}
+
+#[test]
+fn a_run_ending_in_the_background_is_done() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    // 22nd is in the background: the focused pane is not being watched.
+    frame_window(&mut h, false);
+    set_agent(&mut h, id, AgentState::Waiting);
+    frame_window(&mut h, false);
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+    assert_eq!(h.view.sidebar_model().counts.done, 1);
+    // Back to the window: seen, Idle.
+    frame_window(&mut h, true);
+    assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
+}
+
+#[test]
+fn a_run_ending_behind_changes_is_done() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    h.view.open_changes();
+    h.frame(vec![]);
+    set_agent(&mut h, id, AgentState::Waiting);
+    h.frame(vec![]);
+    assert!(h.view.changes.is_some());
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+}
+
+#[test]
+fn a_run_ending_behind_the_accounts_screen_stays_done_until_seen() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    h.view.accounts.open_screen();
+    h.frame(vec![]);
+    set_agent(&mut h, id, AgentState::Waiting);
+    h.frame(vec![]);
+    assert!(h.view.accounts.screen_open());
+    h.view.accounts.close_screen();
+    // The model built for the first frame after closing still shows Done.
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+    h.frame(vec![]);
+    // That frame showed the pane focused again: now it has been seen.
+    assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
+}
+
+/// Painted texts equal to `text`.
+fn painted(out: &egui::FullOutput, text: &str) -> usize {
+    fn count(shape: &egui::Shape, text: &str) -> usize {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().map(|s| count(s, text)).sum(),
+            egui::Shape::Text(t) => usize::from(t.galley.text() == text),
+            _ => 0,
+        }
+    }
+    out.shapes.iter().map(|c| count(&c.shape, text)).sum()
+}
+
+/// Set `id`'s agent status with `attention` in the backend and the view.
+fn set_agent_attention(h: &mut Harness, id: SessionId, state: AgentState, attention: bool) {
+    set_agent(h, id, state);
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status.attention = attention;
+    }
+    h.view.infos.get_mut(&id).unwrap().status.attention = attention;
+}
+
+#[test]
+fn quiet_agents_after_unwatched_runs_are_done_everywhere() {
+    let mut h = two_groups();
+    let ids: Vec<SessionId> = group_sessions(&h).concat();
+    assert_eq!(ids.len(), 3);
+    // 22nd is in the background: no pane is watched while the agents run and go quiet.
+    for &id in &ids {
+        set_agent(&mut h, id, AgentState::Running);
+    }
+    frame_window(&mut h, false);
+    for &id in &ids {
+        set_agent(&mut h, id, AgentState::Waiting);
+    }
+    let out = frame_window(&mut h, false);
+    let model = h.view.sidebar_model();
+    let m = h.view.status_model(&model);
+    assert_eq!((m.running, m.waiting, m.done), (0, 0, 3));
+    for &id in &ids {
+        assert_eq!(h.view.pane_badge(id), Some(BadgeAgent::Done), "{id}");
+    }
+    assert_eq!(
+        h.view.focus_facts(0).state,
+        Some(BadgeAgent::Done),
+        "status-line agent fact"
+    );
+    // Painted: the two visible pane headers and the status-line fact; no WAIT anywhere.
+    assert_eq!(painted(&out, "DONE"), 3);
+    assert_eq!(painted(&out, "WAIT"), 0);
+}
+
+#[test]
+fn an_attention_agent_is_wait_everywhere() {
+    let mut h = two_groups();
+    let id = h.view.focused_pane_session().unwrap();
+    set_agent_attention(&mut h, id, AgentState::Running, true);
+    let out = frame_window(&mut h, true);
+    let model = h.view.sidebar_model();
+    let m = h.view.status_model(&model);
+    assert_eq!((m.running, m.waiting, m.done), (0, 1, 0));
+    assert_eq!(h.view.pane_badge(id), Some(BadgeAgent::Wait));
+    assert_eq!(h.view.focus_facts(0).state, Some(BadgeAgent::Wait));
+    // The other panes run no agent: no badge, no status-line fact for them.
+    for other in group_sessions(&h).concat().into_iter().filter(|s| *s != id) {
+        assert_eq!(h.view.pane_badge(other), None);
+    }
+    assert_eq!(painted(&out, "WAIT"), 2, "pane header and status-line fact");
+}
+
+#[test]
+fn gear_badge_lights_when_an_account_needs_attention() {
+    let mut h = two_groups();
+    assert!(!h.view.sidebar_model().gear_badge);
+    h.view.accounts.login_failed("no terminal".into());
+    assert!(h.view.sidebar_model().gear_badge);
 }

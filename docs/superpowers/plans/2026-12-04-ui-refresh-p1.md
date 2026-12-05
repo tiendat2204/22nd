@@ -17,9 +17,9 @@
 - Both platforms: `cargo clippy --workspace --all-targets -- -D warnings` on macOS and `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings` stay clean; `cargo test --workspace` green.
 - Idle RAM ≤ 150 MB app + daemon and idle CPU not measurably higher (`scripts/measure-rss.sh`).
 - Colour only with meaning: state, provider, repo, accent.
-- Contrast: body text ≥ 7:1, labels/faint text ≥ 4.5:1 on their background, for every built-in theme.
-- 22nd Dark: bg `#0b0b0e`, window `#0e0f13`, pane `#16181d`, inactive pane `#13151a`, card `#18181e`, surface `#24242b`, rule `#2a2a31`, rule2 `#1f1f25`, fg `#f4f4f5`, dim `#c4c4cc`, faint `#8b8b96`, selection `#1b2b47`, accent `#3b82f6`, accent text `#60a5fa`, running `#4ade80`, waiting `#facc15`, error `#f87171`, Claude `#D97757`.
-- 22nd Light: bg `#fafafa`, window `#e9e9ee`, pane `#ffffff`, inactive pane `#f6f6f8`, card `#ffffff`, surface `#e6e6ea`, rule `#d9d9df`, rule2 `#ececf0`, fg `#18181b`, dim `#3f3f46`, faint `#6b6b75`, selection `#dbe8fd`, accent `#2563eb`, accent text `#2563eb`, running `#16a34a`, waiting `#b45309`, error `#dc2626`, Claude `#c2410c`.
+- Contrast: body text ≥ 7:1, labels/faint text ≥ 4.5:1 on their background, for every built-in theme. Every text colour (fg, dim, faint, running, waiting, error, accent_text) ≥ 4.5:1 on bg, pane, card, surface and selection (ruling R6, Task 2); solid fills carry `t().ink_on(fill)` text.
+- 22nd Dark: bg `#0b0b0e`, window `#0e0f13`, pane `#16181d`, inactive pane `#13151a`, card `#18181e`, surface `#24242b`, rule `#2a2a31`, rule2 `#1f1f25`, fg `#f4f4f5`, dim `#c4c4cc`, faint `#91919d`, selection `#1b2b47`, accent `#3b82f6`, accent text `#60a5fa`, running `#4ade80`, waiting `#facc15`, error `#f87171`, Claude `#D97757`.
+- 22nd Light: bg `#fafafa`, window `#e9e9ee`, pane `#ffffff`, inactive pane `#f6f6f8`, card `#ffffff`, surface `#e6e6ea`, rule `#d9d9df`, rule2 `#ececf0`, fg `#18181b`, dim `#3f3f46`, faint `#5f5f69`, selection `#dbe8fd`, accent `#2563eb`, accent text `#1d4ed8`, running `#166534`, waiting `#92400e`, error `#b91c1c`, Claude `#c2410c`.
 - Quota levels: < 60 % running colour, 60–85 % waiting colour, > 85 % error colour.
 - UI text 13 px (Medium), caps labels 11 px in `dim`, terminal 14 px / 22 px line.
 - Real logos only: Claude mark and OpenAI mark from `docs/design/ui-refresh/*.svg`.

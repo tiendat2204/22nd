@@ -13,10 +13,9 @@ use egui::{
 
 use crate::fonts;
 use crate::paint::{corner_marks, hatch, hline};
+use crate::theme::t;
 use crate::tokens::{
-    COLOR_BG, COLOR_DESTRUCTIVE, COLOR_DIM, COLOR_FAINT, COLOR_FG, COLOR_RULE, COLOR_RUNNING,
-    COLOR_SURFACE, COLOR_WAITING, CURSOR_BLINK_MS, FONT_STATUS_SIZE, LAYOUT_STATUS_HEIGHT,
-    LAYOUT_STATUS_PAD,
+    COLOR_DESTRUCTIVE, CURSOR_BLINK_MS, FONT_STATUS_SIZE, LAYOUT_STATUS_HEIGHT, LAYOUT_STATUS_PAD,
 };
 
 /// One run of text in one colour (borrowed, or owned when a space is prefixed).
@@ -41,7 +40,7 @@ pub fn segs(ui: &mut Ui, segs: &[Seg], font: FontId) -> Response {
     let galley = ui.painter().layout_job(job);
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.painter().galley(rect.min, galley, COLOR_FG);
+        ui.painter().galley(rect.min, galley, t().fg);
     }
     response
 }
@@ -60,16 +59,16 @@ pub fn prompt_segs<'a>(
             color,
         }
     }
-    let mut out = vec![seg("➜", COLOR_RUNNING), seg(format!(" {dir}"), COLOR_DIM)];
+    let mut out = vec![seg("➜", t().running), seg(format!(" {dir}"), t().dim)];
     if let Some(branch) = branch {
-        out.push(seg(" git:(", COLOR_FAINT));
-        out.push(seg(branch, COLOR_FG));
-        out.push(seg(")", COLOR_FAINT));
+        out.push(seg(" git:(", t().faint));
+        out.push(seg(branch, t().fg));
+        out.push(seg(")", t().faint));
     }
     if dirty {
-        out.push(seg(" ✗", COLOR_WAITING));
+        out.push(seg(" ✗", t().waiting));
     }
-    out.push(seg(format!(" {cmd}"), COLOR_FG));
+    out.push(seg(format!(" {cmd}"), t().fg));
     out
 }
 
@@ -134,26 +133,23 @@ pub fn ps_prompt_segs<'a>(
     }
     let path = cwd.replace('/', "\\");
     let shown = shorten_ps_path(path, max_chars);
-    let mut out = vec![
-        seg("PS", COLOR_RUNNING),
-        seg(format!(" {shown}"), COLOR_DIM),
-    ];
+    let mut out = vec![seg("PS", t().running), seg(format!(" {shown}"), t().dim)];
     if let Some(branch) = branch {
-        out.push(seg(" [", COLOR_FAINT));
-        out.push(seg(branch, COLOR_FG));
+        out.push(seg(" [", t().faint));
+        out.push(seg(branch, t().fg));
         if dirty {
-            out.push(seg(" ✗", COLOR_WAITING));
+            out.push(seg(" ✗", t().waiting));
         }
-        out.push(seg("]", COLOR_FAINT));
+        out.push(seg("]", t().faint));
     }
-    out.push(seg(">", COLOR_FAINT));
-    out.push(seg(format!(" {name}"), COLOR_FG));
+    out.push(seg(">", t().faint));
+    out.push(seg(format!(" {name}"), t().fg));
     out
 }
 
 /// Inverted chip: `FG` fill, `BG` text in `font`, `STATUS_PAD` either side, status-line tall.
 pub fn chip(ui: &mut Ui, text: &str, font: FontId) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, COLOR_BG);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, t().bg);
     let size = vec2(
         galley.size().x + 2.0 * LAYOUT_STATUS_PAD,
         galley.size().y.max(LAYOUT_STATUS_HEIGHT),
@@ -161,9 +157,9 @@ pub fn chip(ui: &mut Ui, text: &str, font: FontId) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, COLOR_FG);
+        painter.rect_filled(rect, 0.0, t().fg);
         let y = rect.center().y - galley.size().y / 2.0;
-        painter.galley(pos2(rect.min.x + LAYOUT_STATUS_PAD, y), galley, COLOR_BG);
+        painter.galley(pos2(rect.min.x + LAYOUT_STATUS_PAD, y), galley, t().bg);
     }
     response
 }
@@ -180,10 +176,12 @@ fn flat_button(ui: &mut Ui, label: &str, hover_fill: Color32) -> Response {
         if hot {
             ui.painter().rect_filled(rect, 0.0, hover_fill);
         }
-        let color = if hot || response.has_focus() {
-            COLOR_FG
+        let color = if hot {
+            t().ink_on(hover_fill)
+        } else if response.has_focus() {
+            t().fg
         } else {
-            COLOR_DIM
+            t().dim
         };
         ui.painter().galley(rect.min + pad, galley, color);
     }
@@ -193,7 +191,7 @@ fn flat_button(ui: &mut Ui, label: &str, hover_fill: Color32) -> Response {
 
 /// A label that is a button: no frame, `SURFACE` behind it on hover, `+` marks on focus.
 pub fn text_button(ui: &mut Ui, label: &str) -> Response {
-    flat_button(ui, label, COLOR_SURFACE)
+    flat_button(ui, label, t().surface)
 }
 
 /// [`text_button`] for destructive actions: `DESTRUCTIVE` behind it on hover.
@@ -211,15 +209,15 @@ pub fn field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
             ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
             TextEdit::singleline(text)
                 .frame(Frame::NONE)
-                .hint_text(RichText::new(hint).color(COLOR_FAINT))
+                .hint_text(RichText::new(hint).color(t().faint))
                 .font(font.clone())
-                .text_color(COLOR_FG)
+                .text_color(t().fg)
                 .show(ui)
         })
         .inner;
     let response = output.response.response.clone();
     let rect = response.rect;
-    hline(ui.painter(), rect.bottom(), rect.x_range(), COLOR_RULE);
+    hline(ui.painter(), rect.bottom(), rect.x_range(), t().rule);
 
     let since_id = response.id.with("focus-since");
     let viewport_focused = ui.input(|i| i.focused);
@@ -244,9 +242,9 @@ pub fn field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
                 let origin = output.galley_pos + at.min.to_vec2();
                 let cell = block_cursor_rect(origin, vec2(width, at.height()));
                 let painter = ui.painter();
-                painter.rect_filled(cell, 0.0, COLOR_FG);
+                painter.rect_filled(cell, 0.0, t().fg);
                 if let Some(ch) = ch {
-                    painter.text(cell.min, Align2::LEFT_TOP, ch, font.clone(), COLOR_BG);
+                    painter.text(cell.min, Align2::LEFT_TOP, ch, font.clone(), t().bg);
                 }
             }
         }
@@ -273,7 +271,7 @@ pub fn blink_visible(focused_for: Duration, period_ms: u64) -> bool {
 /// `+` marks in `FG` on the corners of a focused widget; nothing otherwise.
 pub fn focus_marks(ui: &Ui, response: &Response) {
     if response.has_focus() {
-        corner_marks(ui.painter(), response.rect, COLOR_FG);
+        corner_marks(ui.painter(), response.rect, t().fg);
     }
 }
 
@@ -321,9 +319,9 @@ pub fn band_dialog(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) -> Respo
             let painter = ui.painter();
             painter.rect_filled(screen, 0.0, SCRIM);
             hatch(painter, screen);
-            painter.rect_filled(band, 0.0, COLOR_BG);
-            hline(painter, band.top(), band.x_range(), COLOR_RULE);
-            hline(painter, band.bottom(), band.x_range(), COLOR_RULE);
+            painter.rect_filled(band, 0.0, t().bg);
+            hline(painter, band.top(), band.x_range(), t().rule);
+            hline(painter, band.bottom(), band.x_range(), t().rule);
 
             let mut child = ui.new_child(
                 UiBuilder::new()

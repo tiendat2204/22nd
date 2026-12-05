@@ -24,7 +24,7 @@ use crate::accounts_view::{picker_rows, selected_label, ToolState};
 use crate::draw;
 use crate::panes::PaneId;
 use crate::shortcuts::{hint, Command, Platform, LISTED};
-use crate::theme::{DIM, FAINT, FG, HAIRLINE, PANEL, SEL, SURFACE};
+use crate::theme::t;
 
 /// Popup width.
 pub const WIDTH: f32 = 400.0;
@@ -572,7 +572,7 @@ impl Launcher {
                                 Align2::LEFT_CENTER,
                                 "No match",
                                 fonts::body(),
-                                FAINT,
+                                t().faint,
                             );
                         }
                     });
@@ -582,14 +582,15 @@ impl Launcher {
                     pos2(ui.min_rect().min.x, ui.min_rect().min.y),
                     pos2(ui.min_rect().min.x + width, ui.cursor().min.y),
                 );
-                ui.painter().set(back, Shape::rect_filled(rect, 0.0, PANEL));
+                ui.painter()
+                    .set(back, Shape::rect_filled(rect, 0.0, t().card));
                 let p = ui.painter();
-                hline(p, rule_y, rect.x_range(), HAIRLINE);
-                hline(p, foot_y, rect.x_range(), HAIRLINE);
-                hline(p, rect.min.y, rect.x_range(), HAIRLINE);
-                hline(p, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
-                vline(p, rect.min.x, rect.y_range(), HAIRLINE);
-                vline(p, rect.max.x - 0.5, rect.y_range(), HAIRLINE);
+                hline(p, rule_y, rect.x_range(), t().rule);
+                hline(p, foot_y, rect.x_range(), t().rule);
+                hline(p, rect.min.y, rect.x_range(), t().rule);
+                hline(p, rect.max.y - 0.5, rect.x_range(), t().rule);
+                vline(p, rect.min.x, rect.y_range(), t().rule);
+                vline(p, rect.max.x - 0.5, rect.y_range(), t().rule);
                 rect
             });
         self.popup = area.inner;
@@ -701,7 +702,7 @@ impl Launcher {
                             Align2::LEFT_CENTER,
                             Icon::Check.to_string(),
                             fonts::icon(13.0),
-                            FG,
+                            t().fg,
                         );
                     }
                     let label_x = rect.min.x + PAD + 22.0;
@@ -730,7 +731,7 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                         name,
                         fonts::body(),
-                        FG,
+                        t().fg,
                     );
                     if hit.hovered() && moved {
                         hovered = Some(i);
@@ -740,12 +741,13 @@ impl Launcher {
                     }
                 }
                 let rect = ui.min_rect();
-                ui.painter().set(back, Shape::rect_filled(rect, 0.0, PANEL));
+                ui.painter()
+                    .set(back, Shape::rect_filled(rect, 0.0, t().card));
                 let p = ui.painter();
-                hline(p, rect.min.y, rect.x_range(), HAIRLINE);
-                hline(p, rect.max.y - 0.5, rect.x_range(), HAIRLINE);
-                vline(p, rect.min.x, rect.y_range(), HAIRLINE);
-                vline(p, rect.max.x - 0.5, rect.y_range(), HAIRLINE);
+                hline(p, rect.min.y, rect.x_range(), t().rule);
+                hline(p, rect.max.y - 0.5, rect.x_range(), t().rule);
+                vline(p, rect.min.x, rect.y_range(), t().rule);
+                vline(p, rect.max.x - 0.5, rect.y_range(), t().rule);
                 rect
             });
         self.sub_rect = area.inner;
@@ -766,12 +768,12 @@ fn caption(ui: &mut Ui, text: &str, width: f32) {
     let galley = ui.painter().layout_job(fonts::tracked(
         &fonts::cap_text(text),
         fonts::cap(),
-        FAINT,
+        t().dim,
         FONT_CAP_TRACKING,
     ));
     let y = rect.center().y - galley.size().y / 2.0;
     ui.painter()
-        .galley(pos2(rect.min.x + PAD, y), galley, FAINT);
+        .galley(pos2(rect.min.x + PAD, y), galley, t().dim);
 }
 
 fn header(ui: &mut Ui, section: Section, width: f32) {
@@ -780,11 +782,11 @@ fn header(ui: &mut Ui, section: Section, width: f32) {
 
 fn paint_row_bg(ui: &Ui, rect: Rect, active: bool) {
     if active {
-        ui.painter().rect_filled(rect, 0.0, SEL);
+        ui.painter().rect_filled(rect, 0.0, t().selection);
         ui.painter().rect_filled(
             Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
             0.0,
-            FG,
+            t().fg,
         );
     }
 }
@@ -796,7 +798,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
         egui::WidgetInfo::labeled(egui::Role::Button, true, row.entry.label.as_str())
     });
     if hit.hovered() && !active {
-        ui.painter().rect_filled(rect, 0.0, SURFACE);
+        ui.painter().rect_filled(rect, 0.0, t().surface);
     }
     paint_row_bg(ui, rect, active);
     let mid = rect.center().y;
@@ -806,7 +808,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
         Align2::LEFT_CENTER,
         row.entry.icon.to_string(),
         fonts::icon(13.0),
-        if active { FG } else { DIM },
+        if active { t().fg } else { t().dim },
     );
     let label_x = rect.min.x + PAD + 24.0;
     let mut right = rect.max.x - PAD;
@@ -816,7 +818,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
             Align2::RIGHT_CENTER,
             Icon::ChevronRight.to_string(),
             fonts::icon(13.0),
-            if active { FG } else { DIM },
+            if active { t().fg } else { t().dim },
         );
         right -= 13.0 + 8.0;
     }
@@ -827,7 +829,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
             Align2::RIGHT_CENTER,
             &row.entry.hint,
             fonts::body(),
-            FAINT,
+            t().faint,
         );
         right -= w + 10.0;
     }
@@ -856,7 +858,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
             Align2::RIGHT_CENTER,
             &text,
             fonts::body(),
-            FAINT,
+            t().faint,
         );
         right -= w + 12.0;
     }
@@ -866,7 +868,7 @@ fn row_ui(ui: &mut Ui, row: &Row, width: f32, active: bool) -> (Rect, egui::Resp
         Align2::LEFT_CENTER,
         label,
         fonts::body(),
-        FG,
+        t().fg,
     );
     (rect, hit)
 }
@@ -886,7 +888,7 @@ fn footer(ui: &mut Ui, width: f32, submenu: bool) {
         Align2::LEFT_CENTER,
         text,
         font,
-        FAINT,
+        t().faint,
     );
 }
 

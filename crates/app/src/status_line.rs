@@ -2,12 +2,13 @@
 //! lives here now).
 //!
 //! Left: the `[22nd]` session plate, the selected worktree (`repo:branch`) and the tab list.
-//! Right, left to right: the usage-quota segment (`CLAUDE 5h 42%`), the focused pane's
-//! facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE counts,
-//! notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
+//! Right, left to right: one usage-bar group per provider (logo, 5 h and weekly bars), the
+//! focused pane's facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/DONE
+//! counts, notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
 //! priority first ([`keep_by_priority`]); the tab list on the left goes before any of them.
 
 use std::borrow::Cow;
+use std::time::SystemTime;
 
 use eframe::egui::{self, pos2, Align, Color32, Layout, Painter, Rect, Sense, UiBuilder};
 use twenty2nd_ui::badge::{badge, badge_width, AgentState, BadgeKind};
@@ -16,7 +17,8 @@ use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::hline;
 use twenty2nd_ui::tokens::{BADGE_SPACING, COLOR_G3, LAYOUT_STATUS_PAD};
 
-use crate::theme::{BG, DIM, FAINT, FG, HAIRLINE, YELLOW};
+use crate::quota::{self, Bar, ProviderUsage};
+use crate::theme::t;
 
 /// Something the status line must say beside the counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,14 +57,15 @@ pub struct StatusModel {
     pub location: Option<String>,
     pub tabs: Vec<String>,
     pub focus: Focus,
+    /// Sessions per status ([`crate::pane_status::PaneStatus`], ruling R7).
     pub running: usize,
     pub waiting: usize,
-    pub idle: usize,
+    pub done: usize,
     pub ptys: usize,
     pub clock: String,
     pub notices: Vec<Notice>,
-    /// The tightest quota window of the active account (`CLAUDE 5h 42%`); `None` shows nothing.
-    pub quota: Option<crate::quota::StatusQuota>,
+    /// One entry per provider with usage to show; a provider without one has no bars.
+    pub quota: Vec<ProviderUsage>,
     /// The notification / keep-awake chip; `None` hides it.
     pub notify: Option<NotifyChip>,
 }
@@ -95,6 +98,8 @@ pub enum Part<'a> {
     Icon(Icon, Color32),
     /// A clickable chip that opens the notification menu.
     Chip(Cow<'a, str>, Color32),
+    /// One provider's logo and usage bars ([`usage_items`]).
+    Usage(ProviderUsage),
 }
 
 /// A unit the right-hand group keeps or drops as a whole.
@@ -141,25 +146,16 @@ fn seg(priority: u8, sep_before: bool, parts: Vec<Part<'_>>) -> Segment<'_> {
 pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     let f = &m.focus;
     let mut out = Vec::new();
-    if let Some(q) = &m.quota {
-        let color = if q.pct >= crate::quota::DANGER_PCT {
-            twenty2nd_ui::tokens::COLOR_DANGER
-        } else if q.pct >= crate::quota::WARN_PCT {
-            YELLOW
-        } else {
-            DIM
-        };
-        out.push(seg(
-            prio::QUOTA,
-            false,
-            vec![Part::Text(Cow::Borrowed(q.text.as_str()), color)],
-        ));
+    for u in m.quota.iter().filter(|u| has_bars(u)) {
+        // A `│` between providers; the first one has nothing to its left.
+        let sep_before = out.iter().any(|s: &Segment| s.priority == prio::QUOTA);
+        out.push(seg(prio::QUOTA, sep_before, vec![Part::Usage(u.clone())]));
     }
     if let Some(n) = &m.notify {
         let (label, color) = if n.held {
-            ("AWAKE", crate::theme::GREEN)
+            ("AWAKE", t().running)
         } else {
-            ("NOTIFY", DIM)
+            ("NOTIFY", t().dim)
         };
         out.push(seg(
             prio::NOTIFY,
@@ -199,7 +195,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         out.push(seg(
             prio::DIFF,
             false,
-            vec![Part::Text(Cow::Borrowed(diff), DIM)],
+            vec![Part::Text(Cow::Borrowed(diff), t().dim)],
         ));
     }
     if let Some((ahead, behind)) = f.sync {
@@ -217,8 +213,8 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             prio::PID,
             false,
             vec![
-                Part::Text("pid".into(), FAINT),
-                Part::Text(pid.to_string().into(), DIM),
+                Part::Text("pid".into(), t().dim),
+                Part::Text(pid.to_string().into(), t().dim),
             ],
         ));
     }
@@ -226,7 +222,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         out.push(seg(
             prio::UPTIME,
             false,
-            vec![Part::Text(Cow::Borrowed(up), DIM)],
+            vec![Part::Text(Cow::Borrowed(up), t().dim)],
         ));
     }
     let count = |s, n: usize| Part::Badge(BadgeKind::AgentCount(s, n as u32));
@@ -236,7 +232,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         vec![
             count(AgentState::Run, m.running),
             count(AgentState::Wait, m.waiting),
-            count(AgentState::Idle, m.idle),
+            count(AgentState::Done, m.done),
         ],
     ));
     for notice in &m.notices {
@@ -244,11 +240,11 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
             Notice::Reconnecting => vec![Part::Badge(BadgeKind::Reconnecting)],
             Notice::Lost(why) => vec![
                 Part::Badge(BadgeKind::Error("daemon lost")),
-                Part::Text(crate::draw::ellipsize(why, NOTICE_MAX).into(), DIM),
+                Part::Text(crate::draw::ellipsize(why, NOTICE_MAX).into(), t().dim),
             ],
             Notice::Warning(text) => vec![
-                Part::Icon(Icon::TriangleAlert, YELLOW),
-                Part::Text(crate::draw::ellipsize(text, NOTICE_MAX).into(), YELLOW),
+                Part::Icon(Icon::TriangleAlert, t().waiting),
+                Part::Text(crate::draw::ellipsize(text, NOTICE_MAX).into(), t().waiting),
             ],
         };
         out.push(seg(prio::NOTICE, true, parts));
@@ -256,12 +252,12 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
     out.push(seg(
         prio::PTY,
         true,
-        vec![Part::Text(format!("pty {}", m.ptys).into(), DIM)],
+        vec![Part::Text(format!("pty {}", m.ptys).into(), t().dim)],
     ));
     out.push(seg(
         prio::CLOCK,
         true,
-        vec![Part::Text(Cow::Borrowed(&m.clock), DIM)],
+        vec![Part::Text(Cow::Borrowed(&m.clock), t().dim)],
     ));
     out
 }
@@ -444,6 +440,126 @@ mod local {
     }
 }
 
+/// Bar logo size (points) and the texture rasterised for it.
+const LOGO_PT: f32 = 13.0;
+const BAR_W: f32 = 46.0;
+const BAR_H: f32 = 6.0;
+/// Space between a bar, its percent and its reset text.
+const USAGE_GAP: f32 = 4.0;
+/// Space between the 5 h group and the weekly group.
+const USAGE_GROUP_GAP: f32 = 8.0;
+
+/// How much of a usage group fits: dropped in this order as the window narrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// Bars, percents and reset texts.
+    Full,
+    /// No reset texts.
+    NoReset,
+    /// One bar only (the 5 h one).
+    FiveHOnly,
+}
+
+/// A drawn piece of a usage group, left to right.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UItem {
+    Logo(twenty2nd_ui::logos::Logo),
+    Bar(u8),
+    Text(String, Color32),
+    Gap(f32),
+}
+
+/// A bar that has a value to draw. Unknown bars are not drawn here: the status line shows no
+/// bar rather than an empty one.
+fn drawable(b: &Option<Bar>) -> Option<(&Bar, u8)> {
+    let b = b.as_ref()?;
+    b.pct.map(|p| (b, p))
+}
+
+fn has_bars(u: &ProviderUsage) -> bool {
+    drawable(&u.five_h).is_some() || drawable(&u.week).is_some()
+}
+
+/// What a provider's group draws at `detail`.
+pub fn usage_items(u: &ProviderUsage, detail: Detail, now: SystemTime) -> Vec<UItem> {
+    use twenty2nd_accounts::Tool;
+    use twenty2nd_ui::logos::Logo;
+    let mut out = vec![UItem::Logo(match u.tool {
+        Tool::Claude => Logo::Claude,
+        Tool::Codex => Logo::OpenAi,
+    })];
+    let bars: Vec<(&Bar, u8)> = [&u.five_h, &u.week]
+        .into_iter()
+        .filter_map(drawable)
+        .take(if detail == Detail::FiveHOnly { 1 } else { 2 })
+        .collect();
+    for (i, (bar, pct)) in bars.into_iter().enumerate() {
+        out.push(UItem::Gap(if i == 0 { USAGE_GAP } else { USAGE_GROUP_GAP }));
+        out.push(UItem::Bar(pct));
+        out.push(UItem::Gap(USAGE_GAP));
+        out.push(UItem::Text(format!("{pct}%"), quota::level_color(pct)));
+        let reset = quota::reset_compact(bar.resets_at, now);
+        if detail == Detail::Full && !reset.is_empty() {
+            out.push(UItem::Gap(USAGE_GAP));
+            out.push(UItem::Text(reset, t().dim));
+        }
+    }
+    out
+}
+
+/// The fullest detail at which every usage group is kept (`kept(detail)`), trying reset
+/// texts, then no reset texts, then the weekly bar dropped; `None` when none keeps them.
+fn choose_usage_detail(mut kept: impl FnMut(Detail) -> bool) -> Option<Detail> {
+    [Detail::Full, Detail::NoReset, Detail::FiveHOnly]
+        .into_iter()
+        .find(|d| kept(*d))
+}
+
+fn item_width(painter: &Painter, i: &UItem) -> f32 {
+    match i {
+        UItem::Logo(_) => LOGO_PT,
+        UItem::Bar(_) => BAR_W,
+        UItem::Text(s, _) => text_width(painter, s),
+        UItem::Gap(w) => *w,
+    }
+}
+
+/// `Claude 5h 42% · resets in 3h 35m` lines for the hover text.
+fn usage_tooltip(u: &ProviderUsage, now: SystemTime) -> String {
+    let line = |b: &Bar| match b.pct {
+        Some(p) => {
+            let reset = quota::reset_text(b.resets_at, now);
+            if reset.is_empty() {
+                format!("{} {p}%", b.label)
+            } else {
+                format!("{} {p}% · {reset}", b.label)
+            }
+        }
+        None => format!("{} —", b.label),
+    };
+    let mut lines = vec![u.tool.name().to_owned()];
+    lines.extend([&u.five_h, &u.week].into_iter().flatten().map(line));
+    lines.join("\n")
+}
+
+/// A logo texture for 13 pt: 32 px on a 2x display, 16 px otherwise (the sizes the logo
+/// module rasterises), so it is never scaled up.
+fn logo_texture(ctx: &egui::Context, logo: twenty2nd_ui::logos::Logo) -> egui::TextureHandle {
+    let px = if ctx.pixels_per_point() >= 1.5 {
+        32
+    } else {
+        16
+    };
+    twenty2nd_ui::logos::texture(ctx, logo, px, t().dark)
+}
+
+/// How the parts are drawn right now.
+#[derive(Clone, Copy)]
+struct Paint {
+    detail: Detail,
+    now: SystemTime,
+}
+
 fn text_width(painter: &Painter, s: &str) -> f32 {
     painter
         .layout_no_wrap(s.to_owned(), fonts::status(), Color32::WHITE)
@@ -454,17 +570,25 @@ fn text_width(painter: &Painter, s: &str) -> f32 {
 /// Width of a notice icon.
 const ICON_W: f32 = 13.0;
 
-fn part_width(painter: &Painter, p: &Part) -> f32 {
+fn part_width(painter: &Painter, p: &Part, paint: Paint) -> f32 {
     match p {
+        Part::Usage(u) => usage_items(u, paint.detail, paint.now)
+            .iter()
+            .map(|i| item_width(painter, i))
+            .sum(),
         Part::Badge(kind) => badge_width(painter, kind),
         Part::Text(s, _) | Part::Chip(s, _) => text_width(painter, s),
         Part::Icon(..) => ICON_W,
     }
 }
 
-fn segment_width(painter: &Painter, s: &Segment) -> f32 {
+fn segment_width(painter: &Painter, s: &Segment, paint: Paint) -> f32 {
     let n = s.parts.len() as f32;
-    s.parts.iter().map(|p| part_width(painter, p)).sum::<f32>() + BADGE_SPACING * (n - 1.0)
+    s.parts
+        .iter()
+        .map(|p| part_width(painter, p, paint))
+        .sum::<f32>()
+        + BADGE_SPACING * (n - 1.0)
 }
 
 /// Width of a `│` with its padding.
@@ -481,8 +605,9 @@ fn text(ui: &mut egui::Ui, s: &str, color: Color32) {
     ui.painter().galley(rect.min, galley, color);
 }
 
-fn part(ui: &mut egui::Ui, p: &Part) -> Option<egui::Response> {
+fn part(ui: &mut egui::Ui, p: &Part, paint: Paint) -> Option<egui::Response> {
     match p {
+        Part::Usage(u) => usage_part(ui, u, paint),
         Part::Badge(kind) => {
             badge(ui, *kind);
         }
@@ -507,6 +632,38 @@ fn part(ui: &mut egui::Ui, p: &Part) -> Option<egui::Response> {
     None
 }
 
+fn usage_part(ui: &mut egui::Ui, u: &ProviderUsage, paint: Paint) {
+    let items = usage_items(u, paint.detail, paint.now);
+    let width: f32 = items.iter().map(|i| item_width(ui.painter(), i)).sum();
+    let height = fonts::status().size.max(LOGO_PT);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let mut x = rect.min.x;
+    for item in &items {
+        let w = item_width(&painter, item);
+        let cell = Rect::from_min_size(pos2(x, rect.min.y), egui::vec2(w, height));
+        match item {
+            UItem::Logo(logo) => {
+                let tex = logo_texture(ui.ctx(), *logo);
+                let r = Rect::from_center_size(cell.center(), egui::vec2(LOGO_PT, LOGO_PT));
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(tex.id(), r, uv, Color32::WHITE);
+            }
+            UItem::Bar(pct) => {
+                let r = Rect::from_center_size(cell.center(), egui::vec2(BAR_W, BAR_H));
+                quota::draw_bar(&painter, r, Some(*pct));
+            }
+            UItem::Text(s, c) => {
+                let g = painter.layout_no_wrap(s.clone(), fonts::status(), *c);
+                painter.galley(pos2(x, cell.center().y - g.size().y / 2.0), g, *c);
+            }
+            UItem::Gap(_) => {}
+        }
+        x += w;
+    }
+    resp.on_hover_text(usage_tooltip(u, paint.now));
+}
+
 fn sep(ui: &mut egui::Ui) {
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
     text(ui, "│", COLOR_G3);
@@ -518,9 +675,10 @@ fn sep(ui: &mut egui::Ui) {
 pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec<StatusAction>) {
     let mut actions = Vec::new();
     let mut diff_clicked = false;
+    let now = SystemTime::now();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, BG);
-    hline(&painter, rect.min.y + 0.5, rect.x_range(), HAIRLINE);
+    painter.rect_filled(rect, 0.0, t().bg);
+    hline(&painter, rect.min.y + 0.5, rect.x_range(), t().rule);
     let inner = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 1.0), rect.max);
 
     // The left part's must-haves: the session plate and the location.
@@ -540,7 +698,16 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
             .parts
             .iter()
             .filter(|p| !matches!(p, Part::Text(..)))
-            .map(|p| part_width(&painter, p) + BADGE_SPACING)
+            .map(|p| {
+                part_width(
+                    &painter,
+                    p,
+                    Paint {
+                        detail: Detail::Full,
+                        now,
+                    },
+                ) + BADGE_SPACING
+            })
             .sum();
         let room = (available * NOTICE_SHARE - fixed).max(0.0);
         for p in &mut s.parts {
@@ -549,17 +716,30 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
             }
         }
     }
-    let widths: Vec<f32> = segs.iter().map(|s| segment_width(&painter, s)).collect();
     let prios: Vec<u8> = segs.iter().map(|s| s.priority).collect();
     let starts: Vec<bool> = segs.iter().map(|s| s.sep_before).collect();
-    let keep = keep_by_priority(
-        &widths,
-        &prios,
-        &starts,
-        BADGE_SPACING,
-        sep_width(&painter),
-        available,
-    );
+    // The usage groups give up detail (reset texts, then the weekly bar) before a group
+    // would be dropped whole.
+    let attempt = |detail| {
+        let paint = Paint { detail, now };
+        let widths: Vec<f32> = segs
+            .iter()
+            .map(|s| segment_width(&painter, s, paint))
+            .collect();
+        let keep = keep_by_priority(
+            &widths,
+            &prios,
+            &starts,
+            BADGE_SPACING,
+            sep_width(&painter),
+            available,
+        );
+        (paint, keep)
+    };
+    let usage_kept = |keep: &[bool]| prios.iter().zip(keep).all(|(p, k)| *p != prio::QUOTA || *k);
+    // Even one bar per group may not fit: then the usual priority dropping decides.
+    let detail = choose_usage_detail(|d| usage_kept(&attempt(d).1)).unwrap_or(Detail::FiveHOnly);
+    let (paint, keep) = attempt(detail);
 
     let mut right = ui.new_child(
         UiBuilder::new()
@@ -576,7 +756,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
     for (i, s) in kept.iter().enumerate().rev() {
         let drawn = right.scope(|right| {
             for p in s.parts.iter().rev() {
-                if let (Some(resp), Some(n)) = (part(right, p), &m.notify) {
+                if let (Some(resp), Some(n)) = (part(right, p, paint), &m.notify) {
                     chip_menu(&resp, n, &mut actions);
                 }
             }
@@ -615,12 +795,12 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
     left.spacing_mut().item_spacing.x = LAYOUT_STATUS_PAD;
     badge(&mut left, session);
     if let Some(loc) = &location {
-        text(&mut left, loc, FG);
+        text(&mut left, loc, t().fg);
     }
     if !m.tabs.is_empty() {
         let list = m.tabs.join("  ");
         if text_width(&painter, &list) <= left.available_width() {
-            text(&mut left, &list, FAINT);
+            text(&mut left, &list, t().dim);
         }
     }
     (diff_clicked, actions)
@@ -667,6 +847,7 @@ mod tests {
                         Part::Text(s, _) => s.to_string(),
                         Part::Icon(..) => "!".to_owned(),
                         Part::Chip(s, _) => format!("<{s}>"),
+                        Part::Usage(_) => "usage".to_owned(),
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -687,11 +868,11 @@ mod tests {
             focus: Focus::default(),
             running: 3,
             waiting: 3,
-            idle: 6,
+            done: 6,
             ptys: 14,
             clock: clock_text(9, 44),
             notices: Vec::new(),
-            quota: None,
+            quota: Vec::new(),
             notify: None,
         }
     }
@@ -776,39 +957,114 @@ mod tests {
         }
     }
 
+    fn usage(tool: twenty2nd_accounts::Tool, five: Option<u8>, week: Option<u8>) -> ProviderUsage {
+        let bar = |label: &str, pct| Bar {
+            label: label.to_owned(),
+            pct,
+            resets_at: None,
+        };
+        ProviderUsage {
+            tool,
+            five_h: five.map(|p| bar("5h", Some(p))),
+            week: week.map(|p| bar("week", Some(p))),
+            all: Vec::new(),
+        }
+    }
+
     #[test]
-    fn quota_segment_comes_first_and_only_with_data() {
+    fn status_line_has_one_usage_part_per_provider() {
+        use twenty2nd_accounts::Tool;
         let mut m = mockup();
         assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
-        m.quota = Some(crate::quota::StatusQuota {
-            text: "CLAUDE 5h 42%".into(),
-            pct: 42,
-        });
+        m.quota = vec![
+            usage(Tool::Claude, Some(42), Some(84)),
+            usage(Tool::Codex, Some(10), None),
+        ];
         let segs = segments(&m);
+        let q: Vec<_> = segs.iter().filter(|s| s.priority == prio::QUOTA).collect();
+        assert_eq!(q.len(), 2);
+        assert!(q
+            .iter()
+            .all(|s| matches!(s.parts.as_slice(), [Part::Usage(_)])));
         assert_eq!(segs[0].priority, prio::QUOTA);
-        assert!(flat(&segs).starts_with("CLAUDE 5h 42% "));
-        assert_eq!(segs[0].parts, vec![Part::Text("CLAUDE 5h 42%".into(), DIM)]);
-        // A window near its limit turns yellow.
-        m.quota = Some(crate::quota::StatusQuota {
-            text: "CLAUDE week 91%".into(),
-            pct: 91,
-        });
-        assert_eq!(
-            segments(&m)[0].parts,
-            vec![Part::Text("CLAUDE week 91%".into(), YELLOW)]
-        );
-        // And red at the screen bars' danger level.
-        m.quota = Some(crate::quota::StatusQuota {
-            text: "CLAUDE 5h 97%".into(),
-            pct: 97,
-        });
-        assert_eq!(
-            segments(&m)[0].parts,
-            vec![Part::Text(
-                "CLAUDE 5h 97%".into(),
-                twenty2nd_ui::tokens::COLOR_DANGER
-            )]
-        );
+        // A provider with nothing to draw (unknown, no last good value) gets no part.
+        m.quota = vec![usage(Tool::Claude, None, None)];
+        assert!(segments(&m).iter().all(|s| s.priority != prio::QUOTA));
+    }
+
+    #[test]
+    fn usage_percent_text_has_the_bar_level_colour() {
+        use twenty2nd_accounts::Tool;
+        for pct in [59u8, 60, 85, 86] {
+            let u = usage(Tool::Claude, Some(pct), None);
+            let items = usage_items(&u, Detail::Full, SystemTime::UNIX_EPOCH);
+            let text = items.iter().find_map(|i| match i {
+                UItem::Text(s, c) if *s == format!("{pct}%") => Some(*c),
+                _ => None,
+            });
+            assert_eq!(text, Some(quota::level_color(pct)), "{pct}");
+        }
+    }
+
+    #[test]
+    fn narrow_windows_drop_reset_texts_then_the_weekly_bar() {
+        use std::time::Duration;
+        use twenty2nd_accounts::Tool;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut u = usage(Tool::Claude, Some(42), Some(84));
+        u.five_h.as_mut().unwrap().resets_at = Some(now + Duration::from_secs(3 * 3600 + 35 * 60));
+        u.week.as_mut().unwrap().resets_at = Some(now + Duration::from_secs(2 * 86400 + 7 * 3600));
+        let texts = |d| -> Vec<String> {
+            usage_items(&u, d, now)
+                .into_iter()
+                .filter_map(|i| match i {
+                    UItem::Text(s, _) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        };
+        let bars = |d| {
+            usage_items(&u, d, now)
+                .iter()
+                .filter(|i| matches!(i, UItem::Bar(_)))
+                .count()
+        };
+        assert_eq!(texts(Detail::Full), ["42%", "3h35m", "84%", "2d7h"]);
+        assert_eq!(bars(Detail::Full), 2);
+        assert_eq!(texts(Detail::NoReset), ["42%", "84%"]);
+        assert_eq!(bars(Detail::NoReset), 2);
+        assert_eq!(texts(Detail::FiveHOnly), ["42%"]);
+        assert_eq!(bars(Detail::FiveHOnly), 1);
+    }
+
+    #[test]
+    fn usage_detail_is_chosen_by_what_fits() {
+        // One usage segment (widths by detail), then the clock; room is the only variable.
+        let widths = |d| {
+            let usage = match d {
+                Detail::Full => 120.0,
+                Detail::NoReset => 90.0,
+                Detail::FiveHOnly => 50.0,
+            };
+            [usage, 30.0]
+        };
+        let choose = |available: f32| {
+            choose_usage_detail(|d| {
+                let keep = keep_by_priority(
+                    &widths(d),
+                    &[prio::QUOTA, prio::CLOCK],
+                    &[false, true],
+                    4.0,
+                    10.0,
+                    available,
+                );
+                keep[0]
+            })
+        };
+        assert_eq!(choose(200.0), Some(Detail::Full));
+        assert_eq!(choose(130.0), Some(Detail::NoReset), "reset texts go first");
+        assert_eq!(choose(90.0), Some(Detail::FiveHOnly), "then the weekly bar");
+        assert_eq!(choose(40.0), None, "then the group");
     }
 
     #[test]
@@ -948,6 +1204,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Text shapes of a render with the colour of their first section.
+    fn text_colors(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(t.fallback_color, |sec| sec.format.color),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_and_header_labels_use_dim() {
+        // Status line: the `pid` label and the tab list are labels, so `dim`, never `faint`.
+        let mut m = mockup();
+        m.focus = focused();
+        let cols = text_colors(&render(&m, 1400.0, 1.0));
+        let of = |s: &str| {
+            cols.iter()
+                .find(|(t, _)| t.contains(s))
+                .unwrap_or_else(|| panic!("no text containing {s:?}: {cols:?}"))
+                .1
+        };
+        assert_eq!(of("pid"), t().dim);
+        assert_eq!(of("1:claude*"), t().dim);
+        // Terminal pane header: its right-hand `[id]` label.
+        assert_eq!(crate::workspace_view::pane_header_label_color(), t().dim);
     }
 
     #[test]

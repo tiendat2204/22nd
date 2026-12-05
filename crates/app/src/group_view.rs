@@ -2,14 +2,14 @@
 //! a dragged tab lands in a bar (at a slot), in a body's middle (end of that group), or on a
 //! body's edge (a new group on that side). Pure functions plus the overlay painter.
 
-use eframe::egui::{self, pos2, vec2, Align2, Order, Painter, Pos2, Rect};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Order, Painter, Pos2, Rect};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::corner_marks;
-use twenty2nd_ui::tokens::{COLOR_DROP_ZONE, LAYOUT_TITLE_HEIGHT};
+use twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT;
 
 use crate::groups::{GroupId, Side};
 use crate::tabs;
-use crate::theme::{FG, SURFACE};
+use crate::theme::t;
 
 /// Height of a group's tab bar (the title row's height, so one group looks as before).
 pub const BAR_H: f32 = LAYOUT_TITLE_HEIGHT;
@@ -120,6 +120,12 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
     }
 }
 
+/// Where a dragged tab lands: the theme's `fg` at 8 %.
+pub fn drop_tint() -> Color32 {
+    let [r, g, b, _] = t().fg.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, 0x14)
+}
+
 /// Paint the drop zone (a drop-zone tint with `+` marks at its corners, or the insertion
 /// mark) and a ghost of the dragged tab at the pointer, above everything else.
 pub fn paint_drop(ctx: &egui::Context, zone: Rect, mark: bool, pointer: Pos2, label: &str) {
@@ -129,28 +135,28 @@ pub fn paint_drop(ctx: &egui::Context, zone: Rect, mark: bool, pointer: Pos2, la
         ctx.content_rect(),
     );
     if mark {
-        painter.rect_filled(zone, 0.0, FG);
+        painter.rect_filled(zone, 0.0, t().fg);
     } else {
-        painter.rect_filled(zone, 0.0, COLOR_DROP_ZONE);
-        corner_marks(&painter, zone.shrink(6.0), FG);
+        painter.rect_filled(zone, 0.0, drop_tint());
+        corner_marks(&painter, zone.shrink(6.0), t().fg);
     }
     ghost(&painter, pointer, label);
 }
 
 /// The dragged tab's label in a small surface plate right of the pointer.
 fn ghost(painter: &Painter, pointer: Pos2, label: &str) {
-    let g = painter.layout_no_wrap(label.to_owned(), fonts::body(), FG);
+    let g = painter.layout_no_wrap(label.to_owned(), fonts::body(), t().fg);
     let r = Rect::from_min_size(
         pointer + vec2(12.0, 8.0),
         g.size() + vec2(2.0 * GHOST_PAD, 10.0),
     );
-    painter.rect_filled(r, 0.0, SURFACE);
+    painter.rect_filled(r, 0.0, t().surface);
     painter.galley(
         Align2::LEFT_CENTER
             .anchor_size(pos2(r.min.x + GHOST_PAD, r.center().y), g.size())
             .min,
         g,
-        FG,
+        t().fg,
     );
 }
 
