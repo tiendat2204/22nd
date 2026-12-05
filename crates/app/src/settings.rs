@@ -35,7 +35,8 @@ pub const FONT_MAX: f32 = 24.0;
 const DIM_MIN: u8 = 30;
 const DIM_MAX: u8 = 100;
 const QUOTA_MIN: u8 = 50;
-const QUOTA_MAX: u8 = 95;
+/// The largest level the dropdown offers (`accounts_screen::WARNING_LEVELS`).
+const QUOTA_MAX: u8 = 90;
 
 pub type SharedSettings = Arc<Mutex<Settings>>;
 
@@ -583,7 +584,7 @@ mod tests {
         assert_eq!(load(r#"{"font_size":13.3}"#).font_size, 13.5);
         assert_eq!(
             load(r#"{"quota_warning_level":300}"#).quota_warning_level,
-            95
+            90
         );
         assert_eq!(load(r#"{"quota_warning_level":1}"#).quota_warning_level, 50);
         assert_eq!(load(r#"{"inactive_dimming":5}"#).inactive_dimming, Some(30));

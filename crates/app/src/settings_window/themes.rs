@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn themes_page_is_visible() {
-        assert!(super::super::Page::Themes.visible());
+        assert!(super::super::Page::ALL.contains(&super::super::Page::Themes));
         assert_eq!(super::super::Page::Themes.labels(), LABELS);
         assert_eq!(
             LABELS,

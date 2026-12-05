@@ -621,7 +621,7 @@ impl WorkspaceView {
         };
         // Screenshots and `scripts/measure-rss.sh`: Settings open from the first frame.
         if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
-            view.settings_window.open(None);
+            view.settings_window.open_at_launch();
         }
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.

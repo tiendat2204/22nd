@@ -444,6 +444,31 @@ fn quota_options_write_the_settings() {
     assert_eq!(lock_settings(&h.view.settings).quota_warning_level, 70);
 }
 
+/// Review A6: a stored level the dropdown does not offer (a hand edit: 55, 75) shows as its
+/// own entry instead of a blank field; the largest level stored matches the largest offered.
+#[test]
+fn quota_warning_dropdown_shows_a_stored_level_not_offered() {
+    use crate::accounts_screen::{warning_options, WARNING_LEVELS};
+    let labels = |v: Vec<(u8, String)>| v.into_iter().map(|(_, s)| s).collect::<Vec<_>>();
+    assert_eq!(labels(warning_options(80)), ["60%", "70%", "80%", "90%"]);
+    assert_eq!(
+        labels(warning_options(55)),
+        ["55%", "60%", "70%", "80%", "90%"]
+    );
+    assert_eq!(
+        labels(warning_options(75)),
+        ["60%", "70%", "75%", "80%", "90%"]
+    );
+    let dir = crate::test_env::tempdir();
+    std::fs::write(
+        crate::settings::Settings::path(dir.path()),
+        r#"{"quota_warning_level":300}"#,
+    )
+    .unwrap();
+    let top = crate::settings::Settings::load(dir.path()).quota_warning_level;
+    assert_eq!(Some(&top), WARNING_LEVELS.iter().max(), "clamped to the top level offered");
+}
+
 #[cfg(unix)]
 #[test]
 fn quota_refresh_goes_through_the_service() {

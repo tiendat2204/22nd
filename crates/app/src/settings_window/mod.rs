@@ -82,11 +82,6 @@ impl Page {
         Page::Notifications,
     ];
 
-    /// Drawn in the list (every page is, since phase 4 drew Themes).
-    pub fn visible(self) -> bool {
-        true
-    }
-
     pub fn title(self) -> &'static str {
         match self {
             Page::Accounts => "Accounts",
@@ -119,7 +114,7 @@ impl Page {
 
     /// Some row label matches the normalised `query`.
     fn hit(self, query: &str) -> bool {
-        self.visible() && self.labels().iter().any(|l| rows::matches(query, l))
+        self.labels().iter().any(|l| rows::matches(query, l))
     }
 
     /// The plate's fill, its rule when it needs one, and the icon.
@@ -155,9 +150,7 @@ pub struct PageCx<'a> {
     pub settings: &'a mut Settings,
     pub rows: &'a mut Rows,
     pub accounts: &'a mut AccountsPanel,
-    #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     pub notify: &'a mut NotifyGlue,
-    #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     /// The data folder (General shows it).
     pub data_root: &'a Path,
     pub platform: Platform,
@@ -344,6 +337,9 @@ impl Nav {
             .id_salt("22nd-settings-search")
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
+            // The field's full height, text on its centre line (review A4).
+            .min_size(text_rect.size())
+            .align(Align2::LEFT_CENTER)
             .font(mono(13.0))
             .text_color(t().fg)
             .hint_text(
@@ -400,24 +396,22 @@ impl Nav {
         // Pages.
         let current = self.page();
         for page in Page::ALL {
-            if page.visible() {
-                let r = Rect::from_min_size(pos2(x0, y), vec2(w, NAV_ROW_H));
-                y += NAV_ROW_H + NAV_GAP;
-                let resp = ui.interact(r, Id::unique(("22nd-settings-nav", page)), Sense::click());
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Tab, true, page == current, page.title())
-                });
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.go(page);
-                }
-                nav_row(
-                    &painter,
-                    r,
-                    page,
-                    page == current,
-                    q.is_empty() || page.hit(&q),
-                );
+            let r = Rect::from_min_size(pos2(x0, y), vec2(w, NAV_ROW_H));
+            y += NAV_ROW_H + NAV_GAP;
+            let resp = ui.interact(r, Id::unique(("22nd-settings-nav", page)), Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Tab, true, page == current, page.title())
+            });
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.go(page);
             }
+            nav_row(
+                &painter,
+                r,
+                page,
+                page == current,
+                q.is_empty() || page.hit(&q),
+            );
             if page.group_break() {
                 y += GROUP_GAP;
             }
@@ -495,6 +489,15 @@ impl Nav {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                             page.show(ui, cx);
+                            // Its hits were labels it does not draw in this state (review
+                            // A3): say so rather than leave the page blank.
+                            if !cx.rows.query.is_empty() && cx.rows.hits == 0 {
+                                ui.label(
+                                    egui::RichText::new("No results")
+                                        .font(mono(13.0))
+                                        .color(t().faint),
+                                );
+                            }
                         });
                 });
         });
@@ -620,6 +623,15 @@ impl SettingsWindow {
         }
         if let Some(page) = page {
             self.nav.go(page);
+        }
+    }
+
+    /// Opens the window at launch (`TWENTY2ND_OPEN_SETTINGS=1`): in front of the main window,
+    /// which would otherwise come up over it.
+    pub fn open_at_launch(&mut self) {
+        self.open(None);
+        if let Some(state) = &mut self.state {
+            state.focus_after_first_pass();
         }
     }
 
