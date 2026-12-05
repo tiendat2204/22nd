@@ -1,11 +1,14 @@
 //! Runtime colour themes: 22nd Dark and 22nd Light, and the current one ([`t`]) chosen from a
-//! [`Scheme`] once per frame by [`apply`].
+//! [`Scheme`] and a [`ThemePair`] once per frame by [`apply_with`]. The other built-in and the
+//! imported themes live in [`crate::themes`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
 use egui::Color32;
+
+pub use crate::themes::ThemePair;
 
 /// One complete colour theme.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,9 @@ pub struct Theme {
     pub term_bg: Color32,
     pub ansi: [Color32; 16],
     pub repo_hues: [Color32; 8],
+    /// The default inactive-pane level for terminal text (`dim_toward(term_fg, pane_inactive,
+    /// inactive_dim)`): the lowest that still reads at 4.5:1.
+    pub inactive_dim: f32,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -124,6 +130,7 @@ static DARK: Theme = Theme {
         rgb(0xfafafa),
     ],
     repo_hues: REPO_HUES,
+    inactive_dim: 0.55,
 };
 
 static LIGHT: Theme = Theme {
@@ -183,6 +190,7 @@ static LIGHT: Theme = Theme {
         rgb(0x18181b),
     ],
     repo_hues: REPO_HUES,
+    inactive_dim: 0.62,
 };
 
 /// The 22nd Dark theme.
@@ -223,9 +231,15 @@ fn set(theme: &'static Theme) {
     CURRENT.store(std::ptr::from_ref(theme).cast_mut(), Ordering::Release);
 }
 
-/// The theme `scheme` stands for in `ctx`: `Auto` follows the OS theme, or `ctx`'s fallback
-/// theme (dark unless changed) while the OS theme is unknown. Pure: changes nothing.
+/// [`resolve_with`] the default pair (22nd Dark, 22nd Light).
 pub fn resolve(ctx: &egui::Context, scheme: Scheme) -> &'static Theme {
+    resolve_with(ctx, scheme, ThemePair::default())
+}
+
+/// The theme `scheme` stands for in `ctx`, from `pair`: `Auto` follows the OS theme, or
+/// `ctx`'s fallback theme (dark unless changed) while the OS theme is unknown. Pure: changes
+/// nothing.
+pub fn resolve_with(ctx: &egui::Context, scheme: Scheme, pair: ThemePair) -> &'static Theme {
     let dark_wanted = match scheme {
         Scheme::Dark => true,
         Scheme::Light => false,
@@ -235,22 +249,29 @@ pub fn resolve(ctx: &egui::Context, scheme: Scheme) -> &'static Theme {
         }
     };
     if dark_wanted {
-        dark()
+        pair.dark
     } else {
-        light()
+        pair.light
     }
 }
 
-/// Make `resolve(ctx, scheme)` the current theme and give `ctx` its style. Call once per frame;
-/// it only touches `ctx`'s style when the theme there differs.
+/// [`apply_with`] the default pair (22nd Dark, 22nd Light).
 pub fn apply(ctx: &egui::Context, scheme: Scheme) {
-    let theme = resolve(ctx, scheme);
+    apply_with(ctx, scheme, ThemePair::default());
+}
+
+/// Make `resolve_with(ctx, scheme, pair)` the current theme and give `ctx` its style. Call once
+/// per frame; it only touches `ctx`'s style when the theme there differs. Themes are keyed by
+/// address: a re-imported theme of the same name is a new `&'static Theme`, so it restyles.
+pub fn apply_with(ctx: &egui::Context, scheme: Scheme, pair: ThemePair) {
+    let theme = resolve_with(ctx, scheme, pair);
     set(theme);
     let id = egui::Id::unique("twenty2nd_ui::theme::applied");
-    let applied = ctx.data(|d| d.get_temp::<&'static str>(id));
-    if applied != Some(theme.name) {
+    let key = std::ptr::from_ref(theme) as usize;
+    let applied = ctx.data(|d| d.get_temp::<usize>(id));
+    if applied != Some(key) {
         crate::style::apply(ctx, theme);
-        ctx.data_mut(|d| d.insert_temp(id, theme.name));
+        ctx.data_mut(|d| d.insert_temp(id, key));
         // This frame was laid out with the old style: draw the next one in the new theme.
         ctx.request_repaint();
     }
