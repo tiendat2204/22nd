@@ -283,6 +283,9 @@ impl Nav {
     }
 
     fn ui(&mut self, ui: &mut Ui, daemon: DaemonRow, cx: &mut PageCx) -> NavOut {
+        // An open dropdown list closes on Esc without consuming it: that Esc is the list's
+        // (review A2). Read before the pages draw, while the list is still open.
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
         let mut full = ui.max_rect();
         if !full.is_finite() {
             full = Rect::from_min_size(full.min, vec2(860.0, 620.0));
@@ -300,7 +303,7 @@ impl Nav {
         let changed = self.page_ui(ui, right, cx);
         // A page with an open band (accounts) took its Esc already.
         let mut close = false;
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if !popup_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.query.is_empty() {
                 close = true;
             } else {

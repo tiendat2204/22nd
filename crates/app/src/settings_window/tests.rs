@@ -455,6 +455,29 @@ fn esc_closes_search_then_window() {
     assert_eq!(win.query(), "");
 }
 
+/// Review A2: Esc that closes an open dropdown list closes only the list, not the window.
+#[test]
+fn esc_on_an_open_dropdown_keeps_settings_open() {
+    let ctx = Context::default();
+    let mut fx = Fx::new();
+    let mut win = sheet();
+    win.open(Some(Page::Terminal));
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    let (_, block, _) = texts(&out)
+        .into_iter()
+        .find(|(t, ..)| t == "Block")
+        .expect("the cursor style dropdown");
+    click(&ctx, &mut win, &mut fx, block.center());
+    frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(egui::Popup::is_any_open(&ctx), "the list is open");
+    frame(&ctx, &mut win, &mut fx, vec![esc()]);
+    frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx), "Esc closed the list");
+    assert!(win.is_open(), "and left the window open");
+    frame(&ctx, &mut win, &mut fx, vec![esc()]);
+    assert!(!win.is_open(), "the next Esc closes the window");
+}
+
 #[test]
 fn daemon_row_text() {
     let row = |state, terminals| DaemonRow { state, terminals };

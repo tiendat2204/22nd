@@ -4,7 +4,9 @@
 //!
 //! Loading is per key: a wrong-typed or out-of-range value costs only that field (it falls
 //! back to its default or clamps), unknown keys are kept in `extra` and written back, and a
-//! file that is not a JSON object is moved aside to `settings.json.bad`.
+//! file that is not a JSON object (or not UTF-8) is moved aside to `settings.json.bad`. A file
+//! that exists but cannot be read (permissions, a Windows sharing lock) gives the defaults
+//! with `unreadable` set, and the view then never saves over it this run.
 //!
 //! Adding a field: the struct, `Default`, one line in `Settings::from_map`, and `Prefs` plus
 //! `Settings::prefs` when the view reads it per frame.
@@ -185,6 +187,10 @@ pub struct Settings {
     /// Classic or Glass; Glass draws only where `glass::supported()` (else Classic is used and
     /// the stored value kept).
     pub interface_style: InterfaceStyle,
+    /// The file existed but could not be read: these are the defaults, and saving them would
+    /// overwrite the owner's file, so the view does not save this run. Never written.
+    #[serde(skip)]
+    pub unreadable: bool,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -219,6 +225,7 @@ impl Default for Settings {
             last_update_check: None,
             app_icon: AppIcon::Auto,
             interface_style: InterfaceStyle::Classic,
+            unreadable: false,
             extra: Map::new(),
         }
     }
@@ -263,10 +270,18 @@ impl Settings {
     /// The settings in `root/settings.json`; see the module docs for what a damaged file does.
     pub fn load(root: &Path) -> Settings {
         let path = Self::path(root);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Settings::default();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) => {
+                eprintln!("22nd: reading settings.json failed ({e}); not saving over it");
+                return Settings {
+                    unreadable: true,
+                    ..Settings::default()
+                };
+            }
         };
-        match serde_json::from_str::<Value>(&text) {
+        match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => {
                 let version = map.get("version").and_then(Value::as_u64).unwrap_or(1);
                 if version > u64::from(SETTINGS_VERSION) {
@@ -328,6 +343,7 @@ impl Settings {
             last_update_check: take_as(&mut m, "last_update_check"),
             app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
             interface_style: take_as(&mut m, "interface_style").unwrap_or(d.interface_style),
+            unreadable: false,
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -589,6 +605,42 @@ mod tests {
             assert_eq!(std::fs::read_to_string(bad).unwrap(), text);
             assert!(!Settings::path(dir.path()).exists());
         }
+    }
+
+    /// Review A1: bytes that are not UTF-8 are damaged like bad JSON: moved aside.
+    #[test]
+    fn non_utf8_file_is_moved_to_bad() {
+        let dir = tempdir();
+        let bytes = [b'{', 0xff, 0xfe, b'}'];
+        std::fs::write(Settings::path(dir.path()), bytes).unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s, Settings::default());
+        let bad = dir.path().join("settings.json.bad");
+        assert_eq!(std::fs::read(bad).unwrap(), bytes);
+        assert!(!Settings::path(dir.path()).exists());
+    }
+
+    /// Review A1: a file that exists but cannot be read (here a folder in its place; a
+    /// permission error or a Windows sharing lock alike) gives the defaults marked
+    /// `unreadable`, and is neither moved nor touched.
+    #[test]
+    fn unreadable_file_gives_defaults_marked_unreadable() {
+        let dir = tempdir();
+        std::fs::create_dir(Settings::path(dir.path())).unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.unreadable);
+        assert_eq!(
+            Settings {
+                unreadable: false,
+                ..s
+            },
+            Settings::default()
+        );
+        assert!(Settings::path(dir.path()).is_dir());
+        assert!(!dir.path().join("settings.json.bad").exists());
+        // A missing file is not unreadable.
+        let empty = tempdir();
+        assert!(!Settings::load(empty.path()).unreadable);
     }
 
     #[test]

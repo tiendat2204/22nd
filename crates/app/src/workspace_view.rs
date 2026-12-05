@@ -73,6 +73,8 @@ const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How long the settings rest before `settings.json` is written.
 pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
+const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
 
 fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
@@ -881,8 +883,16 @@ impl WorkspaceView {
             return;
         };
         let settings = lock_settings(&self.settings).clone();
+        if settings.unreadable {
+            // The owner's file could not be read at launch: these are defaults, and writing
+            // them would replace it (review A1).
+            return;
+        }
         if let Err(e) = settings.save(root) {
-            eprintln!("22nd: saving settings failed: {e}");
+            eprintln!("22nd: saving settings failed: {e}; trying again shortly");
+            // Due again `SETTINGS_SAVE_RETRY` from now (review A8).
+            self.settings_changed_at =
+                Some(Instant::now() + SETTINGS_SAVE_RETRY - SETTINGS_SAVE_DEBOUNCE);
         }
     }
 
@@ -6525,6 +6535,52 @@ mod tests {
         std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
         h.frame(vec![]);
         assert!(Settings::load(&root).cursor_blink);
+        assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// Review A1: settings that came from an unreadable file are never saved over it this
+    /// run, neither after the debounce nor on drop.
+    #[test]
+    fn unreadable_settings_file_is_never_overwritten() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        std::fs::write(Settings::path(&root), "the owner's file").unwrap();
+        lock_settings(&h.view.settings).unreadable = true;
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_none(), "no retry either");
+        h.view.settings_changed();
+        let Harness { view, _dir, .. } = h;
+        drop(view);
+        assert_eq!(
+            std::fs::read_to_string(Settings::path(&root)).unwrap(),
+            "the owner's file"
+        );
+    }
+
+    /// Review A8: a failed save is retried later, not dropped.
+    #[test]
+    fn failed_settings_save_is_retried() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        let missing = root.join("not-yet");
+        h.view.settings_root = Some(missing.clone());
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(
+            h.view.settings_changed_at.is_some(),
+            "the save is still pending"
+        );
+        std::fs::create_dir(&missing).unwrap();
+        h.view.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+        h.frame(vec![]);
+        assert!(Settings::load(&missing).cursor_blink);
         assert!(h.view.settings_changed_at.is_none());
     }
 
