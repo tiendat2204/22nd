@@ -1,0 +1,580 @@
+//! Imported themes on disk: `<data root>/themes/<slug>.theme`, in Ghostty form, registered
+//! with the ui crate's theme registry at startup and on import; and the dark/light choice.
+//!
+//! Theme files come from the internet: the size is checked before reading, parse errors are
+//! skipped (only the file name is ever logged, never its content), writes are atomic and stay
+//! inside `themes/`, and stored names are slugs (`[a-z0-9-]`), so no path can escape.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use eframe::egui::Color32;
+use twenty2nd_ui::theme::{dark, light};
+use twenty2nd_ui::theme_import::{
+    parse, stored_name, to_ghostty, ImportError, ImportedColors, MAX_BYTES,
+};
+use twenty2nd_ui::themes::{derive, find, is_dark_bg, register_imported, ThemeSeed};
+
+use crate::settings::Settings;
+
+/// Longest theme name kept, in characters.
+const NAME_MAX: usize = 40;
+/// Longest slug (file stem and id suffix), in bytes (all ASCII).
+const SLUG_MAX: usize = 48;
+/// The stored files' extension.
+const EXT: &str = "theme";
+
+/// A seed from an imported file's colours. A missing foreground is white on a dark background
+/// and black on a light one; missing palette slots come from 22nd Dark's or Light's ANSI
+/// colours; the accent (ANSI blue) and the list (by background) are left to [`derive`].
+pub fn seed_from(name: &'static str, c: &ImportedColors) -> ThemeSeed {
+    let bg = c.background.unwrap_or(dark().term_bg);
+    let is_dark = is_dark_bg(bg);
+    let base = if is_dark { dark() } else { light() };
+    let fallback_fg = if is_dark {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    ThemeSeed {
+        name,
+        dark: None,
+        bg,
+        fg: c.foreground.unwrap_or(fallback_fg),
+        accent: None,
+        selection: c.selection,
+        ansi: std::array::from_fn(|i| c.palette[i].unwrap_or(base.ansi[i])),
+    }
+}
+
+/// The file-name form of a theme name: lowercase ASCII letters and digits, each run of anything
+/// else one `-`, no `-` at either end, at most 48 characters; `theme` when nothing is left.
+/// It can never name a path outside the folder.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if gap && !out.is_empty() {
+                out.push('-');
+            }
+            gap = false;
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            gap = true;
+        }
+    }
+    out.truncate(SLUG_MAX);
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        "theme".to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// A display name from untrusted text: control characters dropped, trimmed, at most 40
+/// characters; `Imported` when nothing is left.
+fn clean_name(raw: &str) -> String {
+    let name: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name.trim().chars().take(NAME_MAX).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        "Imported".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The registry id of an imported theme with this slug.
+fn id_for(slug: &str) -> String {
+    format!("imported-{slug}")
+}
+
+/// Derive and register `colors` under `id`. The name is leaked, once per registration (startup
+/// and owner imports only), because the registry holds `&'static` themes.
+fn register(id: &str, name: &str, colors: &ImportedColors) -> &'static twenty2nd_ui::theme::Theme {
+    let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    register_imported(id, derive(&seed_from(name, colors)))
+}
+
+/// Up to `MAX_BYTES + 1` bytes of the regular file at `path` (one more than allowed, so
+/// [`parse`] still sees a file that grew after its size was checked).
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// The imported-theme folder, `<data root>/themes`: one `<slug>.theme` per theme, in Ghostty
+/// form with a `# name = …` first line.
+pub struct ThemeStore {
+    dir: PathBuf,
+}
+
+/// What [`ThemeStore::import`] added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "the Themes page (phase 4, task 4) reads it")]
+pub struct Imported {
+    /// `imported-<slug>`, what `settings.json` stores.
+    pub id: String,
+    pub name: String,
+    /// Which list it joined.
+    pub dark: bool,
+}
+
+impl ThemeStore {
+    pub fn new(data_root: &Path) -> Self {
+        Self {
+            dir: data_root.join("themes"),
+        }
+    }
+
+    /// Register every readable `*.theme` in the folder; how many were. A file that is not a
+    /// regular file, is too large or is not a theme is skipped, and only its name is logged.
+    pub fn load_all(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut count = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(EXT) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let file = entry.file_name().to_string_lossy().into_owned();
+            // `symlink_metadata`: a link, a pipe or a device is never opened.
+            let fits = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES as u64);
+            let loaded = fits
+                .then(|| read_capped(&path).ok())
+                .flatten()
+                .and_then(|bytes| {
+                    let colors = parse(&bytes).ok()?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    Some((stored_name(&text), colors))
+                });
+            match loaded {
+                Some((name, colors)) => {
+                    let name = clean_name(name.as_deref().unwrap_or(stem));
+                    register(&id_for(&slug(stem)), &name, &colors);
+                    count += 1;
+                }
+                None => eprintln!("22nd: skipping theme file {file}: not a readable theme"),
+            }
+        }
+        count
+    }
+
+    /// Import the Ghostty or iTerm theme at `src`: its name is the file name without the
+    /// extension, it is stored as `<slug>.theme` (replacing an earlier one with the same slug)
+    /// and registered as `imported-<slug>`. Odd but valid files are corrected, not refused.
+    ///
+    /// A file that cannot be read counts as [`ImportError::NotATheme`]. When the copy cannot be
+    /// written the theme is still registered for this run (and the failure logged): the owner
+    /// sees it now, and a stored choice of it falls back next launch.
+    #[allow(dead_code, reason = "the Themes page (phase 4, task 4) calls it")]
+    pub fn import(&self, src: &Path) -> Result<Imported, ImportError> {
+        let meta = std::fs::metadata(src).map_err(|_| ImportError::NotATheme)?;
+        if !meta.is_file() {
+            return Err(ImportError::NotATheme);
+        }
+        if meta.len() > MAX_BYTES as u64 {
+            return Err(ImportError::TooLarge);
+        }
+        let bytes = read_capped(src).map_err(|_| ImportError::NotATheme)?;
+        let colors = parse(&bytes)?;
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = clean_name(&stem);
+        let slug = slug(&name);
+        let id = id_for(&slug);
+        if let Err(e) = self.write(&slug, &to_ghostty(&name, &colors)) {
+            eprintln!("22nd: storing imported theme {slug}.{EXT} failed: {e}");
+        }
+        let theme = register(&id, &name, &colors);
+        Ok(Imported {
+            id,
+            name,
+            dark: theme.dark,
+        })
+    }
+
+    /// Write `<dir>/<slug>.theme` through a temp file in the same folder (never a `.theme`
+    /// name, so [`Self::load_all`] cannot pick up a half-written one).
+    #[allow(
+        dead_code,
+        reason = "the Themes page (phase 4, task 4) imports through it"
+    )]
+    fn write(&self, slug: &str, text: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!(".{slug}.tmp-{}-{n}", std::process::id()));
+        let written = (|| {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, self.dir.join(format!("{slug}.{EXT}")))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+}
+
+/// Make `id` the chosen theme of the list it belongs to (dark or light). An unknown id changes
+/// nothing.
+#[allow(dead_code, reason = "the Themes page (phase 4, task 4) calls it")]
+pub fn choose(settings: &mut Settings, id: &str) {
+    let Some(theme) = find(id) else {
+        return;
+    };
+    if theme.dark {
+        settings.dark_theme = id.to_owned();
+    } else {
+        settings.light_theme = id.to_owned();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::tempdir;
+    use eframe::egui::Color32;
+    use twenty2nd_ui::theme::{contrast, dark, light};
+    use twenty2nd_ui::theme_import::MAX_BYTES;
+    use twenty2nd_ui::themes::{find, pair};
+
+    fn hex(v: u32) -> Color32 {
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
+    /// Write `text` to `<dir>/<name>` (the import source) and return its path.
+    fn source(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const DRACULA: &str = "# Dracula+\nbackground = 282a36\nforeground = #F8F8F2\n\
+        cursor-color = #f8f8f2\nselection-background = 44475a\npalette = 0=#21222c\n\
+        palette=4=#bd93f9\npalette = 15=#ffffff\nfont-size = 13\n";
+
+    fn plist_color(name: &str, c: Color32) -> String {
+        let f = |v: u8| f64::from(v) / 255.0;
+        format!(
+            "<key>{name}</key><dict><key>Blue Component</key><real>{}</real>\
+             <key>Green Component</key><real>{}</real><key>Red Component</key><real>{}</real></dict>",
+            f(c.b()),
+            f(c.g()),
+            f(c.r())
+        )
+    }
+
+    #[test]
+    fn import_ghostty_file_lands_in_dark_list_and_on_disk() {
+        let (root, src) = (tempdir(), tempdir());
+        let store = ThemeStore::new(root.path());
+        let got = store
+            .import(&source(src.path(), "Dracula+", DRACULA))
+            .unwrap();
+        assert_eq!(got.id, "imported-dracula");
+        assert_eq!(got.name, "Dracula+");
+        assert!(got.dark);
+        let stored = root.path().join("themes").join("dracula.theme");
+        assert!(stored.is_file());
+        assert_eq!(
+            twenty2nd_ui::theme_import::stored_name(&std::fs::read_to_string(stored).unwrap()),
+            Some("Dracula+".to_owned())
+        );
+        let theme = find("imported-dracula").expect("registered");
+        assert_eq!(theme.name, "Dracula+");
+        assert_eq!(theme.bg, hex(0x282a36));
+    }
+
+    #[test]
+    fn import_itermcolors_light_theme_goes_to_light_list() {
+        let (root, src) = (tempdir(), tempdir());
+        let body = plist_color("Background Color", hex(0xfdf6e3))
+            + &plist_color("Foreground Color", hex(0x657b83));
+        let text =
+            format!("<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>{body}</dict></plist>");
+        let got = ThemeStore::new(root.path())
+            .import(&source(
+                src.path(),
+                "Store Solarized Light.itermcolors",
+                &text,
+            ))
+            .unwrap();
+        assert_eq!(got.id, "imported-store-solarized-light");
+        assert!(!got.dark);
+        let theme = find(&got.id).unwrap();
+        assert!(!theme.dark);
+        assert_eq!(theme.bg, hex(0xfdf6e3));
+        assert!(root
+            .path()
+            .join("themes/store-solarized-light.theme")
+            .is_file());
+    }
+
+    /// Review Focus 1: UI text is corrected, terminal colours are kept.
+    #[test]
+    fn low_contrast_import_is_corrected_not_rejected() {
+        let (root, src) = (tempdir(), tempdir());
+        let got = ThemeStore::new(root.path())
+            .import(&source(
+                src.path(),
+                "Store Low Contrast",
+                "background = #1e1e1e\nforeground = #555555\n",
+            ))
+            .unwrap();
+        let t = find(&got.id).unwrap();
+        for bg in [t.bg, t.pane, t.card] {
+            assert!(contrast(t.fg, bg) >= 7.0, "fg on {bg:?}");
+        }
+        for bg in [t.bg, t.pane, t.card, t.surface, t.selection] {
+            assert!(contrast(t.faint, bg) >= 4.5, "faint on {bg:?}");
+        }
+        assert_eq!(t.term_fg, hex(0x555555));
+        assert_eq!(t.term_bg, hex(0x1e1e1e));
+    }
+
+    #[test]
+    fn missing_palette_slots_come_from_the_base_theme() {
+        let mut c = ImportedColors {
+            background: Some(hex(0x101010)),
+            ..Default::default()
+        };
+        c.palette[1] = Some(hex(0xff0000));
+        let seed = seed_from("Partial", &c);
+        assert_eq!(seed.name, "Partial");
+        assert_eq!(seed.fg, Color32::WHITE, "missing fg on dark bg");
+        assert_eq!(seed.dark, None);
+        assert_eq!(seed.accent, None);
+        assert_eq!(seed.ansi[1], hex(0xff0000));
+        for i in (0..16).filter(|&i| i != 1) {
+            assert_eq!(seed.ansi[i], dark().ansi[i], "slot {i}");
+        }
+        let light_seed = seed_from(
+            "Partial Light",
+            &ImportedColors {
+                background: Some(hex(0xffffff)),
+                selection: Some(hex(0xcccccc)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(light_seed.fg, Color32::BLACK, "missing fg on light bg");
+        assert_eq!(light_seed.ansi, light().ansi);
+        assert_eq!(light_seed.selection, Some(hex(0xcccccc)));
+    }
+
+    /// Review Focus 4: the newer import replaces the older, on disk and in the registry.
+    #[test]
+    fn reimport_same_name_replaces() {
+        let (root, src) = (tempdir(), tempdir());
+        let store = ThemeStore::new(root.path());
+        let first = store
+            .import(&source(src.path(), "Store Twice", "background = #101010\n"))
+            .unwrap();
+        let before = pair(&first.id, "22nd-light", true).dark;
+        assert_eq!(before.bg, hex(0x101010));
+        // Another file whose name slugs the same.
+        let second = store
+            .import(&source(
+                src.path(),
+                "store  twice!",
+                "background = #202020\n",
+            ))
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(find(&first.id).unwrap().bg, hex(0x202020));
+        assert_eq!(
+            files(&root.path().join("themes")),
+            vec!["store-twice.theme"]
+        );
+        let after = pair(&first.id, "22nd-light", true).dark;
+        assert_eq!(after.bg, hex(0x202020));
+        assert!(!std::ptr::eq(before, after), "a new theme, so it restyles");
+    }
+
+    /// Review Focus 2: an id that no longer exists falls back, and is kept on save.
+    #[test]
+    fn unknown_theme_id_falls_back() {
+        let root = tempdir();
+        let s = Settings {
+            dark_theme: "imported-gone".into(),
+            light_theme: "moss".into(), // a dark theme in the light slot
+            ..Default::default()
+        };
+        let p = s.prefs(None).themes;
+        assert!(std::ptr::eq(p.dark, dark()));
+        assert!(std::ptr::eq(p.light, light()));
+        s.save(root.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(root.path())).unwrap();
+        assert!(text.contains("\"imported-gone\""), "{text}");
+        let again = Settings::load(root.path());
+        assert_eq!(again.dark_theme, "imported-gone");
+        assert_eq!(again.light_theme, "moss");
+    }
+
+    #[test]
+    fn load_all_registers_stored_themes_and_skips_bad_files() {
+        let root = tempdir();
+        let dir = root.path().join("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("store-loaded.theme"),
+            "# name = Store Loaded\nbackground = #0a0b0c\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("store-garbage.theme"), [0xffu8, 0x00, 0x13, 0x37]).unwrap();
+        let big = std::fs::File::create(dir.join("store-big.theme")).unwrap();
+        big.set_len(2 * 1024 * 1024).unwrap();
+        drop(big);
+        std::fs::write(dir.join("notes.txt"), "background = #000000\n").unwrap();
+        assert_eq!(ThemeStore::new(root.path()).load_all(), 1);
+        let t = find("imported-store-loaded").unwrap();
+        assert_eq!(t.name, "Store Loaded");
+        assert_eq!(t.bg, hex(0x0a0b0c));
+        assert!(find("imported-store-garbage").is_none());
+        assert!(find("imported-store-big").is_none());
+        // No folder yet: nothing to load, nothing created.
+        let empty = tempdir();
+        assert_eq!(ThemeStore::new(empty.path()).load_all(), 0);
+        assert!(!empty.path().join("themes").exists());
+    }
+
+    #[test]
+    fn oversized_file_rejected_before_read() {
+        let (root, src) = (tempdir(), tempdir());
+        let path = src.path().join("Store Huge");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_BYTES as u64 + 1).unwrap();
+        drop(f);
+        // Unreadable: only the size check (metadata) can tell it is too large.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let store = ThemeStore::new(root.path());
+        assert_eq!(store.import(&path), Err(ImportError::TooLarge));
+        assert!(!root.path().join("themes").exists());
+        assert!(find("imported-store-huge").is_none());
+    }
+
+    #[test]
+    fn choose_sets_the_matching_list() {
+        let mut s = Settings::default();
+        choose(&mut s, "moss");
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "22nd-light")
+        );
+        choose(&mut s, "paper");
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        let before = s.clone();
+        choose(&mut s, "no-such-theme");
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn slug_rules() {
+        assert_eq!(slug("Dracula+"), "dracula");
+        assert_eq!(slug("Solarized Dark (patched)"), "solarized-dark-patched");
+        assert_eq!(slug("+++"), "theme");
+        assert_eq!(slug(""), "theme");
+        assert_eq!(slug("../../etc/passwd"), "etc-passwd");
+        assert_eq!(slug("Café Ñoño"), "caf-o-o");
+        let long = slug(&"ab ".repeat(40));
+        assert!(long.len() <= 48, "{long}");
+        assert!(!long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn theme_fields_round_trip_in_settings_json() {
+        let root = tempdir();
+        let d = Settings::default();
+        assert_eq!(
+            (
+                d.dark_theme.as_str(),
+                d.light_theme.as_str(),
+                d.tint_with_theme
+            ),
+            ("22nd-dark", "22nd-light", true)
+        );
+        let s = Settings {
+            dark_theme: "moss".into(),
+            light_theme: "mint".into(),
+            tint_with_theme: false,
+            ..Default::default()
+        };
+        s.save(root.path()).unwrap();
+        assert_eq!(Settings::load(root.path()), s);
+        std::fs::write(
+            Settings::path(root.path()),
+            r#"{"tint_with_theme":"yes","dark_theme":"amber","light_theme":7,"pane_style":"compact"}"#,
+        )
+        .unwrap();
+        let s = Settings::load(root.path());
+        assert!(s.tint_with_theme);
+        assert_eq!(s.dark_theme, "amber");
+        assert_eq!(s.light_theme, "22nd-light");
+        assert_eq!(s.pane_style, crate::settings::PaneStyle::Compact);
+    }
+
+    #[test]
+    fn prefs_carry_the_chosen_pair() {
+        let mut s = Settings {
+            dark_theme: "moss".into(),
+            light_theme: "mint".into(),
+            ..Default::default()
+        };
+        let p = s.prefs(None);
+        assert_eq!(p.themes.dark.name, "Moss");
+        assert_eq!(p.themes.light.name, "Mint");
+        assert_eq!(p.themes.dark.bg, find("moss").unwrap().bg);
+        // Tint off: Moss's terminal colours on 22nd Dark's chrome.
+        s.tint_with_theme = false;
+        let p = s.prefs(None);
+        assert_eq!(p.themes.dark.term_bg, find("moss").unwrap().term_bg);
+        assert_eq!(p.themes.dark.bg, dark().bg);
+    }
+
+    #[test]
+    fn default_dimming_follows_the_theme() {
+        let moss = find("moss").unwrap();
+        let mut s = Settings::default();
+        assert_eq!(s.prefs(None).dim_level(moss), moss.inactive_dim);
+        assert_eq!(s.prefs(None).dim_level(dark()), 0.55);
+        assert_eq!(s.prefs(None).dim_level(light()), 0.62);
+        s.inactive_dimming = Some(40);
+        assert_eq!(s.prefs(None).dim_level(moss), 0.4);
+    }
+}

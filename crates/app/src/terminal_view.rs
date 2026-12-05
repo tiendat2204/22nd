@@ -57,18 +57,21 @@ impl TermLook {
     }
 }
 
-/// `lift_contrast` results per (foreground, background) pair, for the theme in `theme`.
+/// `lift_contrast` results per (foreground, background) pair, for the theme at address
+/// `theme`: keyed by address, not name, since an untinted copy or a re-imported theme shares
+/// its name with another.
 #[derive(Default)]
 struct ContrastCache {
-    theme: &'static str,
+    theme: usize,
     lifted: HashMap<(Color32, Color32), Color32>,
 }
 
 impl ContrastCache {
     fn lift(&mut self, theme: &Theme, fg: Color32, bg: Color32) -> Color32 {
-        if self.theme != theme.name || self.lifted.len() >= CONTRAST_CACHE_MAX {
+        let key = std::ptr::from_ref(theme) as usize;
+        if self.theme != key || self.lifted.len() >= CONTRAST_CACHE_MAX {
             self.lifted.clear();
-            self.theme = theme.name;
+            self.theme = key;
         }
         *self
             .lifted
@@ -1899,7 +1902,22 @@ mod tests {
         // A theme change starts the cache over.
         screen_colors_with(light(), &one, None, Some((&mut cache, TERM_BG)));
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.theme, light().name);
+        assert_eq!(cache.theme, std::ptr::from_ref(light()) as usize);
+    }
+
+    /// Two themes with one name (an untinted copy, or a re-imported theme) are different
+    /// themes: the cache starts over rather than reuse the other's colours.
+    #[test]
+    fn contrast_cache_keys_by_theme_not_name() {
+        use twenty2nd_ui::themes::{find, untinted};
+        let moss = find("moss").unwrap();
+        let plain = untinted(moss);
+        assert_eq!(moss.name, plain.name);
+        let mut cache = ContrastCache::default();
+        cache.lift(moss, Color32::from_gray(0x55), Color32::from_gray(0x20));
+        assert_eq!(cache.len(), 1);
+        cache.lift(plain, Color32::from_gray(0x66), Color32::from_gray(0x20));
+        assert_eq!(cache.len(), 1, "a different theme starts over");
     }
 
     #[test]

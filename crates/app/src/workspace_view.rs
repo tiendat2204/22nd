@@ -846,7 +846,7 @@ impl WorkspaceView {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
         self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
-        theme::apply(&ctx, self.prefs.scheme);
+        theme::apply_with(&ctx, self.prefs.scheme, self.prefs.themes);
         fonts::set_ui_text_size(self.prefs.ui_text_size);
         self.check_epoch(&ctx);
         self.poll_spawns();
