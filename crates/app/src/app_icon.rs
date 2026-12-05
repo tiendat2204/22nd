@@ -41,6 +41,13 @@ impl Variant {
 }
 
 /// The icon to show for `icon` when the resolved theme is dark (`dark`) or light.
+/// The icon the window opens with, before the first frame resolves the theme: an explicit
+/// Light or Dark scheme decides Auto's variant; Auto (the system's look, unknown yet) assumes
+/// dark and the first frame corrects it.
+pub fn startup_variant(icon: AppIcon, scheme: twenty2nd_ui::theme::Scheme) -> Variant {
+    effective(icon, scheme != twenty2nd_ui::theme::Scheme::Light)
+}
+
 pub fn effective(icon: AppIcon, dark: bool) -> Variant {
     match icon {
         AppIcon::Auto if dark => Variant::Night,
@@ -118,15 +125,6 @@ pub struct IconSync {
 }
 
 impl IconSync {
-    /// The icon the window already got at start (`with_icon`).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the window icon is set at start")
-    )]
-    pub fn started_with(v: Variant) -> Self {
-        IconSync { applied: Some(v) }
-    }
-
     pub fn sync(&mut self, ctx: &egui::Context, want: Variant, sink: &mut dyn IconSink) {
         release_stale(ctx);
         if self.applied != Some(want) {
@@ -274,13 +272,23 @@ mod tests {
         assert_eq!(sink.0.len(), 2);
     }
 
+    /// Review C3: the window's first icon follows an explicit scheme; only Auto (the system's
+    /// look, unknown before the first frame) assumes dark.
     #[test]
-    fn started_sync_skips_the_variant_already_applied() {
-        let ctx = egui::Context::default();
-        let mut sink = Fake::default();
-        let mut sync = IconSync::started_with(Variant::Night);
-        sync.sync(&ctx, Variant::Night, &mut sink);
-        assert!(sink.0.is_empty());
+    fn startup_variant_follows_an_explicit_scheme() {
+        use twenty2nd_ui::theme::Scheme;
+        assert_eq!(
+            startup_variant(AppIcon::Auto, Scheme::Light),
+            Variant::Paper
+        );
+        assert_eq!(startup_variant(AppIcon::Auto, Scheme::Dark), Variant::Night);
+        assert_eq!(startup_variant(AppIcon::Auto, Scheme::Auto), Variant::Night);
+        for scheme in [Scheme::Auto, Scheme::Light, Scheme::Dark] {
+            assert_eq!(
+                startup_variant(AppIcon::Terminal, scheme),
+                Variant::Terminal
+            );
+        }
     }
 
     #[test]
