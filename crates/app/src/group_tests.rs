@@ -1296,7 +1296,7 @@ fn narrow_pane_drops_buttons_in_order() {
     use HeaderButton as B;
     let all = vec![B::SplitRight, B::SplitDown, B::Zoom, B::Close];
     // A 60 px title, no status text, a mark.
-    let fit = |w: f32| header_fit(w, 60.0, 0.0, true);
+    let fit = |w: f32| header_fit(w, 60.0, 0.0, true, true);
     assert_eq!(fit(600.0).buttons, all);
     let mut seen = Vec::new();
     let mut w = 600.0;
@@ -1321,11 +1321,11 @@ fn narrow_pane_drops_buttons_in_order() {
     assert_eq!(fit(120.0).buttons, vec![B::Close]);
     assert_eq!(fit(119.0).buttons, vec![]);
     // A long title never pushes the buttons out of a wide pane (it is cut instead).
-    assert_eq!(header_fit(600.0, 5000.0, 80.0, true).buttons, all);
+    assert_eq!(header_fit(600.0, 5000.0, 80.0, true, true).buttons, all);
     // With status text, the buttons go first, then the status text, before the title is cut.
-    let f = header_fit(260.0, 200.0, 80.0, true);
+    let f = header_fit(260.0, 200.0, 80.0, true, true);
     assert!(f.buttons.len() < 4);
-    let narrow = header_fit(130.0, 200.0, 80.0, true);
+    let narrow = header_fit(130.0, 200.0, 80.0, true, true);
     assert_eq!(narrow.buttons, vec![B::Close]);
     assert!(!narrow.status);
 
@@ -1432,4 +1432,125 @@ fn inactive_pane_text_meets_contrast_in_both_themes() {
     }
     assert_eq!(inactive_text(dark()), 0.55);
     assert_eq!(inactive_text(light()), 0.62);
+}
+
+#[test]
+fn an_exited_pane_can_be_zoomed_to_read_it() {
+    let (mut h, [_, (right, right_s)]) = split_pair();
+    if let Some(i) = lock(&h.backend.infos).get_mut(&right_s) {
+        i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
+    }
+    h.until(|v| v.infos.get(&right_s).is_some_and(|i| i.exit.is_some()));
+    assert_eq!(h.tab().focused, right);
+    h.command(Command::ZoomPane);
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.tab().zoomed, Some(right), "an exited pane stays zoomed");
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, None);
+}
+
+#[test]
+fn one_pane_tab_has_no_maximize() {
+    use HeaderButton as B;
+    let mut h = Harness::new();
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    let rects = pane_rects(&h);
+    assert_eq!(rects.len(), 1);
+    let rect = rects[0].1;
+    assert!(button_in(&out, rect, Icon::Maximize2).is_none());
+    for icon in [Icon::Columns2, Icon::Rows2, Icon::X] {
+        assert!(button_in(&out, rect, icon).is_some(), "{icon:?}");
+    }
+    assert_eq!(
+        header_fit(600.0, 60.0, 0.0, true, false).buttons,
+        vec![B::SplitRight, B::SplitDown, B::Close]
+    );
+    // Narrow: the splits go, close stays.
+    assert_eq!(
+        header_fit(150.0, 60.0, 0.0, true, false).buttons,
+        vec![B::Close]
+    );
+}
+
+#[test]
+fn header_button_tooltips_carry_their_shortcut() {
+    use HeaderButton as B;
+    let tip = |b: B, zoomed| b.spec(zoomed, Platform::Mac).1;
+    assert_eq!(tip(B::SplitRight, false), "Split right ⌘D");
+    assert_eq!(tip(B::SplitDown, false), "Split down ⌘⇧D");
+    assert_eq!(tip(B::Zoom, false), "Maximize ⌘⇧↩");
+    assert_eq!(tip(B::Zoom, true), "Restore ⌘⇧↩");
+    assert_eq!(tip(B::Close, false), "Close pane ⌘W");
+    let win = B::SplitRight.spec(false, Platform::Windows).1;
+    assert_eq!(
+        win,
+        format!(
+            "Split right {}",
+            crate::shortcuts::hint(Platform::Windows, Command::SplitRight)
+        )
+    );
+}
+
+#[test]
+fn header_fit_holds_while_the_age_ticks() {
+    use crate::pane_status::PaneStatus as P;
+    // Monospace: the width follows the character count.
+    let w = |s: &str| s.chars().count() as f32 * 6.6;
+    for width in (100..700).step_by(3) {
+        let fits: Vec<_> = [0.0, 9.0, 59.0, 61.0, 600.0, 3599.0]
+            .iter()
+            .map(|a| {
+                let (text, _) = pane_header_right(P::Running, Some(*a)).unwrap();
+                header_fit(width as f32, 200.0, w(reserved_status(&text)), true, true)
+            })
+            .collect();
+        assert!(fits.windows(2).all(|p| p[0] == p[1]), "{width}: {fits:?}");
+    }
+    assert_eq!(reserved_status("running · 4s"), "running · 59m");
+    assert_eq!(reserved_status("running"), "running · 59m");
+    assert_eq!(reserved_status("running · 1h 2m"), "running · 1h 2m");
+    assert_eq!(reserved_status("needs you"), "needs you");
+}
+
+#[test]
+fn idle_pane_header_shows_no_mark() {
+    let (mut h, [_, (_, right)]) = split_pair();
+    for (state, attention) in [(AgentState::Running, false), (AgentState::Waiting, false)] {
+        set_program(
+            &mut h,
+            right,
+            "Fix quota bars",
+            Some(AgentKind::Claude),
+            state,
+            attention,
+        );
+        h.frame(vec![]);
+    }
+    let out = h.frame(vec![]);
+    let head = header_of(pane_rects(&h)[1].1);
+    // The right pane is focused, so its run ending is Idle, not Done.
+    assert_eq!(
+        h.view.pane_statuses.get(&right),
+        Some(&crate::pane_status::PaneStatus::Idle)
+    );
+    let marks = out.shapes.iter().any(|c| {
+        fn any(s: &egui::Shape, head: Rect) -> bool {
+            match s {
+                egui::Shape::Vec(v) => v.iter().any(|s| any(s, head)),
+                egui::Shape::Circle(k) => head.contains(k.center),
+                egui::Shape::Path(p) => p.points.iter().any(|q| head.contains(*q)),
+                _ => false,
+            }
+        }
+        any(&c.shape, head)
+    });
+    assert!(!marks, "an idle pane header shows no mark");
+    let status: Vec<_> = texts_in(&out, head)
+        .into_iter()
+        .filter(|(s, _, _)| s.starts_with("idle") || s.starts_with("running"))
+        .collect();
+    assert!(status.is_empty(), "{status:?}");
 }

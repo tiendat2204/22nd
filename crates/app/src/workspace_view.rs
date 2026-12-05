@@ -414,6 +414,8 @@ pub struct WorkspaceView {
     /// When (egui time, seconds) each running agent's current run started, as first seen:
     /// the pane header's `running · 4m`. Kept while it asks for you mid-run.
     run_since: HashMap<SessionId, f64>,
+    /// Zoomed panes' sessions seen alive last frame: one of them exiting clears its zoom.
+    zoomed_alive: BTreeSet<SessionId>,
     epoch_fn: EpochFn,
     scope_fn: ScopeFn,
     /// `backend` scoped to `epoch`: every command naming a session id goes through it.
@@ -529,6 +531,7 @@ impl WorkspaceView {
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),
             run_since: HashMap::new(),
+            zoomed_alive: BTreeSet::new(),
             epoch_fn: Arc::new(|| Some(0)),
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
@@ -720,23 +723,33 @@ impl WorkspaceView {
         self.layout.sidebar_hidden
     }
 
-    /// A tab zoomed on a pane whose session has exited shows its split again.
+    /// A tab zoomed on a pane whose session exits while zoomed shows its split again. A pane
+    /// that had already exited can be zoomed (to read its output) and stays so.
     fn clear_exited_zooms(&mut self) {
         let infos = &self.infos;
+        let was_alive = &self.zoomed_alive;
+        let mut alive = BTreeSet::new();
         for wt in self.layout.worktrees.values_mut() {
             for tab in wt.tabs_mut() {
                 let Some(zoomed) = tab.zoomed else { continue };
-                let exited = tab
+                let Some(session) = tab
                     .leaves()
                     .into_iter()
                     .find(|(p, _)| *p == zoomed)
-                    .and_then(|(_, s)| infos.get(&s))
-                    .is_some_and(|i| i.exit.is_some());
-                if exited {
-                    tab.zoomed = None;
+                    .map(|(_, s)| s)
+                else {
+                    continue;
+                };
+                match infos.get(&session).map(|i| i.exit.is_some()) {
+                    Some(false) => {
+                        alive.insert(session);
+                    }
+                    Some(true) if was_alive.contains(&session) => tab.zoomed = None,
+                    _ => {}
                 }
             }
         }
+        self.zoomed_alive = alive;
     }
 
     fn save_now(&mut self) {
@@ -2356,6 +2369,7 @@ impl WorkspaceView {
         };
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
+        let mut pane_clicks = Vec::new();
         for (id, rect) in rects {
             let (mut bar, body) = group_view::bar_and_body(rect);
             let top_row = bar.min.y <= column.min.y + 0.5;
@@ -2372,7 +2386,12 @@ impl WorkspaceView {
             if let Some(a) = action {
                 actions.push((id, a));
             }
-            self.panes(ui, body, pane_area(body, column), id, id == focused);
+            #[cfg(test)]
+            let before = self.group_shape();
+            let clicks = self.panes(ui, body, pane_area(body, column), id, id == focused);
+            #[cfg(test)]
+            assert_eq!(self.group_shape(), before, "group {id:?} changed mid-frame");
+            pane_clicks.push((id, clicks));
             geoms.push(GroupGeom {
                 id,
                 bar,
@@ -2387,7 +2406,20 @@ impl WorkspaceView {
             .map(|g| (g.id, pane_area(g.body, column)))
             .collect();
         self.group_dividers(ui, column);
-        // Bar actions run after every group is drawn, so no group changes mid-frame.
+        // Bar actions and pane clicks run after every group is drawn, so no group changes
+        // mid-frame.
+        for (group, clicks) in pane_clicks {
+            if let Some((pane, cmd)) = clicks.header {
+                // The buttons act on their own pane: focus it, then run the command.
+                self.focus_pane(group, pane);
+                self.mark_changed();
+                self.run(cmd);
+            }
+            if let Some(pane) = clicks.focus {
+                self.focus_pane(group, pane);
+                self.mark_changed();
+            }
+        }
         for (id, action) in actions {
             self.group_action(id, action);
         }
@@ -2571,7 +2603,8 @@ impl WorkspaceView {
     /// Group `group`'s body: its active tab's panes, laid out in `area` (the body inside the
     /// gap), each a rounded card on the window background; the focused one is outlined in
     /// the accent and the others are dimmed. Only the focused group's focused pane takes the
-    /// keyboard; a click elsewhere focuses that pane (and its group).
+    /// keyboard; a click elsewhere focuses that pane (and its group). Returns the clicks for
+    /// the caller to act on once every group is drawn.
     fn panes(
         &mut self,
         ui: &mut egui::Ui,
@@ -2579,16 +2612,16 @@ impl WorkspaceView {
         area: Rect,
         group: GroupId,
         group_focused: bool,
-    ) {
+    ) -> PaneClicks {
         let painter = ui.painter_at(body);
         if self.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
             empty_state(&painter, area, "reconnecting…");
-            return;
+            return PaneClicks::default();
         }
         let Some(sel) = self.layout.selected.clone() else {
             empty_state(&painter, area, "⌘O add a repo");
-            return;
+            return PaneClicks::default();
         };
         let Some(tab) = self
             .layout
@@ -2599,7 +2632,7 @@ impl WorkspaceView {
             .cloned()
         else {
             empty_state(&painter, area, "⌘T new tab");
-            return;
+            return PaneClicks::default();
         };
         let painter = ui.painter_at(area);
         // The outer gap swallows clicks: they focus no pane (see `divider_drag`).
@@ -2612,8 +2645,8 @@ impl WorkspaceView {
                 );
             }
         }
-        let mut focus_to = None;
-        let mut header_cmd = None;
+        let mut out = PaneClicks::default();
+        let zoomable = tab.leaves().len() > 1;
         for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
                 .leaves()
@@ -2629,8 +2662,15 @@ impl WorkspaceView {
             let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let zoomed = tab.zoomed == Some(pane);
-            if let Some(cmd) = self.pane_header(ui, head, (group, pane), session, focused, zoomed) {
-                header_cmd = Some((pane, cmd));
+            if let Some(cmd) = self.pane_header(
+                ui,
+                head,
+                (group, pane),
+                session,
+                focused,
+                (zoomed, zoomable),
+            ) {
+                out.header = Some((pane, cmd));
             }
             if is_provisional(session) {
                 if focused {
@@ -2662,22 +2702,12 @@ impl WorkspaceView {
             view.set_pane(fill, if focused { 1.0 } else { inactive_text(t()) });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
-                focus_to = Some(pane);
+                out.focus = Some(pane);
             }
             if focused {
                 // Over the terminal, which draws to the same layer.
                 outline_pane(&painter, rect);
             }
-        }
-        if let Some((pane, cmd)) = header_cmd {
-            // The buttons act on their own pane: focus it, then run the command.
-            self.focus_pane(group, pane);
-            self.mark_changed();
-            self.run(cmd);
-        }
-        if let Some(pane) = focus_to {
-            self.focus_pane(group, pane);
-            self.mark_changed();
         }
         // Dividers last so their drag strips sit above the terminals. Nothing is drawn: the
         // gap shows the window background. A zoomed tab has none.
@@ -2695,6 +2725,7 @@ impl WorkspaceView {
                 self.mark_changed();
             }
         }
+        out
     }
 
     /// How long `session`'s run has gone (seconds), for `running · 4m`: since its foreground
@@ -2705,6 +2736,27 @@ impl WorkspaceView {
             Some(d) => Some(now_unix.saturating_sub(d.fg_started_unix) as f64),
             None => self.run_since.get(&session).map(|t| (now - t).max(0.0)),
         }
+    }
+
+    /// The selected worktree's groups, tabs, panes and focus (not the split ratios), to check
+    /// that drawing one group changes none.
+    #[cfg(test)]
+    fn group_shape(&self) -> Option<String> {
+        let wt = self.layout.selected.as_ref()?;
+        let wt = self.layout.worktrees.get(wt)?;
+        let groups: Vec<_> = wt
+            .groups()
+            .iter()
+            .map(|g| {
+                let tabs: Vec<_> = g
+                    .tabs
+                    .iter()
+                    .map(|t| (t.leaves(), t.focused, t.zoomed))
+                    .collect();
+                (g.id, g.active, tabs)
+            })
+            .collect();
+        Some(format!("{:?} {groups:?}", wt.focused))
     }
 
     /// `(repo name, branch, dirty)` for a worktree's pane headers.
@@ -2720,8 +2772,8 @@ impl WorkspaceView {
     }
 
     /// The Rex pane header, on the pane's own background: program icon and title on the left;
-    /// status text and mark, then split right / split down / maximize (restore) / close on
-    /// the right. A narrow pane drops buttons from the left (see [`header_fit`]) before its
+    /// status text and mark, then split right / split down / maximize (restore; only when
+    /// `zoomable`, a tab of more than one pane) / close on the right. A narrow pane drops buttons from the left (see [`header_fit`]) before its
     /// title is cut. Returns the command of the button clicked, for `pane` (in `group`).
     fn pane_header(
         &self,
@@ -2730,7 +2782,7 @@ impl WorkspaceView {
         (group, pane): (GroupId, PaneId),
         session: SessionId,
         focused: bool,
-        zoomed: bool,
+        (zoomed, zoomable): (bool, bool),
     ) -> Option<Command> {
         let painter = ui.painter_at(head);
         let info = self.infos.get(&session);
@@ -2745,15 +2797,17 @@ impl WorkspaceView {
         let now = ui.input(|i| i.time);
         let age = self.run_age(session, now, status_line::now_unix());
         let status_text = pane_header_right(status, age);
-        let mark: Option<twenty2nd_ui::status_mark::MarkKind> = status.into();
+        // Idle and no agent show nothing, as on the tab capsule.
+        let mark = Option::<twenty2nd_ui::status_mark::MarkKind>::from(status)
+            .filter(|_| status.shows_mark());
         let title = tabs::display_title(info, &self.shell);
         let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
         let status_font = mono(HEADER_STATUS_SIZE);
         let title_w = draw::width(&painter, &title, title_font.clone());
-        let status_w = status_text
-            .as_ref()
-            .map_or(0.0, |(s, _)| draw::width(&painter, s, status_font.clone()));
-        let fit = header_fit(head.width(), title_w, status_w, mark.is_some());
+        let status_w = status_text.as_ref().map_or(0.0, |(s, _)| {
+            draw::width(&painter, reserved_status(s), status_font.clone())
+        });
+        let fit = header_fit(head.width(), title_w, status_w, mark.is_some(), zoomable);
         let y = head.center().y;
 
         // Right to left: buttons, mark, status text.
@@ -2768,7 +2822,7 @@ impl WorkspaceView {
                 egui::Vec2::splat(HEADER_BTN),
             );
             x = r.min.x;
-            let (icon, tip, cmd) = b.spec(zoomed);
+            let (icon, tip, cmd) = b.spec(zoomed, self.platform);
             let id = egui::Id::unique(("22nd-pane-header", group.0, pane.0, *b as u8));
             let resp = ui
                 .interact(r, id, Sense::click())
@@ -2801,8 +2855,9 @@ impl WorkspaceView {
         }
         if let (true, Some((text, color))) = (fit.status, status_text) {
             let g = painter.layout_no_wrap(text, status_font, color);
-            x -= g.size().x;
-            painter.galley(egui::pos2(x, y - g.size().y / 2.0), g, color);
+            painter.galley(egui::pos2(x - g.size().x, y - g.size().y / 2.0), g, color);
+            // The title keeps clear of the reserved width, so it is not re-cut as the age ticks.
+            x -= status_w.max(0.0);
         }
         // The title keeps clear of whatever is rightmost of it (as `header_fit` counts).
         x -= HEADER_STATUS_GAP;
@@ -3969,6 +4024,15 @@ const HEADER_TITLE_MIN: f32 = 96.0;
 /// Close stays on a pane at least this wide.
 const HEADER_CLOSE_MIN_W: f32 = 120.0;
 
+/// What a click in a group's panes asks for, run once every group is drawn.
+#[derive(Debug, Default)]
+struct PaneClicks {
+    /// A header button's command, for its pane.
+    header: Option<(PaneId, Command)>,
+    /// A click on an unfocused pane focuses it.
+    focus: Option<PaneId>,
+}
+
 /// A pane header button, in the order they sit left to right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderButton {
@@ -3979,15 +4043,23 @@ enum HeaderButton {
 }
 
 impl HeaderButton {
-    /// Glyph, tooltip and command; the zoom button restores a `zoomed` pane.
-    fn spec(self, zoomed: bool) -> (Icon, &'static str, Command) {
-        match self {
+    /// Glyph, tooltip (with the command's shortcut on `platform`) and command; the zoom
+    /// button restores a `zoomed` pane.
+    fn spec(self, zoomed: bool, platform: Platform) -> (Icon, String, Command) {
+        let (icon, tip, cmd) = match self {
             HeaderButton::SplitRight => (Icon::Columns2, "Split right", Command::SplitRight),
             HeaderButton::SplitDown => (Icon::Rows2, "Split down", Command::SplitDown),
             HeaderButton::Zoom if zoomed => (Icon::Minimize2, "Restore", Command::ZoomPane),
             HeaderButton::Zoom => (Icon::Maximize2, "Maximize", Command::ZoomPane),
             HeaderButton::Close => (Icon::X, "Close pane", Command::ClosePane),
-        }
+        };
+        let key = crate::shortcuts::hint(platform, cmd);
+        let tip = if key.is_empty() {
+            tip.to_owned()
+        } else {
+            format!("{tip} {key}")
+        };
+        (icon, tip, cmd)
     }
 }
 
@@ -4000,10 +4072,11 @@ struct HeaderFit {
 }
 
 /// Fit a header `width` wide whose title is `title_w` and status text `status_w` wide
-/// (0: none), with a status mark or not. While the title would be cut below
+/// (0: none), with a status mark or not, and a maximize button when `zoom` (a tab of one
+/// pane has none). While the title would be cut below
 /// [`HEADER_TITLE_MIN`] (or its own width), split right, split down and maximize go in that
 /// order, then the status text; close stays on a pane at least [`HEADER_CLOSE_MIN_W`] wide.
-fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool) -> HeaderFit {
+fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool, zoom: bool) -> HeaderFit {
     use HeaderButton as B;
     let fixed = LAYOUT_PANE_PAD_X + HEADER_ICON + HEADER_ICON_GAP + HEADER_RIGHT_INSET;
     let mark_w = if mark {
@@ -4013,9 +4086,13 @@ fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool) -> HeaderFit 
     };
     let want = title_w.min(HEADER_TITLE_MIN);
     let close = width >= HEADER_CLOSE_MIN_W;
-    let all = [B::SplitRight, B::SplitDown, B::Zoom, B::Close];
+    let all: &[HeaderButton] = if zoom {
+        &[B::SplitRight, B::SplitDown, B::Zoom, B::Close]
+    } else {
+        &[B::SplitRight, B::SplitDown, B::Close]
+    };
     let has_status = status_w > 0.0;
-    let mut tries: Vec<HeaderFit> = (0..4)
+    let mut tries: Vec<HeaderFit> = (0..all.len())
         .map(|drop| HeaderFit {
             buttons: all[drop..].to_vec(),
             status: has_status,
@@ -4067,6 +4144,21 @@ fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(Strin
         PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
         PaneStatus::Done => Some(("done".to_owned(), t().running)),
         PaneStatus::Idle | PaneStatus::None => None,
+    }
+}
+
+/// The widest running text the header's fit reserves room for while the age ticks (monospace,
+/// so the character count is the width).
+const RUNNING_TEMPLATE: &str = "running · 59m";
+
+/// What the header's fit measures for status `text`: a running text no wider than
+/// [`RUNNING_TEMPLATE`] counts as the template, so the buttons do not come and go as the age
+/// ticks (only past an hour can the text grow).
+fn reserved_status(text: &str) -> &str {
+    if text.starts_with("running") && text.chars().count() <= RUNNING_TEMPLATE.chars().count() {
+        RUNNING_TEMPLATE
+    } else {
+        text
     }
 }
 
