@@ -292,6 +292,20 @@ pub fn cell(entry: Option<&UsageEntry>) -> QuotaCell {
     }
 }
 
+/// When the last successful report arrived (any entry): the popover's "refreshed …". A
+/// later failure does not move it.
+pub fn last_success(entries: &[UsageEntry]) -> Option<SystemTime> {
+    entries
+        .iter()
+        .flat_map(|e| {
+            e.last_ok
+                .iter()
+                .chain(e.latest.iter().filter(|r| r.status == UsageStatus::Ok))
+        })
+        .map(|r| r.fetched_at)
+        .max()
+}
+
 /// The newest fetch time over `entries`.
 pub fn last_updated(entries: &[UsageEntry]) -> Option<SystemTime> {
     entries
@@ -348,6 +362,23 @@ mod tests {
         assert!(!needs_attention(&[usage(Some(79))]));
         assert!(!needs_attention(&[usage(None)]));
         assert!(needs_attention(&[usage(Some(79)), usage(Some(80))]));
+    }
+
+    /// The last refresh is the last successful report: a later failure does not move it.
+    #[test]
+    fn last_success_survives_a_later_failure() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut ok = UsageReport::ok(&target(), Vec::new());
+        ok.fetched_at = t0;
+        let mut failed = UsageReport::unknown(&target(), "network error");
+        failed.fetched_at = t0 + Duration::from_secs(600);
+        assert_eq!(
+            last_success(&[entry(Some(failed.clone()), Some(ok.clone()))]),
+            Some(t0)
+        );
+        assert_eq!(last_success(&[entry(Some(ok.clone()), None)]), Some(t0));
+        assert_eq!(last_success(&[entry(Some(failed), None)]), None);
+        assert_eq!(last_success(&[]), None);
     }
 
     #[test]

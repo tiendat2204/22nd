@@ -1006,11 +1006,11 @@ impl AccountsPanel {
         self.refresh_statuses();
     }
 
-    /// When quota numbers last arrived (any account), for "refreshed 2m ago".
+    /// When the last successful quota report arrived (any account), for "refreshed 2m ago".
     pub fn quota_updated(&self) -> Option<SystemTime> {
         self.usage
             .as_ref()
-            .and_then(|u| crate::quota::last_updated(&u.snapshot()))
+            .and_then(|u| crate::quota::last_success(&u.snapshot()))
     }
 
     /// Draw the add / remove band, if one is open, docked at the bottom of `area`. Esc

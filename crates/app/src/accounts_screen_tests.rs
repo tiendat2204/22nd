@@ -418,9 +418,13 @@ fn the_claude_section_carries_the_mcp_note() {
 
 // ---- the ⚙ popover ("Accounts & quota") ----
 
-/// The ⚙ button of the sidebar footer in the harness's 1280×800 window.
+/// The ⚙ button of the sidebar footer in a 1280×800 window.
 fn gear_rect() -> Rect {
-    let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    gear_rect_in(egui::vec2(1280.0, 800.0))
+}
+
+fn gear_rect_in(size: egui::Vec2) -> Rect {
+    let window = Rect::from_min_size(egui::Pos2::ZERO, size);
     let side = chrome::frame_layout(window, Platform::Mac).sidebar;
     sidebar::footer_buttons(sidebar::side_regions(side).foot).0
 }
@@ -428,7 +432,7 @@ fn gear_rect() -> Rect {
 /// Click ⚙ and check the popover is up.
 fn open_accounts(h: &mut Harness) {
     assert!(!h.view.popover.is_open(), "the popover starts closed");
-    h.click(gear_rect().center());
+    h.click(gear_rect_in(h.size).center());
     assert!(h.view.popover.is_open(), "⚙ opens the popover");
     // Park the pointer on nothing (no hover, no tooltip).
     h.frame(vec![Event::PointerMoved(egui::pos2(1200.0, 20.0))]);
@@ -468,29 +472,48 @@ fn outside_click_closes_popover() {
     assert!(!h.view.popover.is_open(), "⚙ toggles it");
 }
 
+/// Review focus: with the popover open, a shortcut opens a workspace band. The band takes
+/// over (the popover closes) and one Esc closes the band only.
+#[test]
+fn a_dialog_band_closes_the_popover_and_esc_closes_only_the_band() {
+    let (_dir, home) = temp_accounts();
+    let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    open_accounts(&mut h);
+    h.command(Command::AddRepo);
+    assert!(h.view.dialog.is_some(), "the add-repo band is open");
+    assert!(!h.view.popover.is_open(), "the band closed the popover");
+    assert!(!has_text(&h.frame(vec![]), "Accounts & quota"));
+    h.frame(vec![esc()]);
+    assert!(h.view.dialog.is_none(), "Esc closes the band");
+    assert!(!h.view.accounts.screen_open(), "and nothing else");
+}
+
+/// Guard for a state normal use never reaches (accounts bands only open on the Accounts
+/// screen and `close_screen` cancels them): an accounts band that appears while the
+/// popover is open takes over, and Esc closes the band only.
 #[cfg(unix)]
 #[test]
-fn esc_with_account_dialog_closes_dialog_first() {
+fn guard_an_accounts_band_closes_the_popover_and_takes_the_esc() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
     open_accounts(&mut h);
     h.view.accounts.view_mut().start_add(Tool::Claude);
     h.frame(vec![]);
     assert!(h.view.accounts.has_dialog());
+    assert!(!h.view.popover.is_open(), "the band closed the popover");
     h.frame(vec![esc()]);
-    assert!(!h.view.accounts.has_dialog(), "Esc closes the dialog");
-    assert!(h.view.popover.is_open(), "and only the dialog");
-    h.frame(vec![esc()]);
-    assert!(!h.view.popover.is_open(), "the next Esc closes the popover");
+    assert!(!h.view.accounts.has_dialog(), "Esc closes the band");
 }
 
+/// Guard for the same unreachable state: the accounts band still works after it took over
+/// from the popover.
 #[cfg(unix)]
 #[test]
-fn an_account_dialog_still_works_with_the_popover_open() {
+fn guard_an_accounts_band_still_works_after_the_popover() {
     let (mut h, _dir, home, _calls) = accounts_harness(true);
     open_accounts(&mut h);
     h.view.accounts.view_mut().start_add(Tool::Claude);
     h.frame(vec![]);
-    // The band's field has the keyboard: the popover takes none of it.
+    // The band's field has the keyboard.
     h.frame(vec![Event::Text("Side".into())]);
     h.press(egui::Key::Enter, egui::Modifiers::NONE);
     h.until(|v| {
@@ -658,4 +681,49 @@ fn popover_screen() {
     let px = ((size.x * ppp) as usize, (size.y * ppp) as usize);
     let img = crate::raster::render(&prims, &tex, ppp, px, t().bg);
     crate::raster::save_png(&dir.join("popover.png"), &img, px).unwrap();
+}
+
+/// Many accounts in a small window: the popover stays on screen (its sections scroll) and
+/// the last account is reachable.
+#[cfg(unix)]
+#[test]
+fn a_long_picker_scrolls_inside_a_capped_popover() {
+    let (dir, home) = temp_accounts();
+    std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+    home.install().unwrap();
+    for i in 1..=16 {
+        home.add(Tool::Claude, &format!("Team{i:02}"), 0).unwrap();
+    }
+    let mut h = Harness::with_accounts(two_worktrees(), Some(Arc::clone(&home)));
+    h.size = egui::vec2(800.0, 500.0);
+    h.until(|v| v.accounts.states().iter().any(|s| s.accounts.len() == 16));
+    open_accounts(&mut h);
+    h.view.accounts.toggle_picker(Tool::Claude);
+    let out = h.frame(vec![]);
+    let pop = h.view.popover.rect().expect("the popover's rect");
+    assert!(pop.min.y >= 0.0 && pop.max.y <= 500.0, "on screen: {pop:?}");
+    let inside = |out: &egui::FullOutput, text: &str| {
+        find_text(out, text).is_some_and(|r| pop.contains_rect(r))
+    };
+    assert!(inside(&out, "Accounts & quota"), "the header stays visible");
+    assert!(inside(&out, "Manage accounts"), "the buttons stay visible");
+    assert!(!inside(&out, "Team16"), "the last row starts below the fold");
+    let over = egui::pos2(pop.center().x, pop.center().y);
+    h.frame(vec![Event::PointerMoved(over)]);
+    for _ in 0..20 {
+        h.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let mut out = h.frame(vec![]);
+    for _ in 0..20 {
+        out = h.frame(vec![]);
+    }
+    let r = find_text(&out, "Team16").expect("the last row");
+    assert!(pop.contains_rect(r), "scrolled into view: {r:?} in {pop:?}");
+    assert!(inside(&out, "Manage accounts"));
 }

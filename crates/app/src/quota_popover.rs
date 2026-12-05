@@ -32,6 +32,12 @@ const BAR_H: f32 = 6.0;
 /// Room right of a bar for its percent.
 const PCT_W: f32 = 40.0;
 const BTN_H: f32 = 26.0;
+/// The button row with its padding above and below.
+const BUTTONS_H: f32 = BTN_H + 20.0;
+/// Free space kept between the popover's top and the window's top.
+const MARGIN: f32 = 8.0;
+/// The sections never get less than this, however small the window.
+const MIN_SECTIONS_H: f32 = 60.0;
 const LOGO: f32 = 16.0;
 /// Gap between the popover's bottom edge and the ⚙ button.
 const GAP: f32 = 8.0;
@@ -50,6 +56,8 @@ pub struct PopoverOut {
 #[derive(Debug, Default)]
 pub struct QuotaPopover {
     open: bool,
+    /// Where it was drawn last frame (while open).
+    rect: Option<Rect>,
 }
 
 impl QuotaPopover {
@@ -65,6 +73,13 @@ impl QuotaPopover {
 
     pub fn close(&mut self) {
         self.open = false;
+    }
+
+    /// Where the open popover was drawn last.
+    #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code, reason = "used by a Unix-only test"))]
+    pub fn rect(&self) -> Option<Rect> {
+        self.rect.filter(|_| self.open)
     }
 
     /// Draw the popover above `anchor` (the ⚙ button) when open, and run the picker's
@@ -95,6 +110,11 @@ impl QuotaPopover {
         let now = SystemTime::now();
         let refreshed = quota::refreshed_text(accounts.quota_updated(), now);
         let busy = accounts.busy().map(str::to_owned);
+        // The popover never grows past the space above ⚙: the provider sections scroll, the
+        // header and the buttons stay.
+        let room = anchor.min.y - GAP - ctx.content_rect().min.y - MARGIN;
+        let fixed = HEAD_H + if busy.is_some() { BUSY_H } else { 0.0 } + BUTTONS_H;
+        let sections_h = (room - fixed).max(MIN_SECTIONS_H);
 
         let area = egui::Area::new(Id::unique("22nd-quota-popover"))
             .order(Order::Foreground)
@@ -121,10 +141,17 @@ impl QuotaPopover {
                     );
                     hline(ui.painter(), r.max.y - 0.5, r.x_range(), t().rule2);
                 }
-                for state in &states {
-                    let u = usage.iter().find(|u| u.tool == state.tool);
-                    section(ui, state, u, now, accounts);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("22nd-quota-popover-sections")
+                    .max_height(sections_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        for state in &states {
+                            let u = usage.iter().find(|u| u.tool == state.tool);
+                            section(ui, state, u, now, accounts);
+                        }
+                    });
                 if states.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(WIDTH, 36.0), Sense::hover());
                     ui.painter().text(
@@ -160,6 +187,7 @@ impl QuotaPopover {
                 rect
             });
         let rect = area.inner;
+        self.rect = Some(rect);
         let outside = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
@@ -459,6 +487,11 @@ mod tests {
             ] {
                 let r = contrast(c, theme.card);
                 assert!(r >= 4.5, "{} {name} on card: {r:.2}", theme.name);
+            }
+            // The hovered / open account button: its label and chevron on `surface`.
+            for (name, c) in [("fg", theme.fg), ("dim", theme.dim)] {
+                let r = contrast(c, theme.surface);
+                assert!(r >= 4.5, "{} {name} on surface: {r:.2}", theme.name);
             }
         }
     }

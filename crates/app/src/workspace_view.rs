@@ -2091,11 +2091,13 @@ impl WorkspaceView {
         }
     }
 
-    /// The ⚙ popover above the sidebar's ⚙ button, when open. The launcher, when opened
-    /// over it, closes it.
+    /// The ⚙ popover above the sidebar's ⚙ button, when open. The launcher or a dialog band
+    /// (workspace or accounts), when one opens over it, closes it: the band is then the only
+    /// thing on top and takes the Esc alone.
     fn popover_ui(&mut self, ctx: &egui::Context, side: Rect) {
-        if self.launcher.is_some() {
+        if self.launcher.is_some() || self.dialog.is_some() || self.accounts.has_dialog() {
             self.popover.close();
+            self.accounts.close_picker();
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
         let out = self.popover.ui(ctx, gear, &mut self.accounts);
@@ -3850,6 +3852,8 @@ mod tests {
         view: WorkspaceView,
         _dir: tempfile::TempDir,
         time: f64,
+        /// The window size every frame runs at.
+        size: egui::Vec2,
     }
 
     fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
@@ -4009,6 +4013,7 @@ mod tests {
                 view,
                 _dir: dir,
                 time: 0.0,
+                size: egui::vec2(1280.0, 800.0),
             }
         }
 
@@ -4017,10 +4022,7 @@ mod tests {
             let input = egui::RawInput {
                 events,
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 ..Default::default()
             };
             let view = &mut self.view;
