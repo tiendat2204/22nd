@@ -364,7 +364,10 @@ pub fn dropdown_row<T: Copy + PartialEq>(
                         .color(t().dim),
                 )
                 .width(w)
+                // Long lists (the font sizes) show whole, not behind a scroll bar.
+                .height((options.len() as f32 * 28.0).min(380.0))
                 .icon(pick_icon)
+                .popup_style(egui::style::StyleModifier::new(popup_style))
                 .show_ui(ui, |ui| {
                     for (v, text) in options {
                         let on = *value == *v;
@@ -378,6 +381,21 @@ pub fn dropdown_row<T: Copy + PartialEq>(
         },
     );
     changed
+}
+
+/// The open list in the rounded language: the frame 8 like the segmented control, its items
+/// 6 like the control's inner cells (the app's square default would leave both at 0).
+fn popup_style(style: &mut egui::Style) {
+    let v = &mut style.visuals;
+    v.menu_corner_radius = SEG_RADIUS.into();
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = SEG_INNER_RADIUS.into();
+    }
 }
 
 /// The dropdown's chevron: Lucide `chevrons-up-down` in `dim`.

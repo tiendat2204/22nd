@@ -333,6 +333,15 @@ fn search_filters_rows_and_jumps_to_first_hit() {
     }
 }
 
+/// "outline" is a row of the Interface page, and nowhere earlier in the list.
+#[test]
+fn search_outline_opens_interface() {
+    let mut win = sheet();
+    win.open(Some(Page::Accounts));
+    win.set_query("outline");
+    assert_eq!(win.page(), Page::Interface);
+}
+
 /// Review Focus 5.
 #[test]
 fn search_without_hits_keeps_page() {
