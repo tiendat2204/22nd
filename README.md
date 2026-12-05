@@ -113,6 +113,7 @@ Options:
 - If the daemon cannot be reached, the app never falls back on its own: it shows an error band with Retry and "Run without daemon (terminals close when the app quits)".
 - `TWENTY2ND_HOME=/tmp/some-dir` uses another data root instead of `~/Library/Application Support/22nd/`. Keep it short: the socket path must fit in 104 bytes.
 - Scrollback: 5000 lines per terminal by default. `TWENTY2ND_SCROLLBACK_LINES=N` (0 to 100000) in the environment the daemon starts with overrides it.
+- `TWENTY2ND_SCHEME=light|dark|auto` picks 22nd Light, 22nd Dark, or the system appearance (`auto`, the default). A temporary override until the Settings window chooses the scheme.
 
 ## Status
 

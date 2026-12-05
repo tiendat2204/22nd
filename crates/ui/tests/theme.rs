@@ -202,3 +202,42 @@ fn terminal_text_reads_on_term_bg_and_selection() {
         assert!(theme::contrast(t.ink_on(t.waiting), t.waiting) >= 4.5);
     }
 }
+
+/// `tint` (premultiplied) painted over the opaque `under`.
+fn over(tint: Color32, under: Color32) -> Color32 {
+    let keep = 255 - tint.a() as u16;
+    let mix = |t: u8, u: u8| (t as u16 + (u as u16 * keep + 127) / 255).min(255) as u8;
+    Color32::from_rgb(
+        mix(tint.r(), under.r()),
+        mix(tint.g(), under.g()),
+        mix(tint.b(), under.b()),
+    )
+}
+
+/// Disabled text is its own colour, never `dim`; in Light it is lighter than `dim` and still
+/// >= 3:1 on the backgrounds (disabled text is exempt from 4.5). Dark keeps sheet-a's g3.
+#[test]
+fn disabled_text_differs_from_dim() {
+    use twenty2nd_ui::plate::{plate_look_in, PlateState, Variant};
+    use twenty2nd_ui::tokens::{COLOR_G3, COLOR_KEY_RULE};
+    for t in [theme::dark(), theme::light()] {
+        assert_ne!(t.disabled_text, t.dim, "{}", t.name);
+        let ghost = plate_look_in(t, Variant::Ghost, PlateState::Disabled);
+        assert_eq!(ghost.text, t.disabled_text, "{}", t.name);
+        let primary = plate_look_in(t, Variant::Primary, PlateState::Default);
+        assert_eq!(primary.key_rule, t.key_rule, "{}", t.name);
+    }
+    let d = theme::dark();
+    assert_eq!((d.disabled_text, d.key_rule), (COLOR_G3, COLOR_KEY_RULE));
+    let l = theme::light();
+    assert!(theme::contrast(l.disabled_text, l.bg) < theme::contrast(l.dim, l.bg));
+    for bg in [l.bg, l.pane, l.card] {
+        let ratio = theme::contrast(l.disabled_text, bg);
+        assert!(ratio >= 3.0, "light disabled: {ratio:.2}");
+    }
+    // The key rule shows on Light's filled plates (primary, success, warning).
+    for fill in [l.fg, l.running, l.waiting] {
+        let ratio = theme::contrast(over(l.key_rule, fill), fill);
+        assert!(ratio >= 1.5, "light key rule on {fill:?}: {ratio:.2}");
+    }
+}

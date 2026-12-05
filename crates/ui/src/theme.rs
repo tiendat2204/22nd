@@ -34,6 +34,10 @@ pub struct Theme {
     /// Hatch diagonals, and the base under hatched (unknown, disabled) plates and badges.
     pub hatch: Color32,
     pub hatch_base: Color32,
+    /// Text of a disabled unfilled plate (ghost, icon-only): never `dim`; exempt from 4.5:1.
+    pub disabled_text: Color32,
+    /// The rule left of a filled plate's key hint (primary, success, warning).
+    pub key_rule: Color32,
     /// Plate fills on hover and press, per filled variant (label colour: the higher-contrast of
     /// `bg` and `fg`).
     pub primary_hover: Color32,
@@ -89,6 +93,8 @@ static DARK: Theme = Theme {
     codex_ink: Color32::WHITE,
     hatch: rgb(0x1f1f22),
     hatch_base: rgb(0x0f0f11),
+    disabled_text: crate::tokens::COLOR_G3,
+    key_rule: crate::tokens::COLOR_KEY_RULE,
     primary_hover: rgb(0xd4d4d8),
     primary_pressed: rgb(0xa1a1aa),
     secondary_hover: rgb(0x3f3f46),
@@ -144,6 +150,10 @@ static LIGHT: Theme = Theme {
     codex_ink: rgb(0x111111),
     hatch: rgb(0xd9d9df),
     hatch_base: rgb(0xf1f1f4),
+    // Lighter than `dim`, >= 3:1 on bg, pane and card.
+    disabled_text: rgb(0x80808a),
+    // Light's filled plates are dark: white at 28 % (premultiplied).
+    key_rule: Color32::from_rgba_premultiplied(72, 72, 72, 72),
     primary_hover: rgb(0x3f3f46),
     primary_pressed: rgb(0x52525b),
     secondary_hover: rgb(0xd4d4d8),
@@ -279,7 +289,8 @@ pub struct Rgb8(pub u8, pub u8, pub u8);
 /// (two thirds) shade of each of those 18, which the daemon uses for SGR-dim named colours.
 const TERM_SLOTS: usize = 36;
 
-fn dim_shade(c: Color32) -> Color32 {
+/// The dim (two thirds) shade of a terminal palette colour, as the daemon makes SGR-dim ones.
+pub fn dim_shade(c: Color32) -> Color32 {
     let f = |v: u8| (v as u16 * 2 / 3) as u8;
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }

@@ -128,6 +128,38 @@ pub fn install_style(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    /// Drift guard: 22nd Dark's terminal colours are the palette the daemon resolves cells to,
+    /// and the theme's dim shade is the daemon's, slot by slot (the Light remap is keyed on them).
+    #[test]
+    fn dark_terminal_colours_match_the_daemon_palette() {
+        use twenty2nd_term::palette;
+        use twenty2nd_term::Rgb;
+        use twenty2nd_ui::theme::{dark, dim_shade, light, Rgb8};
+        let c = |r: Rgb| egui::Color32::from_rgb(r.0, r.1, r.2);
+        let d = dark();
+        assert_eq!(d.term_fg, c(palette::DEFAULT_FG));
+        assert_eq!(d.term_bg, c(palette::DEFAULT_BG));
+        for (i, &a) in palette::ANSI.iter().enumerate() {
+            assert_eq!(d.ansi[i], c(a), "ansi {i}");
+        }
+        let slots = [palette::DEFAULT_FG, palette::DEFAULT_BG]
+            .into_iter()
+            .chain(palette::ANSI);
+        let theirs = [light().term_fg, light().term_bg]
+            .into_iter()
+            .chain(light().ansi);
+        for (i, (p, l)) in slots.zip(theirs).enumerate() {
+            let dim = palette::dim(p);
+            assert_eq!(dim_shade(c(p)), c(dim), "dim slot {i}");
+            // The daemon's dim colour is in the remap: Light paints its own dim shade.
+            assert_eq!(
+                light().term_color(Rgb8(dim.0, dim.1, dim.2)),
+                dim_shade(l),
+                "dim slot {i} not remapped"
+            );
+        }
+    }
+
     /// Characters Claude Code and other TUIs draw that IBM Plex Mono and egui's bundled fonts lack.
     const TUI_GLYPHS: &[char] = &['⎿', '✢', '✶', '✻', '✽', '✗', '⠋', '⧉', '中'];
 

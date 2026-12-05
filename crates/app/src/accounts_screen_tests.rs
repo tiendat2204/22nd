@@ -39,6 +39,15 @@ impl Fetcher for FakeFetcher {
 fn accounts_harness(
     quota: bool,
 ) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+    accounts_harness_with(quota, ServiceConfig::default())
+}
+
+/// [`accounts_harness`] with the usage service on `config`.
+#[cfg(unix)]
+fn accounts_harness_with(
+    quota: bool,
+    config: ServiceConfig,
+) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
     home.install().unwrap();
@@ -51,7 +60,7 @@ fn accounts_harness(
             Arc::new(FakeFetcher {
                 calls: Arc::clone(&calls),
             }),
-            ServiceConfig::default(),
+            config,
         ));
         h.view.accounts.set_usage(usage);
     }
@@ -607,15 +616,22 @@ fn first_esc_folds_the_picker_second_closes_the_popover() {
 #[cfg(unix)]
 #[test]
 fn popover_refresh_goes_through_the_service() {
-    let (mut h, _dir, _home, calls) = accounts_harness(true);
+    // No floor between fetches, so the refresh fetches again at once.
+    let config = ServiceConfig {
+        min_spacing: Duration::ZERO,
+        ..ServiceConfig::default()
+    };
+    let (mut h, _dir, _home, calls) = accounts_harness_with(true, config);
     h.until(|_| calls.load(Ordering::SeqCst) >= 1);
     open_accounts(&mut h);
     let out = h.frame(vec![]);
     let r = find_text(&out, &twenty2nd_ui::icons::Icon::RefreshCw.to_string())
         .expect("the refresh button");
+    let before = calls.load(Ordering::SeqCst);
     h.click(r.center());
-    // Statuses are asked again (the picker shows them checking).
     assert!(h.view.popover.is_open());
+    // The service fetches again.
+    h.until(|_| calls.load(Ordering::SeqCst) > before);
 }
 
 #[test]
@@ -742,4 +758,53 @@ fn a_long_picker_scrolls_inside_a_capped_popover() {
     let r = find_text(&out, "Team16").expect("the last row");
     assert!(pop.contains_rect(r), "scrolled into view: {r:?} in {pop:?}");
     assert!(inside(&out, "Manage accounts"));
+}
+
+/// The approved radii outside the sidebar: the quota bars (status line and popover) and the
+/// popover's card and shadow pass the audit; nothing else rounded does.
+#[cfg(unix)]
+#[test]
+fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    h.view.accounts.act(AccountAction::Select(
+        Tool::Claude,
+        twenty2nd_accounts::Selection::System,
+    ));
+    h.until(|v| {
+        v.accounts
+            .active_usage()
+            .iter()
+            .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
+    });
+    open_accounts(&mut h);
+    let size = egui::vec2(1440.0, 900.0);
+    for ppp in [1.0, 2.0] {
+        let out = super::visual_check::shot(&mut h, size, ppp);
+        let popover = h.view.popover.rect().expect("the popover is open");
+        let status = crate::chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size), h.view.platform).status;
+        let bars = |area: Rect| {
+            let mut n = 0;
+            let mut walk = |s: &egui::Shape| {
+                if let egui::Shape::Rect(r) = s {
+                    if r.corner_radius == egui::CornerRadius::same(3) && area.contains_rect(r.rect) {
+                        n += 1;
+                    }
+                }
+            };
+            fn each(s: &egui::Shape, f: &mut dyn FnMut(&egui::Shape)) {
+                if let egui::Shape::Vec(v) = s {
+                    v.iter().for_each(|s| each(s, f));
+                } else {
+                    f(s);
+                }
+            }
+            for c in &out.shapes {
+                each(&c.shape, &mut walk);
+            }
+            n
+        };
+        assert!(bars(status) > 0, "status-line bars at {ppp}");
+        assert!(bars(popover) > 0, "popover bars at {ppp}");
+        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, Some(popover));
+    }
 }

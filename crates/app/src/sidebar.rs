@@ -131,6 +131,9 @@ pub struct SidebarModel {
     pub footer_accounts: Vec<(Tool, String)>,
     /// The ⚙ button shows its attention dot.
     pub gear_badge: bool,
+    /// The selected accounts' usage, read once per frame for the gear badge, the status line
+    /// and the ⚙ popover.
+    pub quota: Vec<crate::quota::ProviderUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -960,19 +963,81 @@ fn worktree_row(
     }
 }
 
-/// The shape audit for a frame that includes the sidebar: everything outside it must be square;
+/// The shape audit for a frame drawn for `platform` (the one the harness pins) that includes
+/// the sidebar: everything outside it must be square;
 /// inside the sidebar (clip rect within the frame's sidebar rect, both axes) the only
 /// exceptions are rects rounded by exactly [`RADIUS`] and the status-mark circles (mockup v5).
 #[cfg(test)]
-pub(crate) fn assert_sidebar_shapes(shapes: &[egui::epaint::ClippedShape]) {
+pub(crate) fn assert_sidebar_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    platform: crate::shortcuts::Platform,
+) {
     // The window is the union of the clip rects (the root layer clips to the screen).
     let screen = shapes
         .iter()
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let sidebar = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+    let sidebar = crate::chrome::frame_layout(screen, platform).sidebar;
     assert_shapes_with_sidebar(shapes, sidebar);
+}
+
+/// [`assert_sidebar_shapes`] plus the approved radii outside the sidebar: quota bars
+/// ([`crate::quota::BAR_RADIUS`], at most [`crate::quota::BAR_MAX_H`] tall) in the status line
+/// or in the open `popover`, and inside the popover its card and shadow
+/// ([`crate::quota_popover::RADIUS`]) and its buttons' radii. Anything else rounded fails.
+#[cfg(test)]
+pub(crate) fn assert_frame_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    platform: crate::shortcuts::Platform,
+    popover: Option<Rect>,
+) {
+    use crate::quota::{BAR_MAX_H, BAR_RADIUS};
+    use crate::quota_popover::{INNER_RADII, RADIUS as CARD_RADIUS};
+    let screen = shapes
+        .iter()
+        .map(|s| s.clip_rect)
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let status = crate::chrome::frame_layout(screen, platform).status;
+    fn square(shape: &mut egui::Shape, ok: &dyn Fn(&egui::epaint::RectShape) -> bool) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok)),
+            egui::Shape::Rect(r) if ok(r) => {
+                r.corner_radius = CornerRadius::ZERO;
+                r.blur_width = 0.0;
+            }
+            _ => {}
+        }
+    }
+    let ok = |r: &egui::epaint::RectShape| {
+        let radius = |n: u8| r.corner_radius == CornerRadius::same(n);
+        let in_popover = |pad: f32| popover.is_some_and(|p| p.expand(pad).contains_rect(r.rect));
+        let bar = radius(BAR_RADIUS)
+            && r.blur_width == 0.0
+            && r.rect.height() <= BAR_MAX_H + 0.01
+            && (status.contains_rect(r.rect) || in_popover(0.0));
+        // The card, and its shadow (offset below the card, never blurred elsewhere).
+        let card = radius(CARD_RADIUS) && in_popover(16.0);
+        let inner =
+            r.blur_width == 0.0 && INNER_RADII.iter().any(|&n| radius(n)) && in_popover(0.0);
+        bar || card || inner
+    };
+    let shapes: Vec<_> = shapes
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if !crate::chrome::frame_layout(screen, platform)
+                .sidebar
+                .expand(0.5)
+                .contains_rect(s.clip_rect)
+            {
+                square(&mut s.shape, &ok);
+            }
+            s
+        })
+        .collect();
+    assert_sidebar_shapes(&shapes, platform);
 }
 
 /// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
@@ -1109,6 +1174,7 @@ mod tests {
                 (Tool::Codex, "work".into()),
             ],
             gear_badge: false,
+            quota: Vec::new(),
         }
     }
 
@@ -1533,10 +1599,51 @@ mod tests {
     }
 
     #[test]
+    fn frame_audit_allows_bar_and_card_radii_only_where_they_belong() {
+        use egui::epaint::{ClippedShape, RectShape};
+        let platform = crate::shortcuts::Platform::Mac;
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let frame = crate::chrome::frame_layout(screen, platform);
+        let rect = |at: Rect, radius: u8| ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Rect(RectShape::filled(
+                at,
+                CornerRadius::same(radius),
+                t().surface,
+            )),
+            transform_after_tessellation: Default::default(),
+        };
+        let bar = |min: egui::Pos2| Rect::from_min_size(min, vec2(46.0, 6.0));
+        let popover = Rect::from_min_size(frame.main.min + vec2(10.0, 10.0), vec2(330.0, 200.0));
+        let passes = |shapes: Vec<ClippedShape>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_frame_shapes(&shapes, platform, Some(popover))
+            }))
+            .is_ok()
+        };
+        assert!(passes(vec![
+            rect(bar(frame.status.min + vec2(200.0, 4.0)), 3),
+            rect(bar(popover.min + vec2(12.0, 40.0)), 3),
+            rect(popover, 10),
+        ]));
+        // A bar radius in the panes, a taller rect at the bar radius, a card radius elsewhere.
+        assert!(!passes(vec![rect(bar(frame.main.center()), 3)]));
+        assert!(!passes(vec![rect(
+            Rect::from_min_size(frame.status.min + vec2(200.0, 2.0), vec2(46.0, 12.0)),
+            3
+        )]));
+        assert!(!passes(vec![rect(
+            Rect::from_min_size(frame.main.max - vec2(400.0, 300.0), vec2(330.0, 200.0)),
+            10
+        )]));
+    }
+
+    #[test]
     fn sidebar_audit_allows_only_its_radius_inside_the_sidebar() {
         use egui::epaint::{ClippedShape, RectShape};
         let screen = r(0.0, 0.0, 1440.0, 900.0);
-        let side = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+        let platform = crate::shortcuts::Platform::Mac;
+        let side = crate::chrome::frame_layout(screen, platform).sidebar;
         let shape = |clip: Rect, radius: u8| ClippedShape {
             clip_rect: clip,
             shape: egui::Shape::Rect(RectShape::filled(
@@ -1552,10 +1659,10 @@ mod tests {
             transform_after_tessellation: Default::default(),
         };
         let ok = vec![root.clone(), shape(side, RADIUS as u8)];
-        assert_sidebar_shapes(&ok);
+        assert_sidebar_shapes(&ok, platform);
         let fails = |shapes: Vec<ClippedShape>| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_sidebar_shapes(&shapes)
+                assert_sidebar_shapes(&shapes, platform)
             }))
             .is_err()
         };

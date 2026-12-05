@@ -804,7 +804,7 @@ impl WorkspaceView {
         self.dialog_ui(&ctx);
         // An accounts dialog takes its Esc before the popover sees it.
         self.accounts.dialog_ui(&ctx, self.panes_area);
-        self.popover_ui(&ctx, side);
+        self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
     }
@@ -2089,13 +2089,18 @@ impl WorkspaceView {
     /// The ⚙ popover above the sidebar's ⚙ button, when open. The launcher or a dialog band
     /// (workspace or accounts), when one opens over it, closes it: the band is then the only
     /// thing on top and takes the Esc alone.
-    fn popover_ui(&mut self, ctx: &egui::Context, side: Rect) {
+    fn popover_ui(
+        &mut self,
+        ctx: &egui::Context,
+        side: Rect,
+        usage: &[crate::quota::ProviderUsage],
+    ) {
         if self.launcher.is_some() || self.dialog.is_some() || self.accounts.has_dialog() {
             self.popover.close();
             self.accounts.close_picker();
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
-        let out = self.popover.ui(ctx, gear, &mut self.accounts);
+        let out = self.popover.ui(ctx, gear, &mut self.accounts, usage);
         if out.manage || out.open_settings {
             // The Settings window comes in phase 3; until then both open the Accounts screen.
             self.run(Command::OpenAccounts);
@@ -2209,6 +2214,7 @@ impl WorkspaceView {
             .iter()
             .map(|p| row(p, tilde(p, self.home.as_deref()), None, false))
             .collect();
+        let quota = self.accounts.active_usage();
         let root_label = common_parent(self.snapshot.repos.iter().map(|r| r.repo.root.as_path()))
             .map(|p| tilde(&p, self.home.as_deref()));
         SidebarModel {
@@ -2218,8 +2224,8 @@ impl WorkspaceView {
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&self.accounts.active_usage())
-                || self.accounts.needs_attention(),
+            gear_badge: crate::quota::needs_attention(&quota) || self.accounts.needs_attention(),
+            quota,
         }
     }
 
@@ -2811,7 +2817,7 @@ impl WorkspaceView {
         let mut m = self.status_model(model);
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
-        m.quota = self.accounts.active_usage();
+        m.quota = model.quota.clone();
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -4231,7 +4237,7 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        crate::sidebar::assert_sidebar_shapes(&out.shapes);
+        crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,

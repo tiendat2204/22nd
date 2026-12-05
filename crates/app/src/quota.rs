@@ -168,15 +168,21 @@ pub fn provider_usage(entry: &UsageEntry) -> Option<ProviderUsage> {
 }
 
 /// A bar: `surface` track, `level_color` fill, radius 3. `None` is an empty track.
+/// Corner radius of a quota bar and its fill (an approved exception to square corners).
+pub const BAR_RADIUS: u8 = 3;
+/// Tallest quota bar drawn (status line and popover).
+#[cfg(test)]
+pub const BAR_MAX_H: f32 = 6.0;
+
 pub fn draw_bar(painter: &Painter, rect: Rect, pct: Option<u8>) {
-    painter.rect_filled(rect, 3.0, t().surface);
+    painter.rect_filled(rect, BAR_RADIUS, t().surface);
     if let Some(pct) = pct {
         let w = rect.width() * f32::from(pct.min(100)) / 100.0;
         if w > 0.0 {
             // At least a rounded dot wide, so a low percent still shows.
             let w = w.max(rect.height());
             let fill = Rect::from_min_size(rect.min, egui::vec2(w, rect.height()));
-            painter.rect_filled(fill, 3.0, level_color(pct));
+            painter.rect_filled(fill, BAR_RADIUS, level_color(pct));
         }
     }
 }

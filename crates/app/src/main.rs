@@ -64,6 +64,9 @@ struct App {
     #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
+    /// Light, Dark or Auto (`TWENTY2ND_SCHEME` until Settings), applied every frame whatever
+    /// the stage, so the daemon gate follows it too.
+    scheme: theme::Scheme,
 }
 
 impl App {
@@ -114,6 +117,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
+        theme::apply(&ctx, self.scheme);
         match &mut self.stage {
             #[cfg(unix)]
             Stage::Gate(gate) => {
@@ -284,6 +288,7 @@ fn main() -> eframe::Result {
                 #[cfg(unix)]
                 paths,
                 quit,
+                scheme: theme::scheme_from_env(),
             };
             Ok(Box::new(app))
         }),

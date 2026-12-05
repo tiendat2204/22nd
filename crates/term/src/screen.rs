@@ -108,7 +108,8 @@ pub mod palette {
         }
     }
 
-    pub(crate) fn dim(c: Rgb) -> Rgb {
+    /// The SGR-dim shade of a named colour (two thirds of each channel).
+    pub fn dim(c: Rgb) -> Rgb {
         let f = |v: u8| (v as u16 * 2 / 3) as u8;
         Rgb(f(c.0), f(c.1), f(c.2))
     }

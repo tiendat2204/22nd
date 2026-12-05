@@ -136,7 +136,7 @@ fn palette(t: &Theme, variant: Variant) -> Palette {
             (Some(t.fg), t.ink_on(t.fg)),
             solid(t.primary_hover),
             solid(t.primary_pressed),
-            COLOR_KEY_RULE,
+            t.key_rule,
         ),
         Variant::Secondary => p(
             (Some(t.surface), t.fg),
@@ -154,13 +154,13 @@ fn palette(t: &Theme, variant: Variant) -> Palette {
             (Some(t.running), t.ink_on(t.running)),
             solid(t.running_hover),
             solid(t.running_pressed),
-            COLOR_KEY_RULE,
+            t.key_rule,
         ),
         Variant::Warning => p(
             (Some(t.waiting), t.ink_on(t.waiting)),
             solid(t.waiting_hover),
             solid(t.waiting_pressed),
-            COLOR_KEY_RULE,
+            t.key_rule,
         ),
         Variant::Ghost => p(
             (None, t.dim),
@@ -226,7 +226,7 @@ pub fn plate_look_in(theme: &Theme, variant: Variant, state: PlateState) -> Plat
         },
         PlateState::Disabled => PlateLook {
             fill: None,
-            text: COLOR_G3,
+            text: theme.disabled_text,
             ..rest
         },
         PlateState::Busy if filled => PlateLook {

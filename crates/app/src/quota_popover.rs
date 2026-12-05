@@ -1,10 +1,12 @@
 //! The ⚙ popover ("Accounts & quota"), anchored above the sidebar's ⚙ button: one section
 //! per installed provider with its account picker (the existing one) and every window of the
 //! active account as a full-width bar with the time to reset, then "Manage accounts".
-//! Closes on Esc (an open accounts dialog takes the Esc first), an outside click, or ⚙ again.
-//! It never takes the keyboard focus, and it asks for no repaint of its own.
+//! Esc folds an expanded picker first, then closes it; an outside click or ⚙ again closes it,
+//! and so does any dialog band or the launcher opening (the view closes it, so the band alone
+//! takes the Esc; the `has_dialog` checks here are defensive). It never takes the keyboard
+//! focus; while open it asks for one frame a minute so "refreshed …" and "resets in …" move.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Id, Order, Rect, Sense, Shape};
 use twenty2nd_accounts::{Selection, Tool};
@@ -21,7 +23,11 @@ use crate::theme::t;
 
 /// Popover width (mockup v2 `.pop`).
 pub const WIDTH: f32 = 330.0;
-const RADIUS: u8 = 10;
+/// Card radius (mockup v2), an approved exception to square corners like its shadow.
+pub(crate) const RADIUS: u8 = 10;
+/// Radius of the buttons' frames and hover plates inside the card.
+#[cfg(test)]
+pub(crate) const INNER_RADII: [u8; 2] = [4, 6];
 const PAD: f32 = 12.0;
 const HEAD_H: f32 = 36.0;
 const BUSY_H: f32 = 22.0;
@@ -41,6 +47,8 @@ const MIN_SECTIONS_H: f32 = 60.0;
 const LOGO: f32 = 16.0;
 /// Gap between the popover's bottom edge and the ⚙ button.
 const GAP: f32 = 8.0;
+/// How often the open popover redraws on its own (its times are in minutes).
+const TICK: Duration = Duration::from_secs(60);
 /// "Open Settings" waits for the Settings window (phase 3).
 const SHOW_OPEN_SETTINGS: bool = false;
 
@@ -82,13 +90,14 @@ impl QuotaPopover {
         self.rect.filter(|_| self.open)
     }
 
-    /// Draw the popover above `anchor` (the ⚙ button) when open, and run the picker's
-    /// choices on `accounts`.
+    /// Draw the popover above `anchor` (the ⚙ button) when open, with `usage` (the selected
+    /// accounts' quota, read once this frame), and run the picker's choices on `accounts`.
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
         anchor: Rect,
         accounts: &mut AccountsPanel,
+        usage: &[ProviderUsage],
     ) -> PopoverOut {
         let mut out = PopoverOut::default();
         if !self.open {
@@ -104,12 +113,12 @@ impl QuotaPopover {
             self.close_with(accounts);
             return out;
         }
+        ctx.request_repaint_after(TICK);
         let states: Vec<ToolState> = accounts
             .states()
             .into_iter()
             .filter(|s| s.installed)
             .collect();
-        let usage = accounts.active_usage();
         let now = SystemTime::now();
         let refreshed = quota::refreshed_text(accounts.quota_updated(), now);
         let busy = accounts.busy().map(str::to_owned);
@@ -454,12 +463,17 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(r, 6.0, t().surface);
-        }
-        painter.rect_stroke(
+        // Filled (the card's colour, `surface` on hover) under the rule hairline: a framed
+        // fill like the card's own, not an outline box.
+        let fill = if resp.hovered() {
+            t().surface
+        } else {
+            t().card
+        };
+        painter.rect(
             r,
             6.0,
+            fill,
             egui::Stroke::new(1.0, t().rule),
             egui::StrokeKind::Inside,
         );
@@ -475,6 +489,43 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
 mod tests {
     use super::*;
     use twenty2nd_ui::theme::{contrast, dark, light};
+
+    /// Open and idle, it asks for a frame a minute later so "refreshed …" and "resets in …"
+    /// move; it never asks sooner, and nothing when closed.
+    #[test]
+    fn open_popover_ticks_once_a_minute() {
+        let ctx = egui::Context::default();
+        let mut accounts = AccountsPanel::disabled();
+        let mut popover = QuotaPopover::default();
+        let anchor = Rect::from_min_size(pos2(10.0, 700.0), vec2(30.0, 28.0));
+        let mut delay = |popover: &mut QuotaPopover| {
+            let mut last = std::time::Duration::ZERO;
+            for i in 0..4 {
+                let raw = egui::RawInput {
+                    time: Some(i as f64 * 0.1),
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    popover.ui(ui.ctx(), anchor, &mut accounts, &[]);
+                });
+                out.textures_delta.clear();
+                last = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            last
+        };
+        assert!(
+            delay(&mut popover) > std::time::Duration::from_secs(3600),
+            "closed"
+        );
+        popover.toggle();
+        let open = delay(&mut popover);
+        assert!(
+            open >= std::time::Duration::from_secs(59)
+                && open <= std::time::Duration::from_secs(60),
+            "{open:?}"
+        );
+    }
 
     /// Every text colour the popover draws reads at 4.5:1 or better on its `card` fill.
     #[test]

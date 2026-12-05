@@ -83,8 +83,10 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
     }
 }
 
-pub(super) fn check(out: &egui::FullOutput, ppp: f32) {
-    crate::sidebar::assert_sidebar_shapes(&out.shapes);
+/// The shape, hairline and default-look audits of a frame drawn for `platform` (the
+/// harness's pinned one).
+pub(super) fn check(out: &egui::FullOutput, ppp: f32, platform: crate::shortcuts::Platform) {
+    crate::sidebar::assert_sidebar_shapes(&out.shapes, platform);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);
 }
@@ -211,7 +213,7 @@ fn whole_app_audit_at_scales() {
     ];
     for h in &mut states {
         for ppp in [1.0, 1.5, 2.0] {
-            check(&shot(h, size, ppp), ppp);
+            check(&shot(h, size, ppp), ppp, h.view.platform);
         }
     }
 }
@@ -232,7 +234,7 @@ fn narrow_window_layout() {
     for ppp in [1.0, 2.0] {
         let mut h = main_state();
         let out = shot(&mut h, size, ppp);
-        check(&out, ppp);
+        check(&out, ppp, h.view.platform);
         for s in flat(&out) {
             if let Shape::Text(t) = s {
                 let r = t.visual_bounding_rect();
@@ -279,5 +281,5 @@ fn no_default_egui_look() {
             .any(|s| matches!(s, Shape::Text(t) if t.galley.text().contains("Delete worktree"))),
         "context menu open"
     );
-    check(&out, 1.0);
+    check(&out, 1.0, h.view.platform);
 }
