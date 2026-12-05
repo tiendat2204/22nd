@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
@@ -21,7 +21,7 @@ use crate::chrome;
 use crate::controls;
 use crate::dialogs;
 use crate::diff_view::{DiffView, Outcome};
-use crate::draw::{self, mono, spans, UI};
+use crate::draw::{self, mono, spans};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
@@ -30,6 +30,7 @@ use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
+use crate::settings::{Prefs, Settings, SharedSettings};
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
@@ -38,6 +39,7 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
+use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
@@ -63,6 +65,12 @@ const DETAIL_POLL: Duration = Duration::from_secs(1);
 /// How long the selection must rest before an open CHANGES view moves to it.
 const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// How long the settings rest before `settings.json` is written.
+pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
+    settings.lock().unwrap_or_else(|e| e.into_inner())
+}
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
 const EPOCH_RETRY: Duration = Duration::from_millis(250);
@@ -369,9 +377,16 @@ pub struct WorkspaceView {
     /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
     /// Mac so their Cmd chords mean the same on any host).
     platform: Platform,
-    /// Light, dark or follow the OS; applied at the top of every frame. From
-    /// `TWENTY2ND_SCHEME` until Settings chooses it.
-    scheme: Scheme,
+    /// `settings.json`, shared with the Settings window; read once per frame into `prefs`.
+    settings: SharedSettings,
+    /// Where `settings.json` is saved; `None` until `set_settings` (nothing is written).
+    settings_root: Option<PathBuf>,
+    /// The settings as of the top of this frame (scheme resolved through `scheme_override`).
+    prefs: Prefs,
+    /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
+    scheme_override: Option<Scheme>,
+    /// When a settings change started the save debounce.
+    settings_changed_at: Option<Instant>,
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
     jobs: Jobs,
@@ -502,7 +517,11 @@ impl WorkspaceView {
         let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
             platform: Platform::CURRENT,
-            scheme: theme::scheme_from_env(),
+            settings: Arc::new(Mutex::new(Settings::default())),
+            settings_root: None,
+            prefs: Prefs::default(),
+            scheme_override: theme::scheme_override(),
+            settings_changed_at: None,
             backend,
             ws,
             jobs: Jobs::new(ctx.clone()),
@@ -752,6 +771,32 @@ impl WorkspaceView {
         self.zoomed_alive = alive;
     }
 
+    /// Use `settings` (loaded from `root/settings.json`) from the next frame on.
+    pub fn set_settings(&mut self, settings: SharedSettings, root: PathBuf) {
+        self.settings = settings;
+        self.settings_root = Some(root);
+    }
+
+    /// A setting changed: save `settings.json` after `SETTINGS_SAVE_DEBOUNCE` of quiet.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Settings window calls it (phase 3)")
+    )]
+    pub(crate) fn settings_changed(&mut self) {
+        self.settings_changed_at = Some(Instant::now());
+    }
+
+    fn save_settings_now(&mut self) {
+        self.settings_changed_at = None;
+        let Some(root) = &self.settings_root else {
+            return;
+        };
+        let settings = lock_settings(&self.settings).clone();
+        if let Err(e) = settings.save(root) {
+            eprintln!("22nd: saving settings failed: {e}");
+        }
+    }
+
     fn save_now(&mut self) {
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
@@ -762,7 +807,9 @@ impl WorkspaceView {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
-        theme::apply(&ctx, self.scheme);
+        self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
+        theme::apply(&ctx, self.prefs.scheme);
+        fonts::set_ui_text_size(self.prefs.ui_text_size);
         self.check_epoch(&ctx);
         self.poll_spawns();
         self.poll_closing();
@@ -868,6 +915,14 @@ impl WorkspaceView {
     }
 
     fn maybe_save(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some(at) = self.settings_changed_at {
+            let due = at + SETTINGS_SAVE_DEBOUNCE;
+            if now >= due {
+                self.save_settings_now();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
         if let Some(at) = self.changed_at {
             let due = at + SAVE_DEBOUNCE;
             if now >= due {
@@ -2717,7 +2772,7 @@ impl WorkspaceView {
                     body.center(),
                     Align2::CENTER_CENTER,
                     "starting…",
-                    mono(UI),
+                    mono(draw::ui_size()),
                     t().faint,
                 );
                 continue;
@@ -3770,7 +3825,7 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
             egui::pos2(rect.min.x + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             name,
-            mono(UI),
+            mono(draw::ui_size()),
             if selected { t().fg } else { t().dim },
         );
     }
@@ -3885,6 +3940,9 @@ impl Drop for WorkspaceView {
     fn drop(&mut self) {
         if self.changed_at.is_some() {
             self.save_now();
+        }
+        if self.settings_changed_at.is_some() {
+            self.save_settings_now();
         }
     }
 }
@@ -4012,9 +4070,9 @@ fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
     ];
     let w = parts
         .iter()
-        .map(|(t, _, _)| draw::width(painter, t, mono(UI)))
+        .map(|(t, _, _)| draw::width(painter, t, mono(draw::ui_size())))
         .sum::<f32>();
-    let cell = draw::width(painter, "M", mono(UI));
+    let cell = draw::width(painter, "M", mono(draw::ui_size()));
     let line = Rect::from_min_size(
         card.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
         egui::vec2(w + cell + 24.0, 24.0),
@@ -4442,7 +4500,12 @@ mod tests {
             // The tests press Mac chords: pin the Mac table whatever the host.
             view.platform = Platform::Mac;
             // Tests see 22nd Dark whatever `TWENTY2ND_SCHEME` says.
-            view.scheme = Scheme::Dark;
+            view.scheme_override = None;
+            let settings = Settings {
+                scheme: Scheme::Dark,
+                ..Default::default()
+            };
+            view.set_settings(Arc::new(Mutex::new(settings)), dir.path().to_path_buf());
             let scope_of = Arc::clone(&backend);
             view.set_epoch_source(
                 Arc::new(move || *lock(&epoch_of.epoch)),
@@ -6099,6 +6162,45 @@ mod tests {
         h.backend.restart_daemon();
         h.frame(vec![]);
         assert!(h.view.session_detail(id).is_none());
+    }
+
+    /// Review Focus 2: a setting changed and the view dropped inside the save debounce is on
+    /// disk for the next launch.
+    #[test]
+    fn pending_change_is_saved_on_drop() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        lock_settings(&h.view.settings).font_size = 18.5;
+        h.view.settings_changed();
+        let root = h.view.settings_root.clone().expect("harness root");
+        assert!(!Settings::path(&root).exists(), "saved before the debounce");
+        let Harness { view, _dir, .. } = h;
+        drop(view);
+        assert_eq!(Settings::load(&root).font_size, 18.5);
+    }
+
+    /// A change is written once the debounce has passed, without dropping the view.
+    #[test]
+    fn settings_change_is_saved_after_the_debounce() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        let root = h.view.settings_root.clone().expect("harness root");
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(Settings::load(&root).cursor_blink);
+        assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// The Harness pins Dark through the settings, whatever `TWENTY2ND_SCHEME` says.
+    #[test]
+    fn harness_runs_dark_through_settings() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        assert_eq!(h.view.prefs.scheme, Scheme::Dark);
+        assert_eq!(lock_settings(&h.view.settings).scheme, Scheme::Dark);
+        assert_eq!(t().name, "22nd Dark");
     }
 
     /// The Accounts screen, the quota switches and the per-session account.
