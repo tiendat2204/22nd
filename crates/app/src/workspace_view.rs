@@ -1091,7 +1091,11 @@ impl WorkspaceView {
         let mut settings = lock_settings(&shared);
         let mut rows = Rows::default();
         let data_root = self.settings_root.clone().unwrap_or_default();
-        let themes = ThemeStore::new(&data_root);
+        // No root known: no store folder, never a relative `themes/` (review C4).
+        let themes = self
+            .settings_root
+            .as_deref()
+            .map_or_else(ThemeStore::none, ThemeStore::new);
         let mut cx = PageCx {
             settings: &mut settings,
             rows: &mut rows,
