@@ -51,7 +51,11 @@ const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
 /// Smallest tab group a group split may create: a minimum pane under a tab bar.
 /// Narrowest a group may be dragged to: its bar keeps `…` and a slice of the active tab.
 const MIN_GROUP_W: f32 = 140.0;
-const MIN_GROUP: egui::Vec2 = egui::vec2(MIN_PANE.x, group_view::BAR_H + MIN_PANE.y);
+/// A group's smallest size: its bar over a minimum pane with the pane gap around it.
+const MIN_GROUP: egui::Vec2 = egui::vec2(
+    MIN_PANE.x + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
+    group_view::BAR_H + MIN_PANE.y + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
+);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
@@ -2480,11 +2484,11 @@ impl WorkspaceView {
         let painter = ui.painter_at(body);
         if self.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
-            empty_state(&painter, body, "reconnecting…");
+            empty_state(&painter, area, "reconnecting…");
             return;
         }
         let Some(sel) = self.layout.selected.clone() else {
-            empty_state(&painter, body, "⌘O add a repo");
+            empty_state(&painter, area, "⌘O add a repo");
             return;
         };
         let Some(tab) = self
@@ -2495,7 +2499,7 @@ impl WorkspaceView {
             .and_then(|g| g.tabs.get(g.active))
             .cloned()
         else {
-            empty_state(&painter, body, "⌘T new tab");
+            empty_state(&painter, area, "⌘T new tab");
             return;
         };
         let painter = ui.painter_at(area);
@@ -3768,10 +3772,10 @@ fn pane_area(body: Rect, column: Rect) -> Rect {
     Rect::from_min_max(min, max.max(min))
 }
 
-/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on the background.
-fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
-    painter.rect_filled(area, 0.0, t().bg);
-    twenty2nd_ui::paint::hatch_clipped(painter, area);
+/// Empty pane area: a pane card (no hatch: square diagonals would cut its rounded corners)
+/// on the window background, with a prompt line `➜ ~ <hint>` and a block cursor.
+fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
+    painter.rect_filled(card, pane_radius(), t().pane);
     let parts: [(&str, Color32, bool); 3] = [
         ("➜", t().running, false),
         (" ~ ", t().dim, false),
@@ -3783,13 +3787,12 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
         .sum::<f32>();
     let cell = draw::width(painter, "M", mono(UI));
     let line = Rect::from_min_size(
-        area.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
+        card.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
         egui::vec2(w + cell + 24.0, 24.0),
     );
-    if !area.contains_rect(line) {
+    if !card.contains_rect(line) {
         return;
     }
-    painter.rect_filled(line, 0.0, t().bg);
     let end = spans(
         painter,
         egui::pos2(line.min.x + 8.0, line.center().y),
@@ -5127,6 +5130,44 @@ mod tests {
             has_window(&c.shape, body, &mut window);
         }
         assert!(window, "window background behind the panes");
+    }
+
+    #[test]
+    fn empty_state_is_a_rounded_card_in_the_pane_area() {
+        let mut h = Harness::new();
+        h.view.layout.selected = None;
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        let fills: Vec<_> = pane_shapes(&out)
+            .into_iter()
+            .filter(|r| r.fill.a() > 0)
+            .collect();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_eq!(fills[0].fill, t().pane);
+        assert_eq!(fills[0].rect, pane_area_of(&h));
+        // No square `bg` sheet over the body any more.
+        let body = h.view.group_bodies[0].1;
+        let mut square_bg = false;
+        fn walk(s: &egui::Shape, body: Rect, found: &mut bool) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, body, found)),
+                egui::Shape::Rect(r) if r.fill == t().bg && r.rect.contains_rect(body) => {
+                    *found = true;
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, body, &mut square_bg);
+        }
+        assert!(!square_bg);
+    }
+
+    #[test]
+    fn a_minimum_group_still_holds_a_minimum_pane() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        const { assert!(MIN_GROUP.x >= MIN_PANE.x + 2.0 * GAP) };
+        const { assert!(MIN_GROUP.y >= group_view::BAR_H + MIN_PANE.y + 2.0 * GAP) };
     }
 
     #[test]
