@@ -509,12 +509,8 @@ fn counts_block(ui: &egui::Ui, painter: &Painter, rect: Rect, counts: StatusCoun
         if r.max.y > rect.max.y + 0.5 {
             break;
         }
-        // The spinner only animates while someone runs.
-        let kind = if kind == MarkKind::Running && n == 0 {
-            MarkKind::Idle
-        } else {
-            kind
-        };
+        // Colour only with meaning: a zero count gets the faint idle dot (and no spinner).
+        let kind = if n == 0 { MarkKind::Idle } else { kind };
         status_mark(
             painter,
             pos2(r.min.x + PAD + 6.0, r.center().y),
@@ -992,19 +988,50 @@ fn worktree_row(
 }
 
 /// The shape audit for a frame that includes the sidebar: everything outside it must be square;
-/// the sidebar may round its fills and paint status-mark circles (mockup v5), nothing else.
+/// inside the sidebar (clip rect within the frame's sidebar rect, both axes) the only
+/// exceptions are rects rounded by exactly [`RADIUS`] and the status-mark circles (mockup v5).
 #[cfg(test)]
 pub(crate) fn assert_sidebar_shapes(shapes: &[egui::epaint::ClippedShape]) {
+    // The window is the union of the clip rects (the root layer clips to the screen).
+    let screen = shapes
+        .iter()
+        .map(|s| s.clip_rect)
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let sidebar = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+    assert_shapes_with_sidebar(shapes, sidebar);
+}
+
+/// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
+#[cfg(test)]
+pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], sidebar: Rect) {
     use twenty2nd_ui::audit::{audit, Violation};
-    let side_w = twenty2nd_ui::tokens::LAYOUT_SIDEBAR_WIDTH + 0.5;
+    let sidebar = sidebar.expand(0.5);
     let (side, rest): (Vec<_>, Vec<_>) = shapes
         .iter()
         .cloned()
-        .partition(|s| s.clip_rect.max.x <= side_w);
+        .partition(|s| sidebar.contains_rect(s.clip_rect));
     twenty2nd_ui::audit::assert_portfolio_shapes(&rest);
+    // Rects rounded by the sidebar radius are fine: square them for the audit.
+    fn square_ours(shape: &mut egui::Shape) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter_mut().for_each(square_ours),
+            egui::Shape::Rect(r) if r.corner_radius == radius() => {
+                r.corner_radius = CornerRadius::ZERO;
+            }
+            _ => {}
+        }
+    }
+    let side: Vec<_> = side
+        .into_iter()
+        .map(|mut s| {
+            square_ours(&mut s.shape);
+            s
+        })
+        .collect();
     let bad: Vec<Violation> = audit(&side)
         .into_iter()
-        .filter(|v| !matches!(v, Violation::RoundedRect(_) | Violation::Circle(_)))
+        .filter(|v| !matches!(v, Violation::Circle(_)))
         .collect();
     assert!(bad.is_empty(), "sidebar shapes: {bad:?}");
 }
@@ -1575,13 +1602,69 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_audit_allows_only_its_radius_inside_the_sidebar() {
+        use egui::epaint::{ClippedShape, RectShape};
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let side = crate::chrome::frame_layout(screen, crate::shortcuts::Platform::CURRENT).sidebar;
+        let shape = |clip: Rect, radius: u8| ClippedShape {
+            clip_rect: clip,
+            shape: egui::Shape::Rect(RectShape::filled(
+                Rect::from_min_size(clip.min, vec2(10.0, 10.0)),
+                CornerRadius::same(radius),
+                t().surface,
+            )),
+            transform_after_tessellation: Default::default(),
+        };
+        let root = ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Noop,
+            transform_after_tessellation: Default::default(),
+        };
+        let ok = vec![root.clone(), shape(side, RADIUS as u8)];
+        assert_sidebar_shapes(&ok);
+        let fails = |shapes: Vec<ClippedShape>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_sidebar_shapes(&shapes)
+            }))
+            .is_err()
+        };
+        // Another radius in the sidebar, or the sidebar radius outside it (below it in y).
+        assert!(fails(vec![root.clone(), shape(side, 3)]));
+        let below = Rect::from_min_size(pos2(0.0, side.max.y + 1.0), vec2(200.0, 20.0));
+        assert!(fails(vec![root, shape(below, RADIUS as u8)]));
+    }
+
+    #[test]
+    fn zero_counts_get_the_idle_dot() {
+        let mut model = demo_model(&[1]);
+        model.repos[0].worktrees.clear();
+        model.counts = StatusCounts::default();
+        let counts = side_regions(r(0.0, 36.0, SIDE, 876.0)).counts;
+        let colored: Vec<Color32> = flat(&render(&model, 1.0, None).shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Circle(c) if counts.contains(c.center) => Some(c.fill),
+                egui::Shape::Path(p) if p.points.iter().any(|q| counts.contains(*q)) => {
+                    match p.stroke.color {
+                        egui::epaint::ColorMode::Solid(c) => Some(c),
+                        egui::epaint::ColorMode::UV(_) => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        let idle = t().faint.gamma_multiply(0.55);
+        assert_eq!(colored, vec![idle; 3], "{colored:?}");
+    }
+
+    #[test]
     fn sidebar_passes_audit() {
         let model = demo_model(&[3, 3, 2, 2, 1]);
         for ppp in [1.0, 1.5, 2.0] {
             // Pointer over a row of the first repo: hover fill and the trash plate.
             let y = row_center_y(&model, ListRow::Worktree(0, 2));
             let out = render(&model, ppp, Some(pos2(100.0, y)));
-            assert_sidebar_shapes(&out.shapes);
+            assert_shapes_with_sidebar(&out.shapes, r(0.0, 36.0, SIDE, 876.0));
         }
     }
 }

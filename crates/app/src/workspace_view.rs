@@ -753,6 +753,8 @@ impl WorkspaceView {
             self.agent_accounts.counts(),
             self.agent_accounts.unknown_counts(),
         );
+        // Before the Accounts screen may return early: runs ending behind it still latch Done.
+        self.update_pane_statuses(ui.ctx());
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
             self.popover.close();
@@ -785,7 +787,6 @@ impl WorkspaceView {
             chrome::title_cell(ui, frame.title_cell);
         }
         let side = frame.sidebar;
-        self.update_pane_statuses();
         let model = self.sidebar_model();
         self.reveal_selected = false;
         for action in sidebar::show(ui, side, &model) {
@@ -2105,20 +2106,13 @@ impl WorkspaceView {
         }
     }
 
-    /// The session with keyboard focus: the selected worktree's active tab's focused pane.
-    fn focused_session(&self) -> Option<SessionId> {
-        self.layout
-            .selected
-            .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
-            .and_then(|w| w.active_tab())
-            .and_then(Tab::focused_session)
-    }
-
-    /// Feed every session's agent status to the tracker (it latches Done on unfocused panes)
-    /// and forget sessions that are gone.
-    fn update_pane_statuses(&mut self) {
-        let focused = self.focused_session();
+    /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
+    /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
+    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// focused, as for notifications).
+    fn update_pane_statuses(&mut self, ctx: &egui::Context) {
+        let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let focused = self.focused_session_now().filter(|_| window);
         let mut next = HashMap::with_capacity(self.infos.len());
         for (id, info) in &self.infos {
             let status = self

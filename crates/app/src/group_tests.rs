@@ -581,3 +581,103 @@ fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
     assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Idle));
     assert_eq!(c.done, 0);
 }
+
+/// One frame with the OS window focused or not.
+fn frame_window(h: &mut Harness, focused: bool) {
+    h.time += 0.1;
+    let mut input = egui::RawInput {
+        time: Some(h.time),
+        screen_rect: Some(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(focused);
+    let view = &mut h.view;
+    let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
+    out.textures_delta.clear();
+}
+
+/// Set the agent status of `id` in the backend and the view.
+fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
+    let status = twenty2nd_proto::AgentStatus {
+        agent: Some(AgentKind::Claude),
+        state,
+        attention: false,
+    };
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status = status;
+    }
+    h.view.infos.get_mut(&id).unwrap().status = status;
+}
+
+fn selected_mark(h: &Harness) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+    let model = h.view.sidebar_model();
+    model.repos[0]
+        .worktrees
+        .iter()
+        .find(|w| w.path == Path::new("/r/app-x"))
+        .and_then(|w| w.mark)
+}
+
+/// The selected worktree's focused pane, with a run in it.
+fn running_selected_pane() -> (Harness, SessionId) {
+    let mut h = two_groups();
+    let id = h.view.focused_pane_session().unwrap();
+    set_agent(&mut h, id, AgentState::Running);
+    h.frame(vec![]);
+    assert_eq!(
+        selected_mark(&h),
+        Some(twenty2nd_ui::status_mark::MarkKind::Running)
+    );
+    (h, id)
+}
+
+#[test]
+fn a_run_ending_in_the_background_is_done() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    // 22nd is in the background: the focused pane is not being watched.
+    frame_window(&mut h, false);
+    set_agent(&mut h, id, AgentState::Waiting);
+    frame_window(&mut h, false);
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+    assert_eq!(h.view.sidebar_model().counts.done, 1);
+    // Back to the window: seen, Idle.
+    frame_window(&mut h, true);
+    assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
+}
+
+#[test]
+fn a_run_ending_behind_changes_is_done() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    h.view.open_changes();
+    h.frame(vec![]);
+    set_agent(&mut h, id, AgentState::Waiting);
+    h.frame(vec![]);
+    assert!(h.view.changes.is_some());
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+}
+
+#[test]
+fn a_run_ending_behind_the_accounts_screen_stays_done_until_seen() {
+    use twenty2nd_ui::status_mark::MarkKind;
+    let (mut h, id) = running_selected_pane();
+    h.view.accounts.open_screen();
+    h.frame(vec![]);
+    set_agent(&mut h, id, AgentState::Waiting);
+    h.frame(vec![]);
+    assert!(h.view.accounts.screen_open());
+    h.view.accounts.close_screen();
+    // The model built for the first frame after closing still shows Done.
+    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
+    h.frame(vec![]);
+    // That frame showed the pane focused again: now it has been seen.
+    assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
+}
