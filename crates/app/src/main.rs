@@ -33,6 +33,7 @@ mod quota_popover;
 mod raster;
 mod selection;
 mod session_accounts;
+mod settings;
 mod shortcuts;
 mod sidebar;
 mod status_line;
@@ -44,7 +45,7 @@ mod theme;
 mod wiring;
 mod workspace_view;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use twenty2nd_proto::paths::Paths;
@@ -64,21 +65,32 @@ struct App {
     #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
-    /// Light, Dark or Auto (`TWENTY2ND_SCHEME` until Settings), applied every frame whatever
-    /// the stage, so the daemon gate follows it too.
-    scheme: theme::Scheme,
+    /// `settings.json`, shared with the view; the daemon gate takes its scheme from it (the
+    /// view applies it itself once running).
+    #[cfg(unix)]
+    settings: settings::SharedSettings,
 }
 
 impl App {
     #[cfg(unix)]
     fn start(&mut self, ctx: &egui::Context, wiring: wiring::Wiring) {
         self.quit = daemon_gate::QuitGuard::new(wiring.in_process);
-        self.stage = Stage::Running(Box::new(start_view(ctx, wiring, &self.paths)));
+        self.stage = Stage::Running(Box::new(start_view(
+            ctx,
+            wiring,
+            &self.paths,
+            Arc::clone(&self.settings),
+        )));
     }
 }
 
 /// The workspace on `wiring`, with accounts when `$HOME` is known.
-fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> WorkspaceView {
+fn start_view(
+    ctx: &egui::Context,
+    wiring: wiring::Wiring,
+    paths: &Paths,
+    settings: settings::SharedSettings,
+) -> WorkspaceView {
     let wiring::Wiring {
         backend,
         ws,
@@ -90,6 +102,7 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
     let repaint = ctx.clone();
     backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
     let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
+    view.set_settings(settings, paths.root.clone());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
     view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
@@ -117,10 +130,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
-        theme::apply(&ctx, self.scheme);
         match &mut self.stage {
             #[cfg(unix)]
             Stage::Gate(gate) => {
+                let saved = self
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scheme;
+                theme::apply(&ctx, theme::scheme_override().unwrap_or(saved));
                 if let Some(wiring) = gate.ui(ui) {
                     self.start(&ctx, wiring);
                 }
@@ -240,6 +258,8 @@ fn main() -> eframe::Result {
     install_panic_log(paths.root.clone());
     #[cfg(windows)]
     let log_root = paths.root.clone();
+    let settings: settings::SharedSettings =
+        Arc::new(Mutex::new(settings::Settings::load(&paths.root)));
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
     #[cfg_attr(
@@ -274,7 +294,7 @@ fn main() -> eframe::Result {
             let (stage, quit) = match startup {
                 wiring::Startup::Ready(wiring) => {
                     let quit = daemon_gate::QuitGuard::new(wiring.in_process);
-                    let view = start_view(&cc.egui_ctx, wiring, &paths);
+                    let view = start_view(&cc.egui_ctx, wiring, &paths, Arc::clone(&settings));
                     (Stage::Running(Box::new(view)), quit)
                 }
                 #[cfg(unix)]
@@ -288,7 +308,8 @@ fn main() -> eframe::Result {
                 #[cfg(unix)]
                 paths,
                 quit,
-                scheme: theme::scheme_from_env(),
+                #[cfg(unix)]
+                settings,
             };
             Ok(Box::new(app))
         }),

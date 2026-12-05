@@ -6,8 +6,13 @@ use eframe::egui::{
 
 use crate::theme::MONO_BOLD;
 
-/// UI text size (chrome, not terminal cells).
-pub const UI: f32 = twenty2nd_ui::tokens::FONT_BODY_SIZE;
+/// UI text size (chrome, not terminal cells): the body token stepped by the text-size setting.
+pub fn ui_size() -> f32 {
+    twenty2nd_ui::fonts::chrome_size(
+        twenty2nd_ui::tokens::FONT_BODY_SIZE,
+        twenty2nd_ui::fonts::ui_text_size(),
+    )
+}
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -24,7 +29,11 @@ pub fn spans(painter: &Painter, pos: Pos2, parts: &[(&str, Color32, bool)]) -> f
             s,
             0.0,
             TextFormat {
-                font_id: if *is_bold { bold(UI) } else { mono(UI) },
+                font_id: if *is_bold {
+                    bold(ui_size())
+                } else {
+                    mono(ui_size())
+                },
                 color: *color,
                 ..Default::default()
             },
