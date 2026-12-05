@@ -12,6 +12,7 @@ use crate::settings::{
 /// Every row label this page draws (the search index).
 pub const LABELS: &[&str] = &[
     "Colour scheme",
+    "Tint with theme",
     "UI text size",
     "Tab bar position",
     "Tab bar behaviour",
@@ -80,6 +81,13 @@ pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
                 (Scheme::Light, "Light"),
                 (Scheme::Dark, "Dark"),
             ],
+        );
+        toggle_row(
+            ui,
+            rows,
+            "Tint with theme",
+            Some("Sidebar and tab bar take the theme's colour"),
+            &mut s.tint_with_theme,
         );
         segmented_row(
             ui,
@@ -193,6 +201,7 @@ pub(crate) mod tests {
     use crate::accounts_panel::AccountsPanel;
     use crate::settings::Settings;
     use crate::shortcuts::Platform;
+    use crate::theme_store::ThemeStore;
     use crate::workspace_view::notify_glue::NotifyGlue;
 
     const LEFT: f32 = 20.0;
@@ -258,12 +267,17 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn run(&mut self, events: Vec<Event>) -> FullOutput {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 1400.0))),
+            self.run_input(RawInput {
                 events,
                 ..Default::default()
-            };
+            })
+        }
+
+        /// One pass with `input` (its screen is always the fixture's).
+        pub(crate) fn run_input(&mut self, mut input: RawInput) -> FullOutput {
+            input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 1400.0)));
             let draw = self.draw;
+            let themes = ThemeStore::new(self.root.path());
             let mut cx = PageCx {
                 settings: &mut self.settings,
                 rows: &mut self.rows,
@@ -271,6 +285,7 @@ pub(crate) mod tests {
                 notify: &mut self.notify,
                 data_root: self.root.path(),
                 platform: self.platform,
+                themes: &themes,
             };
             let mut out = self.ctx.run_ui(input, |ui| {
                 ui.scope_builder(
@@ -434,6 +449,24 @@ pub(crate) mod tests {
         }
         let stored = dimming_options(Some(30));
         assert!(stored.iter().any(|(v, _)| *v == Some(30)));
+    }
+
+    #[test]
+    fn tint_row_toggles_setting() {
+        let mut fx = fx();
+        assert!(fx.settings.tint_with_theme, "on by default");
+        let out = fx.run(vec![]);
+        let all = texts(&out);
+        let y = |t: &str| all.iter().find(|(s, _)| s == t).expect(t).1.center().y;
+        assert!(y("Colour scheme") < y("Tint with theme"));
+        assert!(y("Tint with theme") < y("UI text size"));
+        assert!(all
+            .iter()
+            .any(|(s, _)| s == "Sidebar and tab bar take the theme's colour"));
+        fx.toggle("Tint with theme");
+        assert!(!fx.settings.tint_with_theme);
+        fx.toggle("Tint with theme");
+        assert!(fx.settings.tint_with_theme);
     }
 
     #[test]

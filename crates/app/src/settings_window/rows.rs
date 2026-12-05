@@ -50,6 +50,8 @@ pub struct Rows {
     pub hits: usize,
     /// A section title waiting for its card (drawn only when the card shows).
     section: Option<String>,
+    /// A note after the waiting section title, in `accent_text` (the Themes page's "in use").
+    section_mark: Option<String>,
     /// Rows shown so far in the card being drawn (the first one has no rule above it).
     card_rows: usize,
     /// Cards drawn so far on this page.
@@ -88,12 +90,20 @@ impl Rows {
 /// A section title (mockup `.sec`) over the next card; it shows only when that card does.
 pub fn section(_ui: &mut Ui, rows: &mut Rows, title: &str) {
     rows.section = Some(title.to_owned());
+    rows.section_mark = None;
+}
+
+/// A [`section`] title followed by `mark` in `accent_text` (mockup `#p-themes`: "· in use").
+pub fn section_marked(ui: &mut Ui, rows: &mut Rows, title: &str, mark: Option<&str>) {
+    section(ui, rows, title);
+    rows.section_mark = mark.map(str::to_owned);
 }
 
 /// A card (mockup `.card`) around the rows `body` draws, with rules between them. Draws
 /// nothing (and takes no room) when none of its rows shows.
 pub fn card(ui: &mut Ui, rows: &mut Rows, body: impl FnOnce(&mut Ui, &mut Rows)) {
     let title = rows.section.take();
+    let mark = rows.section_mark.take();
     let before = rows.hits;
     let top = ui.cursor().min;
     let w = ui.available_width();
@@ -105,6 +115,7 @@ pub fn card(ui: &mut Ui, rows: &mut Rows, body: impl FnOnce(&mut Ui, &mut Rows))
         0.0
     };
     let title_slot = ui.painter().add(Shape::Noop);
+    let mark_slot = ui.painter().add(Shape::Noop);
     let back_slot = ui.painter().add(Shape::Noop);
     let card_min = pos2(top.x, top.y + title_h);
     let mut child = ui.new_child(
@@ -136,8 +147,16 @@ pub fn card(ui: &mut Ui, rows: &mut Rows, body: impl FnOnce(&mut Ui, &mut Rows))
             .painter()
             .layout_no_wrap(title, fonts::strong(LABEL_SIZE), t().fg);
         let pos = pos2(top.x + 4.0, top.y + SECTION_TOP);
+        let after = pos2(pos.x + galley.size().x, pos.y);
         ui.painter()
             .set(title_slot, Shape::galley(pos, galley, t().fg));
+        if let Some(mark) = mark {
+            let mark =
+                ui.painter()
+                    .layout_no_wrap(mark, fonts::strong(LABEL_SIZE), t().accent_text);
+            ui.painter()
+                .set(mark_slot, Shape::galley(after, mark, t().accent_text));
+        }
     }
     ui.advance_cursor_after_rect(Rect::from_min_max(top, card.max));
 }

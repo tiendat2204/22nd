@@ -48,10 +48,51 @@ pub fn seed_from(name: &'static str, c: &ImportedColors) -> ThemeSeed {
     }
 }
 
+/// Windows device names: a file stem equal to one of these (any case, any extension) opens the
+/// device instead of a file.
+const RESERVED: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A short stable hash of `name` (FNV-1a, 24 bits, six hex digits): the same name gives the
+/// same suffix on every run and platform.
+fn short_hash(name: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{:06x}", h & 0x00ff_ffff)
+}
+
 /// The file-name form of a theme name: lowercase ASCII letters and digits, each run of anything
 /// else one `-`, no `-` at either end, at most 48 characters; `theme` when nothing is left.
 /// It can never name a path outside the folder.
+///
+/// A name with non-ASCII characters (dropped here) gets a `-` and a short hash of the whole
+/// name, so two such names that collapse to the same letters (two Japanese names → `theme`)
+/// keep apart. A Windows device name (`con`, `lpt1`, …) gets a `theme-` prefix.
 pub fn slug(name: &str) -> String {
+    let base = ascii_slug(name);
+    let out = if name.is_ascii() {
+        base
+    } else {
+        let hash = short_hash(name);
+        let mut base = base;
+        base.truncate(SLUG_MAX - hash.len() - 1);
+        let base = base.trim_end_matches('-');
+        format!("{base}-{hash}")
+    };
+    if RESERVED.contains(&out.as_str()) {
+        format!("theme-{out}")
+    } else {
+        out
+    }
+}
+
+/// [`slug`] before the hash and device-name rules.
+fn ascii_slug(name: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
     for ch in name.chars() {
@@ -119,13 +160,15 @@ pub struct ThemeStore {
 
 /// What [`ThemeStore::import`] added.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "the Themes page (phase 4, task 4) reads it")]
 pub struct Imported {
     /// `imported-<slug>`, what `settings.json` stores.
     pub id: String,
     pub name: String,
     /// Which list it joined.
     pub dark: bool,
+    /// The copy in `themes/` was written. When false the theme works until 22nd quits, and a
+    /// stored choice of it falls back next launch.
+    pub stored: bool,
 }
 
 impl ThemeStore {
@@ -168,7 +211,8 @@ impl ThemeStore {
                     register(&id_for(&slug(stem)), &name, &colors);
                     count += 1;
                 }
-                None => eprintln!("22nd: skipping theme file {file}: not a readable theme"),
+                // `{:?}`: the name is untrusted; escapes cannot reach the terminal.
+                None => eprintln!("22nd: skipping theme file {file:?}: not a readable theme"),
             }
         }
         count
@@ -181,7 +225,6 @@ impl ThemeStore {
     /// A file that cannot be read counts as [`ImportError::NotATheme`]. When the copy cannot be
     /// written the theme is still registered for this run (and the failure logged): the owner
     /// sees it now, and a stored choice of it falls back next launch.
-    #[allow(dead_code, reason = "the Themes page (phase 4, task 4) calls it")]
     pub fn import(&self, src: &Path) -> Result<Imported, ImportError> {
         let meta = std::fs::metadata(src).map_err(|_| ImportError::NotATheme)?;
         if !meta.is_file() {
@@ -199,23 +242,24 @@ impl ThemeStore {
         let name = clean_name(&stem);
         let slug = slug(&name);
         let id = id_for(&slug);
-        if let Err(e) = self.write(&slug, &to_ghostty(&name, &colors)) {
-            eprintln!("22nd: storing imported theme {slug}.{EXT} failed: {e}");
-        }
+        let stored = match self.write(&slug, &to_ghostty(&name, &colors)) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("22nd: storing imported theme {slug:?}.{EXT} failed: {e}");
+                false
+            }
+        };
         let theme = register(&id, &name, &colors);
         Ok(Imported {
             id,
             name,
             dark: theme.dark,
+            stored,
         })
     }
 
     /// Write `<dir>/<slug>.theme` through a temp file in the same folder (never a `.theme`
     /// name, so [`Self::load_all`] cannot pick up a half-written one).
-    #[allow(
-        dead_code,
-        reason = "the Themes page (phase 4, task 4) imports through it"
-    )]
     fn write(&self, slug: &str, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -238,7 +282,6 @@ impl ThemeStore {
 
 /// Make `id` the chosen theme of the list it belongs to (dark or light). An unknown id changes
 /// nothing.
-#[allow(dead_code, reason = "the Themes page (phase 4, task 4) calls it")]
 pub fn choose(settings: &mut Settings, id: &str) {
     let Some(theme) = find(id) else {
         return;
@@ -511,10 +554,90 @@ mod tests {
         assert_eq!(slug("+++"), "theme");
         assert_eq!(slug(""), "theme");
         assert_eq!(slug("../../etc/passwd"), "etc-passwd");
-        assert_eq!(slug("Café Ñoño"), "caf-o-o");
         let long = slug(&"ab ".repeat(40));
         assert!(long.len() <= 48, "{long}");
         assert!(!long.ends_with('-'), "{long}");
+    }
+
+    /// Carry-over: a Windows device name never becomes a file stem.
+    #[test]
+    fn slug_avoids_windows_device_names() {
+        for name in [
+            "con", "PRN", "Aux", "nul", "COM1", "com9", "lpt1", "LPT9", "con!",
+        ] {
+            let s = slug(name);
+            assert_eq!(
+                s,
+                format!("theme-{}", name.trim_end_matches('!').to_lowercase())
+            );
+        }
+        assert_eq!(slug("console"), "console");
+        assert_eq!(slug("com10"), "com10");
+        let (root, src) = (tempdir(), tempdir());
+        let got = ThemeStore::new(root.path())
+            .import(&source(src.path(), "CON", "background = #101010\n"))
+            .unwrap();
+        assert_eq!(got.id, "imported-theme-con");
+        assert!(got.stored);
+        assert_eq!(files(&root.path().join("themes")), vec!["theme-con.theme"]);
+    }
+
+    /// Carry-over: non-ASCII names that collapse to the same letters keep apart, and the same
+    /// name always gives the same slug (re-import still replaces).
+    #[test]
+    fn non_ascii_names_get_a_stable_hash() {
+        let a = slug("夜の海");
+        let b = slug("朝の森");
+        assert_ne!(a, b);
+        assert!(
+            a.starts_with("theme-") && b.starts_with("theme-"),
+            "{a} {b}"
+        );
+        assert_eq!(a, slug("夜の海"), "stable");
+        assert!(a
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'));
+        let c = slug("Café Ñoño");
+        assert!(c.starts_with("caf-o-o-"), "{c}");
+        assert_eq!(c.len(), "caf-o-o-".len() + 6);
+        assert_ne!(c, slug("Cafè Ñoño"));
+        let long = slug(&("é".repeat(10) + &"ab ".repeat(40)));
+        assert!(long.len() <= 48, "{long}");
+        assert!(!long.contains("--"), "{long}");
+        let (root, src) = (tempdir(), tempdir());
+        let store = ThemeStore::new(root.path());
+        let x = store
+            .import(&source(src.path(), "夜の海", "background = #101010\n"))
+            .unwrap();
+        let y = store
+            .import(&source(src.path(), "朝の森", "background = #202020\n"))
+            .unwrap();
+        assert_ne!(x.id, y.id);
+        assert_eq!(files(&root.path().join("themes")).len(), 2);
+        assert_eq!(find(&x.id).unwrap().bg, hex(0x101010));
+        assert_eq!(find(&y.id).unwrap().bg, hex(0x202020));
+    }
+
+    /// Carry-over: a copy that cannot be written still imports, and says so.
+    #[test]
+    fn import_reports_whether_it_was_stored() {
+        let (root, src) = (tempdir(), tempdir());
+        // `themes` is a file, so the folder cannot be made.
+        std::fs::write(root.path().join("themes"), "").unwrap();
+        let got = ThemeStore::new(root.path())
+            .import(&source(
+                src.path(),
+                "Store Unsaved",
+                "background = #101010\n",
+            ))
+            .unwrap();
+        assert!(!got.stored);
+        assert_eq!(find(&got.id).unwrap().bg, hex(0x101010));
+        let root2 = tempdir();
+        let ok = ThemeStore::new(root2.path())
+            .import(&source(src.path(), "Store Saved", "background = #101010\n"))
+            .unwrap();
+        assert!(ok.stored);
     }
 
     #[test]
