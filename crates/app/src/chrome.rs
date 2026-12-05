@@ -12,7 +12,7 @@ use twenty2nd_ui::tokens::{
     LAYOUT_TITLE_HEIGHT,
 };
 
-use crate::settings::{TabBarPosition, Visibility};
+use crate::settings::Visibility;
 use crate::theme::t;
 
 /// Where the frame stays opaque under Glass (the pane region and the status line); `None` in
