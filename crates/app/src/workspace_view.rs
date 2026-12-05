@@ -41,6 +41,7 @@ use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t, Scheme};
+use crate::theme_store::ThemeStore;
 use crate::update_check::{self, UpdateChecker, UpdateState};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
@@ -1036,6 +1037,7 @@ impl WorkspaceView {
         let mut settings = lock_settings(&shared);
         let mut rows = Rows::default();
         let data_root = self.settings_root.clone().unwrap_or_default();
+        let themes = ThemeStore::new(&data_root);
         let mut cx = PageCx {
             settings: &mut settings,
             rows: &mut rows,
@@ -1044,6 +1046,7 @@ impl WorkspaceView {
             data_root: &data_root,
             platform: self.platform,
             updates: &self.updates,
+            themes: &themes,
         };
         let changed = self.settings_window.show(ctx, daemon, &mut cx);
         drop(settings);

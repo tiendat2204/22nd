@@ -13,6 +13,7 @@ pub mod notifications;
 pub mod rows;
 pub mod shortcuts;
 pub mod terminal;
+pub mod themes;
 
 use std::path::Path;
 
@@ -30,6 +31,7 @@ use crate::accounts_panel::AccountsPanel;
 use crate::draw::mono;
 use crate::settings::Settings;
 use crate::shortcuts::Platform;
+use crate::theme_store::ThemeStore;
 use crate::update_check::UpdateChecker;
 use crate::workspace_view::notify_glue::NotifyGlue;
 
@@ -62,7 +64,6 @@ pub enum Page {
     Accounts,
     General,
     Interface,
-    /// Phase 4: listed in order but not drawn yet.
     Themes,
     Terminal,
     Shortcuts,
@@ -81,9 +82,9 @@ impl Page {
         Page::Notifications,
     ];
 
-    /// Drawn in the list (Themes waits for phase 4).
+    /// Drawn in the list (every page is, since phase 4 drew Themes).
     pub fn visible(self) -> bool {
-        self != Page::Themes
+        true
     }
 
     pub fn title(self) -> &'static str {
@@ -104,7 +105,7 @@ impl Page {
             Page::Accounts => accounts::LABELS,
             Page::General => general::LABELS,
             Page::Interface => interface::LABELS,
-            Page::Themes => &[],
+            Page::Themes => themes::LABELS,
             Page::Terminal => terminal::LABELS,
             Page::Shortcuts => shortcuts::LABELS,
             Page::Notifications => notifications::LABELS,
@@ -141,7 +142,7 @@ impl Page {
             Page::Accounts => accounts::show(ui, cx),
             Page::General => general::show(ui, cx),
             Page::Interface => interface::show(ui, cx),
-            Page::Themes => {}
+            Page::Themes => themes::show(ui, cx),
             Page::Terminal => terminal::show(ui, cx),
             Page::Shortcuts => shortcuts::show(ui, cx),
             Page::Notifications => notifications::show(ui, cx),
@@ -162,6 +163,8 @@ pub struct PageCx<'a> {
     pub platform: Platform,
     /// The update checker (General's update card reads and starts it).
     pub updates: &'a UpdateChecker,
+    /// The imported-theme folder (the Themes page imports into it).
+    pub themes: &'a ThemeStore,
 }
 
 /// Where the terminals live.

@@ -10,6 +10,7 @@ use super::{DaemonRow, DaemonState, Page, PageCx, SettingsWindow};
 use crate::accounts_panel::AccountsPanel;
 use crate::settings::Settings;
 use crate::shortcuts::Platform;
+use crate::theme_store::ThemeStore;
 use crate::workspace_view::notify_glue::NotifyGlue;
 
 /// What a page borrows.
@@ -20,19 +21,22 @@ struct Fx {
     notify: NotifyGlue,
     root: tempfile::TempDir,
     updates: crate::update_check::UpdateChecker,
+    themes: ThemeStore,
 }
 
 impl Fx {
     fn new() -> Fx {
+        let root = crate::test_env::tempdir();
         Fx {
             settings: Settings::default(),
             rows: Rows::default(),
             accounts: AccountsPanel::disabled(),
             notify: NotifyGlue::inert(),
-            root: crate::test_env::tempdir(),
             updates: crate::update_check::UpdateChecker::new(std::sync::Arc::new(
                 crate::update_check::NoSource,
             )),
+            themes: ThemeStore::new(root.path()),
+            root,
         }
     }
 
@@ -45,6 +49,7 @@ impl Fx {
             data_root: self.root.path(),
             platform,
             updates: &self.updates,
+            themes: &self.themes,
         }
     }
 }
@@ -169,7 +174,7 @@ fn sheet() -> SettingsWindow {
 }
 
 #[test]
-fn page_list_hides_themes() {
+fn page_list_shows_themes() {
     let titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
     assert_eq!(
         titles,
@@ -184,16 +189,12 @@ fn page_list_hides_themes() {
         ]
     );
     let visible: Vec<Page> = Page::ALL.into_iter().filter(|p| p.visible()).collect();
-    assert!(!visible.contains(&Page::Themes));
-    assert_eq!(visible.len(), 6);
+    assert!(visible.contains(&Page::Themes));
+    assert_eq!(visible.len(), 7);
     let ctx = Context::default();
     let mut fx = Fx::new();
     let mut win = sheet();
     let out = frame(&ctx, &mut win, &mut fx, vec![]);
-    assert!(
-        nav_text(&out, "Themes").is_none(),
-        "Themes waits for phase 4"
-    );
     let y = |p: Page| {
         nav_text(&out, p.title())
             .unwrap_or_else(|| panic!("{p:?} in the list"))
@@ -208,7 +209,8 @@ fn page_list_hides_themes() {
     let step = y(Page::General) - y(Page::Accounts);
     assert_eq!(step, 32.0);
     assert_eq!(y(Page::Interface) - y(Page::General), step + 10.0);
-    assert_eq!(y(Page::Terminal) - y(Page::Interface), step + 10.0);
+    assert_eq!(y(Page::Themes) - y(Page::Interface), step);
+    assert_eq!(y(Page::Terminal) - y(Page::Themes), step + 10.0);
     assert_eq!(y(Page::Shortcuts) - y(Page::Terminal), step);
     // The page title in the header; search placeholder and daemon row in the column.
     assert!(has_text(&out, "Search settings"));
@@ -345,6 +347,21 @@ fn search_outline_opens_interface() {
     win.open(Some(Page::Accounts));
     win.set_query("outline");
     assert_eq!(win.page(), Page::Interface);
+}
+
+/// "Import" is a row of the Themes page only.
+#[test]
+fn search_finds_import_row() {
+    let ctx = Context::default();
+    let mut fx = Fx::new();
+    let mut win = sheet();
+    win.open(Some(Page::Accounts));
+    win.set_query("Import");
+    assert_eq!(win.page(), Page::Themes);
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(has_text(&out, "Import a Ghostty or iTerm theme"));
+    assert!(!has_text(&out, "Moss"), "the theme rows are filtered out");
+    assert_ne!(nav_text(&out, "Themes").unwrap().1, t().faint);
 }
 
 /// Review Focus 5.
