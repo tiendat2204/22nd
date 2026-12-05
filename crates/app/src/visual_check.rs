@@ -284,3 +284,48 @@ fn no_default_egui_look() {
     );
     check(&out, 1.0, h.view.platform);
 }
+
+/// The title row's tab bar is capsules (mockup v5 `.capx`): the active one the raised card,
+/// its program icon square and the tab's Running spinner inside it, no `1:` tmux prefix.
+#[test]
+fn title_row_shows_tab_capsules() {
+    let size = egui::vec2(1440.0, 900.0);
+    let mut h = main_state();
+    let out = shot(&mut h, size, 1.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        h.view.platform,
+        false,
+    );
+    let row = frame.tabbar.expand(0.5);
+    let shapes = flat(&out);
+    let card = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Rect(r)
+                if r.corner_radius == egui::CornerRadius::same(tabs::CAP_RADIUS)
+                    && r.blur_width == 0.0
+                    && r.fill == t().card
+                    && row.contains_rect(r.rect) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("an active capsule in the title row");
+    assert!((card.height() - tabs::CAP_H).abs() < 0.01, "{card:?}");
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+        if r.corner_radius == egui::CornerRadius::same(tabs::ICON_RADIUS)
+            && card.contains_rect(r.rect))));
+    let spinner = shapes.iter().any(|s| matches!(s, Shape::Path(p)
+        if p.stroke.color == egui::epaint::ColorMode::Solid(t().running)
+            && card.contains_rect(p.visual_bounding_rect())));
+    assert!(spinner, "the tab's Running mark");
+    for s in &shapes {
+        if let Shape::Text(x) = s {
+            if row.contains_rect(x.visual_bounding_rect()) {
+                assert!(!x.galley.text().starts_with("1:"), "{:?}", x.galley.text());
+            }
+        }
+    }
+}

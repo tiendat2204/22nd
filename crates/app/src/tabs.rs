@@ -1,25 +1,26 @@
-//! tmux-style tab bar (`context-a`): `1:claude*` tabs with an icon and a close plate, the
-//! active tab inverted, a new-tab plate, the hatched drag strip and the group plates (split
-//! right / down, close). One bar per tab group: tabs drag between bars (see [`TabDrag`]).
+//! Tab bar of capsules (mockup v5 `.capx`): each tab a rounded capsule with its program's icon
+//! square, its title and its status mark (close on hover), the active one raised; then a
+//! new-tab plate, the hatched drag strip and the group plates (split right / down, close). One
+//! bar per tab group: tabs drag between bars (see [`TabDrag`]).
 
-use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, PointerButton, Rect, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, PointerButton, Rect, Sense};
 use twenty2nd_proto::{AgentKind, SessionInfo};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
+use twenty2nd_ui::logos::{self, Logo};
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
-use twenty2nd_ui::tokens::{FONT_BODY_SIZE, LAYOUT_TAB_PAD, PLATE_ICON_ONLY, PLATE_SM_ICON_ONLY};
+use twenty2nd_ui::status_mark::{status_mark, MarkKind};
+use twenty2nd_ui::tokens::{PLATE_ICON_ONLY, PLATE_SM_ICON_ONLY};
 use twenty2nd_ui::widgets;
 
 use crate::chrome;
 use crate::controls::{self, Action};
 use crate::draw;
+use crate::pane_status::PaneStatus;
 use crate::theme::t;
 
-const PAD: f32 = LAYOUT_TAB_PAD;
-/// Gap between a tab's icon, label and close plate.
+/// Gap between a capsule's icon square and its title.
 const GAP: f32 = 8.0;
-/// Room right of the close plate.
-const CLOSE_PAD: f32 = 6.0;
 /// Padding either side of the new-tab plate and the tool plates.
 const CELL_PAD: f32 = 5.0;
 
@@ -53,10 +54,6 @@ pub fn session_name(info: Option<&SessionInfo>, shell: &str) -> String {
 
 /// Title to show for a session: an agent's own (OSC) title with leading spinner/status glyphs
 /// stripped, else [`session_name`].
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the tab capsules / pane header tasks")
-)]
 pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
     if let Some(info) = info.filter(|i| i.status.agent.is_some()) {
         let title = strip_status_glyphs(info.title.as_deref().unwrap_or(""));
@@ -68,10 +65,6 @@ pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
 }
 
 /// `title` without leading spinner/status glyphs (and the whitespace after them), trimmed.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the tab capsules / pane header tasks")
-)]
 pub fn strip_status_glyphs(title: &str) -> &str {
     let is_glyph = |c: char| ('\u{2800}'..='\u{28FF}').contains(&c) || "✢✳✶✻✽✱*·●○".contains(c);
     let mut title = title.trim();
@@ -91,24 +84,47 @@ pub fn strip_status_glyphs(title: &str) -> &str {
     }
 }
 
+/// What runs in a tab: its capsule's icon and tint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Claude,
+    Codex,
+    Shell,
+}
+
+impl Program {
+    /// The program of an agent kind (`None`: a shell).
+    pub fn of(agent: Option<AgentKind>) -> Self {
+        match agent {
+            Some(AgentKind::Claude) => Program::Claude,
+            Some(AgentKind::Codex) => Program::Codex,
+            None => Program::Shell,
+        }
+    }
+}
+
 /// What one tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
     /// Stable key the caller finds the tab by when it is dropped (e.g. one of its pane ids).
     pub key: u64,
+    /// Short session name (`claude`, `zsh`): the launcher's label.
     pub name: String,
-    /// An agent runs in one of the tab's panes (bot icon).
-    pub agent: bool,
+    /// The capsule's label: [`display_title`] of the tab's focused session.
+    pub title: String,
+    pub program: Program,
+    /// The most urgent status of the tab's sessions.
+    pub status: PaneStatus,
     /// Closing it stops a running agent: the close plate hovers red.
     pub agent_running: bool,
 }
 
-/// The tab's icon: a bot for an agent, a terminal otherwise.
+/// The tab's icon (launcher rows): a bot for an agent, a terminal otherwise.
 pub fn tab_icon(info: &TabInfo) -> Icon {
-    if info.agent {
-        Icon::Bot
-    } else {
+    if info.program == Program::Shell {
         Icon::SquareTerminal
+    } else {
+        Icon::Bot
     }
 }
 
@@ -119,6 +135,178 @@ pub fn close_action(info: &TabInfo) -> Action {
     } else {
         Action::CloseTab
     }
+}
+
+/// Capsule height and corner radius (mockup v5 `.capx`).
+pub const CAP_H: f32 = 30.0;
+pub const CAP_RADIUS: u8 = 15;
+/// Room between capsules (and before the first).
+pub const CAP_GAP: f32 = 6.0;
+/// Program icon square (`.ap`): side and corner radius.
+pub const ICON_BOX: f32 = 22.0;
+pub const ICON_RADIUS: u8 = 7;
+/// The logo inside the icon square.
+const LOGO: f32 = 14.0;
+/// Capsule padding left of the icon square.
+const CAP_PAD_L: f32 = 5.0;
+/// Room between the status mark and the title.
+const MARK_GAP: f32 = 6.0;
+/// The status mark's box.
+const MARK_W: f32 = 12.0;
+/// Room left of the close plate.
+const CLOSE_GAP: f32 = 4.0;
+/// The close plate (small icon-only plate) and the room right of it.
+const CLOSE_W: f32 = PLATE_SM_ICON_ONLY;
+const CLOSE_PAD_R: f32 = 6.0;
+/// A capsule never grows past this (mockup `max-width: 260px`); longer titles are cut.
+const MAX_CAP_W: f32 = 260.0;
+
+/// The capsule title font (13 px).
+pub fn title_font() -> egui::FontId {
+    fonts::body()
+}
+
+/// Width of everything in a tab slot but its title.
+fn fixed_w(mark: bool) -> f32 {
+    let mark = if mark { MARK_GAP + MARK_W } else { 0.0 };
+    CAP_GAP + CAP_PAD_L + ICON_BOX + GAP + mark + CLOSE_GAP + CLOSE_W + CLOSE_PAD_R
+}
+
+/// Where a capsule's parts sit in its tab slot (the slot also holds the gap before it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleLayout {
+    pub capsule: Rect,
+    pub icon: Rect,
+    /// The room the (cut) title is drawn in.
+    pub title: Rect,
+    /// The status mark's box, when the status shows one.
+    pub mark: Option<Rect>,
+    /// The close plate (shown on hover); right of the mark, else where the mark would be.
+    pub close: Rect,
+}
+
+impl CapsuleLayout {
+    pub fn new(slot: Rect, mark: bool) -> Self {
+        let cy = slot.center().y;
+        let capsule = Rect::from_min_max(
+            pos2((slot.min.x + CAP_GAP).min(slot.max.x), cy - CAP_H / 2.0),
+            pos2(slot.max.x, cy + CAP_H / 2.0),
+        );
+        let icon = Rect::from_min_size(
+            pos2(capsule.min.x + CAP_PAD_L, cy - ICON_BOX / 2.0),
+            vec2(ICON_BOX, ICON_BOX),
+        );
+        let close = Rect::from_min_size(
+            pos2(capsule.max.x - CLOSE_PAD_R - CLOSE_W, cy - CLOSE_W / 2.0),
+            vec2(CLOSE_W, CLOSE_W),
+        );
+        let mark = mark.then(|| {
+            Rect::from_min_size(
+                pos2(close.min.x - CLOSE_GAP - MARK_W, cy - MARK_W / 2.0),
+                vec2(MARK_W, MARK_W),
+            )
+        });
+        let title_end = mark.map_or(close.min.x - CLOSE_GAP, |m| m.min.x - MARK_GAP);
+        let title_start = icon.max.x + GAP;
+        let title = Rect::from_min_max(
+            pos2(title_start, capsule.min.y),
+            pos2(title_end.max(title_start), capsule.max.y),
+        );
+        Self {
+            capsule,
+            icon,
+            title,
+            mark,
+            close,
+        }
+    }
+}
+
+/// Fill, label colour and whether the capsule is raised (highlight and shadow).
+fn capsule_style(active: bool, focus: BarFocus, hovered: bool) -> (Color32, Color32, bool) {
+    if active {
+        (t().card, t().fg, focus != BarFocus::Unfocused)
+    } else if hovered {
+        (t().surface, t().fg, false)
+    } else {
+        (t().surface, t().dim, false)
+    }
+}
+
+/// The icon square's tint: the program colour at about 20 %.
+fn program_tint(p: Program) -> Color32 {
+    match p {
+        Program::Claude => t().claude.gamma_multiply(0.2),
+        Program::Codex => t().codex_ink.gamma_multiply(0.14),
+        Program::Shell => t().running.gamma_multiply(0.2),
+    }
+}
+
+/// The capsule, its icon square and logo (or terminal glyph). Everything stays inside
+/// `l.capsule` (the shadow just under it).
+fn paint_capsule(
+    painter: &egui::Painter,
+    l: &CapsuleLayout,
+    program: Program,
+    fill: Color32,
+    raised: bool,
+) {
+    if raised {
+        let shade = if t().dark { t().term_bg } else { t().fg };
+        let alpha = if t().dark { 0.35 } else { 0.12 };
+        painter.add(
+            egui::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: shade.gamma_multiply(alpha),
+            }
+            .as_shape(l.capsule, egui::CornerRadius::same(CAP_RADIUS)),
+        );
+    }
+    painter.rect_filled(l.capsule, CAP_RADIUS, fill);
+    if raised && t().dark {
+        let r = f32::from(CAP_RADIUS);
+        hline(
+            painter,
+            l.capsule.min.y + 0.5,
+            egui::Rangef::new(l.capsule.min.x + r, l.capsule.max.x - r),
+            t().fg.gamma_multiply(0.06),
+        );
+    }
+    paint_program_icon(painter, l.icon, program, LOGO);
+}
+
+/// `program`'s icon: a square at `rect` (radius [`ICON_RADIUS`]) tinted with its colour,
+/// holding its logo, or the terminal glyph for a shell, `size` px wide (centred). Shared with
+/// the pane header.
+pub(crate) fn paint_program_icon(painter: &egui::Painter, rect: Rect, program: Program, size: f32) {
+    painter.rect_filled(rect, ICON_RADIUS, program_tint(program));
+    let logo = match program {
+        Program::Claude => Logo::Claude,
+        Program::Codex => Logo::OpenAi,
+        Program::Shell => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                Icon::Terminal.to_string(),
+                fonts::icon(size - 1.0),
+                t().running,
+            );
+            return;
+        }
+    };
+    let ctx = painter.ctx();
+    // The smallest raster at least as large as the physical size: scaled down, never up.
+    let px = match (size * ctx.pixels_per_point()).ceil() as u32 {
+        0..=16 => 16,
+        17..=32 => 32,
+        _ => 48,
+    };
+    let tex = logos::texture(ctx, logo, px, t().dark);
+    let r = Rect::from_center_size(rect.center(), vec2(size, size));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(tex.id(), r, uv, Color32::WHITE);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,19 +333,21 @@ pub struct TabDrag {
 /// How the bar shows group focus when the window holds several groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarFocus {
-    /// The only group: the active tab is inverted, no accent.
+    /// The only group: the active capsule is raised (card, highlight, shadow), no accent.
     Only,
-    /// The focused group: the active tab is inverted and an accent rule runs along the top.
+    /// The focused group: the active capsule is raised and an accent rule runs along the top.
     Focused,
-    /// Another group: its active tab is raised (surface), not inverted.
+    /// Another group: its active capsule is the card, flat (no highlight or shadow).
     Unfocused,
 }
 
 /// Height of the accent rule on the focused group's bar.
 pub const ACCENT_H: f32 = 2.0;
 
-/// A tab never shrinks below this (it ellipsizes its name instead); past that the strip scrolls.
-pub const MIN_TAB_W: f32 = 112.0;
+/// A tab never shrinks below this (it ellipsizes its title instead); past that the strip
+/// scrolls. Room for the icon square, six characters and `…` at 13 px, the status mark and
+/// the close plate.
+pub const MIN_TAB_W: f32 = 150.0;
 
 /// What one tab bar shows and how its ids are salted.
 #[derive(Debug, Clone, Copy)]
@@ -176,6 +366,8 @@ pub struct TabBarOptions {
     /// The hatched strip drags the window (only bars in the title row should).
     pub drag_window: bool,
     pub focus: BarFocus,
+    /// Width kept free at the bar's left end (e.g. for a sidebar toggle drawn by the caller).
+    pub leading: f32,
 }
 
 impl TabBarOptions {
@@ -189,6 +381,7 @@ impl TabBarOptions {
             drag_source: None,
             drag_window: true,
             focus: BarFocus::Only,
+            leading: 0.0,
         }
     }
 
@@ -308,6 +501,14 @@ pub fn tools_mode(bar_w: f32, new_w: f32, count: usize, hints_w: f32) -> Option<
     .or_else(|| (overflow + new_w <= bar_w).then_some((ToolsMode::Overflow, overflow)))
 }
 
+/// `rect` without the `leading` width kept free at its left end.
+fn after_leading(rect: Rect, leading: f32) -> Rect {
+    Rect::from_min_max(
+        pos2((rect.min.x + leading.max(0.0)).min(rect.max.x), rect.min.y),
+        rect.max,
+    )
+}
+
 /// Where everything sits in one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -324,6 +525,7 @@ impl Plan {
     /// Lay out `widths` (already fitted) inside `rect`. `tools_w` is the split plates' width
     /// (0 for none); they are dropped when they would leave no room for a tab.
     pub fn new(rect: Rect, natural: &[f32], tools_w: f32, opts: &TabBarOptions) -> Self {
+        let rect = after_leading(rect, opts.leading);
         let new_w = if opts.new_tab_plate {
             PLATE_ICON_ONLY + 2.0 * CELL_PAD
         } else {
@@ -401,7 +603,8 @@ impl Plan {
 
 /// Draw the tab bar for `tabs` with `active` highlighted inside `rect`. Tabs shrink and
 /// ellipsize, then the strip scrolls (wheel / trackpad), keeping the active tab in view. The
-/// hatched strip drags the window. Everything stays inside `rect`.
+/// hatched strip drags the window. Everything stays inside `rect`, right of `opts.leading`
+/// (that slot is the caller's: nothing is painted or sensed there).
 pub fn show(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -409,28 +612,19 @@ pub fn show(
     active: usize,
     opts: &TabBarOptions,
 ) -> Option<TabAction> {
+    let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
     let mut action = None;
-    let icon_font = fonts::icon(13.0);
-    let fixed_w = PAD + 13.0 + GAP + GAP + PLATE_SM_ICON_ONLY + CLOSE_PAD;
-    let font_of = |is_active| {
-        if is_active {
-            fonts::strong(FONT_BODY_SIZE)
-        } else {
-            fonts::body()
-        }
-    };
-    let labels: Vec<String> = tabs
+    let font = title_font();
+    let natural: Vec<f32> = tabs
         .iter()
-        .enumerate()
-        .map(|(i, t)| tab_label(i, &t.name, i == active))
+        .map(|t| {
+            let w = fixed_w(t.status.shows_mark()) + draw::width(&painter, &t.title, font.clone());
+            w.min(CAP_GAP + MAX_CAP_W)
+        })
         .collect();
-    let natural: Vec<f32> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, l)| fixed_w + draw::width(&painter, l, font_of(i == active)))
-        .collect();
+    let bar_w = rect.width();
 
     let hint_font = egui::FontId::monospace(11.5);
     // Group plates: split this group right / down (in-tab splits stay on ⌘D / ⌘⇧D), close it.
@@ -478,7 +672,7 @@ pub fn show(
     // When `+` and `…` together would leave less than one tab's minimum width, `+` moves into
     // the `…` menu: the bar then holds `…` and as much of the active tab as fits.
     let merge_new =
-        opts.new_tab_plate && !tools.is_empty() && rect.width() - new_w - overflow_w < MIN_TAB_W;
+        opts.new_tab_plate && !tools.is_empty() && bar_w - new_w - overflow_w < MIN_TAB_W;
     let (mode, tools_w) = if merge_new {
         tools.insert(
             0,
@@ -491,10 +685,12 @@ pub fn show(
         );
         (ToolsMode::Overflow, overflow_w)
     } else {
-        tools_mode(rect.width(), new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0))
+        tools_mode(bar_w, new_w, tools.len(), hints_w).unwrap_or((ToolsMode::Full, 0.0))
     };
     let mut plan_opts = *opts;
     plan_opts.new_tab_plate = opts.new_tab_plate && !merge_new;
+    // `rect` already starts right of the leading slot.
+    plan_opts.leading = 0.0;
     let plan = Plan::new(rect, &natural, tools_w, &plan_opts);
 
     // Scroll state: the offset, and what was active when it last followed the active tab.
@@ -519,20 +715,20 @@ pub fn show(
     } else {
         Sense::click()
     };
+    let time = ui.input(|i| i.time);
     for (i, info) in tabs.iter().enumerate() {
         let Some((tab, vis)) = plan.visible_tab(i, offset) else {
             continue;
         };
         visible.push((i, vis));
-        let is_active = i == active;
-        let font = font_of(is_active);
-        let full = &labels[i];
-        let label = draw::fit_width(&painter, full, font.clone(), tab.width() - fixed_w);
+        let mark = Option::<MarkKind>::from(info.status).filter(|_| info.status.shows_mark());
+        let l = CapsuleLayout::new(tab, mark.is_some());
+        let label = draw::fit_width(&painter, &info.title, font.clone(), l.title.width());
         let mut resp = ui
             .interact(vis, opts.tab_id(i), sense)
             .on_hover_cursor(CursorIcon::PointingHand);
-        if &label != full {
-            resp = resp.on_hover_text(full);
+        if label != info.title {
+            resp = resp.on_hover_text(&info.title);
         }
         if let Some(source) = opts.drag_source {
             if resp.drag_started_by(PointerButton::Primary) {
@@ -542,44 +738,37 @@ pub fn show(
                         source,
                         index: i,
                         key: info.key,
-                        label: full.clone(),
+                        label: info.title.clone(),
                     },
                 );
             }
         }
-        let (bg, fg) = if is_active && opts.focus != BarFocus::Unfocused {
-            (t().fg, t().bg)
-        } else if is_active || resp.hovered() {
-            (t().surface, t().fg)
-        } else {
-            (t().bg, t().dim)
-        };
-        strip.rect_filled(tab, 0.0, bg);
-        let icon = strip.layout_no_wrap(tab_icon(info).to_string(), icon_font.clone(), fg);
-        strip.galley(
-            pos2(tab.min.x + PAD, tab.center().y - icon.size().y / 2.0),
-            icon,
-            fg,
-        );
-        strip.text(
-            pos2(tab.min.x + PAD + 13.0 + GAP, tab.center().y),
-            Align2::LEFT_CENTER,
-            &label,
-            font,
-            fg,
-        );
-        let close = Rect::from_min_size(
-            pos2(tab.max.x - CLOSE_PAD - PLATE_SM_ICON_ONLY, tab.min.y),
-            vec2(PLATE_SM_ICON_ONLY, tab.height()),
-        );
-        // A close plate cut by the strip's edge is not drawn (nor clickable).
-        let closed = plan.viewport.contains_rect(close)
-            && controls::in_rect(ui, close, false, |ui| {
+        // Hovered even while the pointer is on the close plate (a widget above the tab).
+        let hovered =
+            ui.rect_contains_pointer(vis) && !egui::DragAndDrop::has_any_payload(ui.ctx());
+        let (fill, fg, raised) = capsule_style(i == active, opts.focus, hovered);
+        paint_capsule(&strip, &l, info.program, fill, raised);
+        if !label.is_empty() {
+            strip.with_clip_rect(l.title.intersect(plan.viewport)).text(
+                pos2(l.title.min.x, l.title.center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                font.clone(),
+                fg,
+            );
+        }
+        if let (Some(kind), Some(m)) = (mark, l.mark) {
+            status_mark(&strip, m.center(), kind, time, t());
+        }
+        // The close plate shows on hover; one cut by the strip's edge is not drawn (nor
+        // clickable).
+        let closed = hovered
+            && plan.viewport.contains_rect(l.close)
+            && controls::in_rect(ui, l.close, false, |ui| {
                 controls::button(ui, close_action(info), true)
                     .on_hover_text("Close tab (⌘⇧W)")
                     .clicked()
             });
-        vline(&strip, tab.max.x - 0.5, tab.y_range(), t().rule);
         if closed {
             action = Some(TabAction::Close(i));
         } else if resp.clicked() {
@@ -664,6 +853,84 @@ pub fn show(
         );
     }
     action
+}
+
+/// `shapes` with the tab capsules' rounding made square for the shape audit: inside a tab bar
+/// (a clip as tall as a capsule up to a group bar) rects of radius [`CAP_RADIUS`] and capsule height (and
+/// the active one's shadow), the [`ICON_RADIUS`] icon squares inside them, and the status-mark
+/// dots inside them. The same shapes anywhere else stay as they are.
+#[cfg(test)]
+pub(crate) fn square_capsules(
+    shapes: &[egui::epaint::ClippedShape],
+) -> Vec<egui::epaint::ClippedShape> {
+    use egui::epaint::CornerRadius;
+    let in_bar =
+        |clip: Rect| (CAP_H - 0.5..=crate::group_view::BAR_H + 0.5).contains(&clip.height());
+    let is_capsule = |r: &egui::epaint::RectShape| {
+        r.corner_radius == CornerRadius::same(CAP_RADIUS) && (r.rect.height() - CAP_H).abs() < 0.01
+    };
+    fn each(s: &egui::Shape, f: &mut dyn FnMut(&egui::Shape)) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| each(s, f)),
+            s => f(s),
+        }
+    }
+    let mut caps = Vec::new();
+    for c in shapes.iter().filter(|c| in_bar(c.clip_rect)) {
+        each(&c.shape, &mut |s| {
+            if let egui::Shape::Rect(r) = s {
+                if is_capsule(r) && r.blur_width == 0.0 {
+                    caps.push(r.rect);
+                }
+            }
+        });
+    }
+    fn fix(s: &mut egui::Shape, f: &dyn Fn(&mut egui::Shape)) {
+        match s {
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| fix(s, f)),
+            s => f(s),
+        }
+    }
+    let inside = |r: Rect| caps.iter().any(|c| c.expand(1.5).contains_rect(r));
+    shapes
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            if in_bar(c.clip_rect) {
+                fix(&mut c.shape, &|s| match s {
+                    egui::Shape::Rect(r)
+                        if is_capsule(r)
+                            || (r.corner_radius == CornerRadius::same(ICON_RADIUS)
+                                && (r.rect.width() - ICON_BOX).abs() < 0.01
+                                && (r.rect.height() - ICON_BOX).abs() < 0.01
+                                && inside(r.rect)) =>
+                    {
+                        if is_capsule(r) && r.blur_width > 0.0 && !inside(r.rect) {
+                            return;
+                        }
+                        r.corner_radius = CornerRadius::ZERO;
+                        r.blur_width = 0.0;
+                    }
+                    egui::Shape::Circle(ci)
+                        if inside(Rect::from_center_size(
+                            ci.center,
+                            egui::Vec2::splat(2.0 * ci.radius),
+                        )) =>
+                    {
+                        *s = egui::Shape::Noop;
+                    }
+                    _ => {}
+                });
+            }
+            c
+        })
+        .collect()
+}
+
+/// The portfolio shape audit with the tab capsules allowed (see [`square_capsules`]).
+#[cfg(test)]
+pub(crate) fn assert_tab_bar_shapes(shapes: &[egui::epaint::ClippedShape]) {
+    twenty2nd_ui::audit::assert_portfolio_shapes(&square_capsules(shapes));
 }
 
 #[cfg(test)]
@@ -892,16 +1159,498 @@ mod tests {
     }
 
     fn tab(name: &str, agent: bool, running: bool) -> TabInfo {
+        let status = match (agent, running) {
+            (_, true) => PaneStatus::Running,
+            (true, false) => PaneStatus::Idle,
+            (false, false) => PaneStatus::None,
+        };
         TabInfo {
             key: 0,
             name: name.into(),
-            agent,
+            title: name.into(),
+            program: if agent {
+                Program::Claude
+            } else {
+                Program::Shell
+            },
+            status,
             agent_running: running,
         }
     }
 
+    fn cap(title: &str, program: Program, status: PaneStatus) -> TabInfo {
+        TabInfo {
+            key: 0,
+            name: title.into(),
+            title: title.into(),
+            program,
+            status,
+            agent_running: status == PaneStatus::Running,
+        }
+    }
+
+    /// Every leaf shape of a frame with its clip rect.
+    fn leaves(out: &egui::FullOutput) -> Vec<(egui::Shape, Rect)> {
+        fn walk(s: &egui::Shape, clip: Rect, v: &mut Vec<(egui::Shape, Rect)>) {
+            match s {
+                egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, clip, v)),
+                s => v.push((s.clone(), clip)),
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, c.clip_rect, &mut v);
+        }
+        v
+    }
+
+    fn rounded(out: &egui::FullOutput, radius: u8) -> Vec<egui::epaint::RectShape> {
+        leaves(out)
+            .into_iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(radius)
+                        && r.blur_width == 0.0 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Text shapes with their painted bounds.
+    fn text_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        leaves(out)
+            .into_iter()
+            .filter_map(|(s, _)| match &s {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), s.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_at(ctx: &egui::Context, run: &mut dyn FnMut(&mut egui::Ui), at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, &mut *run, vec![egui::Event::PointerMoved(at)]);
+        frame(ctx, &mut *run, vec![button(true)]);
+        frame(ctx, &mut *run, vec![button(false)]);
+    }
+
+    #[test]
+    fn capsule_shows_program_icon_title_and_status() {
+        let ctx = ctx();
+        let tabs = [
+            cap("Fix quota bars", Program::Claude, PaneStatus::Running),
+            cap("Theme colours", Program::Codex, PaneStatus::Waiting),
+            cap("zsh · 22nd", Program::Shell, PaneStatus::None),
+        ];
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 36.0));
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, bar, &tabs, 1, &TabBarOptions::new("caps"));
+            },
+            Vec::new(),
+        );
+        let texts = text_rects(&out);
+        for t in &tabs {
+            assert!(
+                texts.iter().any(|(s, _)| s == &t.title),
+                "{:?} missing: {texts:?}",
+                t.title
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|(s, _)| s.starts_with("1:") || s.starts_with("2:")),
+            "no tmux index prefix: {texts:?}"
+        );
+        // One 30 px capsule (radius 15) per tab, 6 px apart, each with a 22 px icon square.
+        let caps = rounded(&out, CAP_RADIUS);
+        assert_eq!(caps.len(), 3, "{caps:?}");
+        let mut caps: Vec<Rect> = caps.iter().map(|r| r.rect).collect();
+        caps.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        for c in &caps {
+            assert!((c.height() - CAP_H).abs() < 0.01, "{c:?}");
+        }
+        for w in caps.windows(2) {
+            assert!((w[1].min.x - w[0].max.x - CAP_GAP).abs() < 0.01, "{w:?}");
+        }
+        let squares = rounded(&out, ICON_RADIUS);
+        assert_eq!(squares.len(), 3);
+        for (sq, c) in squares.iter().zip(&caps) {
+            assert!((sq.rect.width() - ICON_BOX).abs() < 0.01);
+            assert!(c.contains_rect(sq.rect));
+        }
+        // The active capsule is the card (with a shadow), the others the surface.
+        let fills: Vec<_> = rounded(&out, CAP_RADIUS).iter().map(|r| r.fill).collect();
+        assert!(fills.contains(&t().card) && fills.contains(&t().surface));
+        assert!(leaves(&out).iter().any(|(s, _)| matches!(s,
+            egui::Shape::Rect(r) if r.blur_width > 0.0)));
+        // Logos for Claude and Codex (textures), the terminal glyph for the shell.
+        let images = leaves(&out)
+            .iter()
+            .filter(|(s, _)| {
+                matches!(s, egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default())
+            })
+            .count();
+        assert_eq!(images, 2);
+        assert!(texts.iter().any(|(s, _)| s == &Icon::Terminal.to_string()));
+        // Running: the spinner arc in `running`; Waiting: the dot in `waiting`; none: nothing.
+        let spinner = leaves(&out).iter().any(|(s, _)| {
+            matches!(s,
+            egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(t().running))
+        });
+        assert!(spinner);
+        let dots: Vec<_> = leaves(&out)
+            .into_iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::Circle(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert!(dots.iter().any(|c| c.fill == t().waiting));
+        assert!(dots.iter().all(|c| caps[1].contains(c.center)), "{dots:?}");
+    }
+
+    #[test]
+    fn capsule_text_meets_contrast_in_both_themes() {
+        use twenty2nd_ui::theme::{contrast, dark, light};
+        for th in [dark(), light()] {
+            assert!(contrast(th.fg, th.card) >= 4.5, "{}", th.name);
+            assert!(contrast(th.dim, th.surface) >= 4.5, "{}", th.name);
+            assert!(contrast(th.fg, th.surface) >= 4.5, "{}", th.name);
+        }
+    }
+
+    #[test]
+    fn min_width_shows_icon_six_chars_and_ellipsis() {
+        let ctx = ctx();
+        let _ = frame(
+            &ctx,
+            |ui| {
+                let painter = ui.painter();
+                let slot = Rect::from_min_size(pos2(0.0, 0.0), vec2(MIN_TAB_W, 36.0));
+                let l = CapsuleLayout::new(slot, true);
+                let fit = draw::fit_width(
+                    painter,
+                    "abcdefghijklmnopqrstuvwxyz",
+                    title_font(),
+                    l.title.width(),
+                );
+                assert!(fit.chars().count() >= 7, "{fit:?} at {MIN_TAB_W}");
+                assert!(fit.ends_with('…'));
+            },
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn long_title_is_ellipsized_inside_capsule() {
+        let ctx = ctx();
+        let long = "x".repeat(200);
+        let emoji = "🚀🔥✨ deploy 🎉".repeat(20);
+        let cjk = "修复配额栏的显示问题并更新主题颜色".repeat(8);
+        let tabs = [
+            cap(&long, Program::Claude, PaneStatus::Running),
+            cap(&emoji, Program::Codex, PaneStatus::Done),
+            cap(&cjk, Program::Shell, PaneStatus::None),
+        ];
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 36.0));
+        let opts = TabBarOptions::new("long");
+        let mut run = |ui: &mut egui::Ui| {
+            show(ui, bar, &tabs, 0, &opts);
+        };
+        for hover in 0..3 {
+            frame(&ctx, &mut run, Vec::new());
+            let seen = visible_tabs(&ctx, &opts);
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            let at = CapsuleLayout::new(seen[hover].1, true).title.center();
+            let out = frame(&ctx, &mut run, vec![egui::Event::PointerMoved(at)]);
+            let texts = text_rects(&out);
+            for (i, slot) in &seen {
+                let l = CapsuleLayout::new(*slot, tabs[*i].status.shows_mark());
+                let (s, r) = texts
+                    .iter()
+                    .find(|(_, r)| l.capsule.contains(r.center()) && l.title.contains(r.center()))
+                    .unwrap_or_else(|| panic!("no title in tab {i}: {texts:?}"));
+                assert!(s.ends_with('…'), "tab {i} not cut: {s:?}");
+                assert!(
+                    l.title.expand(0.5).contains_rect(*r),
+                    "tab {i}: {r:?} vs {:?}",
+                    l.title
+                );
+                if let Some(m) = l.mark {
+                    assert!(!r.intersects(m), "tab {i} title over its mark");
+                }
+                assert!(!r.intersects(l.close), "tab {i} title over its close");
+            }
+        }
+    }
+
+    #[test]
+    fn many_tabs_shrink_to_min_without_overlap() {
+        let ctx = ctx();
+        let tabs: Vec<TabInfo> = (0..20)
+            .map(|i| {
+                cap(
+                    &format!("a long agent task title number {i}"),
+                    Program::Claude,
+                    if i % 2 == 0 {
+                        PaneStatus::Running
+                    } else {
+                        PaneStatus::Idle
+                    },
+                )
+            })
+            .collect();
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 36.0));
+        let mut opts = TabBarOptions::new("twenty");
+        opts.close_plate = true;
+        let natural = vec![400.0; 20];
+        let plan = Plan::new(bar, &natural, 120.0, &opts);
+        assert!(plan
+            .tabs
+            .iter()
+            .all(|t| (t.width() - MIN_TAB_W).abs() < 0.01));
+        assert!(plan.max_offset() > 0.0, "overflow scrolls");
+        let caps: Vec<Rect> = plan
+            .tabs
+            .iter()
+            .map(|s| CapsuleLayout::new(*s, true).capsule)
+            .collect();
+        for w in caps.windows(2) {
+            assert!(w[1].min.x - w[0].max.x >= CAP_GAP - 0.01, "{w:?}");
+        }
+        for s in &plan.tabs {
+            let l = CapsuleLayout::new(*s, true);
+            assert!(l.capsule.contains_rect(l.icon));
+            assert!(l.icon.max.x <= l.title.min.x);
+            assert!(l.title.max.x <= l.mark.unwrap().min.x);
+            assert!(l.mark.unwrap().max.x <= l.close.min.x);
+            assert!(l.capsule.contains_rect(l.close));
+        }
+        // Drawn: everything stays inside the bar, the active (last) tab is revealed.
+        for active in [0, 19] {
+            let out = frame(
+                &ctx,
+                |ui| {
+                    show(ui, bar, &tabs, active, &opts);
+                },
+                Vec::new(),
+            );
+            for s in &out.shapes {
+                let seen = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                assert!(
+                    seen.is_negative() || bar.expand(0.5).contains_rect(seen),
+                    "{seen:?}"
+                );
+            }
+            assert_tab_bar_shapes(&out.shapes);
+            let seen = visible_tabs(&ctx, &opts);
+            assert!(
+                seen.iter()
+                    .any(|(i, r)| *i == active && r.width() >= MIN_TAB_W - 0.01),
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_keeps_room_free_at_the_left() {
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 36.0));
+        let mut opts = TabBarOptions::new("lead");
+        assert_eq!(opts.leading, 0.0);
+        let plan = Plan::new(bar, &[200.0], 120.0, &opts);
+        assert_eq!(plan.tabs[0].min.x, 0.0);
+        opts.leading = 40.0;
+        let plan = Plan::new(bar, &[200.0], 120.0, &opts);
+        assert_eq!(plan.viewport.min.x, 40.0);
+        assert_eq!(plan.tabs[0].min.x, 40.0);
+        // Nothing is painted in the slot: not the bar fill, its rules nor the focus accent.
+        opts.focus = BarFocus::Focused;
+        let ctx = ctx();
+        let tabs = many(3);
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, bar, &tabs, 0, &opts);
+            },
+            Vec::new(),
+        );
+        for (s, clip) in leaves(&out) {
+            let r = s.visual_bounding_rect().intersect(clip);
+            if !r.is_negative() && r.width() > 0.0 {
+                assert!(r.min.x >= 40.0 - 0.01, "{s:?} in the leading slot");
+            }
+        }
+    }
+
+    #[test]
+    fn close_appears_on_hover_and_closes() {
+        let ctx = ctx();
+        let tabs = [
+            cap("one", Program::Shell, PaneStatus::None),
+            cap("two", Program::Claude, PaneStatus::Running),
+        ];
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 36.0));
+        let opts = TabBarOptions::new("close");
+        let mut got = None;
+        let x = Icon::X.to_string();
+        let out = frame(
+            &ctx,
+            |ui| {
+                show(ui, bar, &tabs, 0, &opts);
+            },
+            Vec::new(),
+        );
+        assert!(
+            !text_rects(&out).iter().any(|(s, _)| *s == x),
+            "no close until hovered"
+        );
+        let seen = visible_tabs(&ctx, &opts);
+        for (i, slot) in seen.clone() {
+            let l = CapsuleLayout::new(slot, tabs[i].status.shows_mark());
+            let out = frame(
+                &ctx,
+                |ui| {
+                    show(ui, bar, &tabs, 0, &opts);
+                },
+                vec![egui::Event::PointerMoved(l.title.center())],
+            );
+            let closes: Vec<_> = text_rects(&out)
+                .into_iter()
+                .filter(|(s, _)| *s == x)
+                .collect();
+            assert_eq!(closes.len(), 1, "tab {i}: {closes:?}");
+            assert!(
+                l.close.contains(closes[0].1.center()),
+                "tab {i}: {closes:?}"
+            );
+            if let Some(m) = l.mark {
+                assert!(m.max.x <= l.close.min.x, "the close sits right of the mark");
+            }
+        }
+        let l = CapsuleLayout::new(seen[1].1, true);
+        let mut run = |ui: &mut egui::Ui| {
+            got = got.or(show(ui, bar, &tabs, 0, &opts));
+        };
+        frame(
+            &ctx,
+            &mut run,
+            vec![egui::Event::PointerMoved(l.title.center())],
+        );
+        click_at(&ctx, &mut run, l.close.center());
+        frame(&ctx, &mut run, Vec::new());
+        assert_eq!(got, Some(TabAction::Close(1)));
+    }
+
+    #[test]
+    fn drag_reorder_still_works() {
+        let ctx = ctx();
+        let mut tabs = many(3);
+        for (i, t) in tabs.iter_mut().enumerate() {
+            t.key = 100 + i as u64;
+        }
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 36.0));
+        let mut opts = TabBarOptions::new("drag");
+        opts.drag_source = Some(7);
+        let mut run = |ui: &mut egui::Ui| {
+            show(ui, bar, &tabs, 0, &opts);
+        };
+        frame(&ctx, &mut run, Vec::new());
+        let seen = visible_tabs(&ctx, &opts);
+        let from = CapsuleLayout::new(seen[0].1, false).title.center();
+        let press = egui::Event::PointerButton {
+            pos: from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut run, vec![egui::Event::PointerMoved(from)]);
+        frame(&ctx, &mut run, vec![press]);
+        for dx in [10.0, 40.0, 200.0] {
+            frame(
+                &ctx,
+                &mut run,
+                vec![egui::Event::PointerMoved(from + vec2(dx, 0.0))],
+            );
+        }
+        let drag = egui::DragAndDrop::payload::<TabDrag>(&ctx).expect("a tab is being dragged");
+        assert_eq!(
+            *drag,
+            TabDrag {
+                source: 7,
+                index: 0,
+                key: 100,
+                label: tabs[0].title.clone()
+            }
+        );
+        // Dropped past the third tab's centre, it goes to the end.
+        let at = from.x + 200.0;
+        let seen = visible_tabs(&ctx, &opts);
+        assert_eq!(drop_slot(&seen, 3, seen[2].1.center().x + 1.0), 3);
+        assert!(drop_slot(&seen, 3, at) >= 1);
+    }
+
+    #[test]
+    fn capsule_audit_accepts_rounding_only_inside_tab_bars() {
+        use egui::epaint::{CircleShape, ClippedShape, RectShape};
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 36.0));
+        let capsule = Rect::from_min_size(pos2(6.0, 3.0), vec2(150.0, CAP_H));
+        let icon = Rect::from_min_size(pos2(11.0, 7.0), vec2(ICON_BOX, ICON_BOX));
+        let shapes = |clip: Rect| {
+            vec![
+                ClippedShape::new(
+                    clip,
+                    egui::Shape::Rect(RectShape::filled(capsule, CAP_RADIUS, t().surface)),
+                ),
+                ClippedShape::new(
+                    clip,
+                    egui::Shape::Rect(RectShape::filled(icon, ICON_RADIUS, t().claude)),
+                ),
+                ClippedShape::new(
+                    clip,
+                    egui::Shape::Circle(CircleShape::filled(pos2(120.0, 18.0), 4.0, t().waiting)),
+                ),
+            ]
+        };
+        assert!(twenty2nd_ui::audit::audit(&square_capsules(&shapes(bar))).is_empty());
+        // Outside a tab bar (a clip taller than the bar), the same shapes are flagged.
+        let tall = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0));
+        assert_eq!(
+            twenty2nd_ui::audit::audit(&square_capsules(&shapes(tall))).len(),
+            3
+        );
+        // Nor in a clip too short to hold a capsule (a row, a plate).
+        let short = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 20.0));
+        assert_eq!(
+            twenty2nd_ui::audit::audit(&square_capsules(&shapes(short))).len(),
+            3
+        );
+        // Another radius in a tab bar is still flagged.
+        let odd = vec![ClippedShape::new(
+            bar,
+            egui::Shape::Rect(RectShape::filled(capsule, 4, t().surface)),
+        )];
+        assert_eq!(twenty2nd_ui::audit::audit(&square_capsules(&odd)).len(), 1);
+    }
+
     #[test]
     fn icons_and_close_follow_the_agent() {
+        assert_eq!(
+            tab_icon(&cap("x", Program::Codex, PaneStatus::Idle)),
+            Icon::Bot
+        );
         assert_eq!(tab_icon(&tab("claude", true, true)), Icon::Bot);
         assert_eq!(tab_icon(&tab("zsh", false, false)), Icon::SquareTerminal);
         assert_eq!(
@@ -934,7 +1683,7 @@ mod tests {
                     assert_eq!(show(ui, bar, &tabs, 0, &TabBarOptions::new("bar")), None);
                 });
                 out.textures_delta.clear();
-                twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+                assert_tab_bar_shapes(&out.shapes);
             }
         }
     }
@@ -1033,7 +1782,7 @@ mod tests {
                 },
                 events,
             );
-            twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+            assert_tab_bar_shapes(&out.shapes);
             for s in &out.shapes {
                 let seen = s.shape.visual_bounding_rect().intersect(s.clip_rect);
                 assert!(
