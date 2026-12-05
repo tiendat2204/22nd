@@ -422,6 +422,13 @@ fn every_drawn_label_is_searchable() {
             continue;
         }
         for label in page.labels() {
+            // Drawn only where the Glass spike passed (`glass::supported`).
+            if page == Page::Interface
+                && *label == "Interface style"
+                && !super::interface::glass_supported()
+            {
+                continue;
+            }
             assert!(
                 seen.contains(label),
                 "{page:?} lists {label:?} but never draws it"

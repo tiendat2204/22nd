@@ -113,3 +113,31 @@ fn apply_sets_context_style() {
     }
     assert_eq!(ctx.global_style().visuals, visuals(light()));
 }
+
+/// Glass: the sidebar/title fill is `bg` at 140 (clear without the tint), menus and windows
+/// stay opaque, and turning Glass off restores Classic's fill.
+#[test]
+fn glass_fills() {
+    use twenty2nd_ui::style::{set_glass, set_glass_tint, GLASS_TINT_ALPHA};
+    assert_eq!(GLASS_TINT_ALPHA, 140);
+    let ctx = egui::Context::default();
+    for theme in [dark(), light()] {
+        apply(&ctx, theme);
+        set_glass(&ctx, theme, true);
+        let v = ctx.global_style().visuals.clone();
+        assert_eq!(v.panel_fill.a(), 140);
+        assert_eq!(
+            v.panel_fill,
+            egui::Color32::from_rgba_unmultiplied(theme.bg.r(), theme.bg.g(), theme.bg.b(), 140)
+        );
+        assert_eq!(v.window_fill, theme.bg, "menus and popups stay opaque");
+        set_glass_tint(&ctx, theme, true, false);
+        assert_eq!(ctx.global_style().visuals.panel_fill.a(), 0);
+        set_glass(&ctx, theme, false);
+        assert_eq!(
+            ctx.global_style().visuals,
+            visuals(theme),
+            "Classic unchanged"
+        );
+    }
+}

@@ -15,6 +15,34 @@ use twenty2nd_ui::tokens::{
 use crate::settings::{TabBarPosition, Visibility};
 use crate::theme::t;
 
+/// Where the frame stays opaque under Glass (the pane region and the status line); `None` in
+/// Classic. Set by the view each frame.
+fn glass_opaque_id() -> egui::Id {
+    egui::Id::unique("22nd-glass-opaque")
+}
+
+/// Record this frame's Glass state for [`chrome_bg`]: `opaque` lists the regions that stay
+/// opaque (Glass), `None` is Classic.
+pub fn set_glass_opaque(ctx: &egui::Context, opaque: Option<[Rect; 2]>) {
+    ctx.data_mut(|d| d.insert_temp(glass_opaque_id(), opaque));
+}
+
+/// The fill behind chrome drawn at `rect` (the sidebar, the title cell, a tab bar, a title
+/// strip): the theme's `bg`, except under Glass outside the opaque regions, where it draws
+/// nothing and the window-wide translucent tint shows instead. A tab bar inside the pane
+/// region stays `bg` either way.
+pub fn chrome_bg(ctx: &egui::Context, rect: Rect) -> egui::Color32 {
+    let opaque = ctx
+        .data(|d| d.get_temp::<Option<[Rect; 2]>>(glass_opaque_id()))
+        .flatten();
+    match opaque {
+        Some(regions) if !regions.iter().any(|r| r.expand(0.5).contains_rect(rect)) => {
+            egui::Color32::TRANSPARENT
+        }
+        _ => t().bg,
+    }
+}
+
 /// Room the native traffic lights take at the left of the title row (macOS).
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 62.0;
 
@@ -221,7 +249,7 @@ pub fn sidebar_toggle(ui: &mut egui::Ui, rect: Rect, p: Platform, sidebar_hidden
 /// clicked.
 pub fn title_cell(ui: &mut egui::Ui, rect: Rect, sidebar_hidden: bool) -> bool {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, chrome_bg(ui.ctx(), rect));
     let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), t().fg);
     let y = rect.center().y - title.size().y / 2.0;
     let title_end = title_x(rect) + title.size().x;

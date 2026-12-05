@@ -133,6 +133,15 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// The window material (spec §9): Glass only where the spike passed (`glass::supported`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceStyle {
+    #[default]
+    Classic,
+    Glass,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub version: u32,
@@ -173,6 +182,9 @@ pub struct Settings {
     pub last_update_check: Option<LastCheck>,
     /// The app icon (Dock / taskbar); Auto follows the colour scheme.
     pub app_icon: AppIcon,
+    /// Classic or Glass; Glass draws only where `glass::supported()` (else Classic is used and
+    /// the stored value kept).
+    pub interface_style: InterfaceStyle,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -206,6 +218,7 @@ impl Default for Settings {
             auto_update_check: true,
             last_update_check: None,
             app_icon: AppIcon::Auto,
+            interface_style: InterfaceStyle::Classic,
             extra: Map::new(),
         }
     }
@@ -314,6 +327,7 @@ impl Settings {
             auto_update_check: take_as(&mut m, "auto_update_check").unwrap_or(d.auto_update_check),
             last_update_check: take_as(&mut m, "last_update_check"),
             app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
+            interface_style: take_as(&mut m, "interface_style").unwrap_or(d.interface_style),
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -373,6 +387,8 @@ impl Settings {
             quota_warning_level: self.quota_warning_level,
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
             app_icon: self.app_icon,
+            interface_style: self.interface_style,
+            tint_with_theme: self.tint_with_theme,
         }
     }
 }
@@ -403,6 +419,9 @@ pub struct Prefs {
     /// The chosen dark and light themes (unknown ids already fallen back, tint applied).
     pub themes: ThemePair,
     pub app_icon: AppIcon,
+    pub interface_style: InterfaceStyle,
+    /// Already folded into `themes`; Glass also reads it (no tint: the material alone).
+    pub tint_with_theme: bool,
 }
 
 impl Prefs {
@@ -631,6 +650,37 @@ mod tests {
         assert_eq!(s.font_size, 10.0);
         assert!(!s.step_font_size(-1.0));
         assert_eq!(s.font_size, 10.0);
+    }
+
+    #[test]
+    fn interface_style_unknown_value_defaults_classic() {
+        let dir = tempdir();
+        assert_eq!(Settings::default().interface_style, InterfaceStyle::Classic);
+        write(
+            dir.path(),
+            r#"{"interface_style":"frosted","font_size":18}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.interface_style, InterfaceStyle::Classic);
+        assert_eq!(s.font_size, 18.0, "the other fields are kept");
+        write(dir.path(), r#"{"interface_style":7}"#);
+        assert_eq!(
+            Settings::load(dir.path()).interface_style,
+            InterfaceStyle::Classic
+        );
+        write(dir.path(), r#"{"interface_style":"glass"}"#);
+        let s = Settings::load(dir.path());
+        assert_eq!(s.interface_style, InterfaceStyle::Glass);
+        assert_eq!(s.prefs(None).interface_style, InterfaceStyle::Glass);
+        // Serialised as "classic" / "glass", and it round-trips.
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains(r#""interface_style": "glass""#), "{text}");
+        assert_eq!(Settings::load(dir.path()), s);
+        assert_eq!(
+            serde_json::to_value(InterfaceStyle::Classic).unwrap(),
+            "classic"
+        );
     }
 
     #[test]

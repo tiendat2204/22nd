@@ -74,3 +74,39 @@ pub fn style(mut base: egui::Style, theme: &Theme) -> egui::Style {
 pub fn apply(ctx: &egui::Context, theme: &Theme) {
     ctx.all_styles_mut(|s| *s = style(s.clone(), theme));
 }
+
+/// Glass: the alpha of the theme's `bg` over the blurred desktop in the sidebar and title row
+/// (mockup `rgba(11,11,14,.55)`).
+pub const GLASS_TINT_ALPHA: u8 = 140;
+
+/// [`set_glass_tint`] with "Tint with theme" on.
+pub fn set_glass(ctx: &egui::Context, theme: &Theme, on: bool) {
+    set_glass_tint(ctx, theme, on, true);
+}
+
+/// Glass fills for `theme`: with `on`, `panel_fill` (the sidebar and title row) is the
+/// theme's `bg` at [`GLASS_TINT_ALPHA`], or fully clear when `tint` is off ("Tint with theme",
+/// the system material alone); off, it is `bg` again, as [`visuals`] has it.
+///
+/// `window_fill` stays opaque: egui draws menus, popups and windows with it, and they float
+/// over the panes, which stay opaque in Glass.
+///
+/// Call once per frame after the theme is applied: it only restyles `ctx` when the theme, `on`
+/// or `tint` changed.
+pub fn set_glass_tint(ctx: &egui::Context, theme: &Theme, on: bool, tint: bool) {
+    let alpha = match (on, tint) {
+        (false, _) => 255,
+        (true, true) => GLASS_TINT_ALPHA,
+        (true, false) => 0,
+    };
+    let fill = Color32::from_rgba_unmultiplied(theme.bg.r(), theme.bg.g(), theme.bg.b(), alpha);
+    let id = egui::Id::unique("twenty2nd_ui::style::glass");
+    let key = (std::ptr::from_ref(theme) as usize, fill);
+    if ctx.data(|d| d.get_temp::<(usize, Color32)>(id)) == Some(key)
+        && ctx.global_style().visuals.panel_fill == fill
+    {
+        return;
+    }
+    ctx.all_styles_mut(|s| s.visuals.panel_fill = fill);
+    ctx.data_mut(|d| d.insert_temp(id, key));
+}

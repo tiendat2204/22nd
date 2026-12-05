@@ -22,6 +22,7 @@ mod draw;
 mod fake_backend;
 mod file_pick;
 mod find_bar;
+mod glass;
 mod group_view;
 mod groups;
 mod jobs;
@@ -74,6 +75,9 @@ struct App {
     /// it (the view applies them itself once running).
     #[cfg(unix)]
     settings: settings::SharedSettings,
+    /// Puts Glass on and off once per change, two frames each way.
+    glass: glass::GlassSync,
+    vibrancy: glass::PlatformVibrancy,
 }
 
 impl App {
@@ -139,10 +143,10 @@ fn start_view(
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::t().bg.to_normalized_gamma_f32()
+        glass::clear_color(self.glass.see_through(), theme::t())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
         match &mut self.stage {
@@ -159,7 +163,20 @@ impl eframe::App for App {
                 }
             }
             Stage::Running(view) => {
+                // Glass from the last frame's settings and theme (this frame's are read in
+                // `view.ui`), so the view draws for the clear colour this frame gets.
+                let want = view.glass_wanted() && glass::supported();
+                let dark = glass::glass_dark(theme::t());
+                if self.glass.sync(frame, want, dark, &mut self.vibrancy) {
+                    ctx.request_repaint();
+                }
+                view.set_glass(self.glass.see_through());
                 view.ui(ui);
+                // A change made this frame (Settings, the scheme) is applied on the next.
+                let want = view.glass_wanted() && glass::supported();
+                if !self.glass.settled(want, glass::glass_dark(theme::t())) {
+                    ctx.request_repaint();
+                }
                 if close && self.quit.on_close_requested(view.terminal_count()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
@@ -280,10 +297,6 @@ fn main() -> eframe::Result {
         Arc::new(Mutex::new(settings::Settings::load(&paths.root)));
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(unused_mut, reason = "menu is macOS only")
-    )]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
@@ -292,9 +305,12 @@ fn main() -> eframe::Result {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_icon(startup_icon(&settings)),
+            .with_icon(startup_icon(&settings))
+            // Glass needs a see-through window; Classic clears it to the opaque theme colour.
+            .with_transparent(glass::supported()),
         ..Default::default()
     };
+    glass::watch_surfaces(&mut options);
     #[cfg(target_os = "macos")]
     if !startup.keeps_default_menu() {
         // Terminals may live in this process: the menu's Quit would exit without asking.
@@ -328,6 +344,8 @@ fn main() -> eframe::Result {
                 quit,
                 #[cfg(unix)]
                 settings,
+                glass: glass::GlassSync::default(),
+                vibrancy: glass::PlatformVibrancy::default(),
             };
             Ok(Box::new(app))
         }),
