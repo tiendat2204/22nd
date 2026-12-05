@@ -23,8 +23,15 @@ pub const WARN_PCT: u8 = 60;
 /// Above this percent (86 and up) the bar is red; 60 to 85 is yellow.
 pub const DANGER_PCT: u8 = 85;
 /// At or above this percent the ⚙ button shows its attention dot.
-#[allow(dead_code, reason = "lights the gear dot in the usage popover task")]
 pub const BADGE_PCT: u8 = 80;
+
+/// Any window of the active accounts at or above [`BADGE_PCT`]: the ⚙ attention dot.
+pub fn needs_attention(usage: &[ProviderUsage]) -> bool {
+    usage
+        .iter()
+        .flat_map(|u| u.all.iter().chain(&u.five_h).chain(&u.week))
+        .any(|b| b.pct.is_some_and(|p| p >= BADGE_PCT))
+}
 
 /// The live fetcher, built the first time the service asks (on the service thread, which may
 /// block): it needs the owner's login-shell `PATH`. Kept once that `PATH` was read; until then
@@ -308,6 +315,24 @@ mod tests {
             latest,
             last_ok,
         }
+    }
+
+    #[test]
+    fn gear_badge_at_80_percent() {
+        let usage = |pct: Option<u8>| ProviderUsage {
+            tool: Tool::Claude,
+            five_h: Some(Bar {
+                label: "5h".into(),
+                pct,
+                resets_at: None,
+            }),
+            week: None,
+            all: Vec::new(),
+        };
+        assert!(!needs_attention(&[]));
+        assert!(!needs_attention(&[usage(Some(79))]));
+        assert!(!needs_attention(&[usage(None)]));
+        assert!(needs_attention(&[usage(Some(79)), usage(Some(80))]));
     }
 
     #[test]

@@ -39,6 +39,27 @@ impl From<PaneStatus> for Option<MarkKind> {
     }
 }
 
+impl PaneStatus {
+    /// Higher is more urgent: Waiting > Running > Done > Idle > None.
+    fn urgency(self) -> u8 {
+        match self {
+            PaneStatus::None => 0,
+            PaneStatus::Idle => 1,
+            PaneStatus::Done => 2,
+            PaneStatus::Running => 3,
+            PaneStatus::Waiting => 4,
+        }
+    }
+}
+
+/// The most urgent of `statuses` (a worktree's mark from its panes); `None` when empty.
+pub fn most_urgent(statuses: impl IntoIterator<Item = PaneStatus>) -> PaneStatus {
+    statuses
+        .into_iter()
+        .max_by_key(|s| s.urgency())
+        .unwrap_or(PaneStatus::None)
+}
+
 #[derive(Debug, Default)]
 pub struct StatusTracker {
     sessions: HashMap<SessionId, Tracked>,
@@ -228,6 +249,16 @@ mod tests {
         let mut t = StatusTracker::default();
         assert_eq!(t.update(1, &quiet(), false), PaneStatus::Idle);
         assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
+    }
+
+    #[test]
+    fn most_urgent_ranks_waiting_running_done_idle_none() {
+        use PaneStatus as P;
+        assert_eq!(most_urgent([]), P::None);
+        assert_eq!(most_urgent([P::Idle, P::None]), P::Idle);
+        assert_eq!(most_urgent([P::Idle, P::Done, P::None]), P::Done);
+        assert_eq!(most_urgent([P::Done, P::Running, P::Idle]), P::Running);
+        assert_eq!(most_urgent([P::Running, P::Waiting, P::Done]), P::Waiting);
     }
 
     #[test]

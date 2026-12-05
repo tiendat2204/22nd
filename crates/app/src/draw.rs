@@ -8,47 +8,12 @@ use crate::theme::MONO_BOLD;
 
 /// UI text size (chrome, not terminal cells).
 pub const UI: f32 = twenty2nd_ui::tokens::FONT_BODY_SIZE;
-/// Small caps labels.
-pub const CAPS: f32 = twenty2nd_ui::tokens::FONT_CAP_SIZE;
-
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MONO_BOLD.into()))
-}
-
-/// Width of a [`caps`] label.
-pub fn caps_width(painter: &Painter, label: &str) -> f32 {
-    let mut job = LayoutJob::default();
-    job.append(
-        &label.to_uppercase(),
-        0.0,
-        TextFormat {
-            font_id: mono(CAPS),
-            extra_letter_spacing: 1.2,
-            ..Default::default()
-        },
-    );
-    painter.layout_job(job).size().x
-}
-
-/// `label` cut from the left (`…tail`) until its [`caps`] width fits `max_w`.
-pub fn fit_caps_left(painter: &Painter, label: &str, max_w: f32) -> String {
-    if caps_width(painter, label) <= max_w {
-        return label.to_owned();
-    }
-    let chars: Vec<char> = label.chars().collect();
-    for start in 1..chars.len() {
-        let s: String = std::iter::once('…')
-            .chain(chars[start..].iter().copied())
-            .collect();
-        if caps_width(painter, &s) <= max_w {
-            return s;
-        }
-    }
-    String::new()
 }
 
 /// Coloured spans laid out on one line from `pos` (left, vertically centred); returns the end x.

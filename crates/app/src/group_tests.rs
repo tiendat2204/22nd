@@ -105,7 +105,7 @@ fn two_groups_have_their_own_bars_without_id_clash() {
     h.settle();
     let out = h.frame(vec![]);
     no_id_clash(&out);
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes);
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let (left, right) = (
         tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
@@ -214,7 +214,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
                 && r.rect.max.y == body.max.y)
     });
     assert!(tinted, "drop zone over the bottom half");
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes);
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     assert_eq!(wt_of(&h).group_count(), 3);
@@ -278,7 +278,7 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // One group left: its bar has no close plate and no accent.
     let out = h.frame(vec![]);
-    twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
+    crate::sidebar::assert_sidebar_shapes(&out.shapes);
 }
 
 #[test]
@@ -536,4 +536,48 @@ fn notification_focus_is_the_focused_groups_pane() {
     let left = wt_of(&h).active_tab().unwrap().focused_session();
     assert!(s[0].contains(&left.unwrap()));
     assert_eq!(h.view.focused_session_now(), left);
+}
+
+#[test]
+fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
+    let mut h = two_groups();
+    // The left group's active session is not focused (the right group is).
+    let left = &wt_of(&h).groups()[0];
+    let unfocused = left.tabs[left.active].focused_session().unwrap();
+    let set = |h: &mut Harness, state: AgentState| {
+        let status = twenty2nd_proto::AgentStatus {
+            agent: Some(AgentKind::Claude),
+            state,
+            attention: false,
+        };
+        if let Some(i) = lock(&h.backend.infos).get_mut(&unfocused) {
+            i.status = status;
+        }
+        h.view.infos.get_mut(&unfocused).unwrap().status = status;
+        h.frame(vec![]);
+    };
+    let mark = |h: &Harness| {
+        let model = h.view.sidebar_model();
+        let wt = model.repos[0]
+            .worktrees
+            .iter()
+            .find(|w| w.path == Path::new("/r/app-x"))
+            .unwrap()
+            .clone();
+        (wt.mark, model.counts)
+    };
+    set(&mut h, AgentState::Running);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Running));
+    assert_eq!((c.running, c.done), (1, 0));
+    set(&mut h, AgentState::Waiting);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Done));
+    assert_eq!((c.running, c.waiting, c.done), (0, 0, 1));
+    // Focusing that pane acknowledges it: Idle, no longer counted.
+    cmd_alt(&mut h, egui::Key::ArrowLeft);
+    h.frame(vec![]);
+    let (m, c) = mark(&h);
+    assert_eq!(m, Some(twenty2nd_ui::status_mark::MarkKind::Idle));
+    assert_eq!(c.done, 0);
 }
