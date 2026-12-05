@@ -57,6 +57,11 @@ impl HostState {
     pub fn request_focus(&mut self) {
         self.focus = true;
     }
+
+    #[cfg(test)]
+    pub fn focus_requested(&self) -> bool {
+        self.focus
+    }
 }
 
 /// What the host saw this pass.
@@ -107,21 +112,24 @@ fn show_viewport(
     if std::mem::take(&mut state.focus) {
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
     }
-    let close = ctx.show_viewport_immediate(id, builder(), |ui, class| {
+    let (close, refocus) = ctx.show_viewport_immediate(id, builder(), |ui, class| {
         // Embedded (no native windows: headless tests) the input is the main window's: its
         // close request and shortcuts are not ours.
         let native = class == ViewportClass::Immediate;
-        let (close_requested, close_key, quit_key) = if native {
+        let (close_requested, close_key, quit_key, settings_key) = if native {
             ui.input_mut(|i| {
                 (
                     i.viewport().close_requested(),
                     i.consume_key(Modifiers::COMMAND, Key::W),
                     i.consume_key(Modifiers::MAC_CMD, Key::Q),
+                    // ⌘, / Ctrl+, here is the one window already open: keep it in front.
+                    i.consume_key(Modifiers::COMMAND, Key::Comma),
                 )
             })
         } else {
-            (false, false, false)
+            (false, false, false, false)
         };
+
         if quit_key {
             // Quit through the main window's close request, so the quit guard still asks.
             ui.ctx()
@@ -129,8 +137,12 @@ fn show_viewport(
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, t().bg);
         body(ui);
-        close_requested || close_key
+        (close_requested || close_key, settings_key)
     });
+    if refocus {
+        // Sent from the main pass, as an `open` while open does.
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
     HostOut { close }
 }
 
@@ -299,12 +311,12 @@ mod tests {
     fn open_twice_keeps_one_viewport_and_focuses_it() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Viewport);
-        win.open();
+        win.open(None);
         let first = frame(&ctx, &mut win);
         assert!(first.viewport_output.contains_key(&settings_id()));
         assert_eq!(first.viewport_output.len(), 2, "root and Settings only");
         assert_eq!(focus_count(&first), 0, "a new window is focused by the OS");
-        win.open();
+        win.open(None);
         assert!(win.is_open());
         let second = frame(&ctx, &mut win);
         let ids: Vec<ViewportId> = second.viewport_output.keys().copied().collect();
@@ -327,7 +339,7 @@ mod tests {
     fn the_viewport_is_860_by_620_at_least_640_by_420() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Viewport);
-        win.open();
+        win.open(None);
         let out = frame(&ctx, &mut win);
         let builder = &out.viewport_output[&settings_id()].builder;
         assert_eq!(builder.inner_size, Some(egui::vec2(860.0, 620.0)));
@@ -346,7 +358,7 @@ mod tests {
     fn close_request_closes_settings_only() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Viewport);
-        win.open();
+        win.open(None);
         frame(&ctx, &mut win);
         child_input(vec![], true);
         let out = frame(&ctx, &mut win);
@@ -363,7 +375,7 @@ mod tests {
     fn cmd_w_in_settings_closes_settings_only() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Viewport);
-        win.open();
+        win.open(None);
         frame(&ctx, &mut win);
         child_input(vec![key(Key::W, Modifiers::COMMAND)], false);
         let out = frame(&ctx, &mut win);
@@ -375,13 +387,32 @@ mod tests {
     fn cmd_q_in_settings_asks_the_main_window_to_close() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Viewport);
-        win.open();
+        win.open(None);
         frame(&ctx, &mut win);
         child_input(vec![key(Key::Q, Modifiers::MAC_CMD)], false);
         let out = frame(&ctx, &mut win);
         // Through the main window's close request, so the quit guard still asks.
         assert!(commands(&out, ViewportId::ROOT).contains(&ViewportCommand::Close));
         assert!(win.is_open(), "Settings goes when the app goes");
+    }
+
+    /// ⌘, pressed in the Settings window keeps the one window, in front; nothing new opens.
+    #[test]
+    fn cmd_comma_in_settings_focuses_it() {
+        let ctx = native_ctx();
+        let mut win = SettingsWindow::with_host(Host::Viewport);
+        win.open(None);
+        frame(&ctx, &mut win);
+        child_input(vec![key(Key::Comma, Modifiers::COMMAND)], false);
+        let out = frame(&ctx, &mut win);
+        assert!(win.is_open());
+        let ids: Vec<ViewportId> = out.viewport_output.keys().copied().collect();
+        assert_eq!(ids.len(), 2, "root and Settings only: {ids:?}");
+        assert_eq!(focus_count(&out), 1, "the Settings window is focused");
+        assert!(
+            !commands(&out, ViewportId::ROOT).contains(&ViewportCommand::Focus),
+            "the main window stays behind"
+        );
     }
 
     #[test]
@@ -404,7 +435,7 @@ mod tests {
             "no repaint requested"
         );
         // Opened and closed again: the same.
-        win.open();
+        win.open(None);
         frame_with(&ctx, &mut win, vec![], &drawn);
         win.close();
         let drawn_open = drawn.get();
@@ -418,7 +449,7 @@ mod tests {
     fn sheet_host_draws_inside_the_main_viewport() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Sheet);
-        win.open();
+        win.open(None);
         let drawn = Cell::new(0);
         let passes = CHILD_PASSES.with(Cell::get);
         let out = frame_with(&ctx, &mut win, vec![], &drawn);
@@ -446,7 +477,7 @@ mod tests {
     fn the_sheet_fits_a_small_window() {
         let ctx = native_ctx();
         let mut win = SettingsWindow::with_host(Host::Sheet);
-        win.open();
+        win.open(None);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::Pos2::ZERO,

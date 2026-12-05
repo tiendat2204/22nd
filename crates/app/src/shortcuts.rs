@@ -28,8 +28,8 @@ pub enum Command {
     FocusPrevGroup,
     /// Show or hide the changed files and diff of the selected worktree.
     ToggleChanges,
-    /// Open the Accounts screen (macOS settings shortcut).
-    OpenAccounts,
+    /// Open the Settings window, or focus it when open (⌘, / Ctrl+,).
+    OpenSettings,
     /// Open the quick-open launcher (⌘T and ⌘K): tabs, worktrees, commands and new tabs.
     OpenLauncher,
     /// A new tab running Claude with the account selected in the sidebar (⌘⌥T).
@@ -40,6 +40,9 @@ pub enum Command {
     ZoomPane,
     /// Hide or show the sidebar; the main column takes its width (⌘B).
     ToggleSidebar,
+    /// Terminal text one point bigger / smaller, within the font size range (⌘+ / ⌘−).
+    TermFontBigger,
+    TermFontSmaller,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -73,9 +76,11 @@ pub const LISTED: &[(Command, &str)] = &[
     (Command::AddRepo, "Add repo"),
     (Command::NewWorktree, "New worktree"),
     (Command::ToggleChanges, "Show or hide changes"),
-    (Command::OpenAccounts, "Open accounts"),
+    (Command::OpenSettings, "Open settings"),
     (Command::ZoomPane, "Zoom pane"),
     (Command::ToggleSidebar, "Show or hide sidebar"),
+    (Command::TermFontBigger, "Bigger terminal text"),
+    (Command::TermFontSmaller, "Smaller terminal text"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
@@ -100,12 +105,14 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::AddRepo => "⌘O",
             Command::NewWorktree => "⌘N",
             Command::ToggleChanges => "⌘⇧C",
-            Command::OpenAccounts => "⌘,",
+            Command::OpenSettings => "⌘,",
             Command::OpenLauncher => "⌘T",
             Command::NewClaudeTab => "⌘⌥T",
             Command::NewCodexTab => "⌘⌥C",
             Command::ZoomPane => "⌘⇧↩",
             Command::ToggleSidebar => "⌘B",
+            Command::TermFontBigger => "⌘+",
+            Command::TermFontSmaller => "⌘−",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -126,12 +133,34 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::AddRepo => "Ctrl+Shift+O",
             Command::NewWorktree => "Ctrl+Shift+N",
             Command::ToggleChanges => "Ctrl+Shift+G",
-            Command::OpenAccounts => "Ctrl+,",
+            Command::OpenSettings => "Ctrl+,",
             Command::OpenLauncher => "Ctrl+Shift+T",
             Command::NewClaudeTab => "Ctrl+Alt+T",
             Command::NewCodexTab => "Ctrl+Alt+C",
             Command::ZoomPane => "Ctrl+Shift+Enter",
             Command::ToggleSidebar => "Ctrl+Shift+B",
+            Command::TermFontBigger => "Ctrl+=",
+            Command::TermFontSmaller => "Ctrl+-",
+        },
+    }
+}
+
+/// Hint text for the view-level key `vk` on `p` (the Shortcuts page lists Find and Copy).
+pub fn view_hint(p: Platform, vk: ViewKey) -> &'static str {
+    match p {
+        Platform::Mac => match vk {
+            ViewKey::Find => "⌘F",
+            ViewKey::FindNext => "⌘G",
+            ViewKey::FindPrev => "⌘⇧G",
+            ViewKey::CopySelection => "⌘C",
+            ViewKey::Quit => "⌘Q",
+        },
+        Platform::Windows => match vk {
+            ViewKey::Find => "Ctrl+Shift+F",
+            ViewKey::FindNext => "F3",
+            ViewKey::FindPrev => "Shift+F3",
+            ViewKey::CopySelection => "Ctrl+Shift+C",
+            ViewKey::Quit => "Alt+F4",
         },
     }
 }
@@ -191,7 +220,11 @@ fn mac_command(key: Key, m: Modifiers) -> Option<Command> {
         // With Shift held the layout may report `|` instead.
         (Key::Backslash | Key::Pipe, true) => Command::SplitGroupDown,
         (Key::C, true) => Command::ToggleChanges,
-        (Key::Comma, false) => Command::OpenAccounts,
+        (Key::Comma, false) => Command::OpenSettings,
+        // ⌘= and ⌘+; with Shift held (⌘⇧= is how a US layout types ⌘+) the layout reports
+        // either symbol.
+        (Key::Equals | Key::Plus, _) => Command::TermFontBigger,
+        (Key::Minus, false) => Command::TermFontSmaller,
         (Key::Enter, true) => Command::ZoomPane,
         (Key::B, false) => Command::ToggleSidebar,
         (k, false) => Command::SelectTab(digit(k)?),
@@ -234,7 +267,9 @@ fn windows_command(key: Key, m: Modifiers) -> Option<Command> {
         (true, false, false) => match key {
             Key::F4 => Command::CloseTab,
             Key::Tab => Command::NextTab,
-            Key::Comma => Command::OpenAccounts,
+            Key::Comma => Command::OpenSettings,
+            Key::Equals => Command::TermFontBigger,
+            Key::Minus => Command::TermFontSmaller,
             _ => return None,
         },
         (true, true, false) => match key {
@@ -377,9 +412,11 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::AddRepo => (Key::O, cmd),
             Command::NewWorktree => (Key::N, cmd),
             Command::ToggleChanges => (Key::C, with(cmd, false, true)),
-            Command::OpenAccounts => (Key::Comma, cmd),
+            Command::OpenSettings => (Key::Comma, cmd),
             Command::ZoomPane => (Key::Enter, with(cmd, false, true)),
             Command::ToggleSidebar => (Key::B, cmd),
+            Command::TermFontBigger => (Key::Equals, cmd),
+            Command::TermFontSmaller => (Key::Minus, cmd),
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -404,9 +441,11 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::AddRepo => (Key::O, with(ctrl, false, true)),
             Command::NewWorktree => (Key::N, with(ctrl, false, true)),
             Command::ToggleChanges => (Key::G, with(ctrl, false, true)),
-            Command::OpenAccounts => (Key::Comma, ctrl),
+            Command::OpenSettings => (Key::Comma, ctrl),
             Command::ZoomPane => (Key::Enter, with(ctrl, false, true)),
             Command::ToggleSidebar => (Key::B, with(ctrl, false, true)),
+            Command::TermFontBigger => (Key::Equals, ctrl),
+            Command::TermFontSmaller => (Key::Minus, ctrl),
         },
     })
 }
@@ -667,16 +706,61 @@ mod tests {
     }
 
     #[test]
-    fn cmd_comma_opens_accounts() {
+    fn cmd_comma_opens_settings() {
         assert_eq!(
             command_for_on(Platform::Mac, Key::Comma, cmd()),
-            Some(Command::OpenAccounts)
+            Some(Command::OpenSettings)
         );
         assert_eq!(command_for_on(Platform::Mac, Key::Comma, cmd_shift()), None);
         assert_eq!(
             command_for_on(Platform::Mac, Key::Comma, Modifiers::NONE),
             None
         );
+        assert_eq!(
+            command_for_on(Platform::Windows, Key::Comma, ctrl()),
+            Some(Command::OpenSettings)
+        );
+        assert_eq!(
+            command_for_on(Platform::Windows, Key::Comma, win(true, false, true)),
+            None
+        );
+        assert_eq!(hint(Platform::Mac, Command::OpenSettings), "⌘,");
+        assert_eq!(hint(Platform::Windows, Command::OpenSettings), "Ctrl+,");
+        assert!(LISTED.contains(&(Command::OpenSettings, "Open settings")));
+    }
+
+    #[test]
+    fn font_chords_per_platform() {
+        let mac = |k, m| command_for_on(Platform::Mac, k, m);
+        // ⌘= and ⌘+, with or without the Shift a US layout needs for `+`.
+        for k in [Key::Equals, Key::Plus] {
+            assert_eq!(mac(k, cmd()), Some(Command::TermFontBigger), "{k:?}");
+            assert_eq!(mac(k, cmd_shift()), Some(Command::TermFontBigger), "{k:?}");
+            assert_eq!(mac(k, Modifiers::NONE), None);
+        }
+        assert_eq!(mac(Key::Minus, cmd()), Some(Command::TermFontSmaller));
+        assert_eq!(mac(Key::Minus, Modifiers::NONE), None);
+        assert_eq!(wcmd(Key::Equals, ctrl()), Some(Command::TermFontBigger));
+        assert_eq!(wcmd(Key::Minus, ctrl()), Some(Command::TermFontSmaller));
+        // Alt+Shift (pane splits) keep theirs.
+        assert_eq!(
+            wcmd(Key::Equals, win(false, true, true)),
+            Some(Command::SplitRight)
+        );
+        assert_eq!(
+            wcmd(Key::Minus, win(false, true, true)),
+            Some(Command::SplitDown)
+        );
+        for (c, label) in [
+            (Command::TermFontBigger, "Bigger terminal text"),
+            (Command::TermFontSmaller, "Smaller terminal text"),
+        ] {
+            assert!(LISTED.contains(&(c, label)), "{c:?}");
+        }
+        assert_eq!(hint(Platform::Mac, Command::TermFontBigger), "⌘+");
+        assert_eq!(hint(Platform::Mac, Command::TermFontSmaller), "⌘−");
+        assert_eq!(hint(W, Command::TermFontBigger), "Ctrl+=");
+        assert_eq!(hint(W, Command::TermFontSmaller), "Ctrl+-");
     }
 
     #[test]
@@ -763,7 +847,7 @@ mod tests {
         assert_eq!(wcmd(Key::O, cs), Some(Command::AddRepo));
         assert_eq!(wcmd(Key::N, cs), Some(Command::NewWorktree));
         assert_eq!(wcmd(Key::G, cs), Some(Command::ToggleChanges));
-        assert_eq!(wcmd(Key::Comma, ctrl()), Some(Command::OpenAccounts));
+        assert_eq!(wcmd(Key::Comma, ctrl()), Some(Command::OpenSettings));
         let v = |k, m| view_key_on(W, k, m);
         assert_eq!(v(Key::F, cs), Some(ViewKey::Find));
         assert_eq!(v(Key::F3, Modifiers::NONE), Some(ViewKey::FindNext));
@@ -864,10 +948,15 @@ mod tests {
                         Some(owner) => assert_eq!(*owner, c, "{p:?} {k:?} {m:?}"),
                         None => {
                             let (pk, pm) = chord_for(p, c).expect("bound");
+                            // ⌘+ is typed with Shift on a US layout: its shifted twins are
+                            // the one alias that differs by a modifier.
+                            let shifted_plus =
+                                p == Platform::Mac && c == Command::TermFontBigger && m.shift;
+                            let pm_shift = pm.shift || shifted_plus;
                             assert!(
-                                (pm.ctrl, pm.alt, pm.shift, pm.mac_cmd)
+                                (pm.ctrl, pm.alt, pm_shift, pm.mac_cmd)
                                     == (m.ctrl, m.alt, m.shift, m.mac_cmd)
-                                    && pk != k,
+                                    && (pk != k || shifted_plus),
                                 "{p:?}: alias {k:?} {m:?} of {c:?} differs by more than the key"
                             );
                         }
@@ -895,6 +984,20 @@ mod tests {
                 (Key::B, win(true, false, true)),
                 "Ctrl+Shift+B",
             ),
+            (
+                Platform::Mac,
+                Command::TermFontBigger,
+                (Key::Equals, cmd()),
+                "⌘+",
+            ),
+            (
+                Platform::Mac,
+                Command::TermFontSmaller,
+                (Key::Minus, cmd()),
+                "⌘−",
+            ),
+            (W, Command::TermFontBigger, (Key::Equals, ctrl()), "Ctrl+="),
+            (W, Command::TermFontSmaller, (Key::Minus, ctrl()), "Ctrl+-"),
         ];
         for (p, c, (k, m), h) in cases {
             assert_eq!(chord_for(p, c), Some((k, m)), "{p:?} {c:?}");
@@ -916,6 +1019,16 @@ mod tests {
         assert_eq!(command_for_on(Platform::Mac, Key::B, cmd_shift()), None);
         assert_eq!(wcmd(Key::B, ctrl()), None);
         assert_eq!(wcmd(Key::Enter, ctrl()), None);
+        // Font size: ⌘0 stays free (tab digits start at 1); Ctrl+Shift+= / Ctrl+Shift+- stay
+        // free on Windows, Alt+Shift splits keep theirs.
+        assert_eq!(command_for_on(Platform::Mac, Key::Num0, cmd()), None);
+        assert_eq!(wcmd(Key::Equals, win(true, false, true)), None);
+        assert_eq!(wcmd(Key::Minus, win(true, false, true)), None);
+        assert_eq!(
+            command_for_on(Platform::Mac, Key::Minus, cmd_shift()),
+            None,
+            "⌘⇧− is free"
+        );
     }
 
     #[test]
@@ -968,6 +1081,8 @@ mod tests {
             "⌘,",
             "⌘⇧↩",
             "⌘B",
+            "⌘+",
+            "⌘−",
         ];
         let got: Vec<_> = LISTED
             .iter()

@@ -31,7 +31,8 @@ use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
 use crate::settings::{Outline, PaneStyle, Prefs, Settings, SharedSettings, Visibility};
-use crate::settings_window::SettingsWindow;
+use crate::settings_window::rows::Rows;
+use crate::settings_window::{DaemonRow, DaemonState, Page, PageCx, SettingsWindow};
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
@@ -72,18 +73,6 @@ pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
 }
-/// The placeholder Settings title's place: on the Mac beside the traffic lights, which sit
-/// over the window's content.
-const SETTINGS_TITLE_TOP: f32 = if cfg!(target_os = "macos") {
-    10.0
-} else {
-    16.0
-};
-const SETTINGS_TITLE_LEFT: f32 = if cfg!(target_os = "macos") {
-    84.0
-} else {
-    16.0
-};
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
 const EPOCH_RETRY: Duration = Duration::from_millis(250);
@@ -511,6 +500,8 @@ pub struct WorkspaceView {
     launcher_group: Option<GroupId>,
     /// The Settings window (drawn last in `ui`, while open).
     settings_window: SettingsWindow,
+    /// The terminals run in this process (no daemon): the Settings daemon row says so.
+    in_process: bool,
     ctx: egui::Context,
 }
 
@@ -600,11 +591,12 @@ impl WorkspaceView {
             popover: QuotaPopover::default(),
             launcher_group: None,
             settings_window: SettingsWindow::new(),
+            in_process: false,
             ctx: ctx.clone(),
         };
         // Screenshots and `scripts/measure-rss.sh`: Settings open from the first frame.
         if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
-            view.settings_window.open();
+            view.settings_window.open(None);
         }
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
@@ -797,11 +789,27 @@ impl WorkspaceView {
         self.settings_root = Some(root);
     }
 
+    /// The terminals run in this process (`--in-process`, Windows today).
+    pub fn set_in_process(&mut self, in_process: bool) {
+        self.in_process = in_process;
+    }
+
+    /// The Settings window's daemon row.
+    pub fn daemon_row(&self) -> DaemonRow {
+        let state = if self.epoch_pending {
+            DaemonState::Reconnecting
+        } else if self.in_process {
+            DaemonState::InProcess
+        } else {
+            DaemonState::Running
+        };
+        DaemonRow {
+            state,
+            terminals: self.terminal_count(),
+        }
+    }
+
     /// A setting changed: save `settings.json` after `SETTINGS_SAVE_DEBOUNCE` of quiet.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Settings window calls it (phase 3)")
-    )]
     pub(crate) fn settings_changed(&mut self) {
         self.settings_changed_at = Some(Instant::now());
     }
@@ -870,24 +878,17 @@ impl WorkspaceView {
             self.agent_accounts.counts(),
             self.agent_accounts.unknown_counts(),
         );
-        // Before the Accounts screen may return early: runs ending behind it still latch Done.
         self.update_pane_statuses(ui.ctx());
-        // The Accounts screen replaces the whole window until Esc / back.
-        if self.accounts.screen_open() {
-            self.popover.close();
-            self.accounts.screen_ui(ui, ui.max_rect());
-            // Esc / back closed it: draw the workspace in this same frame (no blank frame).
-            if self.accounts.screen_open() {
-                // A viewport not shown in a pass closes: Settings stays up behind it.
-                self.settings_window_ui(&ctx);
-                return;
-            }
-        }
         if self.dialog.is_none() && !self.accounts.has_dialog() {
             // While the launcher is open the shortcuts are still taken (the field and the
             // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui, self.platform) {
-                if self.epoch_pending {
+                // Settings and the font size name no session: they work while reconnecting.
+                let sessionless = matches!(
+                    command,
+                    Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
+                );
+                if self.epoch_pending && !sessionless {
                     continue;
                 }
                 if self.launcher.is_some() {
@@ -937,20 +938,31 @@ impl WorkspaceView {
         self.settings_window_ui(&ctx);
     }
 
-    /// The Settings window, last so it draws over everything (placeholder body until the
-    /// pages land).
+    /// The Settings window, last so it draws over everything. A changed setting is saved
+    /// after the debounce and applies from the next frame on (asked for now).
     fn settings_window_ui(&mut self, ctx: &egui::Context) {
-        self.settings_window.show_with(ctx, |ui| {
-            ui.add_space(SETTINGS_TITLE_TOP);
-            ui.horizontal(|ui| {
-                ui.add_space(SETTINGS_TITLE_LEFT);
-                ui.label(
-                    egui::RichText::new("Settings")
-                        .font(twenty2nd_ui::fonts::strong(15.0))
-                        .color(t().fg),
-                );
-            });
-        });
+        if !self.settings_window.is_open() {
+            return;
+        }
+        let daemon = self.daemon_row();
+        let shared = Arc::clone(&self.settings);
+        let mut settings = lock_settings(&shared);
+        let mut rows = Rows::default();
+        let data_root = self.settings_root.clone().unwrap_or_default();
+        let mut cx = PageCx {
+            settings: &mut settings,
+            rows: &mut rows,
+            accounts: &mut self.accounts,
+            notify: &mut self.notify,
+            data_root: &data_root,
+            platform: self.platform,
+        };
+        let changed = self.settings_window.show(ctx, daemon, &mut cx);
+        drop(settings);
+        if changed {
+            self.settings_changed();
+            ctx.request_repaint();
+        }
     }
 
     fn maybe_save(&mut self, now: Instant, ctx: &egui::Context) {
@@ -1853,7 +1865,9 @@ impl WorkspaceView {
                 | Command::AddRepo
                 | Command::NewWorktree
                 | Command::OpenLauncher
-                | Command::OpenAccounts
+                | Command::OpenSettings
+                | Command::TermFontBigger
+                | Command::TermFontSmaller
                 | Command::ToggleSidebar => {}
                 _ => self.changes = None,
             }
@@ -1893,7 +1907,17 @@ impl WorkspaceView {
             Command::AddRepo => self.open_add_repo(),
             Command::ToggleChanges if self.changes.is_some() => self.changes = None,
             Command::ToggleChanges => self.open_changes(),
-            Command::OpenAccounts => self.accounts.open_screen(),
+            Command::OpenSettings => self.settings_window.open(None),
+            Command::TermFontBigger | Command::TermFontSmaller => {
+                let by = if command == Command::TermFontBigger {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if lock_settings(&self.settings).step_font_size(by) {
+                    self.settings_changed();
+                }
+            }
             Command::ZoomPane => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.toggle_zoom();
@@ -2286,9 +2310,12 @@ impl WorkspaceView {
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
         let out = self.popover.ui(ctx, gear, &mut self.accounts, usage);
+        if out.manage {
+            self.settings_window.open(Some(Page::Accounts));
+        } else if out.open_settings {
+            self.settings_window.open(None);
+        }
         if out.manage || out.open_settings {
-            // The Settings window comes in phase 3; until then both open the Accounts screen.
-            self.run(Command::OpenAccounts);
             ctx.request_repaint();
         }
     }
@@ -6282,6 +6309,11 @@ mod tests {
         assert_eq!(h.view.prefs.scheme, Scheme::Dark);
         assert_eq!(lock_settings(&h.view.settings).scheme, Scheme::Dark);
         assert_eq!(t().name, "22nd Dark");
+    }
+
+    /// The Settings window through the whole view: commands, popover, daemon row.
+    mod settings_view_tests {
+        include!("settings_view_tests.rs");
     }
 
     /// The Accounts screen, the quota switches and the per-session account.

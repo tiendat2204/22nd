@@ -73,23 +73,18 @@ fn accounts_harness_with(
     (h, dir, home, calls)
 }
 
-/// A view with a Claude account `work`, `~/.claude` present, a fake usage service and the
-/// screen's frames run until the account shows.
+/// A view with a Claude account `work`, `~/.claude` present, a fake usage service, the
+/// screen open and frames run until the first quota report is in.
 #[cfg(unix)]
 fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
     let (mut h, dir, home, calls) = accounts_harness(true);
-    h.cmd(egui::Key::Comma, false);
-    assert!(h.view.accounts.screen_open());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let out = h.frame(vec![]);
-        if find_text(&out, "Work").is_some() && find_text(&out, "42%").is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    h.view.accounts.open_screen();
+    h.until(|v| v.accounts.quota_updated().is_some());
     (h, dir, home, calls)
 }
+
+// The tests marked `ignore` below drive the full-window screen, which phase 3 task 3 took
+// out of the view; task 7 draws its content on the Settings Accounts page and ports them.
 
 fn walk_text(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
     match shape {
@@ -141,6 +136,7 @@ fn esc() -> Event {
 }
 
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn cmd_comma_opens_the_screen_and_esc_returns() {
     let (_dir, home) = temp_accounts();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
@@ -159,6 +155,7 @@ fn cmd_comma_opens_the_screen_and_esc_returns() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn the_back_button_returns() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     click_text(&mut h, "BACK");
@@ -166,6 +163,7 @@ fn the_back_button_returns() {
 }
 
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn manage_in_the_popover_opens_the_screen() {
     let (_dir, home) = temp_accounts();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
@@ -179,6 +177,7 @@ fn manage_in_the_popover_opens_the_screen() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn the_screen_lists_installed_tools_and_their_accounts() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let out = h.frame(vec![]);
@@ -193,6 +192,7 @@ fn the_screen_lists_installed_tools_and_their_accounts() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn quota_shows_bars_where_known_and_a_dash_where_not() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let out = h.frame(vec![]);
@@ -205,6 +205,7 @@ fn quota_shows_bars_where_known_and_a_dash_where_not() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn remove_needs_the_confirm_band() {
     let (mut h, _dir, home, _calls) = screen_harness();
     click_text(&mut h, "REMOVE");
@@ -234,6 +235,7 @@ fn remove_needs_the_confirm_band() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn esc_closes_the_band_before_the_screen() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     click_text(&mut h, "REMOVE");
@@ -247,6 +249,7 @@ fn esc_closes_the_band_before_the_screen() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn the_switches_call_the_service() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let usage = Arc::clone(h.view.accounts.usage_for_test());
@@ -271,6 +274,7 @@ fn the_switches_call_the_service() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn quota_refresh_goes_through_the_service() {
     let (mut h, _dir, _home, calls) = screen_harness();
     let before = calls.load(Ordering::SeqCst);
@@ -283,6 +287,7 @@ fn quota_refresh_goes_through_the_service() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn log_in_on_the_screen_opens_a_login_tab() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let sel = h.view.layout.selected.clone().unwrap();
@@ -299,6 +304,7 @@ fn log_in_on_the_screen_opens_a_login_tab() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     // Without running a frame (which would clear it): the daemon is not ready.
@@ -368,6 +374,7 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn the_screen_passes_the_square_shape_audit() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     crate::theme::install_fonts(&h.ctx);
@@ -416,6 +423,7 @@ fn footer_names_the_active_login_per_provider() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the screen left the view; phase 3 task 7 ports this to the Accounts page"]
 fn the_claude_section_carries_the_mcp_note() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let out = h.frame(vec![]);
@@ -455,8 +463,8 @@ fn gear_opens_and_esc_closes_popover() {
     open_accounts(&mut h);
     let out = h.frame(vec![]);
     assert!(has_text(&out, "Accounts & quota"));
-    // Phase 1: no Settings window yet, so no button for it.
-    assert!(!has_text(&out, "Open Settings"));
+    // Phase 3: the Settings window is there, and so is its button.
+    assert!(has_text(&out, "Open Settings"));
     let out = h.frame(vec![esc()]);
     assert!(!h.view.popover.is_open());
     assert!(!has_text(&h.frame(vec![]), "Accounts & quota"), "{:?}", out.shapes.len());

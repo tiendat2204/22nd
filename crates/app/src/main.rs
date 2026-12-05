@@ -99,7 +99,7 @@ fn start_view(
         epoch,
         scope,
         banner,
-        in_process: _,
+        in_process,
     } = wiring;
     let repaint = ctx.clone();
     backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
@@ -107,6 +107,7 @@ fn start_view(
     view.set_settings(settings, paths.root.clone());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
+    view.set_in_process(in_process);
     view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
     if let Some(home) = wiring::accounts(paths) {
         let probe = accounts_panel::login_path_probe();

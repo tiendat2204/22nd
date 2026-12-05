@@ -213,7 +213,8 @@ fn command_icon(c: Command) -> Icon {
         Command::AddRepo => Icon::FolderPlus,
         Command::NewWorktree => Icon::GitBranchPlus,
         Command::NextWorktree | Command::PrevWorktree => Icon::GitBranch,
-        Command::OpenAccounts => Icon::UserRound,
+        Command::OpenSettings => Icon::Settings,
+        Command::TermFontBigger | Command::TermFontSmaller => Icon::Terminal,
         _ => Icon::ChevronRight,
     }
 }
@@ -1035,10 +1036,17 @@ mod tests {
         assert!(r
             .iter()
             .any(|r| r.entry.target == Target::Command(Command::SplitGroupRight)));
-        let r = rows("accounts", &input());
+        let r = rows("settings", &input());
         assert!(r
             .iter()
-            .any(|r| r.entry.target == Target::Command(Command::OpenAccounts)));
+            .any(|r| r.entry.target == Target::Command(Command::OpenSettings)));
+        let r = rows("terminal text", &input());
+        for c in [Command::TermFontBigger, Command::TermFontSmaller] {
+            assert!(
+                r.iter().any(|r| r.entry.target == Target::Command(c)),
+                "{c:?}"
+            );
+        }
         assert_eq!(command_entries().len(), LISTED.len());
     }
 
