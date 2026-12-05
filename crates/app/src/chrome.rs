@@ -141,16 +141,12 @@ pub fn frame_layout_with(
 
 /// Height of the title strip over the main column: the tab bar's row while it sits Above
 /// (Always / On hover); a 36 px strip (sidebar toggle, eye and ⌘, drag area) while the tabs
-/// sit Left / Right / Below; a 12 px drag strip while the bars are Hidden, except on Mac with
-/// the sidebar hidden, where the traffic lights and the toggle keep 36 px.
-pub fn title_strip_height(
-    _position: TabBarPosition,
-    behaviour: Visibility,
-    p: Platform,
-    sidebar_hidden: bool,
-) -> f32 {
+/// sit Left / Right / Below; a 12 px drag strip while the bars are Hidden, except with the
+/// sidebar hidden, where the strip keeps 36 px for the toggle (and on the Mac the traffic
+/// lights): the only mouse path back to the sidebar (ruling R7).
+pub fn title_strip_height(behaviour: Visibility, sidebar_hidden: bool) -> f32 {
     match behaviour {
-        Visibility::Hidden if !(p == Platform::Mac && sidebar_hidden) => HIDDEN_STRIP_H,
+        Visibility::Hidden if !sidebar_hidden => HIDDEN_STRIP_H,
         // Above: the bar is the title row; elsewhere the strip keeps the bar's height.
         _ => LAYOUT_TITLE_HEIGHT,
     }

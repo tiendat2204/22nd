@@ -1893,8 +1893,28 @@ fn hover_bar_reserves_space_and_draws_on_hover() {
         idle_delay.saturating_add(Duration::from_millis(250)) >= always_delay,
         "{idle_delay:?} < {always_delay:?}"
     );
+    // Review B5: the title row's eye and ⌘ stay drawn off-hover, as in every other position.
+    for icon in [Icon::Eye, Icon::Command] {
+        assert!(
+            texts(&out_idle, &icon.to_string())
+                .iter()
+                .any(|(r, _, _)| bar.contains_rect(*r)),
+            "{icon:?} off-hover"
+        );
+    }
+    audit_view(&h, &out_idle);
     // Off-hover the empty title row drags the window.
     assert!(drags_from(&mut h, egui::pos2(bar.max.x - 200.0, bar.center().y)) > 0);
+    // And the ⌘ works without hovering the tabs into view first.
+    let cmd = texts(&out_idle, &Icon::Command.to_string())
+        .into_iter()
+        .find(|(r, _, _)| bar.contains_rect(*r))
+        .expect("the ⌘")
+        .0
+        .center();
+    h.click(cmd);
+    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
     // Hovered: the capsules show; the grid stays.
     let out = h.frame(vec![Event::PointerMoved(bar.center())]);
     assert_eq!(capsules_in(&out, bar).len(), 1, "capsules on hover");
@@ -1928,19 +1948,14 @@ fn hover_bar_reserves_space_and_draws_on_hover() {
 #[test]
 fn hidden_bars_keep_a_12px_drag_strip() {
     use chrome::title_strip_height as strip;
-    for p in [TabBarPosition::Above, TabBarPosition::Left, TabBarPosition::Right, TabBarPosition::Below] {
-        for shown in [Visibility::Always, Visibility::OnHover] {
-            for platform in [Platform::Mac, Platform::Windows] {
-                for hidden in [false, true] {
-                    assert_eq!(strip(p, shown, platform, hidden), 36.0, "{p:?} {shown:?}");
-                }
-            }
+    for shown in [Visibility::Always, Visibility::OnHover] {
+        for hidden in [false, true] {
+            assert_eq!(strip(shown, hidden), 36.0, "{shown:?}");
         }
-        assert_eq!(strip(p, Visibility::Hidden, Platform::Mac, false), 12.0);
-        assert_eq!(strip(p, Visibility::Hidden, Platform::Mac, true), 36.0);
-        assert_eq!(strip(p, Visibility::Hidden, Platform::Windows, false), 12.0);
-        assert_eq!(strip(p, Visibility::Hidden, Platform::Windows, true), 12.0);
     }
+    assert_eq!(strip(Visibility::Hidden, false), 12.0);
+    // R7, Mac and Windows: the toggle (the only mouse path back to the sidebar) keeps a row.
+    assert_eq!(strip(Visibility::Hidden, true), 36.0);
     for platform in [Platform::Mac, Platform::Windows] {
         let mut h = tabs_harness(platform, 2);
         let s = h.tab().leaves()[0].1;
@@ -1974,6 +1989,28 @@ fn hidden_bars_keep_a_12px_drag_strip() {
     audit_view(&h, &out);
     h.click(toggle_center(&h));
     assert!(!h.view.sidebar_hidden(), "the toggle still shows the sidebar");
+    // R7 / review B1, Windows: the strip keeps 36 and the toggle at its left end; the drag
+    // area stays off the toggle.
+    let mut h = tabs_harness(Platform::Windows, 1);
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+    h.command(Command::ToggleSidebar);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    assert_eq!(h.view.frame.main.min.y, 36.0);
+    let pos = toggle_center(&h);
+    let glyph = texts(&out, &Icon::PanelLeft.to_string());
+    assert!(
+        glyph.iter().any(|(r, _, _)| r.contains(pos)),
+        "no toggle at {pos:?}: {glyph:?}"
+    );
+    audit_view(&h, &out);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let out = h.frame(vec![]);
+    audit_view(&h, &out);
+    let strip_at = egui::pos2(h.view.frame.main.center().x, 18.0);
+    assert!(drags_from(&mut h, strip_at) > 0, "the rest of the strip drags");
+    h.click(pos);
+    assert!(!h.view.sidebar_hidden(), "the Windows toggle shows the sidebar");
 }
 
 #[test]
@@ -2233,5 +2270,47 @@ mod update_view {
         assert!(h.view.settings_window.is_open());
         assert_eq!(h.view.settings_window.page(), Page::General);
         assert!(!h.view.popover.is_open(), "the popover gave way");
+    }
+}
+
+/// Review B2: ⌘T opens the launcher hanging from the top of the focused group's panes in every
+/// bar position (and with the bars hidden after being shown, where the `+` plate of the last
+/// shown bar is stale): never a cramped list at the window's bottom or in a side column.
+#[test]
+fn launcher_anchors_at_the_group_top_in_every_bar_position() {
+    let launcher_rect = |h: &Harness| {
+        h.ctx
+            .memory(|m| m.area_rect(egui::Id::unique("22nd-launcher")))
+            .expect("launcher drawn")
+    };
+    let cases = [
+        (TabBarPosition::Above, Visibility::Always),
+        (TabBarPosition::Below, Visibility::Always),
+        (TabBarPosition::Left, Visibility::Always),
+        (TabBarPosition::Right, Visibility::Always),
+        (TabBarPosition::Above, Visibility::Hidden),
+        (TabBarPosition::Below, Visibility::Hidden),
+    ];
+    // The Above bar's launcher: the same rows everywhere, so the same height.
+    let mut full = None;
+    for (position, behaviour) in cases {
+        let what = format!("{position:?} {behaviour:?}");
+        let mut h = tabs_harness(Platform::Mac, 2);
+        set_prefs(&mut h, |s| s.tab_bar_position = position);
+        h.frame(vec![]);
+        set_prefs(&mut h, |s| s.tab_bar_behaviour = behaviour);
+        h.frame(vec![]);
+        let body = h.view.group_bodies[0].1;
+        h.command(Command::OpenLauncher);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.view.launcher.is_some(), "{what}");
+        let r = launcher_rect(&h);
+        assert!(r.min.y <= h.size.y / 2.0, "{what}: {r:?} hangs low");
+        assert!(r.min.y >= body.min.y - group_view::BAR_H, "{what}: {r:?} vs {body:?}");
+        let full = *full.get_or_insert(r.height());
+        assert!(r.height() >= full - 0.5, "{what}: {r:?} is a cramped list");
+        assert!(r.min.x >= body.min.x - 0.5, "{what}: {r:?} over the bar column");
+        h.press(egui::Key::Escape, egui::Modifiers::NONE);
     }
 }

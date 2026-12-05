@@ -73,6 +73,9 @@ const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How long the settings rest before `settings.json` is written.
 pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// The launcher's inset from the top left of the group's panes when it does not hang from a
+/// `+` plate.
+const LAUNCHER_INSET: f32 = 12.0;
 /// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
 const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
 
@@ -988,12 +991,7 @@ impl WorkspaceView {
         }
 
         let hidden = self.sidebar_hidden();
-        let strip_h = chrome::title_strip_height(
-            self.prefs.tab_bar_position,
-            self.prefs.tab_bar_behaviour,
-            self.platform,
-            hidden,
-        );
+        let strip_h = chrome::title_strip_height(self.prefs.tab_bar_behaviour, hidden);
         let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
         self.frame = frame;
         chrome::set_glass_opaque(&ctx, self.glass.then_some([frame.main, frame.status]));
@@ -2095,12 +2093,32 @@ impl WorkspaceView {
                 &tabs::TabBarOptions::new(("22nd-group-bar", g.0)),
             )
         });
-        // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
-        let anchor = plate.unwrap_or_else(|| {
-            Rect::from_min_size(
+        // The `+` sits in a bar at the group's top: hang the list under it. A bar Below, a
+        // side column or a lower group's bar would leave a cramped list at the bottom or in
+        // the column (review B2): hang it from the top of the group's panes instead.
+        let vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
+        let plate = plate
+            .filter(|p| !vertical && !hidden_bars && p.center().y <= self.groups_area.center().y);
+        let body = group.and_then(|g| {
+            self.group_bodies
+                .iter()
+                .find(|(id, _)| *id == g)
+                .map(|(_, body)| *body)
+        });
+        let anchor = plate.unwrap_or_else(|| match body {
+            Some(body) => Rect::from_min_size(
+                body.min + egui::vec2(LAUNCHER_INSET, 0.0),
+                egui::vec2(28.0, LAUNCHER_INSET),
+            ),
+            // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
+            None => Rect::from_min_size(
                 self.groups_area.min + egui::vec2(160.0, 0.0),
                 egui::vec2(28.0, group_view::BAR_H),
-            )
+            ),
         });
         self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
@@ -2637,7 +2655,22 @@ impl WorkspaceView {
         if self.prefs.tab_bar_behaviour == Visibility::Hidden {
             ui.painter_at(strip)
                 .rect_filled(strip, 0.0, chrome::chrome_bg(ui.ctx(), strip));
-            chrome::drag_area(ui, strip, egui::Id::unique("22nd-title-strip-drag"));
+            let hidden = self.sidebar_hidden();
+            // Windows with the sidebar hidden: the strip (36 px then) holds the toggle at its
+            // left end, the only mouse path back to the sidebar (ruling R7); the Mac's sits
+            // in the title cell.
+            let toggle = self.platform == Platform::Windows && hidden;
+            let mut drag = strip;
+            if toggle {
+                let slot = chrome::bar_toggle_slot(strip);
+                drag.min.x = slot.max.x;
+                if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                    && !self.epoch_pending
+                {
+                    self.run(Command::ToggleSidebar);
+                }
+            }
+            chrome::drag_area(ui, drag, egui::Id::unique("22nd-title-strip-drag"));
             return;
         }
         let toggle = self.platform == Platform::Windows;
@@ -2719,6 +2752,10 @@ impl WorkspaceView {
                 self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
             let corner = top_row && bar.max.x >= column.max.x - 0.5;
             let (visible, count, vertical) = if hidden_bars {
+                tabs::forget_new_plate(
+                    ui.ctx(),
+                    &tabs::TabBarOptions::new(("22nd-group-bar", id.0)),
+                );
                 (Vec::new(), self.group_tab_count(id), false)
             } else {
                 let (opts, count, action) =
@@ -2827,8 +2864,7 @@ impl WorkspaceView {
         let action = if tabs::bar_shown(ui, rect, self.prefs.tab_bar_behaviour) {
             tabs::show(ui, rect, &infos, active, &opts)
         } else {
-            tabs::show_idle(ui, rect, &opts);
-            None
+            tabs::show_idle(ui, rect, &opts)
         };
         if toggle {
             let slot = chrome::bar_toggle_slot(rect);

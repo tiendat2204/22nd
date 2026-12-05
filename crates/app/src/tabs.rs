@@ -522,6 +522,12 @@ pub fn new_plate(ctx: &egui::Context, opts: &TabBarOptions) -> Option<Rect> {
     ctx.data(|d| d.get_temp(opts.new_plate_id()))
 }
 
+/// This bar drew no `+` plate this frame (idle or hidden): forget the last one, so the
+/// launcher never hangs under a stale plate.
+pub fn forget_new_plate(ctx: &egui::Context, opts: &TabBarOptions) {
+    ctx.data_mut(|d| d.remove::<Rect>(opts.new_plate_id()));
+}
+
 /// The tabs this bar showed last frame (index, visible rect), for drop targeting.
 pub fn visible_tabs(ctx: &egui::Context, opts: &TabBarOptions) -> Vec<(usize, Rect)> {
     ctx.data(|d| d.get_temp(opts.rects_id()))
@@ -1189,18 +1195,36 @@ pub fn show_vertical(
 
 /// A bar while it is not shown (tab bar behaviour "Show on hover", pointer elsewhere): its
 /// room in the bar's `bg`, which drags the window in the title row (`opts.drag_window`); no
-/// tabs are clickable or drop targets.
-pub fn show_idle(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) {
+/// tabs are clickable or drop targets. The title row's eye and ⌘ (`opts.title_buttons`) stay
+/// at its right end; their click comes back.
+pub fn show_idle(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) -> Option<TabAction> {
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, chrome::chrome_bg(ui.ctx(), rect));
     ui.data_mut(|d| d.insert_temp(opts.rects_id(), Vec::<(usize, Rect)>::new()));
-    if opts.drag_window && rect.is_positive() {
-        chrome::drag_area(ui, rect, opts.drag_id());
+    forget_new_plate(ui.ctx(), opts);
+    // The title row's eye and ⌘ stay drawn (review B5: as in every other bar position).
+    let tools: Vec<Tool> = opts
+        .tools()
+        .into_iter()
+        .filter(|t| matches!(t.action, TabAction::Changes | TabAction::Launcher))
+        .collect();
+    let w = tools_w(tools.len());
+    let tools_rect = (!opts.vertical && !tools.is_empty() && w <= rect.width())
+        .then(|| Rect::from_min_max(pos2(rect.max.x - w, rect.min.y), rect.max));
+    let free = Rect::from_min_max(
+        rect.min,
+        pos2(tools_rect.map_or(rect.max.x, |r| r.min.x), rect.max.y),
+    );
+    if opts.drag_window && free.is_positive() {
+        chrome::drag_area(ui, free, opts.drag_id());
     }
+    let action =
+        tools_rect.and_then(|r| draw_tools(ui, &painter, r, (ToolsMode::Icons, w), &tools, opts));
     if !opts.vertical {
         hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     }
+    action
 }
 
 /// Whether a bar with `behaviour` shows its tabs this frame: always, never (Hidden), or with
