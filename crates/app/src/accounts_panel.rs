@@ -996,6 +996,7 @@ impl AccountsPanel {
                     }
                 }
             }
+            ScreenEvent::DismissProblem => self.problem = None,
             // The page's own settings: `page_ui` applies them.
             ScreenEvent::ShowQuota(_) | ScreenEvent::WarningLevel(_) => {}
         }

@@ -879,7 +879,7 @@ impl WorkspaceView {
             self.agent_accounts.unknown_counts(),
         );
         self.update_pane_statuses(ui.ctx());
-        if self.dialog.is_none() && !self.accounts.has_dialog() {
+        if self.dialog.is_none() && !self.accounts_band_here() {
             // While the launcher is open the shortcuts are still taken (the field and the
             // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui, self.platform) {
@@ -941,6 +941,14 @@ impl WorkspaceView {
         if self.accounts.has_dialog() && !accounts_page {
             self.accounts.cancel_dialog();
         }
+    }
+
+    /// An accounts band (add, remove, log out) is open over this window, so it takes the
+    /// keyboard. The bands live on the Settings Accounts page: in Settings' own native window
+    /// they leave the main window's keys alone; the in-window sheet covers this window.
+    fn accounts_band_here(&self) -> bool {
+        self.accounts.has_dialog()
+            && self.settings_window.host() == crate::settings_window::host::Host::Sheet
     }
 
     /// The Settings window, last so it draws over everything. A changed setting is saved
@@ -2044,7 +2052,7 @@ impl WorkspaceView {
         if self.launcher.is_none() {
             return;
         }
-        if self.dialog.is_some() || self.accounts.has_dialog() || self.epoch_pending {
+        if self.dialog.is_some() || self.accounts_band_here() || self.epoch_pending {
             self.launcher = None;
             return;
         }
@@ -2231,7 +2239,7 @@ impl WorkspaceView {
             self.changes_retarget = None;
         }
         let keys = self.dialog.is_none()
-            && !self.accounts.has_dialog()
+            && !self.accounts_band_here()
             && self.launcher.is_none()
             && !self.popover.is_open();
         let windows = self.platform == Platform::Windows;
@@ -2872,6 +2880,7 @@ impl WorkspaceView {
             let term_rect = body;
             let backend = Arc::clone(&self.scoped);
             let platform = self.platform;
+            let band_here = self.accounts_band_here();
             let view = self.views.entry(session).or_insert_with(|| {
                 let mut v = TerminalView::new(backend, session);
                 v.set_platform(platform);
@@ -2879,7 +2888,7 @@ impl WorkspaceView {
             });
             // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
             let keyboard = self.dialog.is_none()
-                && !self.accounts.has_dialog()
+                && !band_here
                 && self.launcher.is_none()
                 && !self.popover.is_open();
             let level = if focused { 1.0 } else { prefs.dim_level(t()) };

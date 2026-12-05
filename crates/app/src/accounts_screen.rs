@@ -120,6 +120,8 @@ pub enum ScreenEvent {
     ShowQuota(bool),
     /// Settings: "Quota warning level" (percent).
     WarningLevel(u8),
+    /// Forget the last login failure (its row and the ⚙ dot).
+    DismissProblem,
 }
 
 /// One account block.
@@ -199,7 +201,17 @@ pub fn page(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel) -> Vec<ScreenEven
                 rows::info_row(ui, rows, "In progress", Some(busy), "");
             }
             if let Some(problem) = model.problem {
-                rows::info_row(ui, rows, "Login failed", Some(problem), "");
+                if rows::button_row(
+                    ui,
+                    rows,
+                    "Login failed",
+                    Some(problem),
+                    &[("Dismiss", ButtonKind::Plain)],
+                )
+                .is_some()
+                {
+                    events.push(ScreenEvent::DismissProblem);
+                }
             }
             if let Some(banner) = model.banner {
                 rows::info_row(ui, rows, "Accounts unavailable", Some(banner), "");
@@ -260,7 +272,7 @@ fn tool_section(
             rows,
             "Add account",
             None,
-            &[("Log in…", ButtonKind::Primary)],
+            &[("Add…", ButtonKind::Primary)],
         )
         .is_some()
         {

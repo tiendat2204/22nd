@@ -42,7 +42,12 @@ impl Fetcher for FakeFetcher {
 #[cfg(unix)]
 fn accounts_harness(
     quota: bool,
-) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     accounts_harness_with(quota, ServiceConfig::default())
 }
 
@@ -51,7 +56,12 @@ fn accounts_harness(
 fn accounts_harness_with(
     quota: bool,
     config: ServiceConfig,
-) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     accounts_harness_at(quota, config, 42)
 }
 
@@ -61,7 +71,12 @@ fn accounts_harness_at(
     quota: bool,
     config: ServiceConfig,
     pct: u8,
-) -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     let (dir, home) = temp_accounts();
     std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
     home.install().unwrap();
@@ -91,7 +106,12 @@ fn accounts_harness_at(
 /// A view with a Claude account `work`, `~/.claude` present, a fake usage service, Settings
 /// open on its Accounts page and frames run until the first quota report is in.
 #[cfg(unix)]
-fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+fn screen_harness() -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     let (mut h, dir, home, calls) = accounts_harness(true);
     h.view.settings_window.open(Some(Page::Accounts));
     h.until(|v| v.accounts.quota_updated().is_some());
@@ -103,10 +123,16 @@ fn screen_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<Atomi
 /// [`screen_harness`] with Settings drawn as the in-window sheet: its panel is the 860×620
 /// rect centred in the window, so the page's content rect is known.
 #[cfg(unix)]
-fn sheet_harness() -> (Harness, tempfile::TempDir, Arc<AccountsHome>, Arc<AtomicUsize>) {
+fn sheet_harness() -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     let (mut h, dir, home, calls) = accounts_harness(true);
-    h.view.settings_window =
-        crate::settings_window::SettingsWindow::with_host(crate::settings_window::host::Host::Sheet);
+    h.view.settings_window = crate::settings_window::SettingsWindow::with_host(
+        crate::settings_window::host::Host::Sheet,
+    );
     h.view.settings_window.open(Some(Page::Accounts));
     h.until(|v| v.accounts.quota_updated().is_some());
     h.frame(vec![]);
@@ -120,7 +146,10 @@ fn sheet_content(h: &Harness) -> Rect {
         Rect::from_min_size(egui::Pos2::ZERO, h.size).center(),
         egui::vec2(860.0, 620.0),
     );
-    Rect::from_min_max(egui::pos2(panel.min.x + 220.0, panel.min.y + 52.0), panel.max)
+    Rect::from_min_max(
+        egui::pos2(panel.min.x + 220.0, panel.min.y + 52.0),
+        panel.max,
+    )
 }
 
 fn walk_text(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
@@ -235,7 +264,10 @@ fn cmd_comma_opens_the_screen_and_esc_returns() {
     assert!(h.view.settings_window.is_open());
     assert_eq!(h.view.settings_window.page(), Page::Accounts);
     let out = h.frame(vec![]);
-    assert!(has_exact(&out, "Show quota in status bar"), "the Accounts page");
+    assert!(
+        has_exact(&out, "Show quota in status bar"),
+        "the Accounts page"
+    );
     // Settings is its own window: the workspace is still drawn.
     assert!(has_text(&out, "WORKTREES"));
     h.frame(vec![esc()]);
@@ -253,7 +285,10 @@ fn manage_in_the_popover_opens_the_screen() {
     h.click(manage.center());
     assert!(h.view.settings_window.is_open());
     assert_eq!(h.view.settings_window.page(), Page::Accounts);
-    assert!(!h.view.popover.is_open(), "the popover gave way to Settings");
+    assert!(
+        !h.view.popover.is_open(),
+        "the popover gave way to Settings"
+    );
 }
 
 #[cfg(unix)]
@@ -270,6 +305,7 @@ fn the_screen_lists_installed_tools_and_their_accounts() {
     assert!(has_exact(&out, "Work"), "the account block");
     assert!(has_exact(&out, "System (your login)"));
     assert!(has_exact(&out, "Add account"));
+    assert!(has_exact(&out, "Add…"), "its button");
     // `~/.codex` does not exist in the fake home and there is no codex account.
     assert!(!has_exact(&out, "Codex"), "codex is not installed");
     for row in [
@@ -307,7 +343,11 @@ fn remove_needs_the_confirm_band() {
         has_text(&out, "Removes Work (claude) from 22nd"),
         "the confirm band is up"
     );
-    assert_eq!(home.accounts(Tool::Claude).unwrap().len(), 1, "not removed yet");
+    assert_eq!(
+        home.accounts(Tool::Claude).unwrap().len(),
+        1,
+        "not removed yet"
+    );
     // Cancel keeps it.
     click_text(&mut h, "CANCEL");
     assert_eq!(home.accounts(Tool::Claude).unwrap().len(), 1);
@@ -394,7 +434,10 @@ fn quota_options_write_the_settings() {
     let toggle = toggle_of(&out, "Show quota in status bar");
     h.click(toggle.center());
     assert!(!lock_settings(&h.view.settings).show_quota_in_status_bar);
-    assert!(h.view.settings_changed_at.is_some(), "saved after the debounce");
+    assert!(
+        h.view.settings_changed_at.is_some(),
+        "saved after the debounce"
+    );
     // The warning level's dropdown: open it, pick 70%.
     click_exact(&mut h, "80%");
     click_exact(&mut h, "70%");
@@ -423,7 +466,11 @@ fn log_in_on_the_screen_opens_a_login_tab() {
     h.frame(vec![]);
     let wt = &h.view.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), tabs + 1);
-    assert_eq!(wt.focused_group().active, tabs, "the login tab is the active one");
+    assert_eq!(
+        wt.focused_group().active,
+        tabs,
+        "the login tab is the active one"
+    );
     // Settings stays open; the main window comes forward (`login_tab_focuses_main_window`).
     assert!(h.view.settings_window.is_open());
     assert!(has_text(&h.frame(vec![]), "WORKTREES"));
@@ -435,7 +482,9 @@ fn log_in_on_the_screen_opens_a_login_tab() {
 fn login_tab_focuses_main_window() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let out = h.frame(vec![]);
-    let at = exact_text(&out, "Log in").expect("the Log in button").center();
+    let at = exact_text(&out, "Log in")
+        .expect("the Log in button")
+        .center();
     let focus = |out: &egui::FullOutput| {
         out.viewport_output[&egui::ViewportId::ROOT]
             .commands
@@ -483,7 +532,9 @@ fn use_button_selects_account() {
         Some(twenty2nd_accounts::Selection::Account(account("work")))
     );
     click_exact(&mut h, "Use");
-    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
+    h.until(|v| {
+        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+    });
     // Now `work` offers Use and the system login is in use.
     let out = h.frame(vec![]);
     assert!(has_exact(&out, "Use") && has_exact(&out, "In use"));
@@ -542,7 +593,10 @@ fn unknown_report_shows_dash_bar() {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 900.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 900.0),
+                )),
                 ..Default::default()
             },
             |ui| {
@@ -567,7 +621,11 @@ fn unknown_report_shows_dash_bar() {
         entry(&work, UsageReport::unknown(&work, "network error")),
     ]);
     assert!(has_exact(&out, "30%"));
-    assert!(!has_text(&out, "resets"), "no resets_at, no reset text: {:?}", all_text(&out));
+    assert!(
+        !has_text(&out, "resets"),
+        "no resets_at, no reset text: {:?}",
+        all_text(&out)
+    );
     assert!(has_exact(&out, "—"), "the unknown report's dash");
     // Bars: radius 3. The known one has a filled part; the unknown ones are only tracks.
     let bars: Vec<_> = all_rects(&out)
@@ -603,10 +661,7 @@ fn every_accounts_label_is_drawn() {
     let both = [tool(Tool::Claude), tool(Tool::Codex)];
     let mut seen = std::collections::BTreeSet::new();
     let ctx = egui::Context::default();
-    for (tools, usage, notices) in [
-        (&both[..], Some(&usage), false),
-        (&[][..], None, true),
-    ] {
+    for (tools, usage, notices) in [(&both[..], Some(&usage), false), (&[][..], None, true)] {
         let model = ScreenModel {
             tools,
             usage,
@@ -647,6 +702,54 @@ fn every_accounts_label_is_drawn() {
     }
 }
 
+/// Settings is its own window: a band open there leaves the main window's keyboard alone
+/// (typing reaches the terminal, ⌘T opens a tab). The in-window sheet still blocks it.
+#[cfg(unix)]
+#[test]
+fn a_band_in_the_settings_window_leaves_the_main_keyboard_alone() {
+    let writes = |h: &Harness| {
+        lock(&h.backend.log)
+            .iter()
+            .filter(|c| matches!(c, Call::Write(..)))
+            .count()
+    };
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    h.settle();
+    click_exact(&mut h, "Remove…");
+    assert!(h.view.accounts.has_dialog(), "the band is open");
+    let before = writes(&h);
+    h.frame(vec![Event::Text("x".into())]);
+    assert!(writes(&h) > before, "typing reaches the terminal");
+    // ⌘T opens the launcher (and it stays open).
+    h.cmd(egui::Key::T, false);
+    assert!(h.view.launcher.is_some(), "⌘T works");
+    assert!(h.view.accounts.has_dialog(), "the band stays open");
+    // The sheet covers the main window: there the band keeps the keyboard.
+    let (mut h, _dir, _home, _calls) = sheet_harness();
+    h.settle();
+    click_exact(&mut h, "Remove…");
+    assert!(h.view.accounts.has_dialog());
+    let before = writes(&h);
+    h.frame(vec![Event::Text("x".into())]);
+    assert_eq!(writes(&h), before, "the sheet's band keeps the keys");
+}
+
+/// A login failure lights ⚙ until the owner dismisses it on the Accounts page.
+#[cfg(unix)]
+#[test]
+fn a_login_failure_dot_clears_when_dismissed() {
+    let (mut h, _dir, _home, _calls) = screen_harness();
+    h.view
+        .accounts
+        .login_failed("waiting for the daemon".into());
+    h.frame(vec![]);
+    assert!(h.view.sidebar_model().gear_badge);
+    assert!(has_text(&h.frame(vec![]), "waiting for the daemon"));
+    click_exact(&mut h, "Dismiss");
+    assert!(!h.view.sidebar_model().gear_badge, "the dot clears");
+    assert!(!has_text(&h.frame(vec![]), "waiting for the daemon"));
+}
+
 /// The ⚙ dot follows the Settings "Quota warning level".
 #[cfg(unix)]
 #[test]
@@ -684,7 +787,10 @@ fn quota_leaves_the_status_bar_when_the_option_is_off() {
             .iter()
             .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
     });
-    assert!(has_exact(&h.frame(vec![]), "42%"), "the status line's group");
+    assert!(
+        has_exact(&h.frame(vec![]), "42%"),
+        "the status line's group"
+    );
     lock_settings(&h.view.settings).show_quota_in_status_bar = false;
     h.frame(vec![]);
     assert!(!has_exact(&h.frame(vec![]), "42%"));
@@ -693,7 +799,6 @@ fn quota_leaves_the_status_bar_when_the_option_is_off() {
 #[cfg(unix)]
 #[test]
 fn a_running_pane_keeps_the_account_it_was_launched_with() {
-
     use crate::session_accounts::Launched;
     let (mut h, _dir, home, _calls) = screen_harness();
     home.add(Tool::Claude, "Other", 0).unwrap();
@@ -701,18 +806,24 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
         Tool::Claude,
         twenty2nd_accounts::Selection::Account(account("work")),
     ));
-    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::Account(account("work"))));
+    h.until(|v| {
+        v.accounts.selection_of(Tool::Claude)
+            == Some(twenty2nd_accounts::Selection::Account(account("work")))
+    });
     let id: SessionId = 42;
     let accounts = &h.view.accounts;
-    h.view
-        .agent_accounts
-        .observe(
-            [(id, Some(Tool::Claude))],
-            |t| accounts.selection_of(t),
-            Instant::now(),
-        );
+    h.view.agent_accounts.observe(
+        [(id, Some(Tool::Claude))],
+        |t| accounts.selection_of(t),
+        Instant::now(),
+    );
     // The owner now picks the other account in the ⚙ popover.
-    let other = home.accounts(Tool::Claude).unwrap().into_iter().find(|a| a.label == "Other").unwrap();
+    let other = home
+        .accounts(Tool::Claude)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.label == "Other")
+        .unwrap();
     h.view.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::Account(other.id.clone()),
@@ -726,15 +837,17 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     }
     assert_eq!(h.view.accounts.selection_of(Tool::Claude), want);
     let accounts = &h.view.accounts;
-    h.view
-        .agent_accounts
-        .observe(
-            [(id, Some(Tool::Claude))],
-            |t| accounts.selection_of(t),
-            Instant::now(),
-        );
+    h.view.agent_accounts.observe(
+        [(id, Some(Tool::Claude))],
+        |t| accounts.selection_of(t),
+        Instant::now(),
+    );
     let (badge, quota_account) = h.view.launched_account(Tool::Claude, id);
-    assert_eq!(badge, Some(Some("Work".to_owned())), "still the launch account");
+    assert_eq!(
+        badge,
+        Some(Some("Work".to_owned())),
+        "still the launch account"
+    );
     assert_eq!(quota_account, Some(AccountRef::Account(account("work"))));
     // An agent adopted from before this run: unknown, and no quota for it.
     h.view.agent_accounts.adopt([(7, None)]);
@@ -781,10 +894,15 @@ fn active_usage_follows_the_pickers_selection() {
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
-    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
+    h.until(|v| {
+        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+    });
     // Claude's system login (the picker's choice) has a 42% report: that is the bar.
     let usage = h.view.accounts.active_usage();
-    let claude = usage.iter().find(|u| u.tool == Tool::Claude).expect("claude usage");
+    let claude = usage
+        .iter()
+        .find(|u| u.tool == Tool::Claude)
+        .expect("claude usage");
     assert_eq!(claude.five_h.as_ref().unwrap().pct, Some(42));
 }
 
@@ -854,7 +972,11 @@ fn gear_opens_and_esc_closes_popover() {
     assert!(has_text(&out, "Open Settings"));
     let out = h.frame(vec![esc()]);
     assert!(!h.view.popover.is_open());
-    assert!(!has_text(&h.frame(vec![]), "Accounts & quota"), "{:?}", out.shapes.len());
+    assert!(
+        !has_text(&h.frame(vec![]), "Accounts & quota"),
+        "{:?}",
+        out.shapes.len()
+    );
 }
 
 #[test]
@@ -916,6 +1038,11 @@ fn guard_an_accounts_band_closes_the_popover_and_takes_the_esc() {
 #[test]
 fn guard_an_accounts_band_still_works_after_the_popover() {
     let (mut h, _dir, home, _calls) = accounts_harness(true);
+    // The sheet host: headless, an embedded Settings viewport shares the main window's
+    // input, and there the terminal (no longer blocked by the band) would take the keys.
+    h.view.settings_window = crate::settings_window::SettingsWindow::with_host(
+        crate::settings_window::host::Host::Sheet,
+    );
     open_accounts(&mut h);
     h.view.settings_window.open(Some(Page::Accounts));
     h.view.accounts.view_mut().start_add(Tool::Claude);
@@ -929,7 +1056,11 @@ fn guard_an_accounts_band_still_works_after_the_popover() {
             .iter()
             .any(|s| s.accounts.iter().any(|a| a.label == "Side"))
     });
-    assert!(home.accounts(Tool::Claude).unwrap().iter().any(|a| a.label == "Side"));
+    assert!(home
+        .accounts(Tool::Claude)
+        .unwrap()
+        .iter()
+        .any(|a| a.label == "Side"));
 }
 
 #[cfg(unix)]
@@ -950,7 +1081,11 @@ fn popover_shows_every_window_of_the_active_account() {
     let out = h.frame(vec![]);
     assert!(has_text(&out, "Claude"), "the provider section");
     assert!(has_text(&out, "system"), "its active login");
-    assert!(has_text(&out, "5h") && has_text(&out, "42%"), "{:?}", all_text(&out));
+    assert!(
+        has_text(&out, "5h") && has_text(&out, "42%"),
+        "{:?}",
+        all_text(&out)
+    );
     assert!(has_text(&out, "resets in 2h"), "{:?}", all_text(&out));
     assert!(has_text(&out, "refreshed"), "the last refresh");
     // Codex is not installed in the fake home: no section.
@@ -967,7 +1102,11 @@ fn popover_shows_a_dash_for_unknown_quota() {
     let out = h.frame(vec![]);
     assert!(has_text(&out, "Work"));
     assert!(has_text(&out, "—"));
-    assert!(!has_text(&out, "42%"), "never a stale number: {:?}", all_text(&out));
+    assert!(
+        !has_text(&out, "42%"),
+        "never a stale number: {:?}",
+        all_text(&out)
+    );
 }
 
 #[cfg(unix)]
@@ -991,7 +1130,9 @@ fn popover_picker_switches_the_account() {
     let out = h.frame(vec![]);
     assert!(has_text(&out, "System (your login)"), "the picker opened");
     click_text(&mut h, "System (your login)");
-    h.until(|v| v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System));
+    h.until(|v| {
+        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+    });
     assert!(h.view.popover.is_open(), "picking keeps the popover open");
 }
 
@@ -1002,9 +1143,15 @@ fn first_esc_folds_the_picker_second_closes_the_popover() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
     open_accounts(&mut h);
     click_text(&mut h, "Work");
-    assert!(h.view.accounts.picker_open(Tool::Claude), "the picker opened");
+    assert!(
+        h.view.accounts.picker_open(Tool::Claude),
+        "the picker opened"
+    );
     h.frame(vec![esc()]);
-    assert!(!h.view.accounts.picker_open(Tool::Claude), "Esc folds the picker");
+    assert!(
+        !h.view.accounts.picker_open(Tool::Claude),
+        "Esc folds the picker"
+    );
     assert!(h.view.popover.is_open(), "the popover stays");
     assert!(has_text(&h.frame(vec![]), "Accounts & quota"));
     h.frame(vec![esc()]);
@@ -1046,18 +1193,28 @@ fn popover_keeps_keys_from_the_terminal_and_idles() {
     };
     let before = writes(&h);
     h.frame(vec![Event::Text("x".into())]);
-    assert_eq!(writes(&h), before, "the open popover keeps typing from the terminal");
+    assert_eq!(
+        writes(&h),
+        before,
+        "the open popover keeps typing from the terminal"
+    );
     // Idle and open: no continuous repaint.
     h.frame(vec![]);
     let out = h.frame(vec![]);
     let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     // (The agent poll still runs once a second; that is the floor.)
-    assert!(delay >= Duration::from_millis(500), "repaint after {delay:?}");
+    assert!(
+        delay >= Duration::from_millis(500),
+        "repaint after {delay:?}"
+    );
     h.frame(vec![esc()]);
     assert!(!h.view.popover.is_open());
     // Closed: the terminal has the keyboard again.
     h.frame(vec![Event::Text("y".into())]);
-    assert!(writes(&h) > before, "typing reaches the terminal once it is closed");
+    assert!(
+        writes(&h) > before,
+        "typing reaches the terminal once it is closed"
+    );
 }
 
 /// A picture of the open popover (picker open, a 42% window and an unknown one) for review.
@@ -1137,7 +1294,10 @@ fn a_long_picker_scrolls_inside_a_capped_popover() {
     };
     assert!(inside(&out, "Accounts & quota"), "the header stays visible");
     assert!(inside(&out, "Manage accounts"), "the buttons stay visible");
-    assert!(!inside(&out, "Team16"), "the last row starts below the fold");
+    assert!(
+        !inside(&out, "Team16"),
+        "the last row starts below the fold"
+    );
     let over = egui::pos2(pop.center().x, pop.center().y);
     h.frame(vec![Event::PointerMoved(over)]);
     for _ in 0..20 {
@@ -1179,12 +1339,18 @@ fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
     for ppp in [1.0, 2.0] {
         let out = super::visual_check::shot(&mut h, size, ppp);
         let popover = h.view.popover.rect().expect("the popover is open");
-        let status = crate::chrome::frame_layout(Rect::from_min_size(egui::Pos2::ZERO, size), h.view.platform, false).status;
+        let status = crate::chrome::frame_layout(
+            Rect::from_min_size(egui::Pos2::ZERO, size),
+            h.view.platform,
+            false,
+        )
+        .status;
         let bars = |area: Rect| {
             let mut n = 0;
             let mut walk = |s: &egui::Shape| {
                 if let egui::Shape::Rect(r) = s {
-                    if r.corner_radius == egui::CornerRadius::same(3) && area.contains_rect(r.rect) {
+                    if r.corner_radius == egui::CornerRadius::same(3) && area.contains_rect(r.rect)
+                    {
                         n += 1;
                     }
                 }
@@ -1203,7 +1369,11 @@ fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
         };
         assert!(bars(status) > 0, "status-line bars at {ppp}");
         assert!(bars(popover) > 0, "popover bars at {ppp}");
-        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), Some(popover));
+        crate::sidebar::assert_frame_shapes(
+            &out.shapes,
+            h.view.platform,
+            h.view.sidebar_hidden(),
+            Some(popover),
+        );
     }
 }
-

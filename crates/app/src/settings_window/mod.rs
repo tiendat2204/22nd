@@ -624,6 +624,11 @@ impl SettingsWindow {
         self.state.is_some()
     }
 
+    /// Where the window is drawn: its own native window, or a sheet over the main one.
+    pub fn host(&self) -> Host {
+        self.host
+    }
+
     #[cfg(test)]
     pub fn query(&self) -> &str {
         &self.nav.query
