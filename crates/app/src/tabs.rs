@@ -175,6 +175,9 @@ pub struct TabBarOptions {
     pub drag_source: Option<u64>,
     /// The hatched strip drags the window (only bars in the title row should).
     pub drag_window: bool,
+    /// Width kept free at the left of the bar (the sidebar toggle's slot on Windows); the
+    /// caller draws there.
+    pub leading: f32,
     pub focus: BarFocus,
 }
 
@@ -188,6 +191,7 @@ impl TabBarOptions {
             close_plate: false,
             drag_source: None,
             drag_window: true,
+            leading: 0.0,
             focus: BarFocus::Only,
         }
     }
@@ -411,6 +415,11 @@ pub fn show(
 ) -> Option<TabAction> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
+    // The leading slot is the caller's: the bar lives right of it.
+    let rect = Rect::from_min_max(
+        pos2((rect.min.x + opts.leading).min(rect.max.x), rect.min.y),
+        rect.max,
+    );
     let mut action = None;
     let icon_font = fonts::icon(13.0);
     let fixed_w = PAD + 13.0 + GAP + GAP + PLATE_SM_ICON_ONLY + CLOSE_PAD;

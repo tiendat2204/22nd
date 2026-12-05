@@ -2,9 +2,10 @@
 //! sidebar (native traffic lights, Doto `22nd`, version), the tab bar beside it, the sidebar,
 //! the main column and the status line across the bottom.
 
-use eframe::egui::{self, pos2, Align2, Painter, Rect, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, CursorIcon, Painter, Rect, Sense};
 use twenty2nd_os::Platform;
 use twenty2nd_ui::fonts::{self, tracked};
+use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, plus_mark, vline};
 use twenty2nd_ui::tokens::{
     FONT_CAP_SIZE, FONT_CAP_TRACKING, LAYOUT_SIDEBAR_WIDTH, LAYOUT_SIDE_PAD, LAYOUT_STATUS_HEIGHT,
@@ -27,6 +28,12 @@ pub fn traffic_lights_width(p: Platform) -> f32 {
 /// Width of the Mac title cell while the sidebar is hidden: the traffic lights and the
 /// sidebar toggle.
 pub const HIDDEN_TITLE_WIDTH: f32 = TRAFFIC_LIGHTS_WIDTH + 36.0;
+
+/// The sidebar toggle's side (a square plate) and its hover plate's corner radius.
+pub const TOGGLE_SIZE: f32 = 28.0;
+pub const TOGGLE_RADIUS: u8 = 6;
+/// Width a Windows tab bar reserves at its left for the toggle (`TabBarOptions::leading`).
+pub const TOGGLE_LEADING: f32 = TOGGLE_SIZE + 12.0;
 
 /// Gap between the traffic lights and the Doto `22nd` (context-a `.title .doto` margin).
 const TITLE_GAP: f32 = 8.0;
@@ -87,12 +94,70 @@ pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLay
 
 /// Left edge of the Doto `22nd` in the title cell.
 pub fn title_x(rect: Rect) -> f32 {
-    rect.min.x + traffic_lights_width(Platform::CURRENT) + LAYOUT_SIDE_PAD + TITLE_GAP
+    rect.min.x + HIDDEN_TITLE_WIDTH + TITLE_GAP
+}
+
+/// The toggle's plate inside `slot` (its left `TOGGLE_LEADING`-ish area): `TOGGLE_SIZE`
+/// square, vertically centred, 4 points from the slot's left edge.
+pub fn toggle_rect(slot: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(slot.min.x + 4.0, slot.center().y - TOGGLE_SIZE / 2.0),
+        vec2(TOGGLE_SIZE, TOGGLE_SIZE),
+    )
+}
+
+/// Where the toggle sits on `platform`: after the traffic lights in the Mac title cell, at the
+/// left end of the tab bar on Windows.
+#[cfg(test)]
+pub fn toggle_slot(layout: &FrameLayout, p: Platform) -> Rect {
+    match p {
+        Platform::Mac => {
+            let c = layout.title_cell;
+            Rect::from_min_max(pos2(c.min.x + TRAFFIC_LIGHTS_WIDTH, c.min.y), c.max)
+        }
+        Platform::Windows => layout.tabbar,
+    }
+}
+
+/// The toggle's hover tooltip.
+pub fn toggle_tooltip(p: Platform, sidebar_hidden: bool) -> String {
+    let verb = if sidebar_hidden { "Show" } else { "Hide" };
+    format!(
+        "{verb} sidebar {}",
+        crate::shortcuts::hint(p, crate::shortcuts::Command::ToggleSidebar)
+    )
+}
+
+/// The sidebar toggle: a `TOGGLE_SIZE` plate with the panel icon, faint, on `surface` while
+/// hovered. `rect` is the plate. Returns true when clicked.
+pub fn sidebar_toggle(ui: &mut egui::Ui, rect: Rect, p: Platform, sidebar_hidden: bool) -> bool {
+    let resp = ui
+        .interact(
+            rect,
+            ui.scope_id().with("22nd-sidebar-toggle"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(toggle_tooltip(p, sidebar_hidden));
+    let painter = ui.painter_at(rect);
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(TOGGLE_RADIUS), t().surface);
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        Icon::PanelLeft.char().to_string(),
+        fonts::icon(15.0),
+        t().faint,
+    );
+    resp.clicked()
 }
 
 /// The title cell: empty at the left for the native traffic lights, then Doto `22nd`, the
-/// version on the right in dim caps, rules right and bottom. The empty part drags the window.
-pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
+/// version on the right in dim caps, rules right and bottom. The empty part drags the window;
+/// the sidebar toggle after the traffic lights does not. Returns true when the toggle was
+/// clicked.
+pub fn title_cell(ui: &mut egui::Ui, rect: Rect, sidebar_hidden: bool) -> bool {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
     let title = painter.layout_no_wrap("22nd".to_owned(), fonts::title(), t().fg);
@@ -119,6 +184,12 @@ pub fn title_cell(ui: &mut egui::Ui, rect: Rect) {
     vline(&painter, rect.max.x - 0.5, rect.y_range(), t().rule);
     hline(&painter, rect.max.y - 0.5, rect.x_range(), t().rule);
     drag_area(ui, rect, egui::Id::unique("22nd-title-drag"));
+    // After the drag area, so it wins the pointer where they overlap.
+    let slot = Rect::from_min_max(
+        pos2(rect.min.x + TRAFFIC_LIGHTS_WIDTH, rect.min.y),
+        rect.max,
+    );
+    sidebar_toggle(ui, toggle_rect(slot), Platform::Mac, sidebar_hidden)
 }
 
 /// Pressing the primary button in `rect` (and not on a widget above it) drags the window.
@@ -276,7 +347,9 @@ mod tests {
 
     #[test]
     fn title_cell_text_clears_traffic_lights() {
-        let out = run(1.0, |ui| title_cell(ui, r(0.0, 0.0, 300.0, 36.0)));
+        let out = run(1.0, |ui| {
+            title_cell(ui, r(0.0, 0.0, 300.0, 36.0), false);
+        });
         let texts = text_rects(&out);
         let (_, title) = texts.iter().find(|(t, _)| t == "22nd").expect("22nd drawn");
         assert!(
@@ -289,9 +362,15 @@ mod tests {
     #[test]
     fn narrow_title_cell_draws_no_words() {
         let out = run(1.0, |ui| {
-            title_cell(ui, r(0.0, 0.0, HIDDEN_TITLE_WIDTH, 36.0))
+            title_cell(ui, r(0.0, 0.0, HIDDEN_TITLE_WIDTH, 36.0), true);
         });
-        assert!(text_rects(&out).is_empty(), "{:?}", text_rects(&out));
+        // Only the toggle's icon glyph; no words.
+        let icon = Icon::PanelLeft.char().to_string();
+        let words: Vec<_> = text_rects(&out)
+            .into_iter()
+            .filter(|(t, _)| *t != icon)
+            .collect();
+        assert!(words.is_empty(), "{words:?}");
     }
 
     #[test]
@@ -305,7 +384,7 @@ mod tests {
         for ppp in [1.0, 1.5, 2.0] {
             let out = run(ppp, |ui| {
                 let l = frame_layout(window(1440.0, 900.0), Platform::Mac, false);
-                title_cell(ui, l.title_cell);
+                title_cell(ui, l.title_cell, false);
                 sidebar_marks(ui.painter(), &l);
             });
             twenty2nd_ui::audit::assert_portfolio_shapes(&out.shapes);
