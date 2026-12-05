@@ -28,7 +28,7 @@ use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
-use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
+use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
@@ -37,7 +37,7 @@ use crate::tabs::{self, TabAction};
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, t, Scheme};
 use twenty2nd_client::workspace::DiffStat;
-use twenty2nd_ui::badge::{badge, AgentState as BadgeAgent, BadgeKind};
+use twenty2nd_ui::badge::AgentState as BadgeAgent;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
@@ -51,7 +51,11 @@ const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
 /// Smallest tab group a group split may create: a minimum pane under a tab bar.
 /// Narrowest a group may be dragged to: its bar keeps `…` and a slice of the active tab.
 const MIN_GROUP_W: f32 = 140.0;
-const MIN_GROUP: egui::Vec2 = egui::vec2(MIN_PANE.x, group_view::BAR_H + MIN_PANE.y);
+/// A group's smallest size: its bar over a minimum pane with the pane gap around it.
+const MIN_GROUP: egui::Vec2 = egui::vec2(
+    MIN_PANE.x + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
+    group_view::BAR_H + MIN_PANE.y + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
+);
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
@@ -385,8 +389,11 @@ pub struct WorkspaceView {
     panes_area: Rect,
     /// The main column (tab bars and panes) of the last frame, which the groups divide.
     groups_area: Rect,
-    /// Each group's pane area in the last frame, used to check in-tab splits.
+    /// Each group's body (below its bar) in the last frame.
     group_bodies: Vec<(GroupId, Rect)>,
+    /// Each group's pane area (its body inside the gap) in the last frame, used to check
+    /// in-tab splits.
+    pane_areas: Vec<(GroupId, Rect)>,
     /// Last error worth showing, in the status line.
     message: Option<String>,
     shell: String,
@@ -404,6 +411,11 @@ pub struct WorkspaceView {
     pane_tracker: StatusTracker,
     /// Each session's status mark as of this frame.
     pane_statuses: HashMap<SessionId, PaneStatus>,
+    /// When (egui time, seconds) each running agent's current run started, as first seen:
+    /// the pane header's `running · 4m`. Kept while it asks for you mid-run.
+    run_since: HashMap<SessionId, f64>,
+    /// Zoomed panes' sessions seen alive last frame: one of them exiting clears its zoom.
+    zoomed_alive: BTreeSet<SessionId>,
     epoch_fn: EpochFn,
     scope_fn: ScopeFn,
     /// `backend` scoped to `epoch`: every command naming a session id goes through it.
@@ -507,6 +519,7 @@ impl WorkspaceView {
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
             group_bodies: Vec::new(),
+            pane_areas: Vec::new(),
             message: None,
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -517,6 +530,8 @@ impl WorkspaceView {
             reveal_selected: false,
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),
+            run_since: HashMap::new(),
+            zoomed_alive: BTreeSet::new(),
             epoch_fn: Arc::new(|| Some(0)),
             scope_fn: identity_scope(Arc::clone(&scoped)),
             scoped,
@@ -703,6 +718,40 @@ impl WorkspaceView {
         self.changed_at = Some(Instant::now());
     }
 
+    /// The sidebar is hidden (saved in `layout.json`).
+    pub fn sidebar_hidden(&self) -> bool {
+        self.layout.sidebar_hidden
+    }
+
+    /// A tab zoomed on a pane whose session exits while zoomed shows its split again. A pane
+    /// that had already exited can be zoomed (to read its output) and stays so.
+    fn clear_exited_zooms(&mut self) {
+        let infos = &self.infos;
+        let was_alive = &self.zoomed_alive;
+        let mut alive = BTreeSet::new();
+        for wt in self.layout.worktrees.values_mut() {
+            for tab in wt.tabs_mut() {
+                let Some(zoomed) = tab.zoomed else { continue };
+                let Some(session) = tab
+                    .leaves()
+                    .into_iter()
+                    .find(|(p, _)| *p == zoomed)
+                    .map(|(_, s)| s)
+                else {
+                    continue;
+                };
+                match infos.get(&session).map(|i| i.exit.is_some()) {
+                    Some(false) => {
+                        alive.insert(session);
+                    }
+                    Some(true) if was_alive.contains(&session) => tab.zoomed = None,
+                    _ => {}
+                }
+            }
+        }
+        self.zoomed_alive = alive;
+    }
+
     fn save_now(&mut self) {
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
@@ -733,6 +782,7 @@ impl WorkspaceView {
         }
         ctx.request_repaint_after(REFRESH_INTERVAL);
         self.poll_sessions(now, &ctx);
+        self.clear_exited_zooms();
         self.poll_details(now);
         self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
@@ -781,17 +831,23 @@ impl WorkspaceView {
             }
         }
 
-        let frame = chrome::frame_layout(ui.max_rect(), self.platform);
+        let hidden = self.sidebar_hidden();
+        let frame = chrome::frame_layout(ui.max_rect(), self.platform, hidden);
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
-            chrome::title_cell(ui, frame.title_cell);
+            if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
+                self.run(Command::ToggleSidebar);
+            }
         }
         let side = frame.sidebar;
         let model = self.sidebar_model();
+        // A pending reveal is dropped while hidden too (nothing to scroll).
         self.reveal_selected = false;
-        for action in sidebar::show(ui, side, &model) {
-            if !self.epoch_pending {
-                self.sidebar_action(action);
+        if !hidden {
+            for action in sidebar::show(ui, side, &model) {
+                if !self.epoch_pending {
+                    self.sidebar_action(action);
+                }
             }
         }
         let panes = frame.main;
@@ -800,7 +856,9 @@ impl WorkspaceView {
             self.groups_ui(ui, frame.tabbar, panes);
         }
         self.status_line(ui, frame.status, &model);
-        chrome::sidebar_marks(ui.painter(), &frame);
+        if !hidden {
+            chrome::sidebar_marks(ui.painter(), &frame);
+        }
         self.dialog_ui(&ctx);
         // An accounts dialog takes its Esc before the popover sees it.
         self.accounts.dialog_ui(&ctx, self.panes_area);
@@ -1313,6 +1371,9 @@ impl WorkspaceView {
             }
         }
         if let Some(t) = self.group_tab_mut(group) {
+            if t.focused != pane {
+                t.zoomed = None;
+            }
             t.focused = pane;
         }
     }
@@ -1325,7 +1386,7 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|s| self.layout.worktrees.get(s))
             .map(|w| w.focused);
-        self.group_bodies
+        self.pane_areas
             .iter()
             .find(|(g, _)| Some(*g) == focused)
             .map_or(self.panes_area, |(_, r)| *r)
@@ -1405,6 +1466,8 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        // A split while zoomed is a split of the restored layout, refused or not.
+        tab.zoomed = None;
         let mut trial = tab.clone();
         if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
             self.message = Some("pane too small to split".to_owned());
@@ -1696,7 +1759,8 @@ impl WorkspaceView {
                 | Command::AddRepo
                 | Command::NewWorktree
                 | Command::OpenLauncher
-                | Command::OpenAccounts => {}
+                | Command::OpenAccounts
+                | Command::ToggleSidebar => {}
                 _ => self.changes = None,
             }
         }
@@ -1736,6 +1800,17 @@ impl WorkspaceView {
             Command::ToggleChanges if self.changes.is_some() => self.changes = None,
             Command::ToggleChanges => self.open_changes(),
             Command::OpenAccounts => self.accounts.open_screen(),
+            Command::ZoomPane => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.toggle_zoom();
+                }
+            }
+            Command::ToggleSidebar => {
+                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                // The ⚙ popover hangs off the sidebar's footer.
+                self.popover.close();
+                self.mark_changed();
+            }
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -2000,7 +2075,8 @@ impl WorkspaceView {
     }
 
     /// Draw the CHANGES view when open (true), following the selected worktree; it closes
-    /// on Esc or its back button and drops its buffers.
+    /// on Esc or its back button and drops its buffers. On Windows its header keeps the
+    /// sidebar toggle at its left end.
     fn changes_ui(&mut self, ui: &mut egui::Ui, rect: Rect) -> bool {
         if self.changes.is_none() {
             return false;
@@ -2034,11 +2110,26 @@ impl WorkspaceView {
             && !self.accounts.has_dialog()
             && self.launcher.is_none()
             && !self.popover.is_open();
+        let windows = self.platform == Platform::Windows;
         let Some(view) = &mut self.changes else {
             return false;
         };
+        // Windows: the view covers the tab bar row, so the sidebar toggle moves to the left
+        // end of its header (the slot the first tab bar keeps for it).
+        view.set_leading(if windows { chrome::TOGGLE_LEADING } else { 0.0 });
         if view.ui(ui, rect, keys) == Outcome::Close {
             self.changes = None;
+        }
+        if windows {
+            let head = Rect::from_min_size(
+                rect.min,
+                egui::vec2(rect.width(), twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT),
+            );
+            let slot = chrome::toggle_rect(chrome::bar_toggle_slot(head));
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, slot, self.platform, hidden) && !self.epoch_pending {
+                self.run(Command::ToggleSidebar);
+            }
         }
         true
     }
@@ -2127,6 +2218,18 @@ impl WorkspaceView {
                 self.pane_tracker.forget(*id);
             }
         }
+        let now = ctx.input(|i| i.time);
+        for (id, s) in &next {
+            if *s == PaneStatus::Running {
+                self.run_since.entry(*id).or_insert(now);
+            }
+        }
+        self.run_since.retain(|id, _| {
+            matches!(
+                next.get(id),
+                Some(PaneStatus::Running | PaneStatus::Waiting)
+            )
+        });
         self.pane_statuses = next;
     }
 
@@ -2234,10 +2337,15 @@ impl WorkspaceView {
     }
 
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
+    /// Its title and program follow the focused session; its status is the most urgent of its
+    /// sessions'.
     fn tab_info(&self, t: &Tab) -> tabs::TabInfo {
-        let name = t
-            .focused_session()
-            .map_or_else(String::new, |s| self.name_of(s));
+        let focused = t.focused_session();
+        let name = focused.map_or_else(String::new, |s| self.name_of(s));
+        let focused_info = focused.and_then(|s| self.infos.get(&s));
+        let title = focused.map_or_else(String::new, |_| {
+            tabs::display_title(focused_info, &self.shell)
+        });
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
@@ -2247,7 +2355,13 @@ impl WorkspaceView {
         tabs::TabInfo {
             key: leaves.first().map_or(0, |(p, _)| p.0),
             name,
-            agent: statuses.iter().any(|s| s.agent.is_some()),
+            title,
+            program: tabs::Program::of(focused_info.and_then(|i| i.status.agent)),
+            status: pane_status::most_urgent(
+                leaves
+                    .iter()
+                    .filter_map(|(_, s)| self.pane_statuses.get(s).copied()),
+            ),
             agent_running: dialogs::close_needs_confirm(&statuses),
         }
     }
@@ -2257,6 +2371,8 @@ impl WorkspaceView {
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
         self.groups_area = column;
+        // The window background shows in the gaps between and around the panes.
+        ui.painter_at(column).rect_filled(column, 0.0, t().window);
         let wt = self
             .layout
             .selected
@@ -2269,14 +2385,31 @@ impl WorkspaceView {
         };
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
+        let mut pane_clicks = Vec::new();
         for (id, rect) in rects {
-            let (bar, body) = group_view::bar_and_body(rect);
+            let (mut bar, body) = group_view::bar_and_body(rect);
             let top_row = bar.min.y <= column.min.y + 0.5;
-            let (opts, count, action) = self.group_bar(ui, bar, id, n, id == focused, top_row);
+            if top_row {
+                // Mac with the sidebar hidden: the title cell (traffic lights, toggle) holds
+                // the top row's left end; the bar starts after it, the body keeps full width.
+                bar.min.x = bar.min.x.max(bar_row.min.x);
+            }
+            // Windows: the first group's bar holds the sidebar toggle at its left; the title
+            // row's top-right bar holds the eye and ⌘ at its right.
+            let toggle =
+                self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
+            let corner = top_row && bar.max.x >= column.max.x - 0.5;
+            let (opts, count, action) =
+                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
             if let Some(a) = action {
                 actions.push((id, a));
             }
-            self.panes(ui, body, id, id == focused);
+            #[cfg(test)]
+            let before = self.group_shape();
+            let clicks = self.panes(ui, body, pane_area(body, column), id, id == focused);
+            #[cfg(test)]
+            assert_eq!(self.group_shape(), before, "group {id:?} changed mid-frame");
+            pane_clicks.push((id, clicks));
             geoms.push(GroupGeom {
                 id,
                 bar,
@@ -2286,16 +2419,34 @@ impl WorkspaceView {
             });
         }
         self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        self.pane_areas = geoms
+            .iter()
+            .map(|g| (g.id, pane_area(g.body, column)))
+            .collect();
         self.group_dividers(ui, column);
-        // Bar actions run after every group is drawn, so no group changes mid-frame.
+        // Bar actions and pane clicks run after every group is drawn, so no group changes
+        // mid-frame.
+        for (group, clicks) in pane_clicks {
+            if let Some((pane, cmd)) = clicks.header {
+                // The buttons act on their own pane: focus it, then run the command.
+                self.focus_pane(group, pane);
+                self.mark_changed();
+                self.run(cmd);
+            }
+            if let Some(pane) = clicks.focus {
+                self.focus_pane(group, pane);
+                self.mark_changed();
+            }
+        }
         for (id, action) in actions {
             self.group_action(id, action);
         }
         self.tab_drop(ui, &geoms);
     }
 
-    /// Group `group`'s tab bar. Returns its options (for the drop targeting), its tab count
-    /// and what was clicked.
+    /// Group `group`'s tab bar; the `corner` one (top-right of the title row) carries the eye
+    /// and ⌘ buttons. Returns its options (for the drop targeting), its tab count and what was
+    /// clicked.
     fn group_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -2303,7 +2454,7 @@ impl WorkspaceView {
         group: GroupId,
         groups: usize,
         focused: bool,
-        top_row: bool,
+        (top_row, toggle, corner): (bool, bool, bool),
     ) -> (tabs::TabBarOptions, usize, Option<TabAction>) {
         let (infos, active) = match self
             .layout
@@ -2321,6 +2472,14 @@ impl WorkspaceView {
         };
         let mut opts = tabs::TabBarOptions::new(("22nd-group-bar", group.0));
         opts.close_plate = groups > 1;
+        opts.platform = self.platform;
+        opts.title_buttons = corner.then(|| tabs::TitleButtons {
+            changes_dot: self
+                .layout
+                .selected
+                .as_deref()
+                .is_some_and(|wt| self.header_parts(wt).2),
+        });
         opts.drag_source = (!self.epoch_pending).then_some(group.0);
         opts.drag_window = top_row;
         opts.focus = match (groups, focused) {
@@ -2328,7 +2487,19 @@ impl WorkspaceView {
             (_, true) => tabs::BarFocus::Focused,
             (_, false) => tabs::BarFocus::Unfocused,
         };
+        if toggle {
+            opts.leading = chrome::TOGGLE_LEADING;
+        }
         let action = tabs::show(ui, rect, &infos, active, &opts);
+        if toggle {
+            let slot = chrome::bar_toggle_slot(rect);
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                && !self.epoch_pending
+            {
+                self.run(Command::ToggleSidebar);
+            }
+        }
         (opts, infos.len(), action)
     }
 
@@ -2355,9 +2526,13 @@ impl WorkspaceView {
                     self.open_launcher(Some(group));
                 }
             }
-            TabAction::SplitRight => self.split_group(Side::Right),
-            TabAction::SplitDown => self.split_group(Side::Bottom),
             TabAction::CloseGroup => self.close_group(group),
+            TabAction::Changes => self.run(Command::ToggleChanges),
+            TabAction::Launcher => {
+                if self.launcher.is_none() {
+                    self.run(Command::OpenLauncher);
+                }
+            }
         }
     }
 
@@ -2373,16 +2548,20 @@ impl WorkspaceView {
             return;
         };
         let wt = wt.clone();
-        let painter = ui.painter_at(column);
+        // A gap like the panes': the window background, nothing drawn.
         for (path, div, dir) in wt.dividers(column) {
-            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-group-divider", &path));
             let area = wt.split_area(&path, column);
             if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
                 // A group never shrinks below a usable size: its bar keeps `…` and a tab.
                 let ratio = match (dir, area) {
-                    (Dir::Right, Some(a)) => min_extent_ratio(ratio, a.width(), MIN_GROUP_W),
-                    (Dir::Down, Some(a)) => min_extent_ratio(ratio, a.height(), MIN_GROUP.y),
+                    // The ratio shares out the extent less the gap.
+                    (Dir::Right, Some(a)) => {
+                        min_extent_ratio(ratio, a.width() - DIVIDER, MIN_GROUP_W)
+                    }
+                    (Dir::Down, Some(a)) => {
+                        min_extent_ratio(ratio, a.height() - DIVIDER, MIN_GROUP.y)
+                    }
                     _ => ratio,
                 };
                 if let Some(w) = self.selected_tabs_mut() {
@@ -2451,18 +2630,28 @@ impl WorkspaceView {
         }
     }
 
-    /// Group `group`'s body: its active tab's panes. Only the focused group's focused pane
-    /// takes the keyboard; a click elsewhere focuses that pane (and its group).
-    fn panes(&mut self, ui: &mut egui::Ui, area: Rect, group: GroupId, group_focused: bool) {
-        let painter = ui.painter_at(area);
+    /// Group `group`'s body: its active tab's panes, laid out in `area` (the body inside the
+    /// gap), each a rounded card on the window background; the focused one is outlined in
+    /// the accent and the others are dimmed. Only the focused group's focused pane takes the
+    /// keyboard; a click elsewhere focuses that pane (and its group). Returns the clicks for
+    /// the caller to act on once every group is drawn.
+    fn panes(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: Rect,
+        area: Rect,
+        group: GroupId,
+        group_focused: bool,
+    ) -> PaneClicks {
+        let painter = ui.painter_at(body);
         if self.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
             empty_state(&painter, area, "reconnecting…");
-            return;
+            return PaneClicks::default();
         }
         let Some(sel) = self.layout.selected.clone() else {
             empty_state(&painter, area, "⌘O add a repo");
-            return;
+            return PaneClicks::default();
         };
         let Some(tab) = self
             .layout
@@ -2473,12 +2662,22 @@ impl WorkspaceView {
             .cloned()
         else {
             empty_state(&painter, area, "⌘T new tab");
-            return;
+            return PaneClicks::default();
         };
-        let header = self.header_parts(&sel);
-        let mut focus_to = None;
-        let mut close_pane = None;
-        for (pane, rect) in tab.rects(area) {
+        let painter = ui.painter_at(area);
+        // The outer gap swallows clicks: they focus no pane (see `divider_drag`).
+        for (i, strip) in gap_strips(body, area).into_iter().enumerate() {
+            if strip.is_positive() {
+                ui.interact(
+                    strip,
+                    egui::Id::unique(("22nd-pane-gap", group.0, i)),
+                    Sense::click(),
+                );
+            }
+        }
+        let mut out = PaneClicks::default();
+        let zoomable = tab.leaves().len() > 1;
+        for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
                 .leaves()
                 .into_iter()
@@ -2488,14 +2687,25 @@ impl WorkspaceView {
                 continue;
             };
             let focused = pane == tab.focused && group_focused;
+            let fill = if focused { t().pane } else { t().pane_inactive };
+            painter.rect_filled(rect, pane_radius(), fill);
             let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
-            let info = self.infos.get(&session).cloned();
-            if self.pane_header(ui, head, &header, session, info.as_ref(), focused) {
-                close_pane = Some(pane);
+            let zoomed = tab.zoomed == Some(pane);
+            if let Some(cmd) = self.pane_header(
+                ui,
+                head,
+                (group, pane),
+                session,
+                focused,
+                (zoomed, zoomable),
+            ) {
+                out.header = Some((pane, cmd));
             }
             if is_provisional(session) {
-                painter.rect_filled(body, 0.0, t().bg);
+                if focused {
+                    outline_pane(&painter, rect);
+                }
                 painter.text(
                     body.center(),
                     Align2::CENTER_CENTER,
@@ -2519,22 +2729,24 @@ impl WorkspaceView {
                 && !self.accounts.has_dialog()
                 && self.launcher.is_none()
                 && !self.popover.is_open();
+            view.set_pane(fill, if focused { 1.0 } else { inactive_text(t()) });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
-                focus_to = Some(pane);
+                out.focus = Some(pane);
+            }
+            if focused {
+                // Over the terminal, which draws to the same layer.
+                outline_pane(&painter, rect);
             }
         }
-        if let Some(pane) = close_pane {
-            self.focus_pane(group, pane);
-            self.request_close_pane();
-        }
-        if let Some(pane) = focus_to {
-            self.focus_pane(group, pane);
-            self.mark_changed();
-        }
-        // Dividers last so their drag strips sit above the terminals.
-        for (path, div, dir) in tab.dividers(area) {
-            painter.rect_filled(div, 0.0, t().rule);
+        // Dividers last so their drag strips sit above the terminals. Nothing is drawn: the
+        // gap shows the window background. A zoomed tab has none.
+        let dividers = if tab.zoomed.is_some() {
+            Vec::new()
+        } else {
+            tab.dividers(area)
+        };
+        for (path, div, dir) in dividers {
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
             if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
                 if let Some(t) = self.group_tab_mut(group) {
@@ -2543,14 +2755,38 @@ impl WorkspaceView {
                 self.mark_changed();
             }
         }
+        out
     }
 
-    /// The shell's own cwd (OSC 7 / 9;9) for a pane header. Only Windows headers show it.
-    fn shell_cwd(&self, session: SessionId) -> Option<String> {
-        if self.platform != Platform::Windows || is_provisional(session) {
-            return None;
+    /// How long `session`'s run has gone (seconds), for `running · 4m`: since its foreground
+    /// process started when its detail is known, else since the run was first seen. `now` is
+    /// egui time, `now_unix` the wall clock.
+    fn run_age(&self, session: SessionId, now: f64, now_unix: u64) -> Option<f64> {
+        match self.details.get(&session) {
+            Some(d) => Some(now_unix.saturating_sub(d.fg_started_unix) as f64),
+            None => self.run_since.get(&session).map(|t| (now - t).max(0.0)),
         }
-        self.backend.shell_state(session)?.cwd
+    }
+
+    /// The selected worktree's groups, tabs, panes and focus (not the split ratios), to check
+    /// that drawing one group changes none.
+    #[cfg(test)]
+    fn group_shape(&self) -> Option<String> {
+        let wt = self.layout.selected.as_ref()?;
+        let wt = self.layout.worktrees.get(wt)?;
+        let groups: Vec<_> = wt
+            .groups()
+            .iter()
+            .map(|g| {
+                let tabs: Vec<_> = g
+                    .tabs
+                    .iter()
+                    .map(|t| (t.leaves(), t.focused, t.zoomed))
+                    .collect();
+                (g.id, g.active, tabs)
+            })
+            .collect();
+        Some(format!("{:?} {groups:?}", wt.focused))
     }
 
     /// `(repo name, branch, dirty)` for a worktree's pane headers.
@@ -2565,99 +2801,124 @@ impl WorkspaceView {
         }
     }
 
-    /// The pane header reads like the prompt that started it:
-    /// `➜ repo git:(branch) ✗ claude` on the left (`PS C:\…\repo [branch ✗]> name` on Windows); the agent, Δ and ahead badges, `[id]` and
-    /// (for an agent pane) the stop plate on the right. Returns true when the stop plate was
-    /// clicked.
+    /// The Rex pane header, on the pane's own background: program icon and title on the left;
+    /// status text and mark, then split right / split down / maximize (restore; only when
+    /// `zoomable`, a tab of more than one pane) / close on the right. A narrow pane drops buttons from the left (see [`header_fit`]) before its
+    /// title is cut. Returns the command of the button clicked, for `pane` (in `group`).
     fn pane_header(
         &self,
         ui: &mut egui::Ui,
         head: Rect,
-        (repo, branch, dirty): &(String, Option<String>, bool),
+        (group, pane): (GroupId, PaneId),
         session: SessionId,
-        info: Option<&SessionInfo>,
         focused: bool,
-    ) -> bool {
+        (zoomed, zoomable): (bool, bool),
+    ) -> Option<Command> {
         let painter = ui.painter_at(head);
-        painter.rect_filled(head, 0.0, t().bg);
-        twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
-        let name = self.name_of(session);
-        let shell = self.shell_cwd(session);
-        let mut segs = header_segs(
-            self.platform,
-            (repo, branch.as_deref(), *dirty),
-            &name,
-            shell.as_deref(),
-            self.layout.selected.as_deref(),
-        );
-        if !focused {
-            // Only the focused pane's arrow is live.
-            segs[0].color = t().faint;
-        }
-        let parts: Vec<(&str, Color32, bool)> = segs
-            .iter()
-            .map(|s| (s.text.as_ref(), s.color, false))
-            .collect();
-
-        let right = Rect::from_min_max(
-            egui::pos2(head.min.x + head.width() * 0.4, head.min.y),
-            egui::pos2(head.max.x - 10.0, head.max.y),
-        );
-        let wt = self
-            .layout
-            .selected
-            .as_deref()
-            .and_then(|s| self.snapshot.find(s))
-            .and_then(|(_, w)| w.status.clone());
-        let mut stop = false;
-        let used = controls::in_rect(ui, right, true, |ui| {
-            ui.spacing_mut().item_spacing.x = twenty2nd_ui::tokens::BADGE_SPACING;
-            let has_agent = info.is_some_and(|i| i.status.agent.is_some());
-            if has_agent && !is_provisional(session) {
-                stop = controls::button(ui, controls::Action::StopPane, true)
-                    .on_hover_text("Close pane (⌘W)")
-                    .clicked();
-            }
-            let text =
-                pane_header_right(session, info.and_then(|i| i.exit), is_provisional(session));
-            let label = pane_header_label_color();
-            let g = ui.painter().layout_no_wrap(text, mono(UI), label);
-            let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(8.0, 0.0), Sense::hover());
-            ui.painter().galley(r.min + egui::vec2(4.0, 0.0), g, label);
-            if let Some(st) = &wt {
-                for kind in controls::sync_badges(st.has_upstream, st.ahead, st.behind)
-                    .into_iter()
-                    .rev()
-                {
-                    badge(ui, kind);
-                }
-                if st.dirty_files > 0 {
-                    badge(ui, BadgeKind::Dirty(st.dirty_files));
-                }
-            }
-            match info {
-                Some(i) if i.exit.is_none() => {
-                    if let Some(state) = self.pane_badge(session) {
-                        badge(ui, BadgeKind::Agent(state));
-                    }
-                }
-                None => {
-                    badge(ui, BadgeKind::Agent(BadgeAgent::Unknown));
-                }
-                _ => {}
-            }
-            ui.min_rect().min.x
+        let info = self.infos.get(&session);
+        let status = if is_provisional(session) {
+            PaneStatus::None
+        } else {
+            self.pane_statuses
+                .get(&session)
+                .copied()
+                .unwrap_or(PaneStatus::None)
+        };
+        let now = ui.input(|i| i.time);
+        let age = self.run_age(session, now, status_line::now_unix());
+        let status_text = pane_header_right(status, age);
+        // Idle and no agent show nothing, as on the tab capsule.
+        let mark = Option::<twenty2nd_ui::status_mark::MarkKind>::from(status)
+            .filter(|_| status.shows_mark());
+        let title = tabs::display_title(info, &self.shell);
+        let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
+        let status_font = mono(HEADER_STATUS_SIZE);
+        let title_w = draw::width(&painter, &title, title_font.clone());
+        let status_w = status_text.as_ref().map_or(0.0, |(s, _)| {
+            draw::width(&painter, reserved_status(s), status_font.clone())
         });
-        let clip = painter.with_clip_rect(Rect::from_min_max(
-            head.min,
-            egui::pos2(used - 8.0, head.max.y),
-        ));
-        spans(
-            &clip,
-            egui::pos2(head.min.x + LAYOUT_PANE_PAD_X, head.center().y),
-            &parts,
+        let fit = header_fit(head.width(), title_w, status_w, mark.is_some(), zoomable);
+        let y = head.center().y;
+
+        // Right to left: buttons, mark, status text.
+        let mut x = head.max.x - HEADER_RIGHT_INSET;
+        let mut clicked = None;
+        for (i, b) in fit.buttons.iter().rev().enumerate() {
+            if i > 0 {
+                x -= HEADER_BTN_GAP;
+            }
+            let r = Rect::from_min_size(
+                egui::pos2(x - HEADER_BTN, y - HEADER_BTN / 2.0),
+                egui::Vec2::splat(HEADER_BTN),
+            );
+            x = r.min.x;
+            let (icon, tip, cmd) = b.spec(zoomed, self.platform);
+            let id = egui::Id::unique(("22nd-pane-header", group.0, pane.0, *b as u8));
+            let resp = ui
+                .interact(r, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let color = if resp.hovered() {
+                painter.rect_filled(r, HEADER_BTN_RADIUS, t().surface);
+                t().fg
+            } else {
+                t().faint
+            };
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon.to_string(),
+                twenty2nd_ui::fonts::icon(HEADER_ICON_GLYPH),
+                color,
+            );
+            if resp.clicked() {
+                clicked = Some(cmd);
+            }
+        }
+        if !fit.buttons.is_empty() {
+            x -= HEADER_BTN_LEAD;
+        }
+        if let Some(kind) = mark {
+            let c = egui::pos2(x - HEADER_MARK / 2.0, y);
+            twenty2nd_ui::status_mark::status_mark(&painter, c, kind, now, t());
+            x -= HEADER_MARK + HEADER_MARK_GAP;
+        }
+        if let (true, Some((text, color))) = (fit.status, status_text) {
+            let g = painter.layout_no_wrap(text, status_font, color);
+            painter.galley(egui::pos2(x - g.size().x, y - g.size().y / 2.0), g, color);
+            // The title keeps clear of the reserved width, so it is not re-cut as the age ticks.
+            x -= status_w.max(0.0);
+        }
+        // The title keeps clear of whatever is rightmost of it (as `header_fit` counts).
+        x -= HEADER_STATUS_GAP;
+
+        // Left: program icon, then the title cut to what is left.
+        let left = head.min.x + LAYOUT_PANE_PAD_X;
+        let icon_r = Rect::from_center_size(
+            egui::pos2(left + HEADER_ICON / 2.0, y),
+            egui::Vec2::splat(HEADER_ICON),
         );
-        stop
+        tabs::paint_logo(
+            &painter,
+            icon_r,
+            tabs::Program::of(info.and_then(|i| i.status.agent)),
+            HEADER_ICON,
+            None,
+        );
+        let title_x = icon_r.max.x + HEADER_ICON_GAP;
+        let room = x - title_x;
+        if room > 0.0 {
+            let shown = draw::fit_width(&painter, &title, title_font.clone(), room);
+            let color = if focused { t().fg } else { t().dim };
+            painter.text(
+                egui::pos2(title_x, y),
+                Align2::LEFT_CENTER,
+                shown,
+                title_font,
+                color,
+            );
+        }
+        clicked
     }
 
     /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
@@ -3645,11 +3906,14 @@ fn divider_drag(
     id: egui::Id,
     split: Option<Rect>,
 ) -> Option<f32> {
+    // The strip covers the whole gap and a little of the panes either side.
     let hit = match dir {
-        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - 1.0) / 2.0, 0.0)),
-        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - 1.0) / 2.0)),
+        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - DIVIDER) / 2.0, 0.0)),
+        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - DIVIDER) / 2.0)),
     };
-    let resp = ui.interact(hit, id, Sense::drag());
+    // It takes clicks too, so a click in the gap focuses no pane (egui would otherwise give
+    // it to the nearest terminal within its interact radius).
+    let resp = ui.interact(hit, id, Sense::click_and_drag());
     let icon = match dir {
         Dir::Right => CursorIcon::ResizeHorizontal,
         Dir::Down => CursorIcon::ResizeVertical,
@@ -3660,17 +3924,80 @@ fn divider_drag(
     if !resp.dragged() {
         return None;
     }
+    // The pointer holds the middle of the gap: `split_rect` puts the gap's start at
+    // `min + (extent - DIVIDER) * ratio`.
     let (pos, split) = (resp.interact_pointer_pos()?, split?);
+    let half = DIVIDER / 2.0;
     Some(match dir {
-        Dir::Right => (pos.x - split.min.x) / (split.width() - 1.0).max(1.0),
-        Dir::Down => (pos.y - split.min.y) / (split.height() - 1.0).max(1.0),
+        Dir::Right => (pos.x - split.min.x - half) / (split.width() - DIVIDER).max(1.0),
+        Dir::Down => (pos.y - split.min.y - half) / (split.height() - DIVIDER).max(1.0),
     })
 }
 
-/// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on the background.
-fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
-    painter.rect_filled(area, 0.0, t().bg);
-    twenty2nd_ui::paint::hatch_clipped(painter, area);
+/// A pane's corner radius.
+fn pane_radius() -> egui::CornerRadius {
+    egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
+}
+
+/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity):
+/// 55 % in Dark; 62 % in Light, where 55 % would leave the default text under 4.5:1 on the
+/// inactive pane (ruling R6 over spec §5).
+fn inactive_text(theme: &twenty2nd_ui::theme::Theme) -> f32 {
+    if theme.dark {
+        0.55
+    } else {
+        0.62
+    }
+}
+
+/// The keyboard focus: a 1.5 pt accent line just inside the pane's rounded edge.
+fn outline_pane(painter: &egui::Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect,
+        pane_radius(),
+        egui::Stroke::new(1.5, t().accent),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The parts of `body` around `area` (inside it): top, bottom, left, right.
+fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
+    let pos2 = egui::pos2;
+    [
+        Rect::from_min_max(body.min, pos2(body.max.x, area.min.y)),
+        Rect::from_min_max(pos2(body.min.x, area.max.y), body.max),
+        Rect::from_min_max(pos2(body.min.x, area.min.y), pos2(area.min.x, area.max.y)),
+        Rect::from_min_max(pos2(area.max.x, area.min.y), pos2(body.max.x, area.max.y)),
+    ]
+}
+
+/// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
+/// meets another group, where the group divider already is that gap. `column` is the area
+/// the groups share.
+fn pane_area(body: Rect, column: Rect) -> Rect {
+    let gap = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
+    let outer = |edge: f32, of_column: f32| {
+        if (edge - of_column).abs() <= 0.5 {
+            gap
+        } else {
+            0.0
+        }
+    };
+    let min = egui::pos2(
+        body.min.x + outer(body.min.x, column.min.x),
+        body.min.y + gap,
+    );
+    let max = egui::pos2(
+        body.max.x - outer(body.max.x, column.max.x),
+        body.max.y - outer(body.max.y, column.max.y),
+    );
+    Rect::from_min_max(min, max.max(min))
+}
+
+/// Empty pane area: a pane card (no hatch: square diagonals would cut its rounded corners)
+/// on the window background, with a prompt line `➜ ~ <hint>` and a block cursor.
+fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
+    painter.rect_filled(card, pane_radius(), t().pane);
     let parts: [(&str, Color32, bool); 3] = [
         ("➜", t().running, false),
         (" ~ ", t().dim, false),
@@ -3682,13 +4009,12 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
         .sum::<f32>();
     let cell = draw::width(painter, "M", mono(UI));
     let line = Rect::from_min_size(
-        area.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
+        card.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
         egui::vec2(w + cell + 24.0, 24.0),
     );
-    if !area.contains_rect(line) {
+    if !card.contains_rect(line) {
         return;
     }
-    painter.rect_filled(line, 0.0, t().bg);
     let end = spans(
         painter,
         egui::pos2(line.min.x + 8.0, line.center().y),
@@ -3704,48 +4030,177 @@ fn empty_state(painter: &egui::Painter, area: Rect, hint: &str) {
     );
 }
 
-/// Pane header segments: the zsh-style prompt on Mac; on Windows the PowerShell one from the
-/// shell's cwd, else the worktree path, else the repo name.
-fn header_segs<'a>(
-    platform: Platform,
-    (repo, branch, dirty): (&'a str, Option<&'a str>, bool),
-    name: &'a str,
-    shell_cwd: Option<&'a str>,
-    worktree: Option<&'a Path>,
-) -> Vec<twenty2nd_ui::widgets::Seg<'a>> {
-    match platform {
-        Platform::Mac => twenty2nd_ui::widgets::prompt_segs(repo, branch, dirty, name),
-        Platform::Windows => {
-            let wt = worktree.and_then(Path::to_str);
-            let cwd = shell_cwd.or(wt).unwrap_or(repo);
-            twenty2nd_ui::widgets::ps_prompt_segs(cwd, branch, dirty, name, PS_PATH_MAX_CHARS)
-        }
+/// Pane header button: 26 x 26, radius 6, `surface` plate on hover.
+pub(crate) const HEADER_BTN: f32 = 26.0;
+pub(crate) const HEADER_BTN_RADIUS: u8 = 6;
+/// Space between two header buttons.
+const HEADER_BTN_GAP: f32 = 2.0;
+/// Space between the status mark (or text) and the first button.
+const HEADER_BTN_LEAD: f32 = 8.0;
+/// The buttons' Lucide glyph size.
+const HEADER_ICON_GLYPH: f32 = 15.0;
+/// From the last button's plate to the pane's right edge.
+const HEADER_RIGHT_INSET: f32 = 10.0;
+/// The program icon (16 px logo or terminal glyph) and the space after it.
+const HEADER_ICON: f32 = 16.0;
+const HEADER_ICON_GAP: f32 = 8.0;
+/// The status mark's box (the spinner's diameter) and the space before it.
+const HEADER_MARK: f32 = 11.0;
+const HEADER_MARK_GAP: f32 = 6.0;
+/// Space between the title and whatever is right of it (status text, mark or a button).
+const HEADER_STATUS_GAP: f32 = 12.0;
+const HEADER_TITLE_SIZE: f32 = 14.0;
+const HEADER_STATUS_SIZE: f32 = 11.0;
+/// A title is cut only below this width (or its own, when shorter); buttons go first.
+const HEADER_TITLE_MIN: f32 = 96.0;
+/// Close stays on a pane at least this wide.
+const HEADER_CLOSE_MIN_W: f32 = 120.0;
+
+/// What a click in a group's panes asks for, run once every group is drawn.
+#[derive(Debug, Default)]
+struct PaneClicks {
+    /// A header button's command, for its pane.
+    header: Option<(PaneId, Command)>,
+    /// A click on an unfocused pane focuses it.
+    focus: Option<PaneId>,
+}
+
+/// A pane header button, in the order they sit left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderButton {
+    SplitRight,
+    SplitDown,
+    Zoom,
+    Close,
+}
+
+impl HeaderButton {
+    /// Glyph, tooltip (with the command's shortcut on `platform`) and command; the zoom
+    /// button restores a `zoomed` pane.
+    fn spec(self, zoomed: bool, platform: Platform) -> (Icon, String, Command) {
+        let (icon, tip, cmd) = match self {
+            HeaderButton::SplitRight => (Icon::Columns2, "Split right", Command::SplitRight),
+            HeaderButton::SplitDown => (Icon::Rows2, "Split down", Command::SplitDown),
+            HeaderButton::Zoom if zoomed => (Icon::Minimize2, "Restore", Command::ZoomPane),
+            HeaderButton::Zoom => (Icon::Maximize2, "Maximize", Command::ZoomPane),
+            HeaderButton::Close => (Icon::X, "Close pane", Command::ClosePane),
+        };
+        let key = crate::shortcuts::hint(platform, cmd);
+        let tip = if key.is_empty() {
+            tip.to_owned()
+        } else {
+            format!("{tip} {key}")
+        };
+        (icon, tip, cmd)
     }
 }
 
-/// Longest path (in characters) a Windows pane header shows whole.
-const PS_PATH_MAX_CHARS: usize = 32;
-
-/// Colour of the pane header's right-hand label (`[id]`): a label, so `dim`.
-pub(crate) fn pane_header_label_color() -> Color32 {
-    t().dim
+/// What a pane header of a given width shows besides its icon and (possibly cut) title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeaderFit {
+    buttons: Vec<HeaderButton>,
+    /// The status text (the mark always stays).
+    status: bool,
 }
 
-/// The header's right text: `[id]`, `[id] exited 3`, `[…]` while the shell starts.
-pub fn pane_header_right(
-    id: SessionId,
-    exit: Option<twenty2nd_term::Exit>,
-    starting: bool,
-) -> String {
-    if starting {
-        return "[…]".to_owned();
+/// Fit a header `width` wide whose title is `title_w` and status text `status_w` wide
+/// (0: none), with a status mark or not, and a maximize button when `zoom` (a tab of one
+/// pane has none). While the title would be cut below
+/// [`HEADER_TITLE_MIN`] (or its own width), split right, split down and maximize go in that
+/// order, then the status text; close stays on a pane at least [`HEADER_CLOSE_MIN_W`] wide.
+fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool, zoom: bool) -> HeaderFit {
+    use HeaderButton as B;
+    let fixed = LAYOUT_PANE_PAD_X + HEADER_ICON + HEADER_ICON_GAP + HEADER_RIGHT_INSET;
+    let mark_w = if mark {
+        HEADER_MARK + HEADER_MARK_GAP
+    } else {
+        0.0
+    };
+    let want = title_w.min(HEADER_TITLE_MIN);
+    let close = width >= HEADER_CLOSE_MIN_W;
+    let all: &[HeaderButton] = if zoom {
+        &[B::SplitRight, B::SplitDown, B::Zoom, B::Close]
+    } else {
+        &[B::SplitRight, B::SplitDown, B::Close]
+    };
+    let has_status = status_w > 0.0;
+    let mut tries: Vec<HeaderFit> = (0..all.len())
+        .map(|drop| HeaderFit {
+            buttons: all[drop..].to_vec(),
+            status: has_status,
+        })
+        .collect();
+    if has_status {
+        tries.push(HeaderFit {
+            buttons: vec![B::Close],
+            status: false,
+        });
     }
-    match exit {
-        Some(e) => match e.code {
-            Some(c) => format!("[{id}] exited {c}"),
-            None => format!("[{id}] exited"),
-        },
-        None => format!("[{id}]"),
+    let right = |f: &HeaderFit| {
+        let n = f.buttons.len() as f32;
+        let buttons = if n > 0.0 {
+            n * HEADER_BTN + (n - 1.0) * HEADER_BTN_GAP + HEADER_BTN_LEAD
+        } else {
+            0.0
+        };
+        let status = if f.status {
+            status_w + HEADER_STATUS_GAP
+        } else {
+            HEADER_STATUS_GAP
+        };
+        buttons + mark_w + status
+    };
+    let mut fit = tries
+        .iter()
+        .find(|f| width - fixed - right(f) >= want)
+        .unwrap_or_else(|| tries.last().expect("at least one try"))
+        .clone();
+    if !close {
+        fit.buttons.retain(|b| *b != B::Close);
+    }
+    fit
+}
+
+/// The header's status text and its colour (ruling R7 via [`PaneStatus`]): `running`, with
+/// the run's age when known (`running · 4m`); `needs you`; `done`; nothing when quiet or
+/// without an agent.
+fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(String, Color32)> {
+    match status {
+        PaneStatus::Running => Some((
+            match age_secs {
+                Some(a) => format!("running · {}", short_age(a)),
+                None => "running".to_owned(),
+            },
+            t().running,
+        )),
+        PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
+        PaneStatus::Done => Some(("done".to_owned(), t().running)),
+        PaneStatus::Idle | PaneStatus::None => None,
+    }
+}
+
+/// The widest running text the header's fit reserves room for while the age ticks (monospace,
+/// so the character count is the width).
+const RUNNING_TEMPLATE: &str = "running · 59m";
+
+/// What the header's fit measures for status `text`: a running text no wider than
+/// [`RUNNING_TEMPLATE`] counts as the template, so the buttons do not come and go as the age
+/// ticks (only past an hour can the text grow).
+fn reserved_status(text: &str) -> &str {
+    if text.starts_with("running") && text.chars().count() <= RUNNING_TEMPLATE.chars().count() {
+        RUNNING_TEMPLATE
+    } else {
+        text
+    }
+}
+
+/// `42s`, `4m`, `1h 2m`.
+fn short_age(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
     }
 }
 
@@ -4117,6 +4572,14 @@ mod tests {
             assert!(done(&self.view), "condition not reached within 15 s");
         }
 
+        /// Wait out a sessions refresh already on its way. It was asked before the edit a test
+        /// is about to make to `view.infos` and the backend, so applying it afterwards would
+        /// overwrite the view's copy with the old answer (under load it can land many frames
+        /// late). Any refresh started after this returns reads the edited backend.
+        fn no_refresh_in_flight(&mut self) {
+            self.until(|v| v.sessions_poll.is_none());
+        }
+
         fn tab(&self) -> Tab {
             let sel = self.view.layout.selected.clone().unwrap();
             self.view.layout.worktrees[&sel]
@@ -4156,69 +4619,44 @@ mod tests {
         }
     }
 
+    /// A tab's capsule carries its focused session's display title and program, and the most
+    /// urgent status of all its sessions.
     #[test]
-    fn mac_header_unchanged() {
-        let segs = header_segs(
-            Platform::Mac,
-            ("repo", Some("feat/x"), true),
-            "zsh",
-            Some("C:/ignored"),
-            Some(Path::new("/ignored")),
-        );
-        let got: Vec<(&str, _)> = segs.iter().map(|s| (s.text.as_ref(), s.color)).collect();
-        assert_eq!(
-            got,
-            [
-                ("➜", t().running),
-                (" repo", t().dim),
-                (" git:(", t().faint),
-                ("feat/x", t().fg),
-                (")", t().faint),
-                (" ✗", t().waiting),
-                (" zsh", t().fg),
-            ]
-        );
-    }
-
-    #[test]
-    fn windows_header_prefers_shell_cwd_then_worktree_then_repo() {
-        let wt = Path::new(r"C:\wt\repo");
-        let b = ("repo", Some("main"), false);
-        let text = |s: Vec<twenty2nd_ui::widgets::Seg>| {
-            s.iter().map(|s| s.text.to_string()).collect::<String>()
+    fn tab_info_carries_title_program_and_status() {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        let first = h.tab().leaves()[0].1;
+        let running = twenty2nd_proto::AgentStatus {
+            agent: Some(AgentKind::Codex),
+            state: AgentState::Running,
+            attention: false,
         };
-        assert_eq!(
-            text(header_segs(
-                Platform::Windows,
-                b,
-                "pwsh",
-                Some(r"D:\x"),
-                Some(wt)
-            )),
-            r"PS D:\x [main]> pwsh"
-        );
-        assert_eq!(
-            text(header_segs(Platform::Windows, b, "pwsh", None, Some(wt))),
-            r"PS C:\wt\repo [main]> pwsh"
-        );
-        assert_eq!(
-            text(header_segs(Platform::Windows, b, "pwsh", None, None)),
-            "PS repo [main]> pwsh"
-        );
-    }
-
-    #[test]
-    fn pane_header_right_cases() {
-        assert_eq!(pane_header_right(1, None, false), "[1]");
-        assert_eq!(
-            pane_header_right(3, Some(twenty2nd_term::Exit { code: Some(3) }), false),
-            "[3] exited 3"
-        );
-        assert_eq!(
-            pane_header_right(3, Some(twenty2nd_term::Exit { code: None }), false),
-            "[3] exited"
-        );
-        assert_eq!(pane_header_right(7, None, true), "[…]");
+        let set = |i: &mut SessionInfo| {
+            i.status = running;
+            i.title = Some("⠋ Theme colours".into());
+        };
+        h.no_refresh_in_flight();
+        if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
+            set(i);
+        }
+        if let Some(i) = h.view.infos.get_mut(&first) {
+            set(i);
+        }
+        h.frame(vec![]);
+        let info = h.view.tab_info(&h.tab());
+        assert_eq!(info.title, "Theme colours");
+        assert_eq!(info.program, tabs::Program::Codex);
+        assert_eq!(info.status, PaneStatus::Running);
+        assert!(info.agent_running);
+        // A shell split off and focused: its title and icon, the agent's status.
+        h.cmd(egui::Key::D, true);
+        h.settle();
+        assert_ne!(h.tab().focused_session(), Some(first));
+        let info = h.view.tab_info(&h.tab());
+        assert_eq!(info.program, tabs::Program::Shell);
+        assert_ne!(info.title, "Theme colours");
+        assert_eq!(info.status, PaneStatus::Running);
     }
 
     /// A destructive band starts with focus on Cancel, shown by `+` marks, not a ring.
@@ -4237,7 +4675,12 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+        crate::sidebar::assert_frame_shapes(
+            &out.shapes,
+            h.view.platform,
+            h.view.sidebar_hidden(),
+            None,
+        );
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,
@@ -4960,6 +5403,184 @@ mod tests {
             wt.active_tab().unwrap().leaves().len() == 1
         });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
+    }
+
+    /// The rounded pane rects (fills and the focus outline) `out` painted, in paint order.
+    fn pane_shapes(out: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(s: &egui::Shape, v: &mut Vec<egui::epaint::RectShape>) {
+            match s {
+                egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, v)),
+                egui::Shape::Rect(r) if r.corner_radius == pane_radius() => v.push(r.clone()),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    /// `/r/app` split once to the right (focus on the new, right pane).
+    fn split_right() -> Harness {
+        let mut h = Harness::new();
+        h.command(Command::SplitRight);
+        h.settle();
+        h.frame(vec![]);
+        h
+    }
+
+    fn pane_area_of(h: &Harness) -> Rect {
+        h.view.pane_areas[0].1
+    }
+
+    #[test]
+    fn rounded_panes_sit_in_the_gap_on_the_window_background() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        let mut h = split_right();
+        let out = h.frame(vec![]);
+        let fills: Vec<_> = pane_shapes(&out)
+            .into_iter()
+            .filter(|r| r.fill.a() > 0)
+            .collect();
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        let (a, b) = (fills[0].rect, fills[1].rect);
+        assert_eq!(b.min.x - a.max.x, GAP, "gap between");
+        let body = h.view.group_bodies[0].1;
+        assert_eq!(a.min.x - body.min.x, GAP, "gap left");
+        assert_eq!(body.max.x - b.max.x, GAP, "gap right");
+        assert_eq!(a.min.y - body.min.y, GAP, "gap top");
+        assert_eq!(body.max.y - a.max.y, GAP, "gap bottom");
+        // The focused pane is the active fill, the other the inactive one.
+        assert_eq!(fills[0].fill, t().pane_inactive);
+        assert_eq!(fills[1].fill, t().pane);
+        // The window background is under the panes (and the gaps).
+        let mut window = false;
+        fn has_window(s: &egui::Shape, body: Rect, found: &mut bool) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| has_window(s, body, found)),
+                egui::Shape::Rect(r) if r.fill == t().window && r.rect.contains_rect(body) => {
+                    *found = true;
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            has_window(&c.shape, body, &mut window);
+        }
+        assert!(window, "window background behind the panes");
+    }
+
+    #[test]
+    fn empty_state_is_a_rounded_card_in_the_pane_area() {
+        let mut h = Harness::new();
+        h.view.layout.selected = None;
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        let fills: Vec<_> = pane_shapes(&out)
+            .into_iter()
+            .filter(|r| r.fill.a() > 0)
+            .collect();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_eq!(fills[0].fill, t().pane);
+        assert_eq!(fills[0].rect, pane_area_of(&h));
+        // No square `bg` sheet over the body any more.
+        let body = h.view.group_bodies[0].1;
+        let mut square_bg = false;
+        fn walk(s: &egui::Shape, body: Rect, found: &mut bool) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, body, found)),
+                egui::Shape::Rect(r) if r.fill == t().bg && r.rect.contains_rect(body) => {
+                    *found = true;
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, body, &mut square_bg);
+        }
+        assert!(!square_bg);
+    }
+
+    #[test]
+    fn a_minimum_group_still_holds_a_minimum_pane() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        const { assert!(MIN_GROUP.x >= MIN_PANE.x + 2.0 * GAP) };
+        const { assert!(MIN_GROUP.y >= group_view::BAR_H + MIN_PANE.y + 2.0 * GAP) };
+    }
+
+    #[test]
+    fn divider_drag_in_gap_resizes() {
+        let mut h = split_right();
+        let area = pane_area_of(&h);
+        let before = h.tab().rects(area);
+        let x = (before[0].1.max.x + before[1].1.min.x) / 2.0;
+        let y = before[0].1.center().y;
+        let (from, to) = (egui::pos2(x, y), egui::pos2(x + 100.0, y));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for k in 1..=5 {
+            h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 5.0))]);
+        }
+        h.frame(vec![button(to, false)]);
+        h.frame(vec![]);
+        let after = h.tab().rects(area);
+        let grew = after[0].1.width() - before[0].1.width();
+        assert!((grew - 100.0).abs() < 1.0, "left pane grew {grew}");
+    }
+
+    #[test]
+    fn click_in_gap_selects_nothing() {
+        let mut h = split_right();
+        let area = pane_area_of(&h);
+        let rects = h.tab().rects(area);
+        let focused = h.tab().focused;
+        assert_eq!(focused, rects[1].0);
+        let y = rects[0].1.center().y;
+        let mark = h.backend.calls().len();
+        // Between the panes, and in the outer gap left of the left pane.
+        h.click(egui::pos2((rects[0].1.max.x + rects[1].1.min.x) / 2.0, y));
+        assert_eq!(h.tab().focused, focused);
+        h.click(egui::pos2(area.min.x - 4.0, y));
+        assert_eq!(h.tab().focused, focused);
+        assert!(!h.backend.calls()[mark..]
+            .iter()
+            .any(|c| matches!(c, Call::Write(..))));
+        // A click inside the left pane still focuses it.
+        h.click(rects[0].1.center());
+        assert_eq!(h.tab().focused, rects[0].0);
+    }
+
+    #[test]
+    fn active_outline_uses_accent() {
+        let outlines = |out: &egui::FullOutput| -> Vec<egui::epaint::RectShape> {
+            pane_shapes(out)
+                .into_iter()
+                .filter(|r| r.stroke.width > 0.0)
+                .collect()
+        };
+        // One pane: the outline still marks the keyboard focus.
+        let mut h = Harness::new();
+        let out = h.frame(vec![]);
+        let o = outlines(&out);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(o[0].stroke, egui::Stroke::new(1.5, t().accent));
+        assert_eq!(o[0].stroke_kind, egui::StrokeKind::Inside);
+        assert_eq!(o[0].fill, Color32::TRANSPARENT);
+        assert_eq!(o[0].rect, pane_area_of(&h));
+        // Split: only the focused (right) pane has it.
+        let mut h = split_right();
+        let out = h.frame(vec![]);
+        let o = outlines(&out);
+        assert_eq!(o.len(), 1, "{o:?}");
+        let right = h.tab().rects(pane_area_of(&h))[1].1;
+        assert_eq!(o[0].rect, right);
     }
 
     #[test]

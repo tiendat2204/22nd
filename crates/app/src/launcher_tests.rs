@@ -56,6 +56,7 @@ fn plate(h: &Harness) -> Rect {
 }
 
 fn set_agent(h: &mut Harness, id: SessionId, agent: AgentKind) {
+    h.no_refresh_in_flight();
     let status = twenty2nd_proto::AgentStatus {
         agent: Some(agent),
         state: AgentState::Running,
@@ -70,6 +71,7 @@ fn set_agent(h: &mut Harness, id: SessionId, agent: AgentKind) {
 }
 
 fn set_title(h: &mut Harness, id: SessionId, title: &str) {
+    h.no_refresh_in_flight();
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.title = Some(title.into());
     }

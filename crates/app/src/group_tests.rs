@@ -105,7 +105,7 @@ fn two_groups_have_their_own_bars_without_id_clash() {
     h.settle();
     let out = h.frame(vec![]);
     no_id_clash(&out);
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let (left, right) = (
         tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
@@ -214,7 +214,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
                 && r.rect.max.y == body.max.y)
     });
     assert!(tinted, "drop zone over the bottom half");
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     assert_eq!(wt_of(&h).group_count(), 3);
@@ -266,10 +266,17 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     let mut h = two_groups();
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let before = group_sessions(&h);
-    // Click the right bar's close plate (the last plate at its right end).
+    // Click the right bar's close-group button (left of its eye and ⌘).
     let body = body_of(&h, ids[1]);
-    let plate = egui::pos2(body.max.x - 10.0 - 13.0, body.min.y - group_view::BAR_H / 2.0);
-    h.click(plate);
+    let bar = Rect::from_min_max(
+        egui::pos2(body.min.x, body.min.y - group_view::BAR_H),
+        egui::pos2(body.max.x, body.min.y),
+    );
+    let out = h.frame(vec![]);
+    let close = glyphs_in(&out, bar, Icon::X);
+    assert_eq!(close.len(), 1, "{close:?}");
+    assert!(close[0].x < glyphs_in(&out, bar, Icon::Eye)[0].x);
+    h.click(close[0]);
     assert_eq!(wt_of(&h).group_count(), 1);
     assert_eq!(
         group_sessions(&h),
@@ -278,7 +285,7 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // One group left: its bar has no close plate and no accent.
     let out = h.frame(vec![]);
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
 }
 
 #[test]
@@ -606,6 +613,7 @@ fn frame_window(h: &mut Harness, focused: bool) -> egui::FullOutput {
 
 /// Set the agent status of `id` in the backend and the view.
 fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
+    h.no_refresh_in_flight();
     let status = twenty2nd_proto::AgentStatus {
         agent: Some(AgentKind::Claude),
         state,
@@ -729,9 +737,12 @@ fn quiet_agents_after_unwatched_runs_are_done_everywhere() {
         Some(BadgeAgent::Done),
         "status-line agent fact"
     );
-    // Painted: the two visible pane headers and the status-line fact; no WAIT anywhere.
-    assert_eq!(painted(&out, "DONE"), 3);
+    // Painted: `done` in the two visible pane headers, DONE as the status-line fact; no
+    // WAIT anywhere.
+    assert_eq!(painted(&out, "done"), 2);
+    assert_eq!(painted(&out, "DONE"), 1);
     assert_eq!(painted(&out, "WAIT"), 0);
+    assert_eq!(painted(&out, "needs you"), 0);
 }
 
 #[test]
@@ -749,7 +760,8 @@ fn an_attention_agent_is_wait_everywhere() {
     for other in group_sessions(&h).concat().into_iter().filter(|s| *s != id) {
         assert_eq!(h.view.pane_badge(other), None);
     }
-    assert_eq!(painted(&out, "WAIT"), 2, "pane header and status-line fact");
+    assert_eq!(painted(&out, "needs you"), 1, "pane header");
+    assert_eq!(painted(&out, "WAIT"), 1, "status-line fact");
 }
 
 #[test]
@@ -758,4 +770,909 @@ fn gear_badge_lights_when_an_account_needs_attention() {
     assert!(!h.view.sidebar_model().gear_badge);
     h.view.accounts.login_failed("no terminal".into());
     assert!(h.view.sidebar_model().gear_badge);
+}
+
+#[test]
+fn zoom_command_shows_only_the_focused_pane() {
+    let mut h = Harness::new();
+    h.command(Command::SplitRight);
+    h.settle();
+    let focused = h.tab().focused;
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, Some(focused));
+    let body = h.view.focused_body();
+    assert_eq!(h.tab().layout(body), vec![(focused, body)]);
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, None);
+    // Focusing the other pane by command restores the split.
+    h.command(Command::ZoomPane);
+    h.command(Command::FocusNextPane);
+    assert_eq!(h.tab().zoomed, None);
+}
+
+#[test]
+fn exited_zoomed_session_clears_zoom() {
+    let mut h = Harness::new();
+    h.command(Command::SplitRight);
+    h.settle();
+    h.command(Command::ZoomPane);
+    let session = h.tab().focused_session().unwrap();
+    assert!(h.tab().zoomed.is_some());
+    if let Some(i) = lock(&h.backend.infos).get_mut(&session) {
+        i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
+    }
+    h.until(|v| {
+        let sel = v.layout.selected.as_ref().unwrap();
+        v.layout.worktrees[sel].active_tab().unwrap().zoomed.is_none()
+    });
+    // A zoomed session that disappears (its pane goes) clears it too.
+    h.command(Command::FocusPrevPane);
+    h.command(Command::ZoomPane);
+    let other = h.tab().focused_session().unwrap();
+    assert!(h.tab().zoomed.is_some());
+    lock(&h.backend.infos).remove(&other);
+    h.until(|v| {
+        let sel = v.layout.selected.as_ref().unwrap();
+        v.layout.worktrees[sel]
+            .active_tab()
+            .is_some_and(|t| t.leaves().len() == 1)
+    });
+    // The tab is still there, down to its one pane, and unzoomed.
+    assert_eq!(h.tab().leaves().len(), 1);
+    assert_eq!(h.tab().zoomed, None);
+}
+
+#[test]
+fn sidebar_hidden_round_trips_in_layout_json() {
+    let mut h = Harness::new();
+    assert!(!h.view.sidebar_hidden());
+    let shown = h.view.panes_area;
+    h.command(Command::ToggleSidebar);
+    assert!(h.view.sidebar_hidden());
+    // The sidebar goes and the main column takes its width.
+    assert_eq!(h.view.panes_area.min.x, 0.0);
+    assert_eq!(h.view.panes_area.max.x, shown.max.x);
+    assert!(h.view.panes_area.width() > shown.width());
+    h.view.save_now();
+    let path = h._dir.path().join("layout.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"sidebar_hidden\": true"), "{text}");
+    assert!(layout::load(&path).sidebar_hidden);
+    h.command(Command::ToggleSidebar);
+    assert!(!h.view.sidebar_hidden());
+    assert_eq!(h.view.panes_area, shown);
+    // Files written before the field load with the sidebar shown.
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    old.as_object_mut().unwrap().remove("sidebar_hidden");
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(!layout::load(&path).sidebar_hidden);
+}
+
+// Sidebar toggle (Task 6).
+
+fn toggle_center(h: &Harness) -> egui::Pos2 {
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, h.size),
+        h.view.platform,
+        h.view.sidebar_hidden(),
+    );
+    chrome::toggle_rect(chrome::toggle_slot(&frame, h.view.platform)).center()
+}
+
+#[test]
+fn toggle_button_hides_and_shows_sidebar() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.platform = platform;
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.frame(vec![]);
+        assert!(!h.view.sidebar_hidden());
+        let pos = toggle_center(&h);
+        h.click(pos);
+        assert!(h.view.sidebar_hidden(), "{platform:?}: click hides");
+        let out = h.frame(vec![]);
+        crate::sidebar::assert_frame_shapes(&out.shapes, platform, h.view.sidebar_hidden(), None);
+        // The toggle stays put to show the sidebar again.
+        let pos = toggle_center(&h);
+        h.click(pos);
+        assert!(!h.view.sidebar_hidden(), "{platform:?}: click shows");
+    }
+}
+
+#[test]
+fn hidden_sidebar_keeps_traffic_lights_room() {
+    let size = egui::vec2(1280.0, 800.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        Platform::Mac,
+        true,
+    );
+    assert_eq!(frame.sidebar.width(), 0.0);
+    assert_eq!(frame.title_cell.width(), chrome::HIDDEN_TITLE_WIDTH);
+    let toggle = chrome::toggle_rect(chrome::toggle_slot(&frame, Platform::Mac));
+    assert!(toggle.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH, "{toggle:?}");
+    assert!(frame.title_cell.contains_rect(toggle), "{toggle:?}");
+    assert!(frame.tabbar.min.x >= toggle.max.x, "{toggle:?}");
+    // Drawn: the first tab still starts clear of the traffic lights.
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::B, false);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    for s in &out.shapes {
+        if let egui::Shape::Text(t) = &s.shape {
+            let r = t.visual_bounding_rect();
+            if r.max.y <= twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT
+                && r.max.x <= frame.title_cell.max.x
+            {
+                assert!(
+                    r.min.x >= chrome::TRAFFIC_LIGHTS_WIDTH,
+                    "{:?} under the traffic lights",
+                    t.galley.text()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn drag_region_excludes_toggle() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = Harness::with_shared(memory_ws());
+        h.view.platform = platform;
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.frame(vec![]);
+        let pos = toggle_center(&h);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let mut starts = 0;
+        for events in [
+            vec![button(true)],
+            vec![Event::PointerMoved(pos + egui::vec2(1.0, 0.0))],
+            vec![Event::PointerMoved(pos + egui::vec2(3.0, 1.0))],
+            vec![button(false)],
+        ] {
+            let out = h.frame(events);
+            starts += out
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter())
+                .filter(|c| matches!(c, egui::ViewportCommand::StartDrag))
+                .count();
+        }
+        assert_eq!(starts, 0, "{platform:?}: pressing the toggle drags the window");
+    }
+}
+
+// Rex pane header (UI refresh phase 2): program icon, title, status, split / maximize /
+// close buttons that act on their own pane.
+
+/// Set `id`'s program title and agent status in the backend and the view.
+fn set_program(
+    h: &mut Harness,
+    id: SessionId,
+    title: &str,
+    agent: Option<AgentKind>,
+    state: AgentState,
+    attention: bool,
+) {
+    let status = twenty2nd_proto::AgentStatus {
+        agent,
+        state,
+        attention,
+    };
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status = status;
+        i.title = Some(title.to_owned());
+    }
+    let i = h.view.infos.get_mut(&id).unwrap();
+    i.status = status;
+    i.title = Some(title.to_owned());
+}
+
+/// One split-right tab on `/r/app` with both shells' infos in: `(left, right)` panes and
+/// their sessions; the right one is focused.
+fn split_pair() -> (Harness, [(PaneId, SessionId); 2]) {
+    let mut h = Harness::new();
+    h.command(Command::SplitRight);
+    h.settle();
+    let leaves = h.tab().leaves();
+    assert_eq!(leaves.len(), 2);
+    let ids: Vec<SessionId> = leaves.iter().map(|(_, s)| *s).collect();
+    h.until(|v| ids.iter().all(|id| v.infos.contains_key(id)));
+    h.frame(vec![]);
+    assert_eq!(h.tab().focused, leaves[1].0);
+    (h, [leaves[0], leaves[1]])
+}
+
+/// Each pane of the focused group's active tab with its rect, as laid out last frame.
+fn pane_rects(h: &Harness) -> Vec<(PaneId, Rect)> {
+    h.tab().layout(h.view.focused_body())
+}
+
+fn header_of(rect: Rect) -> Rect {
+    Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H))
+}
+
+/// Painted texts equal to `text`: bounds, colour and font of each.
+fn texts(out: &egui::FullOutput, text: &str) -> Vec<(Rect, Color32, egui::FontId)> {
+    fn walk(shape: &egui::Shape, text: &str, v: &mut Vec<(Rect, Color32, egui::FontId)>) {
+        match shape {
+            egui::Shape::Vec(s) => s.iter().for_each(|s| walk(s, text, v)),
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                let f = &t.galley.job.sections[0].format;
+                v.push((t.visual_bounding_rect(), f.color, f.font_id.clone()));
+            }
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, text, &mut v));
+    v
+}
+
+/// The painted texts inside `area`, in paint order.
+fn texts_in(out: &egui::FullOutput, area: Rect) -> Vec<(String, Rect, Color32)> {
+    fn walk(shape: &egui::Shape, area: Rect, v: &mut Vec<(String, Rect, Color32)>) {
+        match shape {
+            egui::Shape::Vec(s) => s.iter().for_each(|s| walk(s, area, v)),
+            egui::Shape::Text(t) if area.contains(t.visual_bounding_rect().center()) => {
+                let f = &t.galley.job.sections[0].format;
+                v.push((t.galley.text().to_owned(), t.visual_bounding_rect(), f.color));
+            }
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, area, &mut v));
+    v
+}
+
+/// Centre of `icon`'s glyph in the header of the pane at `rect`.
+fn button_in(out: &egui::FullOutput, rect: Rect, icon: Icon) -> Option<egui::Pos2> {
+    texts(out, &icon.to_string())
+        .into_iter()
+        .map(|(r, _, _)| r.center())
+        .find(|c| header_of(rect).contains(*c))
+}
+
+const HEADER_BUTTONS: [Icon; 4] = [Icon::Columns2, Icon::Rows2, Icon::Maximize2, Icon::X];
+
+#[test]
+fn header_shows_icon_title_status_and_buttons() {
+    let (mut h, [(_, left), (_, right)]) = split_pair();
+    set_program(
+        &mut h,
+        right,
+        "✳ Fix quota bars",
+        Some(AgentKind::Claude),
+        AgentState::Running,
+        false,
+    );
+    h.frame(vec![]);
+    // The run started four minutes ago.
+    h.view.run_since.insert(right, h.time - 240.0);
+    let out = h.frame(vec![]);
+    let rects = pane_rects(&h);
+    let (l_rect, r_rect) = (rects[0].1, rects[1].1);
+
+    // Title: the display title (status glyph stripped), UI font 14 px semibold, `fg` when
+    // focused; a plain shell's is its name in `dim` (unfocused).
+    // The tab capsule shows the same title; only the header's copy is checked here.
+    let title: Vec<_> = texts(&out, "Fix quota bars")
+        .into_iter()
+        .filter(|(r, _, _)| header_of(r_rect).contains_rect(*r))
+        .collect();
+    assert_eq!(title.len(), 1, "{title:?}");
+    assert_eq!(title[0].1, t().fg);
+    assert_eq!(title[0].2, twenty2nd_ui::fonts::strong(14.0));
+    let shell = h.view.name_of(left);
+    let shell_title = texts(&out, &shell);
+    let in_left: Vec<_> = shell_title
+        .iter()
+        .filter(|(r, _, _)| header_of(l_rect).contains_rect(*r))
+        .collect();
+    assert_eq!(in_left.len(), 1, "{shell_title:?}");
+    assert_eq!(in_left[0].1, t().dim);
+
+    // Program icon: the shell's terminal glyph in `faint`, the agent's logo as an image.
+    let term = texts(&out, &Icon::Terminal.to_string());
+    assert!(
+        term.iter()
+            .any(|(r, c, _)| header_of(l_rect).contains_rect(*r) && *c == t().faint),
+        "{term:?}"
+    );
+    let logo = out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Mesh(m) => {
+            m.texture_id != egui::TextureId::default()
+                && header_of(r_rect).contains(m.calc_bounds().center())
+                && r_rect.min.x + 10.0 < m.calc_bounds().min.x
+                && m.calc_bounds().max.x < title[0].0.min.x
+        }
+        _ => false,
+    });
+    assert!(logo, "no logo left of the title");
+
+    // Status: mono 11 px in the running colour, with the run's age.
+    let status = texts(&out, "running · 4m");
+    assert_eq!(status.len(), 1, "{status:?}");
+    assert!(header_of(r_rect).contains_rect(status[0].0));
+    assert_eq!(status[0].1, t().running);
+    assert_eq!(status[0].2, egui::FontId::monospace(11.0));
+    assert!(title[0].0.max.x < status[0].0.min.x);
+    // The plain shell has no status text.
+    assert!(texts_in(&out, header_of(l_rect))
+        .iter()
+        .all(|(s, _, _)| !s.starts_with("running") && !s.starts_with('[')));
+
+    // Four buttons on each pane, in order, right of the status; nothing of the old header.
+    for rect in [l_rect, r_rect] {
+        let xs: Vec<f32> = HEADER_BUTTONS
+            .iter()
+            .map(|i| button_in(&out, rect, *i).expect("button painted").x)
+            .collect();
+        assert!(xs.windows(2).all(|w| w[0] < w[1]), "{xs:?}");
+        assert!(rect.max.x - xs[3] < 30.0, "close sits at the right edge");
+    }
+    assert!(status[0].0.max.x < button_in(&out, r_rect, Icon::Columns2).unwrap().x);
+    for old in ["➜", "[", "RUN", "Δ"] {
+        assert!(
+            texts_in(&out, header_of(r_rect))
+                .iter()
+                .all(|(s, _, _)| !s.starts_with(old)),
+            "{old}"
+        );
+    }
+    // Hovering a button shows its 26 px plate; the frame keeps the approved shapes.
+    let pos = button_in(&out, l_rect, Icon::Rows2).unwrap();
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let out = h.frame(vec![]);
+    let plate = out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(r) => {
+            r.fill == t().surface
+                && (r.rect.width() - 26.0).abs() < 0.01
+                && (r.rect.height() - 26.0).abs() < 0.01
+                && r.corner_radius == egui::CornerRadius::same(6)
+                && r.rect.contains(pos)
+        }
+        _ => false,
+    });
+    assert!(plate, "no hover plate");
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
+}
+
+#[test]
+fn header_status_texts_follow_pane_status() {
+    let (mut h, [_, (_, right)]) = split_pair();
+    // needs you: yellow, with the waiting mark; the frame keeps the approved shapes.
+    set_program(
+        &mut h,
+        right,
+        "codex",
+        Some(AgentKind::Codex),
+        AgentState::Running,
+        true,
+    );
+    let out = h.frame(vec![]);
+    let needs = texts(&out, "needs you");
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0].1, t().waiting);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
+    // The texts: running (with the run's age when known), needs you, done; nothing quiet.
+    use crate::pane_status::PaneStatus as P;
+    let text = |s, age| pane_header_right(s, age);
+    assert_eq!(text(P::Running, None), Some(("running".into(), t().running)));
+    assert_eq!(
+        text(P::Running, Some(42.0)),
+        Some(("running · 42s".into(), t().running))
+    );
+    assert_eq!(
+        text(P::Running, Some(4.0 * 60.0 + 59.0)),
+        Some(("running · 4m".into(), t().running))
+    );
+    assert_eq!(
+        text(P::Running, Some(3725.0)),
+        Some(("running · 1h 2m".into(), t().running))
+    );
+    assert_eq!(text(P::Waiting, Some(9.0)), Some(("needs you".into(), t().waiting)));
+    assert_eq!(text(P::Done, None), Some(("done".into(), t().running)));
+    assert_eq!(text(P::Idle, None), None);
+    assert_eq!(text(P::None, None), None);
+    // Readable on focused and unfocused panes, both themes.
+    for th in [twenty2nd_ui::theme::dark(), twenty2nd_ui::theme::light()] {
+        for bg in [th.pane, th.pane_inactive] {
+            for c in [th.fg, th.dim, th.faint, th.running, th.waiting] {
+                assert!(twenty2nd_ui::theme::contrast(c, bg) >= 4.5, "{} {c:?}", th.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn header_buttons_run_commands_on_this_pane() {
+    let (mut h, [(left, _), (right, _)]) = split_pair();
+    let out = h.frame(vec![]);
+    let l_rect = pane_rects(&h)[0].1;
+    // Split right on the unfocused left pane: the left pane is split, not the focused one.
+    h.click(button_in(&out, l_rect, Icon::Columns2).unwrap());
+    h.settle();
+    let tab = h.tab();
+    assert_eq!(tab.leaves().len(), 3);
+    let rects = pane_rects(&h);
+    let new = rects
+        .iter()
+        .find(|(p, _)| *p != left && *p != right)
+        .expect("a new pane")
+        .1;
+    let left_now = rects.iter().find(|(p, _)| *p == left).unwrap().1;
+    let right_now = rects.iter().find(|(p, _)| *p == right).unwrap().1;
+    assert!(new.max.x <= right_now.min.x, "the new pane sits in the left half");
+    assert!(left_now.max.x <= new.min.x);
+    assert_eq!(right_now, pane_rects(&h).iter().find(|(p, _)| *p == right).unwrap().1);
+    assert_ne!(tab.focused, right);
+
+    // Split down on the right pane splits it vertically.
+    let out = h.frame(vec![]);
+    h.click(button_in(&out, right_now, Icon::Rows2).unwrap());
+    h.settle();
+    assert_eq!(h.tab().leaves().len(), 4);
+    let rects = pane_rects(&h);
+    let r = rects.iter().find(|(p, _)| *p == right).unwrap().1;
+    assert!(r.height() < right_now.height() - 100.0, "{r:?} vs {right_now:?}");
+}
+
+#[test]
+fn maximize_button_toggles_zoom() {
+    let (mut h, [(left, _), _]) = split_pair();
+    let out = h.frame(vec![]);
+    let l_rect = pane_rects(&h)[0].1;
+    h.click(button_in(&out, l_rect, Icon::Maximize2).unwrap());
+    assert_eq!(h.tab().zoomed, Some(left));
+    assert_eq!(h.tab().focused, left);
+    let out = h.frame(vec![]);
+    let body = h.view.focused_body();
+    assert_eq!(pane_rects(&h), vec![(left, body)]);
+    assert!(button_in(&out, body, Icon::Maximize2).is_none());
+    let restore = button_in(&out, body, Icon::Minimize2).expect("restore button");
+    h.click(restore);
+    assert_eq!(h.tab().zoomed, None);
+    assert_eq!(pane_rects(&h).len(), 2);
+}
+
+#[test]
+fn long_title_is_cut_before_buttons() {
+    let long = "Refactor the quota bars ".repeat(9);
+    assert!(long.chars().count() >= 200);
+    let cjk = format!("🚀 修复配额栏 {}", "長い題名🙂".repeat(40));
+    for title in [long.trim_end().to_owned(), cjk] {
+        let (mut h, [_, (_, right)]) = split_pair();
+        set_program(
+            &mut h,
+            right,
+            &title,
+            Some(AgentKind::Claude),
+            AgentState::Running,
+            true,
+        );
+        let out = h.frame(vec![]);
+        let r_rect = pane_rects(&h)[1].1;
+        let head = header_of(r_rect);
+        let all = texts_in(&out, head);
+        let shown = all
+            .iter()
+            .find(|(s, _, _)| s.ends_with('…'))
+            .unwrap_or_else(|| panic!("no cut title in {all:?}"));
+        let first: String = title.chars().take(4).collect();
+        assert!(shown.0.starts_with(&first), "{:?}", shown.0);
+        let status = texts(&out, "needs you");
+        assert_eq!(status.len(), 1);
+        // Title < status text < mark < buttons, none overlapping.
+        assert!(shown.1.max.x < status[0].0.min.x, "{:?} {:?}", shown.1, status[0].0);
+        let first_button = button_in(&out, r_rect, Icon::Columns2).expect("all buttons stay");
+        assert!(status[0].0.max.x + 11.0 < first_button.x - 7.5);
+        for icon in HEADER_BUTTONS {
+            assert!(button_in(&out, r_rect, icon).is_some(), "{icon:?}");
+        }
+        // The waiting mark sits between the status text and the buttons.
+        let mark = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Circle(k) => {
+                k.fill == t().waiting
+                    && head.contains(k.center)
+                    && k.center.x > status[0].0.max.x
+                    && k.center.x + k.radius < first_button.x - 7.5
+            }
+            _ => false,
+        });
+        assert!(mark, "waiting mark between status and buttons");
+    }
+}
+
+#[test]
+fn narrow_pane_drops_buttons_in_order() {
+    use HeaderButton as B;
+    let all = vec![B::SplitRight, B::SplitDown, B::Zoom, B::Close];
+    // A 60 px title, no status text, a mark.
+    let fit = |w: f32| header_fit(w, 60.0, 0.0, true, true);
+    assert_eq!(fit(600.0).buttons, all);
+    let mut seen = Vec::new();
+    let mut w = 600.0;
+    while w >= 60.0 {
+        let b = fit(w).buttons;
+        if seen.last() != Some(&b) {
+            seen.push(b);
+        }
+        w -= 1.0;
+    }
+    assert_eq!(
+        seen,
+        vec![
+            all.clone(),
+            vec![B::SplitDown, B::Zoom, B::Close],
+            vec![B::Zoom, B::Close],
+            vec![B::Close],
+            vec![],
+        ]
+    );
+    // Close stays down to 120 px, then goes.
+    assert_eq!(fit(120.0).buttons, vec![B::Close]);
+    assert_eq!(fit(119.0).buttons, vec![]);
+    // A long title never pushes the buttons out of a wide pane (it is cut instead).
+    assert_eq!(header_fit(600.0, 5000.0, 80.0, true, true).buttons, all);
+    // With status text, the buttons go first, then the status text, before the title is cut.
+    let f = header_fit(260.0, 200.0, 80.0, true, true);
+    assert!(f.buttons.len() < 4);
+    let narrow = header_fit(130.0, 200.0, 80.0, true, true);
+    assert_eq!(narrow.buttons, vec![B::Close]);
+    assert!(!narrow.status);
+
+    // The view draws what the fit says: a narrow left pane keeps only the trailing buttons.
+    let (mut h, [(left, left_s), _]) = split_pair();
+    set_program(
+        &mut h,
+        left_s,
+        "Refactor the quota bars",
+        Some(AgentKind::Claude),
+        AgentState::Waiting,
+        false,
+    );
+    h.size = egui::vec2(300.0 + 2.0 * 240.0, 800.0);
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    let l_rect = pane_rects(&h).into_iter().find(|(p, _)| *p == left).unwrap().1;
+    let shown: Vec<Icon> = HEADER_BUTTONS
+        .into_iter()
+        .filter(|i| button_in(&out, l_rect, *i).is_some())
+        .collect();
+    assert!(shown.len() < 4, "{} px pane kept {shown:?}", l_rect.width());
+    assert_eq!(shown, HEADER_BUTTONS[4 - shown.len()..].to_vec());
+}
+
+#[test]
+fn close_button_confirms_running_agent() {
+    let (mut h, [(left, left_s), (right, _)]) = split_pair();
+    set_program(
+        &mut h,
+        left_s,
+        "claude",
+        Some(AgentKind::Claude),
+        AgentState::Running,
+        false,
+    );
+    let out = h.frame(vec![]);
+    let l_rect = pane_rects(&h)[0].1;
+    h.click(button_in(&out, l_rect, Icon::X).unwrap());
+    assert!(
+        matches!(&h.view.dialog, Some(Dialog::Close { panes, tab: false, agents: 1, .. }) if panes == &vec![left]),
+        "the left pane's close asks first"
+    );
+    assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
+    // Cancel; the right pane (a plain shell) closes at once from its own button.
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.view.dialog.is_none());
+    let out = h.frame(vec![]);
+    let r_rect = pane_rects(&h).into_iter().find(|(p, _)| *p == right).unwrap().1;
+    h.click(button_in(&out, r_rect, Icon::X).unwrap());
+    assert!(h.view.dialog.is_none());
+    h.until(|v| {
+        let sel = v.layout.selected.as_ref().unwrap();
+        v.layout.worktrees[sel].active_tab().unwrap().leaves().len() == 1
+    });
+    assert_eq!(h.tab().leaves()[0].0, left);
+}
+
+// Phase-2 final fix wave.
+
+#[test]
+fn run_age_comes_from_the_process_start() {
+    let (mut h, [_, (_, right)]) = split_pair();
+    set_program(
+        &mut h,
+        right,
+        "Fix quota bars",
+        Some(AgentKind::Claude),
+        AgentState::Running,
+        false,
+    );
+    // The agent process started two hours ago (before this view existed).
+    let detail = twenty2nd_proto::SessionDetail {
+        fg_pid: 42,
+        fg_name: "claude".into(),
+        fg_started_unix: crate::status_line::now_unix() - 2 * 3600 - 5,
+    };
+    lock(&h.backend.details).insert(right, detail.clone());
+    h.view.details.insert(right, detail);
+    let out = h.frame(vec![]);
+    let status = texts(&out, "running · 2h 0m");
+    assert_eq!(status.len(), 1, "{:?}", texts_in(&out, header_of(pane_rects(&h)[1].1)));
+    // Without a detail: the first-seen time, else plain `running`.
+    h.view.details.clear();
+    lock(&h.backend.details).clear();
+    h.view.run_since.insert(right, h.time - 240.0);
+    let out = h.frame(vec![]);
+    assert_eq!(texts(&out, "running · 4m").len(), 1);
+    h.view.run_since.clear();
+    assert_eq!(h.view.run_age(right, h.time, 0), None);
+}
+
+#[test]
+fn inactive_pane_text_meets_contrast_in_both_themes() {
+    use twenty2nd_ui::theme::{contrast, dark, dim_toward, light};
+    for th in [dark(), light()] {
+        let c = dim_toward(th.term_fg, th.pane_inactive, inactive_text(th));
+        assert!(
+            contrast(c, th.pane_inactive) >= 4.5,
+            "{}: {:.2}",
+            th.name,
+            contrast(c, th.pane_inactive)
+        );
+    }
+    assert_eq!(inactive_text(dark()), 0.55);
+    assert_eq!(inactive_text(light()), 0.62);
+}
+
+#[test]
+fn an_exited_pane_can_be_zoomed_to_read_it() {
+    let (mut h, [_, (right, right_s)]) = split_pair();
+    if let Some(i) = lock(&h.backend.infos).get_mut(&right_s) {
+        i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
+    }
+    h.until(|v| v.infos.get(&right_s).is_some_and(|i| i.exit.is_some()));
+    assert_eq!(h.tab().focused, right);
+    h.command(Command::ZoomPane);
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.tab().zoomed, Some(right), "an exited pane stays zoomed");
+    h.command(Command::ZoomPane);
+    assert_eq!(h.tab().zoomed, None);
+}
+
+#[test]
+fn one_pane_tab_has_no_maximize() {
+    use HeaderButton as B;
+    let mut h = Harness::new();
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    let rects = pane_rects(&h);
+    assert_eq!(rects.len(), 1);
+    let rect = rects[0].1;
+    assert!(button_in(&out, rect, Icon::Maximize2).is_none());
+    for icon in [Icon::Columns2, Icon::Rows2, Icon::X] {
+        assert!(button_in(&out, rect, icon).is_some(), "{icon:?}");
+    }
+    assert_eq!(
+        header_fit(600.0, 60.0, 0.0, true, false).buttons,
+        vec![B::SplitRight, B::SplitDown, B::Close]
+    );
+    // Narrow: the splits go, close stays.
+    assert_eq!(
+        header_fit(150.0, 60.0, 0.0, true, false).buttons,
+        vec![B::Close]
+    );
+}
+
+#[test]
+fn header_button_tooltips_carry_their_shortcut() {
+    use HeaderButton as B;
+    let tip = |b: B, zoomed| b.spec(zoomed, Platform::Mac).1;
+    assert_eq!(tip(B::SplitRight, false), "Split right ⌘D");
+    assert_eq!(tip(B::SplitDown, false), "Split down ⌘⇧D");
+    assert_eq!(tip(B::Zoom, false), "Maximize ⌘⇧↩");
+    assert_eq!(tip(B::Zoom, true), "Restore ⌘⇧↩");
+    assert_eq!(tip(B::Close, false), "Close pane ⌘W");
+    let win = B::SplitRight.spec(false, Platform::Windows).1;
+    assert_eq!(
+        win,
+        format!(
+            "Split right {}",
+            crate::shortcuts::hint(Platform::Windows, Command::SplitRight)
+        )
+    );
+}
+
+#[test]
+fn header_fit_holds_while_the_age_ticks() {
+    use crate::pane_status::PaneStatus as P;
+    // Monospace: the width follows the character count.
+    let w = |s: &str| s.chars().count() as f32 * 6.6;
+    for width in (100..700).step_by(3) {
+        let fits: Vec<_> = [0.0, 9.0, 59.0, 61.0, 600.0, 3599.0]
+            .iter()
+            .map(|a| {
+                let (text, _) = pane_header_right(P::Running, Some(*a)).unwrap();
+                header_fit(width as f32, 200.0, w(reserved_status(&text)), true, true)
+            })
+            .collect();
+        assert!(fits.windows(2).all(|p| p[0] == p[1]), "{width}: {fits:?}");
+    }
+    assert_eq!(reserved_status("running · 4s"), "running · 59m");
+    assert_eq!(reserved_status("running"), "running · 59m");
+    assert_eq!(reserved_status("running · 1h 2m"), "running · 1h 2m");
+    assert_eq!(reserved_status("needs you"), "needs you");
+}
+
+#[test]
+fn idle_pane_header_shows_no_mark() {
+    let (mut h, [_, (_, right)]) = split_pair();
+    for (state, attention) in [(AgentState::Running, false), (AgentState::Waiting, false)] {
+        set_program(
+            &mut h,
+            right,
+            "Fix quota bars",
+            Some(AgentKind::Claude),
+            state,
+            attention,
+        );
+        h.frame(vec![]);
+    }
+    let out = h.frame(vec![]);
+    let head = header_of(pane_rects(&h)[1].1);
+    // The right pane is focused, so its run ending is Idle, not Done.
+    assert_eq!(
+        h.view.pane_statuses.get(&right),
+        Some(&crate::pane_status::PaneStatus::Idle)
+    );
+    let marks = out.shapes.iter().any(|c| {
+        fn any(s: &egui::Shape, head: Rect) -> bool {
+            match s {
+                egui::Shape::Vec(v) => v.iter().any(|s| any(s, head)),
+                egui::Shape::Circle(k) => head.contains(k.center),
+                egui::Shape::Path(p) => p.points.iter().any(|q| head.contains(*q)),
+                _ => false,
+            }
+        }
+        any(&c.shape, head)
+    });
+    assert!(!marks, "an idle pane header shows no mark");
+    let status: Vec<_> = texts_in(&out, head)
+        .into_iter()
+        .filter(|(s, _, _)| s.starts_with("idle") || s.starts_with("running"))
+        .collect();
+    assert!(status.is_empty(), "{status:?}");
+}
+
+/// Centres of `icon`'s glyphs painted in `out` inside `area`.
+fn glyphs_in(out: &egui::FullOutput, area: Rect, icon: Icon) -> Vec<egui::Pos2> {
+    texts(out, &icon.to_string())
+        .into_iter()
+        .map(|(r, _, _)| r.center())
+        .filter(|c| area.contains(*c))
+        .collect()
+}
+
+#[test]
+fn title_bar_shows_eye_and_command_buttons() {
+    let ws = memory_ws();
+    let mut h = Harness::with_shared(Arc::clone(&ws));
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.cmd(egui::Key::Backslash, false);
+    h.settle();
+    assert_eq!(wt_of(&h).group_count(), 2);
+    let out = h.frame(vec![]);
+    let [left, right] = [wt_of(&h).groups()[0].id, wt_of(&h).groups()[1].id];
+    let bar = |h: &Harness, id| {
+        let body = body_of(h, id);
+        Rect::from_min_max(
+            egui::pos2(body.min.x, 0.0),
+            egui::pos2(body.max.x, body.min.y),
+        )
+    };
+    // Only the top-right bar has them; both bars keep a close-group X (two groups).
+    for icon in [Icon::Eye, Icon::Command] {
+        assert!(glyphs_in(&out, bar(&h, left), icon).is_empty(), "{icon:?}");
+        assert_eq!(glyphs_in(&out, bar(&h, right), icon).len(), 1, "{icon:?}");
+    }
+    for id in [left, right] {
+        assert_eq!(glyphs_in(&out, bar(&h, id), Icon::X).len(), 1);
+        for gone in [Icon::Columns2, Icon::Rows2] {
+            assert!(glyphs_in(&out, bar(&h, id), gone).is_empty(), "{gone:?}");
+        }
+    }
+    // A clean worktree: no dot on the eye.
+    let accent_dot = |out: &egui::FullOutput| {
+        out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Circle(k) => k.fill == t().accent && k.radius == 3.0,
+            _ => false,
+        })
+    };
+    assert!(!accent_dot(&out));
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
+    // ⌘ opens the launcher.
+    let cmd = glyphs_in(&out, bar(&h, right), Icon::Command)[0];
+    h.click(cmd);
+    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.view.launcher.is_none());
+    // The eye opens the changes.
+    let out = h.frame(vec![]);
+    let eye = glyphs_in(&out, bar(&h, right), Icon::Eye)[0];
+    h.click(eye);
+    assert!(h.view.changes.is_some(), "the eye opens the changes");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.view.changes.is_none());
+    // Uncommitted changes: the accent dot at the eye's top-right.
+    ws.set_status(
+        Path::new("/r/app-x"),
+        twenty2nd_client::WorktreeStatus {
+            branch: Some("x".into()),
+            dirty_files: 2,
+            ahead: 0,
+            behind: 0,
+            has_upstream: false,
+        },
+    );
+    h.view.start_refresh();
+    h.until(|v| v.header_parts(Path::new("/r/app-x")).2);
+    let out = h.frame(vec![]);
+    assert!(accent_dot(&out), "no changes dot");
+    // Hovered, the eye shows its plate; the frame keeps the approved shapes.
+    h.frame(vec![Event::PointerMoved(eye)]);
+    let out = h.frame(vec![]);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, h.view.sidebar_hidden(), None);
+}
+
+#[test]
+fn windows_toggle_stays_reachable_over_changes() {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.platform = Platform::Windows;
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    h.command(Command::ToggleChanges);
+    assert!(h.view.changes.is_some());
+    for hidden in [false, true] {
+        let out = h.frame(vec![]);
+        let pos = toggle_center(&h);
+        let glyph = texts(&out, &Icon::PanelLeft.to_string());
+        assert!(
+            glyph.iter().any(|(r, _, _)| r.contains(pos)),
+            "hidden {hidden}: no toggle at {pos:?}: {glyph:?}"
+        );
+        // The CHANGES header starts right of the toggle's slot.
+        let frame = chrome::frame_layout(
+            Rect::from_min_size(egui::Pos2::ZERO, h.size),
+            Platform::Windows,
+            hidden,
+        );
+        let slot = chrome::bar_toggle_slot(frame.tabbar);
+        let back = texts_in(&out, frame.tabbar)
+            .into_iter()
+            .find(|(s, _, _)| s.contains("BACK"))
+            .expect("the back button");
+        assert!(back.1.min.x >= slot.max.x, "{back:?} under the toggle");
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let out = h.frame(vec![]);
+        crate::sidebar::assert_frame_shapes(&out.shapes, Platform::Windows, hidden, None);
+        h.click(pos);
+        assert_eq!(h.view.sidebar_hidden(), !hidden, "the toggle works over CHANGES");
+        assert!(h.view.changes.is_some(), "CHANGES stays open");
+    }
 }

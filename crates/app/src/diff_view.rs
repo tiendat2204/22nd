@@ -235,6 +235,8 @@ pub struct DiffView {
     /// False once the view is dropped: its queued jobs, on a worker the next view shares,
     /// skip their git calls.
     alive: Arc<std::sync::atomic::AtomicBool>,
+    /// Width kept free at the header's left for the caller (the Windows sidebar toggle).
+    leading: f32,
 }
 
 impl Drop for DiffView {
@@ -273,7 +275,14 @@ impl DiffView {
             ticket: Arc::new(AtomicU64::new(0)),
             generation: 0,
             alive,
+            leading: 0.0,
         }
+    }
+
+    /// Keep `w` free at the header's left end: the caller draws there (nothing is painted
+    /// over it but the header's background and bottom rule).
+    pub fn set_leading(&mut self, w: f32) {
+        self.leading = w.max(0.0);
     }
 
     #[cfg(test)]
@@ -449,9 +458,13 @@ impl DiffView {
     fn header(&mut self, ui: &mut egui::Ui, head: Rect) -> Outcome {
         let painter = ui.painter_at(head);
         let mut outcome = Outcome::Stay;
+        let after = Rect::from_min_max(
+            pos2((head.min.x + self.leading).min(head.max.x), head.min.y),
+            head.max,
+        );
         let mut left = ui.new_child(
             UiBuilder::new()
-                .max_rect(head.shrink2(vec2(LAYOUT_PANE_PAD_X - 8.0, 0.0)))
+                .max_rect(after.shrink2(vec2(LAYOUT_PANE_PAD_X - 8.0, 0.0)))
                 .layout(Layout::left_to_right(Align::Center))
                 .id_salt("22nd-changes-head"),
         );

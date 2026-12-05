@@ -5,7 +5,7 @@
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Order, Painter, Pos2, Rect};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::corner_marks;
-use twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT;
+use twenty2nd_ui::tokens::{LAYOUT_PANE_GAP, LAYOUT_TITLE_HEIGHT};
 
 use crate::groups::{GroupId, Side};
 use crate::tabs;
@@ -90,7 +90,43 @@ pub fn drop_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
             });
         }
     }
-    None
+    gap_target(pos, groups)
+}
+
+/// A pointer in the pane gap between groups (in no bar or body): the nearer group, in its bar
+/// row at the nearest slot, else a split on its edge facing the pointer.
+fn gap_target(pos: Pos2, groups: &[GroupGeom]) -> Option<Drop> {
+    // Only between groups: never outside the column they share (the sidebar, the status line).
+    let all = groups
+        .iter()
+        .map(|g| g.bar.union(g.body))
+        .reduce(Rect::union)?;
+    if !all.contains(pos) {
+        return None;
+    }
+    let g = groups
+        .iter()
+        .map(|g| (g.bar.union(g.body).distance_to_pos(pos), g))
+        .filter(|(d, _)| *d <= LAYOUT_PANE_GAP)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?
+        .1;
+    if g.bar.y_range().contains(pos.y) {
+        return Some(Drop::Insert {
+            group: g.id,
+            slot: tabs::drop_slot(&g.tabs, g.count, pos.x),
+        });
+    }
+    let b = g.body;
+    let side = if pos.x < b.min.x {
+        Side::Left
+    } else if pos.x > b.max.x {
+        Side::Right
+    } else if pos.y > b.max.y {
+        Side::Bottom
+    } else {
+        Side::Top
+    };
+    Some(Drop::Split { group: g.id, side })
 }
 
 /// The area the overlay marks for `drop`: the half of the body a split gives the new group,
@@ -110,10 +146,12 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
         Drop::Insert { group, slot } => {
             let g = groups.iter().find(|g| g.id == group)?;
             let x = tabs::slot_x(&g.tabs, slot, g.bar);
-            let x = x.clamp(g.bar.min.x, g.bar.max.x - MARK_W);
+            // A bar narrower than the mark gets a mark as wide as the bar: clamp needs min <= max.
+            let w = MARK_W.min(g.bar.width().max(0.0));
+            let x = x.clamp(g.bar.min.x, g.bar.max.x - w);
             Some(Rect::from_min_size(
                 pos2(x, g.bar.min.y),
-                vec2(MARK_W, g.bar.height()),
+                vec2(w, g.bar.height()),
             ))
         }
         Drop::Join { group } => Some(groups.iter().find(|g| g.id == group)?.body),
@@ -186,6 +224,48 @@ mod tests {
             }
         };
         vec![g(1, 0.0, 500.0, 3), g(2, 501.0, 1000.0, 1)]
+    }
+
+    #[test]
+    fn a_drop_in_the_gap_between_groups_targets_the_nearer_group() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        let g = |id: u64, x0: f32, x1: f32| {
+            let (bar, body) = bar_and_body(r(x0, 0.0, x1, 600.0));
+            GroupGeom {
+                id: GroupId(id),
+                bar,
+                body,
+                tabs: vec![(0, r(x0, 0.0, x0 + 100.0, BAR_H))],
+                count: 1,
+            }
+        };
+        // 0..500, the gap, then 508..1000.
+        let geoms = vec![g(1, 0.0, 500.0), g(2, 500.0 + GAP, 1000.0)];
+        let at = |x, y| drop_target(pos2(x, y), &geoms);
+        assert_eq!(
+            at(502.0, 300.0),
+            Some(Drop::Split {
+                group: GroupId(1),
+                side: Side::Right
+            })
+        );
+        assert_eq!(
+            at(506.0, 300.0),
+            Some(Drop::Split {
+                group: GroupId(2),
+                side: Side::Left
+            })
+        );
+        // In the bar row: the nearer bar, at its nearest slot.
+        assert_eq!(
+            at(506.0, 10.0),
+            Some(Drop::Insert {
+                group: GroupId(2),
+                slot: 0
+            })
+        );
+        // Farther out than a gap: nothing.
+        assert_eq!(at(1100.0, 300.0), None);
     }
 
     #[test]
@@ -328,5 +408,28 @@ mod tests {
             drop_zone(Drop::Join { group: GroupId(2) }, &g),
             Some(g[1].body)
         );
+    }
+
+    #[test]
+    fn an_insertion_mark_in_a_bar_narrower_than_the_mark_stays_inside_it() {
+        for w in [0.0, 1.0] {
+            let bar = r(50.0, 0.0, 50.0 + w, BAR_H);
+            let g = vec![GroupGeom {
+                id: GroupId(1),
+                bar,
+                body: r(50.0, BAR_H, 50.0 + w, 600.0),
+                tabs: vec![],
+                count: 0,
+            }];
+            let mark = drop_zone(
+                Drop::Insert {
+                    group: GroupId(1),
+                    slot: 0,
+                },
+                &g,
+            )
+            .unwrap();
+            assert_eq!((mark.min.x, mark.max.x), (bar.min.x, bar.max.x));
+        }
     }
 }

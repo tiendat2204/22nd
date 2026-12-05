@@ -84,9 +84,19 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
 }
 
 /// The shape, hairline and default-look audits of a frame drawn for `platform` (the
-/// harness's pinned one).
+/// harness's pinned one) with the sidebar shown.
 pub(super) fn check(out: &egui::FullOutput, ppp: f32, platform: crate::shortcuts::Platform) {
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, platform);
+    check_frame(out, ppp, platform, false);
+}
+
+/// [`check`] for a frame whose sidebar is shown or `sidebar_hidden`.
+fn check_frame(
+    out: &egui::FullOutput,
+    ppp: f32,
+    platform: crate::shortcuts::Platform,
+    sidebar_hidden: bool,
+) {
+    crate::sidebar::assert_frame_shapes(&out.shapes, platform, sidebar_hidden, None);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);
 }
@@ -219,11 +229,25 @@ fn whole_app_audit_at_scales() {
 }
 
 #[test]
+fn hidden_sidebar_audit_at_scales() {
+    let size = egui::vec2(1440.0, 900.0);
+    for platform in [crate::shortcuts::Platform::Mac, crate::shortcuts::Platform::Windows] {
+        let mut h = main_state();
+        h.view.platform = platform;
+        h.view.layout.sidebar_hidden = true;
+        for ppp in [1.0, 1.5, 2.0] {
+            check_frame(&shot(&mut h, size, ppp), ppp, platform, true);
+        }
+    }
+}
+
+#[test]
 fn narrow_window_layout() {
     let size = egui::vec2(800.0, 500.0);
     let frame = chrome::frame_layout(
         Rect::from_min_size(egui::Pos2::ZERO, size),
         twenty2nd_os::Platform::CURRENT,
+        false,
     );
     let parts = [frame.title_cell, frame.tabbar, frame.sidebar, frame.main, frame.status];
     for (i, a) in parts.iter().enumerate() {
@@ -282,4 +306,49 @@ fn no_default_egui_look() {
         "context menu open"
     );
     check(&out, 1.0, h.view.platform);
+}
+
+/// The title row's tab bar is capsules (mockup v5 `.capx`): the active one the raised card,
+/// its program icon square and the tab's Running spinner inside it, no `1:` tmux prefix.
+#[test]
+fn title_row_shows_tab_capsules() {
+    let size = egui::vec2(1440.0, 900.0);
+    let mut h = main_state();
+    let out = shot(&mut h, size, 1.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        h.view.platform,
+        false,
+    );
+    let row = frame.tabbar.expand(0.5);
+    let shapes = flat(&out);
+    let card = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Rect(r)
+                if r.corner_radius == egui::CornerRadius::same(tabs::CAP_RADIUS)
+                    && r.blur_width == 0.0
+                    && r.fill == t().card
+                    && row.contains_rect(r.rect) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("an active capsule in the title row");
+    assert!((card.height() - tabs::CAP_H).abs() < 0.01, "{card:?}");
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+        if r.corner_radius == egui::CornerRadius::same(tabs::ICON_RADIUS)
+            && card.contains_rect(r.rect))));
+    let spinner = shapes.iter().any(|s| matches!(s, Shape::Path(p)
+        if p.stroke.color == egui::epaint::ColorMode::Solid(t().running)
+            && card.contains_rect(p.visual_bounding_rect())));
+    assert!(spinner, "the tab's Running mark");
+    for s in &shapes {
+        if let Shape::Text(x) = s {
+            if row.contains_rect(x.visual_bounding_rect()) {
+                assert!(!x.galley.text().starts_with("1:"), "{:?}", x.galley.text());
+            }
+        }
+    }
 }

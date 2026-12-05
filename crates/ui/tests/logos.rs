@@ -1,6 +1,6 @@
 //! Build-time rasterised provider logos.
 
-use twenty2nd_ui::logos::{raster, snap, texture, Logo};
+use twenty2nd_ui::logos::{mask, mask_texture, raster, snap, texture, Logo};
 
 #[test]
 fn logos_are_square_and_have_transparent_corners() {
@@ -58,4 +58,22 @@ fn unsupported_sizes_snap_to_the_nearest() {
         assert_eq!(snap(px), want, "snap({px})");
     }
     assert_eq!(raster(Logo::Claude, 40, true).len(), 48 * 48 * 4);
+}
+
+#[test]
+fn mask_is_white_with_the_logo_alpha() {
+    for logo in [Logo::Claude, Logo::OpenAi] {
+        for px in [16u32, 32, 48] {
+            let m = mask(logo, px);
+            let src = raster(logo, px, true);
+            assert_eq!(m.len(), src.len());
+            for (a, b) in m.chunks(4).zip(src.chunks(4)) {
+                assert_eq!(a, [255, 255, 255, b[3]], "{logo:?} {px}");
+            }
+        }
+    }
+    let ctx = egui::Context::default();
+    let a = mask_texture(&ctx, Logo::Claude, 32);
+    assert_eq!(a.id(), mask_texture(&ctx, Logo::Claude, 32).id());
+    assert_ne!(a.id(), texture(&ctx, Logo::Claude, 32, true).id());
 }

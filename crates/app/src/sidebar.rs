@@ -964,7 +964,7 @@ fn worktree_row(
 }
 
 /// The shape audit for a frame drawn for `platform` (the one the harness pins) that includes
-/// the sidebar: everything outside it must be square;
+/// the (shown) sidebar: everything outside it must be square;
 /// inside the sidebar (clip rect within the frame's sidebar rect, both axes) the only
 /// exceptions are rects rounded by exactly [`RADIUS`] and the status-mark circles (mockup v5).
 #[cfg(test)]
@@ -978,18 +978,24 @@ pub(crate) fn assert_sidebar_shapes(
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let sidebar = crate::chrome::frame_layout(screen, platform).sidebar;
+    let sidebar = crate::chrome::frame_layout(screen, platform, false).sidebar;
     assert_shapes_with_sidebar(shapes, sidebar);
 }
 
-/// [`assert_sidebar_shapes`] plus the approved radii outside the sidebar: quota bars
+/// [`assert_sidebar_shapes`] for a frame whose sidebar is shown or `sidebar_hidden` (then the
+/// sidebar rules apply nowhere and its area is the main column), plus the approved radii
+/// outside the sidebar: quota bars
 /// ([`crate::quota::BAR_RADIUS`], at most [`crate::quota::BAR_MAX_H`] tall) in the status line
 /// or in the open `popover`, and inside the popover its card and shadow
-/// ([`crate::quota_popover::RADIUS`]) and its buttons' radii. Anything else rounded fails.
+/// ([`crate::quota_popover::RADIUS`]) and its buttons' radii; in the main area the pane
+/// cards and the focus outline, and inside pane header rows the buttons' hover plates
+/// ([`crate::workspace_view::HEADER_BTN`] square, radius 6) and the status-mark dots.
+/// Anything else rounded fails.
 #[cfg(test)]
 pub(crate) fn assert_frame_shapes(
     shapes: &[egui::epaint::ClippedShape],
     platform: crate::shortcuts::Platform,
+    sidebar_hidden: bool,
     popover: Option<Rect>,
 ) {
     use crate::quota::{BAR_MAX_H, BAR_RADIUS};
@@ -999,10 +1005,29 @@ pub(crate) fn assert_frame_shapes(
         .map(|s| s.clip_rect)
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
-    let status = crate::chrome::frame_layout(screen, platform).status;
-    fn square(shape: &mut egui::Shape, ok: &dyn Fn(&egui::epaint::RectShape) -> bool) {
+    // The frame as drawn: with the sidebar hidden its area is the main column.
+    let frame = crate::chrome::frame_layout(screen, platform, sidebar_hidden);
+    let status = frame.status;
+    let main = frame.main.expand(0.5);
+    let toggle_area = {
+        let slot = crate::chrome::toggle_slot(&frame, platform);
+        Rect::from_min_size(
+            slot.min,
+            egui::vec2(crate::chrome::TOGGLE_LEADING + 4.0, slot.height()),
+        )
+    };
+    fn square(
+        shape: &mut egui::Shape,
+        ok: &dyn Fn(&egui::epaint::RectShape) -> bool,
+        outline: &dyn Fn(&egui::epaint::RectShape) -> bool,
+        mark: &dyn Fn(&egui::epaint::CircleShape) -> bool,
+    ) {
         match shape {
-            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok)),
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok, outline, mark)),
+            // The focused pane's accent outline: approved, so out of the audit.
+            egui::Shape::Rect(r) if outline(r) => *shape = egui::Shape::Noop,
+            // A pane header's status mark (dot, halo): approved, so out of the audit.
+            egui::Shape::Circle(c) if mark(c) => *shape = egui::Shape::Noop,
             egui::Shape::Rect(r) if ok(r) => {
                 r.corner_radius = CornerRadius::ZERO;
                 r.blur_width = 0.0;
@@ -1010,6 +1035,50 @@ pub(crate) fn assert_frame_shapes(
             _ => {}
         }
     }
+    let pane_radius = CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8);
+    // Pane header rows: the top of every pane fill in the main area.
+    let mut headers = Vec::new();
+    fn pane_fills(shape: &egui::Shape, radius: CornerRadius, main: Rect, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| pane_fills(s, radius, main, out)),
+            egui::Shape::Rect(r)
+                if r.corner_radius == radius
+                    && r.fill.a() > 0
+                    && r.stroke.width == 0.0
+                    && main.contains_rect(r.rect) =>
+            {
+                out.push(Rect::from_min_size(
+                    r.rect.min,
+                    egui::vec2(
+                        r.rect.width(),
+                        twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT,
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    shapes
+        .iter()
+        .for_each(|s| pane_fills(&s.shape, pane_radius, main, &mut headers));
+    let in_header = |r: Rect| headers.iter().any(|h| h.contains_rect(r));
+    // Status marks in pane headers: the dot (4 pt) and the Waiting halo (7 pt).
+    let header_mark = |c: &egui::epaint::CircleShape| {
+        c.radius <= 7.0
+            && in_header(Rect::from_center_size(
+                c.center,
+                egui::Vec2::splat(2.0 * c.radius),
+            ))
+    };
+    // Panes in the main area: rounded fills, and the focus outline (1.5 pt accent, inside).
+    let pane_outline = |r: &egui::epaint::RectShape| {
+        r.corner_radius == pane_radius
+            && r.blur_width == 0.0
+            && r.fill.a() == 0
+            && r.stroke == egui::Stroke::new(1.5, t().accent)
+            && r.stroke_kind == egui::StrokeKind::Inside
+            && main.contains_rect(r.rect)
+    };
     let ok = |r: &egui::epaint::RectShape| {
         let radius = |n: u8| r.corner_radius == CornerRadius::same(n);
         let in_popover = |pad: f32| popover.is_some_and(|p| p.expand(pad).contains_rect(r.rect));
@@ -1021,23 +1090,36 @@ pub(crate) fn assert_frame_shapes(
         let card = radius(CARD_RADIUS) && in_popover(16.0);
         let inner =
             r.blur_width == 0.0 && INNER_RADII.iter().any(|&n| radius(n)) && in_popover(0.0);
-        bar || card || inner
+        let pane = r.corner_radius == pane_radius
+            && r.blur_width == 0.0
+            && r.stroke.width == 0.0
+            && main.contains_rect(r.rect);
+        // The sidebar toggle's hover plate: 28x28, radius 6, in the Mac title cell or at the
+        // left end of the Windows tab bar only.
+        let toggle = radius(crate::chrome::TOGGLE_RADIUS)
+            && r.blur_width == 0.0
+            && (r.rect.width() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
+            && (r.rect.height() - crate::chrome::TOGGLE_SIZE).abs() < 0.01
+            && toggle_area.contains_rect(r.rect);
+        // A pane header button's hover plate: 26x26, radius 6, inside a pane header only.
+        let header_plate = radius(crate::workspace_view::HEADER_BTN_RADIUS)
+            && r.blur_width == 0.0
+            && (r.rect.width() - crate::workspace_view::HEADER_BTN).abs() < 0.01
+            && (r.rect.height() - crate::workspace_view::HEADER_BTN).abs() < 0.01
+            && in_header(r.rect);
+        bar || card || inner || pane || toggle || header_plate
     };
     let shapes: Vec<_> = shapes
         .iter()
         .cloned()
         .map(|mut s| {
-            if !crate::chrome::frame_layout(screen, platform)
-                .sidebar
-                .expand(0.5)
-                .contains_rect(s.clip_rect)
-            {
-                square(&mut s.shape, &ok);
+            if !frame.sidebar.expand(0.5).contains_rect(s.clip_rect) {
+                square(&mut s.shape, &ok, &pane_outline, &header_mark);
             }
             s
         })
         .collect();
-    assert_sidebar_shapes(&shapes, platform);
+    assert_shapes_with_sidebar(&shapes, frame.sidebar);
 }
 
 /// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
@@ -1049,7 +1131,8 @@ pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], 
         .iter()
         .cloned()
         .partition(|s| sidebar.contains_rect(s.clip_rect));
-    twenty2nd_ui::audit::assert_portfolio_shapes(&rest);
+    // Outside the sidebar: square, except the tab capsules inside tab bars.
+    crate::tabs::assert_tab_bar_shapes(&rest);
     // Rects rounded by the sidebar radius are fine: square them for the audit.
     fn square_ours(shape: &mut egui::Shape) {
         match shape {
@@ -1603,7 +1686,7 @@ mod tests {
         use egui::epaint::{ClippedShape, RectShape};
         let platform = crate::shortcuts::Platform::Mac;
         let screen = r(0.0, 0.0, 1440.0, 900.0);
-        let frame = crate::chrome::frame_layout(screen, platform);
+        let frame = crate::chrome::frame_layout(screen, platform, false);
         let rect = |at: Rect, radius: u8| ClippedShape {
             clip_rect: screen,
             shape: egui::Shape::Rect(RectShape::filled(
@@ -1617,7 +1700,7 @@ mod tests {
         let popover = Rect::from_min_size(frame.main.min + vec2(10.0, 10.0), vec2(330.0, 200.0));
         let passes = |shapes: Vec<ClippedShape>| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_frame_shapes(&shapes, platform, Some(popover))
+                assert_frame_shapes(&shapes, platform, false, Some(popover))
             }))
             .is_ok()
         };
@@ -1639,11 +1722,98 @@ mod tests {
     }
 
     #[test]
+    fn frame_audit_follows_the_sidebar_state() {
+        use egui::epaint::{ClippedShape, RectShape};
+        let platform = crate::shortcuts::Platform::Mac;
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let shown = crate::chrome::frame_layout(screen, platform, false);
+        // A sidebar-radius row where the sidebar would be.
+        let row = ClippedShape {
+            clip_rect: shown.sidebar,
+            shape: egui::Shape::Rect(RectShape::filled(
+                Rect::from_min_size(shown.sidebar.min + vec2(8.0, 40.0), vec2(200.0, 24.0)),
+                radius(),
+                t().surface,
+            )),
+            transform_after_tessellation: Default::default(),
+        };
+        let root = ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Noop,
+            transform_after_tessellation: Default::default(),
+        };
+        let passes = |hidden: bool| {
+            let shapes = vec![root.clone(), row.clone()];
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_frame_shapes(&shapes, platform, hidden, None)
+            }))
+            .is_ok()
+        };
+        assert!(
+            passes(false),
+            "the sidebar's own radius in the shown sidebar"
+        );
+        // Hidden, that area is the main column: the sidebar rules no longer apply there.
+        assert!(
+            !passes(true),
+            "sidebar rules applied to a hidden-sidebar frame"
+        );
+    }
+
+    #[test]
+    fn frame_audit_allows_pane_radius_and_outline_in_the_main_area_only() {
+        use egui::epaint::{ClippedShape, RectShape};
+        use egui::{Stroke, StrokeKind};
+        use twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS;
+        let platform = crate::shortcuts::Platform::Mac;
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let frame = crate::chrome::frame_layout(screen, platform, false);
+        let radius = CornerRadius::same(LAYOUT_PANE_RADIUS as u8);
+        let clipped = |shape: RectShape| ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Rect(shape),
+            transform_after_tessellation: Default::default(),
+        };
+        let fill = |at: Rect, color| clipped(RectShape::filled(at, radius, color));
+        let outline = |at: Rect, width: f32, color| {
+            clipped(RectShape::stroke(
+                at,
+                radius,
+                Stroke::new(width, color),
+                StrokeKind::Inside,
+            ))
+        };
+        let pane = frame.main.shrink(8.0);
+        let passes = |shapes: Vec<ClippedShape>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_frame_shapes(&shapes, platform, false, None)
+            }))
+            .is_ok()
+        };
+        assert!(passes(vec![
+            fill(pane, t().pane),
+            fill(pane, t().pane_inactive),
+            outline(pane, 1.5, t().accent),
+        ]));
+        // The pane radius outside the main area (the status line), another radius in the
+        // main area, an outline of another width or colour.
+        let status = Rect::from_min_size(frame.status.min + vec2(200.0, 2.0), vec2(46.0, 12.0));
+        assert!(!passes(vec![fill(status, t().pane)]));
+        assert!(!passes(vec![clipped(RectShape::filled(
+            pane,
+            CornerRadius::same(6),
+            t().pane
+        ))]));
+        assert!(!passes(vec![outline(pane, 3.0, t().accent)]));
+        assert!(!passes(vec![outline(pane, 1.5, t().fg)]));
+    }
+
+    #[test]
     fn sidebar_audit_allows_only_its_radius_inside_the_sidebar() {
         use egui::epaint::{ClippedShape, RectShape};
         let screen = r(0.0, 0.0, 1440.0, 900.0);
         let platform = crate::shortcuts::Platform::Mac;
-        let side = crate::chrome::frame_layout(screen, platform).sidebar;
+        let side = crate::chrome::frame_layout(screen, platform, false).sidebar;
         let shape = |clip: Rect, radius: u8| ClippedShape {
             clip_rect: clip,
             shape: egui::Shape::Rect(RectShape::filled(

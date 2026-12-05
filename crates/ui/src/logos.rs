@@ -60,3 +60,29 @@ pub fn texture(ctx: &egui::Context, logo: Logo, px: u32, dark: bool) -> egui::Te
     ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
     handle
 }
+
+/// `logo` as a white mark with its own alpha, square at `snap(px)`: painted with a tint it
+/// becomes a one-colour mark (on a solid program plate). Derived from the build-time raster.
+pub fn mask(logo: Logo, px: u32) -> Vec<u8> {
+    raster(logo, px, true)
+        .chunks(4)
+        .flat_map(|p| [255, 255, 255, p[3]])
+        .collect()
+}
+
+/// [`mask`] as an egui texture, uploaded once per (logo, size) and cached in `ctx`.
+pub fn mask_texture(ctx: &egui::Context, logo: Logo, px: u32) -> egui::TextureHandle {
+    let px = snap(px);
+    let key = egui::Id::unique(("twenty2nd-ui-logo-mask", logo, px));
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return handle;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([px as usize; 2], &mask(logo, px));
+    let name = match logo {
+        Logo::Claude => format!("logo-claude-mask-{px}"),
+        Logo::OpenAi => format!("logo-openai-mask-{px}"),
+    };
+    let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+    handle
+}
