@@ -205,8 +205,8 @@ pub(crate) mod tests {
         pub platform: Platform,
         rows: Rows,
         accounts: AccountsPanel,
-        notify: NotifyGlue,
-        root: tempfile::TempDir,
+        pub(crate) notify: NotifyGlue,
+        pub(crate) root: tempfile::TempDir,
         draw: fn(&mut egui::Ui, &mut PageCx),
     }
 
@@ -223,6 +223,33 @@ pub(crate) mod tests {
                 notify: NotifyGlue::inert(),
                 root: crate::test_env::tempdir(),
                 draw,
+            }
+        }
+
+        /// A glue that saves `notify.json` under this fixture's root.
+        pub(crate) fn notify_saves_to_root(&mut self) {
+            use twenty2nd_notify::{NotifyConfig, NullNotifier, NullPower};
+            self.notify = NotifyGlue::new(
+                NotifyConfig::default(),
+                Some(self.root.path().to_owned()),
+                Box::new(NullNotifier),
+                Box::new(NullPower),
+            );
+        }
+
+        /// `notify.json` as saved: drops the glue (that flushes the write) and waits for it.
+        pub(crate) fn saved_notify(
+            &mut self,
+            until: impl Fn(&twenty2nd_notify::NotifyConfig) -> bool,
+        ) -> twenty2nd_notify::NotifyConfig {
+            self.notify = NotifyGlue::inert();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let c = twenty2nd_notify::NotifyConfig::load(self.root.path());
+                if until(&c) || std::time::Instant::now() > end {
+                    return c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
 

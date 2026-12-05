@@ -103,7 +103,12 @@ fn start_view(
     } = wiring;
     let repaint = ctx.clone();
     backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
-    let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
+    // Read once: the toggle takes effect next launch.
+    let reopen = settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reopen_on_launch;
+    let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout(), reopen);
     view.set_settings(settings, paths.root.clone());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);

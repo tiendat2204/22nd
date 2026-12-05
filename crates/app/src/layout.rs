@@ -129,6 +129,17 @@ pub fn load(path: &Path) -> LayoutFile {
     }
 }
 
+/// The layout to start with. With `reopen` off the saved tabs are not read (`worktrees`
+/// cleared; `selected`, `collapsed`, `sidebar_hidden` stay), but `reconcile` still adopts every
+/// terminal alive in the daemon as a tab: the setting never kills or hides running terminals.
+pub fn load_for_launch(path: &Path, reopen: bool) -> LayoutFile {
+    let mut layout = load(path);
+    if !reopen {
+        layout.worktrees.clear();
+    }
+    layout
+}
+
 /// Write atomically (temp file + rename).
 pub fn save(path: &Path, layout: &LayoutFile) -> io::Result<()> {
     if layout.keep_newer_file {
@@ -311,6 +322,41 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("\"groups\""));
+    }
+
+    #[test]
+    fn reopen_off_starts_without_saved_tabs() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        let mut l = sample();
+        l.sidebar_hidden = true;
+        save(&path, &l).unwrap();
+        let on = load_for_launch(&path, true);
+        assert_eq!(on.worktrees.len(), 2);
+        let off = load_for_launch(&path, false);
+        assert!(off.worktrees.is_empty());
+        assert!(off.sidebar_hidden);
+        assert_eq!(off.selected, Some("/a".into()));
+        assert_eq!(off.collapsed, vec![PathBuf::from("/r")]);
+    }
+
+    #[test]
+    fn reopen_off_still_adopts_live_sessions() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        save(&path, &sample()).unwrap();
+        let mut off = load_for_launch(&path, false);
+        reconcile(&mut off, &[info(2, "/a"), info(7, "/c")]);
+        assert_eq!(off.worktrees.len(), 2);
+        let sessions: Vec<u64> = off
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs().flat_map(|t| t.leaves()))
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains(&2) && sessions.contains(&7));
+        assert!(off.next_pane > 4, "pane ids never collide with saved ones");
     }
 
     #[test]
