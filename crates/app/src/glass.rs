@@ -107,11 +107,24 @@ fn appearance_name(dark: bool) -> &'static str {
     }
 }
 
+/// Why the effect could not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyError {
+    /// Glass cannot be shown on this machine.
+    Unavailable,
+    /// The effect is there but the window's new surface is not yet (macOS: no Metal layer to
+    /// raise right after a surface was recreated): try again next frame.
+    NotYet,
+}
+
+/// How many frames a re-apply waits for a recreated surface before Glass gives up.
+const RETRY_FRAMES: u8 = 30;
+
 /// The platform's blur under the window.
 pub trait Vibrancy {
     /// Put the effect under the window in the `dark` or light look, or update the look when it
-    /// is already there. `Err`: Glass cannot be shown on this machine.
-    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ()>;
+    /// is already there.
+    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ApplyError>;
     /// Take the effect off.
     fn clear(&mut self, frame: &eframe::Frame);
     /// The window's drawing surface was replaced since the last check (a new window, a
@@ -129,6 +142,8 @@ pub struct GlassSync {
     applied: Option<(bool, bool)>,
     /// Whether frames clear to transparent. Changes one frame apart from the effect.
     see_through: bool,
+    /// Frames a re-apply has waited for a recreated surface (review C2); 0 when none waits.
+    retries: u8,
 }
 
 impl GlassSync {
@@ -145,11 +160,20 @@ impl GlassSync {
         let want = want && !failed();
         let on = self.applied.is_some_and(|(on, _)| on);
         if want {
-            let stale = on && v.surface_changed(frame);
+            let stale = on && (self.retries > 0 || v.surface_changed(frame));
             if self.applied != Some((true, dark)) || stale {
                 match v.apply(frame, dark) {
-                    Ok(()) => self.applied = Some((true, dark)),
-                    Err(()) => {
+                    Ok(()) => {
+                        self.applied = Some((true, dark));
+                        self.retries = 0;
+                    }
+                    // A re-apply while the recreated surface is not there yet: Glass stays
+                    // on and tries again next frame, for a bounded number of frames.
+                    Err(ApplyError::NotYet) if on && self.retries < RETRY_FRAMES => {
+                        self.retries += 1;
+                    }
+                    Err(_) => {
+                        self.retries = 0;
                         // Fail closed: opaque at once, the effect (if any) taken off, the
                         // Settings row hidden from now on.
                         mark_failed();
@@ -167,6 +191,7 @@ impl GlassSync {
             false
         } else if self.see_through {
             self.see_through = false;
+            self.retries = 0;
             true
         } else if on {
             v.clear(frame);
@@ -314,9 +339,9 @@ mod mac {
 
 #[cfg(target_os = "macos")]
 impl Vibrancy for PlatformVibrancy {
-    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ()> {
+    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ApplyError> {
         use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-        let view = mac::content_view(frame).ok_or(())?;
+        let view = mac::content_view(frame).ok_or(ApplyError::Unavailable)?;
         // This apply covers the current window and surfaces: no re-apply for them later
         // (`again`, the follow-up for a surface being recreated, is left to run).
         self.view = view as usize;
@@ -325,23 +350,30 @@ impl Vibrancy for PlatformVibrancy {
         // `App::ui`); every message is an AppKit / Core Animation getter or setter.
         unsafe {
             let mut effect = mac::effect_view(view);
-            if effect.is_null() {
+            let existed = !effect.is_null();
+            if !existed {
                 apply_vibrancy(
                     frame,
                     NSVisualEffectMaterial::Sidebar,
                     Some(NSVisualEffectState::FollowsWindowActiveState),
                     None,
                 )
-                .map_err(drop)?;
+                .map_err(|_| ApplyError::Unavailable)?;
                 effect = mac::effect_view(view);
             }
-            let ready = !effect.is_null()
-                && mac::set_appearance(effect, dark)
-                && mac::raise_metal_layers(view) > 0;
-            if !ready {
+            if effect.is_null() || !mac::set_appearance(effect, dark) {
+                let _ = window_vibrancy::clear_vibrancy(frame);
+                return Err(ApplyError::Unavailable);
+            }
+            if mac::raise_metal_layers(view) == 0 {
+                if existed {
+                    // A recreated surface whose Metal layer is not attached yet: keep the
+                    // effect and raise it on a later frame (review C2).
+                    return Err(ApplyError::NotYet);
+                }
                 // Without the raise the blur hides everything: take it off again.
                 let _ = window_vibrancy::clear_vibrancy(frame);
-                return Err(());
+                return Err(ApplyError::Unavailable);
             }
         }
         Ok(())
@@ -372,8 +404,8 @@ impl Vibrancy for PlatformVibrancy {
 /// when the spike passes there, the DX12 swapchain also needs an alpha mode (README "Windows").
 #[cfg(windows)]
 impl Vibrancy for PlatformVibrancy {
-    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ()> {
-        window_vibrancy::apply_mica(frame, Some(dark)).map_err(drop)
+    fn apply(&mut self, frame: &eframe::Frame, dark: bool) -> Result<(), ApplyError> {
+        window_vibrancy::apply_mica(frame, Some(dark)).map_err(|_| ApplyError::Unavailable)
     }
 
     fn clear(&mut self, frame: &eframe::Frame) {
@@ -383,8 +415,8 @@ impl Vibrancy for PlatformVibrancy {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Vibrancy for PlatformVibrancy {
-    fn apply(&mut self, _frame: &eframe::Frame, _dark: bool) -> Result<(), ()> {
-        Err(())
+    fn apply(&mut self, _frame: &eframe::Frame, _dark: bool) -> Result<(), ApplyError> {
+        Err(ApplyError::Unavailable)
     }
 
     fn clear(&mut self, _frame: &eframe::Frame) {}
@@ -403,14 +435,19 @@ mod tests {
         applies: Vec<bool>,
         clears: usize,
         fail: bool,
+        /// The next this many applies find nothing to raise yet.
+        not_yet: usize,
         surface_changes: usize,
     }
 
     impl Vibrancy for Fake {
-        fn apply(&mut self, _frame: &eframe::Frame, dark: bool) -> Result<(), ()> {
+        fn apply(&mut self, _frame: &eframe::Frame, dark: bool) -> Result<(), ApplyError> {
             self.applies.push(dark);
             if self.fail {
-                Err(())
+                Err(ApplyError::Unavailable)
+            } else if self.not_yet > 0 {
+                self.not_yet -= 1;
+                Err(ApplyError::NotYet)
             } else {
                 Ok(())
             }
@@ -495,6 +532,56 @@ mod tests {
         assert_eq!((v.applies.len(), v.clears), (0, 0));
         assert!(sync.settled(false, true));
         assert!(!sync.settled(true, true));
+    }
+
+    /// Review C2: a re-apply after a surface was recreated that finds no Metal layer yet is
+    /// retried on the next frames; Glass stays on. Only a first apply that fails turns it off.
+    #[test]
+    fn reapply_not_ready_retries_and_keeps_glass() {
+        reset_failed();
+        let frame = eframe::Frame::_new_kittest();
+        let mut v = Fake::default();
+        let mut sync = GlassSync::default();
+        for _ in 0..3 {
+            sync.sync(&frame, true, true, &mut v);
+        }
+        v.surface_changes = 1;
+        v.not_yet = 2;
+        assert!(
+            sync.sync(&frame, true, true, &mut v),
+            "not yet: another frame"
+        );
+        assert!(
+            sync.sync(&frame, true, true, &mut v),
+            "still not: another frame"
+        );
+        assert!(sync.sync(&frame, true, true, &mut v), "applied");
+        assert!(!sync.sync(&frame, true, true, &mut v), "settled");
+        assert_eq!(v.applies.len(), 4);
+        assert!(!failed(), "Glass stays available");
+        assert!(sync.see_through());
+        assert_eq!(v.clears, 0);
+        // A layer that never comes back gives up after a bounded number of frames (no
+        // endless repaint) and fails closed.
+        v.surface_changes = 1;
+        v.not_yet = usize::MAX;
+        let mut frames = 0;
+        while sync.sync(&frame, true, true, &mut v) {
+            frames += 1;
+            assert!(frames < 1000, "retries forever");
+        }
+        assert!(failed());
+        assert!(!sync.see_through());
+        // A first apply that is not ready fails as before.
+        reset_failed();
+        let mut v = Fake {
+            not_yet: 1,
+            ..Default::default()
+        };
+        let mut sync = GlassSync::default();
+        sync.sync(&frame, true, true, &mut v);
+        assert!(failed());
+        reset_failed();
     }
 
     /// A recreated surface (a new Metal layer under the blur) gets the effect again, and
