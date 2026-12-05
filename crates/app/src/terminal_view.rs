@@ -16,12 +16,12 @@ use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
 use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
 use crate::theme::MONO_BOLD;
-use twenty2nd_ui::theme::{contrast, dark, t, Rgb8, Theme};
+use twenty2nd_ui::theme::{contrast, dark, dim_toward, t, Rgb8, Theme};
 
 const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
 /// Inset between the pane edge and the grid, in points.
-const PADDING_X: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD_X;
-const PADDING_Y: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD_Y;
+const PADDING_X: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
+const PADDING_Y: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
 
 /// Grid that fits in `available` points with cells of `cell` points (floored, at least 2x1).
 pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
@@ -69,6 +69,10 @@ pub struct TerminalView {
     platform: Platform,
     /// The modifiers held when the last frame ended: this frame starts from them.
     held: Modifiers,
+    /// The pane fill the caller painted under the grid (`None`: the view paints `term_bg`).
+    surface: Option<Color32>,
+    /// How strongly the text shows (1.0: as is); an inactive pane's body is dimmed.
+    text_level: f32,
 }
 
 /// Text shown once the session's process has ended.
@@ -93,7 +97,16 @@ impl TerminalView {
             bar_pressed: false,
             platform: Platform::CURRENT,
             held: Modifiers::NONE,
+            surface: None,
+            text_level: 1.0,
         }
+    }
+
+    /// Draw on a pane `surface` the caller has already painted (rounded), with the cells'
+    /// text at `level` (1.0: as is; less dims it toward the background it sits on).
+    pub fn set_pane(&mut self, surface: Color32, level: f32) {
+        self.surface = Some(surface);
+        self.text_level = level;
     }
 
     /// Use `p`'s key conventions (tests pin one so they run the same on any host).
@@ -174,8 +187,12 @@ impl TerminalView {
         }
 
         let painter = ui.painter_at(rect);
-        // The terminal surface: the terminal background, which default cells match.
-        painter.rect_filled(rect, 0.0, t().term_bg);
+        // The terminal surface: the caller's pane fill, or else the terminal background.
+        // Default-background cells paint nothing, so they show it.
+        let surface = self.surface.unwrap_or_else(|| {
+            painter.rect_filled(rect, 0.0, t().term_bg);
+            t().term_bg
+        });
         let Some(mut screen) = self.backend.screen(self.id) else {
             painter.text(
                 rect.center(),
@@ -253,7 +270,11 @@ impl TerminalView {
             bold,
         };
         // Each cell's colours once per frame, shared by the backgrounds and the glyphs.
-        let colors = screen_colors(t(), &screen.cells);
+        let dim = (self.text_level < 1.0).then_some(Dim {
+            level: self.text_level,
+            surface,
+        });
+        let colors = screen_colors(t(), &screen.cells, dim);
         renderer.backgrounds(&screen, &colors);
         let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
             find_bar::spans(
@@ -676,9 +697,18 @@ fn color(theme: &Theme, c: Rgb) -> Color32 {
     theme.term_color(Rgb8(c.0, c.1, c.2))
 }
 
-/// [`cell_colors_in`] for every cell, in order. Neighbouring cells usually share a style, so a
-/// cell with the previous cell's colours and flags reuses its result.
-fn screen_colors(theme: &Theme, cells: &[Cell]) -> Vec<(Color32, Color32)> {
+/// An inactive pane's text dimming: foregrounds move toward the background they sit on
+/// (`surface` for default-background cells, which paint nothing over the pane).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dim {
+    level: f32,
+    surface: Color32,
+}
+
+/// [`cell_colors_in`] for every cell, in order, with foregrounds dimmed by `dim`. Neighbouring
+/// cells usually share a style, so a cell with the previous cell's colours and flags reuses
+/// its result (dimming included: it runs once per style run, not per cell).
+fn screen_colors(theme: &Theme, cells: &[Cell], dim: Option<Dim>) -> Vec<(Color32, Color32)> {
     let mut out = Vec::with_capacity(cells.len());
     let mut prev = None;
     for cell in cells {
@@ -686,9 +716,13 @@ fn screen_colors(theme: &Theme, cells: &[Cell]) -> Vec<(Color32, Color32)> {
         let colors = match prev {
             Some((k, c)) if k == key => c,
             _ => {
-                let c = cell_colors_in(theme, cell);
-                prev = Some((key, c));
-                c
+                let (mut fg, bg) = cell_colors_in(theme, cell);
+                if let Some(d) = dim.filter(|_| !cell.hidden) {
+                    let under = if bg == theme.term_bg { d.surface } else { bg };
+                    fg = dim_toward(fg, under, d.level);
+                }
+                prev = Some((key, (fg, bg)));
+                (fg, bg)
             }
         };
         out.push(colors);
@@ -833,7 +867,7 @@ fn row_glyphs(
     row_glyphs_with(
         theme,
         cells,
-        &screen_colors(theme, cells),
+        &screen_colors(theme, cells, None),
         cursor_col,
         marks,
     )
@@ -1822,6 +1856,86 @@ mod tests {
                 view.selection = Some(sel);
             }
             (backend, view, ctx)
+        }
+
+        /// Every text shape's (text, colour) and every filled rect's colour in `out`.
+        fn texts_and_fills(
+            out: &egui::FullOutput,
+        ) -> (Vec<(String, egui::Color32)>, Vec<egui::Color32>) {
+            fn walk(
+                s: &egui::Shape,
+                texts: &mut Vec<(String, egui::Color32)>,
+                fills: &mut Vec<egui::Color32>,
+            ) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, fills)),
+                    egui::Shape::Text(t) => {
+                        let color = t
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map_or(t.fallback_color, |s| s.format.color);
+                        texts.push((t.galley.text().to_owned(), color));
+                    }
+                    egui::Shape::Rect(r) => fills.push(r.fill),
+                    _ => {}
+                }
+            }
+            let (mut texts, mut fills) = (Vec::new(), Vec::new());
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts, &mut fills);
+            }
+            (texts, fills)
+        }
+
+        #[test]
+        fn inactive_body_is_dimmed_not_cursor_or_selection() {
+            use twenty2nd_ui::theme::{dim_toward, t};
+            let (backend, mut view) = setup();
+            let mut screen = text_screen(&["hello", "world"], 0);
+            screen.cursor = (2, 2);
+            backend.screens.lock().unwrap().insert(7, screen.clone());
+            let ctx = egui::Context::default();
+            let surface = t().pane_inactive;
+            view.set_pane(surface, 0.55);
+            // The first frame sizes the grid, which drops any selection.
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            let mut sel = crate::selection::Anchored::start(&screen, (0, 1));
+            sel.drag_to(&screen, (4, 1));
+            view.selection = Some(sel);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            let (texts, fills) = texts_and_fills(&out);
+            let hello = texts
+                .iter()
+                .find(|(s, _)| s == "hello")
+                .expect("hello drawn");
+            assert_eq!(
+                hello.1,
+                dim_toward(t().term_fg, surface, 0.55),
+                "body text dimmed"
+            );
+            // The selection fill and the unfocused cursor plate keep their colours.
+            assert!(fills.contains(&t().selection), "selection fill");
+            assert!(fills.contains(&t().surface), "cursor plate");
+            // The view leaves the caller's pane fill alone: no square term_bg surface over it.
+            assert!(!fills.contains(&t().term_bg), "no surface painted");
+            // Selected text stays readable on the selection fill.
+            let world = texts
+                .iter()
+                .find(|(s, _)| s == "world")
+                .expect("world drawn");
+            assert!(twenty2nd_ui::theme::contrast(world.1, t().selection) >= 4.5);
+
+            // At full level (the active pane) the text is untouched.
+            view.set_pane(t().pane, 1.0);
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            let (texts, _) = texts_and_fills(&out);
+            let hello = texts
+                .iter()
+                .find(|(s, _)| s == "hello")
+                .expect("hello drawn");
+            assert_eq!(hello.1, t().term_fg);
         }
 
         #[test]

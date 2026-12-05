@@ -4,10 +4,12 @@ use eframe::egui::{self, Rect};
 use serde::{Deserialize, Serialize};
 use twenty2nd_proto::SessionId;
 
-/// Hairline between two panes, in points.
-pub const DIVIDER: f32 = 1.0;
-/// Width of the invisible strip that can be dragged to move a divider.
-pub const DIVIDER_HIT: f32 = 5.0;
+/// Gap between two panes (and between two tab groups), in points: the window background
+/// shows through it.
+pub const DIVIDER: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
+/// Width of the invisible strip that can be dragged to move a divider: the gap and a point
+/// into the pane on either side.
+pub const DIVIDER_HIT: f32 = DIVIDER + 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
@@ -444,14 +446,31 @@ mod tests {
         assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
         let rects = t.rects(area());
         assert_eq!(rects.len(), 2);
-        assert_eq!(rects[0].1.width(), 399.5);
-        assert_eq!(rects[1].1.width(), 399.5);
-        assert_eq!(rects[1].1.min.x - rects[0].1.max.x, 1.0);
+        assert_eq!(rects[0].1.width(), 396.0);
+        assert_eq!(rects[1].1.width(), 396.0);
         assert_eq!(rects[0].1.union(rects[1].1), area());
         let divs = t.dividers(area());
         assert_eq!(divs.len(), 1);
         assert_eq!(divs[0].0, Vec::<bool>::new());
-        assert_eq!(divs[0].1.width(), 1.0);
+        assert_eq!(divs[0].1.width(), 8.0);
+    }
+
+    #[test]
+    fn panes_are_separated_by_the_gap() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
+        assert_eq!(DIVIDER, LAYOUT_PANE_GAP);
+        const { assert!(DIVIDER_HIT >= DIVIDER) };
+        let t = three();
+        let r = t.rects(area());
+        // A | B side by side, B over C: the gap between each neighbour pair, and the divider
+        // fills exactly that gap.
+        assert_eq!(r[1].1.min.x - r[0].1.max.x, LAYOUT_PANE_GAP);
+        assert_eq!(r[2].1.min.y - r[1].1.max.y, LAYOUT_PANE_GAP);
+        let divs = t.dividers(area());
+        assert_eq!(divs[0].1.min.x, r[0].1.max.x);
+        assert_eq!(divs[0].1.max.x, r[1].1.min.x);
+        assert_eq!(divs[1].1.min.y, r[1].1.max.y);
+        assert_eq!(divs[1].1.max.y, r[2].1.min.y);
     }
 
     #[test]

@@ -1000,9 +1000,18 @@ pub(crate) fn assert_frame_shapes(
         .reduce(|a, b| a.union(b))
         .unwrap_or(Rect::NOTHING);
     let status = crate::chrome::frame_layout(screen, platform).status;
-    fn square(shape: &mut egui::Shape, ok: &dyn Fn(&egui::epaint::RectShape) -> bool) {
+    let main = crate::chrome::frame_layout(screen, platform)
+        .main
+        .expand(0.5);
+    fn square(
+        shape: &mut egui::Shape,
+        ok: &dyn Fn(&egui::epaint::RectShape) -> bool,
+        outline: &dyn Fn(&egui::epaint::RectShape) -> bool,
+    ) {
         match shape {
-            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok)),
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| square(s, ok, outline)),
+            // The focused pane's accent outline: approved, so out of the audit.
+            egui::Shape::Rect(r) if outline(r) => *shape = egui::Shape::Noop,
             egui::Shape::Rect(r) if ok(r) => {
                 r.corner_radius = CornerRadius::ZERO;
                 r.blur_width = 0.0;
@@ -1010,6 +1019,16 @@ pub(crate) fn assert_frame_shapes(
             _ => {}
         }
     }
+    let pane_radius = CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8);
+    // Panes in the main area: rounded fills, and the focus outline (1.5 pt accent, inside).
+    let pane_outline = |r: &egui::epaint::RectShape| {
+        r.corner_radius == pane_radius
+            && r.blur_width == 0.0
+            && r.fill.a() == 0
+            && r.stroke == egui::Stroke::new(1.5, t().accent)
+            && r.stroke_kind == egui::StrokeKind::Inside
+            && main.contains_rect(r.rect)
+    };
     let ok = |r: &egui::epaint::RectShape| {
         let radius = |n: u8| r.corner_radius == CornerRadius::same(n);
         let in_popover = |pad: f32| popover.is_some_and(|p| p.expand(pad).contains_rect(r.rect));
@@ -1021,7 +1040,11 @@ pub(crate) fn assert_frame_shapes(
         let card = radius(CARD_RADIUS) && in_popover(16.0);
         let inner =
             r.blur_width == 0.0 && INNER_RADII.iter().any(|&n| radius(n)) && in_popover(0.0);
-        bar || card || inner
+        let pane = r.corner_radius == pane_radius
+            && r.blur_width == 0.0
+            && r.stroke.width == 0.0
+            && main.contains_rect(r.rect);
+        bar || card || inner || pane
     };
     let shapes: Vec<_> = shapes
         .iter()
@@ -1032,7 +1055,7 @@ pub(crate) fn assert_frame_shapes(
                 .expand(0.5)
                 .contains_rect(s.clip_rect)
             {
-                square(&mut s.shape, &ok);
+                square(&mut s.shape, &ok, &pane_outline);
             }
             s
         })
@@ -1636,6 +1659,54 @@ mod tests {
             Rect::from_min_size(frame.main.max - vec2(400.0, 300.0), vec2(330.0, 200.0)),
             10
         )]));
+    }
+
+    #[test]
+    fn frame_audit_allows_pane_radius_and_outline_in_the_main_area_only() {
+        use egui::epaint::{ClippedShape, RectShape};
+        use egui::{Stroke, StrokeKind};
+        use twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS;
+        let platform = crate::shortcuts::Platform::Mac;
+        let screen = r(0.0, 0.0, 1440.0, 900.0);
+        let frame = crate::chrome::frame_layout(screen, platform);
+        let radius = CornerRadius::same(LAYOUT_PANE_RADIUS as u8);
+        let clipped = |shape: RectShape| ClippedShape {
+            clip_rect: screen,
+            shape: egui::Shape::Rect(shape),
+            transform_after_tessellation: Default::default(),
+        };
+        let fill = |at: Rect, color| clipped(RectShape::filled(at, radius, color));
+        let outline = |at: Rect, width: f32, color| {
+            clipped(RectShape::stroke(
+                at,
+                radius,
+                Stroke::new(width, color),
+                StrokeKind::Inside,
+            ))
+        };
+        let pane = frame.main.shrink(8.0);
+        let passes = |shapes: Vec<ClippedShape>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_frame_shapes(&shapes, platform, None)
+            }))
+            .is_ok()
+        };
+        assert!(passes(vec![
+            fill(pane, t().pane),
+            fill(pane, t().pane_inactive),
+            outline(pane, 1.5, t().accent),
+        ]));
+        // The pane radius outside the main area (the status line), another radius in the
+        // main area, an outline of another width or colour.
+        let status = Rect::from_min_size(frame.status.min + vec2(200.0, 2.0), vec2(46.0, 12.0));
+        assert!(!passes(vec![fill(status, t().pane)]));
+        assert!(!passes(vec![clipped(RectShape::filled(
+            pane,
+            CornerRadius::same(6),
+            t().pane
+        ))]));
+        assert!(!passes(vec![outline(pane, 3.0, t().accent)]));
+        assert!(!passes(vec![outline(pane, 1.5, t().fg)]));
     }
 
     #[test]

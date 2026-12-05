@@ -353,9 +353,29 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// `c` moved toward `bg`: `level` 1.0 keeps `c`, 0.0 gives `bg` (an opacity of `level` over
+/// `bg`, for an inactive pane's terminal text). Opaque result.
+pub fn dim_toward(c: Color32, bg: Color32, level: f32) -> Color32 {
+    let level = level.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| (b as f32 + (f as f32 - b as f32) * level).round() as u8;
+    Color32::from_rgb(mix(c.r(), bg.r()), mix(c.g(), bg.g()), mix(c.b(), bg.b()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dim_toward_endpoints() {
+        let (c, bg) = (rgb(0xfafafa), rgb(0x13151a));
+        assert_eq!(dim_toward(c, bg, 1.0), c);
+        assert_eq!(dim_toward(c, bg, 0.0), bg);
+        // 0x13 + (0xfa - 0x13) * 0.55 = 146.05 -> 146; 0x15 -> 147; 0x1a -> 149.
+        assert_eq!(dim_toward(c, bg, 0.55), Color32::from_rgb(146, 147, 149));
+        // Out-of-range levels clamp.
+        assert_eq!(dim_toward(c, bg, 2.0), c);
+        assert_eq!(dim_toward(c, bg, -1.0), bg);
+    }
 
     #[test]
     fn linear_table_matches_the_formula() {

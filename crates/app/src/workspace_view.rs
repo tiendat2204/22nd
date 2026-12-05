@@ -28,7 +28,7 @@ use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
-use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
+use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
@@ -385,8 +385,11 @@ pub struct WorkspaceView {
     panes_area: Rect,
     /// The main column (tab bars and panes) of the last frame, which the groups divide.
     groups_area: Rect,
-    /// Each group's pane area in the last frame, used to check in-tab splits.
+    /// Each group's body (below its bar) in the last frame.
     group_bodies: Vec<(GroupId, Rect)>,
+    /// Each group's pane area (its body inside the gap) in the last frame, used to check
+    /// in-tab splits.
+    pane_areas: Vec<(GroupId, Rect)>,
     /// Last error worth showing, in the status line.
     message: Option<String>,
     shell: String,
@@ -507,6 +510,7 @@ impl WorkspaceView {
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
             group_bodies: Vec::new(),
+            pane_areas: Vec::new(),
             message: None,
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -1325,7 +1329,7 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|s| self.layout.worktrees.get(s))
             .map(|w| w.focused);
-        self.group_bodies
+        self.pane_areas
             .iter()
             .find(|(g, _)| Some(*g) == focused)
             .map_or(self.panes_area, |(_, r)| *r)
@@ -2257,6 +2261,8 @@ impl WorkspaceView {
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
         self.groups_area = column;
+        // The window background shows in the gaps between and around the panes.
+        ui.painter_at(column).rect_filled(column, 0.0, t().window);
         let wt = self
             .layout
             .selected
@@ -2276,7 +2282,7 @@ impl WorkspaceView {
             if let Some(a) = action {
                 actions.push((id, a));
             }
-            self.panes(ui, body, id, id == focused);
+            self.panes(ui, body, pane_area(body, column), id, id == focused);
             geoms.push(GroupGeom {
                 id,
                 bar,
@@ -2286,6 +2292,10 @@ impl WorkspaceView {
             });
         }
         self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        self.pane_areas = geoms
+            .iter()
+            .map(|g| (g.id, pane_area(g.body, column)))
+            .collect();
         self.group_dividers(ui, column);
         // Bar actions run after every group is drawn, so no group changes mid-frame.
         for (id, action) in actions {
@@ -2373,16 +2383,20 @@ impl WorkspaceView {
             return;
         };
         let wt = wt.clone();
-        let painter = ui.painter_at(column);
+        // A gap like the panes': the window background, nothing drawn.
         for (path, div, dir) in wt.dividers(column) {
-            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-group-divider", &path));
             let area = wt.split_area(&path, column);
             if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
                 // A group never shrinks below a usable size: its bar keeps `…` and a tab.
                 let ratio = match (dir, area) {
-                    (Dir::Right, Some(a)) => min_extent_ratio(ratio, a.width(), MIN_GROUP_W),
-                    (Dir::Down, Some(a)) => min_extent_ratio(ratio, a.height(), MIN_GROUP.y),
+                    // The ratio shares out the extent less the gap.
+                    (Dir::Right, Some(a)) => {
+                        min_extent_ratio(ratio, a.width() - DIVIDER, MIN_GROUP_W)
+                    }
+                    (Dir::Down, Some(a)) => {
+                        min_extent_ratio(ratio, a.height() - DIVIDER, MIN_GROUP.y)
+                    }
                     _ => ratio,
                 };
                 if let Some(w) = self.selected_tabs_mut() {
@@ -2451,17 +2465,26 @@ impl WorkspaceView {
         }
     }
 
-    /// Group `group`'s body: its active tab's panes. Only the focused group's focused pane
-    /// takes the keyboard; a click elsewhere focuses that pane (and its group).
-    fn panes(&mut self, ui: &mut egui::Ui, area: Rect, group: GroupId, group_focused: bool) {
-        let painter = ui.painter_at(area);
+    /// Group `group`'s body: its active tab's panes, laid out in `area` (the body inside the
+    /// gap), each a rounded card on the window background; the focused one is outlined in
+    /// the accent and the others are dimmed. Only the focused group's focused pane takes the
+    /// keyboard; a click elsewhere focuses that pane (and its group).
+    fn panes(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: Rect,
+        area: Rect,
+        group: GroupId,
+        group_focused: bool,
+    ) {
+        let painter = ui.painter_at(body);
         if self.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
-            empty_state(&painter, area, "reconnecting…");
+            empty_state(&painter, body, "reconnecting…");
             return;
         }
         let Some(sel) = self.layout.selected.clone() else {
-            empty_state(&painter, area, "⌘O add a repo");
+            empty_state(&painter, body, "⌘O add a repo");
             return;
         };
         let Some(tab) = self
@@ -2472,9 +2495,20 @@ impl WorkspaceView {
             .and_then(|g| g.tabs.get(g.active))
             .cloned()
         else {
-            empty_state(&painter, area, "⌘T new tab");
+            empty_state(&painter, body, "⌘T new tab");
             return;
         };
+        let painter = ui.painter_at(area);
+        // The outer gap swallows clicks: they focus no pane (see `divider_drag`).
+        for (i, strip) in gap_strips(body, area).into_iter().enumerate() {
+            if strip.is_positive() {
+                ui.interact(
+                    strip,
+                    egui::Id::unique(("22nd-pane-gap", group.0, i)),
+                    Sense::click(),
+                );
+            }
+        }
         let header = self.header_parts(&sel);
         let mut focus_to = None;
         let mut close_pane = None;
@@ -2488,6 +2522,8 @@ impl WorkspaceView {
                 continue;
             };
             let focused = pane == tab.focused && group_focused;
+            let fill = if focused { t().pane } else { t().pane_inactive };
+            painter.rect_filled(rect, pane_radius(), fill);
             let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let info = self.infos.get(&session).cloned();
@@ -2495,7 +2531,9 @@ impl WorkspaceView {
                 close_pane = Some(pane);
             }
             if is_provisional(session) {
-                painter.rect_filled(body, 0.0, t().bg);
+                if focused {
+                    outline_pane(&painter, rect);
+                }
                 painter.text(
                     body.center(),
                     Align2::CENTER_CENTER,
@@ -2519,9 +2557,14 @@ impl WorkspaceView {
                 && !self.accounts.has_dialog()
                 && self.launcher.is_none()
                 && !self.popover.is_open();
+            view.set_pane(fill, if focused { 1.0 } else { INACTIVE_TEXT });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
+            }
+            if focused {
+                // Over the terminal, which draws to the same layer.
+                outline_pane(&painter, rect);
             }
         }
         if let Some(pane) = close_pane {
@@ -2532,9 +2575,9 @@ impl WorkspaceView {
             self.focus_pane(group, pane);
             self.mark_changed();
         }
-        // Dividers last so their drag strips sit above the terminals.
+        // Dividers last so their drag strips sit above the terminals. Nothing is drawn: the
+        // gap shows the window background.
         for (path, div, dir) in tab.dividers(area) {
-            painter.rect_filled(div, 0.0, t().rule);
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
             if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
                 if let Some(t) = self.group_tab_mut(group) {
@@ -2579,7 +2622,7 @@ impl WorkspaceView {
         focused: bool,
     ) -> bool {
         let painter = ui.painter_at(head);
-        painter.rect_filled(head, 0.0, t().bg);
+        // No fill of its own: the header sits on the pane's rounded card.
         twenty2nd_ui::paint::hline(&painter, head.max.y - 0.5, head.x_range(), t().rule);
         let name = self.name_of(session);
         let shell = self.shell_cwd(session);
@@ -3645,11 +3688,14 @@ fn divider_drag(
     id: egui::Id,
     split: Option<Rect>,
 ) -> Option<f32> {
+    // The strip covers the whole gap and a little of the panes either side.
     let hit = match dir {
-        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - 1.0) / 2.0, 0.0)),
-        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - 1.0) / 2.0)),
+        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - DIVIDER) / 2.0, 0.0)),
+        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - DIVIDER) / 2.0)),
     };
-    let resp = ui.interact(hit, id, Sense::drag());
+    // It takes clicks too, so a click in the gap focuses no pane (egui would otherwise give
+    // it to the nearest terminal within its interact radius).
+    let resp = ui.interact(hit, id, Sense::click_and_drag());
     let icon = match dir {
         Dir::Right => CursorIcon::ResizeHorizontal,
         Dir::Down => CursorIcon::ResizeVertical,
@@ -3660,11 +3706,66 @@ fn divider_drag(
     if !resp.dragged() {
         return None;
     }
+    // The pointer holds the middle of the gap: `split_rect` puts the gap's start at
+    // `min + (extent - DIVIDER) * ratio`.
     let (pos, split) = (resp.interact_pointer_pos()?, split?);
+    let half = DIVIDER / 2.0;
     Some(match dir {
-        Dir::Right => (pos.x - split.min.x) / (split.width() - 1.0).max(1.0),
-        Dir::Down => (pos.y - split.min.y) / (split.height() - 1.0).max(1.0),
+        Dir::Right => (pos.x - split.min.x - half) / (split.width() - DIVIDER).max(1.0),
+        Dir::Down => (pos.y - split.min.y - half) / (split.height() - DIVIDER).max(1.0),
     })
+}
+
+/// A pane's corner radius.
+fn pane_radius() -> egui::CornerRadius {
+    egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
+}
+
+/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity).
+const INACTIVE_TEXT: f32 = 0.55;
+
+/// The keyboard focus: a 1.5 pt accent line just inside the pane's rounded edge.
+fn outline_pane(painter: &egui::Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect,
+        pane_radius(),
+        egui::Stroke::new(1.5, t().accent),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The parts of `body` around `area` (inside it): top, bottom, left, right.
+fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
+    let pos2 = egui::pos2;
+    [
+        Rect::from_min_max(body.min, pos2(body.max.x, area.min.y)),
+        Rect::from_min_max(pos2(body.min.x, area.max.y), body.max),
+        Rect::from_min_max(pos2(body.min.x, area.min.y), pos2(area.min.x, area.max.y)),
+        Rect::from_min_max(pos2(area.max.x, area.min.y), pos2(body.max.x, area.max.y)),
+    ]
+}
+
+/// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
+/// meets another group, where the group divider already is that gap. `column` is the area
+/// the groups share.
+fn pane_area(body: Rect, column: Rect) -> Rect {
+    let gap = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
+    let outer = |edge: f32, of_column: f32| {
+        if (edge - of_column).abs() <= 0.5 {
+            gap
+        } else {
+            0.0
+        }
+    };
+    let min = egui::pos2(
+        body.min.x + outer(body.min.x, column.min.x),
+        body.min.y + gap,
+    );
+    let max = egui::pos2(
+        body.max.x - outer(body.max.x, column.max.x),
+        body.max.y - outer(body.max.y, column.max.y),
+    );
+    Rect::from_min_max(min, max.max(min))
 }
 
 /// Empty main area: hatch, with a prompt line `➜ ~ <hint>` and a block cursor on the background.
@@ -4237,7 +4338,7 @@ mod tests {
         let focused = h.ctx.memory(|m| m.focused());
         assert!(focused.is_some(), "nothing focused");
         let out = h.frame(vec![]);
-        crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
         // Escape still cancels.
         h.frame(vec![Event::Key {
             key: egui::Key::Escape,
@@ -4960,6 +5061,146 @@ mod tests {
             wt.active_tab().unwrap().leaves().len() == 1
         });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
+    }
+
+    /// The rounded pane rects (fills and the focus outline) `out` painted, in paint order.
+    fn pane_shapes(out: &egui::FullOutput) -> Vec<egui::epaint::RectShape> {
+        fn walk(s: &egui::Shape, v: &mut Vec<egui::epaint::RectShape>) {
+            match s {
+                egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, v)),
+                egui::Shape::Rect(r) if r.corner_radius == pane_radius() => v.push(r.clone()),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    /// `/r/app` split once to the right (focus on the new, right pane).
+    fn split_right() -> Harness {
+        let mut h = Harness::new();
+        h.command(Command::SplitRight);
+        h.settle();
+        h.frame(vec![]);
+        h
+    }
+
+    fn pane_area_of(h: &Harness) -> Rect {
+        h.view.pane_areas[0].1
+    }
+
+    #[test]
+    fn rounded_panes_sit_in_the_gap_on_the_window_background() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        let mut h = split_right();
+        let out = h.frame(vec![]);
+        let fills: Vec<_> = pane_shapes(&out)
+            .into_iter()
+            .filter(|r| r.fill.a() > 0)
+            .collect();
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        let (a, b) = (fills[0].rect, fills[1].rect);
+        assert_eq!(b.min.x - a.max.x, GAP, "gap between");
+        let body = h.view.group_bodies[0].1;
+        assert_eq!(a.min.x - body.min.x, GAP, "gap left");
+        assert_eq!(body.max.x - b.max.x, GAP, "gap right");
+        assert_eq!(a.min.y - body.min.y, GAP, "gap top");
+        assert_eq!(body.max.y - a.max.y, GAP, "gap bottom");
+        // The focused pane is the active fill, the other the inactive one.
+        assert_eq!(fills[0].fill, t().pane_inactive);
+        assert_eq!(fills[1].fill, t().pane);
+        // The window background is under the panes (and the gaps).
+        let mut window = false;
+        fn has_window(s: &egui::Shape, body: Rect, found: &mut bool) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| has_window(s, body, found)),
+                egui::Shape::Rect(r) if r.fill == t().window && r.rect.contains_rect(body) => {
+                    *found = true;
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            has_window(&c.shape, body, &mut window);
+        }
+        assert!(window, "window background behind the panes");
+    }
+
+    #[test]
+    fn divider_drag_in_gap_resizes() {
+        let mut h = split_right();
+        let area = pane_area_of(&h);
+        let before = h.tab().rects(area);
+        let x = (before[0].1.max.x + before[1].1.min.x) / 2.0;
+        let y = before[0].1.center().y;
+        let (from, to) = (egui::pos2(x, y), egui::pos2(x + 100.0, y));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for k in 1..=5 {
+            h.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 5.0))]);
+        }
+        h.frame(vec![button(to, false)]);
+        h.frame(vec![]);
+        let after = h.tab().rects(area);
+        let grew = after[0].1.width() - before[0].1.width();
+        assert!((grew - 100.0).abs() < 1.0, "left pane grew {grew}");
+    }
+
+    #[test]
+    fn click_in_gap_selects_nothing() {
+        let mut h = split_right();
+        let area = pane_area_of(&h);
+        let rects = h.tab().rects(area);
+        let focused = h.tab().focused;
+        assert_eq!(focused, rects[1].0);
+        let y = rects[0].1.center().y;
+        let mark = h.backend.calls().len();
+        // Between the panes, and in the outer gap left of the left pane.
+        h.click(egui::pos2((rects[0].1.max.x + rects[1].1.min.x) / 2.0, y));
+        assert_eq!(h.tab().focused, focused);
+        h.click(egui::pos2(area.min.x - 4.0, y));
+        assert_eq!(h.tab().focused, focused);
+        assert!(!h.backend.calls()[mark..]
+            .iter()
+            .any(|c| matches!(c, Call::Write(..))));
+        // A click inside the left pane still focuses it.
+        h.click(rects[0].1.center());
+        assert_eq!(h.tab().focused, rects[0].0);
+    }
+
+    #[test]
+    fn active_outline_uses_accent() {
+        let outlines = |out: &egui::FullOutput| -> Vec<egui::epaint::RectShape> {
+            pane_shapes(out)
+                .into_iter()
+                .filter(|r| r.stroke.width > 0.0)
+                .collect()
+        };
+        // One pane: the outline still marks the keyboard focus.
+        let mut h = Harness::new();
+        let out = h.frame(vec![]);
+        let o = outlines(&out);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(o[0].stroke, egui::Stroke::new(1.5, t().accent));
+        assert_eq!(o[0].stroke_kind, egui::StrokeKind::Inside);
+        assert_eq!(o[0].fill, Color32::TRANSPARENT);
+        assert_eq!(o[0].rect, pane_area_of(&h));
+        // Split: only the focused (right) pane has it.
+        let mut h = split_right();
+        let out = h.frame(vec![]);
+        let o = outlines(&out);
+        assert_eq!(o.len(), 1, "{o:?}");
+        let right = h.tab().rects(pane_area_of(&h))[1].1;
+        assert_eq!(o[0].rect, right);
     }
 
     #[test]

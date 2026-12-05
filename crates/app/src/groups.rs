@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(wt.focused, GroupId(2));
         assert_eq!(shape(&wt), vec![vec![10, 20, 30], vec![40]]);
         let rects = wt.rects(area());
-        assert_eq!(rects[0].1.width(), 499.5);
+        assert_eq!(rects[0].1.width(), 496.0);
         assert!(rects[1].1.min.x > rects[0].1.max.x);
         assert_eq!(wt.dividers(area()).len(), 1);
         // On the left / top the new group comes first.

@@ -105,7 +105,7 @@ fn two_groups_have_their_own_bars_without_id_clash() {
     h.settle();
     let out = h.frame(vec![]);
     no_id_clash(&out);
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     let (left, right) = (
         tabs::visible_tabs(&h.ctx, &bar_opts(ids[0])),
@@ -214,7 +214,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
                 && r.rect.max.y == body.max.y)
     });
     assert!(tinted, "drop zone over the bottom half");
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     assert_eq!(wt_of(&h).group_count(), 3);
@@ -278,7 +278,7 @@ fn closing_a_group_moves_its_tabs_and_stops_nothing() {
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // One group left: its bar has no close plate and no accent.
     let out = h.frame(vec![]);
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, h.view.platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, None);
 }
 
 #[test]
