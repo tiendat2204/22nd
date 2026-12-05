@@ -12,7 +12,7 @@ use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
 };
-use twenty2nd_proto::{AgentKind, AgentState, SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{AgentKind, SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::Size;
 
 use crate::accounts_panel::{self, AccountsPanel};
@@ -3806,6 +3806,7 @@ fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twenty2nd_proto::AgentState;
 
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {

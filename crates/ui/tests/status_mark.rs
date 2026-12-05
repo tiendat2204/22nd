@@ -87,3 +87,44 @@ fn running_inside_clip_schedules_a_repaint() {
     let clip = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(100.0, 100.0));
     assert!(repaint_delay(clip) <= std::time::Duration::from_millis(100));
 }
+
+/// The running mark's shapes and the repaint delay after a few frames at `time`s, with the
+/// window focused or not.
+fn running_in_window(focused: bool, time: f64) -> (Vec<Shape>, std::time::Duration) {
+    let ctx = egui::Context::default();
+    let mut last = (Vec::new(), std::time::Duration::ZERO);
+    for i in 0..4 {
+        let mut raw = egui::RawInput {
+            time: Some(i as f64 * 0.1),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(focused);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let p = ui.ctx().layer_painter(egui::LayerId::background());
+            status_mark(&p, pos2(20.0, 20.0), MarkKind::Running, time, theme::dark());
+        });
+        out.textures_delta.clear();
+        last = (
+            out.shapes.into_iter().map(|c| c.shape).collect(),
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        );
+    }
+    last
+}
+
+#[test]
+fn running_in_an_unfocused_window_is_static_and_schedules_no_repaint() {
+    let (a, delay) = running_in_window(false, 0.3);
+    let (b, _) = running_in_window(false, 0.6);
+    assert!(!a.is_empty(), "still drawn");
+    assert_eq!(format!("{a:?}"), format!("{b:?}"), "no animation");
+    assert!(delay > std::time::Duration::from_secs(1), "{delay:?}");
+    // Focused: it turns and asks for its next frame.
+    let (c, delay) = running_in_window(true, 0.3);
+    let (d, _) = running_in_window(true, 0.6);
+    assert_ne!(format!("{c:?}"), format!("{d:?}"));
+    assert!(delay <= std::time::Duration::from_millis(100), "{delay:?}");
+}

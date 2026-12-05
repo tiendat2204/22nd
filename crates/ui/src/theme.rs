@@ -252,7 +252,13 @@ pub fn set_for_test(theme: &'static Theme) {
     set(theme);
 }
 
+/// sRGB channel to linear light, from a 256-entry table (contrast runs per terminal cell).
 fn linear(c: u8) -> f32 {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| linear_exact(i as u8)))[c as usize]
+}
+
+fn linear_exact(c: u8) -> f32 {
     let s = c as f32 / 255.0;
     if s <= 0.04045 {
         s / 12.92
@@ -298,6 +304,10 @@ impl Theme {
     /// those Dark entries is remapped too. Every other colour passes through unchanged,
     /// including the 256-colour cube and greys (a known limit: they do not adapt to Light).
     pub fn term_color(&self, c: Rgb8) -> Color32 {
+        // Dark is the palette the daemon resolves to: the remap is the identity.
+        if std::ptr::eq(self, dark()) {
+            return Color32::from_rgb(c.0, c.1, c.2);
+        }
         static SLOTS: OnceLock<HashMap<Rgb8, usize>> = OnceLock::new();
         let slots = SLOTS.get_or_init(|| {
             let d = dark();
@@ -330,4 +340,27 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_table_matches_the_formula() {
+        for c in 0..=255u8 {
+            assert_eq!(linear(c).to_bits(), linear_exact(c).to_bits(), "{c}");
+        }
+    }
+
+    #[test]
+    fn dark_term_color_is_the_identity() {
+        for (r, g, b) in [(0, 0, 0), (0xfa, 0xfa, 0xfa), (0x09, 0x09, 0x0b), (1, 2, 3)] {
+            assert_eq!(dark().term_color(Rgb8(r, g, b)), Color32::from_rgb(r, g, b));
+        }
+        for slot in 0..TERM_SLOTS {
+            let k = dark().term_slot(slot);
+            assert_eq!(dark().term_color(Rgb8(k.r(), k.g(), k.b())), k);
+        }
+    }
 }

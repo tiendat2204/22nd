@@ -30,11 +30,20 @@ const SPINNER_FRAME: Duration = Duration::from_millis(50);
 
 /// Paints the mark centred on `center`. Running animates from `time` (seconds) and asks for a
 /// repaint only while the spinner is actually visible (painter visible and the spinner inside
-/// its clip rect), so it never keeps the UI awake for an invisible mark.
+/// its clip rect) and the window is focused (unknown counts as focused), so it never keeps
+/// the UI awake for a mark nobody watches; otherwise the spinner is drawn still.
 pub fn status_mark(painter: &Painter, center: Pos2, kind: MarkKind, time: f64, theme: &Theme) {
     match kind {
         MarkKind::Running => {
-            let start = ((time / TURN_SECS).fract() as f32) * TAU;
+            let focused = painter
+                .ctx()
+                .input(|i| i.viewport().focused)
+                .unwrap_or(true);
+            let start = if focused {
+                ((time / TURN_SECS).fract() as f32) * TAU
+            } else {
+                0.0
+            };
             let sweep = TAU * SWEEP_TURNS;
             let r = SPINNER_SIZE / 2.0 - 1.0;
             let points: Vec<Pos2> = (0..=24)
@@ -45,7 +54,7 @@ pub fn status_mark(painter: &Painter, center: Pos2, kind: MarkKind, time: f64, t
                 .collect();
             painter.add(Shape::line(points, Stroke::new(2.0, theme.running)));
             let bounds = egui::Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE));
-            if painter.is_visible() && bounds.intersects(painter.clip_rect()) {
+            if focused && painter.is_visible() && bounds.intersects(painter.clip_rect()) {
                 painter.ctx().request_repaint_after(SPINNER_FRAME);
             }
         }

@@ -252,7 +252,9 @@ impl TerminalView {
             font,
             bold,
         };
-        renderer.backgrounds(&screen);
+        // Each cell's colours once per frame, shared by the backgrounds and the glyphs.
+        let colors = screen_colors(t(), &screen.cells);
+        renderer.backgrounds(&screen, &colors);
         let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
             find_bar::spans(
                 f.matches(),
@@ -288,7 +290,7 @@ impl TerminalView {
         renderer.current_match_outline(t(), &find_spans);
         let selected = self.selection.as_ref().and_then(Anchored::visible);
         let plate = cursor.filter(|_| block.is_none());
-        renderer.glyphs(&screen, block, plate, selected, &find_spans);
+        renderer.glyphs(&screen, &colors, block, plate, selected, &find_spans);
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
         }
@@ -674,9 +676,24 @@ fn color(theme: &Theme, c: Rgb) -> Color32 {
     theme.term_color(Rgb8(c.0, c.1, c.2))
 }
 
-/// Foreground and background in the current theme (see [`cell_colors_in`]).
-fn cell_colors(cell: &Cell) -> (Color32, Color32) {
-    cell_colors_in(t(), cell)
+/// [`cell_colors_in`] for every cell, in order. Neighbouring cells usually share a style, so a
+/// cell with the previous cell's colours and flags reuses its result.
+fn screen_colors(theme: &Theme, cells: &[Cell]) -> Vec<(Color32, Color32)> {
+    let mut out = Vec::with_capacity(cells.len());
+    let mut prev = None;
+    for cell in cells {
+        let key = (cell.fg, cell.bg, cell.inverse, cell.dim, cell.hidden);
+        let colors = match prev {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = cell_colors_in(theme, cell);
+                prev = Some((key, c));
+                c
+            }
+        };
+        out.push(colors);
+    }
+    out
 }
 
 /// Foreground and background as `theme` paints them, after applying `inverse`, then `dim`
@@ -806,9 +823,27 @@ fn readable_on(theme: &Theme, fg: Color32, fill: Color32) -> Color32 {
 /// What to paint for one row. The cell at `cursor_col` sits under a block cursor and is drawn
 /// in the terminal background. Concealed (`hidden`) cells paint nothing at all, so a selection
 /// or cursor behind them cannot reveal their text.
+#[cfg(test)]
 fn row_glyphs(
     theme: &Theme,
     cells: &[Cell],
+    cursor_col: Option<usize>,
+    marks: Marks,
+) -> Vec<Glyph> {
+    row_glyphs_with(
+        theme,
+        cells,
+        &screen_colors(theme, cells),
+        cursor_col,
+        marks,
+    )
+}
+
+/// [`row_glyphs`] with the cells' colours already worked out ([`screen_colors`]).
+fn row_glyphs_with(
+    theme: &Theme,
+    cells: &[Cell],
+    colors: &[(Color32, Color32)],
     cursor_col: Option<usize>,
     marks: Marks,
 ) -> Vec<Glyph> {
@@ -837,7 +872,7 @@ fn row_glyphs(
             flush(&mut run, &mut out);
             continue;
         }
-        let (mut fg, cell_bg) = cell_colors_in(theme, cell);
+        let (mut fg, cell_bg) = colors[col];
         // The tint of a non-current match gets the same floor as a remapped pair: it must not
         // push the text below 3:1 unless it already was.
         if tinted.iter().any(|r| r.contains(&(col as u16))) {
@@ -931,15 +966,15 @@ impl Renderer<'_> {
         screen.cells.chunks(cols).enumerate()
     }
 
-    /// Fill runs of non-default background per row.
-    fn backgrounds(&self, screen: &Screen) {
+    /// Fill runs of non-default background per row; `colors` are the cells' ([`screen_colors`]).
+    fn backgrounds(&self, screen: &Screen, colors: &[(Color32, Color32)]) {
+        let term_bg = t().term_bg;
+        let cols = (screen.size.cols as usize).max(1);
         for (row, cells) in self.rows(screen) {
+            let colors = &colors[row * cols..row * cols + cells.len()];
             let mut run: Option<(usize, Color32)> = None;
             for col in 0..=cells.len() {
-                let bg = cells
-                    .get(col)
-                    .map(|c| cell_colors(c).1)
-                    .filter(|&bg| bg != t().term_bg);
+                let bg = colors.get(col).map(|c| c.1).filter(|&bg| bg != term_bg);
                 if let Some((start, run_bg)) = run {
                     if bg == Some(run_bg) {
                         continue;
@@ -1000,12 +1035,15 @@ impl Renderer<'_> {
     fn glyphs(
         &self,
         screen: &Screen,
+        colors: &[(Color32, Color32)],
         cursor: Option<(u16, u16)>,
         plate: Option<(u16, u16)>,
         selection: Option<(Point, Point)>,
         spans: &[find_bar::Span],
     ) {
+        let cols = (screen.size.cols as usize).max(1);
         for (row, cells) in self.rows(screen) {
+            let row_colors = &colors[row * cols..row * cols + cells.len()];
             let cursor_col = cursor
                 .filter(|&(_, r)| r as usize == row)
                 .map(|(c, _)| c as usize);
@@ -1029,7 +1067,7 @@ impl Renderer<'_> {
                 matched,
                 tinted,
             };
-            for glyph in row_glyphs(t(), cells, cursor_col, marks) {
+            for glyph in row_glyphs_with(t(), cells, row_colors, cursor_col, marks) {
                 match glyph {
                     Glyph::Underline { col, cells, fg } => {
                         let p = self.pos(col, row);
