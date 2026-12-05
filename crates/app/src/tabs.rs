@@ -74,18 +74,20 @@ pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
 )]
 pub fn strip_status_glyphs(title: &str) -> &str {
     let is_glyph = |c: char| ('\u{2800}'..='\u{28FF}').contains(&c) || "✢✳✶✻✽✱*·●○".contains(c);
-    let title = title.trim();
-    let mut chars = title.chars();
-    match chars.next() {
-        Some(c) if is_glyph(c) => {
-            let rest = chars.as_str();
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                rest.trim()
-            } else {
-                title
+    let mut title = title.trim();
+    loop {
+        let mut chars = title.chars();
+        match chars.next() {
+            Some(c) if is_glyph(c) => {
+                let rest = chars.as_str();
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    title = rest.trim();
+                } else {
+                    return title;
+                }
             }
+            _ => return title,
         }
-        _ => title,
     }
 }
 
@@ -861,6 +863,8 @@ mod tests {
             ("✻  Editing  ", "Editing"),
             ("plain", "plain"),
             ("⠋", ""),
+            ("✻ ⠋ Editing", "Editing"),
+            ("● *foo", "*foo"),
         ] {
             assert_eq!(strip_status_glyphs(from), to, "{from:?}");
         }
