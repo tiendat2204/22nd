@@ -29,6 +29,7 @@ use crate::launcher::{self, Launcher};
 use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER_HIT};
+use crate::quota_popover::QuotaPopover;
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
@@ -464,6 +465,8 @@ pub struct WorkspaceView {
     notify: notify_glue::NotifyGlue,
     /// The quick-open launcher, while open.
     launcher: Option<Launcher>,
+    /// The ⚙ popover (accounts and quota).
+    popover: QuotaPopover,
     /// The group whose `+` it hangs under.
     launcher_group: Option<GroupId>,
     ctx: egui::Context,
@@ -545,6 +548,7 @@ impl WorkspaceView {
             agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
+            popover: QuotaPopover::default(),
             launcher_group: None,
             ctx: ctx.clone(),
         };
@@ -753,6 +757,7 @@ impl WorkspaceView {
         self.update_pane_statuses(ui.ctx());
         // The Accounts screen replaces the whole window until Esc / back.
         if self.accounts.screen_open() {
+            self.popover.close();
             self.accounts.screen_ui(ui, ui.max_rect());
             // Esc / back closed it: draw the workspace in this same frame (no blank frame).
             if self.accounts.screen_open() {
@@ -797,7 +802,9 @@ impl WorkspaceView {
         self.status_line(ui, frame.status, &model);
         chrome::sidebar_marks(ui.painter(), &frame);
         self.dialog_ui(&ctx);
+        // An accounts dialog takes its Esc before the popover sees it.
         self.accounts.dialog_ui(&ctx, self.panes_area);
+        self.popover_ui(&ctx, side);
         self.launcher_ui(&ctx);
         self.maybe_save(now, &ctx);
     }
@@ -2028,7 +2035,10 @@ impl WorkspaceView {
         } else {
             self.changes_retarget = None;
         }
-        let keys = self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
+        let keys = self.dialog.is_none()
+            && !self.accounts.has_dialog()
+            && self.launcher.is_none()
+            && !self.popover.is_open();
         let Some(view) = &mut self.changes else {
             return false;
         };
@@ -2065,14 +2075,36 @@ impl WorkspaceView {
                     self.start_refresh();
                 }
             }
-            // Until the ⚙ popover lands, ⚙ opens the Accounts screen (accounts stay reachable).
-            SidebarAction::OpenSettingsPopover => self.accounts.open_screen(),
+            SidebarAction::OpenSettingsPopover => {
+                if self.popover.toggle() {
+                    // Opens with every picker folded, over a closed launcher.
+                    self.accounts.close_picker();
+                    self.launcher = None;
+                }
+            }
             // The launcher lists every command with its shortcut.
             SidebarAction::Help => {
                 if self.launcher.is_none() {
                     self.run(Command::OpenLauncher);
                 }
             }
+        }
+    }
+
+    /// The ⚙ popover above the sidebar's ⚙ button, when open. The launcher or a dialog band
+    /// (workspace or accounts), when one opens over it, closes it: the band is then the only
+    /// thing on top and takes the Esc alone.
+    fn popover_ui(&mut self, ctx: &egui::Context, side: Rect) {
+        if self.launcher.is_some() || self.dialog.is_some() || self.accounts.has_dialog() {
+            self.popover.close();
+            self.accounts.close_picker();
+        }
+        let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
+        let out = self.popover.ui(ctx, gear, &mut self.accounts);
+        if out.manage || out.open_settings {
+            // The Settings window comes in phase 3; until then both open the Accounts screen.
+            self.run(Command::OpenAccounts);
+            ctx.request_repaint();
         }
     }
 
@@ -2482,8 +2514,11 @@ impl WorkspaceView {
                 v.set_platform(platform);
                 v
             });
-            let keyboard =
-                self.dialog.is_none() && !self.accounts.has_dialog() && self.launcher.is_none();
+            // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
+            let keyboard = self.dialog.is_none()
+                && !self.accounts.has_dialog()
+                && self.launcher.is_none()
+                && !self.popover.is_open();
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 focus_to = Some(pane);
@@ -3804,6 +3839,7 @@ mod tests {
     }
     use twenty2nd_client::MemoryWorkspace;
 
+    #[cfg(unix)]
     use crate::accounts_view::AccountAction;
     use crate::fake_backend::{lock, Call, FakeBackend};
     #[cfg(unix)]
@@ -3816,6 +3852,8 @@ mod tests {
         view: WorkspaceView,
         _dir: tempfile::TempDir,
         time: f64,
+        /// The window size every frame runs at.
+        size: egui::Vec2,
     }
 
     fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
@@ -3975,6 +4013,7 @@ mod tests {
                 view,
                 _dir: dir,
                 time: 0.0,
+                size: egui::vec2(1280.0, 800.0),
             }
         }
 
@@ -3983,10 +4022,7 @@ mod tests {
             let input = egui::RawInput {
                 events,
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 ..Default::default()
             };
             let view = &mut self.view;

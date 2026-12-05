@@ -131,8 +131,6 @@ pub struct AccountsPanel {
     status_again: bool,
     /// Accounts to log in (in a new terminal tab), taken by the view.
     logins: Vec<(Tool, AccountId)>,
-    /// Height the section took last frame (the sidebar reserves it).
-    height: f32,
     /// Tools set up on this machine (the Accounts screen lists only these).
     installed: Vec<Tool>,
     /// Tools whose binary is on the owner's login `PATH`, with the file found.
@@ -230,7 +228,6 @@ impl AccountsPanel {
             status_job: None,
             status_again: false,
             logins: Vec::new(),
-            height: 0.0,
             installed: Vec::new(),
             on_path: Vec::new(),
             path_job: None,
@@ -401,9 +398,33 @@ impl AccountsPanel {
         self.view.has_dialog()
     }
 
-    #[allow(dead_code, reason = "the ⚙ popover (Task 9) reserves it")]
-    pub fn height(&self) -> f32 {
-        self.height
+    /// The tool's picker is open in the ⚙ popover.
+    pub fn picker_open(&self, tool: Tool) -> bool {
+        self.view.is_open(tool)
+    }
+
+    /// Open or close the tool's picker (one open at a time).
+    pub fn toggle_picker(&mut self, tool: Tool) {
+        self.view.toggle(tool);
+    }
+
+    /// Close the open picker; `false` when none was open.
+    pub fn close_picker(&mut self) -> bool {
+        self.view.close_picker()
+    }
+
+    /// The picker works: accounts are installed here (not deferred, no setup problem).
+    pub fn can_pick(&self) -> bool {
+        self.available()
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "used by the Unix-only account tests")
+    )]
+    pub fn view_mut(&mut self) -> &mut AccountsView {
+        &mut self.view
     }
 
     /// Per-tool state for the picker.
@@ -503,8 +524,7 @@ impl AccountsPanel {
     pub fn act(&mut self, action: AccountAction) {
         match action {
             AccountAction::LogIn(tool, id) => self.logins.push((tool, id)),
-            AccountAction::Refresh => self.refresh_statuses(),
-            AccountAction::Manage => self.open_screen(),
+            AccountAction::Refresh => self.refresh_quota(),
             _ if !self.available() => {}
             AccountAction::LogOut(tool, id) => {
                 let busy = format!("signing out {}…", self.label_of(tool, &id));
@@ -959,12 +979,7 @@ impl AccountsPanel {
             ScreenEvent::Action(a) => self.act(a),
             ScreenEvent::Add(tool) => self.view.start_add(tool),
             ScreenEvent::AskRemove(account) => self.view.start_remove(account),
-            ScreenEvent::RefreshQuota => {
-                if let Some(u) = &self.usage {
-                    u.refresh_all();
-                }
-                self.refresh_statuses();
-            }
+            ScreenEvent::RefreshQuota => self.refresh_quota(),
             ScreenEvent::SetEnabled(on) => {
                 if let Some(u) = &self.usage {
                     if let Err(e) = u.set_enabled(on) {
@@ -982,9 +997,32 @@ impl AccountsPanel {
         }
     }
 
-    /// Draw the add / remove band, if one is open, docked at the bottom of `area`.
+    /// Ask for fresh quota numbers and login states (the service ignores a refresh that
+    /// comes too soon after the last fetch).
+    pub fn refresh_quota(&mut self) {
+        if let Some(u) = &self.usage {
+            u.refresh_all();
+        }
+        self.refresh_statuses();
+    }
+
+    /// When the last successful quota report arrived (any account), for "refreshed 2m ago".
+    pub fn quota_updated(&self) -> Option<SystemTime> {
+        self.usage
+            .as_ref()
+            .and_then(|u| crate::quota::last_success(&u.snapshot()))
+    }
+
+    /// Draw the add / remove band, if one is open, docked at the bottom of `area`. Esc
+    /// closes the band (and nothing else: it is consumed).
     pub fn dialog_ui(&mut self, ctx: &egui::Context, area: Rect) {
         if !self.available() {
+            return;
+        }
+        if self.view.has_dialog()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.view.cancel();
             return;
         }
         for a in self.view.dialog_ui(ctx, area) {
@@ -992,36 +1030,13 @@ impl AccountsPanel {
         }
     }
 
-    /// Draw the picker into `rect` and run what was asked. No longer drawn in the sidebar; the
-    /// ⚙ popover (Task 9) draws it.
-    #[allow(dead_code, reason = "drawn in the ⚙ popover from Task 9")]
-    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, max_height: f32) {
+    /// The open picker's rows for `state`'s tool, drawn where `ui` is (the ⚙ popover); a
+    /// click selects that login.
+    pub fn picker_ui(&mut self, ui: &mut egui::Ui, state: &ToolState) {
         if !self.available() {
-            self.height = 0.0;
             return;
         }
-        let states = self.states();
-        self.view.set_busy(self.busy().map(str::to_owned));
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .id_salt("22nd-accounts")
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let mut actions = Vec::new();
-        let out = egui::ScrollArea::vertical()
-            .id_salt("22nd-accounts-scroll")
-            .max_height(max_height)
-            .auto_shrink([false, true])
-            .show(&mut child, |ui| {
-                actions = self.view.ui(ui, &states);
-            });
-        let h = out.content_size.y.min(max_height);
-        if (h - self.height).abs() > 0.5 {
-            self.height = h;
-            ui.ctx().request_repaint();
-        }
-        for a in actions {
+        for a in self.view.picker_ui(ui, state) {
             self.act(a);
         }
     }

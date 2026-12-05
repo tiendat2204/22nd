@@ -28,6 +28,7 @@ mod layout;
 mod pane_status;
 mod panes;
 mod quota;
+mod quota_popover;
 #[cfg(test)]
 mod raster;
 mod selection;

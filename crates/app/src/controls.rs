@@ -30,9 +30,6 @@ pub enum Action {
     /// The picker's add-account row (the picker's one primary is log in).
     AddAccountRow,
     LogInInline,
-    RefreshInline,
-    /// Opens the Accounts screen.
-    ManageAccounts,
     /// Accounts screen: make this the default account of its tool.
     SetDefault,
     /// Accounts screen: sign the account out (keeps the account).
@@ -77,8 +74,6 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::AddRepoRow => (V::Ghost, Icon::FolderPlus, "add repo"),
         A::AddAccountRow => (V::Secondary, Icon::UserPlus, "add account"),
         A::LogInInline => (V::Ghost, Icon::LogIn, "log in"),
-        A::RefreshInline => (V::Ghost, Icon::RefreshCw, "refresh"),
-        A::ManageAccounts => (V::Ghost, Icon::UserRound, "manage"),
         A::SetDefault => (V::Ghost, Icon::Check, "set default"),
         A::LogOutInline => (V::Ghost, Icon::LogOut, "log out"),
         A::BackFromScreen => (V::Secondary, Icon::CornerDownLeft, "back"),
@@ -175,7 +170,6 @@ mod tests {
             (A::AddAccount, V::Primary, Icon::UserPlus),
             (A::LogIn, V::Primary, Icon::LogIn),
             (A::Cancel, V::Secondary, Icon::X),
-            (A::RefreshInline, V::Ghost, Icon::RefreshCw),
             (A::DeleteWorktree, V::Destructive, Icon::Trash2),
             (A::RemoveAccount, V::Destructive, Icon::UserX),
             (A::StopAgentTerminal, V::Destructive, Icon::CircleStop),
