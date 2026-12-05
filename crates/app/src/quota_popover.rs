@@ -94,9 +94,12 @@ impl QuotaPopover {
         if !self.open {
             return out;
         }
-        // An open accounts dialog is on top: it takes the Esc (see `dialog_ui`).
+        // Defensive: the view closes the popover whenever a dialog opens, so this only matters
+        // if one ever shows on top of it; the dialog then takes the Esc (see `dialog_ui`).
+        // Otherwise the first Esc folds an expanded picker, and the next one closes.
         if !accounts.has_dialog()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !accounts.close_picker()
         {
             self.close_with(accounts);
             return out;

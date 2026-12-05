@@ -588,6 +588,22 @@ fn popover_picker_switches_the_account() {
     assert!(h.view.popover.is_open(), "picking keeps the popover open");
 }
 
+/// Esc folds an expanded account picker first (the popover stays), the next Esc closes it.
+#[cfg(unix)]
+#[test]
+fn first_esc_folds_the_picker_second_closes_the_popover() {
+    let (mut h, _dir, _home, _calls) = accounts_harness(true);
+    open_accounts(&mut h);
+    click_text(&mut h, "Work");
+    assert!(h.view.accounts.picker_open(Tool::Claude), "the picker opened");
+    h.frame(vec![esc()]);
+    assert!(!h.view.accounts.picker_open(Tool::Claude), "Esc folds the picker");
+    assert!(h.view.popover.is_open(), "the popover stays");
+    assert!(has_text(&h.frame(vec![]), "Accounts & quota"));
+    h.frame(vec![esc()]);
+    assert!(!h.view.popover.is_open(), "the next Esc closes the popover");
+}
+
 #[cfg(unix)]
 #[test]
 fn popover_refresh_goes_through_the_service() {
