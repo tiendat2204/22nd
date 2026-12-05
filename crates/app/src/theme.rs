@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
-pub use twenty2nd_ui::theme::{apply, t, Scheme};
+pub use twenty2nd_ui::theme::{apply_with, t, Scheme};
 
 /// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
 /// anything else, or nothing, names none.

@@ -43,6 +43,7 @@ mod terminal_view;
 #[cfg(test)]
 mod test_env;
 mod theme;
+mod theme_store;
 mod update_check;
 mod wiring;
 mod workspace_view;
@@ -67,8 +68,8 @@ struct App {
     #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
-    /// `settings.json`, shared with the view; the daemon gate takes its scheme from it (the
-    /// view applies it itself once running).
+    /// `settings.json`, shared with the view; the daemon gate takes its scheme and themes from
+    /// it (the view applies them itself once running).
     #[cfg(unix)]
     settings: settings::SharedSettings,
 }
@@ -141,12 +142,12 @@ impl eframe::App for App {
         match &mut self.stage {
             #[cfg(unix)]
             Stage::Gate(gate) => {
-                let saved = self
+                let prefs = self
                     .settings
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .scheme;
-                theme::apply(&ctx, theme::scheme_override().unwrap_or(saved));
+                    .prefs(theme::scheme_override());
+                theme::apply_with(&ctx, prefs.scheme, prefs.themes);
                 if let Some(wiring) = gate.ui(ui) {
                     self.start(&ctx, wiring);
                 }
@@ -266,6 +267,8 @@ fn main() -> eframe::Result {
     install_panic_log(paths.root.clone());
     #[cfg(windows)]
     let log_root = paths.root.clone();
+    // Imported themes first, so the stored choice resolves on the first frame.
+    theme_store::ThemeStore::new(&paths.root).load_all();
     let settings: settings::SharedSettings =
         Arc::new(Mutex::new(settings::Settings::load(&paths.root)));
     // Before the window opens, so connecting never stalls a frame.

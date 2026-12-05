@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use twenty2nd_ui::theme::Theme;
+use twenty2nd_ui::themes::{pair, ThemePair};
 
 pub use twenty2nd_ui::fonts::UiTextSize;
 pub use twenty2nd_ui::theme::Scheme;
@@ -143,7 +144,7 @@ pub struct Settings {
     pub pane_style: PaneStyle,
     pub pane_header: Visibility,
     pub active_outline: Outline,
-    /// `None`: the theme's default (Dark 55 %, Light 62 %); else 30..=100, 100 is off.
+    /// `None`: the theme's default (`Theme::inactive_dim`); else 30..=100, 100 is off.
     pub inactive_dimming: Option<u8>,
     pub reopen_on_launch: bool,
     pub font_size: f32,
@@ -152,6 +153,15 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub show_quota_in_status_bar: bool,
     pub quota_warning_level: u8,
+    // Phase 4: themes.
+    /// The Dark scheme's theme id. Kept as written even when no such theme exists (an imported
+    /// file was removed, or a newer build wrote it): it then resolves to 22nd Dark, and the id
+    /// is only replaced when the owner picks a theme.
+    pub dark_theme: String,
+    /// The Light scheme's theme id; like `dark_theme`, falling back to 22nd Light.
+    pub light_theme: String,
+    /// Off: the chosen themes' terminal colours and accent on 22nd Dark's or Light's chrome.
+    pub tint_with_theme: bool,
     /// Keys this version does not know, written back untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -178,6 +188,9 @@ impl Default for Settings {
             cursor_blink: false,
             show_quota_in_status_bar: true,
             quota_warning_level: 80,
+            dark_theme: "22nd-dark".to_owned(),
+            light_theme: "22nd-light".to_owned(),
+            tint_with_theme: true,
             extra: Map::new(),
         }
     }
@@ -279,6 +292,9 @@ impl Settings {
                 .map_or(d.quota_warning_level, |v| {
                     clamp_percent(v, QUOTA_MIN, QUOTA_MAX)
                 }),
+            dark_theme: take_as(&mut m, "dark_theme").unwrap_or(d.dark_theme),
+            light_theme: take_as(&mut m, "light_theme").unwrap_or(d.light_theme),
+            tint_with_theme: take_as(&mut m, "tint_with_theme").unwrap_or(d.tint_with_theme),
             extra: Map::new(),
         };
         Settings { extra: m, ..s }
@@ -336,11 +352,13 @@ impl Settings {
             cursor_blink: self.cursor_blink,
             show_quota_in_status_bar: self.show_quota_in_status_bar,
             quota_warning_level: self.quota_warning_level,
+            themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
         }
     }
 }
 
-/// Every phase-3 setting as one `Copy` value the view reads each frame (one lock per frame).
+/// Every setting the main window reads, as one `Copy` value it takes each frame (one lock per
+/// frame).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prefs {
     /// Already resolved through the `TWENTY2ND_SCHEME` override.
@@ -361,16 +379,19 @@ pub struct Prefs {
     pub cursor_blink: bool,
     pub show_quota_in_status_bar: bool,
     pub quota_warning_level: u8,
+    // Phase 4.
+    /// The chosen dark and light themes (unknown ids already fallen back, tint applied).
+    pub themes: ThemePair,
 }
 
 impl Prefs {
-    /// How strongly an inactive pane's text shows, 0..=1: the theme default (Dark 0.55,
-    /// Light 0.62, ruling R17) or the chosen percentage.
+    /// How strongly an inactive pane's text shows, 0..=1: the theme's default
+    /// (`Theme::inactive_dim`: 22nd Dark 0.55, 22nd Light 0.62, ruling R17) or the chosen
+    /// percentage.
     pub fn dim_level(&self, theme: &Theme) -> f32 {
         match self.inactive_dimming {
             Some(p) => f32::from(p) / 100.0,
-            None if theme.dark => 0.55,
-            None => 0.62,
+            None => theme.inactive_dim,
         }
     }
 }
