@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
-use crate::settings::CursorStyle;
+use crate::settings::{CursorStyle, FONT_MAX, FONT_MIN};
 use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
 use crate::theme::MONO_BOLD;
 use twenty2nd_ui::theme::{contrast, dark, dim_toward, lift_contrast, t, Rgb8, Theme};
@@ -176,7 +176,8 @@ impl TerminalView {
 
     /// Show the text and cursor as `look` says; a font size change resizes the grid on the
     /// next frame.
-    pub fn set_look(&mut self, look: TermLook) {
+    pub fn set_look(&mut self, mut look: TermLook) {
+        look.font_size = look.font_size.clamp(FONT_MIN, FONT_MAX);
         self.look = look;
     }
 
@@ -383,7 +384,10 @@ impl TerminalView {
             level: self.text_level,
             surface,
         });
-        let lift = self.look.improve_contrast.then_some(&mut self.contrast);
+        let lift = self
+            .look
+            .improve_contrast
+            .then_some((&mut self.contrast, surface));
         let colors = screen_colors_with(t(), &screen.cells, dim, lift);
         renderer.backgrounds(&screen, &colors);
         let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
@@ -828,13 +832,15 @@ fn screen_colors(theme: &Theme, cells: &[Cell], dim: Option<Dim>) -> Vec<(Color3
     screen_colors_with(theme, cells, dim, None)
 }
 
-/// [`screen_colors`] with, when `lift` is given, every visible foreground lifted to 3:1 on its
-/// own background first (before dimming), the work cached per pair in `lift`.
+/// [`screen_colors`] with, when `lift` is given, every visible foreground lifted to 3:1 on what
+/// it sits on first (before dimming): its own background, or `surface` (the pane fill) for
+/// default-background cells, which paint nothing. The work is cached per (foreground,
+/// backdrop) pair in the cache, so a changed surface never reuses an old result.
 fn screen_colors_with(
     theme: &Theme,
     cells: &[Cell],
     dim: Option<Dim>,
-    mut lift: Option<&mut ContrastCache>,
+    mut lift: Option<(&mut ContrastCache, Color32)>,
 ) -> Vec<(Color32, Color32)> {
     let mut out = Vec::with_capacity(cells.len());
     let mut prev = None;
@@ -844,12 +850,15 @@ fn screen_colors_with(
             Some((k, c)) if k == key => c,
             _ => {
                 let (mut fg, bg) = cell_colors_in(theme, cell);
-                if let Some(cache) = lift.as_deref_mut().filter(|_| !cell.hidden) {
-                    fg = cache.lift(theme, fg, bg);
-                }
-                if let Some(d) = dim.filter(|_| !cell.hidden) {
-                    let under = if bg == theme.term_bg { d.surface } else { bg };
-                    fg = dim_toward(fg, under, d.level);
+                if !cell.hidden {
+                    if let Some((cache, surface)) = lift.as_mut() {
+                        let under = if bg == theme.term_bg { *surface } else { bg };
+                        fg = cache.lift(theme, fg, under);
+                    }
+                    if let Some(d) = dim {
+                        let under = if bg == theme.term_bg { d.surface } else { bg };
+                        fg = dim_toward(fg, under, d.level);
+                    }
                 }
                 prev = Some((key, (fg, bg)));
                 (fg, bg)
@@ -1878,17 +1887,17 @@ mod tests {
         };
         let cells = vec![grey.clone(), grey.clone(), plain('x'), grey];
         let mut cache = ContrastCache::default();
-        let colors = screen_colors_with(dark(), &cells, None, Some(&mut cache));
+        let colors = screen_colors_with(dark(), &cells, None, Some((&mut cache, TERM_BG)));
         assert_eq!(cache.len(), 2, "one entry per distinct (fg, bg)");
         assert_eq!(colors[0], colors[3]);
         assert!(contrast(colors[0].0, colors[0].1) >= 3.0);
         assert_eq!(colors[2].0, TERM_FG, "readable text is untouched");
         let one = vec![plain('a'), plain('b')];
         let mut cache = ContrastCache::default();
-        screen_colors_with(dark(), &one, None, Some(&mut cache));
+        screen_colors_with(dark(), &one, None, Some((&mut cache, TERM_BG)));
         assert_eq!(cache.len(), 1);
         // A theme change starts the cache over.
-        screen_colors_with(light(), &one, None, Some(&mut cache));
+        screen_colors_with(light(), &one, None, Some((&mut cache, TERM_BG)));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.theme, light().name);
     }
@@ -1917,7 +1926,7 @@ mod tests {
             ..plain('h')
         };
         let mut cache = ContrastCache::default();
-        let (fg, bg) = screen_colors_with(dark(), &[hidden], None, Some(&mut cache))[0];
+        let (fg, bg) = screen_colors_with(dark(), &[hidden], None, Some((&mut cache, TERM_BG)))[0];
         assert_eq!(fg, bg);
         assert_eq!(cache.len(), 0);
     }
@@ -2231,6 +2240,11 @@ mod tests {
             view.set_look(look(|l| l.font_size = 24.0));
             frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
             assert_eq!(resizes(&backend), 3, "24 stays");
+            assert_eq!(view.last_size().unwrap().rows, rows_at(24.0));
+            // Out-of-range sizes clamp in the view.
+            view.set_look(look(|l| l.font_size = 40.0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 3, "40 clamps to 24");
         }
 
         #[test]
@@ -2258,6 +2272,38 @@ mod tests {
             assert!(twenty2nd_ui::theme::contrast(lifted, twenty2nd_ui::theme::t().term_bg) >= 3.0);
             view.set_look(TermLook::default());
             assert_eq!(color(&mut view), program, "off again: the program's colour");
+        }
+
+        #[test]
+        fn contrast_lifts_against_the_pane_fill() {
+            use twenty2nd_ui::theme::contrast;
+            let (backend, mut view) = setup();
+            let mut screen = text_screen(&["hello"], 0);
+            for c in &mut screen.cells[..5] {
+                c.fg = twenty2nd_term::Rgb(0x55, 0x55, 0x55);
+            }
+            backend.screens.lock().unwrap().insert(7, screen);
+            let ctx = egui::Context::default();
+            // A light pane fill: default-background cells paint nothing, so the text sits on it.
+            let fill = egui::Color32::from_rgb(0x77, 0x77, 0x77);
+            view.set_pane(fill, 1.0, super::PADDING_X);
+            view.set_look(look(|l| l.improve_contrast = true));
+            let hello = |view: &mut TerminalView| {
+                let out = frame(&ctx, view, rect(800.0, 600.0), true, vec![]);
+                texts_and_fills(&out)
+                    .0
+                    .into_iter()
+                    .find(|(s, _)| s == "hello")
+                    .unwrap()
+                    .1
+            };
+            let c = hello(&mut view);
+            assert!(contrast(c, fill) >= 3.0, "{c:?} on the pane fill");
+            // The fill changing without a theme change must not reuse the old result.
+            let dark_fill = egui::Color32::from_rgb(0x30, 0x30, 0x30);
+            view.set_pane(dark_fill, 1.0, super::PADDING_X);
+            let c = hello(&mut view);
+            assert!(contrast(c, dark_fill) >= 3.0, "{c:?} on the new fill");
         }
 
         #[test]
@@ -2329,10 +2375,9 @@ mod tests {
                 .insert(7, text_screen(&["hello"], 0));
             view.set_look(look(|l| l.blink = true));
             let ctx = egui::Context::default();
-            let out = frame_at(&ctx, &mut view, 0.0, true, true, vec![]);
+            frame_at(&ctx, &mut view, 0.0, true, true, vec![]);
             frame_at(&ctx, &mut view, 0.1, true, true, vec![]);
             let out2 = frame_at(&ctx, &mut view, 0.2, true, true, vec![]);
-            let _ = out;
             assert!(repaint_delay(&out2) <= std::time::Duration::from_millis(500));
             // Window unfocused: nothing.
             let out = frame_at(&ctx, &mut view, 0.3, true, false, vec![]);
