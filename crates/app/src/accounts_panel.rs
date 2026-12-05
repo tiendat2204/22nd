@@ -850,6 +850,21 @@ impl AccountsPanel {
             .collect()
     }
 
+    /// An account needs the owner (the ⚙ badge, spec §6): the selected account of a tool set
+    /// up here is signed out, accounts could not be set up (banner), or a login failed.
+    pub fn needs_attention(&self) -> bool {
+        if self.banner.is_some() || self.problem.is_some() {
+            return true;
+        }
+        self.loaded.iter().any(|(tool, _, selection)| {
+            let Selection::Account(id) = selection else {
+                return false;
+            };
+            self.is_installed(*tool)
+                && self.statuses.get(&(*tool, id.clone())) == Some(&AccountStatus::SignedOut)
+        })
+    }
+
     /// The active account label per installed provider, for the sidebar footer: `system` for
     /// the system login, otherwise the account's label.
     pub fn footer_accounts(&self) -> Vec<(Tool, String)> {
@@ -1486,5 +1501,49 @@ mod tests {
             .map(|s| s.tool)
             .collect();
         assert_eq!(installed, vec![Tool::Codex]);
+    }
+
+    /// A panel with `tool` installed, one account `work` selected, and its status `st`.
+    fn selected_with(tool: Tool, st: Option<AccountStatus>) -> AccountsPanel {
+        let id = AccountId::parse("work").unwrap();
+        let mut p = AccountsPanel::disabled();
+        p.installed = vec![tool];
+        p.loaded = vec![(
+            tool,
+            vec![Account {
+                id: id.clone(),
+                tool,
+                label: "work".into(),
+                created_unix: 0,
+            }],
+            Selection::Account(id.clone()),
+        )];
+        if let Some(st) = st {
+            p.statuses.insert((tool, id), st);
+        }
+        p
+    }
+
+    #[test]
+    fn needs_attention_when_a_selected_account_is_signed_out_or_setup_failed() {
+        assert!(!AccountsPanel::disabled().needs_attention());
+        assert!(!selected_with(Tool::Claude, None).needs_attention());
+        assert!(!selected_with(Tool::Claude, Some(AccountStatus::Checking)).needs_attention());
+        assert!(selected_with(Tool::Claude, Some(AccountStatus::SignedOut)).needs_attention());
+        // A tool not set up here does not count.
+        let mut p = selected_with(Tool::Codex, Some(AccountStatus::SignedOut));
+        p.installed.clear();
+        assert!(!p.needs_attention());
+        // The system login is not an account 22nd checks.
+        let mut p = selected_with(Tool::Claude, Some(AccountStatus::SignedOut));
+        p.loaded[0].2 = Selection::System;
+        assert!(!p.needs_attention());
+        // A setup problem (banner) or a failed login (problem).
+        let mut p = AccountsPanel::disabled();
+        p.banner = Some("accounts unavailable: disk full".into());
+        assert!(p.needs_attention());
+        let mut p = AccountsPanel::disabled();
+        p.login_failed("no terminal".into());
+        assert!(p.needs_attention());
     }
 }

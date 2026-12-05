@@ -2218,7 +2218,8 @@ impl WorkspaceView {
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&self.accounts.active_usage()),
+            gear_badge: crate::quota::needs_attention(&self.accounts.active_usage())
+                || self.accounts.needs_attention(),
         }
     }
 

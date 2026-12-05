@@ -751,3 +751,11 @@ fn an_attention_agent_is_wait_everywhere() {
     }
     assert_eq!(painted(&out, "WAIT"), 2, "pane header and status-line fact");
 }
+
+#[test]
+fn gear_badge_lights_when_an_account_needs_attention() {
+    let mut h = two_groups();
+    assert!(!h.view.sidebar_model().gear_badge);
+    h.view.accounts.login_failed("no terminal".into());
+    assert!(h.view.sidebar_model().gear_badge);
+}
