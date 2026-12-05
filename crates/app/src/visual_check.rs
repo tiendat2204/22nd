@@ -86,7 +86,7 @@ fn assert_no_default_egui_look(out: &egui::FullOutput) {
 /// The shape, hairline and default-look audits of a frame drawn for `platform` (the
 /// harness's pinned one).
 pub(super) fn check(out: &egui::FullOutput, ppp: f32, platform: crate::shortcuts::Platform) {
-    crate::sidebar::assert_sidebar_shapes(&out.shapes, platform);
+    crate::sidebar::assert_frame_shapes(&out.shapes, platform, None);
     assert_hairlines(out, ppp);
     assert_no_default_egui_look(out);
 }
