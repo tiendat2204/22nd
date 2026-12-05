@@ -4572,6 +4572,14 @@ mod tests {
             assert!(done(&self.view), "condition not reached within 15 s");
         }
 
+        /// Wait out a sessions refresh already on its way. It was asked before the edit a test
+        /// is about to make to `view.infos` and the backend, so applying it afterwards would
+        /// overwrite the view's copy with the old answer (under load it can land many frames
+        /// late). Any refresh started after this returns reads the edited backend.
+        fn no_refresh_in_flight(&mut self) {
+            self.until(|v| v.sessions_poll.is_none());
+        }
+
         fn tab(&self) -> Tab {
             let sel = self.view.layout.selected.clone().unwrap();
             self.view.layout.worktrees[&sel]
@@ -4628,6 +4636,7 @@ mod tests {
             i.status = running;
             i.title = Some("⠋ Theme colours".into());
         };
+        h.no_refresh_in_flight();
         if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
             set(i);
         }
