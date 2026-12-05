@@ -29,6 +29,8 @@ pub enum ImportError {
     TooLarge,
     BinaryPlist,
     NotATheme,
+    /// The file could not be read (gone, no permission).
+    Unreadable,
 }
 
 impl fmt::Display for ImportError {
@@ -39,6 +41,7 @@ impl fmt::Display for ImportError {
                 "Binary .itermcolors files are not supported; export the theme as XML."
             }
             Self::NotATheme => "No background colour found: not a Ghostty or iTerm theme.",
+            Self::Unreadable => "Couldn't read the file.",
         })
     }
 }
@@ -76,6 +79,42 @@ fn parse_hex(s: &str) -> Option<Color32> {
     Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
+/// The X11 colour names Ghostty takes that themes use in practice (ruling R11): the eight
+/// ANSI names, gray / grey and the light- variants X11 has. Rarer X11 names are not read.
+const NAMED: [(&str, u32); 16] = [
+    ("black", 0x000000),
+    ("red", 0xff0000),
+    ("green", 0x00ff00),
+    ("yellow", 0xffff00),
+    ("blue", 0x0000ff),
+    ("magenta", 0xff00ff),
+    ("cyan", 0x00ffff),
+    ("white", 0xffffff),
+    ("gray", 0xbebebe),
+    ("grey", 0xbebebe),
+    ("lightblue", 0xadd8e6),
+    ("lightcyan", 0xe0ffff),
+    ("lightgreen", 0x90ee90),
+    ("lightyellow", 0xffffe0),
+    ("lightgray", 0xd3d3d3),
+    ("lightgrey", 0xd3d3d3),
+];
+
+/// A Ghostty colour value: hex, or a [`NAMED`] colour in any case and spacing (as X11's).
+fn parse_color(s: &str) -> Option<Color32> {
+    parse_hex(s).or_else(|| {
+        let key: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        NAMED
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, v)| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    })
+}
+
 /// Reads a Ghostty theme file. Bad entries are skipped; later lines win.
 pub fn parse_ghostty(text: &str) -> ImportedColors {
     let mut c = ImportedColors::default();
@@ -110,7 +149,7 @@ pub fn parse_ghostty(text: &str) -> ImportedColors {
             }
             _ => continue,
         };
-        if let Some(color) = parse_hex(value) {
+        if let Some(color) = parse_color(value) {
             *slot = Some(color);
         }
     }

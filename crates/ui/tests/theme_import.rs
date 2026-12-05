@@ -31,9 +31,42 @@ fn ghostty_reads_the_five_keys_and_palette() {
 fn ghostty_ignores_bad_and_out_of_range_entries() {
     let c = parse_ghostty(
         "palette = 16=#000000\npalette = 200=#123456\npalette = 3=zzz\npalette = 99999999999999999999=#000000\n\
-         foreground = red\nbackground = #fff\npalette\n=\n",
+         foreground = reddish\nbackground = #fff\npalette\n=\n",
     );
     assert_eq!(c, ImportedColors::default());
+}
+
+/// Ruling R11: Ghostty takes X11 colour names; the basic ones (the eight ANSI names, gray /
+/// grey and the X11 light- variants) are read, in any case and spacing. Rarer X11 names are
+/// still skipped.
+#[test]
+fn ghostty_reads_basic_colour_names() {
+    let named = [
+        ("black", 0x000000),
+        ("red", 0xff0000),
+        ("green", 0x00ff00),
+        ("yellow", 0xffff00),
+        ("blue", 0x0000ff),
+        ("magenta", 0xff00ff),
+        ("cyan", 0x00ffff),
+        ("white", 0xffffff),
+        ("gray", 0xbebebe),
+        ("grey", 0xbebebe),
+        ("light blue", 0xadd8e6),
+        ("LightCyan", 0xe0ffff),
+        ("lightgreen", 0x90ee90),
+        ("light yellow", 0xffffe0),
+        ("light gray", 0xd3d3d3),
+        ("Light Grey", 0xd3d3d3),
+    ];
+    for (name, v) in named {
+        let c = parse_ghostty(&format!("background = {name}\npalette = 1={name}\n"));
+        assert_eq!(c.background, Some(hex(v)), "{name}");
+        assert_eq!(c.palette[1], Some(hex(v)), "{name}");
+    }
+    let c = parse_ghostty("background = papayawhip\nforeground = RED\n");
+    assert_eq!(c.background, None, "rare X11 names are skipped");
+    assert_eq!(c.foreground, Some(hex(0xff0000)));
 }
 
 #[test]

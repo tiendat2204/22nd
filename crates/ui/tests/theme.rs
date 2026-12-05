@@ -312,6 +312,54 @@ fn builtins_need_no_correction() {
         themes::correct(&mut c);
         assert_eq!(&c, t, "{}", t.name);
     }
+    // Ruling R6 (review C7): `derive` corrects, so the check above passes for any derived
+    // theme. Compare each derived built-in's text colours with their uncorrected derivation
+    // instead. The mockup cards do lean on the correction (faint and the status colours mostly
+    // fail 4.5:1 on `surface` / `selection` as mixed), so the moved colours are pinned here:
+    // a seed or mix change that moves another colour, or stops needing a move, fails.
+    const MOVED: &[(&str, &[&str])] = &[
+        ("high-contrast", &["faint", "error"]),
+        ("saigon-night", &["faint", "error", "accent_text"]),
+        ("moss", &["faint", "error"]),
+        ("amber", &["faint", "error"]),
+        (
+            "paper",
+            &["dim", "faint", "running", "waiting", "error", "accent_text"],
+        ),
+        (
+            "mint",
+            &["dim", "faint", "running", "waiting", "error", "accent_text"],
+        ),
+        (
+            "mist",
+            &["faint", "running", "waiting", "error", "accent_text"],
+        ),
+    ];
+    let seeds = themes::builtin_seeds();
+    assert_eq!(seeds.len(), MOVED.len());
+    for ((id, seed), (moved_id, moved)) in seeds.into_iter().zip(MOVED) {
+        assert_eq!(id, *moved_id);
+        let built = themes::find(id).expect(id);
+        let raw = themes::derive_uncorrected(&seed);
+        let text = |t: &Theme| {
+            [
+                ("fg", t.fg),
+                ("dim", t.dim),
+                ("faint", t.faint),
+                ("running", t.running),
+                ("waiting", t.waiting),
+                ("error", t.error),
+                ("accent_text", t.accent_text),
+            ]
+        };
+        for ((what, got), (_, want)) in text(built).into_iter().zip(text(&raw)) {
+            if moved.contains(&what) {
+                assert_ne!(got, want, "{id}: {what} no longer needs the correction");
+            } else {
+                assert_eq!(got, want, "{id}: {what} was corrected");
+            }
+        }
+    }
 }
 
 #[test]

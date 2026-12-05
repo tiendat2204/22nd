@@ -155,7 +155,9 @@ static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// The imported-theme folder, `<data root>/themes`: one `<slug>.theme` per theme, in Ghostty
 /// form with a `# name = …` first line.
 pub struct ThemeStore {
-    dir: PathBuf,
+    /// `None`: no data folder is known; nothing is read or written (never a relative
+    /// `themes/` in the working folder).
+    dir: Option<PathBuf>,
 }
 
 /// What [`ThemeStore::import`] added.
@@ -174,14 +176,19 @@ pub struct Imported {
 impl ThemeStore {
     pub fn new(data_root: &Path) -> Self {
         Self {
-            dir: data_root.join("themes"),
+            dir: Some(data_root.join("themes")),
         }
+    }
+
+    /// A store with no folder (the data root is unknown): imports work for this run only.
+    pub fn none() -> Self {
+        Self { dir: None }
     }
 
     /// Register every readable `*.theme` in the folder; how many were. A file that is not a
     /// regular file, is too large or is not a theme is skipped, and only its name is logged.
     pub fn load_all(&self) -> usize {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        let Some(Ok(entries)) = self.dir.as_ref().map(std::fs::read_dir) else {
             return 0;
         };
         let mut count = 0;
@@ -222,18 +229,18 @@ impl ThemeStore {
     /// extension, it is stored as `<slug>.theme` (replacing an earlier one with the same slug)
     /// and registered as `imported-<slug>`. Odd but valid files are corrected, not refused.
     ///
-    /// A file that cannot be read counts as [`ImportError::NotATheme`]. When the copy cannot be
+    /// A file that cannot be read is [`ImportError::Unreadable`]. When the copy cannot be
     /// written the theme is still registered for this run (and the failure logged): the owner
     /// sees it now, and a stored choice of it falls back next launch.
     pub fn import(&self, src: &Path) -> Result<Imported, ImportError> {
-        let meta = std::fs::metadata(src).map_err(|_| ImportError::NotATheme)?;
+        let meta = std::fs::metadata(src).map_err(|_| ImportError::Unreadable)?;
         if !meta.is_file() {
             return Err(ImportError::NotATheme);
         }
         if meta.len() > MAX_BYTES as u64 {
             return Err(ImportError::TooLarge);
         }
-        let bytes = read_capped(src).map_err(|_| ImportError::NotATheme)?;
+        let bytes = read_capped(src).map_err(|_| ImportError::Unreadable)?;
         let colors = parse(&bytes)?;
         let stem = src
             .file_stem()
@@ -261,17 +268,18 @@ impl ThemeStore {
     /// Write `<dir>/<slug>.theme` through a temp file in the same folder (never a `.theme`
     /// name, so [`Self::load_all`] cannot pick up a half-written one).
     fn write(&self, slug: &str, text: &str) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        let Some(dir) = &self.dir else {
+            return Err(std::io::Error::other("no data folder"));
+        };
+        std::fs::create_dir_all(dir)?;
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!(".{slug}.tmp-{}-{n}", std::process::id()));
+        let tmp = dir.join(format!(".{slug}.tmp-{}-{n}", std::process::id()));
         let written = (|| {
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp, self.dir.join(format!("{slug}.{EXT}")))
+            std::fs::rename(&tmp, dir.join(format!("{slug}.{EXT}")))
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -381,6 +389,43 @@ mod tests {
             .path()
             .join("themes/store-solarized-light.theme")
             .is_file());
+    }
+
+    /// Review C5: a file that cannot be read (gone, no permission) says so, not "no
+    /// background colour found"; a folder is still not a theme.
+    #[test]
+    fn unreadable_file_says_it_could_not_be_read() {
+        let (root, src) = (tempdir(), tempdir());
+        let store = ThemeStore::new(root.path());
+        let gone = store.import(&src.path().join("Gone.theme")).unwrap_err();
+        assert_eq!(gone, ImportError::Unreadable);
+        assert_eq!(gone.to_string(), "Couldn't read the file.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = source(src.path(), "Locked.theme", DRACULA);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root can read anything: only check where the permission holds.
+            if std::fs::read(&locked).is_err() {
+                assert_eq!(store.import(&locked), Err(ImportError::Unreadable));
+            }
+        }
+        assert_eq!(store.import(src.path()), Err(ImportError::NotATheme));
+    }
+
+    /// Review C4: with no data folder known the store reads and writes nothing (never a
+    /// relative `themes/` in the working folder); an import works for this run only.
+    #[test]
+    fn store_without_a_root_touches_no_folder() {
+        let src = tempdir();
+        let store = ThemeStore::none();
+        assert_eq!(store.load_all(), 0);
+        let got = store
+            .import(&source(src.path(), "Rootless", DRACULA))
+            .unwrap();
+        assert!(!got.stored, "nowhere to store it");
+        assert!(find(&got.id).is_some(), "it works for this run");
+        assert!(!Path::new("themes").exists(), "no relative themes/ folder");
     }
 
     /// Review Focus 1: UI text is corrected, terminal colours are kept.

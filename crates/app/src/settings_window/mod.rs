@@ -82,11 +82,6 @@ impl Page {
         Page::Notifications,
     ];
 
-    /// Drawn in the list (every page is, since phase 4 drew Themes).
-    pub fn visible(self) -> bool {
-        true
-    }
-
     pub fn title(self) -> &'static str {
         match self {
             Page::Accounts => "Accounts",
@@ -119,7 +114,7 @@ impl Page {
 
     /// Some row label matches the normalised `query`.
     fn hit(self, query: &str) -> bool {
-        self.visible() && self.labels().iter().any(|l| rows::matches(query, l))
+        self.labels().iter().any(|l| rows::matches(query, l))
     }
 
     /// The plate's fill, its rule when it needs one, and the icon.
@@ -155,9 +150,7 @@ pub struct PageCx<'a> {
     pub settings: &'a mut Settings,
     pub rows: &'a mut Rows,
     pub accounts: &'a mut AccountsPanel,
-    #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     pub notify: &'a mut NotifyGlue,
-    #[allow(dead_code, reason = "the pages of tasks 7 and 8 use it")]
     /// The data folder (General shows it).
     pub data_root: &'a Path,
     pub platform: Platform,
@@ -283,6 +276,9 @@ impl Nav {
     }
 
     fn ui(&mut self, ui: &mut Ui, daemon: DaemonRow, cx: &mut PageCx) -> NavOut {
+        // An open dropdown list closes on Esc without consuming it: that Esc is the list's
+        // (review A2). Read before the pages draw, while the list is still open.
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
         let mut full = ui.max_rect();
         if !full.is_finite() {
             full = Rect::from_min_size(full.min, vec2(860.0, 620.0));
@@ -300,7 +296,7 @@ impl Nav {
         let changed = self.page_ui(ui, right, cx);
         // A page with an open band (accounts) took its Esc already.
         let mut close = false;
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if !popup_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.query.is_empty() {
                 close = true;
             } else {
@@ -341,6 +337,9 @@ impl Nav {
             .id_salt("22nd-settings-search")
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
+            // The field's full height, text on its centre line (review A4).
+            .min_size(text_rect.size())
+            .align(Align2::LEFT_CENTER)
             .font(mono(13.0))
             .text_color(t().fg)
             .hint_text(
@@ -397,24 +396,22 @@ impl Nav {
         // Pages.
         let current = self.page();
         for page in Page::ALL {
-            if page.visible() {
-                let r = Rect::from_min_size(pos2(x0, y), vec2(w, NAV_ROW_H));
-                y += NAV_ROW_H + NAV_GAP;
-                let resp = ui.interact(r, Id::unique(("22nd-settings-nav", page)), Sense::click());
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Tab, true, page == current, page.title())
-                });
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.go(page);
-                }
-                nav_row(
-                    &painter,
-                    r,
-                    page,
-                    page == current,
-                    q.is_empty() || page.hit(&q),
-                );
+            let r = Rect::from_min_size(pos2(x0, y), vec2(w, NAV_ROW_H));
+            y += NAV_ROW_H + NAV_GAP;
+            let resp = ui.interact(r, Id::unique(("22nd-settings-nav", page)), Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Tab, true, page == current, page.title())
+            });
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.go(page);
             }
+            nav_row(
+                &painter,
+                r,
+                page,
+                page == current,
+                q.is_empty() || page.hit(&q),
+            );
             if page.group_break() {
                 y += GROUP_GAP;
             }
@@ -492,6 +489,15 @@ impl Nav {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                             page.show(ui, cx);
+                            // Its hits were labels it does not draw in this state (review
+                            // A3): say so rather than leave the page blank.
+                            if !cx.rows.query.is_empty() && cx.rows.hits == 0 {
+                                ui.label(
+                                    egui::RichText::new("No results")
+                                        .font(mono(13.0))
+                                        .color(t().faint),
+                                );
+                            }
                         });
                 });
         });
@@ -617,6 +623,15 @@ impl SettingsWindow {
         }
         if let Some(page) = page {
             self.nav.go(page);
+        }
+    }
+
+    /// Opens the window at launch (`TWENTY2ND_OPEN_SETTINGS=1`): in front of the main window,
+    /// which would otherwise come up over it.
+    pub fn open_at_launch(&mut self) {
+        self.open(None);
+        if let Some(state) = &mut self.state {
+            state.focus_after_first_pass();
         }
     }
 

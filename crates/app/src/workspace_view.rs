@@ -64,6 +64,27 @@ const MIN_GROUP: egui::Vec2 = egui::vec2(
     MIN_PANE.x + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
     group_view::BAR_H + MIN_PANE.y + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
 );
+
+/// A group's smallest size with its tabs at `position`: with a Left / Right column (at most
+/// `SIDE_TABS_MAX` of the group) the group is wide enough for a minimum pane beside it
+/// (review B4); its column is then over 120 px.
+fn min_group(position: TabBarPosition) -> egui::Vec2 {
+    match position {
+        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP,
+        TabBarPosition::Left | TabBarPosition::Right => egui::vec2(
+            MIN_GROUP.x / (1.0 - group_view::SIDE_TABS_MAX),
+            MIN_GROUP.y - group_view::BAR_H,
+        ),
+    }
+}
+
+/// Narrowest a group may be dragged to with its tabs at `position`.
+fn min_group_w(position: TabBarPosition) -> f32 {
+    match position {
+        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP_W,
+        TabBarPosition::Left | TabBarPosition::Right => min_group(position).x,
+    }
+}
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
@@ -73,6 +94,11 @@ const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How long the settings rest before `settings.json` is written.
 pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// The launcher's inset from the top left of the group's panes when it does not hang from a
+/// `+` plate.
+const LAUNCHER_INSET: f32 = 12.0;
+/// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
+const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
 
 fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
@@ -619,7 +645,7 @@ impl WorkspaceView {
         };
         // Screenshots and `scripts/measure-rss.sh`: Settings open from the first frame.
         if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
-            view.settings_window.open(None);
+            view.settings_window.open_at_launch();
         }
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
@@ -881,8 +907,16 @@ impl WorkspaceView {
             return;
         };
         let settings = lock_settings(&self.settings).clone();
+        if settings.unreadable {
+            // The owner's file could not be read at launch: these are defaults, and writing
+            // them would replace it (review A1).
+            return;
+        }
         if let Err(e) = settings.save(root) {
-            eprintln!("22nd: saving settings failed: {e}");
+            eprintln!("22nd: saving settings failed: {e}; trying again shortly");
+            // Due again `SETTINGS_SAVE_RETRY` from now (review A8).
+            self.settings_changed_at =
+                Some(Instant::now() + SETTINGS_SAVE_RETRY - SETTINGS_SAVE_DEBOUNCE);
         }
     }
 
@@ -978,12 +1012,7 @@ impl WorkspaceView {
         }
 
         let hidden = self.sidebar_hidden();
-        let strip_h = chrome::title_strip_height(
-            self.prefs.tab_bar_position,
-            self.prefs.tab_bar_behaviour,
-            self.platform,
-            hidden,
-        );
+        let strip_h = chrome::title_strip_height(self.prefs.tab_bar_behaviour, hidden);
         let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
         self.frame = frame;
         chrome::set_glass_opaque(&ctx, self.glass.then_some([frame.main, frame.status]));
@@ -1062,7 +1091,11 @@ impl WorkspaceView {
         let mut settings = lock_settings(&shared);
         let mut rows = Rows::default();
         let data_root = self.settings_root.clone().unwrap_or_default();
-        let themes = ThemeStore::new(&data_root);
+        // No root known: no store folder, never a relative `themes/` (review C4).
+        let themes = self
+            .settings_root
+            .as_deref()
+            .map_or_else(ThemeStore::none, ThemeStore::new);
         let mut cx = PageCx {
             settings: &mut settings,
             rows: &mut rows,
@@ -1641,6 +1674,7 @@ impl WorkspaceView {
     /// bar's split plates).
     fn split_group(&mut self, side: Side) {
         let area = self.groups_area;
+        let position = self.prefs.tab_bar_position;
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
@@ -1651,7 +1685,7 @@ impl WorkspaceView {
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
         if trial
-            .split_group(target, side, probe, area, MIN_GROUP)
+            .split_group(target, side, probe, area, min_group(position))
             .is_none()
         {
             self.message = Some("group too small to split".to_owned());
@@ -1662,7 +1696,7 @@ impl WorkspaceView {
         };
         let pane = self.layout.alloc_pane();
         if let Some(wt) = self.layout.worktrees.get_mut(&sel) {
-            wt.split_group(target, side, Tab::new(pane, id), area, MIN_GROUP);
+            wt.split_group(target, side, Tab::new(pane, id), area, min_group(position));
             wt.collapse_empty();
         }
         self.mark_changed();
@@ -2085,12 +2119,32 @@ impl WorkspaceView {
                 &tabs::TabBarOptions::new(("22nd-group-bar", g.0)),
             )
         });
-        // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
-        let anchor = plate.unwrap_or_else(|| {
-            Rect::from_min_size(
+        // The `+` sits in a bar at the group's top: hang the list under it. A bar Below, a
+        // side column or a lower group's bar would leave a cramped list at the bottom or in
+        // the column (review B2): hang it from the top of the group's panes instead.
+        let vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
+        let plate = plate
+            .filter(|p| !vertical && !hidden_bars && p.center().y <= self.groups_area.center().y);
+        let body = group.and_then(|g| {
+            self.group_bodies
+                .iter()
+                .find(|(id, _)| *id == g)
+                .map(|(_, body)| *body)
+        });
+        let anchor = plate.unwrap_or_else(|| match body {
+            Some(body) => Rect::from_min_size(
+                body.min + egui::vec2(LAUNCHER_INSET, 0.0),
+                egui::vec2(28.0, LAUNCHER_INSET),
+            ),
+            // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
+            None => Rect::from_min_size(
                 self.groups_area.min + egui::vec2(160.0, 0.0),
                 egui::vec2(28.0, group_view::BAR_H),
-            )
+            ),
         });
         self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
@@ -2627,7 +2681,22 @@ impl WorkspaceView {
         if self.prefs.tab_bar_behaviour == Visibility::Hidden {
             ui.painter_at(strip)
                 .rect_filled(strip, 0.0, chrome::chrome_bg(ui.ctx(), strip));
-            chrome::drag_area(ui, strip, egui::Id::unique("22nd-title-strip-drag"));
+            let hidden = self.sidebar_hidden();
+            // Windows with the sidebar hidden: the strip (36 px then) holds the toggle at its
+            // left end, the only mouse path back to the sidebar (ruling R7); the Mac's sits
+            // in the title cell.
+            let toggle = self.platform == Platform::Windows && hidden;
+            let mut drag = strip;
+            if toggle {
+                let slot = chrome::bar_toggle_slot(strip);
+                drag.min.x = slot.max.x;
+                if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                    && !self.epoch_pending
+                {
+                    self.run(Command::ToggleSidebar);
+                }
+            }
+            chrome::drag_area(ui, drag, egui::Id::unique("22nd-title-strip-drag"));
             return;
         }
         let toggle = self.platform == Platform::Windows;
@@ -2709,6 +2778,10 @@ impl WorkspaceView {
                 self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
             let corner = top_row && bar.max.x >= column.max.x - 0.5;
             let (visible, count, vertical) = if hidden_bars {
+                tabs::forget_new_plate(
+                    ui.ctx(),
+                    &tabs::TabBarOptions::new(("22nd-group-bar", id.0)),
+                );
                 (Vec::new(), self.group_tab_count(id), false)
             } else {
                 let (opts, count, action) =
@@ -2817,8 +2890,7 @@ impl WorkspaceView {
         let action = if tabs::bar_shown(ui, rect, self.prefs.tab_bar_behaviour) {
             tabs::show(ui, rect, &infos, active, &opts)
         } else {
-            tabs::show_idle(ui, rect, &opts);
-            None
+            tabs::show_idle(ui, rect, &opts)
         };
         if toggle {
             let slot = chrome::bar_toggle_slot(rect);
@@ -2884,6 +2956,7 @@ impl WorkspaceView {
 
     /// Hairlines between groups, each with a drag strip that moves it.
     fn group_dividers(&mut self, ui: &egui::Ui, column: Rect) {
+        let position = self.prefs.tab_bar_position;
         let Some(wt) = self
             .layout
             .selected
@@ -2903,10 +2976,10 @@ impl WorkspaceView {
                 let ratio = match (dir, area) {
                     // The ratio shares out the extent less the gap.
                     (Dir::Right, Some(a)) => {
-                        min_extent_ratio(ratio, a.width() - DIVIDER, MIN_GROUP_W)
+                        min_extent_ratio(ratio, a.width() - DIVIDER, min_group_w(position))
                     }
                     (Dir::Down, Some(a)) => {
-                        min_extent_ratio(ratio, a.height() - DIVIDER, MIN_GROUP.y)
+                        min_extent_ratio(ratio, a.height() - DIVIDER, min_group(position).y)
                     }
                     _ => ratio,
                 };
@@ -2957,6 +3030,7 @@ impl WorkspaceView {
     /// indexes may have shifted while it was dragged.
     fn drop_tab(&mut self, drag: &tabs::TabDrag, target: TabDrop) {
         let area = self.groups_area;
+        let position = self.prefs.tab_bar_position;
         let Some(wt) = self.selected_tabs_mut() else {
             return;
         };
@@ -2968,7 +3042,7 @@ impl WorkspaceView {
             TabDrop::Join { group } if group == from => false,
             TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
             TabDrop::Split { group, side } => wt
-                .move_tab_to_new_group(from, index, group, side, area, MIN_GROUP)
+                .move_tab_to_new_group(from, index, group, side, area, min_group(position))
                 .is_some(),
         };
         if moved {
@@ -4700,7 +4774,13 @@ mod tests {
         time: f64,
         /// The window size every frame runs at.
         size: egui::Vec2,
+        /// Held by the one test that runs a non-default UI text size (it is process-wide):
+        /// every other Harness frame waits for it (ruling R1 pattern).
+        text_size: Option<std::sync::RwLockWriteGuard<'static, ()>>,
     }
+
+    /// Every Harness frame reads under this lock; [`Harness::large_text`] writes under it.
+    static TEXT_SIZE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
         Worktree {
@@ -4870,10 +4950,33 @@ mod tests {
                 _dir: dir,
                 time: 0.0,
                 size: egui::vec2(1280.0, 800.0),
+                text_size: None,
             }
         }
 
+        /// From now on this harness draws with `size` (saved in its settings), holding the
+        /// text-size lock until it drops so no other Harness frame runs meanwhile; after each
+        /// of its frames the process-wide size goes back to Medium.
+        fn ui_text_size(&mut self, size: fonts::UiTextSize) {
+            if self.text_size.is_none() {
+                self.text_size = Some(TEXT_SIZE_LOCK.write().unwrap_or_else(|e| e.into_inner()));
+            }
+            lock_settings(&self.view.settings).ui_text_size = size;
+        }
+
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            let _read = self
+                .text_size
+                .is_none()
+                .then(|| TEXT_SIZE_LOCK.read().unwrap_or_else(|e| e.into_inner()));
+            let out = self.frame_unlocked(events);
+            if self.text_size.is_some() {
+                fonts::set_ui_text_size(fonts::UiTextSize::Medium);
+            }
+            out
+        }
+
+        fn frame_unlocked(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.1;
             let input = egui::RawInput {
                 events,
@@ -5907,6 +6010,40 @@ mod tests {
         assert!(!square_bg);
     }
 
+    /// Review B4: with the tabs in a Left / Right column a minimum group (split or dragged)
+    /// still holds a minimum pane beside a column of at least 120 px.
+    #[test]
+    fn a_minimum_group_with_a_side_column_still_holds_a_minimum_pane() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        for position in [
+            TabBarPosition::Above,
+            TabBarPosition::Below,
+            TabBarPosition::Left,
+            TabBarPosition::Right,
+        ] {
+            let min = min_group(position);
+            for w in [min.x, min_group_w(position)] {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, min.y));
+                let (bar, body) = group_view::bar_and_body(rect, position);
+                assert!(
+                    body.width() >= MIN_PANE.x + 2.0 * GAP - 0.01 || w == MIN_GROUP_W,
+                    "{position:?} {w}: body {body:?}"
+                );
+                if matches!(position, TabBarPosition::Left | TabBarPosition::Right) {
+                    assert!(
+                        body.width() >= MIN_PANE.x + 2.0 * GAP - 0.01,
+                        "{position:?} {w}"
+                    );
+                    assert!(bar.width() >= 120.0, "{position:?} {w}: column {bar:?}");
+                }
+                assert!(
+                    body.height() >= MIN_PANE.y + 2.0 * GAP - 0.01,
+                    "{position:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_minimum_group_still_holds_a_minimum_pane() {
         use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
@@ -6526,6 +6663,103 @@ mod tests {
         h.frame(vec![]);
         assert!(Settings::load(&root).cursor_blink);
         assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// Review A1: settings that came from an unreadable file are never saved over it this
+    /// run, neither after the debounce nor on drop.
+    #[test]
+    fn unreadable_settings_file_is_never_overwritten() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        std::fs::write(Settings::path(&root), "the owner's file").unwrap();
+        lock_settings(&h.view.settings).unreadable = true;
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_none(), "no retry either");
+        h.view.settings_changed();
+        let Harness { view, _dir, .. } = h;
+        drop(view);
+        assert_eq!(
+            std::fs::read_to_string(Settings::path(&root)).unwrap(),
+            "the owner's file"
+        );
+    }
+
+    /// Review A8: a failed save is retried later, not dropped.
+    #[test]
+    fn failed_settings_save_is_retried() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        let missing = root.join("not-yet");
+        h.view.settings_root = Some(missing.clone());
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(
+            h.view.settings_changed_at.is_some(),
+            "the save is still pending"
+        );
+        std::fs::create_dir(&missing).unwrap();
+        h.view.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+        h.frame(vec![]);
+        assert!(Settings::load(&missing).cursor_blink);
+        assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// Review B3 (T10): with Large UI text the sidebar head's meta line shows as much of the
+    /// root as with Medium (the head is a fixed block: its title and meta line keep their
+    /// token sizes), and the frame passes the shape audit.
+    #[test]
+    fn large_text_keeps_the_sidebar_head_and_passes_the_audit() {
+        let ws = MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/w/WebstormProjects/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/w/WebstormProjects/app", "main", true)],
+        )]);
+        let mut h = Harness::with(ws);
+        let meta = |out: &egui::FullOutput| {
+            fn walk(s: &egui::Shape, v: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+                    egui::Shape::Text(t) => v.push((
+                        t.galley.job.text.clone(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut v);
+            }
+            v.into_iter()
+                .find(|(t, _)| t.starts_with("01 REPOS"))
+                .expect("the head's meta line")
+        };
+        let (medium, _) = meta(&h.frame(vec![]));
+        assert!(medium.ends_with("PROJECTS"), "{medium}");
+        h.ui_text_size(fonts::UiTextSize::Large);
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert_eq!(fonts::ui_text_size(), fonts::UiTextSize::Medium, "restored");
+        let (large, at) = meta(&out);
+        assert_eq!(large, medium, "Large text cuts the root further");
+        let sidebar = h.view.frame.sidebar;
+        assert!(
+            at.max.x <= sidebar.max.x - twenty2nd_ui::tokens::LAYOUT_SIDE_PAD + 0.5,
+            "{at:?}"
+        );
+        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, false, None);
+        // The rest of the chrome does follow Large: the sidebar's rows grow.
+        assert!(lock_settings(&h.view.settings).ui_text_size == fonts::UiTextSize::Large);
     }
 
     /// The Harness pins Dark through the settings, whatever `TWENTY2ND_SCHEME` says.

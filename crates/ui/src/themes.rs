@@ -138,12 +138,22 @@ fn fill_states(t: &mut Theme) {
 /// A full theme from `seed`: UI chrome mixed from bg and fg, status colours from the ANSI
 /// palette, provider colours from 22nd Dark/Light; then [`correct`]ed.
 pub fn derive(seed: &ThemeSeed) -> Theme {
+    let mut t = derive_uncorrected(seed);
+    correct(&mut t);
+    fill_states(&mut t);
+    t.inactive_dim = default_inactive_dim(&t);
+    t
+}
+
+/// [`derive`]'s mixes before [`correct`] (and the fill states and dim level that follow it):
+/// what the tests compare the built-ins against (ruling R6).
+pub fn derive_uncorrected(seed: &ThemeSeed) -> Theme {
     let is_dark = seed.dark.unwrap_or_else(|| is_dark_bg(seed.bg));
     let base = if is_dark { dark() } else { light() };
     let (bg, fg) = (seed.bg, seed.fg);
     let accent = seed.accent.unwrap_or(seed.ansi[4]);
     let rule2 = mix(bg, fg, 0.11);
-    let mut t = Theme {
+    Theme {
         name: seed.name,
         dark: is_dark,
         bg,
@@ -182,11 +192,7 @@ pub fn derive(seed: &ThemeSeed) -> Theme {
         ansi: seed.ansi,
         repo_hues: base.repo_hues,
         inactive_dim: 1.0,
-    };
-    correct(&mut t);
-    fill_states(&mut t);
-    t.inactive_dim = default_inactive_dim(&t);
-    t
+    }
 }
 
 /// A theme in the registry, by its stable id (what `settings.json` stores).
@@ -210,7 +216,8 @@ fn card(name: &'static str, dark: bool, colours: [u32; 3], normal: [u32; 8]) -> 
     }
 }
 
-fn builtin_seeds() -> [(&'static str, ThemeSeed); 7] {
+/// The derived built-ins' ids and seeds (the mockup cards), in list order.
+pub fn builtin_seeds() -> [(&'static str, ThemeSeed); 7] {
     [
         (
             "high-contrast",

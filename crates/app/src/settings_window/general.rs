@@ -72,6 +72,15 @@ fn home() -> Option<std::path::PathBuf> {
     std::env::var_os(var).map(Into::into)
 }
 
+/// The Data folder row's text: `~/…` on the Mac, the plain path on Windows (no `~` form
+/// there, and `~/` would mix separators).
+fn data_folder_text(root: &Path, home: Option<&Path>, platform: Platform) -> String {
+    match platform {
+        Platform::Mac => tilde(root, home),
+        Platform::Windows => root.display().to_string(),
+    }
+}
+
 /// "checked just now", "checked 17m ago", "checked 3h ago", "checked 2d ago" (a clock that
 /// went back reads "just now").
 fn checked_text(at_unix: u64, now_unix: u64) -> String {
@@ -290,6 +299,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
     let settings = &mut *cx.settings;
     let notify = &mut *cx.notify;
     let data_root = cx.data_root;
+    let platform = cx.platform;
     icon_section(ui, rows, &mut settings.app_icon);
     section(ui, rows, "Startup");
     card(ui, rows, |ui, rows| {
@@ -310,7 +320,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
         ) {
             notify.update_config(|c| c.keep_awake = awake);
         }
-        let shown = tilde(data_root, home().as_deref());
+        let shown = data_folder_text(data_root, home().as_deref(), platform);
         if info_row(ui, rows, "Data folder", None, &shown).clicked() {
             reveal(data_root);
         }
@@ -454,6 +464,19 @@ mod tests {
         assert!(fx.source.urls().is_empty(), "a toggle sends nothing");
     }
 
+    /// Review A10: the Mac shows `~/…`; Windows shows the path as is (a `~/` prefix there
+    /// would mix separators and is not a Windows form).
+    #[test]
+    fn data_folder_text_per_platform() {
+        let root = Path::new("/home/me/data/22nd");
+        let home = Some(Path::new("/home/me"));
+        assert_eq!(data_folder_text(root, home, Platform::Mac), "~/data/22nd");
+        assert_eq!(
+            data_folder_text(root, home, Platform::Windows),
+            root.display().to_string()
+        );
+    }
+
     #[test]
     fn reveal_command_per_platform() {
         let p = Path::new("/data/22nd");
@@ -462,7 +485,9 @@ mod tests {
         assert_eq!(args, [OsString::from("/data/22nd")]);
         let (prog, args) = reveal_command(p, Platform::Windows);
         assert!(
-            prog.ends_with("\\explorer.exe") && prog.contains("Windows"),
+            // `%SystemRoot%` may be `C:\\WINDOWS` (review A7).
+            prog.to_lowercase().ends_with("\\explorer.exe")
+                && prog.to_lowercase().contains("windows"),
             "{prog}"
         );
         assert_eq!(args, [OsString::from("/data/22nd")]);

@@ -19,7 +19,8 @@ Glass" row ships (spec §9, call 9). A platform with no row in the Result table 
   Mica. The spike therefore sets `WGPU_BACKEND=dx12` and `WGPU_DX12_PRESENTATION_SYSTEM=Visual`
   (a DirectComposition swapchain, which supports alpha) unless they are already set; eframe
   reads both when it creates the wgpu instance. `--hwnd` keeps wgpu's defaults, to compare.
-  `cargo run -p twenty2nd-glass-spike --release --features glow -- --glow` uses eframe's
+  `cargo run --manifest-path spikes/glass/Cargo.toml --release --features glow -- --glow`
+  uses eframe's
   OpenGL renderer instead, as a fallback if the Visual swapchain fails.
 - The effect is applied once per change from `ui(.., frame)`, never per frame:
   - macOS: `apply_vibrancy(frame, NSVisualEffectMaterial::Sidebar,
@@ -50,10 +51,13 @@ Glass" row ships (spec §9, call 9). A platform with no row in the Result table 
 
 ## macOS: build, run, measure
 
+The spike is its own Cargo workspace (not a member of the repo's, so the app's builds never
+compile it). From the repo root:
+
 ```
-cargo build -p twenty2nd-glass-spike --release
-target/release/glass            # Glass
-target/release/glass --classic  # Classic
+cargo build --manifest-path spikes/glass/Cargo.toml --release
+spikes/glass/target/release/glass            # Glass
+spikes/glass/target/release/glass --classic  # Classic
 ```
 
 - RSS: `ps -o rss= -p <pid>` after 10 s idle in each mode. CPU: `ps -o %cpu=` once a second
@@ -69,7 +73,7 @@ target/release/glass --classic  # Classic
   Recording and Accessibility for the terminal and moves the mouse for about 25 s.
   ```
   swiftc -O spikes/glass/flash_probe.swift -o /tmp/flash_probe
-  target/release/glass & /tmp/flash_probe $! /tmp/glass-probe; kill %1
+  spikes/glass/target/release/glass & /tmp/flash_probe $! /tmp/glass-probe; kill %1
   ```
 
 ### macOS finding: the blur covers wgpu's layer
@@ -91,10 +95,9 @@ step.
 3. ```
    git clone <repo url> 22nd
    cd 22nd
-   git checkout ui-p4-t8
-   cargo run -p twenty2nd-glass-spike --release
+   cargo run --manifest-path spikes/glass/Cargo.toml --release
    ```
-   The first build takes a few minutes. Run it from a normal terminal so the `glass
+   `main` holds the spike (merged with phase 4). The first build takes a few minutes. Run it from a normal terminal so the `glass
    unavailable` / `mica failed` lines are visible (the spike opens no console of its own).
 4. What to try (Windows 11):
    1. Start it plainly (DX12 Visual swapchain). The title row reads `Glass (Mica)` (or `Glass (Acrylic)`). P1: put a colourful window

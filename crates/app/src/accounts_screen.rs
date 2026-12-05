@@ -48,6 +48,17 @@ pub const LABELS: &[&str] = &[
 /// The warning levels the dropdown offers.
 pub const WARNING_LEVELS: [u8; 4] = [60, 70, 80, 90];
 
+/// The warning dropdown's entries: the offered levels, plus `current` as its own entry when
+/// it is not one of them (a hand edit), as Interface's dimming dropdown does.
+pub fn warning_options(current: u8) -> Vec<(u8, String)> {
+    let mut levels = WARNING_LEVELS.to_vec();
+    if !levels.contains(&current) {
+        levels.push(current);
+        levels.sort_unstable();
+    }
+    levels.into_iter().map(|p| (p, format!("{p}%"))).collect()
+}
+
 const LOGO: f32 = 16.0;
 /// Text column of a block: right of the logo.
 const TEXT_X: f32 = LOGO + 8.0;
@@ -553,10 +564,7 @@ fn options(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel, events: &mut Vec<S
             events.push(ScreenEvent::ShowQuota(show));
         }
         let mut level = model.options.warning_level;
-        let labels: Vec<(u8, String)> = WARNING_LEVELS
-            .iter()
-            .map(|p| (*p, format!("{p}%")))
-            .collect();
+        let labels = warning_options(level);
         let choices: Vec<(u8, &str)> = labels.iter().map(|(p, s)| (*p, s.as_str())).collect();
         if rows::dropdown_row(
             ui,

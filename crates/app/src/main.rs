@@ -252,11 +252,13 @@ fn log_run_result(root: &std::path::Path, result: eframe::Result) -> eframe::Res
     result
 }
 
-/// The window icon at start (the bundle's Finder icon is `22nd.icns`). Auto assumes dark here;
-/// the first frame corrects it when the scheme is light.
+/// The window icon at start (the bundle's Finder icon is `22nd.icns`): an explicit scheme
+/// (`TWENTY2ND_SCHEME`, else the saved one) decides Auto's variant; Auto's system look is
+/// assumed dark and the first frame corrects it.
 fn startup_icon(settings: &settings::SharedSettings) -> egui::IconData {
-    let icon = settings.lock().unwrap_or_else(|e| e.into_inner()).app_icon;
-    app_icon::icon_data(app_icon::effective(icon, true))
+    let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+    let scheme = theme::scheme_override().unwrap_or(s.scheme);
+    app_icon::icon_data(app_icon::startup_variant(s.app_icon, scheme))
 }
 
 #[cfg_attr(

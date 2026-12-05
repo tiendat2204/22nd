@@ -78,6 +78,23 @@ fn cmd_comma_opens_settings_once_and_focuses_it() {
     assert!(out.viewport_output.contains_key(&settings_id()));
 }
 
+/// Review A5: Settings opened at launch (`TWENTY2ND_OPEN_SETTINGS=1`) is raised on the
+/// second pass, once the main window has come up over it.
+#[test]
+fn launch_time_open_focuses_settings_on_the_second_pass() {
+    let mut h = Harness::new();
+    native(&mut h);
+    h.view.settings_window.close();
+    h.view.settings_window.open_at_launch();
+    let out = h.frame(vec![]);
+    assert!(out.viewport_output.contains_key(&settings_id()));
+    assert_eq!(focus_sent(&out), 0, "the first pass creates the window");
+    let out = h.frame(vec![]);
+    assert_eq!(focus_sent(&out), 1, "the second raises it over the main window");
+    let out = h.frame(vec![]);
+    assert_eq!(focus_sent(&out), 0, "once");
+}
+
 /// Ctrl+, does the same on Windows; the launcher lists it as "Open settings".
 #[test]
 fn ctrl_comma_opens_settings_on_windows() {

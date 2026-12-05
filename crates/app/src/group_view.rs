@@ -25,7 +25,7 @@ const GHOST_PAD: f32 = 8.0;
 pub const SIDE_TABS_W: f32 = 200.0;
 
 /// A Left / Right column never takes more than this share of its group's width.
-const SIDE_TABS_MAX: f32 = 0.4;
+pub const SIDE_TABS_MAX: f32 = 0.4;
 
 /// A group's bar and body in `rect`, the bar at `position`: a `BAR_H` row over (Above) or
 /// under (Below) the body, or a `SIDE_TABS_W` column (at most 40 % of the group) beside it.

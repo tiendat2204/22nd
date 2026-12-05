@@ -24,5 +24,9 @@ objc2 = "0.6.5"
 # already in Cargo.lock. For the Windows run, see README.
 glow = ["eframe/glow"]
 
-[lints]
-workspace = true
+# Its own workspace (not a member of the repo's): build it with
+# `cargo build --manifest-path spikes/glass/Cargo.toml`. It keeps the app's winit patch.
+[workspace]
+
+[patch.crates-io]
+winit = { path = "../../vendor/winit" }

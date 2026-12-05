@@ -188,9 +188,6 @@ fn page_list_shows_themes() {
             "Notifications"
         ]
     );
-    let visible: Vec<Page> = Page::ALL.into_iter().filter(|p| p.visible()).collect();
-    assert!(visible.contains(&Page::Themes));
-    assert_eq!(visible.len(), 7);
     let ctx = Context::default();
     let mut fx = Fx::new();
     let mut win = sheet();
@@ -202,7 +199,7 @@ fn page_list_shows_themes() {
             .center()
             .y
     };
-    for p in &visible {
+    for p in &Page::ALL {
         y(*p);
     }
     // 30 px rows 2 px apart; 10 more at a group break (after General, after Themes).
@@ -389,10 +386,59 @@ fn search_without_hits_keeps_page() {
     }
 }
 
+/// Review A3: a search whose only hits are labels the page does not draw in its current state
+/// (here the Keychain row, drawn only with a usage service) says so in the page body instead
+/// of leaving it blank.
+#[test]
+fn search_with_no_drawn_hit_says_no_results_in_the_page() {
+    let ctx = Context::default();
+    let mut fx = Fx::new();
+    let mut win = sheet();
+    win.open(Some(Page::Accounts));
+    win.set_query("keychain");
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    assert_eq!(win.page(), Page::Accounts);
+    assert_eq!(fx.rows.hits, 0, "the row is not drawn here");
+    let body = panel().min.x + 220.0;
+    assert!(
+        texts(&out)
+            .iter()
+            .any(|(t, r, _)| t == "No results" && r.min.x > body),
+        "the page body says No results"
+    );
+    // A search with drawn hits has no such line.
+    win.set_query("cursor");
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(fx.rows.hits > 0);
+    assert!(!has_text(&out, "No results"));
+}
+
+/// Review A4: the search field's text (and its hint) sits on the field's vertical centre.
+#[test]
+fn search_text_is_vertically_centred() {
+    let ctx = Context::default();
+    let mut fx = Fx::new();
+    let mut win = sheet();
+    // Mac: 12 px padding plus 28 for the traffic lights, then a 30 px field.
+    let field_centre = panel().min.y + 12.0 + 28.0 + 15.0;
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    let (hint, _) = nav_text(&out, "Search settings").expect("the hint");
+    assert!(
+        (hint.center().y - field_centre).abs() <= 1.0,
+        "hint centre {} vs field {}",
+        hint.center().y,
+        field_centre
+    );
+    win.set_query("tab");
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    let (typed, _) = nav_text(&out, "tab").expect("the query");
+    assert!((typed.center().y - field_centre).abs() <= 1.0);
+}
+
 #[test]
 fn every_drawn_label_is_searchable() {
     let ctx = Context::default();
-    for page in Page::ALL.into_iter().filter(|p| p.visible()) {
+    for page in Page::ALL {
         let mut seen = std::collections::BTreeSet::new();
         for platform in [Platform::Mac, Platform::Windows] {
             let mut fx = Fx::new();
@@ -453,6 +499,29 @@ fn esc_closes_search_then_window() {
     win.set_query("tab");
     win.close();
     assert_eq!(win.query(), "");
+}
+
+/// Review A2: Esc that closes an open dropdown list closes only the list, not the window.
+#[test]
+fn esc_on_an_open_dropdown_keeps_settings_open() {
+    let ctx = Context::default();
+    let mut fx = Fx::new();
+    let mut win = sheet();
+    win.open(Some(Page::Terminal));
+    let out = frame(&ctx, &mut win, &mut fx, vec![]);
+    let (_, block, _) = texts(&out)
+        .into_iter()
+        .find(|(t, ..)| t == "Block")
+        .expect("the cursor style dropdown");
+    click(&ctx, &mut win, &mut fx, block.center());
+    frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(egui::Popup::is_any_open(&ctx), "the list is open");
+    frame(&ctx, &mut win, &mut fx, vec![esc()]);
+    frame(&ctx, &mut win, &mut fx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx), "Esc closed the list");
+    assert!(win.is_open(), "and left the window open");
+    frame(&ctx, &mut win, &mut fx, vec![esc()]);
+    assert!(!win.is_open(), "the next Esc closes the window");
 }
 
 #[test]

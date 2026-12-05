@@ -255,10 +255,6 @@ fn row_frame(
 }
 
 /// A switch (mockup `.tg`); true when clicked (and `value` flipped).
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Settings pages of tasks 7 to 9 draw with it")
-)]
 pub fn toggle_row(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -307,10 +303,6 @@ fn text_w(ui: &Ui, text: &str, font: FontId) -> f32 {
 }
 
 /// A segmented control (mockup `.seg`); true when another option was picked.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Settings pages of tasks 7 to 9 draw with it")
-)]
 pub fn segmented_row<T: Copy + PartialEq>(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -367,10 +359,6 @@ pub fn segmented_row<T: Copy + PartialEq>(
 
 /// A dropdown (an `egui::ComboBox` drawn as the mockup's `.pick`: the value in `dim` and a
 /// chevron, no frame); true when another option was picked.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Settings pages of tasks 7 to 9 draw with it")
-)]
 pub fn dropdown_row<T: Copy + PartialEq>(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -477,10 +465,6 @@ fn pick_icon(ui: &Ui, rect: Rect, _visuals: &egui::style::WidgetVisuals, _open: 
 }
 
 /// How a [`button_row`] button looks.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Settings pages of tasks 7 to 9 draw with it")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
     /// Accent fill (mockup `.btn.pri`).
@@ -492,10 +476,6 @@ pub enum ButtonKind {
 }
 
 /// A row of buttons (mockup `.btn`); the index of the one clicked.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Settings pages of tasks 7 to 9 draw with it")
-)]
 pub fn button_row(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -577,7 +557,12 @@ pub fn info_row(
         return ui.allocate_response(Vec2::ZERO, Sense::hover());
     }
     let font = mono(LABEL_SIZE);
-    let galley = ui.painter().layout_no_wrap(value.to_owned(), font, t().dim);
+    // A long value (the data folder's path) is cut with `…` so the label keeps its room
+    // (review A10).
+    let label_w = text_w(ui, label, font.clone());
+    let room = (ui.available_width() - 2.0 * PAD_X - GAP - label_w).max(40.0);
+    let value = crate::sidebar::fit(ui.painter(), value, font.clone(), room);
+    let galley = ui.painter().layout_no_wrap(value, font, t().dim);
     let r = row_frame(ui, rows, label, sub, galley.size());
     ui.painter().galley(r.control.min, galley, t().dim);
     ui.interact(
@@ -812,6 +797,49 @@ mod tests {
         });
         assert_eq!(value, Ab::Beta);
         assert!(changed);
+    }
+
+    /// Review A10: a value too long for the row is cut with `…`, and the label keeps its one
+    /// line.
+    #[test]
+    fn info_row_elides_a_long_value() {
+        let ctx = Context::default();
+        let long = "/a/very/long/data/folder/".repeat(12);
+        let out = pass(&ctx, vec![], &mut |ui| {
+            let mut rows = Rows::new("");
+            card(ui, &mut rows, |ui, rows| {
+                info_row(ui, rows, "Data folder", None, &long);
+            });
+        });
+        let mut found = Vec::new();
+        fn walk(s: &Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, &mut found);
+        }
+        let (_, label) = found
+            .iter()
+            .find(|(t, _)| t == "Data folder")
+            .expect("the label")
+            .clone();
+        let (value, at) = found
+            .iter()
+            .find(|(t, _)| t.starts_with("/a/very"))
+            .expect("the value")
+            .clone();
+        assert!(value.ends_with('…'), "{value}");
+        assert!(at.max.x <= 20.0 + 560.0, "inside the card");
+        assert!(at.min.x > label.max.x, "right of the label");
+        let line = ctx.fonts_mut(|f| f.row_height(&mono(LABEL_SIZE)));
+        assert!(label.height() <= line + 1.0, "the label is one line");
     }
 
     /// A dropdown row with a sub line takes its whole height: the next row starts below it.

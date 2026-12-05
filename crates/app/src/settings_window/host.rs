@@ -46,11 +46,23 @@ pub struct HostState {
     host: Host,
     /// Raise the window on the next pass (it was opened again while open).
     focus: bool,
+    /// Opened at launch: the main window comes up over a window created in the first pass,
+    /// so raise it on the second (review A5).
+    focus_after_first: bool,
 }
 
 impl HostState {
     pub fn new(host: Host) -> Self {
-        HostState { host, focus: false }
+        HostState {
+            host,
+            focus: false,
+            focus_after_first: false,
+        }
+    }
+
+    /// Opened at launch: raise the window on the pass after the one that creates it.
+    pub fn focus_after_first_pass(&mut self) {
+        self.focus_after_first = true;
     }
 
     /// Bring the open window to the front on the next pass (once).
@@ -146,6 +158,10 @@ fn show_viewport(
     if refocus {
         // Sent from the main pass, as an `open` while open does.
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+    if std::mem::take(&mut state.focus_after_first) {
+        state.focus = true;
+        ctx.request_repaint();
     }
     HostOut { close }
 }

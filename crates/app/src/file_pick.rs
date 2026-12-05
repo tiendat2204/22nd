@@ -94,12 +94,21 @@ fn pick_with(ctx: &egui::Context, mut cmd: Command) -> Receiver<Option<PathBuf>>
                 .ok()
                 .and_then(|o| chosen_path(o.status.success(), &o.stdout));
             let _ = tx.send(out);
-            ctx.request_repaint_of(viewport);
+            repaint_after_pick(&ctx, viewport);
         });
     if let Err(e) = spawned {
         eprintln!("22nd: cannot start the file picker: {e}");
     }
     rx
+}
+
+/// The pick answered: repaint the viewport that asked (Settings) and the main window, whose
+/// pass imports the picked file (review C6).
+fn repaint_after_pick(ctx: &egui::Context, viewport: egui::ViewportId) {
+    ctx.request_repaint_of(viewport);
+    if viewport != egui::ViewportId::ROOT {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 /// Ask the owner for a theme file without blocking: the answer (`None` when cancelled) comes
@@ -155,6 +164,22 @@ mod tests {
             chosen_path(true, "\u{feff}C:\\t\\x.theme\r\n".as_bytes()),
             Some(PathBuf::from("C:\\t\\x.theme"))
         );
+    }
+
+    /// Review C6: the answer repaints the viewport that asked (Settings) and the main one,
+    /// whose pass imports the picked file.
+    #[test]
+    fn answer_repaints_the_asker_and_the_main_window() {
+        use std::sync::{Arc, Mutex};
+        let ctx = egui::Context::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        ctx.set_request_repaint_callback(move |info| log.lock().unwrap().push(info.viewport_id));
+        let settings = egui::ViewportId::from_hash_of("22nd-settings");
+        repaint_after_pick(&ctx, settings);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&settings), "{seen:?}");
+        assert!(seen.contains(&egui::ViewportId::ROOT), "{seen:?}");
     }
 
     /// The pick runs off the UI thread and answers on the channel.
