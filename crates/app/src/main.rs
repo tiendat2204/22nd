@@ -111,6 +111,10 @@ fn start_view(
         .reopen_on_launch;
     let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout(), reopen);
     view.set_settings(settings, paths.root.clone());
+    view.set_updates(update_check::UpdateChecker::new(Arc::new(
+        update_check::CurlSource::default(),
+    )));
+    view.start_update_check(update_check::now_unix());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
     view.set_in_process(in_process);

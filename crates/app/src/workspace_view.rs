@@ -41,6 +41,7 @@ use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t, Scheme};
+use crate::update_check::{self, UpdateChecker, UpdateState};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
 use twenty2nd_ui::fonts;
@@ -506,6 +507,8 @@ pub struct WorkspaceView {
     launcher_group: Option<GroupId>,
     /// The Settings window (drawn last in `ui`, while open).
     settings_window: SettingsWindow,
+    /// The update check (General's card, the ⚙ badge and popover row).
+    updates: UpdateChecker,
     /// The terminals run in this process (no daemon): the Settings daemon row says so.
     in_process: bool,
     ctx: egui::Context,
@@ -601,6 +604,8 @@ impl WorkspaceView {
             popover: QuotaPopover::default(),
             launcher_group: None,
             settings_window: SettingsWindow::new(),
+            // No network until the app hands over the real source (`set_updates`).
+            updates: UpdateChecker::new(Arc::new(update_check::NoSource)),
             in_process: false,
             ctx: ctx.clone(),
         };
@@ -799,6 +804,44 @@ impl WorkspaceView {
         self.settings_root = Some(root);
     }
 
+    /// Use `updates` (the app's checker over `curl`; tests pass a fake source).
+    pub fn set_updates(&mut self, updates: UpdateChecker) {
+        self.updates = updates;
+    }
+
+    /// At launch, after `set_settings`: run the check when automatic checks are on and one is
+    /// due, else show the stored result without a request (only a result for the chosen
+    /// channel counts).
+    pub fn start_update_check(&mut self, now_unix: u64) {
+        let (auto, channel, last) = {
+            let s = lock_settings(&self.settings);
+            (
+                s.auto_update_check,
+                s.update_channel,
+                s.last_update_check.clone(),
+            )
+        };
+        match update_check::launch_action(auto, last.as_ref(), channel, now_unix) {
+            update_check::LaunchAction::Check => {
+                let ctx = self.ctx.clone();
+                self.updates.check(channel, now_unix, move || {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT)
+                });
+            }
+            update_check::LaunchAction::Restore => {
+                self.updates.restore_for(last.as_ref(), channel);
+            }
+        }
+    }
+
+    /// A finished check goes into `settings.json` (once, never a failure).
+    fn save_finished_update_check(&mut self) {
+        if let Some(done) = self.updates.take_finished() {
+            lock_settings(&self.settings).last_update_check = Some(done);
+            self.settings_changed();
+        }
+    }
+
     /// The terminals run in this process (`--in-process`, Windows today).
     pub fn set_in_process(&mut self, in_process: bool) {
         self.in_process = in_process;
@@ -956,6 +999,7 @@ impl WorkspaceView {
         self.dialog_ui(&ctx);
         self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
+        self.save_finished_update_check();
         self.maybe_save(now, &ctx);
         self.settings_window_ui(&ctx);
         // The accounts bands belong to the Settings Accounts page (it draws them); leaving
@@ -993,6 +1037,7 @@ impl WorkspaceView {
             notify: &mut self.notify,
             data_root: &data_root,
             platform: self.platform,
+            updates: &self.updates,
         };
         let changed = self.settings_window.show(ctx, daemon, &mut cx);
         drop(settings);
@@ -2347,13 +2392,21 @@ impl WorkspaceView {
             self.accounts.close_picker();
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
-        let out = self.popover.ui(ctx, gear, &mut self.accounts, usage);
-        if out.manage {
+        let update = match self.updates.state() {
+            UpdateState::Available { tag, .. } => Some(tag),
+            _ => None,
+        };
+        let out = self
+            .popover
+            .ui(ctx, gear, &mut self.accounts, usage, update.as_deref());
+        if out.update_details {
+            self.settings_window.open(Some(Page::General));
+        } else if out.manage {
             self.settings_window.open(Some(Page::Accounts));
         } else if out.open_settings {
             self.settings_window.open(None);
         }
-        if out.manage || out.open_settings {
+        if out.manage || out.open_settings || out.update_details {
             ctx.request_repaint();
         }
     }
@@ -2487,7 +2540,8 @@ impl WorkspaceView {
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
             gear_badge: crate::quota::needs_attention(&quota, self.prefs.quota_warning_level)
-                || self.accounts.needs_attention(),
+                || self.accounts.needs_attention()
+                || self.updates.update_available(),
             quota,
         }
     }

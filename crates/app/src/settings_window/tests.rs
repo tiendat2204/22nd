@@ -19,6 +19,7 @@ struct Fx {
     accounts: AccountsPanel,
     notify: NotifyGlue,
     root: tempfile::TempDir,
+    updates: crate::update_check::UpdateChecker,
 }
 
 impl Fx {
@@ -29,6 +30,9 @@ impl Fx {
             accounts: AccountsPanel::disabled(),
             notify: NotifyGlue::inert(),
             root: crate::test_env::tempdir(),
+            updates: crate::update_check::UpdateChecker::new(std::sync::Arc::new(
+                crate::update_check::NoSource,
+            )),
         }
     }
 
@@ -40,6 +44,7 @@ impl Fx {
             notify: &mut self.notify,
             data_root: self.root.path(),
             platform,
+            updates: &self.updates,
         }
     }
 }

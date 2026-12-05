@@ -30,6 +30,7 @@ use crate::accounts_panel::AccountsPanel;
 use crate::draw::mono;
 use crate::settings::Settings;
 use crate::shortcuts::Platform;
+use crate::update_check::UpdateChecker;
 use crate::workspace_view::notify_glue::NotifyGlue;
 
 /// The left column's width.
@@ -159,6 +160,8 @@ pub struct PageCx<'a> {
     /// The data folder (General shows it).
     pub data_root: &'a Path,
     pub platform: Platform,
+    /// The update checker (General's update card reads and starts it).
+    pub updates: &'a UpdateChecker,
 }
 
 /// Where the terminals live.

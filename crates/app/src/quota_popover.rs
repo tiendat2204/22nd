@@ -31,6 +31,8 @@ pub(crate) const INNER_RADII: [u8; 2] = [4, 6];
 const PAD: f32 = 12.0;
 const HEAD_H: f32 = 36.0;
 const BUSY_H: f32 = 22.0;
+/// The "Update available" row.
+const UPDATE_H: f32 = 36.0;
 const TOP_H: f32 = 26.0;
 const LABEL_H: f32 = 18.0;
 const BAR_ROW_H: f32 = 14.0;
@@ -57,6 +59,8 @@ pub struct PopoverOut {
     pub manage: bool,
     /// "Open Settings".
     pub open_settings: bool,
+    /// "Details" on the update row: open Settings on its General page.
+    pub update_details: bool,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +100,7 @@ impl QuotaPopover {
         anchor: Rect,
         accounts: &mut AccountsPanel,
         usage: &[ProviderUsage],
+        update: Option<&str>,
     ) -> PopoverOut {
         let mut out = PopoverOut::default();
         if !self.open {
@@ -123,7 +128,10 @@ impl QuotaPopover {
         // The popover never grows past the space above ⚙: the provider sections scroll, the
         // header and the buttons stay.
         let room = anchor.min.y - GAP - ctx.content_rect().min.y - MARGIN;
-        let fixed = HEAD_H + if busy.is_some() { BUSY_H } else { 0.0 } + BUTTONS_H;
+        let fixed = HEAD_H
+            + if update.is_some() { UPDATE_H } else { 0.0 }
+            + if busy.is_some() { BUSY_H } else { 0.0 }
+            + BUTTONS_H;
         let sections_h = (room - fixed).max(MIN_SECTIONS_H);
 
         let area = egui::Area::new(Id::unique("22nd-quota-popover"))
@@ -139,6 +147,9 @@ impl QuotaPopover {
                 let back = ui.painter().add(Shape::Noop);
                 if header(ui, &refreshed) {
                     accounts.act(AccountAction::Refresh);
+                }
+                if let Some(tag) = update {
+                    out.update_details = update_row(ui, tag);
                 }
                 if let Some(busy) = &busy {
                     let (r, _) = ui.allocate_exact_size(vec2(WIDTH, BUSY_H), Sense::hover());
@@ -208,7 +219,7 @@ impl QuotaPopover {
         if outside && !accounts.has_dialog() {
             self.close_with(accounts);
         }
-        if out.manage || out.open_settings {
+        if out.manage || out.open_settings || out.update_details {
             self.close_with(accounts);
         }
         out
@@ -219,6 +230,39 @@ impl QuotaPopover {
         self.open = false;
         accounts.close_picker();
     }
+}
+
+/// "Update available: <tag>" and a "Details" button; `true` when Details was clicked.
+fn update_row(ui: &mut egui::Ui, tag: &str) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(WIDTH, UPDATE_H), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.text(
+        pos2(r.min.x + PAD, r.center().y),
+        Align2::LEFT_CENTER,
+        format!("Update available: {tag}"),
+        mono(11.0),
+        t().fg,
+    );
+    let font = fonts::body();
+    let w = draw::width(&painter, "Details", font.clone()) + 20.0;
+    let btn = Rect::from_center_size(pos2(r.max.x - PAD - w / 2.0, r.center().y), vec2(w, 22.0));
+    let resp = ui.interact(btn, Id::unique("22nd-quota-popover-update"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Details"));
+    let fill = if resp.hovered() {
+        t().surface
+    } else {
+        t().card
+    };
+    painter.rect(
+        btn,
+        6.0,
+        fill,
+        egui::Stroke::new(1.0, t().rule),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(btn.center(), Align2::CENTER_CENTER, "Details", font, t().fg);
+    hline(&painter, r.max.y - 0.5, r.x_range(), t().rule2);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// Title, last refresh and the refresh button; `true` when refresh was clicked.
@@ -505,7 +549,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw, |ui| {
-                    popover.ui(ui.ctx(), anchor, &mut accounts, &[]);
+                    popover.ui(ui.ctx(), anchor, &mut accounts, &[], None);
                 });
                 out.textures_delta.clear();
                 last = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
@@ -563,7 +607,7 @@ mod tests {
             };
             let mut got = PopoverOut::default();
             let mut out = ctx.run_ui(raw, |ui| {
-                got = popover.ui(ui.ctx(), anchor, &mut accounts, &[]);
+                got = popover.ui(ui.ctx(), anchor, &mut accounts, &[], None);
             });
             out.textures_delta.clear();
             (got, out)
@@ -586,6 +630,7 @@ mod tests {
                 PopoverOut {
                     manage: false,
                     open_settings: true,
+                    update_details: false,
                 },
             ),
             (
@@ -593,6 +638,7 @@ mod tests {
                 PopoverOut {
                     manage: true,
                     open_settings: false,
+                    update_details: false,
                 },
             ),
         ] {

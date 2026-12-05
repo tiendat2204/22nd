@@ -207,6 +207,9 @@ pub(crate) mod tests {
         accounts: AccountsPanel,
         pub(crate) notify: NotifyGlue,
         pub(crate) root: tempfile::TempDir,
+        /// The update checker over a fake source: never the network.
+        pub(crate) updates: crate::update_check::UpdateChecker,
+        pub(crate) source: std::sync::Arc<crate::update_check::fake::FakeSource>,
         draw: fn(&mut egui::Ui, &mut PageCx),
     }
 
@@ -214,6 +217,10 @@ pub(crate) mod tests {
         pub(crate) fn new(draw: fn(&mut egui::Ui, &mut PageCx)) -> Fx {
             let ctx = Context::default();
             crate::theme::install_style(&ctx);
+            let source = crate::update_check::fake::FakeSource::new(&format!(
+                "v{}",
+                crate::update_check::RUNNING
+            ));
             Fx {
                 ctx,
                 settings: Settings::default(),
@@ -222,6 +229,8 @@ pub(crate) mod tests {
                 accounts: AccountsPanel::disabled(),
                 notify: NotifyGlue::inert(),
                 root: crate::test_env::tempdir(),
+                updates: crate::update_check::UpdateChecker::new(source.clone()),
+                source,
                 draw,
             }
         }
@@ -271,6 +280,7 @@ pub(crate) mod tests {
                 notify: &mut self.notify,
                 data_root: self.root.path(),
                 platform: self.platform,
+                updates: &self.updates,
             };
             let mut out = self.ctx.run_ui(input, |ui| {
                 ui.scope_builder(
@@ -286,7 +296,8 @@ pub(crate) mod tests {
             out
         }
 
-        pub(crate) fn click_at(&mut self, at: egui::Pos2) {
+        /// Click at `at`; the output of the pass that saw the release.
+        pub(crate) fn click_at(&mut self, at: egui::Pos2) -> FullOutput {
             let button = |pressed| Event::PointerButton {
                 pos: at,
                 button: PointerButton::Primary,
@@ -295,8 +306,9 @@ pub(crate) mod tests {
             };
             self.run(vec![Event::PointerMoved(at)]);
             self.run(vec![button(true)]);
-            self.run(vec![button(false)]);
+            let released = self.run(vec![button(false)]);
             self.run(vec![]);
+            released
         }
 
         /// The labelled row's text `text`, left to right order of drawing.
