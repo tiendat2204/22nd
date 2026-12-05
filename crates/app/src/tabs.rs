@@ -369,8 +369,6 @@ pub struct TabBarOptions {
     /// caller draws there.
     pub leading: f32,
     pub focus: BarFocus,
-    /// Width kept free at the bar's left end (e.g. for a sidebar toggle drawn by the caller).
-    pub leading: f32,
 }
 
 impl TabBarOptions {
@@ -385,7 +383,6 @@ impl TabBarOptions {
             drag_window: true,
             leading: 0.0,
             focus: BarFocus::Only,
-            leading: 0.0,
         }
     }
 
@@ -619,11 +616,6 @@ pub fn show(
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, t().bg);
-    // The leading slot is the caller's: the bar lives right of it.
-    let rect = Rect::from_min_max(
-        pos2((rect.min.x + opts.leading).min(rect.max.x), rect.min.y),
-        rect.max,
-    );
     let mut action = None;
     let font = title_font();
     let natural: Vec<f32> = tabs
