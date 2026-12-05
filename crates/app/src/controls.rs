@@ -4,8 +4,9 @@
 
 use eframe::egui::{self, Align, Layout, Rect, Response, Ui, UiBuilder};
 use twenty2nd_accounts::AccountStatus;
-use twenty2nd_proto::AgentState as ProtoState;
 use twenty2nd_ui::badge::{AgentState, BadgeKind};
+
+use crate::pane_status::PaneStatus;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::{PlateButton, Variant};
 
@@ -106,13 +107,16 @@ pub fn button(ui: &mut Ui, action: Action, small: bool) -> Response {
     p.show(ui).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The agent badge for a pane or worktree: waiting or attention → WAIT, running → RUN,
-/// no agent → IDLE.
-pub fn agent_state(state: ProtoState, attention: bool) -> AgentState {
-    match (state, attention) {
-        (ProtoState::Waiting, _) | (_, true) => AgentState::Wait,
-        (ProtoState::Running, _) => AgentState::Run,
-        (ProtoState::NoAgent, false) => AgentState::Idle,
+/// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
+/// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
+/// DONE, quiet → IDLE, no agent → no badge.
+pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
+    match status {
+        PaneStatus::None => None,
+        PaneStatus::Running => Some(AgentState::Run),
+        PaneStatus::Waiting => Some(AgentState::Wait),
+        PaneStatus::Done => Some(AgentState::Done),
+        PaneStatus::Idle => Some(AgentState::Idle),
     }
 }
 
@@ -226,11 +230,11 @@ mod tests {
 
     #[test]
     fn agent_badge_per_state() {
-        assert_eq!(agent_state(ProtoState::Running, false), AgentState::Run);
-        assert_eq!(agent_state(ProtoState::Running, true), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::Waiting, false), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::NoAgent, true), AgentState::Wait);
-        assert_eq!(agent_state(ProtoState::NoAgent, false), AgentState::Idle);
+        assert_eq!(agent_badge(PaneStatus::Running), Some(AgentState::Run));
+        assert_eq!(agent_badge(PaneStatus::Waiting), Some(AgentState::Wait));
+        assert_eq!(agent_badge(PaneStatus::Done), Some(AgentState::Done));
+        assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
+        assert_eq!(agent_badge(PaneStatus::None), None);
     }
 
     #[test]

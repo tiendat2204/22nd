@@ -583,7 +583,7 @@ fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
 }
 
 /// One frame with the OS window focused or not.
-fn frame_window(h: &mut Harness, focused: bool) {
+fn frame_window(h: &mut Harness, focused: bool) -> egui::FullOutput {
     h.time += 0.1;
     let mut input = egui::RawInput {
         time: Some(h.time),
@@ -601,6 +601,7 @@ fn frame_window(h: &mut Harness, focused: bool) {
     let view = &mut h.view;
     let mut out = h.ctx.run_ui(input, |ui| view.ui(ui));
     out.textures_delta.clear();
+    out
 }
 
 /// Set the agent status of `id` in the backend and the view.
@@ -680,4 +681,73 @@ fn a_run_ending_behind_the_accounts_screen_stays_done_until_seen() {
     h.frame(vec![]);
     // That frame showed the pane focused again: now it has been seen.
     assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
+}
+
+/// Painted texts equal to `text`.
+fn painted(out: &egui::FullOutput, text: &str) -> usize {
+    fn count(shape: &egui::Shape, text: &str) -> usize {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().map(|s| count(s, text)).sum(),
+            egui::Shape::Text(t) => usize::from(t.galley.text() == text),
+            _ => 0,
+        }
+    }
+    out.shapes.iter().map(|c| count(&c.shape, text)).sum()
+}
+
+/// Set `id`'s agent status with `attention` in the backend and the view.
+fn set_agent_attention(h: &mut Harness, id: SessionId, state: AgentState, attention: bool) {
+    set_agent(h, id, state);
+    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+        i.status.attention = attention;
+    }
+    h.view.infos.get_mut(&id).unwrap().status.attention = attention;
+}
+
+#[test]
+fn quiet_agents_after_unwatched_runs_are_done_everywhere() {
+    let mut h = two_groups();
+    let ids: Vec<SessionId> = group_sessions(&h).concat();
+    assert_eq!(ids.len(), 3);
+    // 22nd is in the background: no pane is watched while the agents run and go quiet.
+    for &id in &ids {
+        set_agent(&mut h, id, AgentState::Running);
+    }
+    frame_window(&mut h, false);
+    for &id in &ids {
+        set_agent(&mut h, id, AgentState::Waiting);
+    }
+    let out = frame_window(&mut h, false);
+    let model = h.view.sidebar_model();
+    let m = h.view.status_model(&model);
+    assert_eq!((m.running, m.waiting, m.done), (0, 0, 3));
+    for &id in &ids {
+        assert_eq!(h.view.pane_badge(id), Some(BadgeAgent::Done), "{id}");
+    }
+    assert_eq!(
+        h.view.focus_facts(0).state,
+        Some(BadgeAgent::Done),
+        "status-line agent fact"
+    );
+    // Painted: the two visible pane headers and the status-line fact; no WAIT anywhere.
+    assert_eq!(painted(&out, "DONE"), 3);
+    assert_eq!(painted(&out, "WAIT"), 0);
+}
+
+#[test]
+fn an_attention_agent_is_wait_everywhere() {
+    let mut h = two_groups();
+    let id = h.view.focused_pane_session().unwrap();
+    set_agent_attention(&mut h, id, AgentState::Running, true);
+    let out = frame_window(&mut h, true);
+    let model = h.view.sidebar_model();
+    let m = h.view.status_model(&model);
+    assert_eq!((m.running, m.waiting, m.done), (0, 1, 0));
+    assert_eq!(h.view.pane_badge(id), Some(BadgeAgent::Wait));
+    assert_eq!(h.view.focus_facts(0).state, Some(BadgeAgent::Wait));
+    // The other panes run no agent: no badge, no status-line fact for them.
+    for other in group_sessions(&h).concat().into_iter().filter(|s| *s != id) {
+        assert_eq!(h.view.pane_badge(other), None);
+    }
+    assert_eq!(painted(&out, "WAIT"), 2, "pane header and status-line fact");
 }

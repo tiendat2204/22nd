@@ -3,7 +3,7 @@
 //!
 //! Left: the `[22nd]` session plate, the selected worktree (`repo:branch`) and the tab list.
 //! Right, left to right: one usage-bar group per provider (logo, 5 h and weekly bars), the
-//! focused pane's facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/IDLE
+//! focused pane's facts (agent, state, account, branch, diff, pid, uptime), the RUN/WAIT/DONE
 //! counts, notices, `pty N` and the clock. When the window is narrow, segments are dropped lowest
 //! priority first ([`keep_by_priority`]); the tab list on the left goes before any of them.
 
@@ -57,9 +57,10 @@ pub struct StatusModel {
     pub location: Option<String>,
     pub tabs: Vec<String>,
     pub focus: Focus,
+    /// Sessions per status ([`crate::pane_status::PaneStatus`], ruling R7).
     pub running: usize,
     pub waiting: usize,
-    pub idle: usize,
+    pub done: usize,
     pub ptys: usize,
     pub clock: String,
     pub notices: Vec<Notice>,
@@ -231,7 +232,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
         vec![
             count(AgentState::Run, m.running),
             count(AgentState::Wait, m.waiting),
-            count(AgentState::Idle, m.idle),
+            count(AgentState::Done, m.done),
         ],
     ));
     for notice in &m.notices {
@@ -867,7 +868,7 @@ mod tests {
             focus: Focus::default(),
             running: 3,
             waiting: 3,
-            idle: 6,
+            done: 6,
             ptys: 14,
             clock: clock_text(9, 44),
             notices: Vec::new(),

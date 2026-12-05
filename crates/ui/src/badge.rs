@@ -15,6 +15,8 @@ use crate::tokens::*;
 pub enum AgentState {
     Run,
     Wait,
+    /// The agent finished while nobody watched its pane (green, like running).
+    Done,
     Idle,
     Unknown,
 }
@@ -22,7 +24,7 @@ pub enum AgentState {
 /// What a badge reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BadgeKind<'a> {
-    /// `RUN` / `WAIT` / `IDLE` / `UNKNOWN`.
+    /// `RUN` / `WAIT` / `DONE` / `IDLE` / `UNKNOWN`.
     Agent(AgentState),
     /// Status-line count of agents in a state: icon + `n` on the state's plate.
     AgentCount(AgentState, u32),
@@ -116,6 +118,11 @@ fn agent(t: &Theme, state: AgentState) -> (BadgeFill, Color32, Icon) {
             t.ink_on(t.waiting),
             Icon::BellDot,
         ),
+        AgentState::Done => (
+            BadgeFill::Solid(t.running),
+            t.ink_on(t.running),
+            Icon::CircleCheck,
+        ),
         AgentState::Idle => (BadgeFill::Solid(t.surface), t.dim, Icon::CircleDashed),
         AgentState::Unknown => (BadgeFill::Hatch, t.faint, Icon::CircleHelp),
     }
@@ -207,6 +214,7 @@ pub fn badge_text(kind: &BadgeKind) -> String {
     let raw = match *kind {
         BadgeKind::Agent(AgentState::Run) => "run".to_owned(),
         BadgeKind::Agent(AgentState::Wait) => "wait".to_owned(),
+        BadgeKind::Agent(AgentState::Done) => "done".to_owned(),
         BadgeKind::Agent(AgentState::Idle) => "idle".to_owned(),
         BadgeKind::Agent(AgentState::Unknown) | BadgeKind::AccountUnknown => "unknown".to_owned(),
         BadgeKind::AgentCount(_, n) | BadgeKind::Ahead(n) | BadgeKind::Behind(n) => n.to_string(),

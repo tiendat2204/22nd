@@ -61,6 +61,7 @@ fn all() -> Vec<BadgeKind<'static>> {
         Agent(Run),
         Agent(Wait),
         Agent(Idle),
+        Agent(Done),
         Agent(Unknown),
         Dirty(3),
         Dirty(0),
@@ -82,6 +83,7 @@ fn all() -> Vec<BadgeKind<'static>> {
         AgentCount(Run, 3),
         AgentCount(Wait, 3),
         AgentCount(Idle, 6),
+        AgentCount(Done, 2),
     ]
 }
 
@@ -317,6 +319,16 @@ fn badge_text_reads_in_both_themes() {
             assert!(ratio >= 4.5, "{} {kind:?}: {ratio:.2}", theme.name);
         }
     }
+    // DONE: the running colour (the agent finished while nobody looked), its own icon.
+    for theme in [dark(), light()] {
+        let done = badge_look_in(theme, &BadgeKind::Agent(AgentState::Done));
+        assert_eq!(done.fill, BadgeFill::Solid(theme.running), "{}", theme.name);
+        assert_eq!(done.text, theme.ink_on(theme.running), "{}", theme.name);
+        assert_eq!(done.icon, Some(Icon::CircleCheck));
+        let count = badge_look_in(theme, &BadgeKind::AgentCount(AgentState::Done, 2));
+        assert_eq!(count.fill, done.fill);
+    }
+    assert_eq!(badge_text(&BadgeKind::Agent(AgentState::Done)), "DONE");
     // The RUN badge in 22nd Light: light ink on the dark green fill.
     let run = badge_look_in(light(), &BadgeKind::Agent(AgentState::Run));
     assert_eq!(run.fill, BadgeFill::Solid(light().running));

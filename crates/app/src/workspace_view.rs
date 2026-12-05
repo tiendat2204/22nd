@@ -1808,11 +1808,7 @@ impl WorkspaceView {
                     let Some(&(pane, session)) = tab.leaves().first() else {
                         continue;
                     };
-                    let state = self.infos.get(&session).and_then(|i| {
-                        i.status
-                            .agent
-                            .map(|_| controls::agent_state(i.status.state, i.status.attention))
-                    });
+                    let state = self.pane_badge(session);
                     tabs.push(launcher::Entry {
                         target: launcher::Target::Tab {
                             worktree: path.clone(),
@@ -1826,15 +1822,14 @@ impl WorkspaceView {
                     });
                 }
             }
-            let (state, attention) = self.agent_of(path);
+            let state = controls::agent_badge(self.status_of(path));
             worktrees.push(launcher::Entry {
                 target: launcher::Target::Worktree(path.clone()),
                 icon: Icon::FolderGit2,
                 label: branch.unwrap_or_else(|| dir_name(path)),
                 detail: repo,
                 hint: String::new(),
-                state: (state != AgentState::NoAgent)
-                    .then(|| controls::agent_state(state, attention)),
+                state,
             });
         }
         launcher::Input {
@@ -2130,8 +2125,8 @@ impl WorkspaceView {
         self.pane_statuses = next;
     }
 
-    /// The worktree's mark: the most urgent of its sessions'.
-    fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+    /// The worktree's status: the most urgent of its sessions'.
+    fn status_of(&self, wt: &Path) -> PaneStatus {
         let tag = tag_of(wt);
         pane_status::most_urgent(
             self.infos
@@ -2139,7 +2134,20 @@ impl WorkspaceView {
                 .filter(|i| i.tag == tag)
                 .filter_map(|i| self.pane_statuses.get(&i.id).copied()),
         )
-        .into()
+    }
+
+    /// The worktree's mark: the most urgent of its sessions'.
+    fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
+        self.status_of(wt).into()
+    }
+
+    /// The agent badge of session `id`'s pane (pane header, status-line fact, launcher), from
+    /// the same tracked status as the sidebar marks; `None` without an agent.
+    fn pane_badge(&self, id: SessionId) -> Option<BadgeAgent> {
+        self.pane_statuses
+            .get(&id)
+            .copied()
+            .and_then(controls::agent_badge)
     }
 
     fn status_counts(&self) -> StatusCounts {
@@ -2155,31 +2163,16 @@ impl WorkspaceView {
         c
     }
 
-    fn agent_of(&self, wt: &Path) -> (AgentState, bool) {
-        let tag = tag_of(wt);
-        sidebar::worktree_agent_state(
-            self.infos
-                .values()
-                .filter(|i| i.tag == tag)
-                .map(|i| &i.status),
-        )
-    }
-
     fn sidebar_model(&self) -> SidebarModel {
         let selected = self.layout.selected.as_deref();
-        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| {
-            let (state, attention) = self.agent_of(path);
-            WorktreeRow {
-                path: path.to_owned(),
-                label,
-                dirty,
-                state,
-                attention,
-                mark: self.mark_of(path),
-                selected: selected == Some(path),
-                unread: self.notify.has_unread(&tag_of(path)),
-                deletable,
-            }
+        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| WorktreeRow {
+            path: path.to_owned(),
+            label,
+            dirty,
+            mark: self.mark_of(path),
+            selected: selected == Some(path),
+            unread: self.notify.has_unread(&tag_of(path)),
+            deletable,
         };
         let repos = self
             .snapshot
@@ -2636,11 +2629,10 @@ impl WorkspaceView {
                 }
             }
             match info {
-                Some(i) if i.status.agent.is_some() && i.exit.is_none() => {
-                    badge(
-                        ui,
-                        BadgeKind::Agent(controls::agent_state(i.status.state, i.status.attention)),
-                    );
+                Some(i) if i.exit.is_none() => {
+                    if let Some(state) = self.pane_badge(session) {
+                        badge(ui, BadgeKind::Agent(state));
+                    }
                 }
                 None => {
                     badge(ui, BadgeKind::Agent(BadgeAgent::Unknown));
@@ -2712,10 +2704,7 @@ impl WorkspaceView {
             return f;
         };
         if let Some(info) = self.infos.get(&id) {
-            f.state = Some(controls::agent_state(
-                info.status.state,
-                info.status.attention,
-            ));
+            f.state = self.pane_badge(id);
             if let Some(agent) = info.status.agent {
                 let (name, tool) = match agent {
                     AgentKind::Claude => ("claude", Tool::Claude),
@@ -2765,11 +2754,10 @@ impl WorkspaceView {
     }
 
     fn status_model(&self, model: &SidebarModel) -> StatusModel {
-        let totals = model.totals();
         let mut m = StatusModel {
-            running: totals.running,
-            waiting: totals.waiting,
-            idle: totals.idle,
+            running: model.counts.running,
+            waiting: model.counts.waiting,
+            done: model.counts.done,
             ptys: self.infos.len(),
             ..StatusModel::default()
         };

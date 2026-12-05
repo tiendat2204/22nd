@@ -8,7 +8,6 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Painter, Rangef, Rect, Sense,
 };
 use twenty2nd_accounts::Tool;
-use twenty2nd_proto::{AgentState, AgentStatus};
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::logos::Logo;
@@ -79,22 +78,6 @@ const ACCT_LOGO: f32 = 13.0;
 const ACCT_LOGO_GAP: f32 = 5.0;
 const ACCT_GAP: f32 = 10.0;
 
-/// Worktree-level agent state from its sessions: Waiting beats Running beats NoAgent;
-/// attention when any session wants it.
-pub fn worktree_agent_state<'a>(it: impl Iterator<Item = &'a AgentStatus>) -> (AgentState, bool) {
-    let mut state = AgentState::NoAgent;
-    let mut attention = false;
-    for s in it {
-        attention |= s.attention;
-        state = match (state, s.state) {
-            (AgentState::Waiting, _) | (_, AgentState::Waiting) => AgentState::Waiting,
-            (AgentState::Running, _) | (_, AgentState::Running) => AgentState::Running,
-            _ => AgentState::NoAgent,
-        };
-    }
-    (state, attention)
-}
-
 /// One worktree row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorktreeRow {
@@ -103,8 +86,6 @@ pub struct WorktreeRow {
     pub label: String,
     /// Uncommitted files; `None` when unknown (folder, not yet loaded).
     pub dirty: Option<u32>,
-    pub state: AgentState,
-    pub attention: bool,
     /// The most urgent status mark of the worktree's sessions; `None` without an agent.
     pub mark: Option<MarkKind>,
     pub selected: bool,
@@ -156,9 +137,6 @@ pub struct SidebarModel {
 pub struct Totals {
     pub repos: usize,
     pub trees: usize,
-    pub running: usize,
-    pub waiting: usize,
-    pub idle: usize,
     pub dirty: u32,
 }
 
@@ -176,11 +154,6 @@ impl SidebarModel {
         for w in rows {
             t.trees += 1;
             t.dirty += w.dirty.unwrap_or(0);
-            match (w.state, w.attention) {
-                (AgentState::Waiting, _) | (_, true) => t.waiting += 1,
-                (AgentState::Running, false) => t.running += 1,
-                (AgentState::NoAgent, false) => t.idle += 1,
-            }
         }
         t
     }
@@ -1039,48 +1012,15 @@ pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twenty2nd_proto::AgentKind;
     use twenty2nd_ui::theme::{contrast, dark, light};
     use twenty2nd_ui::tokens::FONT_CAP_SIZE;
 
-    fn st(state: AgentState, attention: bool) -> AgentStatus {
-        AgentStatus {
-            agent: (state != AgentState::NoAgent).then_some(AgentKind::Claude),
-            state,
-            attention,
-        }
-    }
-
     #[test]
-    fn worktree_agent_state_prioritizes_waiting() {
-        let none: [AgentStatus; 0] = [];
-        assert_eq!(
-            worktree_agent_state(none.iter()),
-            (AgentState::NoAgent, false)
-        );
-        let v = [
-            st(AgentState::Running, false),
-            st(AgentState::NoAgent, false),
-        ];
-        assert_eq!(worktree_agent_state(v.iter()), (AgentState::Running, false));
-        let v = [
-            st(AgentState::Running, false),
-            st(AgentState::Waiting, false),
-            st(AgentState::Running, true),
-        ];
-        assert_eq!(worktree_agent_state(v.iter()), (AgentState::Waiting, true));
-        let v = [st(AgentState::NoAgent, true)];
-        assert_eq!(worktree_agent_state(v.iter()), (AgentState::NoAgent, true));
-    }
-
-    #[test]
-    fn totals_count_rows_by_state() {
-        let row = |state, attention, dirty| WorktreeRow {
+    fn totals_count_rows() {
+        let row = |dirty| WorktreeRow {
             path: "/x".into(),
             label: "x".into(),
             dirty,
-            state,
-            attention,
             mark: None,
             selected: false,
             unread: false,
@@ -1093,14 +1033,10 @@ mod tests {
                 collapsed: false,
                 can_branch: true,
                 error: None,
-                worktrees: vec![
-                    row(AgentState::Running, false, Some(3)),
-                    row(AgentState::Running, true, Some(1)),
-                    row(AgentState::NoAgent, false, None),
-                ],
+                worktrees: vec![row(Some(3)), row(Some(1)), row(None)],
                 lang: None,
             }],
-            other: vec![row(AgentState::Waiting, false, Some(0))],
+            other: vec![row(Some(0))],
             ..SidebarModel::default()
         };
         assert_eq!(
@@ -1108,9 +1044,6 @@ mod tests {
             Totals {
                 repos: 1,
                 trees: 4,
-                running: 1,
-                waiting: 2,
-                idle: 1,
                 dirty: 4
             }
         );
@@ -1127,8 +1060,6 @@ mod tests {
             path: format!("/w/{label}").into(),
             label: label.into(),
             dirty,
-            state: AgentState::NoAgent,
-            attention: false,
             mark,
             selected,
             unread: false,
