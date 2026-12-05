@@ -30,7 +30,7 @@ use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
-use crate::settings::{Prefs, Settings, SharedSettings};
+use crate::settings::{Outline, PaneStyle, Prefs, Settings, SharedSettings, Visibility};
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
@@ -2738,6 +2738,8 @@ impl WorkspaceView {
             }
         }
         let mut out = PaneClicks::default();
+        let prefs = self.prefs;
+        let metrics = pane_metrics(prefs.pane_style);
         let zoomable = tab.leaves().len() > 1;
         for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
@@ -2751,22 +2753,38 @@ impl WorkspaceView {
             let focused = pane == tab.focused && group_focused;
             let fill = if focused { t().pane } else { t().pane_inactive };
             painter.rect_filled(rect, pane_radius(), fill);
-            let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
+            // Hidden gives the terminal the whole pane; OnHover keeps the row so the grid
+            // never resizes when the pointer comes and goes.
+            let head_h = if prefs.pane_header == Visibility::Hidden {
+                0.0
+            } else {
+                metrics.header_h
+            };
+            let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), head_h));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let zoomed = tab.zoomed == Some(pane);
-            if let Some(cmd) = self.pane_header(
-                ui,
-                head,
-                (group, pane),
-                session,
-                focused,
-                (zoomed, zoomable),
-            ) {
-                out.header = Some((pane, cmd));
+            let show_head = match prefs.pane_header {
+                Visibility::Always => true,
+                Visibility::OnHover => ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+                    rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+                }),
+                Visibility::Hidden => false,
+            };
+            if show_head {
+                if let Some(cmd) = self.pane_header(
+                    ui,
+                    head,
+                    (group, pane),
+                    session,
+                    focused,
+                    (zoomed, zoomable),
+                ) {
+                    out.header = Some((pane, cmd));
+                }
             }
             if is_provisional(session) {
                 if focused {
-                    outline_pane(&painter, rect);
+                    outline_pane(&painter, rect, prefs.active_outline);
                 }
                 painter.text(
                     body.center(),
@@ -2791,14 +2809,15 @@ impl WorkspaceView {
                 && !self.accounts.has_dialog()
                 && self.launcher.is_none()
                 && !self.popover.is_open();
-            view.set_pane(fill, if focused { 1.0 } else { inactive_text(t()) });
+            let level = if focused { 1.0 } else { prefs.dim_level(t()) };
+            view.set_pane(fill, level, metrics.pad);
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 out.focus = Some(pane);
             }
             if focused {
                 // Over the terminal, which draws to the same layer.
-                outline_pane(&painter, rect);
+                outline_pane(&painter, rect, prefs.active_outline);
             }
         }
         // Dividers last so their drag strips sit above the terminals. Nothing is drawn: the
@@ -4004,23 +4023,40 @@ fn pane_radius() -> egui::CornerRadius {
     egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
 }
 
-/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity):
-/// 55 % in Dark; 62 % in Light, where 55 % would leave the default text under 4.5:1 on the
-/// inactive pane (ruling R6 over spec §5).
-fn inactive_text(theme: &twenty2nd_ui::theme::Theme) -> f32 {
-    if theme.dark {
-        0.55
-    } else {
-        0.62
+/// Pane sizes that follow the pane style (spec §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneMetrics {
+    /// The header row's height.
+    pub header_h: f32,
+    /// The terminal grid's inset inside the pane body.
+    pub pad: f32,
+}
+
+/// Comfortable 36 / 16, Compact 26 / 8.
+pub fn pane_metrics(style: PaneStyle) -> PaneMetrics {
+    match style {
+        PaneStyle::Comfortable => PaneMetrics {
+            header_h: PANE_HEAD_H,
+            pad: twenty2nd_ui::tokens::LAYOUT_PANE_PAD,
+        },
+        PaneStyle::Compact => PaneMetrics {
+            header_h: 26.0,
+            pad: 8.0,
+        },
     }
 }
 
-/// The keyboard focus: a 1.5 pt accent line just inside the pane's rounded edge.
-fn outline_pane(painter: &egui::Painter, rect: Rect) {
+/// The keyboard focus: a 1.5 pt line just inside the pane's rounded edge, in the chosen colour.
+fn outline_pane(painter: &egui::Painter, rect: Rect, outline: Outline) {
+    let color = match outline {
+        Outline::Accent => t().accent,
+        Outline::White => t().fg,
+        Outline::Off => return,
+    };
     painter.rect_stroke(
         rect,
         pane_radius(),
-        egui::Stroke::new(1.5, t().accent),
+        egui::Stroke::new(1.5, color),
         egui::StrokeKind::Inside,
     );
 }

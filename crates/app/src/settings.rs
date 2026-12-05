@@ -373,13 +373,6 @@ pub struct Prefs {
 impl Prefs {
     /// How strongly an inactive pane's text shows, 0..=1: the theme default (Dark 0.55,
     /// Light 0.62, ruling R17) or the chosen percentage.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "read by the Settings pages and the panes (phase 3)"
-        )
-    )]
     pub fn dim_level(&self, theme: &Theme) -> f32 {
         match self.inactive_dimming {
             Some(p) => f32::from(p) / 100.0,

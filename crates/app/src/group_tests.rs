@@ -1426,7 +1426,7 @@ fn run_age_comes_from_the_process_start() {
 fn inactive_pane_text_meets_contrast_in_both_themes() {
     use twenty2nd_ui::theme::{contrast, dark, dim_toward, light};
     for th in [dark(), light()] {
-        let c = dim_toward(th.term_fg, th.pane_inactive, inactive_text(th));
+        let c = dim_toward(th.term_fg, th.pane_inactive, Prefs::default().dim_level(th));
         assert!(
             contrast(c, th.pane_inactive) >= 4.5,
             "{}: {:.2}",
@@ -1434,8 +1434,8 @@ fn inactive_pane_text_meets_contrast_in_both_themes() {
             contrast(c, th.pane_inactive)
         );
     }
-    assert_eq!(inactive_text(dark()), 0.55);
-    assert_eq!(inactive_text(light()), 0.62);
+    assert_eq!(Prefs::default().dim_level(dark()), 0.55);
+    assert_eq!(Prefs::default().dim_level(light()), 0.62);
 }
 
 #[test]
@@ -1684,4 +1684,109 @@ fn windows_toggle_stays_reachable_over_changes() {
         assert_eq!(h.view.sidebar_hidden(), !hidden, "the toggle works over CHANGES");
         assert!(h.view.changes.is_some(), "CHANGES stays open");
     }
+}
+
+fn set_prefs(h: &mut Harness, f: impl FnOnce(&mut Settings)) {
+    f(&mut lock_settings(&h.view.settings));
+    h.frame(vec![]);
+}
+
+fn grid_of(h: &Harness, s: SessionId) -> twenty2nd_term::Size {
+    h.view.views[&s].last_size().expect("sized")
+}
+
+/// Stroke colours of the 1.5 pt pane outlines painted.
+fn outline_colors(out: &egui::FullOutput) -> Vec<Color32> {
+    fn walk(s: &egui::Shape, v: &mut Vec<Color32>) {
+        match s {
+            egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+            egui::Shape::Rect(r) if r.stroke.width == 1.5 => v.push(r.stroke.color),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+    v
+}
+
+#[test]
+fn pane_metrics_values() {
+    assert_eq!(pane_metrics(PaneStyle::Comfortable), PaneMetrics { header_h: 36.0, pad: 16.0 });
+    assert_eq!(pane_metrics(PaneStyle::Compact), PaneMetrics { header_h: 26.0, pad: 8.0 });
+}
+
+#[test]
+fn compact_style_shrinks_header_and_padding() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    let before = grid_of(&h, left_s);
+    set_prefs(&mut h, |s| s.pane_style = PaneStyle::Compact);
+    let out = h.frame(vec![]);
+    let rect = pane_rects(&h)[0].1;
+    let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 26.0));
+    let title_y = texts_in(&out, head).iter().map(|(_, r, _)| r.center().y).collect::<Vec<_>>();
+    assert!(!title_y.is_empty() && title_y.iter().all(|y| (*y - head.center().y).abs() < 4.0));
+    let after = grid_of(&h, left_s);
+    assert!(after.rows > before.rows && after.cols > before.cols, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn hover_header_reserves_its_row() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    set_prefs(&mut h, |s| s.pane_header = Visibility::OnHover);
+    let rect = pane_rects(&h)[0].1;
+    let away = pane_rects(&h)[1].1.center();
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let grid = grid_of(&h, left_s);
+    assert!(texts_in(&out, header_of(rect)).is_empty(), "no header shapes off-hover");
+    let out = h.frame(vec![Event::PointerMoved(rect.center())]);
+    assert!(!texts_in(&out, header_of(rect)).is_empty(), "header while hovered");
+    assert_eq!(grid_of(&h, left_s), grid, "the grid never resizes on hover");
+}
+
+#[test]
+fn hidden_header_gives_the_body_the_whole_pane() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    let before = grid_of(&h, left_s);
+    set_prefs(&mut h, |s| s.pane_header = Visibility::Hidden);
+    let rect = pane_rects(&h)[0].1;
+    let out = h.frame(vec![Event::PointerMoved(rect.center())]);
+    assert!(texts_in(&out, header_of(rect)).is_empty());
+    assert!(button_in(&out, rect, Icon::X).is_none());
+    assert!(grid_of(&h, left_s).rows > before.rows);
+}
+
+#[test]
+fn outline_follows_setting() {
+    let (mut h, _) = split_pair();
+    let out = h.frame(vec![]);
+    assert_eq!(outline_colors(&out), vec![t().accent]);
+    set_prefs(&mut h, |s| s.active_outline = Outline::White);
+    let out = h.frame(vec![]);
+    assert_eq!(outline_colors(&out), vec![t().fg]);
+    set_prefs(&mut h, |s| s.active_outline = Outline::Off);
+    let out = h.frame(vec![]);
+    assert!(outline_colors(&out).is_empty());
+}
+
+#[test]
+fn dimming_setting_overrides_theme_default() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    h.frame(vec![]);
+    assert_eq!(h.view.views[&left_s].text_level(), 0.55);
+    set_prefs(&mut h, |s| s.inactive_dimming = Some(30));
+    assert_eq!(h.view.views[&left_s].text_level(), 0.30);
+}
+
+#[test]
+fn header_buttons_still_work_in_compact() {
+    let (mut h, [(left, _), _]) = split_pair();
+    set_prefs(&mut h, |s| s.pane_style = PaneStyle::Compact);
+    let out = h.frame(vec![]);
+    let rect = pane_rects(&h)[0].1;
+    let at = button_in(&out, rect, Icon::Columns2).expect("split button");
+    assert!(at.y < rect.min.y + 26.0);
+    h.click(at);
+    h.settle();
+    assert_eq!(h.tab().leaves().len(), 3);
+    assert!(h.tab().leaves().iter().any(|(p, _)| *p == left));
 }

@@ -21,7 +21,6 @@ use twenty2nd_ui::theme::{contrast, dark, dim_toward, t, Rgb8, Theme};
 const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
 /// Inset between the pane edge and the grid, in points.
 const PADDING_X: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
-const PADDING_Y: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
 
 /// Grid that fits in `available` points with cells of `cell` points (floored, at least 2x1).
 pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
@@ -73,6 +72,8 @@ pub struct TerminalView {
     surface: Option<Color32>,
     /// How strongly the text shows (1.0: as is); an inactive pane's body is dimmed.
     text_level: f32,
+    /// The grid inset inside the pane (the pane style sets it).
+    pad: f32,
 }
 
 /// Text shown once the session's process has ended.
@@ -99,14 +100,27 @@ impl TerminalView {
             held: Modifiers::NONE,
             surface: None,
             text_level: 1.0,
+            pad: PADDING_X,
         }
     }
 
     /// Draw on a pane `surface` the caller has already painted (rounded), with the cells'
-    /// text at `level` (1.0: as is; less dims it toward the background it sits on).
-    pub fn set_pane(&mut self, surface: Color32, level: f32) {
+    /// text at `level` (1.0: as is; less dims it toward the background it sits on), the grid
+    /// inset `pad` from the pane's edges.
+    pub fn set_pane(&mut self, surface: Color32, level: f32, pad: f32) {
         self.surface = Some(surface);
         self.text_level = level;
+        self.pad = pad;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_size(&self) -> Option<Size> {
+        self.last_size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_level(&self) -> f32 {
+        self.text_level
     }
 
     /// Use `p`'s key conventions (tests pin one so they run the same on any host).
@@ -173,7 +187,7 @@ impl TerminalView {
         let row_h = cell.y;
         let cell = egui::vec2(cell.x, cell.y.max(twenty2nd_ui::tokens::FONT_TERM_LINE));
 
-        let inner = rect.shrink2(egui::vec2(PADDING_X, PADDING_Y));
+        let inner = rect.shrink(self.pad);
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         let origin = Pos2::new(snap(inner.min.x), snap(inner.min.y));
@@ -317,7 +331,7 @@ impl TerminalView {
         }
         if let Some(exit) = self.backend.info(self.id).and_then(|i| i.exit) {
             painter.text(
-                rect.left_bottom() + egui::vec2(PADDING_X, -PADDING_Y),
+                rect.left_bottom() + egui::vec2(self.pad, -self.pad),
                 Align2::LEFT_BOTTOM,
                 exit_message(exit.code),
                 FontId::monospace(FONT_SIZE),
@@ -1890,6 +1904,31 @@ mod tests {
         }
 
         #[test]
+        fn pad_insets_the_grid() {
+            fn hello_x(shape: &egui::Shape) -> Option<f32> {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().find_map(hello_x),
+                    egui::Shape::Text(t) if t.galley.text() == "hello" => Some(t.pos.x),
+                    _ => None,
+                }
+            }
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            let ctx = egui::Context::default();
+            let mut x_at = |pad: f32| {
+                view.set_pane(twenty2nd_ui::theme::t().pane, 1.0, pad);
+                let out = frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+                out.shapes.iter().find_map(|c| hello_x(&c.shape)).unwrap()
+            };
+            assert_eq!(x_at(8.0), 8.0);
+            assert_eq!(x_at(16.0), 16.0);
+        }
+
+        #[test]
         fn inactive_body_is_dimmed_not_cursor_or_selection() {
             use twenty2nd_ui::theme::{dim_toward, t};
             let (backend, mut view) = setup();
@@ -1898,7 +1937,7 @@ mod tests {
             backend.screens.lock().unwrap().insert(7, screen.clone());
             let ctx = egui::Context::default();
             let surface = t().pane_inactive;
-            view.set_pane(surface, 0.55);
+            view.set_pane(surface, 0.55, super::PADDING_X);
             // The first frame sizes the grid, which drops any selection.
             frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
             let mut sel = crate::selection::Anchored::start(&screen, (0, 1));
@@ -1928,7 +1967,7 @@ mod tests {
             assert!(twenty2nd_ui::theme::contrast(world.1, t().selection) >= 4.5);
 
             // At full level (the active pane) the text is untouched.
-            view.set_pane(t().pane, 1.0);
+            view.set_pane(t().pane, 1.0, super::PADDING_X);
             let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
             let (texts, _) = texts_and_fills(&out);
             let hello = texts
