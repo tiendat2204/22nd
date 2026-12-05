@@ -16,6 +16,7 @@ pub mod plate;
 pub mod status_mark;
 pub mod style;
 pub mod theme;
+pub mod theme_import;
 pub mod themes;
 pub mod tokens_schema;
 pub mod widgets;
