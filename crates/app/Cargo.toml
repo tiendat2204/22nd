@@ -34,8 +34,15 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon (`app_icon.rs`); the versions eframe already pulls in.
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
+# Glass (`glass.rs`): winit's content view for the effect view and the Metal layer; already in
+# the lock through eframe/winit.
+raw-window-handle = "0.6"
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# Glass: macOS vibrancy / Windows Mica (spikes/glass, the spike's version).
+window-vibrancy = "0.8.1"
 
 [dev-dependencies]
 twenty2nd-ui = { path = "../ui", features = ["test-util"] }

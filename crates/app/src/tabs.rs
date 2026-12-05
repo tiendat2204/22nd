@@ -920,7 +920,7 @@ pub fn show(
     }
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, chrome::chrome_bg(ui.ctx(), rect));
     let mut action = None;
     let font = title_font();
     let natural: Vec<f32> = tabs
@@ -1112,7 +1112,7 @@ pub fn show_vertical(
     opts: &TabBarOptions,
 ) -> Option<TabAction> {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, chrome::chrome_bg(ui.ctx(), rect));
     let mut action = None;
     let tools = opts.tools();
     let plan = VPlan::new(rect, tabs.len(), opts.new_tab_plate || !tools.is_empty());
@@ -1193,7 +1193,7 @@ pub fn show_vertical(
 pub fn show_idle(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) {
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, chrome::chrome_bg(ui.ctx(), rect));
     ui.data_mut(|d| d.insert_temp(opts.rects_id(), Vec::<(usize, Rect)>::new()));
     if opts.drag_window && rect.is_positive() {
         chrome::drag_area(ui, rect, opts.drag_id());
@@ -1224,7 +1224,7 @@ pub fn bar_shown(ui: &egui::Ui, rect: Rect, behaviour: Visibility) -> bool {
 pub fn title_strip(ui: &mut egui::Ui, rect: Rect, opts: &TabBarOptions) -> Option<TabAction> {
     let rect = after_leading(rect, opts.leading);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, chrome::chrome_bg(ui.ctx(), rect));
     let tools = opts.tools();
     let w = tools_w(tools.len());
     let tools_rect = (!tools.is_empty() && w <= rect.width())

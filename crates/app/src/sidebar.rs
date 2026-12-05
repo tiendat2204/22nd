@@ -417,7 +417,7 @@ fn radius() -> CornerRadius {
 pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, crate::chrome::chrome_bg(ui.ctx(), rect));
     let regions = side_regions(rect);
     let totals = model.totals();
 

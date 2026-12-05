@@ -391,6 +391,9 @@ pub struct WorkspaceView {
     prefs: Prefs,
     /// Applies the chosen app icon once per change (never once per frame).
     icon_sync: crate::app_icon::IconSync,
+    /// Glass shows this frame (the window clears to transparent over the blur): the sidebar
+    /// and title row take the translucent tint, the pane region an opaque fill. Set by `App`.
+    glass: bool,
     /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
     scheme_override: Option<Scheme>,
     /// When a settings change started the save debounce.
@@ -541,6 +544,7 @@ impl WorkspaceView {
             settings_root: None,
             prefs: Prefs::default(),
             icon_sync: crate::app_icon::IconSync::default(),
+            glass: false,
             scheme_override: theme::scheme_override(),
             settings_changed_at: None,
             backend,
@@ -889,11 +893,23 @@ impl WorkspaceView {
         self.changed_at = None;
     }
 
+    /// Draw the frame for Glass (`on`: the window clears to transparent this frame) or
+    /// Classic.
+    pub fn set_glass(&mut self, on: bool) {
+        self.glass = on;
+    }
+
+    /// The owner chose Glass (as of the last frame's settings; `App` gates it on support).
+    pub fn glass_wanted(&self) -> bool {
+        self.prefs.interface_style == crate::settings::InterfaceStyle::Glass
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
         self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
         theme::apply_with(&ctx, self.prefs.scheme, self.prefs.themes);
+        twenty2nd_ui::style::set_glass(&ctx, theme::t(), self.glass);
         let want = crate::app_icon::effective(self.prefs.app_icon, theme::t().dark);
         self.icon_sync
             .sync(&ctx, want, &mut crate::app_icon::PlatformSink);
@@ -970,6 +986,15 @@ impl WorkspaceView {
         );
         let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
         self.frame = frame;
+        chrome::set_glass_opaque(&ctx, self.glass.then_some([frame.main, frame.status]));
+        if self.glass {
+            // Over the blur: the translucent tint behind the sidebar and title row (Classic
+            // shows the opaque clear colour there). The status line stays opaque, and
+            // `groups_ui` fills the pane region opaquely.
+            let tint = ctx.global_style().visuals.panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
+            ui.painter().rect_filled(frame.status, 0.0, t().bg);
+        }
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
             if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
@@ -2600,7 +2625,8 @@ impl WorkspaceView {
     /// right and a drag area elsewhere; Hidden keeps a plain drag strip.
     fn title_strip_ui(&mut self, ui: &mut egui::Ui, strip: Rect) {
         if self.prefs.tab_bar_behaviour == Visibility::Hidden {
-            ui.painter_at(strip).rect_filled(strip, 0.0, t().bg);
+            ui.painter_at(strip)
+                .rect_filled(strip, 0.0, chrome::chrome_bg(ui.ctx(), strip));
             chrome::drag_area(ui, strip, egui::Id::unique("22nd-title-strip-drag"));
             return;
         }
@@ -2644,8 +2670,11 @@ impl WorkspaceView {
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
         self.groups_area = column;
-        // The window background shows in the gaps between and around the panes.
-        ui.painter_at(column).rect_filled(column, 0.0, t().window);
+        // The window background shows in the gaps between and around the panes. Under Glass
+        // the title row's bars sit on the translucent tint and only the panes' region is
+        // opaque.
+        let opaque = if self.glass { main } else { column };
+        ui.painter_at(column).rect_filled(opaque, 0.0, t().window);
         let wt = self
             .layout
             .selected

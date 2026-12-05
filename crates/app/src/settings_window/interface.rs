@@ -6,11 +6,12 @@ use twenty2nd_ui::theme::{contrast, dim_toward, t};
 use super::rows::{card, dropdown_row, section, segmented_row, toggle_row};
 use super::PageCx;
 use crate::settings::{
-    Outline, PaneStyle, Scheme, TabBarPosition, TabIcons, UiTextSize, Visibility,
+    InterfaceStyle, Outline, PaneStyle, Scheme, TabBarPosition, TabIcons, UiTextSize, Visibility,
 };
 
 /// Every row label this page draws (the search index).
 pub const LABELS: &[&str] = &[
+    "Interface style",
     "Colour scheme",
     "Tint with theme",
     "UI text size",
@@ -24,13 +25,10 @@ pub const LABELS: &[&str] = &[
     "Inactive pane dimming",
 ];
 
-/// Whether the window material ("Interface style") can be drawn: the row waits for phase 4.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "phase 4 draws the Interface style row behind it")
-)]
+/// Whether the window material ("Interface style") can be drawn: where the Glass spike passed
+/// and applying it has not failed this run.
 pub fn glass_supported() -> bool {
-    false
+    crate::glass::supported()
 }
 
 /// The dimming levels offered, in percent (`Default` and `Off` are added around them).
@@ -70,6 +68,19 @@ pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
     let s = &mut *cx.settings;
     let rows = &mut *cx.rows;
     card(ui, rows, |ui, rows| {
+        if glass_supported() {
+            segmented_row(
+                ui,
+                rows,
+                "Interface style",
+                Some("Glass: translucent sidebar and title bar"),
+                &mut s.interface_style,
+                &[
+                    (InterfaceStyle::Classic, "Classic"),
+                    (InterfaceStyle::Glass, "Glass"),
+                ],
+            );
+        }
         segmented_row(
             ui,
             rows,
@@ -481,20 +492,30 @@ pub(crate) mod tests {
         assert!(fx.settings.tint_with_theme);
     }
 
+    /// Where the spike passed (macOS), "Interface style" is the first row of the first
+    /// card and writes the setting; elsewhere it is not drawn. Its label is always searchable.
     #[test]
-    fn glass_row_absent() {
-        assert!(!glass_supported());
+    fn glass_row_where_supported() {
+        assert!(LABELS.contains(&"Interface style"));
         let mut fx = fx();
         let out = fx.run(vec![]);
-        for (text, _) in texts(&out) {
-            assert!(
-                !text.contains("Interface style") && !text.contains("Glass"),
-                "{text}"
-            );
+        let all = texts(&out);
+        let drawn = all.iter().any(|(t, _)| t == "Interface style");
+        assert_eq!(drawn, glass_supported());
+        assert_eq!(glass_supported(), crate::glass::supported());
+        if !drawn {
+            return;
         }
-        assert!(!LABELS
+        let y = |t: &str| all.iter().find(|(s, _)| s == t).expect(t).1.center().y;
+        assert!(y("Interface style") < y("Colour scheme"), "first in card 1");
+        assert!(all
             .iter()
-            .any(|l| l.contains("style") && l.contains("Interface")));
+            .any(|(s, _)| s == "Glass: translucent sidebar and title bar"));
+        assert_eq!(fx.settings.interface_style, InterfaceStyle::Classic);
+        fx.seg("Interface style", "Glass");
+        assert_eq!(fx.settings.interface_style, InterfaceStyle::Glass);
+        fx.seg("Interface style", "Classic");
+        assert_eq!(fx.settings.interface_style, InterfaceStyle::Classic);
     }
 
     #[test]
@@ -502,9 +523,15 @@ pub(crate) mod tests {
         let mut fx = fx();
         let out = fx.run(vec![]);
         let drawn = texts(&out);
-        for label in LABELS {
+        // "Interface style" is drawn only where Glass is supported.
+        let expected: Vec<&str> = LABELS
+            .iter()
+            .copied()
+            .filter(|l| *l != "Interface style" || glass_supported())
+            .collect();
+        for label in &expected {
             assert!(drawn.iter().any(|(t, _)| t == label), "{label}");
         }
-        assert_eq!(fx.recorded(), LABELS);
+        assert_eq!(fx.recorded(), expected);
     }
 }
