@@ -32,6 +32,10 @@ pub const fn vec2(x: f32, y: f32) -> Vec2 {
     Vec2 { x, y }
 }
 
+impl Pos2 {
+    pub const ZERO: Pos2 = pos2(0.0, 0.0);
+}
+
 impl Vec2 {
     pub const ZERO: Vec2 = vec2(0.0, 0.0);
 }

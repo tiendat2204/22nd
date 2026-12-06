@@ -23,6 +23,7 @@ use crate::controls;
 use crate::dialogs;
 use crate::diff_view::{DiffView, Outcome};
 use crate::draw::{self, mono, spans};
+use crate::egui_adapt::{ToCore, ToEgui};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
@@ -1679,7 +1680,13 @@ impl WorkspaceView {
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
         if trial
-            .split_group(target, side, probe, area, min_group(position))
+            .split_group(
+                target,
+                side,
+                probe,
+                area.to_core(),
+                min_group(position).to_core(),
+            )
             .is_none()
         {
             self.message = Some("group too small to split".to_owned());
@@ -1690,7 +1697,13 @@ impl WorkspaceView {
         };
         let pane = self.layout.alloc_pane();
         if let Some(wt) = self.layout.worktrees.get_mut(&sel) {
-            wt.split_group(target, side, Tab::new(pane, id), area, min_group(position));
+            wt.split_group(
+                target,
+                side,
+                Tab::new(pane, id),
+                area.to_core(),
+                min_group(position).to_core(),
+            );
             wt.collapse_empty();
         }
         self.mark_changed();
@@ -1720,7 +1733,7 @@ impl WorkspaceView {
         // A split while zoomed is a split of the restored layout, refused or not.
         tab.zoomed = None;
         let mut trial = tab.clone();
-        if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
+        if !trial.split(dir, PaneId(u64::MAX), 0, area.to_core(), MIN_PANE.to_core()) {
             self.message = Some("pane too small to split".to_owned());
             return;
         }
@@ -1732,7 +1745,7 @@ impl WorkspaceView {
         };
         let pane = self.layout.alloc_pane();
         if let Some(tab) = self.active_tab_mut() {
-            tab.split(dir, pane, id, area, MIN_PANE);
+            tab.split(dir, pane, id, area.to_core(), MIN_PANE.to_core());
         }
         self.mark_changed();
     }
@@ -2745,7 +2758,14 @@ impl WorkspaceView {
             .and_then(|s| self.layout.worktrees.get(s))
             .filter(|_| !self.epoch_pending);
         let (rects, focused, n) = match wt {
-            Some(wt) => (wt.rects(column), wt.focused, wt.group_count()),
+            Some(wt) => (
+                wt.rects(column.to_core())
+                    .into_iter()
+                    .map(|(g, r)| (g, r.to_egui()))
+                    .collect(),
+                wt.focused,
+                wt.group_count(),
+            ),
             None => (vec![(GroupId(1), column)], GroupId(1), 1),
         };
         let mut geoms = Vec::new();
@@ -2962,10 +2982,10 @@ impl WorkspaceView {
         };
         let wt = wt.clone();
         // A gap like the panes': the window background, nothing drawn.
-        for (path, div, dir) in wt.dividers(column) {
+        for (path, div, dir) in wt.dividers(column.to_core()) {
             let id = egui::Id::unique(("22nd-group-divider", &path));
-            let area = wt.split_area(&path, column);
-            if let Some(ratio) = divider_drag(ui, div, dir, id, area) {
+            let area = wt.split_area(&path, column.to_core()).map(ToEgui::to_egui);
+            if let Some(ratio) = divider_drag(ui, div.to_egui(), dir, id, area) {
                 // A group never shrinks below a usable size: its bar keeps `…` and a tab.
                 let ratio = match (dir, area) {
                     // The ratio shares out the extent less the gap.
@@ -3036,7 +3056,14 @@ impl WorkspaceView {
             TabDrop::Join { group } if group == from => false,
             TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
             TabDrop::Split { group, side } => wt
-                .move_tab_to_new_group(from, index, group, side, area, min_group(position))
+                .move_tab_to_new_group(
+                    from,
+                    index,
+                    group,
+                    side,
+                    area.to_core(),
+                    min_group(position).to_core(),
+                )
                 .is_some(),
         };
         if moved {
@@ -3093,7 +3120,11 @@ impl WorkspaceView {
         let prefs = self.prefs;
         let metrics = pane_metrics(prefs.pane_style);
         let zoomable = tab.leaves().len() > 1;
-        for (pane, rect) in tab.layout(area) {
+        for (pane, rect) in tab
+            .layout(area.to_core())
+            .into_iter()
+            .map(|(p, r)| (p, r.to_egui()))
+        {
             let Some(session) = tab
                 .leaves()
                 .into_iter()
@@ -3162,7 +3193,11 @@ impl WorkspaceView {
                 && !band_here
                 && self.launcher.is_none()
                 && !self.popover.is_open();
-            let level = if focused { 1.0 } else { prefs.dim_level(t()) };
+            let level = if focused {
+                1.0
+            } else {
+                prefs.dim_level(t().src)
+            };
             view.set_pane(fill, level, metrics.pad);
             view.set_look(TermLook {
                 font_size: prefs.font_size,
@@ -3184,11 +3219,17 @@ impl WorkspaceView {
         let dividers = if tab.zoomed.is_some() {
             Vec::new()
         } else {
-            tab.dividers(area)
+            tab.dividers(area.to_core())
         };
         for (path, div, dir) in dividers {
             let id = egui::Id::unique(("22nd-divider", group.0, &path));
-            if let Some(ratio) = divider_drag(ui, div, dir, id, tab.split_area(&path, area)) {
+            if let Some(ratio) = divider_drag(
+                ui,
+                div.to_egui(),
+                dir,
+                id,
+                tab.split_area(&path, area.to_core()).map(ToEgui::to_egui),
+            ) {
                 if let Some(t) = self.group_tab_mut(group) {
                     t.set_ratio(&path, ratio);
                 }
@@ -5990,6 +6031,15 @@ mod tests {
         h.view.pane_areas[0].1
     }
 
+    /// The focused tab's pane rects in `area`, in egui types.
+    fn tab_rects(h: &Harness, area: Rect) -> Vec<(PaneId, Rect)> {
+        h.tab()
+            .rects(area.to_core())
+            .into_iter()
+            .map(|(p, r)| (p, r.to_egui()))
+            .collect()
+    }
+
     #[test]
     fn rounded_panes_sit_in_the_gap_on_the_window_background() {
         use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
@@ -6103,7 +6153,7 @@ mod tests {
     fn divider_drag_in_gap_resizes() {
         let mut h = split_right();
         let area = pane_area_of(&h);
-        let before = h.tab().rects(area);
+        let before = tab_rects(&h, area);
         let x = (before[0].1.max.x + before[1].1.min.x) / 2.0;
         let y = before[0].1.center().y;
         let (from, to) = (egui::pos2(x, y), egui::pos2(x + 100.0, y));
@@ -6120,7 +6170,7 @@ mod tests {
         }
         h.frame(vec![button(to, false)]);
         h.frame(vec![]);
-        let after = h.tab().rects(area);
+        let after = tab_rects(&h, area);
         let grew = after[0].1.width() - before[0].1.width();
         assert!((grew - 100.0).abs() < 1.0, "left pane grew {grew}");
     }
@@ -6129,7 +6179,7 @@ mod tests {
     fn click_in_gap_selects_nothing() {
         let mut h = split_right();
         let area = pane_area_of(&h);
-        let rects = h.tab().rects(area);
+        let rects = tab_rects(&h, area);
         let focused = h.tab().focused;
         assert_eq!(focused, rects[1].0);
         let y = rects[0].1.center().y;
@@ -6169,7 +6219,7 @@ mod tests {
         let out = h.frame(vec![]);
         let o = outlines(&out);
         assert_eq!(o.len(), 1, "{o:?}");
-        let right = h.tab().rects(pane_area_of(&h))[1].1;
+        let right = tab_rects(&h, pane_area_of(&h))[1].1;
         assert_eq!(o[0].rect, right);
     }
 

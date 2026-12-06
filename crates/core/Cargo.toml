@@ -19,6 +19,10 @@ twenty2nd-git = { path = "../git" }
 twenty2nd-accounts = { path = "../accounts" }
 twenty2nd-agent = { path = "../agent" }
 twenty2nd-os = { path = "../os" }
+twenty2nd-design = { path = "../design" }
+twenty2nd-usage = { path = "../usage" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 anyhow = "1"
 # Only with `test-util` (`test_env::tempdir`).
 tempfile = { version = "3.27", optional = true }

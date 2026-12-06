@@ -3,10 +3,14 @@
 
 pub mod commands;
 pub mod daemon;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake_backend;
 pub mod geom;
 pub mod input;
 pub mod jobs;
+pub mod prefs;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_env;
 pub mod waker;
+pub mod workspace;

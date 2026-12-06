@@ -336,7 +336,14 @@ fn groups_survive_a_restart_and_their_sessions_reattach() {
             let (p1, p2) = (layout.alloc_pane(), layout.alloc_pane());
             let mut wt = WorktreeTabs::single(vec![Tab::new(p1, 1), Tab::new(p2, 2)], 0);
             let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
-            wt.move_tab_to_new_group(wt.focused, 1, wt.focused, Side::Bottom, area, MIN_GROUP)
+            wt.move_tab_to_new_group(
+                wt.focused,
+                1,
+                wt.focused,
+                Side::Bottom,
+                area.to_core(),
+                MIN_GROUP.to_core(),
+            )
                 .unwrap();
             wt.set_ratio(&[], 0.3);
             layout.worktrees.insert("/r/app-x".into(), wt);
@@ -779,7 +786,10 @@ fn zoom_command_shows_only_the_focused_pane() {
     h.command(Command::ZoomPane);
     assert_eq!(h.tab().zoomed, Some(focused));
     let body = h.view.focused_body();
-    assert_eq!(h.tab().layout(body), vec![(focused, body)]);
+    assert_eq!(
+        h.tab().layout(body.to_core()),
+        vec![(focused, body.to_core())]
+    );
     h.command(Command::ZoomPane);
     assert_eq!(h.tab().zoomed, None);
     // Focusing the other pane by command restores the split.
@@ -993,7 +1003,11 @@ fn split_pair() -> (Harness, [(PaneId, SessionId); 2]) {
 
 /// Each pane of the focused group's active tab with its rect, as laid out last frame.
 fn pane_rects(h: &Harness) -> Vec<(PaneId, Rect)> {
-    h.tab().layout(h.view.focused_body())
+    h.tab()
+        .layout(h.view.focused_body().to_core())
+        .into_iter()
+        .map(|(p, r)| (p, r.to_egui()))
+        .collect()
 }
 
 fn header_of(rect: Rect) -> Rect {
@@ -1424,7 +1438,7 @@ fn run_age_comes_from_the_process_start() {
 fn inactive_pane_text_meets_contrast_in_both_themes() {
     use twenty2nd_ui::theme::{contrast, dark, dim_toward, light};
     for th in [dark(), light()] {
-        let c = dim_toward(th.term_fg, th.pane_inactive, Prefs::default().dim_level(th));
+        let c = dim_toward(th.term_fg, th.pane_inactive, Prefs::default().dim_level(th.src));
         assert!(
             contrast(c, th.pane_inactive) >= 4.5,
             "{}: {:.2}",
@@ -1432,8 +1446,8 @@ fn inactive_pane_text_meets_contrast_in_both_themes() {
             contrast(c, th.pane_inactive)
         );
     }
-    assert_eq!(Prefs::default().dim_level(dark()), 0.55);
-    assert_eq!(Prefs::default().dim_level(light()), 0.62);
+    assert_eq!(Prefs::default().dim_level(dark().src), 0.55);
+    assert_eq!(Prefs::default().dim_level(light().src), 0.62);
 }
 
 #[test]
