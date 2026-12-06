@@ -468,9 +468,10 @@ impl Launcher {
     }
 
     /// One key, taken before the field sees it. `caret_at_end`: the caret sits after the last
-    /// character (so `→` opens the submenu instead of moving it). Callers forward the keys in
-    /// the order of [`LauncherKey`]'s declaration for a frame: Escape, Tab, Down, Up, then
-    /// (submenu open) Left and Right, or (closed) Right.
+    /// character (so `→` opens the submenu instead of moving it). Per frame, callers forward
+    /// Escape, then Tab, then at most one of Down/Up (Down wins when both are pressed), then
+    /// (submenu open) Left and Right, or (closed) Right. Call [`Launcher::rank`] after
+    /// [`Launcher::set_query`] and before `key` or `accept`.
     pub fn key(
         &mut self,
         k: LauncherKey,
