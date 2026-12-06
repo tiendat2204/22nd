@@ -44,13 +44,15 @@ pub struct Outcome {
 }
 
 /// One frame's inputs, read by the frontend before the terminal handles its input.
+///
+/// Contract for a frontend: build one per frame the bar is drawn and pass it to
+/// [`FindBar::update`] before the terminal handles that frame's input. Frames the bar is not
+/// drawn in are not reported through here: call [`FindBar::hidden`] instead.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct FindFrame {
-    /// The frame's time, in seconds (egui's `input.time`).
+    /// The frame's time: the frontend's monotonic seconds (any origin, never going back; the
+    /// same clock across frames and bars).
     pub now: f64,
-    /// The frontend's pass counter (egui's `cumulative_pass_nr`): a gap means the bar was not
-    /// drawn meanwhile.
-    pub pass: u64,
     /// This pane has the keyboard.
     pub focused: bool,
     /// Next (`true`) or previous (`false`) match was asked for on this frame.
@@ -93,16 +95,15 @@ pub struct FindBar {
     seen: (String, bool, Option<u64>),
     /// Hash of the screen the current `matches` were found on.
     fingerprint: Option<u64>,
-    /// When the pending re-search first / most recently became due (egui seconds).
+    /// When the pending re-search first / most recently became due (the frontend's seconds).
     pending_first: Option<f64>,
     pending_last: f64,
     /// The field should take focus on its next draw.
     want_focus: bool,
     /// The user clicked the terminal: it types into the PTY again while the bar stays open.
     terminal_typing: bool,
-    /// This pane had the keyboard last frame, and the pass it was last updated in.
+    /// This pane had the keyboard last frame (false after [`FindBar::hidden`]).
     was_focused: bool,
-    last_pass: u64,
     /// The pane lost the keyboard while the field had it: give the field back on return.
     restore_field: bool,
     /// Scrollback position last frame, and frames to go before a move of it counts as output
@@ -156,7 +157,6 @@ impl FindBar {
             want_focus: true,
             terminal_typing: false,
             was_focused: true,
-            last_pass: 0,
             restore_field: false,
             last_offset: 0,
             last_scrolled: None,
@@ -410,18 +410,28 @@ impl FindBar {
         self.scroll_to_current(backend, id)
     }
 
+    /// The bar stopped being drawn: its pane unmounted, its tab, group or worktree was switched
+    /// away, or the frontend skipped drawing it for a frame or more. It counts as not focused
+    /// meanwhile, so if its field had the keys, the field gets them back once the pane is drawn
+    /// focused again. Idempotent, and it makes no difference on a bar that has not had its
+    /// first [`FindBar::update`] yet.
+    ///
+    /// Contract for a frontend: call it when the bar's pane goes out of view, at the latest
+    /// before the next [`FindBar::update`] after the gap. A frontend with a frame counter (egui's
+    /// `cumulative_pass_nr`) calls it when the counter skipped since the bar's last update; a
+    /// retained-mode one (gpui) calls it when the pane unmounts or its tab is switched away,
+    /// not merely because a cached view was not re-rendered while still on screen.
+    pub fn hidden(&mut self) {
+        if self.was_focused && !self.terminal_typing {
+            self.restore_field = true;
+        }
+        self.was_focused = false;
+    }
+
     /// Which pane has the keyboard changes with groups, tabs and worktrees. A pane that lost it
     /// while its field had the keys gets the field back on return (also after not being drawn
-    /// at all meanwhile, e.g. on another tab). `pass`: the frontend's pass counter.
-    fn track_focus(&mut self, pass: u64, focused: bool) {
-        if pass > self.last_pass + 1 {
-            // Not drawn for a while: it was not focused then.
-            if self.was_focused && !self.terminal_typing {
-                self.restore_field = true;
-            }
-            self.was_focused = false;
-        }
-        self.last_pass = pass;
+    /// at all meanwhile, e.g. on another tab: see [`Self::hidden`]).
+    fn track_focus(&mut self, focused: bool) {
         if self.was_focused && !focused && !self.terminal_typing {
             self.restore_field = true;
         }
@@ -525,7 +535,7 @@ impl FindBar {
         let mut repaint = |d: Duration| {
             repaint_after = Some(repaint_after.map_or(d, |r| r.min(d)));
         };
-        self.track_focus(frame.pass, frame.focused);
+        self.track_focus(frame.focused);
         if frame.close {
             out.close = true;
             return FindUpdate {
@@ -920,12 +930,11 @@ mod tests {
     };
 
     /// Drives a [`FindBar`] frame by frame the way the egui terminal view does: 20 ms per
-    /// frame, one pass each, the screen read from the backend at the start of the frame.
+    /// frame, the screen read from the backend at the start of the frame.
     struct Rig {
         probe: Arc<Probe>,
         bar: FindBar,
         time: f64,
-        pass: u64,
         /// Whether the pane has the keyboard (groups and tabs move it).
         focused: bool,
     }
@@ -966,7 +975,6 @@ mod tests {
             bar: FindBar::on(Platform::Mac),
             // The egui rig's first frame (before the bar opens).
             time: 1.02,
-            pass: 1,
             focused: true,
         }
     }
@@ -974,11 +982,9 @@ mod tests {
     impl Rig {
         fn frame_at(&mut self, now: f64, ev: Ev) -> FindUpdate {
             self.time = now;
-            self.pass += 1;
             let screen = self.probe.screen(SESSION).expect("screen");
             let frame = FindFrame {
                 now,
-                pass: self.pass,
                 focused: self.focused,
                 nav: ev.nav,
                 close: ev.close,
@@ -1601,7 +1607,7 @@ mod tests {
         r.frame(Ev::default());
         assert!(r.bar.want_focus_take(), "the field gets the keyboard back");
         // Not drawn for a while (another tab): the same on return.
-        r.pass += 5;
+        r.bar.hidden();
         r.frame(Ev::default());
         assert!(r.bar.want_focus_take());
         // Keys that went to the terminal stay there.
@@ -1611,5 +1617,33 @@ mod tests {
         r.focused = true;
         r.frame(Ev::default());
         assert!(!r.bar.want_focus_take());
+    }
+
+    /// A frontend may report a fresh bar hidden before its first frame (egui's adapter sees a
+    /// gap in its pass counter then): that bar behaves like one that was not.
+    #[test]
+    fn hidden_before_the_first_frame_makes_no_difference() {
+        for focused in [true, false] {
+            for typing in [false, true] {
+                let run = |hide: bool| {
+                    let mut r = rig(GRID, None);
+                    r.bar = FindBar::on(Platform::Mac);
+                    r.bar.focus_field();
+                    if typing {
+                        r.bar.terminal_clicked();
+                    }
+                    if hide {
+                        r.bar.hidden();
+                    }
+                    r.focused = focused;
+                    r.frame(Ev::default());
+                    let first = r.bar.want_focus_take();
+                    r.focused = true;
+                    r.frame(Ev::default());
+                    (first, r.bar.want_focus_take())
+                };
+                assert_eq!(run(true), run(false), "focused {focused}, typing {typing}");
+            }
+        }
     }
 }

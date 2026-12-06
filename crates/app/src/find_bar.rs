@@ -29,7 +29,7 @@ const COUNTER_W: f32 = 72.0;
 
 /// Read this frame's inputs for `bar`, in this order: the find-next / find-previous keys, then
 /// (while the field has the keys) Shift+Enter, Enter and Escape, all taken out of the input;
-/// then whether input of the user's is left over; then the pass and the time.
+/// then whether input of the user's is left over; then the time.
 fn read_frame(ctx: &egui::Context, bar: &FindBar, focused: bool) -> FindFrame {
     let mut nav: Option<bool> = None;
     let mut close = false;
@@ -59,7 +59,6 @@ fn read_frame(ctx: &egui::Context, bar: &FindBar, focused: bool) -> FindFrame {
     let user_input = ctx.input(has_user_input);
     FindFrame {
         now: ctx.input(|i| i.time),
-        pass: ctx.cumulative_pass_nr(),
         focused,
         nav,
         close,
@@ -84,6 +83,22 @@ fn has_user_input(i: &InputState) -> bool {
         })
 }
 
+/// Whether `id`'s bar was not updated in the previous pass (egui's `cumulative_pass_nr` moved
+/// on by more than one since its last update): it was not drawn meanwhile (another tab, group
+/// or worktree), which core hears of through [`FindBar::hidden`]. A session's first update
+/// counts from pass 0, as a fresh bar's did; a stale count left by an earlier bar of the
+/// session only matters to a fresh bar, where `hidden` makes no difference.
+fn skipped_passes(ctx: &egui::Context, id: SessionId) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let key = egui::Id::unique(("22nd-find-bar-pass", id));
+    let last = ctx.data_mut(|d| {
+        let last = d.get_temp::<u64>(key).unwrap_or(0);
+        d.insert_temp(key, pass);
+        last
+    });
+    pass > last + 1
+}
+
 /// Keys, debounce and search for this frame; runs before the terminal handles input.
 /// `focused`: this pane has the keyboard. Returns whether the viewport scrolled.
 pub fn update(
@@ -94,6 +109,9 @@ pub fn update(
     screen: &Screen,
     focused: bool,
 ) -> Outcome {
+    if skipped_passes(ui.ctx(), id) {
+        bar.hidden();
+    }
     let frame = read_frame(ui.ctx(), bar, focused);
     let up = bar.update(frame, backend, id, screen);
     if let Some(d) = up.repaint_after {
