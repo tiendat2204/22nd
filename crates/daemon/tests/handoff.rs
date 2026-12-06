@@ -1520,3 +1520,38 @@ fn takeover_log_open_failure_returns_usable_client() {
         std::fs::create_dir(paths.daemon_log()).unwrap();
     });
 }
+
+/// Daemon audit item 15: a takeover that starts while a kill is still in its SIGHUP grace must
+/// not hand over (and `_exit`) before the kill is over: the old daemon's kill thread would die
+/// with it and a child ignoring SIGHUP would never get its SIGKILL. The kill finishes first,
+/// so the child is gone and the new daemon does not list it.
+#[test]
+fn takeover_during_a_kill_still_kills_the_child() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let hup = home.file("HUP");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo hup > {}' HUP; echo $$ > {}; while :; do sleep 1; done",
+            shell_quote(&hup),
+            shell_quote(&f)
+        )),
+        SIZE,
+    );
+    let child = wait_pid(&f);
+    c.send(ClientMsg::Kill { session: id });
+    // The kill thread has sent SIGHUP: the session is terminating, its SIGKILL a grace away.
+    wait_until("the kill's SIGHUP", TIMEOUT, || hup.exists());
+    let new = take_over(&mut home, old);
+    drop(c);
+
+    wait_until("the child to be killed", TIMEOUT, || !pid_alive(child));
+    let mut c = Client::connect(&home.paths());
+    assert_eq!(c.pid, home.pid(new));
+    assert!(
+        !c.list().iter().any(|s| s.id == id),
+        "a killed session was handed over"
+    );
+}

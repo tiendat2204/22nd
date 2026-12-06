@@ -379,7 +379,14 @@ impl Registry {
     /// abandoned, not killed, and left out.
     pub fn freeze_all(&self) -> Vec<(SessionInfo, Frozen)> {
         lock(&self.inner).draining = true;
-        while lock(&self.inner).spawning > 0 {
+        // From here on `kill_then` refuses new kills. Kills in progress finish first (at most `KILL_GRACE` + `KILL_CONFIRM`): the old
+        // daemon `_exit`s once the handoff is done, and a kill thread dying with it would
+        // never SIGKILL a child that ignores SIGHUP. An unconfirmed kill puts its session back,
+        // to be handed over.
+        while {
+            let inner = lock(&self.inner);
+            inner.spawning > 0 || !inner.terminating.is_empty()
+        } {
             std::thread::sleep(Duration::from_millis(2));
         }
         let snapshot: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
@@ -662,11 +669,16 @@ impl Registry {
                 t.waiters.push(Box::new(done));
                 return Ok(());
             }
+            // While draining, the session is (or is about to be) frozen for the new daemon,
+            // and `freeze_all` only waits for kills that started before it.
+            if inner.draining
+                && (inner.sessions.contains_key(&id)
+                    || inner.frozen_list.iter().any(|s| s.id == id))
+            {
+                bail!("session {id} is being handed over to a new daemon; try again");
+            }
             let entry = match inner.sessions.remove(&id) {
                 Some(entry) => entry,
-                None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
-                    bail!("session {id} is being handed over to a new daemon; try again")
-                }
                 None => bail!(twenty2nd_proto::no_such_session(id)),
             };
             let info = lock(&entry.last_info)
