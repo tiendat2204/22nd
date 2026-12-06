@@ -1,0 +1,35 @@
+{
+  "active_outline": "white",
+  "app_icon": "blue-violet",
+  "auto_update_check": false,
+  "coloured_tab_icons": "active_only",
+  "cursor_blink": true,
+  "cursor_style": "bar",
+  "dark_theme": "moss",
+  "font_size": 15.5,
+  "future_key": {
+    "a": 1
+  },
+  "improve_contrast": false,
+  "inactive_dimming": 40,
+  "interface_style": "glass",
+  "last_update_check": {
+    "at_unix": 1700000000,
+    "channel": "preview",
+    "latest_tag": "v0.9.0"
+  },
+  "light_theme": "paper",
+  "pane_header": "hidden",
+  "pane_style": "compact",
+  "quota_warning_level": 70,
+  "reopen_on_launch": false,
+  "scheme": "dark",
+  "show_quota_in_status_bar": false,
+  "status_on_tabs": false,
+  "tab_bar_behaviour": "on_hover",
+  "tab_bar_position": "left",
+  "tint_with_theme": false,
+  "ui_text_size": "large",
+  "update_channel": "preview",
+  "version": 1
+}

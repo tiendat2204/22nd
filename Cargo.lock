@@ -3723,14 +3723,18 @@ name = "twenty2nd-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
  "tempfile",
  "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
+ "twenty2nd-design",
  "twenty2nd-git",
  "twenty2nd-os",
  "twenty2nd-proto",
  "twenty2nd-term",
+ "twenty2nd-usage",
 ]
 
 [[package]]

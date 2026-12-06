@@ -1,0 +1,87 @@
+{
+  "version": 2,
+  "selected": "/a",
+  "collapsed": [
+    "/r"
+  ],
+  "worktrees": {
+    "/a": {
+      "groups": {
+        "split": {
+          "dir": "Right",
+          "ratio": 0.4,
+          "a": {
+            "group": {
+              "id": 1,
+              "active": 0,
+              "tabs": [
+                {
+                  "root": {
+                    "Split": {
+                      "dir": "Down",
+                      "ratio": 0.5,
+                      "a": {
+                        "Leaf": {
+                          "pane": 1,
+                          "session": 11
+                        }
+                      },
+                      "b": {
+                        "Leaf": {
+                          "pane": 2,
+                          "session": 12
+                        }
+                      }
+                    }
+                  },
+                  "focused": 2
+                }
+              ]
+            }
+          },
+          "b": {
+            "group": {
+              "id": 2,
+              "active": 0,
+              "tabs": [
+                {
+                  "root": {
+                    "Leaf": {
+                      "pane": 3,
+                      "session": 13
+                    }
+                  },
+                  "focused": 3
+                }
+              ]
+            }
+          }
+        }
+      },
+      "focused": 2
+    },
+    "/b": {
+      "groups": {
+        "group": {
+          "id": 1,
+          "active": 0,
+          "tabs": [
+            {
+              "root": {
+                "Leaf": {
+                  "pane": 4,
+                  "session": 14
+                }
+              },
+              "focused": 4
+            }
+          ]
+        }
+      },
+      "focused": 1
+    }
+  },
+  "next_pane": 5,
+  "epoch": 65261,
+  "sidebar_hidden": true
+}
