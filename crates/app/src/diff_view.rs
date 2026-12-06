@@ -979,7 +979,7 @@ mod tests {
             crate::theme::install_fonts(&ctx);
             crate::theme::install_style(&ctx);
             let view = DiffView::with_source(
-                Jobs::new(ctx.clone()),
+                Jobs::new(crate::egui_adapt::waker(&ctx)),
                 wt.to_owned(),
                 "main".to_owned(),
                 source,

@@ -19,6 +19,7 @@ twenty2nd-accounts = { path = "../accounts" }
 twenty2nd-usage = { path = "../usage" }
 twenty2nd-notify = { path = "../notify" }
 twenty2nd-os = { path = "../os" }
+twenty2nd-core = { path = "../core" }
 eframe = "0.38"
 # Only for `EventLoopBuilderExtMacOS::with_default_menu` (same winit eframe uses).
 winit = { version = "0.30", default-features = false }
@@ -45,6 +46,7 @@ raw-window-handle = "0.6"
 window-vibrancy = "0.8.1"
 
 [dev-dependencies]
+twenty2nd-core = { path = "../core", features = ["test-util"] }
 twenty2nd-ui = { path = "../ui", features = ["test-util"] }
 egui = "0.38"
 egui_system_font_provider = "0.38"

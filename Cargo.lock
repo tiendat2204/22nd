@@ -3671,6 +3671,7 @@ dependencies = [
  "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
+ "twenty2nd-core",
  "twenty2nd-git",
  "twenty2nd-notify",
  "twenty2nd-os",
@@ -3714,6 +3715,13 @@ dependencies = [
  "twenty2nd-agent",
  "twenty2nd-proto",
  "twenty2nd-term",
+]
+
+[[package]]
+name = "twenty2nd-core"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
