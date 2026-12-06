@@ -23,12 +23,13 @@ use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::launcher::Launcher;
+use crate::notify::NotifyGlue;
 use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
 use crate::prefs::update_check::{self, UpdateChecker};
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
-use crate::workspace::commands::ChangesTarget;
+use crate::workspace::commands::{ChangesTarget, Effects};
 use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::frame_cache::FrameCache;
 use crate::workspace::groups::GroupId;
@@ -36,6 +37,7 @@ use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
+use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_design::theme::Scheme;
 
 pub const SESSIONS_POLL: Duration = Duration::from_millis(500);
@@ -75,6 +77,8 @@ pub struct Tick {
     pub removed: Vec<SessionId>,
     /// The latest status-line message, if it changed this tick (it is also in `message`).
     pub messages: Vec<String>,
+    /// What this tick's work asks of the frontend (a login tab raises the window).
+    pub effects: Effects,
 }
 
 impl Tick {
@@ -217,6 +221,11 @@ pub struct WorkspaceCore {
     /// The worktree CHANGES should move to, and since when: it retargets once the selection
     /// has rested for `CHANGES_DEBOUNCE` (stepping through worktrees reads no git).
     pub changes_retarget: Option<(PathBuf, Instant)>,
+    /// Diff stat of the selected worktree (the status line's fact), and when it was read.
+    pub diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
+    pub diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
+    /// Notifications and keep-awake (inert until `set_notify`).
+    pub notify: NotifyGlue,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -309,6 +318,9 @@ impl WorkspaceCore {
             changes_opens: 0,
             changes_jobs: None,
             changes_retarget: None,
+            diff: None,
+            diff_job: None,
+            notify: NotifyGlue::inert(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -650,25 +662,33 @@ impl WorkspaceCore {
         soonest(Some(REFRESH_INTERVAL), agents)
     }
 
-    /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`],
-    /// [`Self::tick_sessions`], [`Self::maybe_start`], [`Self::update_pane_statuses`]
-    /// (`focused` counts only while the window is focused) and [`Self::maybe_save`]. The
-    /// window gaining focus forces a refresh and tells the accounts; the run clock is
-    /// [`Self::clock`].
+    /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
+    /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
+    /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
+    /// accounts' agent counts, [`Self::update_pane_statuses`] (`focused` counts only while the
+    /// window is focused; [`Self::focused_session_now`] is the one to pass), a finished update
+    /// check, then the settings and layout saves. The run clock is [`Self::clock`].
     pub fn tick(&mut self, now: Instant, focused: Option<SessionId>, window_focused: bool) -> Tick {
         let before: BTreeSet<SessionId> = self.terminals.keys().copied().collect();
         let message = self.message.clone();
         let mut tick = Tick::default();
         tick.wait(self.tick_jobs());
+        tick.effects.merge(self.poll_accounts());
         let focus_gained = window_focused && !self.window_was_focused;
         self.window_was_focused = window_focused;
         if focus_gained {
             self.accounts.on_focus_gained();
         }
         tick.wait(self.tick_sessions(now, focus_gained));
+        if let Some(at) = self.notify_tick(now, window_focused) {
+            tick.wait(Some(at.saturating_duration_since(now)));
+        }
         self.maybe_start();
+        self.sync_agent_counts();
         let clock = self.clock(now);
         self.update_pane_statuses(focused.filter(|_| window_focused), clock);
+        self.save_finished_update_check();
+        tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));
         tick.removed = before
             .into_iter()

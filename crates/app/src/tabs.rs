@@ -28,10 +28,12 @@ use crate::shortcuts::{self, Command, Platform};
 use crate::theme::t;
 
 #[cfg(test)]
+pub use model::tab_icon;
+#[cfg(test)]
 pub use model::CAP_H;
 pub use model::{
-    display_title, session_name, tab_icon, tab_label, BarFocus, Program, TabAction, TabBarRects,
-    TabDrag, TabInfo, TitleButtons, ACCENT_H, CAP_RADIUS, DOT_D, ICON_RADIUS, MIN_TAB_W, TOOL,
+    display_title, BarFocus, Program, TabAction, TabBarRects, TabDrag, TabInfo, TitleButtons,
+    ACCENT_H, CAP_RADIUS, DOT_D, ICON_RADIUS, MIN_TAB_W, TOOL,
 };
 use model::{
     natural_w, tools_mode, tools_w, Plan, ToolsMode, VPlan, CELL_PAD, DOT_INSET, OVERFLOW_W,

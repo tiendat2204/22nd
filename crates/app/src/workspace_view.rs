@@ -1,17 +1,16 @@
 //! The app window: sidebar, tab bar, split panes, agent info panel and status line.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
-use twenty2nd_accounts::Tool;
-use twenty2nd_client::{
-    Backend, ConnectionState, DeletePreview, RepoKind, Workspace, WorkspaceError,
-};
+use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
 use twenty2nd_core::daemon::scope::{EpochFn, ScopeFn};
-use twenty2nd_proto::{AgentKind, SessionId};
+use twenty2nd_proto::SessionId;
 
 use crate::accounts_panel::AccountsPanel;
 use crate::band;
@@ -23,28 +22,26 @@ use crate::draw::{self, mono, spans};
 use crate::egui_adapt::{ToCore, ToEgui};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::GroupId;
-use crate::jobs::{JobHandle, REFRESH_INTERVAL};
 use crate::launcher;
-use crate::pane_status::{self, PaneStatus};
-use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
+use crate::pane_status::PaneStatus;
+use crate::panes::{Dir, PaneId, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
-use crate::settings::{Outline, PaneStyle, SharedSettings, TabBarPosition, Visibility};
+use crate::settings::{Outline, SharedSettings, TabBarPosition, Visibility};
 use crate::settings_window::rows::Rows;
-use crate::settings_window::{DaemonRow, DaemonState, Page, PageCx, SettingsWindow};
+use crate::settings_window::{DaemonRow, Page, PageCx, SettingsWindow};
 use crate::shortcuts::{command_for_on, Command, Platform};
-use crate::sidebar::{self, RepoRow, SidebarModel, StatusCounts, WorktreeRow};
-use crate::status_line::{self, Notice, StatusModel};
+use crate::sidebar::{self, SidebarModel};
+use crate::status_line;
 use crate::tabs::{self, TabAction};
 use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t};
 use crate::theme_store::ThemeStore;
 use crate::update_check::{UpdateChecker, UpdateState};
-use twenty2nd_client::workspace::DiffStat;
-use twenty2nd_ui::badge::AgentState as BadgeAgent;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
+#[cfg(test)]
 pub use twenty2nd_core::workspace::frame_cache::PANE_HEAD_H;
 #[cfg(test)]
 pub use twenty2nd_core::workspace::frame_cache::{
@@ -52,10 +49,11 @@ pub use twenty2nd_core::workspace::frame_cache::{
 };
 #[cfg(test)]
 pub use twenty2nd_core::workspace::frame_cache::{MIN_GROUP, MIN_GROUP_W};
+use twenty2nd_core::workspace::models as model;
+pub(crate) use twenty2nd_core::workspace::models::*;
+use twenty2nd_ui::color::c32;
 #[cfg(test)]
 const STATUS_H: f32 = twenty2nd_ui::tokens::LAYOUT_STATUS_HEIGHT;
-/// The info column's diff stat is re-read after this long.
-const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
 pub(crate) use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::commands::Effects;
 #[cfg(test)]
@@ -64,7 +62,9 @@ pub use twenty2nd_core::workspace::core::WorkspaceCore;
 #[cfg(test)]
 pub use twenty2nd_core::workspace::core::STARTING_NOTE;
 pub use twenty2nd_core::workspace::dialogs_flow::{Dialog, DialogOutcome};
-pub use twenty2nd_core::workspace::snapshot::{common_parent, tag_of, tilde};
+#[cfg(test)]
+pub use twenty2nd_core::workspace::snapshot::tag_of;
+pub use twenty2nd_core::workspace::snapshot::tilde;
 pub use twenty2nd_core::workspace::spawn::is_provisional;
 #[cfg(all(test, unix))]
 pub use twenty2nd_core::workspace::spawn::login_in_new_tab;
@@ -84,15 +84,10 @@ pub struct WorkspaceView {
     icon_sync: crate::app_icon::IconSync,
     /// Each drawn session's egui view (rendering only; its state is in `core.terminals`).
     views: HashMap<SessionId, TerminalView>,
-    /// Diff stat of a worktree with a visible agent info column, and when it was read.
-    diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
-    diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// The CHANGES view over the main column, while open (it follows `core.changes`).
     changes: Option<DiffView>,
     /// The `core.changes_gen` the view was last made for.
     changes_seen: u64,
-    /// Notifications and keep-awake (inert until `set_notify`).
-    notify: notify_glue::NotifyGlue,
     /// The ⚙ popover (accounts and quota).
     popover: QuotaPopover,
     /// The Settings window (drawn last in `ui`, while open).
@@ -120,11 +115,8 @@ impl WorkspaceView {
             platform: Platform::CURRENT,
             icon_sync: crate::app_icon::IconSync::default(),
             views: HashMap::new(),
-            diff: None,
-            diff_job: None,
             changes: None,
             changes_seen: 0,
-            notify: notify_glue::NotifyGlue::inert(),
             popover: QuotaPopover::default(),
             settings_window: SettingsWindow::new(),
             ctx: ctx.clone(),
@@ -266,7 +258,11 @@ impl WorkspaceView {
     }
 
     #[cfg(test)]
-    fn launch_agent(&mut self, tool: Tool, account: Option<twenty2nd_accounts::Selection>) {
+    fn launch_agent(
+        &mut self,
+        tool: twenty2nd_accounts::Tool,
+        account: Option<twenty2nd_accounts::Selection>,
+    ) {
         self.core.launch_agent(tool, account);
         self.sync_changes();
     }
@@ -291,6 +287,50 @@ impl WorkspaceView {
     #[cfg(test)]
     fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
         self.core.header_parts(wt)
+    }
+
+    #[cfg(test)]
+    fn sidebar_model(&self) -> SidebarModel {
+        self.core.sidebar_model()
+    }
+
+    #[cfg(test)]
+    fn status_model(&self, model: &SidebarModel) -> status_line::StatusModel {
+        self.core.status_model(model)
+    }
+
+    #[cfg(test)]
+    fn focus_facts(&self, now_unix: u64) -> status_line::Focus {
+        self.core.focus_facts(now_unix)
+    }
+
+    #[cfg(test)]
+    fn pane_badge(&self, id: SessionId) -> Option<twenty2nd_ui::badge::AgentState> {
+        self.core.pane_badge(id)
+    }
+
+    #[cfg(test)]
+    fn tab_info(&self, t: &crate::panes::Tab) -> tabs::TabInfo {
+        self.core.tab_info(t)
+    }
+
+    #[cfg(test)]
+    fn name_of(&self, id: SessionId) -> String {
+        self.core.name_of(id)
+    }
+
+    #[cfg(test)]
+    fn launcher_input(&self) -> launcher::Input {
+        self.core.launcher_input()
+    }
+
+    #[cfg(all(test, unix))]
+    fn launched_account(
+        &self,
+        tool: twenty2nd_accounts::Tool,
+        id: SessionId,
+    ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
+        self.core.launched_account(tool, id)
     }
 
     // The tests read last frame's layout (`core.frame()`) in egui rects.
@@ -387,17 +427,7 @@ impl WorkspaceView {
 
     /// The Settings window's daemon row.
     pub fn daemon_row(&self) -> DaemonRow {
-        let state = if self.core.epoch_pending {
-            DaemonState::Reconnecting
-        } else if self.core.in_process {
-            DaemonState::InProcess
-        } else {
-            DaemonState::Running
-        };
-        DaemonRow {
-            state,
-            terminals: self.core.terminal_count(),
-        }
+        self.core.daemon_row()
     }
 
     #[cfg(test)]
@@ -495,7 +525,7 @@ impl WorkspaceView {
             }
         }
         let side = frame.sidebar;
-        let model = self.sidebar_model();
+        let model = self.core.sidebar_model();
         // A pending reveal is dropped while hidden too (nothing to scroll).
         self.core.reveal_selected = false;
         if !hidden {
@@ -509,7 +539,7 @@ impl WorkspaceView {
         let panes = frame.main;
         self.core.frame_mut().panes_area = panes.to_core();
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
-            if self.bars_in_title_row() {
+            if self.core.bars_in_title_row() {
                 self.groups_ui(ui, frame.tabbar, panes);
             } else {
                 // Only the tabs move (spec call 3): the title row keeps its strip.
@@ -562,7 +592,7 @@ impl WorkspaceView {
             settings: &mut settings,
             rows: &mut rows,
             accounts: &mut self.core.accounts,
-            notify: &mut self.notify,
+            notify: &mut self.core.notify,
             data_root: &data_root,
             platform: self.platform,
             updates: &self.core.updates,
@@ -626,66 +656,13 @@ impl WorkspaceView {
         self.apply_effects(fx);
     }
 
-    /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
-    fn launcher_input(&self) -> launcher::Input {
-        let mut order = self.core.worktree_order();
-        // The selected worktree's tabs first, then the rest in sidebar order.
-        if let Some(sel) = &self.core.layout.selected {
-            order.retain(|p| p != sel);
-            order.insert(0, sel.clone());
-        }
-        let mut tabs = Vec::new();
-        let mut worktrees = Vec::new();
-        for path in &order {
-            let (repo, branch, _) = self.core.header_parts(path);
-            let place = match &branch {
-                Some(b) => format!("{repo}:{b}"),
-                None => repo.clone(),
-            };
-            if let Some(wt) = self.core.layout.worktrees.get(path) {
-                for tab in wt.tabs() {
-                    let info = self.tab_info(tab);
-                    let Some(&(pane, session)) = tab.leaves().first() else {
-                        continue;
-                    };
-                    let state = self.pane_badge(session);
-                    tabs.push(launcher::Entry {
-                        target: launcher::Target::Tab {
-                            worktree: path.clone(),
-                            pane,
-                        },
-                        icon: tabs::tab_icon(&info),
-                        label: info.name,
-                        detail: place.clone(),
-                        hint: String::new(),
-                        state,
-                    });
-                }
-            }
-            let state = controls::agent_badge(self.core.status_of(path));
-            worktrees.push(launcher::Entry {
-                target: launcher::Target::Worktree(path.clone()),
-                icon: Icon::FolderGit2,
-                label: branch.unwrap_or_else(|| dir_name(path)),
-                detail: repo,
-                hint: String::new(),
-                state,
-            });
-        }
-        launcher::Input {
-            tabs,
-            worktrees,
-            tools: self.core.accounts.states(),
-        }
-    }
-
     /// Draw the launcher and act on what it reports. It closes when something else takes the
     /// keyboard (a dialog) or the daemon's epoch is unknown.
     fn launcher_ui(&mut self, ctx: &egui::Context) {
         if !self.core.launcher_live() {
             return;
         }
-        let input = self.launcher_input();
+        let input = self.core.launcher_input();
         let Some(launcher) = &mut self.core.launcher else {
             return;
         };
@@ -769,145 +746,6 @@ impl WorkspaceView {
         if out.manage || out.open_settings || out.update_details {
             ctx.request_repaint();
         }
-    }
-
-    /// The worktree's mark: the most urgent of its sessions'.
-    fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
-        self.core.status_of(wt).into()
-    }
-
-    /// The agent badge of session `id`'s pane (pane header, status-line fact, launcher), from
-    /// the same tracked status as the sidebar marks; `None` without an agent.
-    fn pane_badge(&self, id: SessionId) -> Option<BadgeAgent> {
-        self.core
-            .pane_statuses
-            .get(&id)
-            .copied()
-            .and_then(controls::agent_badge)
-    }
-
-    fn status_counts(&self) -> StatusCounts {
-        let mut c = StatusCounts::default();
-        for s in self.core.pane_statuses.values() {
-            match s {
-                PaneStatus::Running => c.running += 1,
-                PaneStatus::Waiting => c.waiting += 1,
-                PaneStatus::Done => c.done += 1,
-                PaneStatus::Idle | PaneStatus::None => {}
-            }
-        }
-        c
-    }
-
-    fn sidebar_model(&self) -> SidebarModel {
-        let selected = self.core.layout.selected.as_deref();
-        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| WorktreeRow {
-            path: path.to_owned(),
-            label,
-            dirty,
-            mark: self.mark_of(path),
-            selected: selected == Some(path),
-            unread: self.notify.has_unread(&tag_of(path)),
-            deletable,
-        };
-        let repos = self
-            .core
-            .snapshot
-            .repos
-            .iter()
-            .map(|r| RepoRow {
-                name: r.repo.name.clone(),
-                root: r.repo.root.clone(),
-                collapsed: self.core.layout.collapsed.contains(&r.repo.root),
-                can_branch: r.repo.kind == RepoKind::Git,
-                error: r.error.clone(),
-                lang: r.lang,
-                worktrees: r
-                    .worktrees
-                    .iter()
-                    .map(|w| {
-                        let label = w
-                            .worktree
-                            .branch
-                            .clone()
-                            .unwrap_or_else(|| dir_name(&w.worktree.path));
-                        row(
-                            &w.worktree.path,
-                            label,
-                            w.status.as_ref().map(|s| s.dirty_files),
-                            r.repo.kind == RepoKind::Git && !w.worktree.is_main,
-                        )
-                    })
-                    .collect(),
-            })
-            .collect();
-        let other = self
-            .core
-            .other_keys()
-            .iter()
-            .map(|p| row(p, tilde(p, self.core.home.as_deref()), None, false))
-            .collect();
-        let quota = self.core.accounts.active_usage();
-        let root_label = common_parent(
-            self.core
-                .snapshot
-                .repos
-                .iter()
-                .map(|r| r.repo.root.as_path()),
-        )
-        .map(|p| tilde(&p, self.core.home.as_deref()));
-        SidebarModel {
-            repos,
-            other,
-            root_label,
-            reveal_selected: self.core.reveal_selected,
-            counts: self.status_counts(),
-            footer_accounts: self.core.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&quota, self.core.prefs.quota_warning_level)
-                || self.core.accounts.needs_attention()
-                || self.core.updates.update_available(),
-            quota,
-        }
-    }
-
-    fn name_of(&self, id: SessionId) -> String {
-        tabs::session_name(self.core.infos.get(&id), &self.core.shell)
-    }
-
-    /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
-    /// Its title and program follow the focused session; its status is the most urgent of its
-    /// sessions'.
-    fn tab_info(&self, t: &Tab) -> tabs::TabInfo {
-        let focused = t.focused_session();
-        let name = focused.map_or_else(String::new, |s| self.name_of(s));
-        let focused_info = focused.and_then(|s| self.core.infos.get(&s));
-        let title = focused.map_or_else(String::new, |_| {
-            tabs::display_title(focused_info, &self.core.shell)
-        });
-        let leaves = t.leaves();
-        let statuses: Vec<_> = leaves
-            .iter()
-            .filter_map(|(_, s)| self.core.infos.get(s))
-            .map(|i| i.status)
-            .collect();
-        tabs::TabInfo {
-            key: leaves.first().map_or(0, |(p, _)| p.0),
-            name,
-            title,
-            program: tabs::Program::of(focused_info.and_then(|i| i.status.agent)),
-            status: pane_status::most_urgent(
-                leaves
-                    .iter()
-                    .filter_map(|(_, s)| self.core.pane_statuses.get(s).copied()),
-            ),
-            agent_running: dialogs::close_needs_confirm(&statuses),
-        }
-    }
-
-    /// Whether the top groups' tab bars are the title row (tab bar Above, shown).
-    fn bars_in_title_row(&self) -> bool {
-        self.core.prefs.tab_bar_position == TabBarPosition::Above
-            && self.core.prefs.tab_bar_behaviour != Visibility::Hidden
     }
 
     /// The title strip while the tab bars are not the title row: Left / Right / Below keep a
@@ -1004,7 +842,7 @@ impl WorkspaceView {
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
         let mut pane_clicks = Vec::new();
-        let title_row = self.bars_in_title_row();
+        let title_row = self.core.bars_in_title_row();
         let hidden_bars = self.core.prefs.tab_bar_behaviour == Visibility::Hidden;
         for (id, rect) in rects {
             let (mut bar, body) = if hidden_bars {
@@ -1114,7 +952,10 @@ impl WorkspaceView {
             .filter(|_| !self.core.epoch_pending)
         {
             Some(g) => (
-                g.tabs.iter().map(|t| self.tab_info(t)).collect::<Vec<_>>(),
+                g.tabs
+                    .iter()
+                    .map(|t| self.core.tab_info(t))
+                    .collect::<Vec<_>>(),
                 g.active,
             ),
             None => (Vec::new(), 0),
@@ -1427,15 +1268,7 @@ impl WorkspaceView {
     ) -> Option<Command> {
         let painter = ui.painter_at(head);
         let info = self.core.infos.get(&session);
-        let status = if is_provisional(session) {
-            PaneStatus::None
-        } else {
-            self.core
-                .pane_statuses
-                .get(&session)
-                .copied()
-                .unwrap_or(PaneStatus::None)
-        };
+        let status = self.core.pane_header_status(session);
         let now = ui.input(|i| i.time);
         let age = self.core.run_age(session, now, status_line::now_unix());
         let status_text = pane_header_right(status, age);
@@ -1533,176 +1366,14 @@ impl WorkspaceView {
         clicked
     }
 
-    /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
-    /// `REFRESH_INTERVAL`, only while the window is focused.
-    fn want_diff(&mut self, ui: &egui::Ui, wt: &Path) {
-        if let Some(h) = &mut self.diff_job {
-            if let Some((path, d)) = h.try_take() {
-                self.diff = Some((path, Instant::now(), d));
-                self.diff_job = None;
-            }
-        }
-        let fresh = self
-            .diff
-            .as_ref()
-            .is_some_and(|(p, at, _)| p == wt && at.elapsed() < DIFF_MAX_AGE);
-        if fresh || self.diff_job.is_some() || !ui.input(|i| i.focused) {
-            return;
-        }
-        let ws = Arc::clone(&self.core.ws);
-        let path = wt.to_owned();
-        self.diff_job = Some(self.core.jobs.spawn(move || {
-            let d = ws.diffstat(&path).ok();
-            (path, d)
-        }));
-    }
-
-    /// Facts about the focused pane of the selected worktree for the status line.
-    fn focus_facts(&self, now_unix: u64) -> status_line::Focus {
-        let mut f = status_line::Focus::default();
-        let Some(sel) = self.core.layout.selected.as_deref() else {
-            return f;
-        };
-        let wt = self
-            .core
-            .snapshot
-            .find(sel)
-            .and_then(|(_, w)| w.status.as_ref());
-        f.branch = wt.and_then(|w| w.branch.clone());
-        f.diff = self
-            .diff
-            .as_ref()
-            .filter(|(p, _, _)| p == sel)
-            .and_then(|(_, _, d)| *d)
-            .filter(|d| d.files > 0)
-            .map(|d| status_line::diff_text(d.insertions, d.deletions, d.files));
-        if f.diff.is_none() {
-            // No diffstat yet (or it failed): the dirty-file count stands in.
-            f.diff = wt
-                .filter(|w| w.dirty_files > 0)
-                .map(|w| status_line::changed_text(w.dirty_files));
-        }
-        f.sync = wt.filter(|w| w.has_upstream).map(|w| (w.ahead, w.behind));
-        // The focused group's active tab's focused pane.
-        let Some(id) = self.focused_pane_session() else {
-            return f;
-        };
-        if let Some(info) = self.core.infos.get(&id) {
-            f.state = self.pane_badge(id);
-            if let Some(agent) = info.status.agent {
-                let (name, tool) = match agent {
-                    AgentKind::Claude => ("claude", Tool::Claude),
-                    AgentKind::Codex => ("codex", Tool::Codex),
-                };
-                f.agent = Some(name);
-                // The account the agent was launched with, not the picker's current one.
-                (f.account, f.account_ref) = self.launched_account(tool, id);
-            }
-        }
-        // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
-        // does not get one: idle stays idle).
-        if let (Some(d), Some(_)) = (self.core.session_detail(id), f.agent) {
-            f.pid = Some(d.fg_pid);
-            f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
-        }
-        f
-    }
-
-    /// The status-line account fact and the quota account of the agent running in session
-    /// `id`: what it was launched with, or `—` when that cannot be established.
-    fn launched_account(
-        &self,
-        tool: Tool,
-        id: SessionId,
-    ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
-        use crate::session_accounts::Launched;
-        match self.core.agent_accounts.get(id) {
-            // Not recorded: the accounts are off, or not loaded yet. No badge.
-            None => (None, None),
-            Some(Launched::Unknown) => (Some(Some("—".to_owned())), None),
-            Some(Launched::System) => (Some(None), Some(twenty2nd_usage::AccountRef::System)),
-            Some(Launched::Account(a)) => {
-                let label = self
-                    .core
-                    .accounts
-                    .states()
-                    .into_iter()
-                    .find(|s| s.tool == tool)
-                    .and_then(|s| s.accounts.into_iter().find(|x| &x.id == a))
-                    .map_or_else(|| a.to_string(), |x| x.label);
-                (
-                    Some(Some(label)),
-                    Some(twenty2nd_usage::AccountRef::Account(a.clone())),
-                )
-            }
-        }
-    }
-
-    fn status_model(&self, model: &SidebarModel) -> StatusModel {
-        let mut m = StatusModel {
-            running: model.counts.running,
-            waiting: model.counts.waiting,
-            done: model.counts.done,
-            ptys: self.core.infos.len(),
-            ..StatusModel::default()
-        };
-        if let Some(sel) = &self.core.layout.selected {
-            let (repo, branch, _) = self.core.header_parts(sel);
-            m.location = Some(match branch {
-                Some(b) => format!("{repo}:{b}"),
-                None => repo,
-            });
-            if let Some(wt) = self.core.layout.worktrees.get(sel) {
-                // The focused group's tabs.
-                let wt = wt.focused_group();
-                m.tabs = wt
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let name = t
-                            .focused_session()
-                            .map_or_else(String::new, |s| self.name_of(s));
-                        tabs::tab_label(i, &name, i == wt.active)
-                    })
-                    .collect();
-            }
-        }
-        if self.core.epoch_pending
-            || matches!(
-                self.core.backend.connection(),
-                ConnectionState::Reconnecting
-            )
-        {
-            m.notices.push(Notice::Reconnecting);
-        }
-        if let ConnectionState::Lost(why) = self.core.backend.connection() {
-            m.notices.push(Notice::Lost(why));
-        }
-        for text in [
-            self.core.message.as_deref(),
-            self.core.banner.as_deref(),
-            self.core.accounts.banner(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            m.notices.push(Notice::Warning(text.to_owned()));
-        }
-        m
-    }
-
     fn status_line(&mut self, ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) {
         if let Some(sel) = self.core.layout.selected.clone() {
-            self.want_diff(ui, &sel);
+            self.core.want_diff(&sel, ui.input(|i| i.focused));
         }
-        let mut m = self.status_model(model);
-        m.notify = Some(self.notify.chip());
-        m.focus = self.focus_facts(status_line::now_unix());
-        m.quota = model.quota.clone();
-        m.show_quota = self.core.prefs.show_quota_in_status_bar;
         let (hour, minute, second) = status_line::local_time();
-        m.clock = status_line::clock_text(hour, minute);
+        let m = self
+            .core
+            .status_line_model(model, status_line::now_unix(), (hour, minute));
         // The clock (and an uptime) only move while someone can see them.
         if ui.input(|i| i.focused) {
             let wait = if m.focus.uptime.is_some() {
@@ -1713,7 +1384,7 @@ impl WorkspaceView {
             ui.ctx().request_repaint_after(Duration::from_secs(wait));
         }
         let (diff_clicked, actions) = status_line::status_line(ui, rect, &m);
-        self.notify_status_actions(&actions);
+        self.core.notify_status_actions(&actions);
         if diff_clicked {
             self.core.open_changes();
             self.sync_changes();
@@ -2186,12 +1857,6 @@ fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
     DialogOutcome::Keep
 }
 
-fn dir_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
 /// A divider's drag strip: the resize cursor on hover, and while dragged the ratio of the
 /// pointer's place in `split` (the area the divider cuts).
 fn divider_drag(
@@ -2232,29 +1897,6 @@ fn divider_drag(
 /// A pane's corner radius.
 fn pane_radius() -> egui::CornerRadius {
     egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
-}
-
-/// Pane sizes that follow the pane style (spec §5).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaneMetrics {
-    /// The header row's height.
-    pub header_h: f32,
-    /// The terminal grid's inset inside the pane body.
-    pub pad: f32,
-}
-
-/// Comfortable 36 / 16, Compact 26 / 8.
-pub fn pane_metrics(style: PaneStyle) -> PaneMetrics {
-    match style {
-        PaneStyle::Comfortable => PaneMetrics {
-            header_h: PANE_HEAD_H,
-            pad: twenty2nd_ui::tokens::LAYOUT_PANE_PAD,
-        },
-        PaneStyle::Compact => PaneMetrics {
-            header_h: 26.0,
-            pad: 8.0,
-        },
-    }
 }
 
 /// The keyboard focus: a 1.5 pt line just inside the pane's rounded edge, in the chosen colour.
@@ -2344,32 +1986,6 @@ fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
     );
 }
 
-/// Pane header button: 26 x 26, radius 6, `surface` plate on hover.
-pub(crate) const HEADER_BTN: f32 = 26.0;
-pub(crate) const HEADER_BTN_RADIUS: u8 = 6;
-/// Space between two header buttons.
-const HEADER_BTN_GAP: f32 = 2.0;
-/// Space between the status mark (or text) and the first button.
-const HEADER_BTN_LEAD: f32 = 8.0;
-/// The buttons' Lucide glyph size.
-const HEADER_ICON_GLYPH: f32 = 15.0;
-/// From the last button's plate to the pane's right edge.
-const HEADER_RIGHT_INSET: f32 = 10.0;
-/// The program icon (16 px logo or terminal glyph) and the space after it.
-const HEADER_ICON: f32 = 16.0;
-const HEADER_ICON_GAP: f32 = 8.0;
-/// The status mark's box (the spinner's diameter) and the space before it.
-const HEADER_MARK: f32 = 11.0;
-const HEADER_MARK_GAP: f32 = 6.0;
-/// Space between the title and whatever is right of it (status text, mark or a button).
-const HEADER_STATUS_GAP: f32 = 12.0;
-const HEADER_TITLE_SIZE: f32 = 14.0;
-const HEADER_STATUS_SIZE: f32 = 11.0;
-/// A title is cut only below this width (or its own, when shorter); buttons go first.
-const HEADER_TITLE_MIN: f32 = 96.0;
-/// Close stays on a pane at least this wide.
-const HEADER_CLOSE_MIN_W: f32 = 120.0;
-
 /// What a click in a group's panes asks for, run once every group is drawn.
 #[derive(Debug, Default)]
 struct PaneClicks {
@@ -2379,143 +1995,9 @@ struct PaneClicks {
     focus: Option<PaneId>,
 }
 
-/// A pane header button, in the order they sit left to right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeaderButton {
-    SplitRight,
-    SplitDown,
-    Zoom,
-    Close,
-}
-
-impl HeaderButton {
-    /// Glyph, tooltip (with the command's shortcut on `platform`) and command; the zoom
-    /// button restores a `zoomed` pane.
-    fn spec(self, zoomed: bool, platform: Platform) -> (Icon, String, Command) {
-        let (icon, tip, cmd) = match self {
-            HeaderButton::SplitRight => (Icon::Columns2, "Split right", Command::SplitRight),
-            HeaderButton::SplitDown => (Icon::Rows2, "Split down", Command::SplitDown),
-            HeaderButton::Zoom if zoomed => (Icon::Minimize2, "Restore", Command::ZoomPane),
-            HeaderButton::Zoom => (Icon::Maximize2, "Maximize", Command::ZoomPane),
-            HeaderButton::Close => (Icon::X, "Close pane", Command::ClosePane),
-        };
-        let key = crate::shortcuts::hint(platform, cmd);
-        let tip = if key.is_empty() {
-            tip.to_owned()
-        } else {
-            format!("{tip} {key}")
-        };
-        (icon, tip, cmd)
-    }
-}
-
-/// What a pane header of a given width shows besides its icon and (possibly cut) title.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HeaderFit {
-    buttons: Vec<HeaderButton>,
-    /// The status text (the mark always stays).
-    status: bool,
-}
-
-/// Fit a header `width` wide whose title is `title_w` and status text `status_w` wide
-/// (0: none), with a status mark or not, and a maximize button when `zoom` (a tab of one
-/// pane has none). While the title would be cut below
-/// [`HEADER_TITLE_MIN`] (or its own width), split right, split down and maximize go in that
-/// order, then the status text; close stays on a pane at least [`HEADER_CLOSE_MIN_W`] wide.
-fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool, zoom: bool) -> HeaderFit {
-    use HeaderButton as B;
-    let fixed = LAYOUT_PANE_PAD_X + HEADER_ICON + HEADER_ICON_GAP + HEADER_RIGHT_INSET;
-    let mark_w = if mark {
-        HEADER_MARK + HEADER_MARK_GAP
-    } else {
-        0.0
-    };
-    let want = title_w.min(HEADER_TITLE_MIN);
-    let close = width >= HEADER_CLOSE_MIN_W;
-    let all: &[HeaderButton] = if zoom {
-        &[B::SplitRight, B::SplitDown, B::Zoom, B::Close]
-    } else {
-        &[B::SplitRight, B::SplitDown, B::Close]
-    };
-    let has_status = status_w > 0.0;
-    let mut tries: Vec<HeaderFit> = (0..all.len())
-        .map(|drop| HeaderFit {
-            buttons: all[drop..].to_vec(),
-            status: has_status,
-        })
-        .collect();
-    if has_status {
-        tries.push(HeaderFit {
-            buttons: vec![B::Close],
-            status: false,
-        });
-    }
-    let right = |f: &HeaderFit| {
-        let n = f.buttons.len() as f32;
-        let buttons = if n > 0.0 {
-            n * HEADER_BTN + (n - 1.0) * HEADER_BTN_GAP + HEADER_BTN_LEAD
-        } else {
-            0.0
-        };
-        let status = if f.status {
-            status_w + HEADER_STATUS_GAP
-        } else {
-            HEADER_STATUS_GAP
-        };
-        buttons + mark_w + status
-    };
-    let mut fit = tries
-        .iter()
-        .find(|f| width - fixed - right(f) >= want)
-        .unwrap_or_else(|| tries.last().expect("at least one try"))
-        .clone();
-    if !close {
-        fit.buttons.retain(|b| *b != B::Close);
-    }
-    fit
-}
-
-/// The header's status text and its colour (ruling R7 via [`PaneStatus`]): `running`, with
-/// the run's age when known (`running · 4m`); `needs you`; `done`; nothing when quiet or
-/// without an agent.
+/// The header's status text and its colour ([`model::pane_header_right`] in egui colours).
 fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(String, Color32)> {
-    match status {
-        PaneStatus::Running => Some((
-            match age_secs {
-                Some(a) => format!("running · {}", short_age(a)),
-                None => "running".to_owned(),
-            },
-            t().running,
-        )),
-        PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
-        PaneStatus::Done => Some(("done".to_owned(), t().running)),
-        PaneStatus::Idle | PaneStatus::None => None,
-    }
-}
-
-/// The widest running text the header's fit reserves room for while the age ticks (monospace,
-/// so the character count is the width).
-const RUNNING_TEMPLATE: &str = "running · 59m";
-
-/// What the header's fit measures for status `text`: a running text no wider than
-/// [`RUNNING_TEMPLATE`] counts as the template, so the buttons do not come and go as the age
-/// ticks (only past an hour can the text grow).
-fn reserved_status(text: &str) -> &str {
-    if text.starts_with("running") && text.chars().count() <= RUNNING_TEMPLATE.chars().count() {
-        RUNNING_TEMPLATE
-    } else {
-        text
-    }
-}
-
-/// `42s`, `4m`, `1h 2m`.
-fn short_age(secs: f64) -> String {
-    let s = secs.max(0.0) as u64;
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m", s / 60),
-        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
-    }
+    model::pane_header_right(status, age_secs).map(|(text, color)| (text, c32(color)))
 }
 
 /// Remove this frame's app shortcuts from the input (so terminals never see them) and return
@@ -2583,18 +2065,22 @@ mod tests {
     use super::*;
     use crate::groups::Side;
     use crate::layout::{self, LayoutFile};
-    use crate::settings::{Prefs, Settings};
+    use crate::panes::Tab;
+    use crate::settings::{PaneStyle, Prefs, Settings};
     use crate::theme::Scheme;
     use std::sync::Mutex;
     use twenty2nd_accounts::Selection;
+    use twenty2nd_client::RepoKind;
     use twenty2nd_client::WorktreeStatus;
     use twenty2nd_client::{BranchSource, Repo, Worktree};
     use twenty2nd_core::workspace::commands::CHANGES_DEBOUNCE;
     use twenty2nd_core::workspace::core::SPAWN_SIZE;
     use twenty2nd_core::workspace::spawn::SpawnJob;
     use twenty2nd_core::workspace::spawn::{PendingSpawn, PendingTyping};
+    use twenty2nd_proto::AgentKind;
     use twenty2nd_proto::AgentState;
     use twenty2nd_proto::{SessionInfo, SpawnSpec};
+    use twenty2nd_ui::badge::AgentState as BadgeAgent;
 
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {

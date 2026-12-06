@@ -309,6 +309,51 @@ impl WorkspaceCore {
         }
     }
 
+    /// The open launcher's rows for its query (none while closed).
+    pub fn launcher_rows(&self) -> Vec<launcher::Row> {
+        match &self.launcher {
+            Some(l) => launcher::rows(l.query(), &self.launcher_input()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Type into the open launcher: the query changes and the selection is ranked for it at
+    /// once, so a key or Enter that follows acts on the new rows.
+    pub fn launcher_set_query(&mut self, q: &str) {
+        let input = self.launcher_input();
+        if let Some(l) = &mut self.launcher {
+            l.set_query(q);
+            let rows = launcher::rows(l.query(), &input);
+            l.rank(&rows);
+        }
+    }
+
+    /// A key the open launcher takes before its field (ranked for the query first, as
+    /// [`Launcher::key`] requires). Escape closes it.
+    pub fn launcher_key(&mut self, key: launcher::LauncherKey, caret_at_end: bool) -> Effects {
+        let input = self.launcher_input();
+        let Some(l) = &mut self.launcher else {
+            return Effects::default();
+        };
+        let rows = launcher::rows(l.query(), &input);
+        l.rank(&rows);
+        let out = l.key(key, caret_at_end, &rows, &input);
+        self.launcher_outcome(out)
+    }
+
+    /// Enter in the open launcher: the submenu's account, else the selected row (ranked for
+    /// the query first, as [`Launcher::accept`] requires).
+    pub fn launcher_accept(&mut self) -> Effects {
+        let input = self.launcher_input();
+        let Some(l) = &mut self.launcher else {
+            return Effects::default();
+        };
+        let rows = launcher::rows(l.query(), &input);
+        l.rank(&rows);
+        let out = l.accept(&rows, &input).map(launcher::Outcome::Pick);
+        self.launcher_outcome(out)
+    }
+
     pub fn launcher_pick(&mut self, pick: launcher::Pick) -> Effects {
         use launcher::{Pick, Quick, Target};
         let gen = self.changes_gen;

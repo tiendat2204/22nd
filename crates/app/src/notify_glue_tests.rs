@@ -74,7 +74,7 @@ fn run_to_wait_notifies_once_unread_dot_clears_on_select() {
     set_state(&mut h, St::Running);
     h.view.notify_tick(&h.ctx.clone(), at(0));
     assert!(power.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(h.view.notify.chip().held);
+    assert!(h.view.core.notify.chip().held);
 
     set_state(&mut h, St::Waiting);
     h.view.notify_tick(&h.ctx.clone(), at(2));

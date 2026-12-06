@@ -37,6 +37,7 @@ mod quota_popover;
 #[cfg(test)]
 mod raster;
 mod selection;
+#[cfg(test)]
 mod session_accounts;
 mod settings;
 mod settings_window;
