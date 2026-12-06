@@ -117,7 +117,7 @@ fn main_state() -> Harness {
     if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
         i.status = running;
     }
-    if let Some(i) = h.view.infos.get_mut(&first) {
+    if let Some(i) = h.view.core.infos.get_mut(&first) {
         i.status = running;
     }
     h
@@ -138,8 +138,8 @@ fn accounts_state() -> (tempfile::TempDir, Harness) {
     home.install().unwrap();
     home.add(Tool::Claude, "Work", 0).unwrap();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-    h.until(|v| v.accounts.states().iter().any(|s| !s.accounts.is_empty()));
-    h.view.accounts.toggle(Tool::Claude);
+    h.until(|v| v.core.accounts.states().iter().any(|s| !s.accounts.is_empty()));
+    h.view.core.accounts.toggle(Tool::Claude);
     (dir, h)
 }
 
@@ -193,7 +193,7 @@ impl crate::diff_view::DiffSource for SampleChanges {
 fn changes_state() -> Harness {
     let mut h = main_state();
     h.view.changes = Some(crate::diff_view::DiffView::with_source(
-        h.view.jobs.sibling(),
+        h.view.core.jobs.sibling(),
         "/r/app-x".into(),
         "feature/x".into(),
         Arc::new(SampleChanges),
@@ -234,7 +234,7 @@ fn hidden_sidebar_audit_at_scales() {
     for platform in [crate::shortcuts::Platform::Mac, crate::shortcuts::Platform::Windows] {
         let mut h = main_state();
         h.view.platform = platform;
-        h.view.layout.sidebar_hidden = true;
+        h.view.core.layout.sidebar_hidden = true;
         for ppp in [1.0, 1.5, 2.0] {
             check_frame(&shot(&mut h, size, ppp), ppp, platform, true);
         }

@@ -28,9 +28,10 @@ impl WorkspaceView {
         // notifications for a window we cannot judge.
         let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         // Labels depend on the snapshot, so a changed snapshot also rebuilds the facts.
-        let key = (self.snapshot.loaded as u64) << 40
-            ^ (self.snapshot.repos.len() as u64) << 20
+        let key = (self.core.snapshot.loaded as u64) << 40
+            ^ (self.core.snapshot.repos.len() as u64) << 20
             ^ self
+                .core
                 .snapshot
                 .repos
                 .iter()
@@ -38,11 +39,13 @@ impl WorkspaceView {
                 .sum::<u64>();
         if !self.notify.facts_current(
             key,
-            self.infos
+            self.core
+                .infos
                 .values()
                 .map(|i| (i.id, i.tag.as_str(), &i.status)),
         ) {
             let facts = self
+                .core
                 .infos
                 .values()
                 .map(|i| SessionFacts {
@@ -55,7 +58,7 @@ impl WorkspaceView {
             self.notify.set_facts(key, facts);
         }
         let focused = self.focused_session_now();
-        let selected = self.layout.selected.as_deref().map(tag_of);
+        let selected = self.core.layout.selected.as_deref().map(tag_of);
         if let Some(d) = self
             .notify
             .tick_cached(now, focused, selected.as_deref(), window)
@@ -79,10 +82,11 @@ impl WorkspaceView {
     /// The focused pane's session in the selected worktree: the focused group's active tab,
     /// its focused pane (shown or not; the status line still describes it).
     pub(crate) fn focused_pane_session(&self) -> Option<SessionId> {
-        self.layout
+        self.core
+            .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
             .and_then(|w| w.active_tab())
             .and_then(|t| t.focused_session())
             .filter(|s| !is_provisional(*s))
@@ -91,7 +95,8 @@ impl WorkspaceView {
     /// The worktree's branch, or its directory name.
     fn worktree_label(&self, tag: &str) -> String {
         let path = Path::new(tag);
-        self.snapshot
+        self.core
+            .snapshot
             .find(path)
             .and_then(|(_, w)| w.worktree.branch.clone())
             .unwrap_or_else(|| dir_name(path))
