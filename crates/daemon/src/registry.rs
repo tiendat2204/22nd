@@ -610,9 +610,10 @@ impl Registry {
         }
     }
 
-    /// Scroll the viewport so the live-relative `line` is visible.
-    pub fn scroll_to(&self, id: SessionId, line: i32) -> anyhow::Result<()> {
-        self.entry(id)?.session.scroll_to(line);
+    /// Scroll the viewport so `line` is visible: live-relative when `history` rows had been
+    /// scrolled into history (mod 2^32), so it is moved by the rows that landed since.
+    pub fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> anyhow::Result<()> {
+        self.entry(id)?.session.scroll_to_since(line, history);
         self.broadcast(RegistryEvent::Dirty(id));
         Ok(())
     }
@@ -732,6 +733,13 @@ impl Registry {
 
     pub fn screen(&self, id: SessionId) -> Option<Screen> {
         self.get(id).map(|e| e.session.screen())
+    }
+
+    /// The screen and the rows ever scrolled into history it was taken at (mod 2^32, the base
+    /// of a search's `history`), sampled together.
+    pub fn screen_counted(&self, id: SessionId) -> Option<(Screen, u32)> {
+        let (screen, scrolled) = self.get(id)?.session.screen_counted();
+        Some((screen, scrolled as u32))
     }
 
     /// Poll exit, title and agent status of every session; broadcast `Info` for changes.

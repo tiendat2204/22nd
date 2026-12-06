@@ -1185,27 +1185,29 @@ fn upgrade_across_protocol_versions_keeps_sessions() {
     let (a, b) = two_builds(&home);
     let paths = home.paths();
 
+    // The previous release's protocol (N-1): its daemon refuses this build's `Hello`.
+    let previous = PROTOCOL_VERSION - 1;
     let mut old = home.cmd(&a);
-    old.env("TWENTY2ND_ADVERTISE_PROTOCOL", "3");
+    old.env("TWENTY2ND_ADVERTISE_PROTOCOL", previous.to_string());
     let old = old.spawn().expect("spawn old daemon");
     let old_pid = old.id();
     home.daemons.push(old);
     wait_socket(&paths);
-    // A protocol-3 client starts a session on it.
+    // A client of that protocol starts a session on it.
     let f = home.pid_file("pid");
     let mut s = UnixStream::connect(paths.socket()).unwrap();
     s.set_read_timeout(Some(TIMEOUT)).unwrap();
     write_frame(
         &mut s,
         &ClientMsg::Hello {
-            protocol: 3,
+            protocol: previous,
             build: "old".into(),
         },
     )
     .unwrap();
     assert!(matches!(
         read_frame::<DaemonMsg>(&mut s, MAX_FRAME).unwrap(),
-        DaemonMsg::Welcome { protocol: 3, .. }
+        DaemonMsg::Welcome { protocol, .. } if protocol == previous
     ));
     let script = format!("echo $$ > {}; cat", shell_quote(&f));
     write_frame(
@@ -1227,7 +1229,8 @@ fn upgrade_across_protocol_versions_keeps_sessions() {
     let child = wait_pid(&f);
     drop(s);
 
-    // This client speaks 4: the old daemon refuses its Hello, so it must upgrade.
+    // This client speaks `PROTOCOL_VERSION`: the old daemon refuses its Hello, so it must
+    // upgrade (`--takeover` speaks only `Takeover` and the handoff, which did not change).
     let client = DaemonClient::connect_upgrading(&paths, &b).expect("upgrade across protocols");
     pids.0.push(client.daemon_pid());
     assert_ne!(client.daemon_pid(), old_pid);
@@ -1240,6 +1243,8 @@ fn upgrade_across_protocol_versions_keeps_sessions() {
     wait_until("echo after upgrade", TIMEOUT, || {
         mirror_has(&client, id, "echoed")
     });
+    // The adopted session's screen comes with this protocol's rows-scrolled count.
+    assert!(client.scrolled_rows(id).is_some());
     kill_sessions(&client);
 }
 

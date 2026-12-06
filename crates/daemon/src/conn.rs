@@ -274,8 +274,12 @@ fn handle(
                 .err()
                 .map(|e| error(Some(req), e))
         }
-        ClientMsg::ScrollTo { session, line } => registry
-            .scroll_to(session, line)
+        ClientMsg::ScrollTo {
+            session,
+            line,
+            history,
+        } => registry
+            .scroll_to(session, line, history)
             .err()
             .map(|e| error(None, e)),
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
@@ -314,8 +318,9 @@ fn handle(
 struct Writer<'a> {
     shared: &'a Shared,
     registry: &'a Registry,
-    /// Screen last sent per session, with the attach generation it was sent under.
-    last_sent: HashMap<SessionId, (u64, Screen)>,
+    /// Screen and rows-scrolled count last sent per session, with the attach generation they
+    /// were sent under.
+    last_sent: HashMap<SessionId, (u64, Screen, u32)>,
     last_time: HashMap<SessionId, Instant>,
     pending: BTreeSet<SessionId>,
 }
@@ -385,19 +390,17 @@ impl Writer<'_> {
             self.forget(id);
             return true;
         };
-        let Some(screen) = self.registry.screen(id) else {
+        let Some((screen, scrolled)) = self.registry.screen_counted(id) else {
             self.forget(id);
             return true;
         };
-        let base = self
-            .last_sent
-            .get(&id)
-            .filter(|(g, _)| *g == gen)
-            .map(|(_, s)| s);
-        if base == Some(&screen) {
+        let last = self.last_sent.get(&id).filter(|(g, ..)| *g == gen);
+        // The count alone may move (output below a scrolled-back view of identical rows):
+        // that is an update too, with no rows in it.
+        if last.is_some_and(|(_, s, n)| *s == screen && *n == scrolled) {
             return true;
         }
-        let update = diff(base, &screen);
+        let update = diff(last.map(|(_, s, _)| s), &screen, scrolled);
         let Ok(frame) = encode_frame(&DaemonMsg::Screen {
             session: id,
             update,
@@ -417,7 +420,7 @@ impl Writer<'_> {
             return false;
         }
         drop(out);
-        self.last_sent.insert(id, (gen, screen));
+        self.last_sent.insert(id, (gen, screen, scrolled));
         self.last_time.insert(id, Instant::now());
         true
     }

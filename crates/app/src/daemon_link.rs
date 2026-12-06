@@ -306,12 +306,19 @@ impl Backend for ScopedLink {
             .search_poll(id, ticket)
     }
 
-    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+    fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> bool {
         self.link
             .inner
             .client()
             .scoped(self.epoch)
-            .scroll_to(id, line)
+            .scroll_to(id, line, history)
+    }
+
+    fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
+        let client = self.link.inner.client();
+        self.on_epoch(&client)
+            .then(|| client.scrolled_rows(id))
+            .flatten()
     }
 
     fn connection(&self) -> ConnectionState {
@@ -382,8 +389,12 @@ impl Backend for DaemonLink {
         self.inner.client().search_poll(id, ticket)
     }
 
-    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
-        self.inner.client().scroll_to(id, line)
+    fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> bool {
+        self.inner.client().scroll_to(id, line, history)
+    }
+
+    fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
+        self.inner.client().scrolled_rows(id)
     }
 
     fn connection(&self) -> ConnectionState {

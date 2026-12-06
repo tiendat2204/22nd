@@ -232,6 +232,15 @@ struct SearchSlot {
 /// answer: a takeover rolled back, or another client's request replaced it).
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One attached session's mirror.
+#[derive(Default)]
+struct Mirror {
+    /// `None` until the first full update.
+    screen: Option<Screen>,
+    /// `ScreenUpdate::scrolled` of the last update applied.
+    scrolled: u32,
+}
+
 struct Shared {
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
@@ -239,8 +248,8 @@ struct Shared {
     /// Write half of the current connection; `None` while disconnected.
     writer: Mutex<Option<UnixStream>>,
     state: Mutex<ConnectionState>,
-    /// Attached sessions and their mirrored screens (`None` until the first full update).
-    mirrors: Mutex<HashMap<SessionId, Option<Screen>>>,
+    /// Attached sessions and their mirrored screens.
+    mirrors: Mutex<HashMap<SessionId, Mirror>>,
     infos: Mutex<HashMap<SessionId, SessionInfo>>,
     pending: Mutex<HashMap<u32, mpsc::Sender<DaemonMsg>>>,
     next_req: AtomicU32,
@@ -301,7 +310,7 @@ impl Shared {
             // An unscoped attach while reconnecting is remembered: the reconnect re-attaches
             // every mirror of a session the new list still has.
             if attach && epoch.is_none() && lock(&self.infos).contains_key(&id) {
-                lock(&self.mirrors).entry(id).or_insert(None);
+                lock(&self.mirrors).entry(id).or_default();
             }
             bail!("not connected to the daemon");
         }
@@ -321,7 +330,7 @@ impl Shared {
             if mirrors.contains_key(&id) {
                 return Ok(());
             }
-            mirrors.insert(id, None);
+            mirrors.insert(id, Mirror::default());
         }
         write_locked(&mut writer, msg)?;
         #[cfg(test)]
@@ -434,9 +443,12 @@ impl Shared {
                     let mut mirrors = lock(&self.mirrors);
                     match mirrors.get_mut(&session) {
                         Some(slot) => {
-                            let ok = apply(slot, update).is_ok();
-                            if !ok {
-                                *slot = None;
+                            let scrolled = update.scrolled;
+                            let ok = apply(&mut slot.screen, update).is_ok();
+                            if ok {
+                                slot.scrolled = scrolled;
+                            } else {
+                                *slot = Mirror::default();
                             }
                             !ok
                         }
@@ -928,15 +940,27 @@ impl EpochScoped<'_> {
         }
     }
 
-    pub fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+    pub fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> bool {
         self.shared
             .send_session(
                 id,
                 self.epoch,
                 SessionCommand::Other,
-                &ClientMsg::ScrollTo { session: id, line },
+                &ClientMsg::ScrollTo {
+                    session: id,
+                    line,
+                    history,
+                },
             )
             .is_ok()
+    }
+
+    /// Rows ever scrolled into the session's history (mod 2^32) as of the mirrored screen;
+    /// `None` until its first update.
+    pub fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
+        let mirrors = lock(&self.shared.mirrors);
+        let m = mirrors.get(&id)?;
+        m.screen.as_ref().map(|_| m.scrolled)
     }
 
     /// The session's foreground program (basename), pid and start time. Blocks for the
@@ -1074,7 +1098,9 @@ impl Backend for DaemonClient {
     }
 
     fn screen(&self, id: SessionId) -> Option<Screen> {
-        lock(&self.shared.mirrors).get(&id).cloned().flatten()
+        lock(&self.shared.mirrors)
+            .get(&id)
+            .and_then(|m| m.screen.clone())
     }
 
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
@@ -1093,8 +1119,12 @@ impl Backend for DaemonClient {
         self.unscoped().search_poll(id, ticket)
     }
 
-    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
-        self.unscoped().scroll_to(id, line)
+    fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> bool {
+        self.unscoped().scroll_to(id, line, history)
+    }
+
+    fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
+        self.unscoped().scrolled_rows(id)
     }
 
     fn connection(&self) -> ConnectionState {
@@ -1158,7 +1188,7 @@ mod tests {
         let (new_conn, _new_daemon) = UnixStream::pair().unwrap();
         let shared = shared(old_conn, 1);
         lock(&shared.infos).insert(7, info(7, "old"));
-        lock(&shared.mirrors).insert(7, None);
+        lock(&shared.mirrors).insert(7, Mirror::default());
 
         // The reconnect, as `reconnect` + `resync` publish it: take the connection, switch
         // the epoch and the session list, then publish the new connection.

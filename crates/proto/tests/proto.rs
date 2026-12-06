@@ -75,6 +75,7 @@ fn update() -> ScreenUpdate {
         full: false,
         rows: vec![(5, vec![cell('a'), cell('b')])],
         wrapped: (0..24).map(|r| r == 5).collect(),
+        scrolled: 300,
     }
 }
 
@@ -116,6 +117,11 @@ fn client_msgs() -> Vec<ClientMsg> {
         },
         ClientMsg::Kill { session: 1 },
         ClientMsg::KillReq { req: 4, session: 1 },
+        ClientMsg::ScrollTo {
+            session: 1,
+            line: -3,
+            history: u32::MAX,
+        },
     ]
 }
 
@@ -293,7 +299,35 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
+    // 6: `ScreenUpdate::scrolled` appended (last field), `ScrollTo::history` appended.
+    assert_eq!(
+        payload(&DaemonMsg::Screen {
+            session: 300,
+            update: ScreenUpdate {
+                size: Size { cols: 2, rows: 1 },
+                cursor: (1, 0),
+                cursor_visible: true,
+                app_cursor: false,
+                alt_screen: false,
+                bracketed_paste: true,
+                display_offset: 3,
+                full: false,
+                rows: Vec::new(),
+                wrapped: vec![true],
+                scrolled: 300,
+            }
+        }),
+        vec![3, 0xac, 0x02, 2, 1, 1, 0, 1, 0, 0, 1, 3, 0, 0, 1, 1, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&ClientMsg::ScrollTo {
+            session: 300,
+            line: -1,
+            history: 300
+        }),
+        vec![13, 0xac, 0x02, 1, 0xac, 0x02]
+    );
     // Appended in 5: ClientMsg variants 12 and 13, DaemonMsg variant 10.
     assert_eq!(
         payload(&ClientMsg::Search {
@@ -303,13 +337,6 @@ fn wire_layout_is_pinned() {
             case_sensitive: true
         }),
         vec![12, 2, 0xac, 0x02, 1, b'x', 1]
-    );
-    assert_eq!(
-        payload(&ClientMsg::ScrollTo {
-            session: 300,
-            line: -1
-        }),
-        vec![13, 0xac, 0x02, 1]
     );
     assert_eq!(
         payload(&DaemonMsg::Matches {

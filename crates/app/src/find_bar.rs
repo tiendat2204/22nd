@@ -226,7 +226,7 @@ impl FindBar {
     fn scroll_to_current(&self, backend: &dyn Backend, id: SessionId) -> bool {
         self.current
             .and_then(|c| self.matches.get(c))
-            .is_some_and(|m| backend.scroll_to(id, m.line))
+            .is_some_and(|m| backend.scroll_to(id, m.line, self.history))
     }
 
     /// Ask for a search of the current query. `fresh`: the query changed. The answer is
@@ -964,8 +964,10 @@ mod tests {
                 }
             }
         }
-        fn scroll_to(&self, _: SessionId, line: i32) -> bool {
-            lock(&self.scrolled_to).push(line);
+        /// Logs the live line it lands on: `line` moved by the rows counted since `history`.
+        fn scroll_to(&self, _: SessionId, line: i32, history: u32) -> bool {
+            let now = self.history.load(Ordering::SeqCst);
+            lock(&self.scrolled_to).push(line - now.wrapping_sub(history) as i32);
             true
         }
         fn scrolled_rows(&self, _: SessionId) -> Option<u32> {

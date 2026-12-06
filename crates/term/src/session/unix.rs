@@ -653,6 +653,25 @@ impl Session {
         search::scroll_term_to(&mut lock(&self.term), line);
     }
 
+    /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
+    /// at (both under the one lock the parser holds while it adds rows).
+    pub fn screen_counted(&self) -> (Screen, u64) {
+        let term = lock(&self.term);
+        (
+            screen::snapshot(&term),
+            self.scrolled.load(Ordering::SeqCst),
+        )
+    }
+
+    /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
+    /// [`scrolled_rows`](Self::scrolled_rows) was `base` (mod 2^32, like a search's base):
+    /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
+    pub fn scroll_to_since(&self, line: i32, base: u32) {
+        let mut term = lock(&self.term);
+        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
+        search::scroll_term_to(&mut term, line);
+    }
+
     /// How the child ended, once it has exited. For an adopted session the code is `None`:
     /// it is reported once the PTY hangs up or the pid is gone.
     pub fn exited(&self) -> Option<Exit> {

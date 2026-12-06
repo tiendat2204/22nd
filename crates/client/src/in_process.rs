@@ -315,12 +315,12 @@ impl Backend for InProcessBackend {
         }
     }
 
-    fn scroll_to(&self, id: SessionId, line: i32) -> bool {
+    fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> bool {
         let Some(e) = self.get(id) else {
             return false;
         };
         let before = e.session.screen().display_offset;
-        e.session.scroll_to(line);
+        e.session.scroll_to_since(line, history);
         e.session.screen().display_offset != before
     }
 
