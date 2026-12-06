@@ -30,12 +30,17 @@ impl Detector {
         Self::default()
     }
 
+    /// Detection runs on the poll tick, after the agent may already have rung the bell or set
+    /// its spinner title, so None -> Some keeps what was seen. Any other change (agent exited,
+    /// or a different agent took over) starts clean.
     pub fn set_agent(&mut self, kind: Option<AgentKind>, _now: Instant) {
         if kind != self.agent {
+            if self.agent.is_some() {
+                self.last_output = None;
+                self.attention = false;
+                self.spinner_title = false;
+            }
             self.agent = kind;
-            self.last_output = None;
-            self.attention = false;
-            self.spinner_title = false;
         }
     }
 
@@ -206,6 +211,34 @@ mod tests {
         assert!(d.status(t0).attention);
         d.set_agent(Some(AgentKind::Codex), t0);
         let s = d.status(t0 + ms(10));
+        assert_eq!(s.state, AgentState::Waiting);
+        assert!(!s.attention);
+    }
+
+    #[test]
+    fn detection_keeps_bell_and_spinner_seen_before_it() {
+        // The agent's first BEL / spinner title can land before the poll that classifies the
+        // foreground process; None -> Some must not erase them.
+        let t0 = Instant::now();
+        let mut d = Detector::new();
+        d.event(&TermEvent::Bell, t0);
+        d.event(&TermEvent::Title("\u{280B} task".into()), t0);
+        d.set_agent(C, t0 + ms(250));
+        let s = d.status(t0 + ms(10_000));
+        assert_eq!((s.agent, s.state), (C, AgentState::Running));
+        assert!(s.attention);
+    }
+
+    #[test]
+    fn agent_exit_clears_state() {
+        let t0 = Instant::now();
+        let mut d = Detector::new();
+        d.set_agent(C, t0);
+        d.event(&TermEvent::Bell, t0);
+        d.event(&TermEvent::Title("\u{280B} task".into()), t0);
+        d.set_agent(None, t0);
+        d.set_agent(C, t0);
+        let s = d.status(t0 + ms(10_000));
         assert_eq!(s.state, AgentState::Waiting);
         assert!(!s.attention);
     }
