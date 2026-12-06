@@ -665,10 +665,20 @@ impl WorkspaceCore {
     /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
     /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
     /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
-    /// accounts' agent counts, [`Self::update_pane_statuses`] (`focused` counts only while the
-    /// window is focused; [`Self::focused_session_now`] is the one to pass), a finished update
+    /// accounts' agent counts, [`Self::update_pane_statuses`] (the watched session is
+    /// [`Self::focused_session_now`], and only while the window is focused), a finished update
     /// check, then the settings and layout saves. The run clock is [`Self::clock`].
-    pub fn tick(&mut self, now: Instant, focused: Option<SessionId>, window_focused: bool) -> Tick {
+    ///
+    /// Not run here, because they belong to drawing: the frontend wires them itself.
+    /// - [`Self::changes_follow`] while it shows CHANGES (then follow `changes_gen`);
+    /// - [`Self::poll_dialog`] before drawing the dialog, [`Self::apply_dialog_outcome`] after;
+    /// - [`Self::want_diff`] for the selected worktree while drawing the status line;
+    /// - [`Self::launcher_live`] before drawing the launcher (it closes under a dialog);
+    /// - [`Self::frame_mut`] after its layout, and [`Self::refresh_prefs`] at the top of a
+    ///   frame.
+    ///
+    /// (The egui app does not call `tick`: it runs these steps in place, in this order.)
+    pub fn tick(&mut self, now: Instant, window_focused: bool) -> Tick {
         let before: BTreeSet<SessionId> = self.terminals.keys().copied().collect();
         let message = self.message.clone();
         let mut tick = Tick::default();
@@ -686,7 +696,8 @@ impl WorkspaceCore {
         self.maybe_start();
         self.sync_agent_counts();
         let clock = self.clock(now);
-        self.update_pane_statuses(focused.filter(|_| window_focused), clock);
+        let focused = self.focused_session_now().filter(|_| window_focused);
+        self.update_pane_statuses(focused, clock);
         self.save_finished_update_check();
         tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));

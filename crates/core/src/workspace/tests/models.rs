@@ -360,8 +360,7 @@ fn selected_mark(r: &Rig) -> Option<MarkKind> {
 
 /// One tick with the OS window focused or not (the watched pane counts only when focused).
 fn tick_window(r: &mut Rig, focused: bool) {
-    let watched = r.core.focused_session_now();
-    r.core.tick(std::time::Instant::now(), watched, focused);
+    r.core.tick(std::time::Instant::now(), focused);
 }
 
 /// The selected worktree's focused pane, with a run in it.
@@ -449,4 +448,14 @@ fn an_attention_agent_is_wait_everywhere() {
     for other in r.group_sessions().concat().into_iter().filter(|s| *s != id) {
         assert_eq!(r.core.pane_badge(other), None);
     }
+}
+
+#[test]
+fn agent_badge_per_state() {
+    use crate::workspace::models::agent_badge;
+    assert_eq!(agent_badge(PaneStatus::Running), Some(AgentState::Run));
+    assert_eq!(agent_badge(PaneStatus::Waiting), Some(AgentState::Wait));
+    assert_eq!(agent_badge(PaneStatus::Done), Some(AgentState::Done));
+    assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
+    assert_eq!(agent_badge(PaneStatus::None), None);
 }

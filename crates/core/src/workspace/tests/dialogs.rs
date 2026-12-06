@@ -631,3 +631,36 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
     ));
     assert!(r.kills().is_empty());
 }
+
+#[test]
+fn stopped_terminals_of_another_lineage_never_reach_git() {
+    // The kills succeed (an unscoped backend: nothing refuses an old id), but the epoch moved
+    // while they ran: what was stopped is unknown, so the delete must not go on.
+    let ws = memory_ws();
+    let mut r = Rig::on(Arc::clone(&ws));
+    let epoch_of = Arc::clone(&r.backend);
+    let plain: Arc<dyn twenty2nd_client::Backend> = r.backend.clone();
+    r.core.set_epoch_source(
+        Arc::new(move || *lock(&epoch_of.epoch)),
+        crate::daemon::scope::identity_scope(plain),
+    );
+    r.backend.add_session(shell_of_another_client(99));
+    r.core.infos_at = None;
+    r.until(|c| c.infos.contains_key(&99));
+    r.open_delete_x();
+    lock(&r.backend.kill_delay).insert(99, Duration::from_millis(300));
+    r.core.delete_verified();
+    // Another daemon lineage answers while the kill runs.
+    std::thread::sleep(Duration::from_millis(50));
+    r.backend.set_epoch(Some(2));
+    r.frames_until(|r| r.delete_dialog().is_some_and(|(_, _, idle)| idle));
+    assert!(
+        r.backend.calls().contains(&Call::Kill(99)),
+        "the stop itself succeeded"
+    );
+    assert!(matches!(
+        &r.core.dialog,
+        Some(Dialog::Delete { error: Some(e), busy: None, .. }) if e == dialogs::DAEMON_CHANGED
+    ));
+    assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+}

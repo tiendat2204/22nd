@@ -49,8 +49,9 @@ pub struct Effects {
     pub open_launcher: bool,
     /// Open the Settings window, on this page (`None`: the page it was on).
     pub open_settings: Option<Option<Page>>,
-    /// CHANGES opened, closed or moved ([`WorkspaceCore::changes`] says which): the frontend's
-    /// diff view follows it.
+    /// Re-read [`WorkspaceCore::changes`]: the operation set it (opened, moved or closed it,
+    /// or closed it while it was already closed, as `launch_agent` does). It is not a toggle;
+    /// the frontend's diff view follows `changes` (and `changes_gen`), whatever it was before.
     pub toggle_changes: bool,
     /// The terminal font size stepped by this much (the settings already hold it).
     pub font_step: Option<f32>,

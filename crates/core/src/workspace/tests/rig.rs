@@ -1,13 +1,14 @@
 //! The rig the part-2 tests share: a `WorkspaceCore` over a fake daemon (epoch 1) and a
 //! memory workspace (`/r/app` main, `/r/app-x` on `x`), driven by `tick` alone.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use twenty2nd_client::{Backend, MemoryWorkspace, Repo, RepoKind, Worktree};
 use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 
+use crate::accounts::panel::{AccountsPanel, PathProbe, Startup};
 use crate::commands::Command;
 use crate::fake_backend::{lock, Call, FakeBackend, ScopedFake};
 use crate::geom::{pos2, Rect};
@@ -17,6 +18,7 @@ use crate::workspace::commands::Effects;
 use crate::workspace::core::{Tick, WorkspaceCore};
 use crate::workspace::groups::{GroupId, WorktreeTabs};
 use crate::workspace::panes::Tab;
+use twenty2nd_accounts::{AccountsHome, SharedDirs};
 use twenty2nd_design::theme::Scheme;
 
 pub struct Rig {
@@ -52,10 +54,29 @@ pub fn memory_ws() -> Arc<MemoryWorkspace> {
 
 /// A core over `ws` and a fake daemon at epoch 1, its layout in a temp dir; nothing selected.
 pub fn rig_on(ws: Arc<MemoryWorkspace>) -> Rig {
+    rig_seeded(ws, None, |_, _| {})
+}
+
+/// Accounts for a rig: a home in a temp root (fake `$HOME`), how the panel starts, and the
+/// dir it reads as the owner's login `PATH` (`None`: an empty one, so nothing real runs).
+pub struct RigAccounts {
+    pub home: Arc<AccountsHome>,
+    pub startup: Startup,
+    pub login_path: Option<PathBuf>,
+}
+
+/// [`rig_on`] where `seed` gets the layout path and the backend (epoch 1) before the core is
+/// made, and the accounts (when given) start with it, shells printing a prompt at once.
+pub fn rig_seeded(
+    ws: Arc<MemoryWorkspace>,
+    accounts: Option<RigAccounts>,
+    seed: impl FnOnce(&Path, &FakeBackend),
+) -> Rig {
     crate::test_env::isolate_git();
     let dir = crate::test_env::tempdir();
     let backend = Arc::new(FakeBackend::default());
     backend.set_epoch(Some(1));
+    seed(&dir.path().join("layout.json"), &backend);
     let mut core = WorkspaceCore::new(
         backend.clone(),
         ws,
@@ -83,11 +104,37 @@ pub fn rig_on(ws: Arc<MemoryWorkspace>) -> Rig {
             }) as Arc<dyn Backend>
         }),
     );
+    if let Some(a) = accounts {
+        // Shells print a prompt at once, so login commands are typed right away.
+        *lock(&backend.prompt_on_spawn) = true;
+        let login_bin = a.login_path.unwrap_or_else(|| {
+            let empty_bin = dir.path().join("empty-bin");
+            std::fs::create_dir_all(&empty_bin).unwrap();
+            empty_bin
+        });
+        let probe: PathProbe = Arc::new(move || Some(login_bin.clone().into_os_string()));
+        core.set_accounts(AccountsPanel::start_with(
+            Waker::noop(),
+            a.home,
+            probe,
+            a.startup,
+        ));
+    }
     // The egui harness's window: 1280 x 800, the sidebar beside a 1000-wide column.
     let cache = core.frame_mut();
     cache.groups_area = Rect::from_min_max(pos2(280.0, 0.0), pos2(1280.0, 772.0));
     cache.panes_area = Rect::from_min_max(pos2(280.0, 36.0), pos2(1280.0, 772.0));
     Rig { core, backend, dir }
+}
+
+/// An accounts home in a temp dir (`root/` and a fake `home/`).
+pub fn temp_accounts() -> (tempfile::TempDir, Arc<AccountsHome>) {
+    let dir = crate::test_env::tempdir();
+    let home = Arc::new(AccountsHome::new(
+        dir.path().join("root"),
+        SharedDirs::from_home(&dir.path().join("home")),
+    ));
+    (dir, home)
 }
 
 impl Rig {
@@ -97,15 +144,53 @@ impl Rig {
     }
 
     pub fn on(ws: Arc<MemoryWorkspace>) -> Rig {
-        let mut r = rig_on(ws);
+        Rig::started(rig_on(ws))
+    }
+
+    /// `r` once `tick` has started it and its first shell is in.
+    pub fn started(mut r: Rig) -> Rig {
         r.until(|c| c.started);
         r.settle();
         r
     }
 
+    /// Started with accounts over `home` (default startup, an empty login `PATH`).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn with_accounts(ws: Arc<MemoryWorkspace>, home: Arc<AccountsHome>) -> Rig {
+        Rig::started(rig_seeded(
+            ws,
+            Some(RigAccounts {
+                home,
+                startup: Startup::default(),
+                login_path: None,
+            }),
+            |_, _| {},
+        ))
+    }
+
+    /// Every write the backend saw, ticking until there are `n` (≤ 2 s).
+    pub fn wait_writes(&mut self, n: usize) -> Vec<(SessionId, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            self.tick();
+            let writes: Vec<_> = self
+                .backend
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Write(id, b) => Some((id, b)),
+                    _ => None,
+                })
+                .collect();
+            if writes.len() >= n || Instant::now() > deadline {
+                return writes;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub fn tick(&mut self) -> Tick {
-        let focused = self.core.focused_session_now();
-        self.core.tick(Instant::now(), focused, true)
+        self.core.tick(Instant::now(), true)
     }
 
     /// Tick until `done` (≤ 15 s).

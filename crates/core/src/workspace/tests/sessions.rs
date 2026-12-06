@@ -84,7 +84,7 @@ impl Rig {
     }
 
     fn tick(&mut self) -> Tick {
-        self.core.tick(Instant::now(), None, true)
+        self.core.tick(Instant::now(), true)
     }
 
     /// Tick until `done` (≤ 15 s), collecting every tick's removed sessions.
@@ -280,7 +280,7 @@ fn details_poll_every_second() {
     // A clock of our own: a poll is asked at `t0` and lands while the clock stands still.
     let t0 = Instant::now() + Duration::from_secs(5);
     let tick = |r: &mut Rig, at: Instant| {
-        r.core.tick(at, None, true);
+        r.core.tick(at, true);
     };
     tick(&mut r, t0);
     assert!(r.core.details_poll.is_some());
@@ -316,7 +316,7 @@ fn save_debounces_one_second() {
         Some(Duration::from_millis(1))
     );
     assert!(!path.exists(), "saved before the debounce");
-    let t = r.core.tick(at + Duration::from_millis(500), None, true);
+    let t = r.core.tick(at + Duration::from_millis(500), true);
     assert!(t
         .repaint_after
         .is_some_and(|d| d <= Duration::from_millis(500)));
