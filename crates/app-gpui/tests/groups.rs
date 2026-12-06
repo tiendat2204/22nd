@@ -1,0 +1,506 @@
+//! Groups, dividers, zoom, the sidebar toggle and the tab bars through the Harness (twins of
+//! egui's `group_tests.rs`, `workspace_view.rs` and `tabs.rs`).
+
+mod support;
+
+use std::path::Path;
+
+use support::Harness;
+use twenty2nd_core::commands::Command;
+use twenty2nd_core::fake_backend::{lock, Call};
+use twenty2nd_core::geom::{pos2, Rect};
+use twenty2nd_core::models::frame::{HIDDEN_STRIP_H, HIDDEN_TITLE_WIDTH, TRAFFIC_LIGHTS_WIDTH};
+use twenty2nd_core::models::tabs::{BarFocus, ToolsMode, MIN_TAB_W};
+use twenty2nd_core::prefs::settings::{TabBarPosition, TabIcons, Visibility};
+use twenty2nd_core::workspace::frame_cache::min_group_w;
+use twenty2nd_core::workspace::groups::{GroupId, GroupNode};
+use twenty2nd_core::workspace::WorkspaceCore;
+use twenty2nd_design::theme::t;
+use twenty2nd_gpui::palette::Palette;
+use twenty2nd_proto::SessionId;
+
+fn sessions(c: &WorkspaceCore) -> usize {
+    c.infos.len()
+}
+
+fn wait_sessions(h: &mut Harness, n: usize) {
+    h.wait_core("the shells", |c| {
+        c.pending_spawns.is_empty() && sessions(c) == n
+    });
+    h.settle();
+}
+
+fn focused_group(h: &mut Harness) -> GroupId {
+    h.core(|c| c.layout.worktrees[c.layout.selected.as_ref().unwrap()].focused)
+}
+
+fn group_ids(h: &mut Harness) -> Vec<GroupId> {
+    h.groups().into_iter().map(|(g, _)| g).collect()
+}
+
+/// Two groups side by side (the second focused).
+fn two_groups(h: &mut Harness) {
+    h.open_rig();
+    h.command(Command::SplitGroupRight);
+    wait_sessions(h, 2);
+    assert_eq!(h.groups().len(), 2);
+}
+
+#[test]
+fn focus_moves_between_groups_and_the_status_line_follows() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    assert_eq!(focused_group(&mut h), ids[1]);
+    let bar_focus = |h: &mut Harness| {
+        h.layout()
+            .groups
+            .iter()
+            .map(|g| (g.id, g.bar.as_ref().unwrap().focus))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bar_focus(&mut h),
+        vec![(ids[0], BarFocus::Unfocused), (ids[1], BarFocus::Focused)]
+    );
+    let second = h.core(|c| c.focused_session_now()).unwrap();
+    h.command(Command::FocusPrevGroup);
+    assert_eq!(focused_group(&mut h), ids[0]);
+    assert_eq!(
+        bar_focus(&mut h),
+        vec![(ids[0], BarFocus::Focused), (ids[1], BarFocus::Unfocused)]
+    );
+    let first = h.core(|c| c.focused_session_now()).unwrap();
+    assert_ne!(first, second);
+    // The keyboard and the status line's facts follow the focused pane.
+    let shell = h.shell();
+    assert_eq!(h.read_entity(&shell, |s| s.keyboard_session()), Some(first));
+    let facts = h.core(|c| c.focused_pane_session());
+    assert_eq!(facts, Some(first));
+    h.command(Command::FocusNextGroup);
+    assert_eq!(
+        h.read_entity(&shell, |s| s.keyboard_session()),
+        Some(second)
+    );
+}
+
+#[test]
+fn closing_a_group_moves_its_tabs_and_stops_nothing() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let second = group_ids(&mut h)[1];
+    let kills = |h: &Harness| {
+        h.backend()
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Kill(_)))
+            .count()
+    };
+    let before = kills(&h);
+    let close = h_button(&mut h, &format!("bar-tool-{}-close-group", second.0));
+    h.click_rect(close);
+    let groups = h.groups();
+    assert_eq!(groups.len(), 1, "the group went");
+    assert_eq!(groups[0].1, 2, "its tab moved beside");
+    h.settle();
+    assert_eq!(kills(&h), before, "no terminal was stopped");
+}
+
+fn h_button(h: &mut Harness, name: &str) -> Rect {
+    h.button(name)
+}
+
+#[test]
+fn closing_the_last_tab_of_a_group_collapses_it() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::CloseTab);
+    h.wait_core("the group collapses", |c| {
+        c.layout.worktrees[c.layout.selected.as_ref().unwrap()].group_count() == 1
+    });
+    h.settle();
+    assert_eq!(h.layout().groups.len(), 1);
+}
+
+#[test]
+fn group_dividers_resize_and_stay_clamped() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let div = h
+        .frame()
+        .dividers
+        .iter()
+        .find(|d| d.0 == "group-divider-0")
+        .unwrap()
+        .1;
+    let column = h.layout().column;
+    // Far to the left: the left group keeps its minimum width.
+    h.drag_pos(div.center(), pos2(column.min.x + 5.0, div.center().y));
+    let first = h.layout().groups[0].body;
+    let min = min_group_w(TabBarPosition::Above);
+    assert!(first.width() >= min - 1.0, "{} < {min}", first.width());
+    assert!(first.width() < 400.0, "it moved: {}", first.width());
+    // Then back to the middle.
+    let div = h
+        .frame()
+        .dividers
+        .iter()
+        .find(|d| d.0 == "group-divider-0")
+        .unwrap()
+        .1;
+    let mid = column.center().x;
+    h.drag_pos(div.center(), pos2(mid, div.center().y));
+    let first = h.layout().groups[0].body;
+    assert!((first.max.x - mid).abs() < 6.0, "{} vs {mid}", first.max.x);
+    let ratio = h.core(
+        |c| match &c.layout.worktrees[c.layout.selected.as_ref().unwrap()].groups {
+            GroupNode::Split { ratio, .. } => *ratio,
+            GroupNode::Group(_) => 0.0,
+        },
+    );
+    assert!((ratio - 0.5).abs() < 0.02, "{ratio}");
+}
+
+#[test]
+fn divider_drag_in_gap_resizes() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let (name, div) = h
+        .frame()
+        .dividers
+        .iter()
+        .find(|d| d.0.starts_with("pane-divider-"))
+        .cloned()
+        .unwrap();
+    let before = h.frame().panes[0].rect;
+    h.drag_pos(div.center(), pos2(div.center().x - 200.0, div.center().y));
+    let after = h.frame().panes[0].rect;
+    assert!(
+        (before.width() - after.width() - 200.0).abs() < 4.0,
+        "{name}: {} → {}",
+        before.width(),
+        after.width()
+    );
+}
+
+#[test]
+fn click_in_gap_selects_nothing() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let layout = h.frame();
+    let focused = layout.panes.iter().find(|p| p.focused).unwrap().pane;
+    let other = layout.panes.iter().find(|p| !p.focused).unwrap().rect;
+    // The outer gap left of the unfocused pane, and the gap above it.
+    h.click(other.min.x - 2.0, other.center().y);
+    h.click(other.center().x, other.min.y - 2.0);
+    let now = h.frame().panes.iter().find(|p| p.focused).unwrap().pane;
+    assert_eq!(now, focused, "the gap focuses no pane");
+    // The keyboard stayed with the focused pane.
+    let before = h.backend().calls().len();
+    h.type_text("z");
+    let session = h.frame().panes.iter().find(|p| p.focused).unwrap().session;
+    assert!(h.backend().calls()[before..].contains(&Call::Write(session, b"z".to_vec())));
+    // A click inside the other pane focuses it.
+    h.click_rect(other);
+    let now = h.frame().panes.iter().find(|p| p.focused).unwrap().pane;
+    assert_ne!(now, focused);
+}
+
+#[test]
+fn zoom_command_shows_only_the_focused_pane() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let focused = h.frame().panes.iter().find(|p| p.focused).unwrap().pane;
+    h.command(Command::ZoomPane);
+    let frame = h.frame();
+    assert_eq!(frame.panes.len(), 1);
+    assert_eq!(frame.panes[0].pane, focused);
+    let area = h.layout().groups[0].area;
+    assert_eq!(frame.panes[0].rect, area, "it takes the whole area");
+    assert!(frame
+        .dividers
+        .iter()
+        .all(|d| !d.0.starts_with("pane-divider")));
+    h.command(Command::ZoomPane);
+    assert_eq!(h.frame().panes.len(), 2);
+}
+
+#[test]
+fn exited_zoomed_session_clears_zoom() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    h.command(Command::ZoomPane);
+    assert_eq!(h.frame().panes.len(), 1);
+    let id: SessionId = h.frame().panes[0].session;
+    h.settle();
+    lock(&h.backend().infos).get_mut(&id).unwrap().exit =
+        Some(twenty2nd_term::Exit { code: Some(0) });
+    h.wait_core("the zoom clears", |c| {
+        c.layout.worktrees[c.layout.selected.as_ref().unwrap()]
+            .active_tab()
+            .is_some_and(|t| t.zoomed.is_none())
+    });
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 2);
+}
+
+#[test]
+fn one_pane_tab_has_no_maximize() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let p = h.frame().panes[0].pane;
+    let names: Vec<String> = h.frame().buttons.iter().map(|b| b.0.clone()).collect();
+    assert!(names.contains(&format!("hdr-{}-close", p.0)));
+    assert!(!names.contains(&format!("hdr-{}-zoom", p.0)), "{names:?}");
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let names: Vec<String> = h.frame().buttons.iter().map(|b| b.0.clone()).collect();
+    assert!(names.contains(&format!("hdr-{}-zoom", p.0)));
+}
+
+#[test]
+fn toggle_button_hides_and_shows_sidebar() {
+    let mut h = Harness::new();
+    h.open_rig();
+    assert!(!h.core(|c| c.sidebar_hidden()));
+    h.click_on("sidebar-toggle");
+    assert!(h.core(|c| c.sidebar_hidden()));
+    assert_eq!(h.layout().frame.sidebar.width(), 0.0);
+    h.click_on("sidebar-toggle");
+    assert!(!h.core(|c| c.sidebar_hidden()));
+    assert!(h.layout().frame.sidebar.width() > 0.0);
+    // Its tooltip says what it does, with the key.
+    let tip = h
+        .frame()
+        .button("sidebar-toggle")
+        .unwrap()
+        .2
+        .clone()
+        .unwrap();
+    assert!(tip.starts_with("Hide sidebar"), "{tip}");
+}
+
+#[test]
+fn hidden_sidebar_keeps_traffic_lights_room() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::ToggleSidebar);
+    let l = h.layout();
+    assert_eq!(l.frame.title_cell.width(), HIDDEN_TITLE_WIDTH);
+    let frame = h.frame();
+    for (name, r, _) in &frame.buttons {
+        if r.min.y < l.frame.title_cell.max.y {
+            assert!(
+                r.min.x >= TRAFFIC_LIGHTS_WIDTH,
+                "{name} sits under the traffic lights"
+            );
+        }
+    }
+    let bar = l.groups[0].bar.as_ref().unwrap();
+    assert!(
+        bar.rect.min.x >= HIDDEN_TITLE_WIDTH,
+        "the bar starts after the title cell"
+    );
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    let i = a.intersect(b);
+    i.width() > 0.5 && i.height() > 0.5
+}
+
+#[test]
+fn drag_region_excludes_buttons_in_every_position() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let positions = [
+        TabBarPosition::Above,
+        TabBarPosition::Below,
+        TabBarPosition::Left,
+        TabBarPosition::Right,
+    ];
+    let behaviours = [Visibility::Always, Visibility::OnHover, Visibility::Hidden];
+    for hidden in [false, true] {
+        if h.core(|c| c.sidebar_hidden()) != hidden {
+            h.command(Command::ToggleSidebar);
+        }
+        for p in positions {
+            for b in behaviours {
+                h.set_settings(|s| {
+                    s.tab_bar_position = p;
+                    s.tab_bar_behaviour = b;
+                });
+                let f = h.frame();
+                assert!(
+                    !f.drag.is_empty(),
+                    "{p:?} {b:?}: some room drags the window"
+                );
+                for d in &f.drag {
+                    for (name, r, _) in &f.buttons {
+                        assert!(
+                            !overlaps(*d, *r),
+                            "{p:?} {b:?} hidden={hidden}: drag {d:?} covers {name} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn many_tabs_shrink_to_min_without_overlap() {
+    let mut h = Harness::new();
+    h.open_rig();
+    for n in 2..=12 {
+        h.command(Command::NewTab);
+        wait_sessions(&mut h, n);
+    }
+    // Long titles: their natural widths are past the minimum.
+    for info in lock(&h.backend().infos).values_mut() {
+        info.title = Some(format!("~/work/a-long-directory-name-{}", info.id));
+    }
+    h.wait_core("the titles", |c| {
+        c.infos.values().all(|i| i.title.is_some())
+    });
+    h.settle();
+    let bar = h.layout().groups[0].bar.clone().unwrap();
+    assert_eq!(bar.count, 12);
+    assert!(bar.max_offset > 0.0, "the strip scrolls");
+    let mut prev: Option<Rect> = None;
+    for c in &bar.tabs {
+        let slot_w = c.layout.capsule.width() + 6.0;
+        assert!(
+            (slot_w - MIN_TAB_W).abs() < 0.5,
+            "tab {} is {slot_w}",
+            c.index
+        );
+        assert!(c.title.ends_with('…'), "its title is cut: {}", c.title);
+        if let Some(p) = prev {
+            assert!(c.visible.min.x >= p.max.x - 0.01, "tabs overlap");
+        }
+        prev = Some(c.visible);
+        assert!(bar.viewport.contains_rect(c.visible));
+    }
+    // Selecting a tab scrolls it into view.
+    h.command(Command::SelectTab(0));
+    let bar = h.layout().groups[0].bar.clone().unwrap();
+    assert!(bar.tabs.iter().any(|c| c.active && c.index == 0));
+    h.command(Command::SelectTab(8));
+    let bar = h.layout().groups[0].bar.clone().unwrap();
+    assert!(bar.tabs.iter().any(|c| c.active && c.index == 8));
+    assert!(bar.offset > 0.0);
+}
+
+#[test]
+fn bar_buttons_degrade_to_a_menu_but_never_vanish() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::SplitGroupRight);
+    wait_sessions(&mut h, 3);
+    h.resize(820.0, 600.0);
+    let l = h.layout();
+    let narrow = l
+        .groups
+        .iter()
+        .filter_map(|g| g.bar.clone())
+        .find(|b| b.mode == Some(ToolsMode::Overflow))
+        .expect("a narrow bar folds its buttons");
+    assert!(!narrow.tools.is_empty(), "its buttons are in the menu");
+    for g in &l.groups {
+        let b = g.bar.as_ref().unwrap();
+        assert!(
+            b.mode.is_some() && !b.tools.is_empty(),
+            "{:?} lost its buttons",
+            g.id
+        );
+    }
+    // The `…` opens the menu; its close-group entry closes the group.
+    let before = h.groups().len();
+    h.click_rect(narrow.more.unwrap());
+    let entry = support::sel(format!("bar-menu-{}-close-group", narrow.group.0));
+    assert!(h.has_element(entry));
+    h.click_on(entry);
+    assert_eq!(h.groups().len(), before - 1);
+}
+
+#[test]
+fn hidden_bars_keep_a_12px_drag_strip() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.set_settings(|s| s.tab_bar_behaviour = Visibility::Hidden);
+    let l = h.layout();
+    let strip = l.strip.clone().expect("a strip");
+    assert_eq!(strip.rect.height(), HIDDEN_STRIP_H);
+    assert_eq!(strip.drag, vec![strip.rect]);
+    assert!(l.groups.iter().all(|g| g.bar.is_none()), "no bars");
+    // Shortcuts still switch tabs.
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    h.command(Command::SelectTab(0));
+    let active = h.core(|c| {
+        c.layout.worktrees[Path::new("/r/app")]
+            .focused_group()
+            .active
+    });
+    assert_eq!(active, 0);
+}
+
+#[test]
+fn left_and_right_stack_capsules_vertically() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    for p in [TabBarPosition::Left, TabBarPosition::Right] {
+        h.set_settings(|s| s.tab_bar_position = p);
+        let g = h.layout().groups[0].clone();
+        let bar = g.bar.unwrap();
+        assert!(bar.vertical);
+        let (a, b) = (bar.tabs[0].visible, bar.tabs[1].visible);
+        assert_eq!(a.min.x, b.min.x, "{p:?}: one column");
+        assert!(b.min.y >= a.max.y, "{p:?}: stacked");
+        match p {
+            TabBarPosition::Left => assert!(bar.rect.max.x <= g.body.min.x + 0.5),
+            _ => assert!(bar.rect.min.x >= g.body.max.x - 0.5),
+        }
+        assert!(bar.new_plate.is_some(), "{p:?}: the + sits in the footer");
+    }
+}
+
+#[test]
+fn program_plate_is_neutral_and_glyph_follows_tab_icons() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    let palette = Palette::of(t());
+    for (icons, active_fg, other_fg) in [
+        (TabIcons::Always, true, true),
+        (TabIcons::ActiveOnly, true, false),
+        (TabIcons::Never, false, false),
+    ] {
+        h.set_settings(|s| s.coloured_tab_icons = icons);
+        let bar = h.layout().groups[0].bar.clone().unwrap();
+        for c in &bar.tabs {
+            assert_eq!(c.plate, palette.plate, "{icons:?}: the plate is neutral");
+            let want = if (c.active && active_fg) || (!c.active && other_fg) {
+                t().fg
+            } else {
+                t().dim
+            };
+            assert_eq!(
+                c.glyph, want,
+                "{icons:?} tab {} active={}",
+                c.index, c.active
+            );
+        }
+    }
+}

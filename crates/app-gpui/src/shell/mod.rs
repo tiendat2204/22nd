@@ -1,0 +1,992 @@
+//! The workspace shell: the main window's body over [`WorkspaceCore`], as egui's
+//! `WorkspaceView` draws it. The frame (`frame_layout_with`): the title cell (traffic lights'
+//! room, the sidebar toggle, Doto `22nd`), the tab groups in the main column (their bars the
+//! title row while Above; else a title strip with the eye and ⌘), the sidebar, the status line
+//! and the ⚙ popover. The core is ticked by the [`pump`], never by `render`; every
+//! `Workspace` action goes `command_of` → `core.run_shortcut` → [`effects::apply`].
+//!
+//! The core is shared with the terminal views (their states are `core.terminal(id)`), as
+//! [`SharedCore`]: it is borrowed only for a step and never across a view update.
+//!
+//! Mount slots for later tasks: the launcher (G7, `pending_launcher`), the dialog band and
+//! CHANGES (G8, `pending_changes`), the accounts hooks (G9b) and Glass (G10) — see
+//! `Shell::render` and `effects`.
+
+pub mod dividers;
+pub mod effects;
+pub mod empty;
+pub mod groups;
+pub mod header;
+pub mod pane;
+pub mod pump;
+pub mod tab_bar;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, AnyElement, AnyView, App, AppContext as _, Context, Div, Entity, FocusHandle,
+    Focusable, Global, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window,
+};
+use twenty2nd_core::accounts::panel::{login_path_probe, AccountsPanel};
+use twenty2nd_core::accounts::quota;
+use twenty2nd_core::commands::{Command, Platform};
+use twenty2nd_core::daemon::wiring::{self, Wiring};
+use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
+use twenty2nd_core::models::clock::now_unix;
+use twenty2nd_core::models::frame::{title_x, toggle_rect, toggle_slot, toggle_tooltip};
+use twenty2nd_core::models::group_geom::GroupGeom;
+use twenty2nd_core::models::sidebar::{footer_buttons, side_regions, SidebarAction};
+use twenty2nd_core::models::tabs::TabAction;
+use twenty2nd_core::notify::{NotifyGlue, StatusAction};
+use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
+use twenty2nd_core::terminal::colors::TermLook;
+use twenty2nd_core::workspace::commands::lock_settings;
+use twenty2nd_core::workspace::groups::GroupId;
+use twenty2nd_core::workspace::panes::PaneId;
+use twenty2nd_core::workspace::WorkspaceCore;
+use twenty2nd_design::fonts::set_ui_text_size;
+use twenty2nd_design::icons::Icon;
+use twenty2nd_design::theme::t;
+use twenty2nd_design::Rgba;
+use twenty2nd_proto::paths::Paths;
+use twenty2nd_proto::SessionId;
+
+use crate::color::hsla;
+use crate::fonts::{DOTO, MONO};
+use crate::keymap::{action_for, all_commands};
+use crate::kit::button::Tip;
+use crate::kit::measure::GpuiMeasure;
+use crate::kit::popover::popover;
+use crate::kit::spinner::Spinner;
+use crate::popover::quota::{PopoverEvent, QuotaPopover};
+use crate::settings_store::SettingsStore;
+use crate::sidebar::{sidebar, SidebarState};
+use crate::terminal::view::{TerminalEvent, TerminalView};
+use crate::title_drag::drag_area;
+use crate::waker::waker_in;
+
+pub use crate::terminal::view::SharedCore;
+use groups::{DividerPlan, Layout, LayoutInput};
+use header::HeaderPlan;
+use pump::Pump;
+
+/// What the shell starts besides the core: the real ones in the app; tests set a global with
+/// no accounts, no network and an inert notifier.
+#[derive(Clone)]
+pub struct ShellServices {
+    /// Claude / Codex accounts and their quota service, when the home directory is known.
+    pub accounts: bool,
+    /// Where update checks look.
+    pub updates: Arc<dyn ReleaseSource>,
+    /// Notifications and keep-awake for this data root.
+    pub notify: Rc<dyn Fn(&Path) -> NotifyGlue>,
+}
+
+impl Global for ShellServices {}
+
+impl ShellServices {
+    /// The app's: accounts, `curl`, and the platform's notifier.
+    pub fn production() -> ShellServices {
+        ShellServices {
+            accounts: true,
+            updates: Arc::new(update_check::CurlSource::default()),
+            notify: Rc::new(NotifyGlue::start),
+        }
+    }
+
+    /// Nothing outside the process: no accounts, no update source, inert notifications.
+    pub fn offline() -> ShellServices {
+        ShellServices {
+            accounts: false,
+            updates: Arc::new(update_check::NoSource),
+            notify: Rc::new(|_| NotifyGlue::inert()),
+        }
+    }
+}
+
+/// What the user did, routed to [`Shell::act`].
+#[derive(Debug, Clone)]
+pub enum Intent {
+    /// A window-wide command from a button (the toggle, the strip's eye).
+    Run(Command),
+    /// The strip's ⌘ (opens the launcher unless it is open).
+    Launcher,
+    /// A click on group `GroupId`'s bar.
+    Group(GroupId, TabAction),
+    /// A pane header button (`Some`) or a press on an unfocused pane.
+    PaneClick(GroupId, PaneId, Option<Command>),
+    Sidebar(SidebarAction),
+    Status(StatusAction),
+    /// The status line's diff fact.
+    OpenChanges,
+    HoverPane(PaneId, bool),
+    HoverBar(GroupId, bool),
+    /// Scroll group `GroupId`'s strip by this many points.
+    ScrollBar(GroupId, f32),
+    DividerStart(DividerPlan),
+    /// Open (`Some`) or close a narrow bar's `…` menu.
+    Menu(Option<GroupId>),
+}
+
+/// The intent sink element callbacks call.
+pub type Act = Rc<dyn Fn(Intent, &mut Window, &mut App)>;
+
+/// The shell's own view state between frames.
+#[derive(Default)]
+pub struct UiState {
+    pub hover_pane: Option<PaneId>,
+    pub hover_bar: Option<GroupId>,
+    /// Each bar's scroll (offset, what it last followed).
+    pub offsets: HashMap<GroupId, tab_bar::Scroll>,
+    pub divider: Option<DividerPlan>,
+    pub menu: Option<GroupId>,
+    /// Last frame's groups (drop targeting, G5b).
+    pub geoms: Vec<GroupGeom>,
+}
+
+impl UiState {
+    pub fn offset(&mut self, g: GroupId) -> &mut tab_bar::Scroll {
+        self.offsets.entry(g).or_insert((0.0, None))
+    }
+}
+
+/// One pane as the last frame drew it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneFrame {
+    pub group: GroupId,
+    pub pane: PaneId,
+    pub session: SessionId,
+    pub rect: Rect,
+    pub body: Rect,
+    pub focused: bool,
+    pub fill: Rgba,
+    pub level: f32,
+    /// The focus outline's colour (`None`: not focused, or the outline is Off).
+    pub outline: Option<Rgba>,
+    pub header: Option<HeaderPlan>,
+}
+
+/// What the last frame drew: the tests' view of the shell (never pixels).
+#[derive(Debug, Clone, Default)]
+pub struct ShellFrame {
+    pub layout: Option<Layout>,
+    /// Window drag regions.
+    pub drag: Vec<Rect>,
+    /// Every button: (name, rect, tooltip).
+    pub buttons: Vec<(String, Rect, Option<String>)>,
+    pub panes: Vec<PaneFrame>,
+    pub dividers: Vec<(String, Rect)>,
+    pub empty: Vec<(Rect, String)>,
+}
+
+impl ShellFrame {
+    pub fn button(&self, name: &str) -> Option<&(String, Rect, Option<String>)> {
+        self.buttons.iter().find(|b| b.0 == name)
+    }
+}
+
+/// The per-frame drawing context: what is recorded, the spinner's phase.
+pub struct Recorder {
+    pub frame: ShellFrame,
+    pub phase: f32,
+    pub window_w: f32,
+}
+
+impl Recorder {
+    pub fn button(&mut self, name: &str, rect: Rect, tip: Option<&str>) {
+        self.frame
+            .buttons
+            .push((name.to_owned(), rect, tip.map(str::to_owned)));
+    }
+
+    pub fn drag(&mut self, rect: Rect) {
+        self.frame.drag.push(rect);
+    }
+}
+
+/// An absolutely placed div over `r` (its parent's coordinates).
+pub fn place(r: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(r.min.x))
+        .top(px(r.min.y))
+        .w(px(r.width().max(0.0)))
+        .h(px(r.height().max(0.0)))
+}
+
+/// A tooltip view.
+pub fn tip(text: SharedString, cx: &mut App) -> AnyView {
+    cx.new(|_| Tip(text)).into()
+}
+
+pub struct Shell {
+    core: SharedCore,
+    /// One view per drawn session (its state is `core.terminal(id)`).
+    pub views: HashMap<SessionId, Entity<TerminalView>>,
+    pub(crate) pump: Pump,
+    /// The launcher opened (G7 focuses its field).
+    pub pending_launcher: bool,
+    /// CHANGES opened, moved or closed (G8 follows `core.changes`).
+    pub pending_changes: bool,
+    pub(crate) sidebar: SidebarState,
+    pub(crate) popover: Entity<QuotaPopover>,
+    platform: Platform,
+    pub(crate) ui: UiState,
+    last: ShellFrame,
+    focus: FocusHandle,
+    /// The session the keyboard went to last frame.
+    keyboard: Option<SessionId>,
+    /// Sessions drawn last frame (a pane leaving view hides its find bar).
+    drawn: HashSet<SessionId>,
+    /// Each view's `Pressed` subscription (dropped with the view).
+    view_subs: HashMap<SessionId, Subscription>,
+    renders: u64,
+    _subs: Vec<Subscription>,
+}
+
+impl Shell {
+    /// The workspace on `wiring`, built as egui's `start_view`: settings, update checker,
+    /// epoch source, banner, in-process flag, notifications, and the accounts with their quota
+    /// service when there is a home. The backend's wakeup goes to the shell, which repaints
+    /// the terminal views; the core's waker runs the pump.
+    pub fn new(wiring: Wiring, paths: &Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Wiring {
+            backend,
+            ws,
+            epoch,
+            scope,
+            banner,
+            in_process,
+        } = wiring;
+        let services = cx
+            .try_global::<ShellServices>()
+            .cloned()
+            .unwrap_or_else(ShellServices::production);
+        let store = SettingsStore::global(cx);
+        let settings = store.read(cx).shared();
+        // Read once: the toggle takes effect next launch.
+        let reopen = lock_settings(&settings).reopen_on_launch;
+        let waker = waker_in(window, cx, pump::on_wake);
+        let mut core = WorkspaceCore::new(
+            Arc::clone(&backend),
+            ws,
+            paths.layout(),
+            reopen,
+            waker.clone(),
+        );
+        core.set_settings(settings, paths.root.clone());
+        core.set_updates(UpdateChecker::new(Arc::clone(&services.updates)));
+        let wake = waker.clone();
+        core.start_update_check(now_unix(), move || wake.wake());
+        core.set_epoch_source(epoch, scope);
+        core.set_banner(banner);
+        core.set_in_process(in_process);
+        core.set_notify((services.notify)(&paths.root));
+        if services.accounts {
+            if let Some(home) = wiring::accounts(paths) {
+                let probe = login_path_probe();
+                let mut panel =
+                    AccountsPanel::start(waker.clone(), Arc::clone(&home), probe.clone());
+                // One quota thread for the whole run; it wakes the pump when a report lands.
+                panel.set_usage(quota::start_service(
+                    waker.clone(),
+                    paths.root.clone(),
+                    home,
+                    panel.source().clone(),
+                    probe,
+                ));
+                core.set_accounts(panel);
+            }
+        }
+        let core: SharedCore = Rc::new(RefCell::new(core));
+        // The backend's one wakeup: output and session changes repaint the terminal views.
+        let output = waker_in(window, cx, Shell::on_output);
+        backend.set_wakeup(Arc::new(move || output.wake()));
+
+        let popover = cx.new(QuotaPopover::new);
+        let mut subs = vec![
+            // A setting changed (Settings, the store): saved after the core's debounce.
+            cx.observe(&store, |shell: &mut Shell, _, cx| {
+                let mut core = shell.core.borrow_mut();
+                core.settings_changed();
+                // A pump turn sets its timer for the save.
+                core.waker.wake();
+                cx.notify();
+            }),
+            // Account actions from the ⚙ popover run on the panel (an unsubscribed owner
+            // would lose them: the popover only emits).
+            cx.subscribe_in(&popover, window, Shell::on_popover),
+        ];
+        let saved = Rc::clone(&core);
+        subs.push(cx.on_app_quit(move |_, _| {
+            // A layout or settings change still inside its debounce is on disk for the next
+            // launch (the core's `Drop` order: the layout, then the settings).
+            let mut c = saved.borrow_mut();
+            if c.changed_at.is_some() {
+                c.save_now();
+            }
+            if c.settings_changed_at.is_some() {
+                c.save_settings_now();
+            }
+            async {}
+        }));
+        install_hooks(&core, cx);
+        // The first turn starts the workspace (the snapshot, the start gate).
+        cx.spawn_in(window, async move |this, cx| {
+            this.update_in(cx, pump::turn).ok();
+        })
+        .detach();
+        Shell {
+            core,
+            views: HashMap::new(),
+            pump: Pump::default(),
+            pending_launcher: false,
+            pending_changes: false,
+            sidebar: SidebarState::default(),
+            popover,
+            platform: Platform::CURRENT,
+            ui: UiState::default(),
+            last: ShellFrame::default(),
+            focus: cx.focus_handle(),
+            keyboard: None,
+            drawn: HashSet::new(),
+            view_subs: HashMap::new(),
+            renders: 0,
+            _subs: subs,
+        }
+    }
+
+    pub fn core(&self) -> std::cell::Ref<'_, WorkspaceCore> {
+        self.core.borrow()
+    }
+
+    pub fn core_mut(&self) -> std::cell::RefMut<'_, WorkspaceCore> {
+        self.core.borrow_mut()
+    }
+
+    /// The shared core (the terminal views' states live there).
+    pub fn shared_core(&self) -> SharedCore {
+        Rc::clone(&self.core)
+    }
+
+    /// What the last frame drew.
+    pub fn last_frame(&self) -> &ShellFrame {
+        &self.last
+    }
+
+    /// Frames rendered (flat while idle).
+    pub fn render_count(&self) -> u64 {
+        self.renders
+    }
+
+    /// Pump turns so far.
+    pub fn pump_turns(&self) -> u64 {
+        self.pump.turns
+    }
+
+    pub fn ui(&self) -> &UiState {
+        &self.ui
+    }
+
+    pub fn popover(&self) -> &Entity<QuotaPopover> {
+        &self.popover
+    }
+
+    /// The session the keyboard goes to (its view has the caller's focus).
+    pub fn keyboard_session(&self) -> Option<SessionId> {
+        self.keyboard
+    }
+
+    /// Output or session changes: the terminal views draw again.
+    fn on_output(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        for view in self.views.values() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Drop the views whose state the core dropped; true when any went.
+    pub(crate) fn drop_views(&mut self) -> bool {
+        let core = self.core.borrow();
+        let before = self.views.len();
+        self.views.retain(|id, _| core.terminal(*id).is_some());
+        self.view_subs.retain(|id, _| core.terminal(*id).is_some());
+        self.views.len() != before
+    }
+
+    /// Where the ⚙ popover hangs: the sidebar's gear.
+    pub(crate) fn gear_anchor(&self) -> gpui::Bounds<gpui::Pixels> {
+        let frame = self.core.borrow().frame().frame;
+        effects::bounds(footer_buttons(side_regions(frame.sidebar).foot).0)
+    }
+
+    fn on_popover(
+        &mut self,
+        _: &Entity<QuotaPopover>,
+        ev: &PopoverEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use twenty2nd_core::accounts::view::AccountAction;
+        use twenty2nd_core::settings_nav::Page;
+        match ev {
+            PopoverEvent::Act(a) => self.core.borrow_mut().accounts.act(a.clone()),
+            PopoverEvent::Refresh => self.core.borrow_mut().accounts.act(AccountAction::Refresh),
+            PopoverEvent::Manage => {
+                cx.defer(|cx| crate::settings_window::open(cx, Some(Page::Accounts)))
+            }
+            PopoverEvent::OpenGeneral => {
+                cx.defer(|cx| crate::settings_window::open(cx, Some(Page::General)))
+            }
+            PopoverEvent::OpenSettings => cx.defer(|cx| crate::settings_window::open(cx, None)),
+        }
+        cx.notify();
+    }
+
+    /// A press in session `session`'s pane: it takes the focus (the view took the keyboard).
+    fn pane_pressed(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let hit = self
+            .last
+            .panes
+            .iter()
+            .find(|p| p.session == session)
+            .map(|p| (p.group, p.pane, p.focused));
+        if let Some((group, pane, false)) = hit {
+            self.core.borrow_mut().pane_clicked(group, pane, None);
+            cx.notify();
+        }
+    }
+
+    /// Carry out `intent`.
+    pub fn act(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let fx = {
+            let mut core = self.core.borrow_mut();
+            match intent {
+                Intent::Run(cmd) => (!core.epoch_pending).then(|| core.run(cmd)),
+                Intent::Launcher => (!core.epoch_pending && core.launcher.is_none())
+                    .then(|| core.run(Command::OpenLauncher)),
+                Intent::Group(g, a) => {
+                    self.ui.menu = None;
+                    Some(core.group_action(g, a))
+                }
+                Intent::PaneClick(g, p, cmd) => Some(core.pane_clicked(g, p, cmd)),
+                Intent::Sidebar(a) => (!core.epoch_pending).then(|| core.sidebar_action(a)),
+                Intent::Status(a) => {
+                    core.notify_status_actions(&[a]);
+                    None
+                }
+                Intent::OpenChanges => {
+                    let gen = core.changes_gen;
+                    core.open_changes();
+                    Some(twenty2nd_core::workspace::Effects {
+                        toggle_changes: core.changes_gen != gen,
+                        ..Default::default()
+                    })
+                }
+                Intent::HoverPane(p, on) => {
+                    let next = if on {
+                        Some(p)
+                    } else if self.ui.hover_pane == Some(p) {
+                        None
+                    } else {
+                        self.ui.hover_pane
+                    };
+                    if next == self.ui.hover_pane {
+                        return;
+                    }
+                    self.ui.hover_pane = next;
+                    None
+                }
+                Intent::HoverBar(g, on) => {
+                    let next = if on {
+                        Some(g)
+                    } else if self.ui.hover_bar == Some(g) {
+                        None
+                    } else {
+                        self.ui.hover_bar
+                    };
+                    if next == self.ui.hover_bar {
+                        return;
+                    }
+                    self.ui.hover_bar = next;
+                    None
+                }
+                Intent::ScrollBar(g, d) => {
+                    let s = self.ui.offset(g);
+                    s.0 = (s.0 + d).max(0.0);
+                    None
+                }
+                Intent::DividerStart(d) => {
+                    self.ui.divider = Some(d);
+                    None
+                }
+                Intent::Menu(g) => {
+                    self.ui.menu = g;
+                    None
+                }
+            }
+        };
+        if let Some(fx) = fx {
+            effects::apply(self, fx, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A key chord's command (the `Workspace` actions), held while a dialog or an accounts
+    /// band has the keys; the core holds it while the epoch is unknown or the launcher is
+    /// open.
+    fn shortcut(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let fx = {
+            let mut core = self.core.borrow_mut();
+            if core.dialog.is_some() || core.accounts_band_here() {
+                return;
+            }
+            core.run_shortcut(command)
+        };
+        effects::apply(self, fx, window, cx);
+    }
+
+    fn divider_moved(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.ui.divider.clone() else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.ui.divider = None;
+            return;
+        }
+        let pos = Pos2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        dividers::drag_to(&mut self.core.borrow_mut(), &d, pos);
+        cx.notify();
+    }
+
+    /// Make sure every drawn session has its state and view, with the pane's look.
+    fn sync_views(&mut self, layout: &Layout, cx: &mut Context<Self>) -> HashSet<SessionId> {
+        let mut drawn = HashSet::new();
+        let mut make = Vec::new();
+        {
+            let mut core = self.core.borrow_mut();
+            let prefs = core.prefs;
+            let look = TermLook {
+                font_size: prefs.font_size,
+                improve_contrast: prefs.improve_contrast,
+                cursor: prefs.cursor_style,
+                blink: prefs.cursor_blink,
+            };
+            for g in &layout.groups {
+                let groups::Body::Panes(panes, _) = &g.content else {
+                    continue;
+                };
+                for p in panes.iter().filter(|p| !p.provisional) {
+                    // A state and its view are made together: a state the core dropped and
+                    // made again never meets an older view.
+                    if core.terminal(p.session).is_none() {
+                        self.views.remove(&p.session);
+                        self.view_subs.remove(&p.session);
+                    }
+                    let state = core.terminal_or_insert(p.session, self.platform);
+                    state.set_pane(p.fill, p.level, p.pad);
+                    state.set_look(look);
+                    drawn.insert(p.session);
+                    if !self.views.contains_key(&p.session) {
+                        make.push(p.session);
+                    }
+                }
+            }
+            // A pane that left the screen hides its find bar (FindBar::hidden's contract).
+            for gone in self.drawn.difference(&drawn) {
+                if let Some(f) = core.terminal_mut(*gone).and_then(|s| s.find.as_mut()) {
+                    f.hidden();
+                }
+            }
+        }
+        let backend = Arc::clone(&self.core.borrow().scoped);
+        for id in make {
+            let core = Rc::clone(&self.core);
+            let backend = Arc::clone(&backend);
+            let view = cx.new(|cx| TerminalView::in_core(core, backend, id, cx));
+            let sub = cx.subscribe(&view, move |shell: &mut Shell, _, ev, cx| match ev {
+                TerminalEvent::Pressed => shell.pane_pressed(id, cx),
+            });
+            self.view_subs.insert(id, sub);
+            self.views.insert(id, view);
+        }
+        drawn
+    }
+
+    /// Give the keyboard to the focused pane's view (no dialog, band, launcher, popover or
+    /// menu has it), taking the window's focus when the pane focus moved or nothing in the
+    /// shell holds it.
+    fn sync_focus(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) {
+        let keyboard = {
+            let core = self.core.borrow();
+            core.dialog.is_none()
+                && !core.accounts_band_here()
+                && core.launcher.is_none()
+                && !self.popover.read(cx).is_open()
+                && !self.sidebar.menu_open()
+                && self.ui.menu.is_none()
+        };
+        let focused = layout
+            .groups
+            .iter()
+            .filter_map(|g| match &g.content {
+                groups::Body::Panes(p, _) => Some(p),
+                groups::Body::Empty(_) => None,
+            })
+            .flatten()
+            .find(|p| p.focused && !p.provisional)
+            .map(|p| p.session)
+            .filter(|_| keyboard);
+        for (id, view) in &self.views {
+            let want = Some(*id) == focused;
+            if view.read(cx).is_focused() != want {
+                view.update(cx, |v, cx| v.set_focused(want, cx));
+            }
+        }
+        if let Some(view) = focused.and_then(|s| self.views.get(&s)) {
+            let handle = view.read(cx).focus_handle(cx);
+            let current = window.focused(cx);
+            let on_other_terminal = self
+                .views
+                .values()
+                .any(|v| Some(v.read(cx).focus_handle(cx)) == current);
+            let moved = self.keyboard != focused;
+            if !handle.is_focused(window)
+                && (moved || on_other_terminal || !self.focus.contains_focused(window, cx))
+            {
+                window.focus(&handle, cx);
+            }
+        }
+        self.keyboard = focused;
+    }
+
+    /// The title cell: the traffic lights' room, Doto `22nd` and the version when there is
+    /// room, the sidebar toggle; the rest drags the window.
+    fn title_cell(&self, layout: &Layout, act: &Act, rec: &mut Recorder) -> AnyElement {
+        let theme = t();
+        let cell = layout.frame.title_cell;
+        let hidden = layout.sidebar_hidden;
+        let toggle = toggle_rect(toggle_slot(&layout.frame, self.platform));
+        let tip = toggle_tooltip(self.platform, hidden);
+        rec.button("sidebar-toggle", toggle, Some(&tip));
+        let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(theme.bg)).into_any_element()];
+        // The drag areas around the toggle (never under it).
+        for r in [
+            Rect::from_min_max(cell.min, pos2(toggle.min.x, cell.max.y)),
+            Rect::from_min_max(pos2(toggle.max.x, cell.min.y), cell.max),
+        ] {
+            if r.is_positive() {
+                rec.drag(r);
+                out.push(drag_area(place(r)).into_any_element());
+            }
+        }
+        let x = title_x(cell);
+        let words = x + 64.0 <= cell.max.x - twenty2nd_design::tokens::LAYOUT_SIDE_PAD;
+        if words {
+            out.push(
+                place(Rect::from_min_max(pos2(x, cell.min.y), cell.max))
+                    .flex()
+                    .items_center()
+                    .font_family(DOTO)
+                    .font_weight(gpui::FontWeight::BLACK)
+                    .text_size(px(20.))
+                    .text_color(hsla(theme.fg))
+                    .child("22nd")
+                    .into_any_element(),
+            );
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(cell.min.x))
+                    .top(px(cell.min.y))
+                    .w(px(cell.width() - twenty2nd_design::tokens::LAYOUT_SIDE_PAD))
+                    .h(px(cell.height()))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .font_family(MONO)
+                    .text_size(px(twenty2nd_design::tokens::FONT_CAP_SIZE))
+                    .text_color(hsla(theme.dim))
+                    .child(format!("V{}", env!("CARGO_PKG_VERSION")))
+                    .into_any_element(),
+            );
+        }
+        // Rules right and bottom.
+        out.push(
+            place(Rect::from_min_size(
+                pos2(cell.max.x - 1.0, cell.min.y),
+                vec2(1.0, cell.height()),
+            ))
+            .bg(hsla(theme.rule))
+            .into_any_element(),
+        );
+        out.push(
+            place(Rect::from_min_size(
+                pos2(cell.min.x, cell.max.y - 1.0),
+                vec2(cell.width(), 1.0),
+            ))
+            .bg(hsla(theme.rule))
+            .into_any_element(),
+        );
+        let act = act.clone();
+        let surface = hsla(theme.surface);
+        let tip_text: SharedString = tip.into();
+        out.push(
+            place(toggle)
+                .id("sidebar-toggle")
+                .debug_selector(|| "sidebar-toggle".to_owned())
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(surface))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    act(Intent::Run(Command::ToggleSidebar), window, cx);
+                })
+                .tooltip(move |_, cx| self::tip(tip_text.clone(), cx))
+                .child(crate::kit::icon(Icon::PanelLeft, 15.0, hsla(theme.faint)))
+                .into_any_element(),
+        );
+        div()
+            .absolute()
+            .size_full()
+            .children(out)
+            .into_any_element()
+    }
+
+    /// A narrow bar's `…` menu: its buttons as rows.
+    fn bar_menu(&self, layout: &Layout, act: &Act) -> Option<AnyElement> {
+        let g = self.ui.menu?;
+        let bar = layout.groups.iter().find(|x| x.id == g)?.bar.as_ref()?;
+        let more = bar.more?;
+        let theme = t();
+        let mut list = div().flex().flex_col().p(px(4.)).min_w(px(220.));
+        for tool in &bar.tools {
+            let a = act.clone();
+            let action = tool.action;
+            let name = format!("bar-menu-{}-{}", g.0, tab_bar::tool_name(action));
+            let hover = hsla(theme.surface);
+            list = list.child(
+                div()
+                    .id(SharedString::from(name.clone()))
+                    .debug_selector(|| name.clone())
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .font_family(MONO)
+                    .text_size(px(12.5))
+                    .text_color(hsla(theme.fg))
+                    .hover(move |s| s.bg(hover))
+                    .on_click(move |_, window, cx| a(Intent::Group(g, action), window, cx))
+                    .child(tool.tip.clone()),
+            );
+        }
+        let a = act.clone();
+        Some(
+            popover(effects::bounds(more), list)
+                .on_dismiss(move |window, cx| a(Intent::Menu(None), window, cx))
+                .into_any_element(),
+        )
+    }
+}
+
+/// The Settings window's hooks over this core.
+fn install_hooks(core: &SharedCore, cx: &mut App) {
+    use crate::settings_window::hooks::SettingsHooks;
+    let (c1, c2, c3, c4, c5) = (
+        Rc::clone(core),
+        Rc::clone(core),
+        Rc::clone(core),
+        Rc::clone(core),
+        Rc::clone(core),
+    );
+    cx.set_global(SettingsHooks {
+        daemon_row: Box::new(move |_| c1.borrow().daemon_row()),
+        update_state: Box::new(move |_| c2.borrow().updates.state()),
+        check_updates_now: Rc::new(move |channel, _| {
+            let core = c3.borrow_mut();
+            let waker = core.waker.clone();
+            core.updates
+                .check(channel, now_unix(), move || waker.wake());
+        }),
+        notify_chip: Box::new(move |_| c4.borrow().notify.chip()),
+        notify: Rc::new(move |edit, _| c5.borrow_mut().notify.update_config(edit)),
+    });
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let theme = t();
+        let size = window.viewport_size();
+        let win = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(f32::from(size.width), f32::from(size.height)),
+        );
+        let this: WeakEntity<Shell> = cx.entity().downgrade();
+        let act: Act = Rc::new(move |intent, window, cx| {
+            this.update(cx, |s, cx| s.act(intent, window, cx)).ok();
+        });
+        // The layout pass: the frame cache is written here, the sidebar's reveal taken once.
+        let (layout, side_model, status_model) = {
+            let mut core = self.core.borrow_mut();
+            core.refresh_prefs();
+            set_ui_text_size(core.prefs.ui_text_size);
+            let now = Instant::now();
+            let input = LayoutInput {
+                window: win,
+                platform: self.platform,
+                measure: &GpuiMeasure(window),
+                now: core.clock(now),
+                now_unix: now_unix(),
+            };
+            let layout = groups::plan(&mut core, &input, &mut self.ui);
+            let model = core.sidebar_model();
+            core.take_reveal();
+            let (h, m, _) = twenty2nd_core::models::clock::local_time();
+            let status = core.status_line_model(&model, now_unix(), (h, m));
+            (layout, model, status)
+        };
+        let drawn = self.sync_views(&layout, cx);
+        self.drawn = drawn;
+        self.sync_focus(&layout, window, cx);
+
+        let phase = cx.default_global::<Spinner>().phase(Instant::now());
+        let mut rec = Recorder {
+            frame: ShellFrame::default(),
+            phase,
+            window_w: win.width(),
+        };
+        let mut children: Vec<AnyElement> = Vec::new();
+        // The main column on the window background (the gaps show it).
+        children.push(
+            place(layout.column)
+                .bg(hsla(theme.window))
+                .into_any_element(),
+        );
+        if let Some(strip) = &layout.strip {
+            children.push(tab_bar::strip_element(strip, &act, &mut rec));
+        }
+        let outline = self.core.borrow().prefs.active_outline;
+        for g in &layout.groups {
+            if let Some(bar) = &g.bar {
+                children.push(tab_bar::bar_element(bar, &act, window, &mut rec));
+            }
+            children.extend(pane::group_body(
+                g,
+                &self.views,
+                outline,
+                &act,
+                window,
+                &mut rec,
+            ));
+        }
+        for (i, d) in layout.dividers.iter().enumerate() {
+            children.push(dividers::divider(
+                d,
+                format!("group-divider-{i}"),
+                &act,
+                &mut rec,
+            ));
+        }
+        if self.platform == Platform::Mac {
+            children.push(self.title_cell(&layout, &act, &mut rec));
+        }
+        if !layout.sidebar_hidden {
+            let side = layout.frame.sidebar;
+            self.sidebar.width = side.width();
+            let a = act.clone();
+            let on: crate::sidebar::OnAction =
+                Rc::new(move |action, window, cx| a(Intent::Sidebar(action), window, cx));
+            children.push(
+                place(side)
+                    .child(sidebar(&side_model, &self.sidebar, theme, on))
+                    .into_any_element(),
+            );
+        }
+        {
+            let status = layout.frame.status;
+            let a = act.clone();
+            let on: crate::status_line::OnAction =
+                Rc::new(move |action, window, cx| a(Intent::Status(action), window, cx));
+            let a = act.clone();
+            children.push(
+                place(status)
+                    .child(
+                        crate::status_line::status_line(&status_model, theme, on)
+                            .on_diff(move |window, cx| a(Intent::OpenChanges, window, cx))
+                            .width(status.width()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // G7 mounts the launcher here (`pending_launcher`), G8 the dialog band and CHANGES
+        // (`pending_changes`), G10 Glass.
+        if let Some(menu) = self.bar_menu(&layout, &act) {
+            children.push(menu);
+        }
+        {
+            let update = match self.core.borrow().updates.state() {
+                twenty2nd_core::prefs::update_check::UpdateState::Available { tag, .. } => {
+                    Some(tag)
+                }
+                _ => None,
+            };
+            let quota = side_model.quota.clone();
+            let core = Rc::clone(&self.core);
+            let el = self.popover.update(cx, |p, cx| {
+                let mut c = core.borrow_mut();
+                p.render_with(&mut c.accounts, &quota, update.as_deref(), window, cx)
+            });
+            children.push(el);
+        }
+        rec.frame.layout = Some(layout);
+        self.last = rec.frame;
+
+        div()
+            .id("shell")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(hsla(theme.window))
+            .text_color(hsla(theme.fg))
+            .font_family(MONO)
+            // The window's root keeps clicks from taking the keyboard off the panes.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.ui.divider = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.ui.divider = None),
+            )
+            .map(|d| {
+                let mut d = d;
+                for c in all_commands() {
+                    let this = cx.entity().downgrade();
+                    d = d.on_boxed_action(&*action_for(c), move |_, window, cx| {
+                        this.update(cx, |s, cx| s.shortcut(c, window, cx)).ok();
+                    });
+                }
+                d
+            })
+            .children(children)
+    }
+}

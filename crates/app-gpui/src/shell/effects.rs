@@ -1,0 +1,68 @@
+//! What a core operation asks of the frontend ([`Effects`]), carried out by the shell. Every
+//! field is applied here:
+//! - `open_settings` → the Settings window (on that page);
+//! - `font_step` → every terminal view gets the new size (the settings already hold it), and
+//!   the settings' observers hear of it;
+//! - `open_launcher` / `toggle_changes` → `Shell::pending_launcher` / `pending_changes`, which
+//!   the launcher (G7) and the CHANGES view (G8) consume (mount slots in `shell/mod.rs`);
+//! - `close_popover` / `toggle_popover` → the ⚙ popover (`popover_opened` when it opens);
+//! - `focus_window` → the main window comes forward;
+//! - `repaint` → draw again.
+
+use gpui::{Bounds, Context, Window};
+use twenty2nd_core::workspace::Effects;
+
+use super::Shell;
+use crate::settings_store::SettingsStore;
+
+/// Carry out `fx`.
+pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Context<Shell>) {
+    if let Some(page) = fx.open_settings {
+        cx.defer(move |cx| crate::settings_window::open(cx, page));
+    }
+    if fx.font_step.is_some() {
+        let size = {
+            let mut core = shell.core.borrow_mut();
+            core.refresh_prefs();
+            core.prefs.font_size
+        };
+        for view in shell.views.values() {
+            view.update(cx, |v, cx| {
+                v.set_font_size(size);
+                cx.notify();
+            });
+        }
+        // The core changed the shared settings itself: the Settings window shows it.
+        let store = SettingsStore::global(cx);
+        store.update(cx, |_, cx| cx.notify());
+    }
+    if fx.open_launcher {
+        shell.pending_launcher = true;
+    }
+    if fx.toggle_changes {
+        shell.pending_changes = true;
+    }
+    if fx.close_popover {
+        shell.popover.update(cx, |p, _| p.close());
+    }
+    if fx.toggle_popover {
+        let anchor = shell.gear_anchor();
+        let opened = shell.popover.update(cx, |p, _| p.toggle(anchor));
+        if opened {
+            shell.core.borrow_mut().popover_opened();
+        }
+    }
+    if fx.focus_window {
+        window.activate_window();
+    }
+    // G7 (launcher) and G8 (band, CHANGES) consume their pending flags here.
+    cx.notify();
+}
+
+/// A core rect as gpui bounds.
+pub fn bounds(r: twenty2nd_core::geom::Rect) -> Bounds<gpui::Pixels> {
+    Bounds::new(
+        gpui::point(gpui::px(r.min.x), gpui::px(r.min.y)),
+        gpui::size(gpui::px(r.width()), gpui::px(r.height())),
+    )
+}

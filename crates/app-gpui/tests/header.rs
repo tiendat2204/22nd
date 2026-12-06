@@ -1,0 +1,179 @@
+//! The pane header through the Harness (twins of egui's `header_*` tests): its buttons act on
+//! their own pane, a narrow pane drops them in order, every tooltip names its shortcut, the
+//! Hidden header gives the terminal the whole pane, and the focus outline follows the setting.
+
+mod support;
+
+use support::Harness;
+use twenty2nd_core::commands::{hint, Command, Platform};
+use twenty2nd_core::prefs::settings::{Outline, PaneStyle, Visibility};
+use twenty2nd_core::workspace::models::{pane_metrics, HeaderButton};
+use twenty2nd_design::theme::t;
+
+fn wait_sessions(h: &mut Harness, n: usize) {
+    h.wait_core("the shells", |c| {
+        c.pending_spawns.is_empty() && c.infos.len() == n
+    });
+    h.settle();
+}
+
+#[test]
+fn header_buttons_run_commands_on_this_pane() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let frame = h.frame();
+    let first = frame.panes.iter().find(|p| !p.focused).unwrap().clone();
+    // Split down the unfocused pane from its own header: it is focused first.
+    h.click_on(support::sel(format!("hdr-{}-split-down", first.pane.0)));
+    wait_sessions(&mut h, 3);
+    let frame = h.frame();
+    assert_eq!(frame.panes.len(), 3);
+    let top = frame.panes.iter().find(|p| p.pane == first.pane).unwrap();
+    assert!(
+        top.rect.height() < first.rect.height() - 50.0,
+        "it was split down"
+    );
+    assert_eq!(top.rect.width(), first.rect.width());
+    // Close from the header closes that pane.
+    let focused = frame.panes.iter().find(|p| p.focused).unwrap().pane;
+    assert_ne!(focused, first.pane, "the new pane has the focus");
+    h.click_on(support::sel(format!("hdr-{}-close", first.pane.0)));
+    h.wait_core("the pane closes", |c| {
+        c.infos.len() == 2 && c.closing.is_empty()
+    });
+    h.settle();
+    assert!(h.frame().panes.iter().all(|p| p.pane != first.pane));
+}
+
+#[test]
+fn narrow_pane_drops_buttons_in_order() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let all = [
+        HeaderButton::SplitRight,
+        HeaderButton::SplitDown,
+        HeaderButton::Zoom,
+        HeaderButton::Close,
+    ];
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    // Titles long enough that the buttons must make room for them.
+    for info in twenty2nd_core::fake_backend::lock(&h.backend().infos).values_mut() {
+        info.title = Some(format!("~/work/long-directory-{}", info.id));
+    }
+    h.wait_core("the titles", |c| {
+        c.infos.values().all(|i| i.title.is_some())
+    });
+    h.settle();
+    let mut seen = Vec::new();
+    for w in [1400.0, 1000.0, 900.0, 820.0] {
+        h.resize(w, 700.0);
+        for p in h.frame().panes {
+            let fit = p.header.unwrap().fit;
+            // What stays is always a tail of the full row (split right goes first).
+            let tail = &all[all.len() - fit.buttons.len()..];
+            assert_eq!(
+                fit.buttons,
+                tail,
+                "width {}: {:?}",
+                p.rect.width(),
+                fit.buttons
+            );
+            seen.push(fit.buttons.len());
+        }
+    }
+    assert!(
+        seen.contains(&4),
+        "a wide pane keeps every button: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|n| *n < 4),
+        "a narrow pane drops some: {seen:?}"
+    );
+}
+
+#[test]
+fn header_button_tooltips_carry_their_shortcut() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let p = h.frame().panes[0].pane;
+    for (name, cmd) in [
+        ("split-right", Command::SplitRight),
+        ("split-down", Command::SplitDown),
+        ("zoom", Command::ZoomPane),
+        ("close", Command::ClosePane),
+    ] {
+        let tip = h
+            .frame()
+            .button(&format!("hdr-{}-{name}", p.0))
+            .unwrap_or_else(|| panic!("no {name}"))
+            .2
+            .clone()
+            .unwrap();
+        let key = hint(Platform::Mac, cmd);
+        assert!(!key.is_empty());
+        assert!(tip.ends_with(key), "{name}: {tip:?} lacks {key:?}");
+    }
+}
+
+#[test]
+fn hidden_header_gives_the_body_the_whole_pane() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let p = h.frame().panes[0].clone();
+    let comfortable = pane_metrics(PaneStyle::Comfortable).header_h;
+    assert_eq!(p.body.min.y - p.rect.min.y, comfortable);
+    assert!(p.header.is_some());
+    h.set_settings(|s| s.pane_header = Visibility::Hidden);
+    let p = h.frame().panes[0].clone();
+    assert!(p.header.is_none());
+    assert_eq!(p.body, p.rect, "the terminal takes the whole pane");
+    // On hover: the row stays (the grid never resizes) and the header shows under the pointer.
+    h.set_settings(|s| s.pane_header = Visibility::OnHover);
+    let p = h.frame().panes[0].clone();
+    assert_eq!(p.body.min.y - p.rect.min.y, comfortable);
+    h.hover(p.rect.center().x, p.rect.center().y);
+    assert!(h.frame().panes[0].header.is_some(), "hovered: shown");
+    h.hover(5.0, 400.0);
+    assert!(h.frame().panes[0].header.is_none(), "elsewhere: hidden");
+    // Compact keeps a smaller row.
+    h.set_settings(|s| {
+        s.pane_header = Visibility::Always;
+        s.pane_style = PaneStyle::Compact;
+    });
+    let p = h.frame().panes[0].clone();
+    assert_eq!(
+        p.body.min.y - p.rect.min.y,
+        pane_metrics(PaneStyle::Compact).header_h
+    );
+}
+
+#[test]
+fn outline_follows_setting() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    for (o, want) in [
+        (Outline::Accent, Some(t().accent)),
+        (Outline::White, Some(t().fg)),
+        (Outline::Off, None),
+    ] {
+        h.set_settings(|s| s.active_outline = o);
+        let f = h.frame();
+        let focused = f.panes.iter().find(|p| p.focused).unwrap();
+        assert_eq!(focused.outline, want, "{o:?}");
+        assert!(f
+            .panes
+            .iter()
+            .filter(|p| !p.focused)
+            .all(|p| p.outline.is_none()));
+        // The unfocused pane is dimmed (level < 1), the focused one is not.
+        assert_eq!(focused.level, 1.0);
+        assert!(f.panes.iter().any(|p| !p.focused && p.level < 1.0));
+    }
+}

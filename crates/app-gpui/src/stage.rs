@@ -202,6 +202,14 @@ impl Root {
         matches!(self.stage, Stage::Running(_))
     }
 
+    /// The workspace shell, once running.
+    pub fn shell(&self) -> Option<gpui::Entity<crate::shell::Shell>> {
+        match &self.stage {
+            Stage::Running(r) => Some(r.shell.clone()),
+            Stage::Gate(_) => None,
+        }
+    }
+
     pub fn gate(&self) -> Option<&DaemonGate> {
         match &self.stage {
             Stage::Gate(g) => Some(g),
