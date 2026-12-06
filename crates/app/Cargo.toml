@@ -31,7 +31,7 @@ serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 # `SetDefaultDllDirectories` at startup (`dll_search.rs`); same version as twenty2nd-os.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Time"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon (`app_icon.rs`); the versions eframe already pulls in.

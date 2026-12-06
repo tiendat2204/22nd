@@ -5,50 +5,13 @@
 use egui::{pos2, vec2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::color::c32;
-use crate::fonts::{self, cap_text, tracked};
+use crate::fonts::{self, tracked};
 use crate::icons::Icon;
 use crate::paint::{hair_width, hatch_clipped};
 use crate::theme::{t, Theme};
 use crate::tokens::*;
 
-pub use twenty2nd_design::status::AgentState;
-
-/// What a badge reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BadgeKind<'a> {
-    /// `RUN` / `WAIT` / `DONE` / `IDLE` / `UNKNOWN`.
-    Agent(AgentState),
-    /// Status-line count of agents in a state: icon + `n` on the state's plate.
-    AgentCount(AgentState, u32),
-    /// `Δn` changed files; `Δ0` has no plate.
-    Dirty(u32),
-    /// Commits ahead of upstream (`↑n`).
-    Ahead(u32),
-    /// Commits behind upstream (`↓n`).
-    Behind(u32),
-    /// A branch name, as given.
-    Branch(&'a str),
-    /// The selected account's name, as given.
-    AccountSelected(&'a str),
-    /// The agent running in a pane (`claude`), as the info panel's first row.
-    AgentName(&'a str),
-    /// `SIGNED IN` with a green square.
-    SignedIn,
-    /// `SIGNED OUT` (absent: hatched).
-    SignedOut,
-    /// Account state not known (hatched).
-    AccountUnknown,
-    /// The system login (`SYSTEM`).
-    System,
-    /// `upgrading…` daemon (busy: hatched).
-    Upgrading,
-    /// `reconnecting…` daemon (degraded: yellow).
-    Reconnecting,
-    /// An error, shown in CAPS (`ERROR`, `SPAWN FAILED`).
-    Error(&'a str),
-    /// The status line's session chip (`[22nd]`), as given.
-    Session(&'a str),
-}
+pub use twenty2nd_design::status::{badge_text, AgentState, BadgeKind};
 
 /// A badge's block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -198,34 +161,6 @@ pub fn badge_look_in(t: &Theme, kind: &BadgeKind) -> BadgeLook {
             None,
             text(BADGE_SESSION_SIZE, true),
         ),
-    }
-}
-
-/// The text `kind` shows, case applied.
-pub fn badge_text(kind: &BadgeKind) -> String {
-    let raw = match *kind {
-        BadgeKind::Agent(AgentState::Run) => "run".to_owned(),
-        BadgeKind::Agent(AgentState::Wait) => "wait".to_owned(),
-        BadgeKind::Agent(AgentState::Done) => "done".to_owned(),
-        BadgeKind::Agent(AgentState::Idle) => "idle".to_owned(),
-        BadgeKind::Agent(AgentState::Unknown) | BadgeKind::AccountUnknown => "unknown".to_owned(),
-        BadgeKind::AgentCount(_, n) | BadgeKind::Ahead(n) | BadgeKind::Behind(n) => n.to_string(),
-        BadgeKind::Dirty(n) => format!("Δ{n}"),
-        BadgeKind::Branch(s)
-        | BadgeKind::AccountSelected(s)
-        | BadgeKind::AgentName(s)
-        | BadgeKind::Error(s)
-        | BadgeKind::Session(s) => s.to_owned(),
-        BadgeKind::SignedIn => "signed in".to_owned(),
-        BadgeKind::SignedOut => "signed out".to_owned(),
-        BadgeKind::System => "system".to_owned(),
-        BadgeKind::Upgrading => "upgrading…".to_owned(),
-        BadgeKind::Reconnecting => "reconnecting…".to_owned(),
-    };
-    if badge_look(kind).font.caps {
-        cap_text(&raw)
-    } else {
-        raw
     }
 }
 

@@ -153,6 +153,12 @@ impl Rect {
         Rect::from_min_max(self.min + a, self.max - a)
     }
 
+    /// Shrink by `amnt.x` on the left and right and `amnt.y` at the top and bottom.
+    #[must_use]
+    pub fn shrink2(self, amnt: Vec2) -> Rect {
+        Rect::from_min_max(self.min + amnt, self.max - amnt)
+    }
+
     /// Expand by this much in each direction, keeping the center.
     #[must_use]
     pub fn expand(self, amnt: f32) -> Rect {

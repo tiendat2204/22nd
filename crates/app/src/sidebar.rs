@@ -1,372 +1,73 @@
-//! Repo → worktree sidebar (mockup v5): pure status helpers, layout math and drawing. Repos
-//! carry a colour square, worktrees a branch glyph, Δ and a status mark; a counts block and a
-//! footer (⚙, ?, the active account per provider) sit at the bottom.
-
-use std::path::{Path, PathBuf};
+//! Repo → worktree sidebar (mockup v5): drawing. Repos carry a colour square, worktrees a
+//! branch glyph, Δ and a status mark; a counts block and a footer (⚙, ?, the active account per
+//! provider) sit at the bottom. The model and layout maths are
+//! `twenty2nd_core::models::sidebar`; the layout functions here take and give egui rects.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Painter, Rangef, Rect, Sense,
 };
 use twenty2nd_accounts::Tool;
+use twenty2nd_core::models::sidebar as model;
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::logos::Logo;
 use twenty2nd_ui::paint::hline;
 use twenty2nd_ui::status_mark::{status_mark, MarkKind};
-use twenty2nd_ui::theme::Theme;
-use twenty2nd_ui::tokens::{
-    FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_LINE, FONT_SIDE_TITLE_TRACKING,
-    LAYOUT_SIDE_COLS_HEIGHT, LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
-};
+use twenty2nd_ui::tokens::{FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_TITLE_TRACKING};
 
 use crate::controls::{self, Action};
 use crate::draw;
+use crate::egui_adapt::{ToCore, ToEgui};
 use crate::theme::t;
 
-/// Horizontal padding inside the sidebar.
-pub const PAD: f32 = LAYOUT_SIDE_PAD;
-/// The narrowest the sidebar is laid out for: the footer still fits ⚙, ? and two (cut) names.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the phase-2 sidebar resize clamps to it")
-)]
-pub const MIN_W: f32 = 200.0;
-const HEAD_H: f32 = LAYOUT_SIDE_HEAD_HEIGHT;
-const COLS_H: f32 = LAYOUT_SIDE_COLS_HEIGHT;
-/// Repo row (mockup `.repo`: 9 + 22 px square + 6).
-const REPO_H: f32 = 36.0;
-/// Worktree row: a 13 px line plus the `.wt` padding.
-const ROW_H: f32 = 30.0;
-// Rows grow with the text tokens: a worktree row holds a line with room to spare, a repo row
-// its colour square.
-const _: () = assert!(ROW_H >= FONT_SIDE_LINE + 8.0);
-const _: () = assert!(REPO_H >= SQUARE + 8.0);
-/// The add-repo row (context-a `.addrow`).
-const ADD_H: f32 = 30.0;
-/// Worktree rows are inset from the sidebar edges (`.wt` margin) for their rounded fill.
-const ROW_INSET_X: f32 = 8.0;
-const ROW_INSET_Y: f32 = 1.0;
-/// Inside the row fill: left padding before the branch glyph, right padding after the mark.
-const ROW_PAD_L: f32 = 14.0;
-const ROW_PAD_R: f32 = 8.0;
-/// Corner radius of row fills, repo squares and footer buttons.
-const RADIUS: f32 = 6.0;
-/// Repo colour square (`.fi`).
-const SQUARE: f32 = 22.0;
-/// Glyph size inside squares and before branch names.
-const GLYPH: f32 = 13.0;
-/// Status mark cell at the right of a worktree row (also the hover trash plate).
-const MARK_W: f32 = 22.0;
-/// Δ cell, right-aligned before the mark.
-const DELTA_W: f32 = LAYOUT_SIDE_DELTA_WIDTH;
-/// Gap between cells.
-const GAP: f32 = 8.0;
-/// Gap between the branch text and the Δ column.
-const NAME_GAP: f32 = 6.0;
-/// One line of the counts block.
-const COUNT_ROW_H: f32 = 24.0;
-/// Counts block: three lines and 4 px padding above and below.
-pub const COUNTS_H: f32 = COUNT_ROW_H * 3.0 + 8.0;
-/// Footer: 28 px buttons with 6 px padding.
-pub const FOOT_H: f32 = 40.0;
-/// Footer button (`.ib`).
-const FOOT_BTN: egui::Vec2 = vec2(30.0, 28.0);
-/// Footer padding left and right (`.foot` padding 8, `.acct` padding-right 4 more).
-const FOOT_PAD: f32 = 8.0;
-/// Logo + name of one footer account, and the gap between accounts.
-const ACCT_LOGO: f32 = 13.0;
-const ACCT_LOGO_GAP: f32 = 5.0;
-const ACCT_GAP: f32 = 10.0;
+use model::{
+    counts_line, delta_color, fit_widths, repo_hue, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
+    COUNT_ROW_H, FOOT_BTN, FOOT_PAD, GAP, GLYPH, MARK_W, RADIUS, ROW_INSET_X, ROW_PAD_L, SQUARE,
+};
+pub use model::{
+    repo_language, ListRow, RepoRow, SidebarAction, SidebarModel, StatusCounts, Totals,
+    WorktreeRow, PAD,
+};
+#[cfg(test)]
+pub use model::{COUNTS_H, FOOT_H};
 
-/// One worktree row.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WorktreeRow {
-    pub path: PathBuf,
-    /// Branch, or the directory name when detached or not git.
-    pub label: String,
-    /// Uncommitted files; `None` when unknown (folder, not yet loaded).
-    pub dirty: Option<u32>,
-    /// The most urgent status mark of the worktree's sessions; `None` without an agent.
-    pub mark: Option<MarkKind>,
-    pub selected: bool,
-    /// Unread notifications for this worktree: a dot beside the label.
-    pub unread: bool,
-    /// Main worktrees and folders cannot be deleted from the sidebar.
-    pub deletable: bool,
-}
+/// The sidebar's fixed regions in egui rects ([`model::SideRegions`]).
+pub type SideRegions = model::SideRegions<Rect>;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RepoRow {
-    pub name: String,
-    pub root: PathBuf,
-    pub collapsed: bool,
-    /// Git repos can get child worktrees; folders cannot.
-    pub can_branch: bool,
-    /// Why the worktree list could not be read, if it could not.
-    pub error: Option<String>,
-    pub worktrees: Vec<WorktreeRow>,
-    /// Main language from marker files (`rust`, `ts`, …), shown faint on the right.
-    pub lang: Option<&'static str>,
-}
-
-/// Sessions per status mark, across every session (the counts block).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StatusCounts {
-    pub running: usize,
-    pub waiting: usize,
-    pub done: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SidebarModel {
-    pub repos: Vec<RepoRow>,
-    /// Layout entries outside every known repo.
-    pub other: Vec<WorktreeRow>,
-    /// Common parent of the repos, `~`-shortened.
-    pub root_label: Option<String>,
-    /// Scroll the selected row into view (selection moved by keyboard).
-    pub reveal_selected: bool,
-    pub counts: StatusCounts,
-    /// The active account label per installed provider (`system` for the system login).
-    pub footer_accounts: Vec<(Tool, String)>,
-    /// The ⚙ button shows its attention dot.
-    pub gear_badge: bool,
-    /// The selected accounts' usage, read once per frame for the gear badge, the status line
-    /// and the ⚙ popover.
-    pub quota: Vec<crate::quota::ProviderUsage>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Totals {
-    pub repos: usize,
-    pub trees: usize,
-    pub dirty: u32,
-}
-
-impl SidebarModel {
-    pub fn totals(&self) -> Totals {
-        let mut t = Totals {
-            repos: self.repos.len(),
-            ..Totals::default()
-        };
-        let rows = self
-            .repos
-            .iter()
-            .flat_map(|r| &r.worktrees)
-            .chain(&self.other);
-        for w in rows {
-            t.trees += 1;
-            t.dirty += w.dirty.unwrap_or(0);
-        }
-        t
-    }
-}
-
-/// What the user did in the sidebar this frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidebarAction {
-    Select(PathBuf),
-    ToggleCollapse(PathBuf),
-    NewWorktree(PathBuf),
-    DeleteWorktree {
-        repo: PathBuf,
-        worktree: PathBuf,
-    },
-    RemoveRepo(PathBuf),
-    /// The Δ count of a worktree was clicked: open its changes.
-    OpenChanges(PathBuf),
-    AddRepo,
-    /// Re-read the repos now (head refresh button).
-    Refresh,
-    /// The footer ⚙ button: accounts and quota.
-    OpenSettingsPopover,
-    /// The footer ? button.
-    Help,
-}
-
-/// Two-digit, zero-padded count (`03`, `12`, `128`).
-pub fn two_digits(n: usize) -> String {
-    format!("{n:02}")
-}
-
-/// `05 REPOS · 12 TREES`.
-pub fn counts_line(repos: usize, trees: usize) -> String {
-    format!("{} REPOS · {} TREES", two_digits(repos), two_digits(trees))
-}
-
-/// 64-bit FNV-1a.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// The repo's colour: one of the theme's repo hues, picked by a hash of its path, so it stays
-/// the same across runs.
-pub fn repo_hue(path: &Path) -> Color32 {
-    let hues = &t().repo_hues;
-    hues[(fnv1a(path.as_os_str().as_encoded_bytes()) % hues.len() as u64) as usize]
-}
-
-/// Colour of a worktree's Δ text: `waiting` when it has uncommitted files, `faint` otherwise.
-pub fn delta_color(dirty: Option<u32>, theme: &Theme) -> Color32 {
-    if dirty.is_some_and(|d| d > 0) {
-        theme.waiting
-    } else {
-        theme.faint
-    }
-}
-
-/// Main language of the repo at `root` from marker files, first match in this order:
-/// Cargo.toml rust, package.json/tsconfig.json ts, Package.swift or *.xcodeproj swift, *.tf
-/// hcl, go.mod go, pyproject.toml/requirements.txt py, pubspec.yaml dart.
-pub fn repo_language(root: &Path) -> Option<&'static str> {
-    let has = |name: &str| root.join(name).exists();
-    let has_ext = |ext: &str| {
-        std::fs::read_dir(root).ok().is_some_and(|dir| {
-            dir.flatten()
-                .any(|e| e.path().extension().is_some_and(|x| x == ext))
-        })
-    };
-    if has("Cargo.toml") {
-        Some("rust")
-    } else if has("package.json") || has("tsconfig.json") {
-        Some("ts")
-    } else if has("Package.swift") || has_ext("xcodeproj") {
-        Some("swift")
-    } else if has_ext("tf") {
-        Some("hcl")
-    } else if has("go.mod") {
-        Some("go")
-    } else if has("pyproject.toml") || has("requirements.txt") {
-        Some("py")
-    } else if has("pubspec.yaml") {
-        Some("dart")
-    } else {
-        None
-    }
-}
-
-/// The sidebar's fixed regions.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SideRegions {
-    pub head: Rect,
-    pub cols: Rect,
-    /// Scrolling list; it runs down to the counts.
-    pub list: Rect,
-    /// Running / Waiting / Done counts.
-    pub counts: Rect,
-    /// ⚙, ? and the active accounts.
-    pub foot: Rect,
-}
-
-/// Split the sidebar `area` into its regions. When the counts and footer do not fit, the
-/// list gets zero height (never a negative rect).
+/// Split the sidebar `area` into its regions ([`model::side_regions`]).
 pub fn side_regions(area: Rect) -> SideRegions {
-    let x = area.x_range();
-    let band = |top: f32, bottom: f32| Rect::from_x_y_ranges(x, Rangef::new(top, bottom.max(top)));
-    let head_bottom = (area.min.y + HEAD_H).min(area.max.y);
-    let cols_bottom = (head_bottom + COLS_H).min(area.max.y);
-    let foot_top = (area.max.y - FOOT_H).max(cols_bottom);
-    let counts_top = (foot_top - COUNTS_H).max(cols_bottom);
-    SideRegions {
-        head: band(area.min.y, head_bottom),
-        cols: band(head_bottom, cols_bottom),
-        list: band(cols_bottom, counts_top),
-        counts: band(counts_top, foot_top),
-        foot: band(foot_top, area.max.y),
-    }
+    model::side_regions(area.to_core()).map(ToEgui::to_egui)
 }
 
-/// A row of the scrolling list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListRow {
-    Repo(usize),
-    /// The repo's worktree list could not be read.
-    RepoError(usize),
-    Worktree(usize, usize),
-    OtherHead,
-    Other(usize),
-    AddRepo,
-}
-
-/// The list rows from `top`, each with its y range: per repo a repo row then (unless
-/// collapsed) its error and worktree rows, the `other` group, then the add-repo row.
+/// The list rows from `top` with their y ranges ([`model::list_layout`]).
 pub fn list_layout(top: f32, model: &SidebarModel) -> Vec<(ListRow, Rangef)> {
-    let mut out = Vec::new();
-    let mut y = top;
-    let mut push = |row, h: f32| {
-        out.push((row, Rangef::new(y, y + h)));
-        y += h;
-    };
-    for (i, repo) in model.repos.iter().enumerate() {
-        push(ListRow::Repo(i), REPO_H);
-        if !repo.collapsed {
-            if repo.error.is_some() {
-                push(ListRow::RepoError(i), ROW_H);
-            }
-            for j in 0..repo.worktrees.len() {
-                push(ListRow::Worktree(i, j), ROW_H);
-            }
-        }
-    }
-    if !model.other.is_empty() {
-        push(ListRow::OtherHead, REPO_H);
-        for j in 0..model.other.len() {
-            push(ListRow::Other(j), ROW_H);
-        }
-    }
-    push(ListRow::AddRepo, ADD_H);
-    out
+    model::list_layout(top, model)
+        .into_iter()
+        .map(|(row, (min, max))| (row, Rangef::new(min, max)))
+        .collect()
 }
 
 /// A worktree row's rounded fill (selected or hovered).
 fn row_fill(row: Rect) -> Rect {
-    row.shrink2(vec2(ROW_INSET_X, ROW_INSET_Y))
+    model::row_fill(row.to_core()).to_egui()
 }
 
 /// A worktree row's Δ cell and status-mark cell, right to left.
 pub fn worktree_cells(row: Rect) -> (Rect, Rect) {
-    let fill = row_fill(row);
-    let mark_right = fill.max.x - ROW_PAD_R;
-    let mark = Rect::from_x_y_ranges(Rangef::new(mark_right - MARK_W, mark_right), row.y_range());
-    let delta_right = mark.min.x - GAP;
-    let delta = Rect::from_x_y_ranges(
-        Rangef::new(delta_right - DELTA_W, delta_right),
-        row.y_range(),
-    );
-    (delta, mark)
+    let (delta, mark) = model::worktree_cells(row.to_core());
+    (delta.to_egui(), mark.to_egui())
 }
 
 /// Right edge of a worktree row's branch text (the Δ and mark cells come after it).
 pub fn branch_max_x(row: Rect) -> f32 {
-    worktree_cells(row).0.min.x - NAME_GAP
+    model::branch_max_x(row.to_core())
 }
 
 /// The footer's ⚙ and ? buttons.
 pub fn footer_buttons(foot: Rect) -> (Rect, Rect) {
-    let y = foot.center().y - FOOT_BTN.y / 2.0;
-    let gear = Rect::from_min_size(pos2(foot.min.x + FOOT_PAD, y), FOOT_BTN);
-    let help = Rect::from_min_size(pos2(gear.max.x + 2.0, y), FOOT_BTN);
-    (gear, help)
-}
-
-/// Widths for entries of `natural` widths sharing `room`: all of them when they fit,
-/// otherwise the narrow ones keep theirs and the rest split what is left evenly.
-pub fn fit_widths(natural: &[f32], room: f32) -> Vec<f32> {
-    if natural.iter().sum::<f32>() <= room {
-        return natural.to_vec();
-    }
-    let mut order: Vec<usize> = (0..natural.len()).collect();
-    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
-    let mut out = vec![0.0; natural.len()];
-    let mut left = room.max(0.0);
-    for (k, &i) in order.iter().enumerate() {
-        let share = left / (natural.len() - k) as f32;
-        out[i] = natural[i].min(share);
-        left -= out[i];
-    }
-    out
+    let (gear, help) = model::footer_buttons(foot.to_core());
+    (gear.to_egui(), help.to_egui())
 }
 
 /// Caption text in `font` with the caption tracking.
@@ -776,7 +477,7 @@ fn repo_row(
         pos2(row.min.x + PAD, row.center().y - SQUARE / 2.0),
         vec2(SQUARE, SQUARE),
     );
-    painter.rect_filled(square, radius(), repo_hue(&repo.root));
+    painter.rect_filled(square, radius(), c32(repo_hue(&repo.root)));
     let icon = if repo.collapsed {
         Icon::ChevronRight
     } else {
@@ -908,7 +609,7 @@ fn worktree_row(
         Align2::RIGHT_CENTER,
         delta_text,
         fonts::cap(),
-        delta_color(wt.dirty, t()),
+        c32(delta_color(wt.dirty, twenty2nd_design::theme::t())),
     );
     if wt.dirty.is_some_and(|d| d > 0) {
         let r = ui.interact(
@@ -1201,43 +902,7 @@ pub(crate) fn assert_shapes_with_sidebar_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twenty2nd_ui::theme::{contrast, dark, light};
-    use twenty2nd_ui::tokens::FONT_CAP_SIZE;
-
-    #[test]
-    fn totals_count_rows() {
-        let row = |dirty| WorktreeRow {
-            path: "/x".into(),
-            label: "x".into(),
-            dirty,
-            mark: None,
-            selected: false,
-            unread: false,
-            deletable: true,
-        };
-        let model = SidebarModel {
-            repos: vec![RepoRow {
-                name: "r".into(),
-                root: "/r".into(),
-                collapsed: false,
-                can_branch: true,
-                error: None,
-                worktrees: vec![row(Some(3)), row(Some(1)), row(None)],
-                lang: None,
-            }],
-            other: vec![row(Some(0))],
-            ..SidebarModel::default()
-        };
-        assert_eq!(
-            model.totals(),
-            Totals {
-                repos: 1,
-                trees: 4,
-                dirty: 4
-            }
-        );
-        assert_eq!(two_digits(3), "03");
-    }
+    use model::{MIN_W, ROW_H};
 
     fn wt_row(
         label: &str,
@@ -1304,111 +969,6 @@ mod tests {
 
     fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
         Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
-    }
-
-    #[test]
-    fn regions_have_no_accounts_block() {
-        let g = side_regions(r(0.0, 36.0, 300.0, 876.0));
-        assert_eq!(g.head, r(0.0, 36.0, 300.0, 36.0 + HEAD_H));
-        assert_eq!(g.cols.min.y, g.head.max.y);
-        assert_eq!(g.list.min.y, g.cols.max.y);
-        // The list runs straight down to the counts: nothing is reserved between them.
-        assert_eq!(g.list.max.y, g.counts.min.y);
-        assert_eq!(g.counts.height(), COUNTS_H);
-        assert_eq!(g.counts.max.y, g.foot.min.y);
-        assert_eq!(g.foot, r(0.0, 876.0 - FOOT_H, 300.0, 876.0));
-        // Too short: the list gets no room, the footer stays at the bottom, nothing negative.
-        let g = side_regions(r(0.0, 36.0, 300.0, 200.0));
-        assert_eq!(g.list.height(), 0.0);
-        assert_eq!(g.foot.max.y, 200.0);
-        for rect in [g.head, g.cols, g.list, g.counts, g.foot] {
-            assert!(rect.height() >= 0.0, "{rect:?}");
-        }
-    }
-
-    #[test]
-    fn list_rows_fit_13_px_text() {
-        let rows = list_layout(0.0, &demo_model(&[3, 2]));
-        assert_eq!(rows[0], (ListRow::Repo(0), Rangef::new(0.0, REPO_H)));
-        assert_eq!(
-            rows[1],
-            (ListRow::Worktree(0, 0), Rangef::new(REPO_H, REPO_H + ROW_H))
-        );
-        assert_eq!(rows.last().unwrap().0, ListRow::AddRepo);
-        // A worktree row holds a 13 px line with room to spare.
-    }
-
-    #[test]
-    fn repo_hue_is_stable_and_in_palette() {
-        // FNV-1a 64 of "a".
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
-        let a = repo_hue(Path::new("/Users/me/code/22nd"));
-        assert_eq!(a, repo_hue(Path::new("/Users/me/code/22nd")));
-        assert!(t().repo_hues.contains(&a));
-        let all: std::collections::HashSet<_> = (0..64)
-            .map(|i| repo_hue(Path::new(&format!("/r/repo-{i}"))))
-            .collect();
-        assert!(all.len() > 4, "hues spread over the palette: {}", all.len());
-        assert!(all.iter().all(|c| t().repo_hues.contains(c)));
-    }
-
-    #[test]
-    fn fit_widths_shares_the_room() {
-        assert_eq!(fit_widths(&[40.0, 50.0], 100.0), vec![40.0, 50.0]);
-        // The short entry keeps its width, the long one gets what is left.
-        assert_eq!(fit_widths(&[20.0, 200.0], 100.0), vec![20.0, 80.0]);
-        assert_eq!(fit_widths(&[200.0, 200.0], 100.0), vec![50.0, 50.0]);
-        assert_eq!(fit_widths(&[200.0], -5.0), vec![0.0]);
-    }
-
-    #[test]
-    fn delta_text_reads_on_selected_and_hovered_rows() {
-        for theme in [dark(), light()] {
-            for fill in [theme.selection, theme.surface, theme.bg] {
-                for dirty in [None, Some(0), Some(7)] {
-                    let c = delta_color(dirty, theme);
-                    let ratio = contrast(c, fill);
-                    assert!(
-                        ratio >= 4.5,
-                        "{} Δ {dirty:?} on {fill:?}: {ratio:.2}",
-                        theme.name
-                    );
-                }
-            }
-        }
-        assert_eq!(delta_color(Some(0), dark()), dark().faint);
-        assert_eq!(delta_color(Some(3), dark()), dark().waiting);
-    }
-
-    #[test]
-    fn counts_line_mockup() {
-        assert_eq!(counts_line(5, 12), "05 REPOS · 12 TREES");
-    }
-
-    #[test]
-    fn repo_language_markers() {
-        let cases: [(&str, Option<&str>); 9] = [
-            ("Cargo.toml", Some("rust")),
-            ("package.json", Some("ts")),
-            ("tsconfig.json", Some("ts")),
-            ("Package.swift", Some("swift")),
-            ("main.tf", Some("hcl")),
-            ("go.mod", Some("go")),
-            ("pyproject.toml", Some("py")),
-            ("pubspec.yaml", Some("dart")),
-            ("README.md", None),
-        ];
-        for (marker, lang) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(marker), "").unwrap();
-            assert_eq!(repo_language(dir.path()), lang, "{marker}");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("App.xcodeproj")).unwrap();
-        assert_eq!(repo_language(dir.path()), Some("swift"));
-        // First match wins.
-        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
-        assert_eq!(repo_language(dir.path()), Some("rust"));
     }
 
     const SIDE: f32 = 300.0;
@@ -1715,7 +1275,7 @@ mod tests {
     fn repo_square_takes_the_repo_hue() {
         let model = demo_model(&[1]);
         let out = render(&model, 1.0, None);
-        let hue = repo_hue(&model.repos[0].root);
+        let hue = c32(repo_hue(&model.repos[0].root));
         assert!(flat(&out.shapes).iter().any(|s| matches!(s,
             egui::Shape::Rect(rs) if rs.fill == hue
                 && rs.rect.width() == SQUARE

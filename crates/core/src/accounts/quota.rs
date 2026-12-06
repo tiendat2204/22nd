@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use twenty2nd_accounts::{AccountsHome, Tool};
 use twenty2nd_design::theme::t;
@@ -236,6 +236,49 @@ pub enum QuotaCell {
     Dash { reason: String },
 }
 
+/// `hh:mm` in local time.
+pub fn clock_of(t: SystemTime) -> String {
+    let unix = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    crate::models::clock::clock_of(unix)
+}
+
+/// The cell for `entry` (`None`: the service does not know the account).
+pub fn cell(entry: Option<&UsageEntry>) -> QuotaCell {
+    let Some(entry) = entry else {
+        return QuotaCell::Dash {
+            reason: "not tracked".to_owned(),
+        };
+    };
+    match &entry.latest {
+        None => QuotaCell::Dash {
+            reason: "not fetched yet".to_owned(),
+        },
+        Some(r) => match &r.status {
+            UsageStatus::Ok => QuotaCell::Bars {
+                windows: r.windows.clone(),
+                updated: r.fetched_at,
+            },
+            UsageStatus::Disabled => QuotaCell::Dash {
+                reason: "usage quota is off in the settings below".to_owned(),
+            },
+            UsageStatus::Unknown(why) => {
+                let mut reason = reason_text(why);
+                if let Some(ok) = &entry.last_ok {
+                    if let Some(w) = tightest(ok) {
+                        reason.push_str(&format!(
+                            " (last known {} {}% at {})",
+                            w.label,
+                            w.used_pct,
+                            clock_of(ok.fetched_at)
+                        ));
+                    }
+                }
+                QuotaCell::Dash { reason }
+            }
+        },
+    }
+}
+
 /// When the last successful report arrived (any entry): the popover's "refreshed …". A
 /// later failure does not move it.
 pub fn last_success(entries: &[UsageEntry]) -> Option<SystemTime> {
@@ -416,6 +459,74 @@ mod tests {
         assert_eq!(
             reset_text(Some(now - Duration::from_secs(5)), now),
             "resetting"
+        );
+    }
+
+    #[test]
+    fn unknown_after_success_is_dash() {
+        let unknown = UsageReport::unknown(&target(), "network error");
+        let ok = UsageReport::ok(&target(), vec![w(LABEL_5H, 42), w(LABEL_WEEK, 9)]);
+        let u = provider_usage(&entry(Some(unknown), Some(ok))).unwrap();
+        assert_eq!(u.five_h.as_ref().unwrap().pct, None);
+        assert_eq!(u.week.as_ref().unwrap().pct, None);
+        assert!(u.all.iter().all(|b| b.pct.is_none()));
+        // The status line then has no bar for that provider.
+        assert!(!crate::models::status::usage_items(
+            &u,
+            crate::models::status::Detail::Full,
+            UNIX_EPOCH
+        )
+        .iter()
+        .any(|i| matches!(i, crate::models::status::UItem::Bar(_))));
+    }
+
+    #[test]
+    fn cells_for_every_state() {
+        assert!(matches!(cell(None), QuotaCell::Dash { .. }));
+        assert_eq!(
+            cell(Some(&entry(None, None))),
+            QuotaCell::Dash {
+                reason: "not fetched yet".into()
+            }
+        );
+        let off = UsageReport::disabled(&target());
+        assert!(matches!(
+            cell(Some(&entry(Some(off), None))),
+            QuotaCell::Dash { reason } if reason.contains("off")
+        ));
+        let unknown = UsageReport::unknown(&target(), "keychain timeout");
+        assert!(matches!(
+            cell(Some(&entry(Some(unknown), None))),
+            QuotaCell::Dash { reason } if reason.contains("approval needed or denied")
+        ));
+        let ok = UsageReport::ok(&target(), vec![w("5h", 10)]);
+        assert!(matches!(
+            cell(Some(&entry(Some(ok), None))),
+            QuotaCell::Bars { windows, .. } if windows.len() == 1
+        ));
+    }
+
+    #[test]
+    fn quota_cell_shows_dash_for_unavailable() {
+        let pending = UsageReport::unknown(&target(), twenty2nd_usage::WINDOWS_PENDING);
+        assert_eq!(
+            cell(Some(&entry(Some(pending), None))),
+            QuotaCell::Dash {
+                reason: "not on Windows yet".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_keeps_the_last_good_value_in_the_reason() {
+        let ok = UsageReport::ok(&target(), vec![w("5h", 42)]);
+        let unknown = UsageReport::unknown(&target(), "network error");
+        let QuotaCell::Dash { reason } = cell(Some(&entry(Some(unknown), Some(ok)))) else {
+            panic!("an unknown report is a dash");
+        };
+        assert!(
+            reason.starts_with("network error (last known 5h 42% at "),
+            "{reason}"
         );
     }
 }
