@@ -46,8 +46,8 @@ fn spawns(h: &Harness) -> usize {
 
 /// The focused group's `+` plate as last drawn.
 fn plate(h: &Harness) -> Rect {
-    let sel = h.view.layout.selected.clone().unwrap();
-    let group = h.view.layout.worktrees[&sel].focused;
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    let group = h.view.core.layout.worktrees[&sel].focused;
     tabs::new_plate(
         &h.ctx,
         &tabs::TabBarOptions::new(("22nd-group-bar", group.0)),
@@ -65,7 +65,7 @@ fn set_agent(h: &mut Harness, id: SessionId, agent: AgentKind) {
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.status = status;
     }
-    if let Some(i) = h.view.infos.get_mut(&id) {
+    if let Some(i) = h.view.core.infos.get_mut(&id) {
         i.status = status;
     }
 }
@@ -75,7 +75,7 @@ fn set_title(h: &mut Harness, id: SessionId, title: &str) {
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.title = Some(title.into());
     }
-    if let Some(i) = h.view.infos.get_mut(&id) {
+    if let Some(i) = h.view.core.infos.get_mut(&id) {
         i.title = Some(title.into());
     }
 }
@@ -99,6 +99,7 @@ pub(super) fn cmd_alt_key(h: &mut Harness, key: egui::Key) {
 pub(super) fn line_for(h: &Harness, tool: Tool, id: &str) -> Vec<u8> {
     let shim = h
         .view
+        .core
         .accounts
         .source()
         .installed_home()
@@ -128,7 +129,7 @@ fn tools_harness() -> (tempfile::TempDir, Harness) {
     home.add(Tool::Claude, "Side", 0).unwrap();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
     h.until(|v| {
-        let s = v.accounts.states();
+        let s = v.core.accounts.states();
         s.len() == 2 && s.iter().all(|t| t.installed) && s[0].accounts.len() == 2
     });
     (dir, h)
@@ -172,8 +173,8 @@ fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
     h.click(p.center());
     assert!(!open(&h), "second click closes");
     // Nothing opened a tab meanwhile.
-    let sel = h.view.layout.selected.clone().unwrap();
-    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 1);
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    assert_eq!(h.view.core.layout.worktrees[&sel].tabs().count(), 1);
 }
 
 #[test]
@@ -248,8 +249,8 @@ fn typing_filters_tabs_worktrees_and_commands_across_worktrees() {
     h.press(egui::Key::Enter, modifiers_none());
     h.settle();
     assert!(!open(&h));
-    let sel = h.view.layout.selected.clone().unwrap();
-    assert_eq!(h.view.layout.worktrees[&sel].group_count(), 2);
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    assert_eq!(h.view.core.layout.worktrees[&sel].group_count(), 2);
 }
 
 #[test]
@@ -257,16 +258,16 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
     let mut h = Harness::new();
     h.cmd(egui::Key::Backslash, false);
     h.settle();
-    let sel = h.view.layout.selected.clone().unwrap();
-    let focused = h.view.layout.worktrees[&sel].focused;
-    let (before_spawns, before_tabs) = (spawns(&h), h.view.layout.worktrees[&sel].tabs().count());
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    let focused = h.view.core.layout.worktrees[&sel].focused;
+    let (before_spawns, before_tabs) = (spawns(&h), h.view.core.layout.worktrees[&sel].tabs().count());
     h.cmd(egui::Key::T, false);
     assert!(matches!(selected_target(&h), Target::Quick(launcher::Quick::Terminal)));
     h.press(egui::Key::Enter, modifiers_none());
     h.settle();
     assert!(!open(&h));
     assert_eq!(spawns(&h), before_spawns + 1, "exactly one shell");
-    let wt = &h.view.layout.worktrees[&sel];
+    let wt = &h.view.core.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), before_tabs + 1);
     assert_eq!(wt.focused, focused);
     let g = wt.group(focused).unwrap();
@@ -278,8 +279,8 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
 #[test]
 fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     let (_dir, mut h) = tools_harness();
-    let sel = h.view.layout.selected.clone().unwrap();
-    let before = h.view.layout.worktrees[&sel].tabs().count();
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    let before = h.view.core.layout.worktrees[&sel].tabs().count();
     h.cmd(egui::Key::T, false);
     let r = rows(&h);
     let labels: Vec<&str> = r.iter().map(|r| r.entry.label.as_str()).collect();
@@ -300,18 +301,18 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
     h.settle();
     assert_eq!(w.last().unwrap().1, line_for(&h, Tool::Claude, "work"));
     let id = w.last().unwrap().0;
-    let wt = &h.view.layout.worktrees[&sel];
+    let wt = &h.view.core.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), before + 1);
     assert_eq!(wt.active_tab().unwrap().focused_session(), Some(id));
     // The picker still says `side`, yet the agent is attributed to `work`.
     assert_eq!(
-        h.view.accounts.selection_of(Tool::Claude),
+        h.view.core.accounts.selection_of(Tool::Claude),
         Some(Selection::Account(account("side")))
     );
     set_agent(&mut h, id, AgentKind::Claude);
-    h.until(|v| v.agent_accounts.get(id).is_some());
+    h.until(|v| v.core.agent_accounts.get(id).is_some());
     assert_eq!(
-        h.view.agent_accounts.get(id),
+        h.view.core.agent_accounts.get(id),
         Some(&Launched::Account(account("work")))
     );
 }
@@ -331,9 +332,9 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     );
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
-    h.until(|v| v.agent_accounts.get(id).is_some());
+    h.until(|v| v.core.agent_accounts.get(id).is_some());
     assert_eq!(
-        h.view.agent_accounts.get(id),
+        h.view.core.agent_accounts.get(id),
         Some(&Launched::Account(account("side")))
     );
     // ⌘⌥T and ⌘⌥C run the same without opening the launcher.
@@ -361,8 +362,8 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     assert_eq!(w.last().unwrap().1, line_for(&h, Tool::Claude, "system"));
     let id = w.last().unwrap().0;
     set_agent(&mut h, id, AgentKind::Claude);
-    h.until(|v| v.agent_accounts.get(id).is_some());
-    assert_eq!(h.view.agent_accounts.get(id), Some(&Launched::System));
+    h.until(|v| v.core.agent_accounts.get(id).is_some());
+    assert_eq!(h.view.core.agent_accounts.get(id), Some(&Launched::System));
     // ← closes the submenu, Esc the launcher.
     h.cmd(egui::Key::T, false);
     h.press(egui::Key::ArrowDown, modifiers_none());
@@ -386,7 +387,7 @@ fn only_installed_tools_are_offered() {
     cmd_alt_key(&mut h, egui::Key::T);
     h.settle();
     assert_eq!(spawns(&h), before);
-    assert_eq!(h.view.message.as_deref(), Some("claude is not installed"));
+    assert_eq!(h.view.core.message.as_deref(), Some("claude is not installed"));
 }
 
 #[test]
@@ -397,23 +398,23 @@ fn picking_a_tab_or_worktree_focuses_it() {
     h.settle();
     h.cmd(egui::Key::Backslash, false);
     h.settle();
-    let sel = h.view.layout.selected.clone().unwrap();
-    let right = h.view.layout.worktrees[&sel].focused;
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    let right = h.view.core.layout.worktrees[&sel].focused;
     let zeta = h.tab().leaves()[0].1;
     set_title(&mut h, zeta, "zeta");
     // Back to the left group, then to the other worktree.
     cmd_alt_key(&mut h, egui::Key::ArrowLeft);
-    assert_ne!(h.view.layout.worktrees[&sel].focused, right);
+    assert_ne!(h.view.core.layout.worktrees[&sel].focused, right);
     h.view.select(Path::new("/r/app"));
     h.settle();
-    assert_eq!(h.view.layout.selected.as_deref(), Some(Path::new("/r/app")));
+    assert_eq!(h.view.core.layout.selected.as_deref(), Some(Path::new("/r/app")));
     h.cmd(egui::Key::T, false);
     type_text(&mut h, "zeta");
     assert!(matches!(selected_target(&h), Target::Tab { .. }));
     h.press(egui::Key::Enter, modifiers_none());
     assert!(!open(&h));
-    assert_eq!(h.view.layout.selected.as_deref(), Some(Path::new("/r/app-x")));
-    let wt = &h.view.layout.worktrees[&sel];
+    assert_eq!(h.view.core.layout.selected.as_deref(), Some(Path::new("/r/app-x")));
+    let wt = &h.view.core.layout.worktrees[&sel];
     assert_eq!(wt.focused, right, "the group switched");
     assert_eq!(wt.active_tab().unwrap().focused_session(), Some(zeta));
     // A worktree row selects the worktree (typed query: its branch).
@@ -421,7 +422,7 @@ fn picking_a_tab_or_worktree_focuses_it() {
     type_text(&mut h, "main");
     assert!(matches!(selected_target(&h), Target::Worktree(_)));
     h.press(egui::Key::Enter, modifiers_none());
-    assert_eq!(h.view.layout.selected.as_deref(), Some(Path::new("/r/app")));
+    assert_eq!(h.view.core.layout.selected.as_deref(), Some(Path::new("/r/app")));
 }
 
 #[test]
@@ -449,8 +450,8 @@ fn typing_never_reaches_the_pty_and_ime_works() {
         &h.backend.calls()[mark..]
     );
     // Other app shortcuts do nothing while it is open.
-    let sel = h.view.layout.selected.clone().unwrap();
-    assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 1);
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    assert_eq!(h.view.core.layout.worktrees[&sel].tabs().count(), 1);
     h.press(egui::Key::Escape, modifiers_none());
     // Closed: the terminal has the keyboard again.
     h.frame(vec![Event::Text("x".into())]);

@@ -7,8 +7,8 @@ use super::*;
 use crate::groups::WorktreeTabs;
 
 fn wt_of(h: &Harness) -> &WorktreeTabs {
-    let sel = h.view.layout.selected.as_ref().unwrap();
-    &h.view.layout.worktrees[sel]
+    let sel = h.view.core.layout.selected.as_ref().unwrap();
+    &h.view.core.layout.worktrees[sel]
 }
 
 fn group_sessions(h: &Harness) -> Vec<Vec<SessionId>> {
@@ -69,7 +69,7 @@ fn two_groups() -> Harness {
     assert_eq!(wt_of(&h).focused, wt_of(&h).groups()[1].id);
     // Every shell's info has arrived (tests change their agent status).
     let ids: Vec<SessionId> = group_sessions(&h).concat();
-    h.until(|v| ids.iter().all(|id| v.infos.contains_key(id)));
+    h.until(|v| ids.iter().all(|id| v.core.infos.contains_key(id)));
     h
 }
 
@@ -134,7 +134,7 @@ fn focus_moves_between_groups_and_the_status_line_follows() {
     assert_eq!(wt_of(&h).focused_group().active, 0);
     // The status line's pane is the focused group's focused pane.
     let left_first = group_sessions(&h)[0][0];
-    let info = h.view.infos.get_mut(&left_first).unwrap();
+    let info = h.view.core.infos.get_mut(&left_first).unwrap();
     info.status.agent = Some(AgentKind::Claude);
     assert_eq!(h.view.focus_facts(0).agent, Some("claude"));
     cmd_alt(&mut h, egui::Key::ArrowRight);
@@ -160,7 +160,7 @@ fn dragging_a_tab_onto_another_bar_moves_it_there() {
     assert_eq!(after, vec![vec![before[0][1]], vec![before[0][0], before[1][0]]]);
     assert_eq!(wt_of(&h).focused, ids[1]);
     assert_eq!(wt_of(&h).focused_group().active, 0);
-    assert!(h.view.changed_at.is_some(), "the move is saved");
+    assert!(h.view.core.changed_at.is_some(), "the move is saved");
     // Back again, after the last tab: the right group keeps one.
     let right = tabs::visible_tabs(&h.ctx, &bar_opts(ids[1]));
     let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
@@ -294,10 +294,10 @@ fn closing_the_last_tab_of_a_group_collapses_it() {
     // The right group is focused; ⌘⇧W closes its only tab (a shell: no question).
     h.cmd(egui::Key::W, true);
     h.until(|v| {
-        v.layout
+        v.core.layout
             .selected
             .as_ref()
-            .and_then(|s| v.layout.worktrees.get(s))
+            .and_then(|s| v.core.layout.worktrees.get(s))
             .is_some_and(|w| w.group_count() == 1)
     });
     assert_eq!(group_sessions(&h)[0].len(), 2);
@@ -312,7 +312,7 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
         state: AgentState::Running,
         attention: false,
     };
-    h.view.infos.get_mut(&right).unwrap().status = running;
+    h.view.core.infos.get_mut(&right).unwrap().status = running;
     if let Some(i) = lock(&h.backend.infos).get_mut(&right) {
         i.status = running;
     }
@@ -439,7 +439,7 @@ fn group_screens() {
     if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
         i.status = running;
     }
-    h.view.infos.get_mut(&first).unwrap().status = running;
+    h.view.core.infos.get_mut(&first).unwrap().status = running;
     cmd_alt(&mut h, egui::Key::ArrowRight);
     // From here on every frame is tracked at 2x, so the atlas is complete.
     crate::theme::install_fonts(&h.ctx);
@@ -479,7 +479,7 @@ fn dropping_a_tab_on_its_own_body_does_nothing() {
     let mut h = two_groups();
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     cmd_alt(&mut h, egui::Key::ArrowLeft);
-    let before = h.view.layout.clone();
+    let before = h.view.core.layout.clone();
     let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
     let to = body_of(&h, ids[0]).center();
     // No drop zone over its own group's middle either.
@@ -504,7 +504,7 @@ fn dropping_a_tab_on_its_own_body_does_nothing() {
         modifiers: egui::Modifiers::NONE,
     }]);
     h.frame(vec![]);
-    assert_eq!(h.view.layout.worktrees, before.worktrees);
+    assert_eq!(h.view.core.layout.worktrees, before.worktrees);
 }
 
 #[test]
@@ -513,13 +513,13 @@ fn dropping_a_tab_on_its_own_slot_writes_nothing() {
     let ids: Vec<GroupId> = wt_of(&h).groups().iter().map(|g| g.id).collect();
     cmd_alt(&mut h, egui::Key::ArrowLeft);
     h.view.save_now();
-    let before = h.view.layout.clone();
+    let before = h.view.core.layout.clone();
     let left = tabs::visible_tabs(&h.ctx, &bar_opts(ids[0]));
     // Tab 0 a little right of its centre: slot 1, right after itself.
     let from = left[0].1.center();
     drag(&mut h, from, left[1].1.min + egui::vec2(10.0, 10.0));
-    assert_eq!(h.view.layout.worktrees, before.worktrees);
-    assert!(h.view.changed_at.is_none(), "no layout write for a no-op drop");
+    assert_eq!(h.view.core.layout.worktrees, before.worktrees);
+    assert!(h.view.core.changed_at.is_none(), "no layout write for a no-op drop");
 }
 
 #[test]
@@ -527,16 +527,16 @@ fn split_group_on_a_worktree_without_tabs_opens_one_group() {
     let mut h = Harness::with_shared(memory_ws());
     h.view.select(Path::new("/r/app-x"));
     h.settle();
-    let sel = h.view.layout.selected.clone().unwrap();
+    let sel = h.view.core.layout.selected.clone().unwrap();
     // Its shell is gone too, so no poll adopts it back before the split.
     for id in group_sessions(&h).concat() {
         lock(&h.backend.infos).remove(&id);
-        h.view.infos.remove(&id);
+        h.view.core.infos.remove(&id);
     }
-    h.view.layout.worktrees.remove(&sel);
+    h.view.core.layout.worktrees.remove(&sel);
     h.cmd(egui::Key::Backslash, false);
     h.settle();
-    let wt = &h.view.layout.worktrees[&sel];
+    let wt = &h.view.core.layout.worktrees[&sel];
     assert_eq!(wt.group_count(), 1);
     assert_eq!(wt.tabs().count(), 1);
 }
@@ -567,7 +567,7 @@ fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
         if let Some(i) = lock(&h.backend.infos).get_mut(&unfocused) {
             i.status = status;
         }
-        h.view.infos.get_mut(&unfocused).unwrap().status = status;
+        h.view.core.infos.get_mut(&unfocused).unwrap().status = status;
         h.frame(vec![]);
     };
     let mark = |h: &Harness| {
@@ -629,7 +629,7 @@ fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.status = status;
     }
-    h.view.infos.get_mut(&id).unwrap().status = status;
+    h.view.core.infos.get_mut(&id).unwrap().status = status;
 }
 
 fn selected_mark(h: &Harness) -> Option<twenty2nd_ui::status_mark::MarkKind> {
@@ -714,7 +714,7 @@ fn set_agent_attention(h: &mut Harness, id: SessionId, state: AgentState, attent
     if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
         i.status.attention = attention;
     }
-    h.view.infos.get_mut(&id).unwrap().status.attention = attention;
+    h.view.core.infos.get_mut(&id).unwrap().status.attention = attention;
 }
 
 #[test]
@@ -773,7 +773,7 @@ fn an_attention_agent_is_wait_everywhere() {
 fn gear_badge_lights_when_an_account_needs_attention() {
     let mut h = two_groups();
     assert!(!h.view.sidebar_model().gear_badge);
-    h.view.accounts.login_failed("no terminal".into());
+    h.view.core.accounts.login_failed("no terminal".into());
     assert!(h.view.sidebar_model().gear_badge);
 }
 
@@ -810,8 +810,8 @@ fn exited_zoomed_session_clears_zoom() {
         i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
     }
     h.until(|v| {
-        let sel = v.layout.selected.as_ref().unwrap();
-        v.layout.worktrees[sel].active_tab().unwrap().zoomed.is_none()
+        let sel = v.core.layout.selected.as_ref().unwrap();
+        v.core.layout.worktrees[sel].active_tab().unwrap().zoomed.is_none()
     });
     // A zoomed session that disappears (its pane goes) clears it too.
     h.command(Command::FocusPrevPane);
@@ -820,8 +820,8 @@ fn exited_zoomed_session_clears_zoom() {
     assert!(h.tab().zoomed.is_some());
     lock(&h.backend.infos).remove(&other);
     h.until(|v| {
-        let sel = v.layout.selected.as_ref().unwrap();
-        v.layout.worktrees[sel]
+        let sel = v.core.layout.selected.as_ref().unwrap();
+        v.core.layout.worktrees[sel]
             .active_tab()
             .is_some_and(|t| t.leaves().len() == 1)
     });
@@ -981,7 +981,7 @@ fn set_program(
         i.status = status;
         i.title = Some(title.to_owned());
     }
-    let i = h.view.infos.get_mut(&id).unwrap();
+    let i = h.view.core.infos.get_mut(&id).unwrap();
     i.status = status;
     i.title = Some(title.to_owned());
 }
@@ -995,7 +995,7 @@ fn split_pair() -> (Harness, [(PaneId, SessionId); 2]) {
     let leaves = h.tab().leaves();
     assert_eq!(leaves.len(), 2);
     let ids: Vec<SessionId> = leaves.iter().map(|(_, s)| *s).collect();
-    h.until(|v| ids.iter().all(|id| v.infos.contains_key(id)));
+    h.until(|v| ids.iter().all(|id| v.core.infos.contains_key(id)));
     h.frame(vec![]);
     assert_eq!(h.tab().focused, leaves[1].0);
     (h, [leaves[0], leaves[1]])
@@ -1071,7 +1071,7 @@ fn header_shows_icon_title_status_and_buttons() {
     );
     h.frame(vec![]);
     // The run started four minutes ago.
-    h.view.run_since.insert(right, h.time - 240.0);
+    h.view.core.run_since.insert(right, h.time - 240.0);
     let out = h.frame(vec![]);
     let rects = pane_rects(&h);
     let (l_rect, r_rect) = (rects[0].1, rects[1].1);
@@ -1394,8 +1394,8 @@ fn close_button_confirms_running_agent() {
     h.click(button_in(&out, r_rect, Icon::X).unwrap());
     assert!(h.view.dialog.is_none());
     h.until(|v| {
-        let sel = v.layout.selected.as_ref().unwrap();
-        v.layout.worktrees[sel].active_tab().unwrap().leaves().len() == 1
+        let sel = v.core.layout.selected.as_ref().unwrap();
+        v.core.layout.worktrees[sel].active_tab().unwrap().leaves().len() == 1
     });
     assert_eq!(h.tab().leaves()[0].0, left);
 }
@@ -1420,17 +1420,17 @@ fn run_age_comes_from_the_process_start() {
         fg_started_unix: crate::status_line::now_unix() - 2 * 3600 - 5,
     };
     lock(&h.backend.details).insert(right, detail.clone());
-    h.view.details.insert(right, detail);
+    h.view.core.details.insert(right, detail);
     let out = h.frame(vec![]);
     let status = texts(&out, "running · 2h 0m");
     assert_eq!(status.len(), 1, "{:?}", texts_in(&out, header_of(pane_rects(&h)[1].1)));
     // Without a detail: the first-seen time, else plain `running`.
-    h.view.details.clear();
+    h.view.core.details.clear();
     lock(&h.backend.details).clear();
-    h.view.run_since.insert(right, h.time - 240.0);
+    h.view.core.run_since.insert(right, h.time - 240.0);
     let out = h.frame(vec![]);
     assert_eq!(texts(&out, "running · 4m").len(), 1);
-    h.view.run_since.clear();
+    h.view.core.run_since.clear();
     assert_eq!(h.view.run_age(right, h.time, 0), None);
 }
 
@@ -1456,7 +1456,7 @@ fn an_exited_pane_can_be_zoomed_to_read_it() {
     if let Some(i) = lock(&h.backend.infos).get_mut(&right_s) {
         i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
     }
-    h.until(|v| v.infos.get(&right_s).is_some_and(|i| i.exit.is_some()));
+    h.until(|v| v.core.infos.get(&right_s).is_some_and(|i| i.exit.is_some()));
     assert_eq!(h.tab().focused, right);
     h.command(Command::ZoomPane);
     for _ in 0..5 {
@@ -1549,7 +1549,7 @@ fn idle_pane_header_shows_no_mark() {
     let head = header_of(pane_rects(&h)[1].1);
     // The right pane is focused, so its run ending is Idle, not Done.
     assert_eq!(
-        h.view.pane_statuses.get(&right),
+        h.view.core.pane_statuses.get(&right),
         Some(&crate::pane_status::PaneStatus::Idle)
     );
     let marks = out.shapes.iter().any(|c| {
@@ -1704,7 +1704,7 @@ fn set_prefs(h: &mut Harness, f: impl FnOnce(&mut Settings)) {
 }
 
 fn grid_of(h: &Harness, s: SessionId) -> twenty2nd_term::Size {
-    h.view.views[&s].last_size().expect("sized")
+    h.view.core.terminals[&s].last_size().expect("sized")
 }
 
 /// Stroke colours of the 1.5 pt pane outlines painted.
@@ -1784,9 +1784,9 @@ fn outline_follows_setting() {
 fn dimming_setting_overrides_theme_default() {
     let (mut h, [(_, left_s), _]) = split_pair();
     h.frame(vec![]);
-    assert_eq!(h.view.views[&left_s].text_level(), 0.55);
+    assert_eq!(h.view.core.terminals[&left_s].text_level(), 0.55);
     set_prefs(&mut h, |s| s.inactive_dimming = Some(30));
-    assert_eq!(h.view.views[&left_s].text_level(), 0.30);
+    assert_eq!(h.view.core.terminals[&left_s].text_level(), 0.30);
 }
 
 #[test]

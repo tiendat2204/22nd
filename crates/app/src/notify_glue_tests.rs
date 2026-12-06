@@ -47,7 +47,7 @@ fn frame_focus(h: &mut Harness, focused: bool) {
 fn set_state(h: &mut Harness, state: St) {
     let i = info(7, state);
     h.backend.add_session(i.clone());
-    h.view.infos.insert(7, i);
+    h.view.core.infos.insert(7, i);
 }
 
 fn unread_rows(h: &Harness) -> Vec<String> {
