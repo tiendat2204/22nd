@@ -14,6 +14,8 @@ test-util = []
 [dependencies]
 egui = "0.38"
 twenty2nd-design = { path = "../design" }
+# `blink_visible` (re-exported from core's terminal logic).
+twenty2nd-core = { path = "../core" }
 
 [lints]
 workspace = true

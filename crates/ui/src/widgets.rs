@@ -264,10 +264,8 @@ pub fn block_cursor_rect(origin: Pos2, cell: Vec2) -> Rect {
     Rect::from_min_size(origin, cell)
 }
 
-/// Cursor on during the first half of each `2 * period_ms` (on, off, on, …).
-pub fn blink_visible(focused_for: Duration, period_ms: u64) -> bool {
-    period_ms == 0 || (focused_for.as_millis() / u128::from(period_ms)).is_multiple_of(2)
-}
+/// Cursor on during the first half of each `2 * period_ms` (on, off, on, …); moved to core.
+pub use twenty2nd_core::terminal::blink_visible;
 
 /// `+` marks in `FG` on the corners of a focused widget; nothing otherwise.
 pub fn focus_marks(ui: &Ui, response: &Response) {

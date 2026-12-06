@@ -425,6 +425,35 @@ impl Harness {
         self.cx.read(|cx| f(e.read(cx)))
     }
 
+    /// Change a mounted view, then run what became ready (and draw).
+    /// Like [`Self::update_entity`] without the window: `f` gets the entity and its context.
+    pub fn update_in<V: 'static, R>(
+        &mut self,
+        e: &Entity<V>,
+        f: impl FnOnce(&mut V, &mut gpui::Context<V>) -> R,
+    ) -> R {
+        let r = self.cx.update(|cx| e.update(cx, f));
+        self.run_until_idle();
+        r
+    }
+
+    /// Resize the window's content to `w` x `h` and draw.
+    pub fn resize(&mut self, w: f32, h: f32) {
+        self.vcx().simulate_resize(gpui::size(px(w), px(h)));
+        self.run_until_idle();
+    }
+
+    /// Make the window the key window, or not.
+    pub fn set_window_active(&mut self, active: bool) {
+        let vcx = self.vcx();
+        if active {
+            vcx.update(|window, _| window.activate_window());
+        } else {
+            vcx.deactivate_window();
+        }
+        self.run_until_idle();
+    }
+
     /// A session on the fake backend, as if spawned earlier; returns its id.
     pub fn add_session(&self) -> SessionId {
         let id = {

@@ -164,16 +164,6 @@ fn segs_truncate_with_ellipsis() {
 }
 
 #[test]
-fn blink_visible_steps() {
-    let at = |ms| blink_visible(Duration::from_millis(ms), 500);
-    assert!(at(0));
-    assert!(at(499));
-    assert!(!at(500));
-    assert!(!at(999));
-    assert!(at(1000));
-}
-
-#[test]
 fn idle_field_does_not_repaint() {
     let ctx = ctx();
     let mut text = String::from("main");

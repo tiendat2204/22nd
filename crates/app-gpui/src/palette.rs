@@ -65,6 +65,13 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("segment", theme.dim, theme.surface),
         ("tooltip", theme.fg, theme.card),
         ("popover text", theme.fg, theme.card),
+        // G2: the terminal pane (cell colours are the program's; these are the view's own).
+        ("terminal text", theme.term_fg, theme.term_bg),
+        ("terminal placeholder", theme.faint, theme.term_bg),
+        ("terminal exit line", theme.dim, theme.term_bg),
+        ("terminal preedit", theme.term_fg, theme.term_bg),
+        ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
+        ("terminal selected text", theme.term_fg, theme.selection),
     ]
 }
 
