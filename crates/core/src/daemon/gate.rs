@@ -16,7 +16,9 @@ use crate::waker::Waker;
 /// Label of the opt-in button; says what it costs.
 pub const RUN_WITHOUT_DAEMON: &str = "Run without daemon (terminals close when the app quits)";
 
-type ConnectFn =
+/// How a retry reaches the daemon ([`wiring::connect`] in production; frontends' tests pass
+/// their own through [`DaemonGate::with_connect`]).
+pub type ConnectFn =
     Arc<dyn Fn(&Paths, Arc<dyn Workspace>) -> Result<Wiring, DaemonFailure> + Send + Sync>;
 
 /// What the owner can do from the band.
@@ -39,7 +41,8 @@ impl DaemonGate {
         DaemonGate::with_connect(paths, ws, failure, Arc::new(wiring::connect))
     }
 
-    fn with_connect(
+    /// [`new`](Self::new) with the retry's connect function injected (frontend tests).
+    pub fn with_connect(
         paths: Paths,
         ws: Arc<dyn Workspace>,
         failure: DaemonFailure,

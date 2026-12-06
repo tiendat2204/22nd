@@ -1,0 +1,17 @@
+//! 22nd's gpui frontend (macOS): views over the framework-free `twenty2nd-core` and
+//! `twenty2nd-design` crates. A library so the Harness (`tests/support`) can drive the whole app;
+//! the binary is `src/main.rs`.
+
+pub mod app;
+pub mod color;
+pub mod fonts;
+pub mod gate_view;
+pub mod ime_probe;
+pub mod keymap;
+pub mod menu;
+pub mod palette;
+pub mod running;
+pub mod settings_store;
+pub mod stage;
+pub mod title_drag;
+pub mod waker;

@@ -40,6 +40,23 @@ const QUOTA_MAX: u8 = 90;
 
 pub type SharedSettings = Arc<Mutex<Settings>>;
 
+/// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
+/// anything else, or nothing, names none.
+pub fn scheme_override_from(value: Option<&str>) -> Option<Scheme> {
+    match value.map(str::to_ascii_lowercase).as_deref() {
+        Some("light") => Some(Scheme::Light),
+        Some("dark") => Some(Scheme::Dark),
+        Some("auto") => Some(Scheme::Auto),
+        _ => None,
+    }
+}
+
+/// `Some` only when `TWENTY2ND_SCHEME` is set to `light`, `dark` or `auto`: it then beats the
+/// scheme saved in `settings.json` (tests and screenshots).
+pub fn scheme_override() -> Option<Scheme> {
+    scheme_override_from(std::env::var("TWENTY2ND_SCHEME").ok().as_deref())
+}
+
 /// Serde for [`Scheme`] (the ui crate has no serde): `auto`, `light`, `dark`.
 mod scheme_serde {
     use super::Scheme;
@@ -475,6 +492,17 @@ impl Default for Prefs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheme_override_value() {
+        assert_eq!(scheme_override_from(Some("light")), Some(Scheme::Light));
+        assert_eq!(scheme_override_from(Some("LIGHT")), Some(Scheme::Light));
+        assert_eq!(scheme_override_from(Some("Dark")), Some(Scheme::Dark));
+        assert_eq!(scheme_override_from(Some("auto")), Some(Scheme::Auto));
+        assert_eq!(scheme_override_from(Some("sepia")), None);
+        assert_eq!(scheme_override_from(Some("")), None);
+        assert_eq!(scheme_override_from(None), None);
+    }
+
     use super::*;
     use crate::test_env::tempdir;
     use twenty2nd_design::theme::{dark, light};

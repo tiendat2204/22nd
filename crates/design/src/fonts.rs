@@ -19,8 +19,8 @@
 //! - `IBMPlexMono-Regular.ttf` and `IBMPlexMono-Bold.ttf` from the same IBM Plex release
 //!   (licence as `OFL.txt`).
 //! - `lucide-22nd.ttf`: the Lucide subset (ISC); provenance in [`crate::icons`]. It holds only
-//!   private-use glyphs (no `m`), so a frontend that skips fonts without an `m` glyph must load
-//!   it explicitly.
+//!   private-use glyphs, plus U+006D mapped to its first glyph by `scripts/patch-lucide-m.py`,
+//!   because gpui skips fonts without an `m` glyph.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

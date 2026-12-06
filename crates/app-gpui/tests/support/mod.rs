@@ -1,0 +1,405 @@
+//! The Harness: the only way view tests drive app-gpui. It runs on gpui's `TestAppContext` /
+//! `VisualTestContext` (`test-support`, proven to build at the pin with Command Line Tools), over
+//! a temp data root and a fake backend. Tests assert core state and view state, never pixels.
+//!
+//! Harnesses run one at a time (a process-wide lock): `design::theme::t()` is a process global
+//! that every window's render sets.
+
+#![allow(dead_code, reason = "each test binary uses part of the Harness")]
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use gpui::{
+    point, px, AnyWindowHandle, App, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, TestAppContext, VisualTestContext, Window,
+    WindowHandle,
+};
+use twenty2nd_client::{Backend, MemoryWorkspace, Workspace};
+use twenty2nd_core::daemon::gate::{ConnectFn, DaemonGate};
+use twenty2nd_core::daemon::scope::identity_scope;
+use twenty2nd_core::daemon::wiring::{Args, DaemonFailure, FailureKind, Wiring};
+pub use twenty2nd_core::fake_backend::FakeBackend;
+use twenty2nd_gpui::app::{self, Boot, MainWindow, Quitting, Refused};
+use twenty2nd_gpui::ime_probe::{self, ImeStep};
+use twenty2nd_gpui::stage::{Begin, Root};
+use twenty2nd_proto::paths::Paths;
+use twenty2nd_proto::{SessionId, SessionInfo};
+use twenty2nd_term::Size;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One Harness at a time per test process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+pub struct Harness {
+    cx: TestAppContext,
+    window: Option<VisualTestContext>,
+    root: Option<WindowHandle<Root>>,
+    backend: Arc<FakeBackend>,
+    paths: Paths,
+    /// This user's process names the startup sees (`["22nd"]`: a pre-lock egui app runs).
+    pub processes: Vec<String>,
+    _dir: tempfile::TempDir,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Harness {
+    /// A temp data root and a fake backend; no window yet.
+    pub fn new() -> Harness {
+        let serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        twenty2nd_core::test_env::isolate_git();
+        let dir = twenty2nd_core::test_env::tempdir();
+        let paths = Paths {
+            root: dir.path().to_path_buf(),
+        };
+        let cx = TestAppContext::single();
+        Harness {
+            cx,
+            window: None,
+            root: None,
+            backend: Arc::new(FakeBackend::default()),
+            paths,
+            processes: Vec::new(),
+            _dir: dir,
+            _serial: serial,
+        }
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// A wiring on the fake backend: the daemon's (`in_process` false) or the app's.
+    pub fn wiring(&self, in_process: bool) -> Wiring {
+        let backend: Arc<dyn Backend> = self.backend.clone();
+        let ws: Arc<dyn Workspace> = Arc::new(MemoryWorkspace::new(Vec::new()));
+        Wiring {
+            scope: identity_scope(Arc::clone(&backend)),
+            backend,
+            ws,
+            epoch: Arc::new(|| Some(1)),
+            banner: in_process
+                .then(|| twenty2nd_core::daemon::wiring::IN_PROCESS_BANNER.to_owned()),
+            in_process,
+        }
+    }
+
+    /// The whole app (`Root`) on the fake backend through the daemon.
+    pub fn open(&mut self) {
+        let wiring = self.wiring(false);
+        self.open_with(Begin::Ready(wiring));
+    }
+
+    /// The whole app with terminals in the app process (`--in-process`).
+    pub fn open_in_process(&mut self) {
+        let wiring = self.wiring(true);
+        self.open_with(Begin::Ready(wiring));
+    }
+
+    /// The whole app behind the daemon gate; a retry calls `retry`.
+    pub fn open_gate(&mut self, kind: FailureKind, retry: ConnectFn) {
+        let ws: Arc<dyn Workspace> = Arc::new(MemoryWorkspace::new(Vec::new()));
+        let failure = DaemonFailure {
+            kind,
+            message: "daemon down (test)".into(),
+        };
+        let gate = DaemonGate::with_connect(self.paths.clone(), ws, failure, retry);
+        self.open_with(Begin::Gate(gate));
+    }
+
+    /// The whole app, through `app::start`, starting on `begin`.
+    pub fn open_with(&mut self, begin: Begin) {
+        let processes = self.processes.clone();
+        let boot = Boot {
+            paths: self.paths.clone(),
+            args: Args::default(),
+            processes: Box::new(move || processes.clone()),
+            begin: Box::new(move |_, _| begin),
+        };
+        self.cx.update(|cx| app::start(boot, cx));
+        self.cx.run_until_parked();
+        let main = self
+            .cx
+            .read(|cx| cx.try_global::<MainWindow>().map(|m| m.0));
+        if let Some(main) = main {
+            self.root = Some(main);
+            self.window = Some(VisualTestContext::from_window(main.into(), &self.cx));
+        } else if let Some(&any) = self.cx.read(|cx| cx.windows()).first() {
+            self.window = Some(VisualTestContext::from_window(any, &self.cx));
+        }
+        self.run_until_idle();
+    }
+
+    /// One view alone in a window (standalone view tests).
+    pub fn mount<V: Render + 'static>(
+        &mut self,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Entity<V> {
+        self.cx.update(twenty2nd_gpui::keymap::install);
+        let size = gpui::size(px(1280.), px(800.));
+        let window = self.cx.update(|cx| {
+            let options = gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size,
+                })),
+                ..Default::default()
+            };
+            cx.open_window(options, build)
+        });
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = opened.clone();
+        self.cx
+            .foreground_executor()
+            .spawn(async move { *slot.borrow_mut() = Some(window.await) })
+            .detach();
+        self.cx.run_until_parked();
+        let handle = opened
+            .borrow_mut()
+            .take()
+            .expect("window opened")
+            .expect("window");
+        let entity = self.cx.read(|cx| handle.entity(cx)).expect("root view");
+        self.window = Some(VisualTestContext::from_window(handle.into(), &self.cx));
+        self.run_until_idle();
+        entity
+    }
+
+    fn vcx(&mut self) -> &mut VisualTestContext {
+        self.window.as_mut().expect("open() or mount() first")
+    }
+
+    /// Space separated, gpui syntax: `"cmd-t escape"`.
+    pub fn keys(&mut self, keystrokes: &str) {
+        self.vcx().simulate_keystrokes(keystrokes);
+        self.run_until_idle();
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        self.vcx().simulate_input(s);
+        self.run_until_idle();
+    }
+
+    /// Compose like an input method: each marked step, then the commit (empty: unmark only).
+    /// Drives the input registered with `ime_probe::register`.
+    pub fn ime(&mut self, marked_steps: &[&str], commit: &str) {
+        let mut steps: Vec<ImeStep> = marked_steps
+            .iter()
+            .map(|s| ImeStep::Mark((*s).to_owned()))
+            .collect();
+        steps.push(if commit.is_empty() {
+            ImeStep::Unmark
+        } else {
+            ImeStep::Commit(commit.to_owned())
+        });
+        for step in steps {
+            let driven = self
+                .vcx()
+                .update(|window, cx| ime_probe::drive(step, window, cx));
+            assert!(driven, "no input registered with ime_probe::register");
+            self.run_until_idle();
+        }
+    }
+
+    fn at(x: f32, y: f32) -> Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    pub fn click(&mut self, x: f32, y: f32) {
+        self.vcx()
+            .simulate_click(Self::at(x, y), Modifiers::default());
+        self.run_until_idle();
+    }
+
+    /// Click the centre of the element with this debug selector.
+    pub fn click_on(&mut self, selector: &'static str) {
+        let b = self.bounds_of(selector);
+        let c = b.center();
+        self.click(f32::from(c.x), f32::from(c.y));
+    }
+
+    /// Bounds of the element with this debug selector, from the last frame.
+    pub fn bounds_of(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        self.vcx()
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no element {selector:?} in the last frame"))
+    }
+
+    pub fn has_element(&mut self, selector: &'static str) -> bool {
+        self.vcx().debug_bounds(selector).is_some()
+    }
+
+    /// Press at `from`, move in steps to `to`, release there.
+    pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let left = Some(MouseButton::Left);
+        let start = Self::at(from.0, from.1);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(start, None, Modifiers::default());
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        const STEPS: usize = 8;
+        for i in 1..=STEPS {
+            let f = i as f32 / STEPS as f32;
+            let p = Self::at(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            vcx.simulate_event(MouseMoveEvent {
+                position: p,
+                pressed_button: left,
+                modifiers: Modifiers::default(),
+            });
+        }
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: Self::at(to.0, to.1),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+
+    /// The button comes up outside the window (a drag dropped off it).
+    pub fn release_outside(&mut self) {
+        let outside = Self::at(-50., -50.);
+        let vcx = self.vcx();
+        vcx.simulate_event(MouseMoveEvent {
+            position: outside,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: outside,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+
+    /// Run every ready foreground and background task, and draw.
+    pub fn run_until_idle(&mut self) {
+        self.cx.run_until_parked();
+        if let Some(w) = self.window.as_mut() {
+            w.run_until_parked();
+        }
+    }
+
+    /// Wait (real time, up to 5 s) for work on real threads (a daemon retry) to land.
+    pub fn wait_until(&mut self, what: &str, f: impl Fn(&Root, &App) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            self.run_until_idle();
+            if self.read(&f) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Move the fake clock forward (timers), then run what became ready.
+    pub fn advance(&mut self, d: Duration) {
+        self.cx.executor().advance_clock(d);
+        self.run_until_idle();
+    }
+
+    /// Frames the root view rendered.
+    pub fn render_count(&self) -> u64 {
+        let root = self.root.expect("open() first");
+        self.cx
+            .read(|cx| root.read(cx).map(|r| r.render_count()).unwrap_or(0))
+    }
+
+    pub fn read<R>(&mut self, f: impl FnOnce(&Root, &App) -> R) -> R {
+        let root = self.root.expect("open() first");
+        self.cx.read(|cx| f(root.read(cx).expect("root"), cx))
+    }
+
+    /// Run `f` on the root view with its window (e.g. the appearance hook).
+    pub fn update_root<R>(
+        &mut self,
+        f: impl FnOnce(&mut Root, &mut Window, &mut gpui::Context<Root>) -> R,
+    ) -> R {
+        let root = self.root.expect("open() first");
+        let r = self
+            .cx
+            .update(|cx| root.update(cx, f))
+            .expect("root window");
+        self.run_until_idle();
+        r
+    }
+
+    /// Read a mounted view.
+    pub fn read_entity<V: 'static, R>(&mut self, e: &Entity<V>, f: impl FnOnce(&V) -> R) -> R {
+        self.cx.read(|cx| f(e.read(cx)))
+    }
+
+    /// A session on the fake backend, as if spawned earlier; returns its id.
+    pub fn add_session(&self) -> SessionId {
+        let id = {
+            let mut next = lock(&self.backend.next);
+            *next += 1;
+            *next
+        };
+        self.backend.add_session(SessionInfo {
+            id,
+            tag: format!("t{id}"),
+            title: None,
+            size: Size { cols: 80, rows: 24 },
+            exit: None,
+            status: Default::default(),
+        });
+        id
+    }
+
+    pub fn backend(&self) -> Arc<FakeBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    /// The main window opened.
+    pub fn has_main_window(&self) -> bool {
+        self.root.is_some()
+    }
+
+    pub fn windows(&self) -> Vec<AnyWindowHandle> {
+        self.cx.read(|cx| cx.windows())
+    }
+
+    /// The app asked to quit.
+    pub fn quit_requested(&self) -> bool {
+        self.cx
+            .read(|cx| cx.try_global::<Quitting>().is_some_and(|q| q.0))
+    }
+
+    /// The startup refusal (message, detail), if startup refused.
+    pub fn refused(&self) -> Option<(String, String)> {
+        self.cx.read(|cx| {
+            cx.try_global::<Refused>()
+                .map(|r| (r.0.clone(), r.1.clone()))
+        })
+    }
+
+    /// The prompt showing, as (message, detail).
+    pub fn prompt(&self) -> Option<(String, String)> {
+        self.cx.pending_prompt()
+    }
+
+    /// Answer the prompt showing with the button labelled `button`.
+    pub fn answer_prompt(&mut self, button: &str) {
+        self.cx.simulate_prompt_answer(button);
+        self.run_until_idle();
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.window = None;
+        self.cx.quit();
+    }
+}

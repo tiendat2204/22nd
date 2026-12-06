@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod fake_backend;
 pub mod geom;
 pub mod input;
+pub mod instance;
 pub mod jobs;
 pub mod models;
 pub mod notify;
