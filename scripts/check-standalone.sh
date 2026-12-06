@@ -2,7 +2,8 @@
 # `core` (and `design`, once it exists) must build outside this workspace, in a throwaway Cargo
 # workspace with a fresh lock file: the future gpui app is its own workspace with its own lock,
 # and egui and gpui cannot share one build. Their trees must hold nothing from egui or gpui, and
-# their manifests no `=` version pins.
+# their manifests no `=` version pins. egui's text stack (`unicode-properties`, `ab_glyph`,
+# `fontdue`, `cosmic-text`) is banned with them.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,7 +45,10 @@ cd "$tmp"
 cargo generate-lockfile --quiet
 cargo check --quiet
 
-banned="$(cargo tree -e normal --target all | grep -E 'egui|eframe|winit|epaint|gpui|unicode-properties' || true)"
+# The tree goes to a file first: under `set -e` a failing `cargo tree` stops the script here
+# rather than reading as an empty, clean tree.
+cargo tree -e normal --target all >"$tmp/tree.txt"
+banned="$(grep -E 'egui|eframe|winit|epaint|gpui|unicode-properties|ab_glyph|fontdue|cosmic-text' "$tmp/tree.txt" || true)"
 if [ -n "$banned" ]; then
     echo "check-standalone: UI-framework crates in the tree:" >&2
     echo "$banned" >&2

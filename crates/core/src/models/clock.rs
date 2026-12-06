@@ -14,6 +14,8 @@ pub fn clock_of(unix: u64) -> String {
     clock_text(h, m)
 }
 
+/// Seconds since the Unix epoch (0 before it). Core's one wall clock: `prefs::update_check`
+/// re-exports it and the accounts panel calls it.
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
