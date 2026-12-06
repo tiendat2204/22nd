@@ -39,8 +39,6 @@ pub struct TerminalView {
     /// Everything about the session's view that is not egui's (see [`TerminalState`]); the
     /// view derefs to it.
     state: TerminalState,
-    /// The Cmd+F find bar, while open.
-    find: Option<FindBar>,
 }
 
 impl Deref for TerminalView {
@@ -62,7 +60,6 @@ impl TerminalView {
         Self {
             backend,
             state: TerminalState::new(id),
-            find: None,
         }
     }
 
@@ -74,12 +71,12 @@ impl TerminalView {
     /// The find bar, while open.
     #[cfg(test)]
     pub(crate) fn find(&self) -> Option<&FindBar> {
-        self.find.as_ref()
+        self.state.find.as_ref()
     }
 
     #[cfg(test)]
     pub(crate) fn find_mut(&mut self) -> Option<&mut FindBar> {
-        self.find.as_mut()
+        self.state.find.as_mut()
     }
 
     /// Draw the session into `rect`. Only a `focused` view takes the keyboard and IME; any
@@ -87,15 +84,20 @@ impl TerminalView {
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
         let id = egui::Id::unique(("22nd-terminal", self.state.id));
         let response = ui.interact(rect, id, Sense::click_and_drag());
-        if self.find.is_some() && (response.clicked() || response.drag_started()) {
-            if let Some(f) = &mut self.find {
+        if self.state.find.is_some() && (response.clicked() || response.drag_started()) {
+            if let Some(f) = &mut self.state.find {
                 f.terminal_clicked();
             }
             response.request_focus();
         }
         // With the find bar open its field has the keyboard (until the terminal is clicked).
-        let mut keyboard = focused && self.find.as_ref().is_none_or(FindBar::terminal_has_keys);
-        if focused && self.find.is_none() || keyboard && self.find.is_some() {
+        let mut keyboard = focused
+            && self
+                .state
+                .find
+                .as_ref()
+                .is_none_or(FindBar::terminal_has_keys);
+        if focused && self.state.find.is_none() || keyboard && self.state.find.is_some() {
             // The terminal owns the keyboard: Tab, arrows and Escape go to the PTY, not focus moves.
             response.request_focus();
             ui.memory_mut(|m| {
@@ -159,13 +161,21 @@ impl TerminalView {
         let mut find_closed = false;
         let platform = self.state.platform;
         if focused && ui.input_mut(|i| consume_view_key(i, platform, ViewKey::Find)) {
-            self.find
+            self.state
+                .find
                 .get_or_insert_with(|| FindBar::on(platform))
                 .focus_field();
             keyboard = false;
         }
-        if let Some(find) = &mut self.find {
-            let out = find.update(ui, self.backend.as_ref(), self.state.id, &screen, focused);
+        if let Some(find) = &mut self.state.find {
+            let out = find_bar::update(
+                find,
+                ui,
+                self.backend.as_ref(),
+                self.state.id,
+                &screen,
+                focused,
+            );
             if out.close {
                 self.close_find(&response);
                 keyboard = focused;
@@ -246,7 +256,7 @@ impl TerminalView {
             .then_some((&mut self.state.contrast, surface));
         let colors = screen_colors_with(t().src, &screen.cells, dim, lift);
         renderer.backgrounds(&screen, &colors);
-        let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
+        let find_spans = self.state.find.as_ref().map_or_else(Vec::new, |f| {
             find_bar::spans(
                 f.matches(),
                 f.current(),
@@ -298,8 +308,9 @@ impl TerminalView {
                 t().dim,
             );
         }
-        if let Some(find) = &mut self.find {
-            let out = find.show(
+        if let Some(find) = &mut self.state.find {
+            let out = find_bar::show(
+                find,
                 ui,
                 rect,
                 self.backend.as_ref(),
@@ -317,7 +328,7 @@ impl TerminalView {
 
     /// Close the find bar; the terminal takes the keyboard back.
     fn close_find(&mut self, response: &egui::Response) {
-        self.find = None;
+        self.state.find = None;
         response.request_focus();
     }
 

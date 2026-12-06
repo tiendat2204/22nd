@@ -7,6 +7,7 @@ use twenty2nd_proto::SessionId;
 use twenty2nd_term::Size;
 
 use super::colors::{ContrastCache, TermLook};
+use super::find::FindBar;
 use super::selection::{Anchored, Point};
 use crate::commands::Platform;
 use crate::geom::{Pos2, Vec2};
@@ -80,6 +81,8 @@ pub struct TerminalState {
     pub contrast: ContrastCache,
     /// When the cursor's blink cycle last started (`None` while it is not blinking).
     pub blink_since: Option<f64>,
+    /// The Cmd+F find bar, while open.
+    pub find: Option<FindBar>,
 }
 
 impl TerminalState {
@@ -100,6 +103,7 @@ impl TerminalState {
             look: TermLook::default(),
             contrast: ContrastCache::default(),
             blink_since: None,
+            find: None,
         }
     }
 
