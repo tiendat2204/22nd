@@ -17,6 +17,7 @@ mod diff_view;
 #[cfg(windows)]
 mod dll_search;
 mod draw;
+mod egui_adapt;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
 mod fake_backend;

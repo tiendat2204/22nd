@@ -248,7 +248,7 @@ impl AccountsPanel {
         probe: PathProbe,
         startup: Startup,
     ) -> Self {
-        let jobs = Jobs::new(ctx.clone());
+        let jobs = Jobs::new(crate::egui_adapt::waker(ctx));
         let source = ShellEnvSource::new(Arc::clone(&home));
         let s = source.clone();
         let install = jobs.spawn(move || match (startup.install)(&home) {
@@ -262,7 +262,7 @@ impl AccountsPanel {
         AccountsPanel {
             source,
             jobs: Some(jobs),
-            status_jobs: Some(Jobs::new(ctx.clone())),
+            status_jobs: Some(Jobs::new(crate::egui_adapt::waker(ctx))),
             probe,
             startup,
             install: Some(install),

@@ -1,0 +1,22 @@
+[package]
+name = "twenty2nd-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "twenty2nd_core"
+
+[features]
+# `test_env` for other crates' tests.
+test-util = ["dep:tempfile"]
+
+[dependencies]
+# Only with `test-util` (`test_env::tempdir`).
+tempfile = { version = "3.27", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true
