@@ -4,7 +4,8 @@
 //! shaped with `shape_line`, every glyph forced onto the cell grid, wide cells on their own.
 //! gpui caches shaped lines across frames by (text, runs), so unchanged rows cost a lookup.
 //! paint, in order: backgrounds, find plates, selection, the current match's outline, text and
-//! underlines, cursor (with a focused block's glyph redrawn over it), IME preedit, exit line.
+//! underlines, cursor (with a focused block's glyph redrawn over it), IME preedit (on the pane
+//! surface when one is set), exit line. paint also registers the platform input handler.
 
 use gpui::{
     fill, point, px, quad, size, App, BorderStyle, Bounds, Element, ElementId, Entity,
@@ -13,6 +14,9 @@ use gpui::{
 };
 use twenty2nd_design::Rgba;
 
+use gpui::{DispatchPhase, MouseMoveEvent};
+
+use super::ime::TermInputHandler;
 use super::metrics::term_font;
 use super::paint::CursorShape;
 use super::view::{Scene, TerminalView};
@@ -277,7 +281,7 @@ impl Element for TerminalElement {
                 None,
             );
             let width = shaped.width.max(cw);
-            let plate = fill(Bounds::new(*o, size(width, lh)), hsla(c.term_bg));
+            let plate = fill(Bounds::new(*o, size(width, lh)), hsla(c.preedit_bg));
             let line = (point(o.x, o.y + underline_dy), width, hsla(c.term_fg));
             p.preedit = Some((plate, Line { origin: *o, shaped }, line));
         }
@@ -304,6 +308,28 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // The platform input handler (text, IME) while this pane has the keyboard.
+        let focus = gpui::Focusable::focus_handle(self.view.read(cx), cx);
+        window.handle_input(
+            &focus,
+            TermInputHandler {
+                view: self.view.clone(),
+            },
+            cx,
+        );
+        if focus.is_focused(window) {
+            crate::ime_probe::register(&self.view, cx);
+        }
+        // A drag-select follows the pointer outside the pane (a div's move listener only
+        // fires while its hitbox is hovered).
+        if self.view.read(cx).dragging() {
+            let view = self.view.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    view.update(cx, |v, cx| v.drag_move(ev, cx));
+                }
+            });
+        }
         let lh = p.line_height;
         let underline = |window: &mut Window, (o, w, c): Underline| {
             window.paint_underline(

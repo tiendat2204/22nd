@@ -40,7 +40,7 @@ impl Palette {
 
 /// Every text/background pair the gpui views draw in `theme`: (where, text, background).
 pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
-    vec![
+    let mut pairs = vec![
         // G1: the placeholder title row and main area.
         ("title row text", theme.dim, theme.window),
         ("main area text", theme.fg, theme.bg),
@@ -106,7 +106,12 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("popover login open", theme.dim, theme.surface),
         ("picker selected row", theme.fg, theme.selection),
         ("chip menu row", theme.fg, theme.card),
-    ]
+        // G3: the IME preedit sits on the pane surface when the shell sets one.
+        ("terminal preedit on pane", theme.term_fg, theme.pane),
+    ];
+    // G4: the sidebar.
+    pairs.extend(crate::sidebar::contrast_pairs(theme));
+    pairs
 }
 
 #[cfg(test)]

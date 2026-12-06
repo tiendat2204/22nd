@@ -15,6 +15,7 @@ pub mod palette;
 pub mod popover;
 pub mod running;
 pub mod settings_store;
+pub mod sidebar;
 pub mod stage;
 pub mod status_line;
 pub mod terminal;

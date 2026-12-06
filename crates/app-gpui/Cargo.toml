@@ -32,8 +32,9 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2
 anyhow = "1"
 futures = "0.3"
 unicode-segmentation = "1"
-# Frames for the provider logos (`RenderImage`), the version gpui already builds.
+# Provider logos as gpui `RenderImage`s (both already in gpui's tree, at its versions).
 image = { version = "0.25", default-features = false }
+smallvec = "1"
 
 [dev-dependencies]
 twenty2nd-gpui = { path = ".", features = ["test-support"] }

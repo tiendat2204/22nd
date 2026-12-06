@@ -1,20 +1,18 @@
 //! The app window: sidebar, tab bar, split panes, agent info panel and status line.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
-use twenty2nd_accounts::{AccountId, AccountsHome, Selection, Tool};
+use twenty2nd_accounts::{AccountId, Selection, Tool};
 use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
-    WorkspaceError, Worktree, WorktreeStatus,
+    WorkspaceError, Worktree,
 };
-use twenty2nd_core::daemon::scope::{identity_scope, EpochFn, ScopeFn};
-use twenty2nd_proto::{AgentKind, SessionDetail, SessionId, SessionInfo, SpawnSpec};
-use twenty2nd_term::Size;
+use twenty2nd_core::daemon::scope::{EpochFn, ScopeFn};
+use twenty2nd_proto::{AgentKind, SessionId};
 
 use crate::accounts_panel::{self, AccountsPanel};
 use crate::band;
@@ -26,10 +24,9 @@ use crate::draw::{self, mono, spans};
 use crate::egui_adapt::{ToCore, ToEgui};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
-use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
+use crate::jobs::{JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::launcher::{self, Launcher};
-use crate::layout::{self, LayoutFile};
-use crate::pane_status::{self, PaneStatus, StatusTracker};
+use crate::pane_status::{self, PaneStatus};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
 use crate::settings::{
@@ -87,13 +84,8 @@ fn min_group_w(position: TabBarPosition) -> f32 {
         TabBarPosition::Left | TabBarPosition::Right => min_group(position).x,
     }
 }
-const SESSIONS_POLL: Duration = Duration::from_millis(500);
-const AGENT_POLL: Duration = Duration::from_secs(1);
-/// How often the selected worktree's sessions' foreground detail is refreshed.
-const DETAIL_POLL: Duration = Duration::from_secs(1);
 /// How long the selection must rest before an open CHANGES view moves to it.
 const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
-const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How long the settings rest before `settings.json` is written.
 pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The launcher's inset from the top left of the group's panes when it does not hang from a
@@ -105,225 +97,13 @@ const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
 fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
 }
-const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
-/// While the daemon epoch is unknown, look again this often.
-const EPOCH_RETRY: Duration = Duration::from_millis(250);
-
-/// One `Backend::detail` round for several sessions.
-type Details = Vec<(SessionId, Option<SessionDetail>)>;
-/// In-flight [`Details`], tagged with the epoch and `sessions_gen` it was asked under.
-type DetailsPoll = ((Option<u64>, u64), JobHandle<Details>);
-
-type SessionsPoll = JobHandle<anyhow::Result<Vec<SessionInfo>>>;
-
-/// Placeholder session ids (a pane whose shell is still starting) count down from here;
-/// real ids from a daemon never get this high.
-const PROVISIONAL_BASE: SessionId = 1 << 62;
-
-/// Delete refused because a shell for the worktree is still being started by the daemon.
-const STARTING_NOTE: &str = "a terminal is still starting; press Delete again";
-
-/// True for a placeholder id given to a pane before its shell exists.
-pub fn is_provisional(id: SessionId) -> bool {
-    id >= PROVISIONAL_BASE
-}
-
-/// A shell being started on `session_jobs`; its pane shows `placeholder` meanwhile.
-struct PendingSpawn {
-    placeholder: SessionId,
-    epoch: Option<u64>,
-    /// Tag (worktree) the session is spawned with: a delete of it waits for the spawn.
-    tag: String,
-    /// The pane was closed before the shell came up: stop the shell when it does.
-    cancelled: bool,
-    job: SpawnJob,
-}
-
-/// What starts a session: a spawn and maybe writes, run on `session_jobs`.
-type StartFn = Box<dyn FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send>;
-
-enum SpawnJob {
-    /// Waiting for the account shims to install, so the shell gets the env it must keep for
-    /// life (success: shims; failure: plain shell).
-    Queued(StartFn),
-    Running(JobHandle<anyhow::Result<Spawned>>),
-}
-
-/// A line to type into a new shell, and the agent and account it starts.
-type Typed = (Vec<u8>, Tool, crate::session_accounts::Launched);
-
-/// A started session, and what to type into it once its shell has printed something.
-pub struct Spawned {
-    pub id: SessionId,
-    pub type_when_ready: Option<Vec<u8>>,
-    /// An agent this view started on purpose and the account it was started with, so the
-    /// status line shows that account whatever the picker says later.
-    pub launch: Option<(Tool, crate::session_accounts::Launched)>,
-}
-
-/// Input waiting for a new shell's first output (its prompt), so it is neither echoed
-/// before the prompt nor swallowed by the rc files.
-struct PendingTyping {
-    id: SessionId,
-    bytes: Vec<u8>,
-    /// Type anyway after this (a prompt that prints nothing we can see).
-    deadline: Instant,
-}
-
-/// How long a login command waits for the new shell's prompt before it is typed anyway.
-const TYPE_WAIT: Duration = Duration::from_secs(3);
-
-/// The shell has printed something (the screen is not blank any more).
-fn has_output(screen: &twenty2nd_term::Screen) -> bool {
-    screen.cells.iter().any(|c| c.ch != ' ')
-}
-
-/// A session being killed off the UI thread (a daemon kill waits for its acknowledgement);
-/// its pane stays until the kill is confirmed.
-struct Closing {
-    id: SessionId,
-    epoch: Option<u64>,
-    job: JobHandle<anyhow::Result<()>>,
-}
+pub use twenty2nd_core::workspace::core::{WorkspaceCore, STARTING_NOTE};
+pub use twenty2nd_core::workspace::snapshot::{common_parent, tag_of, tilde};
+use twenty2nd_core::workspace::spawn::SpawnJob;
+pub use twenty2nd_core::workspace::spawn::{is_provisional, login_in_new_tab};
 
 /// Stopping a worktree's terminals before deleting it; returns the sessions stopped.
 type StopJob = JobHandle<Result<Vec<SessionId>, String>>;
-
-/// Open a login shell in `cwd` (shim env included) for logging an account in, and return it
-/// with the line to type into it once its prompt shows, so the owner sees exactly what runs:
-/// `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login` or
-/// `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip): run
-/// it on a job thread. The caller shows the session as a new, focused tab.
-pub fn login_in_new_tab(
-    backend: &dyn Backend,
-    accounts: &AccountsHome,
-    user_path: Option<&OsStr>,
-    tool: Tool,
-    account: &AccountId,
-    cwd: &Path,
-    tag: &str,
-) -> anyhow::Result<Spawned> {
-    let spec = SpawnSpec {
-        command: crate::wiring::shell_spec(cwd, Some(accounts), user_path),
-        tag: tag.to_owned(),
-    };
-    let id = backend.spawn(spec, SPAWN_SIZE)?;
-    let line = format!("{}\r", accounts.login_command(tool, account));
-    Ok(Spawned {
-        id,
-        type_when_ready: Some(line.into_bytes()),
-        launch: None,
-    })
-}
-
-/// Repos, worktrees and their status as last read from the `Workspace`.
-#[derive(Debug, Clone, Default)]
-pub struct Snapshot {
-    pub loaded: bool,
-    pub repos: Vec<RepoSnap>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RepoSnap {
-    pub repo: Repo,
-    pub worktrees: Vec<WorktreeSnap>,
-    pub error: Option<String>,
-    /// Main language from marker files (read on the job thread).
-    pub lang: Option<&'static str>,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorktreeSnap {
-    pub worktree: Worktree,
-    pub status: Option<WorktreeStatus>,
-}
-
-/// Read everything the sidebar shows. Runs on the job thread (git may block).
-pub fn load_snapshot(ws: &dyn Workspace) -> Snapshot {
-    let repos = ws
-        .repos()
-        .into_iter()
-        .map(|repo| match ws.worktrees(&repo.root) {
-            Ok(wts) => RepoSnap {
-                lang: sidebar::repo_language(&repo.root),
-                worktrees: wts
-                    .into_iter()
-                    .map(|w| WorktreeSnap {
-                        status: (repo.kind == RepoKind::Git)
-                            .then(|| ws.status(&w.path).ok())
-                            .flatten(),
-                        worktree: w,
-                    })
-                    .collect(),
-                repo,
-                error: None,
-            },
-            Err(e) => RepoSnap {
-                lang: None,
-                worktrees: Vec::new(),
-                error: Some(e.to_string()),
-                repo,
-            },
-        })
-        .collect();
-    Snapshot {
-        loaded: true,
-        repos,
-    }
-}
-
-impl Snapshot {
-    /// The repo and worktree at `path`, if known.
-    pub fn find(&self, path: &Path) -> Option<(&RepoSnap, &WorktreeSnap)> {
-        self.repos.iter().find_map(|r| {
-            r.worktrees
-                .iter()
-                .find(|w| w.worktree.path == path)
-                .map(|w| (r, w))
-        })
-    }
-}
-
-/// Session tag for a worktree path.
-pub fn tag_of(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-/// `path` with `$HOME` replaced by `~`.
-pub fn tilde(path: &Path, home: Option<&Path>) -> String {
-    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
-        if let Ok(rest) = path.strip_prefix(home) {
-            return if rest.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
-}
-
-/// Deepest directory containing every path's parent.
-pub fn common_parent<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
-    let mut common: Option<PathBuf> = None;
-    for p in paths {
-        let parent = p.parent().unwrap_or(p).to_path_buf();
-        common = Some(match common {
-            None => parent,
-            Some(c) => {
-                let mut out = PathBuf::new();
-                for (a, b) in c.components().zip(parent.components()) {
-                    if a != b {
-                        break;
-                    }
-                    out.push(a.as_os_str());
-                }
-                out
-            }
-        });
-    }
-    common.filter(|c| !c.as_os_str().is_empty())
-}
 
 type WsResult<T> = Result<T, WorkspaceError>;
 
@@ -399,6 +179,8 @@ enum DialogOutcome {
 pub mod notify_glue;
 
 pub struct WorkspaceView {
+    /// Sessions, epoch, layout, spawns and kills, and each terminal's state (framework-free).
+    pub(crate) core: WorkspaceCore,
     /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
     /// Mac so their Cmd chords mean the same on any host).
     platform: Platform,
@@ -417,19 +199,8 @@ pub struct WorkspaceView {
     scheme_override: Option<Scheme>,
     /// When a settings change started the save debounce.
     settings_changed_at: Option<Instant>,
-    backend: Arc<dyn Backend>,
-    ws: Arc<dyn Workspace>,
-    jobs: Jobs,
-    layout: LayoutFile,
-    layout_path: PathBuf,
-    changed_at: Option<Instant>,
-    snapshot: Snapshot,
-    refreshing: Option<JobHandle<Snapshot>>,
-    last_refresh: Option<Instant>,
-    infos: BTreeMap<SessionId, SessionInfo>,
-    infos_at: Option<Instant>,
+    /// Each drawn session's egui view (rendering only; its state is in `core.terminals`).
     views: HashMap<SessionId, TerminalView>,
-    attached: BTreeSet<SessionId>,
     /// Pane area of the last frame, used to check splits.
     panes_area: Rect,
     /// The main column (tab bars and panes) of the last frame, which the groups divide.
@@ -443,71 +214,9 @@ pub struct WorkspaceView {
     /// Each group's pane area (its body inside the gap) in the last frame, used to check
     /// in-tab splits.
     pane_areas: Vec<(GroupId, Rect)>,
-    /// Last error worth showing, in the status line.
-    message: Option<String>,
-    shell: String,
-    home: Option<PathBuf>,
-    /// The first worktree selection after the snapshot loads also opens its shell.
-    started: bool,
     dialog: Option<Dialog>,
-    /// Select this worktree once the next snapshot arrives (after create or add).
-    pending_select: Option<PathBuf>,
-    /// Unregistering a repo, then refreshing.
-    removing: Option<JobHandle<WsResult<()>>>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
-    /// Per-session Done latches for the status marks; updated every frame.
-    pane_tracker: StatusTracker,
-    /// Each session's status mark as of this frame.
-    pane_statuses: HashMap<SessionId, PaneStatus>,
-    /// When (egui time, seconds) each running agent's current run started, as first seen:
-    /// the pane header's `running · 4m`. Kept while it asks for you mid-run.
-    run_since: HashMap<SessionId, f64>,
-    /// Zoomed panes' sessions seen alive last frame: one of them exiting clears its zoom.
-    zoomed_alive: BTreeSet<SessionId>,
-    epoch_fn: EpochFn,
-    scope_fn: ScopeFn,
-    /// `backend` scoped to `epoch`: every command naming a session id goes through it.
-    scoped: Arc<dyn Backend>,
-    /// Epoch the layout's session ids belong to.
-    epoch: Option<u64>,
-    /// The saved layout has been matched to the live sessions under a known epoch.
-    bound: bool,
-    /// The epoch is unknown right now: no session id may be used (it could name a session
-    /// of a new daemon), so terminals, commands and spawns wait.
-    epoch_pending: bool,
-    /// `Backend::sessions` runs here, off the UI thread.
-    session_jobs: Jobs,
-    /// In-flight session list, tagged with the epoch and `sessions_gen` it was asked under.
-    sessions_poll: Option<((Option<u64>, u64), SessionsPoll)>,
-    /// Bumped whenever this view spawns, kills or forgets sessions, so an older list cannot
-    /// undo it.
-    sessions_gen: u64,
-    /// Foreground program, pid and start time per session (`Backend::detail`), refreshed on
-    /// `session_jobs` for the selected worktree's sessions; basename only, never argv.
-    details: HashMap<SessionId, SessionDetail>,
-    /// In-flight detail request, tagged like `sessions_poll`.
-    details_poll: Option<DetailsPoll>,
-    details_at: Option<Instant>,
-    detail_every: Duration,
-    /// Persistent one-line warning in the status line (e.g. the daemon is unavailable).
-    banner: Option<String>,
-    /// Shells being started; their panes show a placeholder id.
-    pending_spawns: Vec<PendingSpawn>,
-    /// Sessions whose spawn just succeeded: counted by `terminal_count` until a sessions
-    /// refresh (which postdates the spawn) lists them, or a confirmed kill drops them. Without
-    /// this the count dips to 0 for a frame between leaving `pending_spawns` and the refresh.
-    fresh_spawns: BTreeSet<SessionId>,
-    next_placeholder: SessionId,
-    /// Login commands waiting for their shell's prompt.
-    typing: Vec<PendingTyping>,
-    /// Kills run here, one after another, so a slow or refused kill never stalls a frame,
-    /// a spawn or the sessions poll.
-    kill_jobs: Jobs,
-    closing: Vec<Closing>,
-    type_wait: Duration,
-    /// Claude/Codex accounts: the shell env every spawn gets, and the picker.
-    accounts: AccountsPanel,
     /// Diff stat of a worktree with a visible agent info column, and when it was read.
     diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
     diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
@@ -520,8 +229,6 @@ pub struct WorkspaceView {
     changes_retarget: Option<(PathBuf, Instant)>,
     /// Views opened so far (tests count them).
     changes_opens: u64,
-    /// The account each running agent was launched with (the status line shows it).
-    agent_accounts: crate::session_accounts::AgentAccounts,
     /// Notifications and keep-awake (inert until `set_notify`).
     notify: notify_glue::NotifyGlue,
     /// The quick-open launcher, while open.
@@ -547,17 +254,15 @@ impl WorkspaceView {
         layout_path: PathBuf,
         reopen: bool,
     ) -> Self {
-        // Matched to `sessions` only once the epoch is known (`bind_layout`). With `reopen`
-        // off the saved tabs are not read; live terminals still come back as tabs.
-        let layout = layout::load_for_launch(&layout_path, reopen);
-        let sessions = backend.sessions().unwrap_or_default();
-        let shell = std::env::var("SHELL")
-            .ok()
-            .and_then(|s| s.rsplit('/').next().map(str::to_owned))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "zsh".to_owned());
-        let scoped = Arc::clone(&backend);
+        let core = WorkspaceCore::new(
+            backend,
+            ws,
+            layout_path,
+            reopen,
+            crate::egui_adapt::waker(ctx),
+        );
         let mut view = WorkspaceView {
+            core,
             platform: Platform::CURRENT,
             settings: Arc::new(Mutex::new(Settings::default())),
             settings_root: None,
@@ -566,66 +271,21 @@ impl WorkspaceView {
             glass: false,
             scheme_override: theme::scheme_override(),
             settings_changed_at: None,
-            backend,
-            ws,
-            jobs: Jobs::new(crate::egui_adapt::waker(ctx)),
-            layout,
-            layout_path,
-            changed_at: None,
-            snapshot: Snapshot::default(),
-            refreshing: None,
-            last_refresh: None,
-            infos: sessions.into_iter().map(|s| (s.id, s)).collect(),
-            infos_at: None,
             views: HashMap::new(),
-            attached: BTreeSet::new(),
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
             group_bodies: Vec::new(),
             group_bars: Vec::new(),
             frame: chrome::frame_layout(Rect::ZERO, Platform::CURRENT, false),
             pane_areas: Vec::new(),
-            message: None,
-            shell,
-            home: std::env::var_os("HOME").map(PathBuf::from),
-            started: false,
             dialog: None,
-            pending_select: None,
-            removing: None,
             reveal_selected: false,
-            pane_tracker: StatusTracker::default(),
-            pane_statuses: HashMap::new(),
-            run_since: HashMap::new(),
-            zoomed_alive: BTreeSet::new(),
-            epoch_fn: Arc::new(|| Some(0)),
-            scope_fn: identity_scope(Arc::clone(&scoped)),
-            scoped,
-            epoch: None,
-            bound: false,
-            epoch_pending: false,
-            session_jobs: Jobs::new(crate::egui_adapt::waker(ctx)),
-            sessions_poll: None,
-            sessions_gen: 0,
-            details: HashMap::new(),
-            details_poll: None,
-            details_at: None,
-            detail_every: DETAIL_POLL,
-            banner: None,
-            pending_spawns: Vec::new(),
-            fresh_spawns: BTreeSet::new(),
-            next_placeholder: SessionId::MAX,
-            typing: Vec::new(),
-            kill_jobs: Jobs::new(crate::egui_adapt::waker(ctx)),
-            closing: Vec::new(),
-            type_wait: TYPE_WAIT,
-            accounts: AccountsPanel::disabled(),
             diff: None,
             diff_job: None,
             changes: None,
             changes_jobs: None,
             changes_retarget: None,
             changes_opens: 0,
-            agent_accounts: Default::default(),
             notify: notify_glue::NotifyGlue::inert(),
             launcher: None,
             popover: QuotaPopover::default(),
@@ -640,189 +300,114 @@ impl WorkspaceView {
         if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
             view.settings_window.open_at_launch();
         }
-        view.start_refresh();
-        // Agents already running were launched before this run: their account is unknown.
-        let running: Vec<(SessionId, Option<Tool>)> = view
-            .infos
-            .values()
-            .filter_map(|i| {
-                let tool = match i.status.agent? {
-                    AgentKind::Claude => Tool::Claude,
-                    AgentKind::Codex => Tool::Codex,
-                };
-                Some((i.id, Some(tool)))
-            })
-            .collect();
-        view.agent_accounts.adopt(running);
         view
     }
 
     /// Terminals open in this view (live or starting): what quitting closes when they run
     /// in the app process.
     pub fn terminal_count(&self) -> usize {
-        let listed = self.infos.values().filter(|i| i.exit.is_none()).count();
-        let fresh = self
-            .fresh_spawns
-            .iter()
-            .filter(|id| !self.infos.contains_key(id))
-            .count();
-        listed + fresh + self.pending_spawns.len()
+        self.core.terminal_count()
     }
 
     /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
     /// constant and the backend itself, as for in-process sessions).
     pub fn set_epoch_source(&mut self, f: EpochFn, scope: ScopeFn) {
-        self.scope_fn = scope;
-        self.epoch_fn = f;
-        let e = (self.epoch_fn)();
-        self.set_epoch(e);
-        if let Some(e) = e {
-            self.bind_layout(e);
-        }
-    }
-
-    /// Match the saved layout to the live sessions, now that the daemon's epoch is `e`. Saved
-    /// ids are trusted only when the layout was saved under the same epoch: a different (or
-    /// unrecorded) epoch means another daemon lineage, whose equal ids name other sessions,
-    /// so the saved panes are dropped and the tabs rebuilt from the live sessions' tags.
-    fn bind_layout(&mut self, e: u64) {
-        let before = self.layout.clone();
-        if self.layout.epoch != Some(e) {
-            layout::reconcile(&mut self.layout, &[]);
-        }
-        self.layout.epoch = Some(e);
-        let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
-        layout::reconcile(&mut self.layout, &sessions);
-        self.bound = true;
-        if self.layout != before {
-            self.mark_changed();
-        }
-    }
-
-    /// The view now believes in epoch `e`: session commands are scoped to it.
-    fn set_epoch(&mut self, e: Option<u64>) {
-        if self.epoch != e {
-            // Ids name other sessions in another epoch.
-            self.details.clear();
-            self.details_poll = None;
-        }
-        self.epoch = e;
-        self.scoped = match e {
-            Some(e) => (self.scope_fn)(e),
-            None => Arc::clone(&self.backend),
-        };
+        self.core.set_epoch_source(f, scope);
     }
 
     pub fn set_banner(&mut self, banner: Option<String>) {
-        self.banner = banner;
+        self.core.set_banner(banner);
+    }
+
+    // The tests drive the core's steps through the view, as before the move.
+    #[cfg(test)]
+    fn select(&mut self, path: &Path) {
+        self.core.select(path);
+    }
+
+    #[cfg(test)]
+    fn session_detail(&self, id: SessionId) -> Option<&twenty2nd_proto::SessionDetail> {
+        self.core.session_detail(id)
+    }
+
+    #[cfg(test)]
+    fn start_refresh(&mut self) {
+        self.core.start_refresh();
+    }
+
+    #[cfg(test)]
+    fn save_now(&mut self) {
+        self.core.save_now();
+    }
+
+    #[cfg(test)]
+    fn forget_pane(&mut self, session: SessionId) {
+        self.core.forget_pane(session);
+    }
+
+    #[cfg(test)]
+    fn run_age(&self, session: SessionId, now: f64, now_unix: u64) -> Option<f64> {
+        self.core.run_age(session, now, now_unix)
+    }
+
+    #[cfg(test)]
+    fn poll_typing(&mut self, ctx: &egui::Context) {
+        if let Some(d) = self.core.poll_typing() {
+            ctx.request_repaint_after(d);
+        }
+    }
+
+    #[cfg(test)]
+    fn poll_spawns(&mut self) {
+        self.core.poll_spawns();
+    }
+
+    #[cfg(test)]
+    fn new_tab(&mut self) {
+        self.core.new_tab();
+    }
+
+    #[cfg(test)]
+    fn kill(&mut self, id: SessionId) {
+        self.core.kill(id);
+    }
+
+    #[cfg(test)]
+    fn attach(&mut self, id: SessionId) {
+        self.core.attach(id);
+    }
+
+    #[cfg(test)]
+    fn apply_sessions(&mut self, sessions: Vec<twenty2nd_proto::SessionInfo>, ctx: &egui::Context) {
+        if let Some(d) = self.core.apply_sessions(sessions) {
+            ctx.request_repaint_after(d);
+        }
+        self.sync_views();
+    }
+
+    /// Drop the views of sessions whose terminal state the core has dropped.
+    fn sync_views(&mut self) {
+        let terminals = &self.core.terminals;
+        self.views.retain(|id, _| terminals.contains_key(id));
+    }
+
+    /// Feed the core the watched session (keyboard focus, not behind CHANGES, in a focused
+    /// window; unknown focus counts as focused, as for notifications) and egui's clock.
+    fn update_pane_statuses(&mut self, ctx: &egui::Context) {
+        let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let focused = self.focused_session_now().filter(|_| window);
+        let now = ctx.input(|i| i.time);
+        self.core.update_pane_statuses(focused, now);
     }
 
     /// Accounts for this run (default: none, shells are plain login shells).
     pub fn set_accounts(&mut self, accounts: AccountsPanel) {
-        self.accounts = accounts;
-    }
-
-    /// Learn the current epoch; on a change, every session id the view holds is dead.
-    fn check_epoch(&mut self, ctx: &egui::Context) {
-        match (self.epoch_fn)() {
-            None => {
-                self.epoch_pending = true;
-                // Unknown lineage: no pid or uptime may stay on screen.
-                self.details.clear();
-                self.details_poll = None;
-                ctx.request_repaint_after(EPOCH_RETRY);
-            }
-            Some(e) => {
-                let changed = self.epoch.is_some_and(|old| old != e);
-                if self.epoch != Some(e) {
-                    self.set_epoch(Some(e));
-                }
-                if !self.bound {
-                    self.bind_layout(e);
-                    return;
-                }
-                self.epoch_pending = false;
-                if changed {
-                    self.on_new_epoch();
-                }
-            }
-        }
-    }
-
-    /// A different daemon lineage: its sessions are not ours, even where ids match. Drop
-    /// every pane's session (never detach or kill them: those ids now name other sessions),
-    /// reconcile, and give the selected worktree a fresh shell.
-    fn on_new_epoch(&mut self) {
-        self.views.clear();
-        self.attached.clear();
-        self.infos.clear();
-        self.details.clear();
-        self.details_poll = None;
-        self.sessions_poll = None;
-        // Shells still starting may land in either lineage; the next poll adopts any that
-        // exists in the new one as an orphan tab.
-        self.pending_spawns.clear();
-        self.fresh_spawns.clear();
-        self.typing.clear();
-        // Kills under the old epoch: whatever they report is about another lineage.
-        self.closing.clear();
-        // Another lineage reuses ids: no launch record may carry over to a new session.
-        self.agent_accounts = Default::default();
-        self.sessions_gen += 1;
-        layout::reconcile(&mut self.layout, &[]);
-        self.layout.epoch = self.epoch;
-        self.mark_changed();
-        self.infos_at = None;
-        self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
-        if let Some(sel) = self.layout.selected.clone() {
-            if self.snapshot.find(&sel).is_some() {
-                self.new_tab();
-            }
-        }
-    }
-
-    fn start_refresh(&mut self) {
-        let ws = Arc::clone(&self.ws);
-        self.refreshing = Some(self.jobs.spawn(move || load_snapshot(&*ws)));
-        self.last_refresh = Some(Instant::now());
-    }
-
-    fn mark_changed(&mut self) {
-        self.changed_at = Some(Instant::now());
+        self.core.accounts = accounts;
     }
 
     /// The sidebar is hidden (saved in `layout.json`).
     pub fn sidebar_hidden(&self) -> bool {
-        self.layout.sidebar_hidden
-    }
-
-    /// A tab zoomed on a pane whose session exits while zoomed shows its split again. A pane
-    /// that had already exited can be zoomed (to read its output) and stays so.
-    fn clear_exited_zooms(&mut self) {
-        let infos = &self.infos;
-        let was_alive = &self.zoomed_alive;
-        let mut alive = BTreeSet::new();
-        for wt in self.layout.worktrees.values_mut() {
-            for tab in wt.tabs_mut() {
-                let Some(zoomed) = tab.zoomed else { continue };
-                let Some(session) = tab
-                    .leaves()
-                    .into_iter()
-                    .find(|(p, _)| *p == zoomed)
-                    .map(|(_, s)| s)
-                else {
-                    continue;
-                };
-                match infos.get(&session).map(|i| i.exit.is_some()) {
-                    Some(false) => {
-                        alive.insert(session);
-                    }
-                    Some(true) if was_alive.contains(&session) => tab.zoomed = None,
-                    _ => {}
-                }
-            }
-        }
-        self.zoomed_alive = alive;
+        self.core.layout.sidebar_hidden
     }
 
     /// Use `settings` (loaded from `root/settings.json`) from the next frame on.
@@ -876,7 +461,7 @@ impl WorkspaceView {
 
     /// The Settings window's daemon row.
     pub fn daemon_row(&self) -> DaemonRow {
-        let state = if self.epoch_pending {
+        let state = if self.core.epoch_pending {
             DaemonState::Reconnecting
         } else if self.in_process {
             DaemonState::InProcess
@@ -885,7 +470,7 @@ impl WorkspaceView {
         };
         DaemonRow {
             state,
-            terminals: self.terminal_count(),
+            terminals: self.core.terminal_count(),
         }
     }
 
@@ -913,13 +498,6 @@ impl WorkspaceView {
         }
     }
 
-    fn save_now(&mut self) {
-        if let Err(e) = layout::save(&self.layout_path, &self.layout) {
-            eprintln!("22nd: saving layout failed: {e}");
-        }
-        self.changed_at = None;
-    }
-
     /// Draw the frame for Glass (`on`: the window clears to transparent this frame) or
     /// Classic.
     pub fn set_glass(&mut self, on: bool) {
@@ -941,11 +519,10 @@ impl WorkspaceView {
         self.icon_sync
             .sync(&ctx, want, &mut crate::app_icon::PlatformSink);
         fonts::set_ui_text_size(self.prefs.ui_text_size);
-        self.check_epoch(&ctx);
-        self.poll_spawns();
-        self.poll_closing();
-        self.poll_typing(&ctx);
-        self.poll_jobs();
+        // The epoch, spawns, kills, typing and the snapshot (`WorkspaceCore::tick`'s order).
+        if let Some(d) = self.core.tick_jobs() {
+            ctx.request_repaint_after(d);
+        }
         self.poll_accounts(&ctx);
         let focus_gained = ui.input(|i| {
             i.events
@@ -953,21 +530,16 @@ impl WorkspaceView {
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         });
         if focus_gained {
-            self.accounts.on_focus_gained();
+            self.core.accounts.on_focus_gained();
         }
-        if self.refreshing.is_none() && refresh_due(self.last_refresh, now, focus_gained) {
-            self.start_refresh();
+        // The refresh, the sessions poll, exited zooms and the details poll.
+        if let Some(d) = self.core.tick_sessions(now, focus_gained) {
+            ctx.request_repaint_after(d);
         }
-        ctx.request_repaint_after(REFRESH_INTERVAL);
-        self.poll_sessions(now, &ctx);
-        self.clear_exited_zooms();
-        self.poll_details(now);
+        self.sync_views();
         self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
-        if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
-            self.started = true;
-            self.initial_selection();
-        }
+        self.core.maybe_start();
 
         // Cmd+Q quits from anywhere, dialog or not.
         if ui.input(|i| {
@@ -977,9 +549,9 @@ impl WorkspaceView {
         }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.accounts.set_agent_counts(
-            self.agent_accounts.counts(),
-            self.agent_accounts.unknown_counts(),
+        self.core.accounts.set_agent_counts(
+            self.core.agent_accounts.counts(),
+            self.core.agent_accounts.unknown_counts(),
         );
         self.update_pane_statuses(ui.ctx());
         if self.dialog.is_none() && !self.accounts_band_here() {
@@ -991,7 +563,7 @@ impl WorkspaceView {
                     command,
                     Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
                 );
-                if self.epoch_pending && !sessionless {
+                if self.core.epoch_pending && !sessionless {
                     continue;
                 }
                 if self.launcher.is_some() {
@@ -1019,7 +591,7 @@ impl WorkspaceView {
         }
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
-            if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
+            if chrome::title_cell(ui, frame.title_cell, hidden) && !self.core.epoch_pending {
                 self.run(Command::ToggleSidebar);
             }
         }
@@ -1029,7 +601,7 @@ impl WorkspaceView {
         self.reveal_selected = false;
         if !hidden {
             for action in sidebar::show(ui, side, &model) {
-                if !self.epoch_pending {
+                if !self.core.epoch_pending {
                     self.sidebar_action(action);
                 }
             }
@@ -1060,8 +632,8 @@ impl WorkspaceView {
         // the page or closing Settings cancels an open one.
         let accounts_page =
             self.settings_window.is_open() && self.settings_window.page() == Page::Accounts;
-        if self.accounts.has_dialog() && !accounts_page {
-            self.accounts.cancel_dialog();
+        if self.core.accounts.has_dialog() && !accounts_page {
+            self.core.accounts.cancel_dialog();
         }
     }
 
@@ -1069,7 +641,7 @@ impl WorkspaceView {
     /// keyboard. The bands live on the Settings Accounts page: in Settings' own native window
     /// they leave the main window's keys alone; the in-window sheet covers this window.
     fn accounts_band_here(&self) -> bool {
-        self.accounts.has_dialog()
+        self.core.accounts.has_dialog()
             && self.settings_window.host() == crate::settings_window::host::Host::Sheet
     }
 
@@ -1092,7 +664,7 @@ impl WorkspaceView {
         let mut cx = PageCx {
             settings: &mut settings,
             rows: &mut rows,
-            accounts: &mut self.accounts,
+            accounts: &mut self.core.accounts,
             notify: &mut self.notify,
             data_root: &data_root,
             platform: self.platform,
@@ -1116,60 +688,28 @@ impl WorkspaceView {
                 ctx.request_repaint_after(due - now);
             }
         }
-        if let Some(at) = self.changed_at {
-            let due = at + SAVE_DEBOUNCE;
-            if now >= due {
-                self.save_now();
-            } else {
-                ctx.request_repaint_after(due - now);
-            }
-        }
-    }
-
-    fn poll_jobs(&mut self) {
-        if let Some(h) = &mut self.refreshing {
-            if let Some(snapshot) = h.try_take() {
-                self.snapshot = snapshot;
-                self.refreshing = None;
-                if let Some(path) = self.pending_select.take() {
-                    self.select(&path);
-                }
-                let gone = self.layout.selected.as_ref().is_some_and(|s| {
-                    self.snapshot.find(s).is_none() && !self.layout.worktrees.contains_key(s)
-                });
-                if self.started && (self.layout.selected.is_none() || gone) {
-                    self.initial_selection();
-                }
-            }
-        }
-        if let Some(h) = &mut self.removing {
-            if let Some(result) = h.try_take() {
-                self.removing = None;
-                if let Err(e) = result {
-                    self.message = Some(e.to_string());
-                }
-                self.start_refresh();
-            }
+        if let Some(d) = self.core.maybe_save(now) {
+            ctx.request_repaint_after(d);
         }
     }
 
     fn poll_accounts(&mut self, ctx: &egui::Context) {
-        self.accounts.poll();
-        if let Some(m) = self.accounts.take_messages().pop() {
-            self.message = Some(m);
+        self.core.accounts.poll();
+        if let Some(m) = self.core.accounts.take_messages().pop() {
+            self.core.message = Some(m);
         }
-        for (tool, id) in self.accounts.take_logins() {
+        for (tool, id) in self.core.accounts.take_logins() {
             // An accepted login brings the main window (its new tab) in front of Settings,
             // which stays open; a refusal leaves the reason on the Accounts page.
             match self.login_tab(tool, id) {
                 Ok(()) => {
-                    self.accounts.login_started();
+                    self.core.accounts.login_started();
                     self.changes = None; // the login tab's prompts must be visible
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 }
                 Err(why) => {
-                    self.message = Some(why.clone());
-                    self.accounts.login_failed(why);
+                    self.core.message = Some(why.clone());
+                    self.core.accounts.login_failed(why);
                 }
             }
         }
@@ -1178,428 +718,47 @@ impl WorkspaceView {
     /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
     /// account's login command.
     fn login_tab(&mut self, tool: Tool, id: AccountId) -> Result<(), String> {
-        if self.epoch_pending {
+        if self.core.epoch_pending {
             return Err("waiting for the daemon".to_owned());
         }
-        if self.accounts.source().installed_home().is_none() {
+        if self.core.accounts.source().installed_home().is_none() {
             return Err(format!("{}: cannot log in", accounts_panel::UNAVAILABLE));
         }
-        let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
+        let Some(cwd) = self
+            .core
+            .layout
+            .selected
+            .clone()
+            .or_else(|| self.core.home.clone())
+        else {
             return Err("no folder to open the login tab in".to_owned());
         };
-        let source = self.accounts.source().clone();
+        let source = self.core.accounts.source().clone();
         let tag = tag_of(&cwd);
         let dir = cwd.clone();
-        let placeholder = self.spawn_session(tag.clone(), move |backend| {
+        let placeholder = self.core.spawn_session(tag.clone(), move |backend| {
             let home = source
                 .installed_home()
                 .ok_or_else(|| anyhow::anyhow!(accounts_panel::UNAVAILABLE))?;
             login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
         });
-        let pane = self.layout.alloc_pane();
-        self.layout
+        let pane = self.core.layout.alloc_pane();
+        self.core
+            .layout
             .worktrees
             .entry(cwd.clone())
             .or_default()
             .open_tab(Tab::new(pane, placeholder));
-        self.mark_changed();
-        if self.layout.selected.as_deref() != Some(cwd.as_path()) {
-            self.select(&cwd);
+        self.core.mark_changed();
+        if self.core.layout.selected.as_deref() != Some(cwd.as_path()) {
+            self.core.select(&cwd);
         }
         Ok(())
     }
 
-    /// Ask the backend for its sessions on `session_jobs` (at most every 500 ms, on frames
-    /// that happen anyway) and reconcile with the answer, unless the epoch or this view's
-    /// own sessions changed while it was on its way.
-    fn poll_sessions(&mut self, now: Instant, ctx: &egui::Context) {
-        if let Some((tag, h)) = &mut self.sessions_poll {
-            let tag = *tag;
-            if let Some(result) = h.try_take() {
-                self.sessions_poll = None;
-                let current = (self.epoch, self.sessions_gen);
-                if let (Ok(sessions), false) = (result, self.epoch_pending || tag != current) {
-                    self.apply_sessions(sessions, ctx);
-                }
-            }
-        }
-        if self.epoch_pending || self.sessions_poll.is_some() {
-            return;
-        }
-        if self.infos_at.is_some_and(|t| now - t < SESSIONS_POLL) {
-            return;
-        }
-        self.infos_at = Some(now);
-        let backend = Arc::clone(&self.scoped);
-        let tag = (self.epoch, self.sessions_gen);
-        self.sessions_poll = Some((tag, self.session_jobs.spawn(move || backend.sessions())));
-    }
-
-    /// The session's foreground program (basename), pid and start time, as of the last
-    /// refresh (at most about a second old); `None` while unknown, after the program or
-    /// session is gone, or for a session this view does not fetch (not in the selected
-    /// worktree).
-    pub fn session_detail(&self, id: SessionId) -> Option<&SessionDetail> {
-        self.details.get(&id)
-    }
-
-    /// Ask the (epoch-scoped) backend for the selected worktree's sessions' details on
-    /// `session_jobs`, once per `DETAIL_POLL`, and keep the answer unless the epoch or this
-    /// view's own sessions changed while it was on its way.
-    fn poll_details(&mut self, now: Instant) {
-        if let Some((tag, h)) = &mut self.details_poll {
-            let tag = *tag;
-            match h.poll() {
-                JobPoll::Pending => return,
-                JobPoll::Gone => self.details_poll = None,
-                JobPoll::Ready(list) => {
-                    self.details_poll = None;
-                    if !self.epoch_pending && tag == (self.epoch, self.sessions_gen) {
-                        for (id, d) in list {
-                            match d {
-                                Some(d) => self.details.insert(id, d),
-                                None => self.details.remove(&id),
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        if self.epoch_pending || self.details_at.is_some_and(|t| now - t < self.detail_every) {
-            return;
-        }
-        let ids: Vec<SessionId> = self
-            .layout
-            .selected
-            .as_deref()
-            .map(|wt| self.sessions_of(wt))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| self.infos.contains_key(id))
-            .collect();
-        self.details.retain(|id, _| ids.contains(id));
-        if ids.is_empty() {
-            return;
-        }
-        self.details_at = Some(now);
-        let backend = Arc::clone(&self.scoped);
-        let tag = (self.epoch, self.sessions_gen);
-        self.details_poll = Some((
-            tag,
-            self.session_jobs
-                .spawn(move || ids.into_iter().map(|id| (id, backend.detail(id))).collect()),
-        ));
-    }
-
-    fn apply_sessions(&mut self, sessions: Vec<SessionInfo>, ctx: &egui::Context) {
-        let before = self.layout.clone();
-        let starting: BTreeSet<SessionId> =
-            self.pending_spawns.iter().map(|p| p.placeholder).collect();
-        layout::reconcile_keeping(&mut self.layout, &sessions, &starting);
-        if self.layout != before {
-            self.mark_changed();
-        }
-        self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();
-        // The list postdates every spawn counted so far (a refresh from before one is dropped).
-        self.fresh_spawns.clear();
-        let accounts = &self.accounts;
-        self.agent_accounts.observe(
-            self.infos.values().map(|i| {
-                let tool = i.status.agent.map(|a| match a {
-                    AgentKind::Claude => Tool::Claude,
-                    AgentKind::Codex => Tool::Codex,
-                });
-                (i.id, tool)
-            }),
-            |tool| accounts.selection_of(tool),
-            Instant::now(),
-        );
-        let infos = &self.infos;
-        self.views.retain(|id, _| infos.contains_key(id));
-        self.details.retain(|id, _| infos.contains_key(id));
-        self.attached.retain(|id| infos.contains_key(id));
-        // Agent state can change without output (running → waiting), so poll while any runs.
-        if self.infos.values().any(|i| i.status.agent.is_some()) {
-            ctx.request_repaint_after(AGENT_POLL);
-        }
-    }
-
-    /// Worktree paths in sidebar order (collapsed repos skipped), then `other` entries.
-    fn worktree_order(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self
-            .snapshot
-            .repos
-            .iter()
-            .filter(|r| !self.layout.collapsed.contains(&r.repo.root))
-            .flat_map(|r| r.worktrees.iter().map(|w| w.worktree.path.clone()))
-            .collect();
-        out.extend(self.other_keys());
-        out
-    }
-
-    fn other_keys(&self) -> Vec<PathBuf> {
-        self.layout
-            .worktrees
-            .keys()
-            .filter(|k| self.snapshot.find(k).is_none())
-            .cloned()
-            .collect()
-    }
-
-    fn initial_selection(&mut self) {
-        let selected =
-            self.layout.selected.clone().filter(|p| {
-                self.snapshot.find(p).is_some() || self.layout.worktrees.contains_key(p)
-            });
-        let target = selected.or_else(|| self.worktree_order().into_iter().next());
-        self.layout.selected = None;
-        if let Some(path) = target {
-            self.select(&path);
-        }
-    }
-
-    fn sessions_of(&self, wt: &Path) -> Vec<SessionId> {
-        self.layout
-            .worktrees
-            .get(wt)
-            .map(|w| {
-                w.tabs()
-                    .flat_map(|t| t.leaves().into_iter().map(|(_, s)| s))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Make `path` the selected worktree: detach the old one's sessions, attach the new one's,
-    /// and open a shell if it has no tabs.
-    fn select(&mut self, path: &Path) {
-        if self.layout.selected.as_deref() == Some(path) {
-            return;
-        }
-        if let Some(old) = self.layout.selected.clone() {
-            for id in self.sessions_of(&old) {
-                if self.attached.remove(&id) && !self.epoch_pending {
-                    self.scoped.detach(id);
-                }
-            }
-        }
-        self.layout.selected = Some(path.to_owned());
-        for id in self.sessions_of(path) {
-            self.attach(id);
-        }
-        self.mark_changed();
-        let has_tabs = self
-            .layout
-            .worktrees
-            .get(path)
-            .is_some_and(|w| !w.is_empty());
-        if !has_tabs && self.snapshot.find(path).is_some() {
-            self.new_tab();
-        }
-    }
-
-    /// Attach is send-only on the daemon client: at worst one write timeout per frame (a
-    /// failed write drops the connection, and later sends fail at once).
-    fn attach(&mut self, id: SessionId) {
-        if self.attached.contains(&id) || self.epoch_pending || is_provisional(id) {
-            return;
-        }
-        match self.scoped.attach(id) {
-            Ok(()) => {
-                self.attached.insert(id);
-            }
-            Err(e) => self.message = Some(format!("attach failed: {e:#}")),
-        }
-    }
-
-    fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
-        self.spawn_shell_typing(wt, None)
-    }
-
-    /// A shell in `wt`; `typed` is a line to type once its prompt shows (an agent command)
-    /// with the agent and account it starts.
-    fn spawn_shell_typing(&mut self, wt: &Path, typed: Option<Typed>) -> Option<SessionId> {
-        if self.epoch_pending {
-            self.message = Some("waiting for the daemon".to_owned());
-            return None;
-        }
-        let source = self.accounts.source().clone();
-        let cwd = wt.to_owned();
-        let tag = tag_of(wt);
-        Some(self.spawn_session(tag.clone(), move |backend| {
-            let spec = SpawnSpec {
-                command: source.spec(&cwd),
-                tag,
-            };
-            let id = backend.spawn(spec, SPAWN_SIZE)?;
-            Ok(match typed {
-                Some((line, tool, launched)) => Spawned {
-                    id,
-                    type_when_ready: Some(line),
-                    launch: Some((tool, launched)),
-                },
-                None => Spawned {
-                    id,
-                    type_when_ready: None,
-                    launch: None,
-                },
-            })
-        }))
-    }
-
-    /// Run `start` (a spawn, maybe followed by writes) on `session_jobs` and return the
-    /// placeholder id its pane shows until the real id arrives (`poll_spawns`). Spawn is a
-    /// request/response with the daemon, so it never runs on the UI thread.
-    fn spawn_session(
-        &mut self,
-        tag: String,
-        start: impl FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send + 'static,
-    ) -> SessionId {
-        let placeholder = self.next_placeholder;
-        self.next_placeholder -= 1;
-        let mut job = SpawnJob::Queued(Box::new(start));
-        if self.accounts.settled() {
-            job = self.start_job(job);
-        }
-        self.pending_spawns.push(PendingSpawn {
-            placeholder,
-            epoch: self.epoch,
-            tag,
-            cancelled: false,
-            job,
-        });
-        self.sessions_gen += 1;
-        placeholder
-    }
-
-    /// Run a queued spawn on `session_jobs`.
-    fn start_job(&self, job: SpawnJob) -> SpawnJob {
-        match job {
-            SpawnJob::Queued(start) => {
-                let backend = Arc::clone(&self.backend);
-                SpawnJob::Running(self.session_jobs.spawn(move || start(&*backend)))
-            }
-            running => running,
-        }
-    }
-
-    /// Start queued spawns once account install has settled, and swap placeholders for the
-    /// ids of shells that have started.
-    fn poll_spawns(&mut self) {
-        if self.accounts.settled() {
-            let pending = std::mem::take(&mut self.pending_spawns);
-            self.pending_spawns = pending
-                .into_iter()
-                // A pane closed while its shell waited: never start it.
-                .filter(|p| !(p.cancelled && matches!(p.job, SpawnJob::Queued(_))))
-                .map(|mut p| {
-                    p.job = self.start_job(p.job);
-                    p
-                })
-                .collect();
-        }
-        let mut done = Vec::new();
-        self.pending_spawns.retain_mut(|p| match &mut p.job {
-            SpawnJob::Running(h) => match h.try_take() {
-                Some(r) => {
-                    done.push((p.placeholder, p.epoch, p.cancelled, r));
-                    false
-                }
-                None => true,
-            },
-            SpawnJob::Queued(_) => true,
-        });
-        for (placeholder, epoch, cancelled, result) in done {
-            self.sessions_gen += 1;
-            self.infos_at = None;
-            let stale = epoch != self.epoch || self.epoch_pending;
-            match result {
-                Ok(Spawned {
-                    id,
-                    type_when_ready,
-                    launch,
-                }) if !cancelled && !stale => {
-                    let shown = self
-                        .layout
-                        .worktrees
-                        .values_mut()
-                        .flat_map(|w| w.tabs_mut())
-                        .any(|t| t.replace_session(placeholder, id));
-                    if shown {
-                        self.fresh_spawns.insert(id);
-                        self.attach(id);
-                        self.mark_changed();
-                        if let Some((tool, launched)) = launch {
-                            self.agent_accounts.expect(id, tool, launched);
-                        }
-                        if let Some(bytes) = type_when_ready {
-                            self.typing.push(PendingTyping {
-                                id,
-                                bytes,
-                                deadline: Instant::now() + self.type_wait,
-                            });
-                        }
-                    } else {
-                        self.stop_session(id);
-                    }
-                }
-                // The pane was closed meanwhile: the shell is not wanted.
-                Ok(Spawned { id, .. }) if cancelled && !stale => self.stop_session(id),
-                // Another epoch now: the id may not be ours; the poll adopts it if it is.
-                Ok(_) => self.forget_pane(placeholder),
-                Err(e) => {
-                    self.message = Some(format!("could not start a shell: {e:#}"));
-                    self.forget_pane(placeholder);
-                }
-            }
-        }
-    }
-
-    /// Type waiting login commands once their shell shows its prompt (or after `type_wait`).
-    /// `screen` reads the local mirror and `write` is send-only, so this never blocks a frame.
-    fn poll_typing(&mut self, ctx: &egui::Context) {
-        if self.typing.is_empty() || self.epoch_pending {
-            return;
-        }
-        let now = Instant::now();
-        let mut ready = Vec::new();
-        self.typing.retain(|t| {
-            let shown = self.scoped.screen(t.id).is_some_and(|s| has_output(&s));
-            if shown || now >= t.deadline {
-                ready.push((t.id, t.bytes.clone()));
-                false
-            } else {
-                true
-            }
-        });
-        for (id, bytes) in ready {
-            if let Err(e) = self.scoped.write(id, &bytes) {
-                self.message = Some(format!("could not type the login command: {e:#}"));
-            }
-        }
-        if !self.typing.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-    }
-
-    /// Remove the pane showing `session` from the layout (no backend call).
-    fn forget_pane(&mut self, session: SessionId) {
-        for wt in self.layout.worktrees.values_mut() {
-            wt.retain_tabs(|tab| {
-                let pane = tab.leaves().into_iter().find(|(_, s)| *s == session);
-                match pane {
-                    Some((pane, _)) => !tab.close(pane).is_some_and(|c| c.tab_now_empty),
-                    None => true,
-                }
-            });
-        }
-        self.layout.worktrees.retain(|_, w| !w.is_empty());
-        self.mark_changed();
-    }
-
     fn selected_tabs_mut(&mut self) -> Option<&mut crate::layout::WorktreeTabs> {
-        let sel = self.layout.selected.clone()?;
-        self.layout.worktrees.get_mut(&sel)
+        let sel = self.core.layout.selected.clone()?;
+        self.core.layout.worktrees.get_mut(&sel)
     }
 
     /// The focused group's active tab.
@@ -1632,10 +791,11 @@ impl WorkspaceView {
     /// The focused group's pane area in the last frame.
     fn focused_body(&self) -> Rect {
         let focused = self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
             .map(|w| w.focused);
         self.pane_areas
             .iter()
@@ -1643,39 +803,17 @@ impl WorkspaceView {
             .map_or(self.panes_area, |(_, r)| *r)
     }
 
-    fn new_tab(&mut self) {
-        self.open_shell_tab(None);
-    }
-
-    /// A new tab in the focused group of the selected worktree: a plain shell, or one that
-    /// then types `typed` (an agent command).
-    fn open_shell_tab(&mut self, typed: Option<Typed>) {
-        let Some(sel) = self.layout.selected.clone() else {
-            return;
-        };
-        let Some(id) = self.spawn_shell_typing(&sel, typed) else {
-            return;
-        };
-        let pane = self.layout.alloc_pane();
-        self.layout
-            .worktrees
-            .entry(sel)
-            .or_default()
-            .open_tab(Tab::new(pane, id));
-        self.mark_changed();
-    }
-
     /// A new tab group with a fresh shell on `side` of the focused group (⌘\, ⌘⇧\, the
     /// bar's split plates).
     fn split_group(&mut self, side: Side) {
         let area = self.groups_area;
         let position = self.prefs.tab_bar_position;
-        let Some(sel) = self.layout.selected.clone() else {
+        let Some(sel) = self.core.layout.selected.clone() else {
             return;
         };
         // No layout yet (as for ⌘T): start with one empty group, which the split fills and
         // which then collapses into the new one.
-        let wt = self.layout.worktrees.entry(sel.clone()).or_default();
+        let wt = self.core.layout.worktrees.entry(sel.clone()).or_default();
         let target = wt.focused;
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
@@ -1689,14 +827,14 @@ impl WorkspaceView {
             )
             .is_none()
         {
-            self.message = Some("group too small to split".to_owned());
+            self.core.message = Some("group too small to split".to_owned());
             return;
         }
-        let Some(id) = self.spawn_shell(&sel) else {
+        let Some(id) = self.core.spawn_shell(&sel) else {
             return;
         };
-        let pane = self.layout.alloc_pane();
-        if let Some(wt) = self.layout.worktrees.get_mut(&sel) {
+        let pane = self.core.layout.alloc_pane();
+        if let Some(wt) = self.core.layout.worktrees.get_mut(&sel) {
             wt.split_group(
                 target,
                 side,
@@ -1706,14 +844,14 @@ impl WorkspaceView {
             );
             wt.collapse_empty();
         }
-        self.mark_changed();
+        self.core.mark_changed();
     }
 
     /// Close group `group`: its tabs join the group beside it; no session stops.
     fn close_group(&mut self, group: GroupId) {
         if let Some(wt) = self.selected_tabs_mut() {
             if wt.close_group(group) {
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
     }
@@ -1721,7 +859,7 @@ impl WorkspaceView {
     fn step_group(&mut self, by: isize) {
         if let Some(wt) = self.selected_tabs_mut() {
             wt.focus_step(by);
-            self.mark_changed();
+            self.core.mark_changed();
         }
     }
 
@@ -1734,105 +872,20 @@ impl WorkspaceView {
         tab.zoomed = None;
         let mut trial = tab.clone();
         if !trial.split(dir, PaneId(u64::MAX), 0, area.to_core(), MIN_PANE.to_core()) {
-            self.message = Some("pane too small to split".to_owned());
+            self.core.message = Some("pane too small to split".to_owned());
             return;
         }
-        let Some(sel) = self.layout.selected.clone() else {
+        let Some(sel) = self.core.layout.selected.clone() else {
             return;
         };
-        let Some(id) = self.spawn_shell(&sel) else {
+        let Some(id) = self.core.spawn_shell(&sel) else {
             return;
         };
-        let pane = self.layout.alloc_pane();
+        let pane = self.core.layout.alloc_pane();
         if let Some(tab) = self.active_tab_mut() {
             tab.split(dir, pane, id, area.to_core(), MIN_PANE.to_core());
         }
-        self.mark_changed();
-    }
-
-    /// Close the pane showing `id` and stop its session. Callers check `epoch_pending` first:
-    /// with the epoch unknown an id may name another daemon's session. A shell still starting
-    /// is cancelled and its pane goes at once; a running session is killed off the UI thread
-    /// and its pane goes only once the kill is confirmed (`poll_closing`).
-    fn kill(&mut self, id: SessionId) {
-        if is_provisional(id) {
-            for p in self
-                .pending_spawns
-                .iter_mut()
-                .filter(|p| p.placeholder == id)
-            {
-                p.cancelled = true;
-            }
-            self.forget_pane(id);
-            self.sessions_gen += 1;
-        } else {
-            self.stop_session(id);
-        }
-    }
-
-    /// Kill `id` on `kill_jobs` (once, however often it is asked).
-    fn stop_session(&mut self, id: SessionId) {
-        if self.closing.iter().any(|c| c.id == id) {
-            return;
-        }
-        let backend = Arc::clone(&self.scoped);
-        let job = self.kill_jobs.spawn(move || backend.kill(id));
-        self.closing.push(Closing {
-            id,
-            epoch: self.epoch,
-            job,
-        });
-        self.sessions_gen += 1;
-        self.typing.retain(|t| t.id != id);
-    }
-
-    /// Finish kills: a confirmed one drops the session's pane; a refused or unanswered one
-    /// keeps it (the program may still be running) and says so.
-    fn poll_closing(&mut self) {
-        let mut done = Vec::new();
-        self.closing.retain_mut(|c| match c.job.poll() {
-            JobPoll::Pending => true,
-            JobPoll::Ready(r) => {
-                done.push((c.id, c.epoch, r));
-                false
-            }
-            JobPoll::Gone => {
-                done.push((
-                    c.id,
-                    c.epoch,
-                    Err(anyhow::anyhow!("the kill did not finish")),
-                ));
-                false
-            }
-        });
-        for (id, epoch, result) in done {
-            if epoch != self.epoch {
-                continue;
-            }
-            self.sessions_gen += 1;
-            self.infos_at = None;
-            match result {
-                Err(e) if !dialogs::already_gone(&e, id) => {
-                    self.message = Some(format!(
-                        "could not stop session {id}; it may still be running: {e:#}"
-                    ));
-                }
-                _ => {
-                    self.forget_pane(id);
-                    self.attached.remove(&id);
-                    self.views.remove(&id);
-                    self.infos.remove(&id);
-                    self.fresh_spawns.remove(&id);
-                }
-            }
-        }
-    }
-
-    fn agents_in(&self, sessions: impl Iterator<Item = SessionId>) -> usize {
-        sessions
-            .filter_map(|id| self.infos.get(&id))
-            .filter(|i| dialogs::close_needs_confirm(std::slice::from_ref(&i.status)))
-            .count()
+        self.core.mark_changed();
     }
 
     /// Close the focused pane, asking first when an agent runs in it.
@@ -1840,12 +893,12 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut().map(|t| t.clone()) else {
             return;
         };
-        let agents = self.agents_in(tab.focused_session().into_iter());
+        let agents = self.core.agents_in(tab.focused_session().into_iter());
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
                 panes: vec![tab.focused],
                 tab: false,
-                epoch: self.epoch,
+                epoch: self.core.epoch,
                 agents,
             });
         } else {
@@ -1856,10 +909,11 @@ impl WorkspaceView {
     /// Close tab `index` (default: active), asking first when agents run in it.
     fn request_close_tab(&mut self, index: Option<usize>) {
         let Some(wt) = self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
         else {
             return;
         };
@@ -1868,12 +922,14 @@ impl WorkspaceView {
         let Some(tab) = g.tabs.get(i) else {
             return;
         };
-        let agents = self.agents_in(tab.leaves().into_iter().map(|(_, s)| s));
+        let agents = self
+            .core
+            .agents_in(tab.leaves().into_iter().map(|(_, s)| s));
         if agents > 0 {
             self.dialog = Some(Dialog::Close {
                 panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
                 tab: true,
-                epoch: self.epoch,
+                epoch: self.core.epoch,
                 agents,
             });
         } else {
@@ -1884,7 +940,8 @@ impl WorkspaceView {
     /// The sessions the panes `panes` show now (a starting pane's placeholder may have become
     /// a real session), in any worktree and group; panes that are gone give nothing.
     fn sessions_of_panes(&self, panes: &[PaneId]) -> Vec<SessionId> {
-        self.layout
+        self.core
+            .layout
             .worktrees
             .values()
             .flat_map(|w| w.tabs())
@@ -1907,15 +964,15 @@ impl WorkspaceView {
         if self.refuse_while_pending() {
             return;
         }
-        if self.epoch != epoch {
-            self.message = Some("the daemon restarted: nothing was closed".to_owned());
+        if self.core.epoch != epoch {
+            self.core.message = Some("the daemon restarted: nothing was closed".to_owned());
             return;
         }
         let live = self.sessions_of_panes(&panes);
         if live.is_empty() {
             return;
         }
-        let now = self.agents_in(live.iter().copied());
+        let now = self.core.agents_in(live.iter().copied());
         if now > agents {
             self.dialog = Some(Dialog::Close {
                 panes,
@@ -1926,27 +983,27 @@ impl WorkspaceView {
             return;
         }
         for id in live {
-            self.kill(id);
+            self.core.kill(id);
         }
     }
 
     /// Closing needs a known epoch; otherwise the pane would be forgotten while its session
     /// lives on (and is adopted again by the next poll).
     fn refuse_while_pending(&mut self) -> bool {
-        if self.epoch_pending {
-            self.message = Some("waiting for the daemon".to_owned());
+        if self.core.epoch_pending {
+            self.core.message = Some("waiting for the daemon".to_owned());
         }
-        self.epoch_pending
+        self.core.epoch_pending
     }
 
     fn close_pane(&mut self) {
         if self.refuse_while_pending() {
             return;
         }
-        let Some(sel) = self.layout.selected.clone() else {
+        let Some(sel) = self.core.layout.selected.clone() else {
             return;
         };
-        let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
+        let Some(wt) = self.core.layout.worktrees.get_mut(&sel) else {
             return;
         };
         let Some(tab) = wt.active_tab() else {
@@ -1955,17 +1012,17 @@ impl WorkspaceView {
         let Some(session) = tab.focused_session() else {
             return;
         };
-        self.kill(session);
+        self.core.kill(session);
     }
 
     fn close_tab(&mut self, index: Option<usize>) {
         if self.refuse_while_pending() {
             return;
         }
-        let Some(sel) = self.layout.selected.clone() else {
+        let Some(sel) = self.core.layout.selected.clone() else {
             return;
         };
-        let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
+        let Some(wt) = self.core.layout.worktrees.get_mut(&sel) else {
             return;
         };
         let g = wt.focused_group();
@@ -1975,7 +1032,7 @@ impl WorkspaceView {
         };
         // Each pane goes once its session is stopped; the tab goes with its last pane.
         for (_, id) in tab.leaves() {
-            self.kill(id);
+            self.core.kill(id);
         }
     }
 
@@ -1985,17 +1042,18 @@ impl WorkspaceView {
             let n = g.tabs.len() as isize;
             if n > 0 {
                 g.active = (g.active as isize + by).rem_euclid(n) as usize;
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
     }
 
     fn step_worktree(&mut self, by: isize) {
-        let order = self.worktree_order();
+        let order = self.core.worktree_order();
         if order.is_empty() {
             return;
         }
         let i = self
+            .core
             .layout
             .selected
             .as_ref()
@@ -2004,7 +1062,7 @@ impl WorkspaceView {
                 (i as isize + by).rem_euclid(order.len() as isize) as usize
             });
         let path = order[i].clone();
-        self.select(&path);
+        self.core.select(&path);
         self.reveal_selected = true;
     }
 
@@ -2031,7 +1089,7 @@ impl WorkspaceView {
             }
         }
         match command {
-            Command::NewTab => self.new_tab(),
+            Command::NewTab => self.core.new_tab(),
             Command::OpenLauncher => self.open_launcher(None),
             Command::NewClaudeTab => self.launch_agent(Tool::Claude, None),
             Command::NewCodexTab => self.launch_agent(Tool::Codex, None),
@@ -2046,14 +1104,14 @@ impl WorkspaceView {
                     } else {
                         tab.focus_prev();
                     }
-                    self.mark_changed();
+                    self.core.mark_changed();
                 }
             }
             Command::NextTab => self.step_tab(1),
             Command::PrevTab => self.step_tab(-1),
             Command::SelectTab(i) => {
                 if self.selected_tabs_mut().is_some_and(|wt| wt.select_tab(i)) {
-                    self.mark_changed();
+                    self.core.mark_changed();
                 }
             }
             Command::SplitGroupRight => self.split_group(Side::Right),
@@ -2082,20 +1140,22 @@ impl WorkspaceView {
                 }
             }
             Command::ToggleSidebar => {
-                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                self.core.layout.sidebar_hidden = !self.core.layout.sidebar_hidden;
                 // The ⚙ popover hangs off the sidebar's footer.
                 self.popover.close();
-                self.mark_changed();
+                self.core.mark_changed();
             }
             Command::NewWorktree => {
                 let repo = self
+                    .core
                     .layout
                     .selected
                     .as_ref()
-                    .and_then(|s| self.snapshot.find(s))
+                    .and_then(|s| self.core.snapshot.find(s))
                     .map(|(r, _)| r.repo.clone())
                     .or_else(|| {
-                        self.snapshot
+                        self.core
+                            .snapshot
                             .repos
                             .iter()
                             .find(|r| r.repo.kind == RepoKind::Git)
@@ -2110,14 +1170,15 @@ impl WorkspaceView {
 
     /// Open the launcher under group `group`'s `+` (default: the focused group's).
     fn open_launcher(&mut self, group: Option<GroupId>) {
-        if self.epoch_pending {
+        if self.core.epoch_pending {
             return;
         }
         let group = group.or_else(|| {
-            self.layout
+            self.core
+                .layout
                 .selected
                 .as_ref()
-                .and_then(|s| self.layout.worktrees.get(s))
+                .and_then(|s| self.core.layout.worktrees.get(s))
                 .map(|w| w.focused)
         });
         let plate = group.and_then(|g| {
@@ -2159,9 +1220,9 @@ impl WorkspaceView {
 
     /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
     fn launcher_input(&self) -> launcher::Input {
-        let mut order = self.worktree_order();
+        let mut order = self.core.worktree_order();
         // The selected worktree's tabs first, then the rest in sidebar order.
-        if let Some(sel) = &self.layout.selected {
+        if let Some(sel) = &self.core.layout.selected {
             order.retain(|p| p != sel);
             order.insert(0, sel.clone());
         }
@@ -2173,7 +1234,7 @@ impl WorkspaceView {
                 Some(b) => format!("{repo}:{b}"),
                 None => repo.clone(),
             };
-            if let Some(wt) = self.layout.worktrees.get(path) {
+            if let Some(wt) = self.core.layout.worktrees.get(path) {
                 for tab in wt.tabs() {
                     let info = self.tab_info(tab);
                     let Some(&(pane, session)) = tab.leaves().first() else {
@@ -2193,7 +1254,7 @@ impl WorkspaceView {
                     });
                 }
             }
-            let state = controls::agent_badge(self.status_of(path));
+            let state = controls::agent_badge(self.core.status_of(path));
             worktrees.push(launcher::Entry {
                 target: launcher::Target::Worktree(path.clone()),
                 icon: Icon::FolderGit2,
@@ -2206,7 +1267,7 @@ impl WorkspaceView {
         launcher::Input {
             tabs,
             worktrees,
-            tools: self.accounts.states(),
+            tools: self.core.accounts.states(),
         }
     }
 
@@ -2216,7 +1277,7 @@ impl WorkspaceView {
         if self.launcher.is_none() {
             return;
         }
-        if self.dialog.is_some() || self.accounts_band_here() || self.epoch_pending {
+        if self.dialog.is_some() || self.accounts_band_here() || self.core.epoch_pending {
             self.launcher = None;
             return;
         }
@@ -2239,7 +1300,7 @@ impl WorkspaceView {
         match pick {
             Pick::Target(Target::Command(c)) => self.run(c),
             Pick::Target(Target::Worktree(path)) => {
-                self.select(&path);
+                self.core.select(&path);
                 self.reveal_selected = true;
             }
             Pick::Target(Target::Tab { worktree, pane }) => {
@@ -2248,7 +1309,7 @@ impl WorkspaceView {
             }
             Pick::Target(Target::Quick(Quick::Terminal)) => {
                 self.changes = None;
-                self.new_tab();
+                self.core.new_tab();
             }
             Pick::Target(Target::Quick(Quick::Agent(tool))) => self.launch_agent(tool, None),
             Pick::Account(tool, account) => self.launch_agent(tool, Some(account)),
@@ -2257,8 +1318,8 @@ impl WorkspaceView {
 
     /// Switch to worktree `worktree` and focus the tab holding `pane`, in whatever group.
     fn focus_tab(&mut self, worktree: &Path, pane: PaneId) {
-        self.select(worktree);
-        let Some(wt) = self.layout.worktrees.get_mut(worktree) else {
+        self.core.select(worktree);
+        let Some(wt) = self.core.layout.worktrees.get_mut(worktree) else {
             return;
         };
         let Some((group, index)) = wt.locate_pane(pane) else {
@@ -2268,7 +1329,7 @@ impl WorkspaceView {
         if let Some(g) = wt.group_mut(group) {
             g.active = index;
         }
-        self.mark_changed();
+        self.core.mark_changed();
     }
 
     /// A new tab in the focused group of the selected worktree that runs `tool`: with
@@ -2278,29 +1339,31 @@ impl WorkspaceView {
     fn launch_agent(&mut self, tool: Tool, account: Option<Selection>) {
         self.changes = None;
         let installed = self
+            .core
             .accounts
             .states()
             .iter()
             .any(|s| s.tool == tool && s.installed);
         if !installed {
-            self.message = Some(format!("{} is not installed", tool.name()));
+            self.core.message = Some(format!("{} is not installed", tool.name()));
             return;
         }
         // No accounts on this platform yet (Windows before W3): the bare command, which runs
         // with the system login.
-        if self.accounts.deferred() {
-            let line = crate::wiring::deferred_launch_line(tool, self.accounts.tool_exe(tool));
-            self.open_shell_tab(Some((line.into_bytes(), tool, Selection::System.into())));
+        if self.core.accounts.deferred() {
+            let line = crate::wiring::deferred_launch_line(tool, self.core.accounts.tool_exe(tool));
+            self.core
+                .open_shell_tab(Some((line.into_bytes(), tool, Selection::System.into())));
             return;
         }
         // One Selection decides both what is typed and what is recorded: the picker may move
         // before the shim runs, so the line always names the account explicitly.
-        let chosen = account.or_else(|| self.accounts.selection_of(tool));
+        let chosen = account.or_else(|| self.core.accounts.selection_of(tool));
         // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
         // quoted anyway.
         if let Some(Selection::Account(id)) = &chosen {
             if AccountId::parse(id.as_str()).is_err() {
-                self.message = Some("invalid account id".to_owned());
+                self.core.message = Some("invalid account id".to_owned());
                 return;
             }
         }
@@ -2314,23 +1377,24 @@ impl WorkspaceView {
                 // account override reaches the shim and not a stray `claude`. `env` takes the
                 // assignment as an argument, so csh-family and fish shells work as well as
                 // POSIX ones. A missing shim cancels the launch: nothing is typed or recorded.
-                let shim = match self.accounts.source().installed_home() {
+                let shim = match self.core.accounts.source().installed_home() {
                     Some(home) => home.layout().shim(tool),
                     None => {
-                        self.message = Some("accounts are not ready: nothing was launched".into());
+                        self.core.message =
+                            Some("accounts are not ready: nothing was launched".into());
                         return;
                     }
                 };
                 let shown = shim.to_string_lossy().into_owned();
                 if !shim.is_file() {
-                    self.message = Some(format!(
+                    self.core.message = Some(format!(
                         "the {} shim is missing ({shown}): nothing was launched",
                         tool.name()
                     ));
                     return;
                 }
                 if shown.contains(['\'', '\n', '\r']) {
-                    self.message = Some("the shim path cannot be typed safely".into());
+                    self.core.message = Some("the shim path cannot be typed safely".into());
                     return;
                 }
                 (
@@ -2349,12 +1413,13 @@ impl WorkspaceView {
                 crate::session_accounts::Launched::Unknown,
             ),
         };
-        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+        self.core
+            .open_shell_tab(Some((line.into_bytes(), tool, launched)));
     }
 
     /// Show the changes of the selected worktree over the main column.
     fn open_changes(&mut self) {
-        let Some(wt) = self.layout.selected.clone() else {
+        let Some(wt) = self.core.layout.selected.clone() else {
             return;
         };
         if self.changes.as_ref().map(DiffView::worktree) == Some(wt.as_path()) {
@@ -2364,7 +1429,7 @@ impl WorkspaceView {
         let label = branch.unwrap_or_else(|| wt.display().to_string());
         let jobs = self
             .changes_jobs
-            .get_or_insert_with(|| self.jobs.sibling())
+            .get_or_insert_with(|| self.core.jobs.sibling())
             .clone();
         self.changes_opens += 1;
         self.changes = Some(DiffView::open(jobs, wt, label));
@@ -2377,10 +1442,10 @@ impl WorkspaceView {
         if self.changes.is_none() {
             return false;
         }
-        if self.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
+        if self.core.layout.selected.as_deref() != self.changes.as_ref().map(DiffView::worktree) {
             // Wait for the selection to rest: each step would otherwise start a git run.
             let now = Instant::now();
-            let Some(target) = self.layout.selected.clone() else {
+            let Some(target) = self.core.layout.selected.clone() else {
                 self.changes = None;
                 return false;
             };
@@ -2423,7 +1488,7 @@ impl WorkspaceView {
             );
             let slot = chrome::toggle_rect(chrome::bar_toggle_slot(head));
             let hidden = self.sidebar_hidden();
-            if chrome::sidebar_toggle(ui, slot, self.platform, hidden) && !self.epoch_pending {
+            if chrome::sidebar_toggle(ui, slot, self.platform, hidden) && !self.core.epoch_pending {
                 self.run(Command::ToggleSidebar);
             }
         }
@@ -2432,35 +1497,35 @@ impl WorkspaceView {
 
     fn sidebar_action(&mut self, action: SidebarAction) {
         match action {
-            SidebarAction::Select(path) => self.select(&path),
+            SidebarAction::Select(path) => self.core.select(&path),
             SidebarAction::ToggleCollapse(root) => {
-                if let Some(i) = self.layout.collapsed.iter().position(|p| *p == root) {
-                    self.layout.collapsed.remove(i);
+                if let Some(i) = self.core.layout.collapsed.iter().position(|p| *p == root) {
+                    self.core.layout.collapsed.remove(i);
                 } else {
-                    self.layout.collapsed.push(root);
+                    self.core.layout.collapsed.push(root);
                 }
-                self.mark_changed();
+                self.core.mark_changed();
             }
             SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
             SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
             SidebarAction::OpenChanges(path) => {
-                self.select(&path);
+                self.core.select(&path);
                 self.open_changes();
             }
             SidebarAction::RemoveRepo(root) => {
-                let ws = Arc::clone(&self.ws);
-                self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
+                let ws = Arc::clone(&self.core.ws);
+                self.core.removing = Some(self.core.jobs.spawn(move || ws.remove_repo(&root)));
             }
             SidebarAction::AddRepo => self.open_add_repo(),
             SidebarAction::Refresh => {
-                if self.refreshing.is_none() {
-                    self.start_refresh();
+                if self.core.refreshing.is_none() {
+                    self.core.start_refresh();
                 }
             }
             SidebarAction::OpenSettingsPopover => {
                 if self.popover.toggle() {
                     // Opens with every picker folded, over a closed launcher.
-                    self.accounts.close_picker();
+                    self.core.accounts.close_picker();
                     self.launcher = None;
                 }
             }
@@ -2482,9 +1547,9 @@ impl WorkspaceView {
         side: Rect,
         usage: &[crate::quota::ProviderUsage],
     ) {
-        if self.launcher.is_some() || self.dialog.is_some() || self.accounts.has_dialog() {
+        if self.launcher.is_some() || self.dialog.is_some() || self.core.accounts.has_dialog() {
             self.popover.close();
-            self.accounts.close_picker();
+            self.core.accounts.close_picker();
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
         let update = match self.updates.state() {
@@ -2493,7 +1558,7 @@ impl WorkspaceView {
         };
         let out = self
             .popover
-            .ui(ctx, gear, &mut self.accounts, usage, update.as_deref());
+            .ui(ctx, gear, &mut self.core.accounts, usage, update.as_deref());
         if out.update_details {
             self.settings_window.open(Some(Page::General));
         } else if out.manage {
@@ -2506,60 +1571,16 @@ impl WorkspaceView {
         }
     }
 
-    /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
-    /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
-    /// behind CHANGES, and the window is focused (unknown counts as
-    /// focused, as for notifications).
-    fn update_pane_statuses(&mut self, ctx: &egui::Context) {
-        let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        let focused = self.focused_session_now().filter(|_| window);
-        let mut next = HashMap::with_capacity(self.infos.len());
-        for (id, info) in &self.infos {
-            let status = self
-                .pane_tracker
-                .update(*id, &info.status, Some(*id) == focused);
-            next.insert(*id, status);
-        }
-        for id in self.pane_statuses.keys() {
-            if !next.contains_key(id) {
-                self.pane_tracker.forget(*id);
-            }
-        }
-        let now = ctx.input(|i| i.time);
-        for (id, s) in &next {
-            if *s == PaneStatus::Running {
-                self.run_since.entry(*id).or_insert(now);
-            }
-        }
-        self.run_since.retain(|id, _| {
-            matches!(
-                next.get(id),
-                Some(PaneStatus::Running | PaneStatus::Waiting)
-            )
-        });
-        self.pane_statuses = next;
-    }
-
-    /// The worktree's status: the most urgent of its sessions'.
-    fn status_of(&self, wt: &Path) -> PaneStatus {
-        let tag = tag_of(wt);
-        pane_status::most_urgent(
-            self.infos
-                .values()
-                .filter(|i| i.tag == tag)
-                .filter_map(|i| self.pane_statuses.get(&i.id).copied()),
-        )
-    }
-
     /// The worktree's mark: the most urgent of its sessions'.
     fn mark_of(&self, wt: &Path) -> Option<twenty2nd_ui::status_mark::MarkKind> {
-        self.status_of(wt).into()
+        self.core.status_of(wt).into()
     }
 
     /// The agent badge of session `id`'s pane (pane header, status-line fact, launcher), from
     /// the same tracked status as the sidebar marks; `None` without an agent.
     fn pane_badge(&self, id: SessionId) -> Option<BadgeAgent> {
-        self.pane_statuses
+        self.core
+            .pane_statuses
             .get(&id)
             .copied()
             .and_then(controls::agent_badge)
@@ -2567,7 +1588,7 @@ impl WorkspaceView {
 
     fn status_counts(&self) -> StatusCounts {
         let mut c = StatusCounts::default();
-        for s in self.pane_statuses.values() {
+        for s in self.core.pane_statuses.values() {
             match s {
                 PaneStatus::Running => c.running += 1,
                 PaneStatus::Waiting => c.waiting += 1,
@@ -2579,7 +1600,7 @@ impl WorkspaceView {
     }
 
     fn sidebar_model(&self) -> SidebarModel {
-        let selected = self.layout.selected.as_deref();
+        let selected = self.core.layout.selected.as_deref();
         let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| WorktreeRow {
             path: path.to_owned(),
             label,
@@ -2590,13 +1611,14 @@ impl WorkspaceView {
             deletable,
         };
         let repos = self
+            .core
             .snapshot
             .repos
             .iter()
             .map(|r| RepoRow {
                 name: r.repo.name.clone(),
                 root: r.repo.root.clone(),
-                collapsed: self.layout.collapsed.contains(&r.repo.root),
+                collapsed: self.core.layout.collapsed.contains(&r.repo.root),
                 can_branch: r.repo.kind == RepoKind::Git,
                 error: r.error.clone(),
                 lang: r.lang,
@@ -2620,29 +1642,36 @@ impl WorkspaceView {
             })
             .collect();
         let other = self
+            .core
             .other_keys()
             .iter()
-            .map(|p| row(p, tilde(p, self.home.as_deref()), None, false))
+            .map(|p| row(p, tilde(p, self.core.home.as_deref()), None, false))
             .collect();
-        let quota = self.accounts.active_usage();
-        let root_label = common_parent(self.snapshot.repos.iter().map(|r| r.repo.root.as_path()))
-            .map(|p| tilde(&p, self.home.as_deref()));
+        let quota = self.core.accounts.active_usage();
+        let root_label = common_parent(
+            self.core
+                .snapshot
+                .repos
+                .iter()
+                .map(|r| r.repo.root.as_path()),
+        )
+        .map(|p| tilde(&p, self.core.home.as_deref()));
         SidebarModel {
             repos,
             other,
             root_label,
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
-            footer_accounts: self.accounts.footer_accounts(),
+            footer_accounts: self.core.accounts.footer_accounts(),
             gear_badge: crate::quota::needs_attention(&quota, self.prefs.quota_warning_level)
-                || self.accounts.needs_attention()
+                || self.core.accounts.needs_attention()
                 || self.updates.update_available(),
             quota,
         }
     }
 
     fn name_of(&self, id: SessionId) -> String {
-        tabs::session_name(self.infos.get(&id), &self.shell)
+        tabs::session_name(self.core.infos.get(&id), &self.core.shell)
     }
 
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
@@ -2651,14 +1680,14 @@ impl WorkspaceView {
     fn tab_info(&self, t: &Tab) -> tabs::TabInfo {
         let focused = t.focused_session();
         let name = focused.map_or_else(String::new, |s| self.name_of(s));
-        let focused_info = focused.and_then(|s| self.infos.get(&s));
+        let focused_info = focused.and_then(|s| self.core.infos.get(&s));
         let title = focused.map_or_else(String::new, |_| {
-            tabs::display_title(focused_info, &self.shell)
+            tabs::display_title(focused_info, &self.core.shell)
         });
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
-            .filter_map(|(_, s)| self.infos.get(s))
+            .filter_map(|(_, s)| self.core.infos.get(s))
             .map(|i| i.status)
             .collect();
         tabs::TabInfo {
@@ -2669,7 +1698,7 @@ impl WorkspaceView {
             status: pane_status::most_urgent(
                 leaves
                     .iter()
-                    .filter_map(|(_, s)| self.pane_statuses.get(s).copied()),
+                    .filter_map(|(_, s)| self.core.pane_statuses.get(s).copied()),
             ),
             agent_running: dialogs::close_needs_confirm(&statuses),
         }
@@ -2698,7 +1727,7 @@ impl WorkspaceView {
                 let slot = chrome::bar_toggle_slot(strip);
                 drag.min.x = slot.max.x;
                 if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
-                    && !self.epoch_pending
+                    && !self.core.epoch_pending
                 {
                     self.run(Command::ToggleSidebar);
                 }
@@ -2712,6 +1741,7 @@ impl WorkspaceView {
         opts.platform = self.platform;
         opts.title_buttons = Some(tabs::TitleButtons {
             changes_dot: self
+                .core
                 .layout
                 .selected
                 .as_deref()
@@ -2725,13 +1755,13 @@ impl WorkspaceView {
             let slot = chrome::bar_toggle_slot(strip);
             let hidden = self.sidebar_hidden();
             if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
-                && !self.epoch_pending
+                && !self.core.epoch_pending
             {
                 self.run(Command::ToggleSidebar);
             }
         }
         // Window-wide: the keyboard stays with the group that had it.
-        if let Some(action) = action.filter(|_| !self.epoch_pending) {
+        if let Some(action) = action.filter(|_| !self.core.epoch_pending) {
             match action {
                 TabAction::Changes => self.run(Command::ToggleChanges),
                 TabAction::Launcher if self.launcher.is_none() => self.run(Command::OpenLauncher),
@@ -2752,11 +1782,12 @@ impl WorkspaceView {
         let opaque = if self.glass { main } else { column };
         ui.painter_at(column).rect_filled(opaque, 0.0, t().window);
         let wt = self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
-            .filter(|_| !self.epoch_pending);
+            .and_then(|s| self.core.layout.worktrees.get(s))
+            .filter(|_| !self.core.epoch_pending);
         let (rects, focused, n) = match wt {
             Some(wt) => (
                 wt.rects(column.to_core())
@@ -2837,12 +1868,12 @@ impl WorkspaceView {
             if let Some((pane, cmd)) = clicks.header {
                 // The buttons act on their own pane: focus it, then run the command.
                 self.focus_pane(group, pane);
-                self.mark_changed();
+                self.core.mark_changed();
                 self.run(cmd);
             }
             if let Some(pane) = clicks.focus {
                 self.focus_pane(group, pane);
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
         for (id, action) in actions {
@@ -2864,12 +1895,13 @@ impl WorkspaceView {
         (top_row, toggle, corner): (bool, bool, bool),
     ) -> (tabs::TabBarOptions, usize, Option<TabAction>) {
         let (infos, active) = match self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
             .and_then(|w| w.group(group))
-            .filter(|_| !self.epoch_pending)
+            .filter(|_| !self.core.epoch_pending)
         {
             Some(g) => (
                 g.tabs.iter().map(|t| self.tab_info(t)).collect::<Vec<_>>(),
@@ -2882,12 +1914,13 @@ impl WorkspaceView {
         opts.platform = self.platform;
         opts.title_buttons = corner.then(|| tabs::TitleButtons {
             changes_dot: self
+                .core
                 .layout
                 .selected
                 .as_deref()
                 .is_some_and(|wt| self.header_parts(wt).2),
         });
-        opts.drag_source = (!self.epoch_pending).then_some(group.0);
+        opts.drag_source = (!self.core.epoch_pending).then_some(group.0);
         opts.drag_window = top_row;
         opts.show_status = self.prefs.status_on_tabs;
         opts.icons = self.prefs.coloured_tab_icons;
@@ -2914,7 +1947,7 @@ impl WorkspaceView {
             let slot = chrome::bar_toggle_slot(rect);
             let hidden = self.sidebar_hidden();
             if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
-                && !self.epoch_pending
+                && !self.core.epoch_pending
             {
                 self.run(Command::ToggleSidebar);
             }
@@ -2924,17 +1957,18 @@ impl WorkspaceView {
 
     /// How many tabs group `group` of the selected worktree holds.
     fn group_tab_count(&self, group: GroupId) -> usize {
-        self.layout
+        self.core
+            .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
             .and_then(|w| w.group(group))
             .map_or(0, |g| g.tabs.len())
     }
 
     /// A click on group `group`'s bar: it takes the focus, then the action runs there.
     fn group_action(&mut self, group: GroupId, action: TabAction) {
-        if self.epoch_pending {
+        if self.core.epoch_pending {
             return;
         }
         // The eye and ⌘ are window-wide: the keyboard stays with the group that had it.
@@ -2951,7 +1985,7 @@ impl WorkspaceView {
         if let Some(wt) = self.selected_tabs_mut() {
             if wt.group(group).is_some() && wt.focused != group {
                 wt.focused = group;
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
         match action {
@@ -2976,11 +2010,12 @@ impl WorkspaceView {
     fn group_dividers(&mut self, ui: &egui::Ui, column: Rect) {
         let position = self.prefs.tab_bar_position;
         let Some(wt) = self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
-            .filter(|_| !self.epoch_pending)
+            .and_then(|s| self.core.layout.worktrees.get(s))
+            .filter(|_| !self.core.epoch_pending)
         else {
             return;
         };
@@ -3004,7 +2039,7 @@ impl WorkspaceView {
                 if let Some(w) = self.selected_tabs_mut() {
                     w.set_ratio(&path, ratio);
                 }
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
     }
@@ -3021,10 +2056,11 @@ impl WorkspaceView {
         };
         // Over its own group's middle a drop does nothing, so nothing is marked there.
         let from = self
+            .core
             .layout
             .selected
             .as_ref()
-            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|s| self.core.layout.worktrees.get(s))
             .and_then(|w| w.locate_pane(PaneId(drag.key)))
             .map(|(g, _)| g);
         let target = group_view::drop_target(pos, geoms)
@@ -3039,7 +2075,7 @@ impl WorkspaceView {
             return;
         }
         egui::DragAndDrop::clear_payload(ctx);
-        if let (Some(target), false) = (target, self.epoch_pending) {
+        if let (Some(target), false) = (target, self.core.epoch_pending) {
             self.drop_tab(&drag, target);
         }
     }
@@ -3071,7 +2107,7 @@ impl WorkspaceView {
                 .is_some(),
         };
         if moved {
-            self.mark_changed();
+            self.core.mark_changed();
         }
     }
 
@@ -3089,16 +2125,17 @@ impl WorkspaceView {
         group_focused: bool,
     ) -> PaneClicks {
         let painter = ui.painter_at(body);
-        if self.epoch_pending {
+        if self.core.epoch_pending {
             // No session id is safe to draw, resize or scroll until the epoch is known.
             empty_state(&painter, area, "reconnecting…");
             return PaneClicks::default();
         }
-        let Some(sel) = self.layout.selected.clone() else {
+        let Some(sel) = self.core.layout.selected.clone() else {
             empty_state(&painter, area, "⌘O add a repo");
             return PaneClicks::default();
         };
         let Some(tab) = self
+            .core
             .layout
             .worktrees
             .get(&sel)
@@ -3184,14 +2221,20 @@ impl WorkspaceView {
             }
             // The terminal takes the whole body; the agent facts live in the status line.
             let term_rect = body;
-            let backend = Arc::clone(&self.scoped);
+            let backend = Arc::clone(&self.core.scoped);
             let platform = self.platform;
             let band_here = self.accounts_band_here();
-            let view = self.views.entry(session).or_insert_with(|| {
-                let mut v = TerminalView::new(backend, session);
-                v.set_platform(platform);
-                v
-            });
+            // A session's state and view are made together (a state the core dropped and
+            // made again never meets an older view).
+            if self.core.terminal(session).is_none() {
+                self.views
+                    .insert(session, TerminalView::new(Arc::clone(&backend)));
+            }
+            let state = self.core.terminal_or_insert(session, platform);
+            let view = self
+                .views
+                .entry(session)
+                .or_insert_with(|| TerminalView::new(backend));
             // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
             let keyboard = self.dialog.is_none()
                 && !band_here
@@ -3202,15 +2245,15 @@ impl WorkspaceView {
             } else {
                 prefs.dim_level(t().src)
             };
-            view.set_pane(fill, level, metrics.pad);
-            view.set_look(TermLook {
+            state.set_pane(twenty2nd_ui::color::rgba(fill), level, metrics.pad);
+            state.set_look(TermLook {
                 font_size: prefs.font_size,
                 improve_contrast: prefs.improve_contrast,
                 cursor: prefs.cursor_style,
                 blink: prefs.cursor_blink,
             });
-            let resp = view.ui(ui, term_rect, focused && keyboard);
-            if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
+            let resp = view.ui(state, ui, term_rect, focused && keyboard);
+            if !focused && (resp.clicked() || resp.drag_started() || state.bar_pressed()) {
                 out.focus = Some(pane);
             }
             if focused {
@@ -3237,28 +2280,18 @@ impl WorkspaceView {
                 if let Some(t) = self.group_tab_mut(group) {
                     t.set_ratio(&path, ratio);
                 }
-                self.mark_changed();
+                self.core.mark_changed();
             }
         }
         out
-    }
-
-    /// How long `session`'s run has gone (seconds), for `running · 4m`: since its foreground
-    /// process started when its detail is known, else since the run was first seen. `now` is
-    /// egui time, `now_unix` the wall clock.
-    fn run_age(&self, session: SessionId, now: f64, now_unix: u64) -> Option<f64> {
-        match self.details.get(&session) {
-            Some(d) => Some(now_unix.saturating_sub(d.fg_started_unix) as f64),
-            None => self.run_since.get(&session).map(|t| (now - t).max(0.0)),
-        }
     }
 
     /// The selected worktree's groups, tabs, panes and focus (not the split ratios), to check
     /// that drawing one group changes none.
     #[cfg(test)]
     fn group_shape(&self) -> Option<String> {
-        let wt = self.layout.selected.as_ref()?;
-        let wt = self.layout.worktrees.get(wt)?;
+        let wt = self.core.layout.selected.as_ref()?;
+        let wt = self.core.layout.worktrees.get(wt)?;
         let groups: Vec<_> = wt
             .groups()
             .iter()
@@ -3276,7 +2309,7 @@ impl WorkspaceView {
 
     /// `(repo name, branch, dirty)` for a worktree's pane headers.
     fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
-        match self.snapshot.find(wt) {
+        match self.core.snapshot.find(wt) {
             Some((r, w)) => (
                 r.repo.name.clone(),
                 w.worktree.branch.clone(),
@@ -3300,22 +2333,23 @@ impl WorkspaceView {
         (zoomed, zoomable): (bool, bool),
     ) -> Option<Command> {
         let painter = ui.painter_at(head);
-        let info = self.infos.get(&session);
+        let info = self.core.infos.get(&session);
         let status = if is_provisional(session) {
             PaneStatus::None
         } else {
-            self.pane_statuses
+            self.core
+                .pane_statuses
                 .get(&session)
                 .copied()
                 .unwrap_or(PaneStatus::None)
         };
         let now = ui.input(|i| i.time);
-        let age = self.run_age(session, now, status_line::now_unix());
+        let age = self.core.run_age(session, now, status_line::now_unix());
         let status_text = pane_header_right(status, age);
         // Idle and no agent show nothing, as on the tab capsule.
         let mark = Option::<twenty2nd_ui::status_mark::MarkKind>::from(status)
             .filter(|_| status.shows_mark());
-        let title = tabs::display_title(info, &self.shell);
+        let title = tabs::display_title(info, &self.core.shell);
         let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
         let status_font = mono(HEADER_STATUS_SIZE);
         let title_w = draw::width(&painter, &title, title_font.clone());
@@ -3422,9 +2456,9 @@ impl WorkspaceView {
         if fresh || self.diff_job.is_some() || !ui.input(|i| i.focused) {
             return;
         }
-        let ws = Arc::clone(&self.ws);
+        let ws = Arc::clone(&self.core.ws);
         let path = wt.to_owned();
-        self.diff_job = Some(self.jobs.spawn(move || {
+        self.diff_job = Some(self.core.jobs.spawn(move || {
             let d = ws.diffstat(&path).ok();
             (path, d)
         }));
@@ -3433,10 +2467,14 @@ impl WorkspaceView {
     /// Facts about the focused pane of the selected worktree for the status line.
     fn focus_facts(&self, now_unix: u64) -> status_line::Focus {
         let mut f = status_line::Focus::default();
-        let Some(sel) = self.layout.selected.as_deref() else {
+        let Some(sel) = self.core.layout.selected.as_deref() else {
             return f;
         };
-        let wt = self.snapshot.find(sel).and_then(|(_, w)| w.status.as_ref());
+        let wt = self
+            .core
+            .snapshot
+            .find(sel)
+            .and_then(|(_, w)| w.status.as_ref());
         f.branch = wt.and_then(|w| w.branch.clone());
         f.diff = self
             .diff
@@ -3456,7 +2494,7 @@ impl WorkspaceView {
         let Some(id) = self.focused_pane_session() else {
             return f;
         };
-        if let Some(info) = self.infos.get(&id) {
+        if let Some(info) = self.core.infos.get(&id) {
             f.state = self.pane_badge(id);
             if let Some(agent) = info.status.agent {
                 let (name, tool) = match agent {
@@ -3470,7 +2508,7 @@ impl WorkspaceView {
         }
         // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
         // does not get one: idle stays idle).
-        if let (Some(d), Some(_)) = (self.session_detail(id), f.agent) {
+        if let (Some(d), Some(_)) = (self.core.session_detail(id), f.agent) {
             f.pid = Some(d.fg_pid);
             f.uptime = Some(status_line::uptime(d.fg_started_unix, now_unix));
         }
@@ -3485,13 +2523,14 @@ impl WorkspaceView {
         id: SessionId,
     ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
         use crate::session_accounts::Launched;
-        match self.agent_accounts.get(id) {
+        match self.core.agent_accounts.get(id) {
             // Not recorded: the accounts are off, or not loaded yet. No badge.
             None => (None, None),
             Some(Launched::Unknown) => (Some(Some("—".to_owned())), None),
             Some(Launched::System) => (Some(None), Some(twenty2nd_usage::AccountRef::System)),
             Some(Launched::Account(a)) => {
                 let label = self
+                    .core
                     .accounts
                     .states()
                     .into_iter()
@@ -3511,16 +2550,16 @@ impl WorkspaceView {
             running: model.counts.running,
             waiting: model.counts.waiting,
             done: model.counts.done,
-            ptys: self.infos.len(),
+            ptys: self.core.infos.len(),
             ..StatusModel::default()
         };
-        if let Some(sel) = &self.layout.selected {
+        if let Some(sel) = &self.core.layout.selected {
             let (repo, branch, _) = self.header_parts(sel);
             m.location = Some(match branch {
                 Some(b) => format!("{repo}:{b}"),
                 None => repo,
             });
-            if let Some(wt) = self.layout.worktrees.get(sel) {
+            if let Some(wt) = self.core.layout.worktrees.get(sel) {
                 // The focused group's tabs.
                 let wt = wt.focused_group();
                 m.tabs = wt
@@ -3536,17 +2575,21 @@ impl WorkspaceView {
                     .collect();
             }
         }
-        if self.epoch_pending || matches!(self.backend.connection(), ConnectionState::Reconnecting)
+        if self.core.epoch_pending
+            || matches!(
+                self.core.backend.connection(),
+                ConnectionState::Reconnecting
+            )
         {
             m.notices.push(Notice::Reconnecting);
         }
-        if let ConnectionState::Lost(why) = self.backend.connection() {
+        if let ConnectionState::Lost(why) = self.core.backend.connection() {
             m.notices.push(Notice::Lost(why));
         }
         for text in [
-            self.message.as_deref(),
-            self.banner.as_deref(),
-            self.accounts.banner(),
+            self.core.message.as_deref(),
+            self.core.banner.as_deref(),
+            self.core.accounts.banner(),
         ]
         .into_iter()
         .flatten()
@@ -3557,7 +2600,7 @@ impl WorkspaceView {
     }
 
     fn status_line(&mut self, ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) {
-        if let Some(sel) = self.layout.selected.clone() {
+        if let Some(sel) = self.core.layout.selected.clone() {
             self.want_diff(ui, &sel);
         }
         let mut m = self.status_model(model);
@@ -3595,12 +2638,18 @@ impl WorkspaceView {
     }
 
     fn open_new_worktree(&mut self, root: &Path) {
-        let Some(r) = self.snapshot.repos.iter().find(|r| r.repo.root == root) else {
+        let Some(r) = self
+            .core
+            .snapshot
+            .repos
+            .iter()
+            .find(|r| r.repo.root == root)
+        else {
             return;
         };
-        let ws = Arc::clone(&self.ws);
+        let ws = Arc::clone(&self.core.ws);
         let repo = root.to_owned();
-        let loading = self.jobs.spawn(move || ws.branches(&repo));
+        let loading = self.core.jobs.spawn(move || ws.branches(&repo));
         self.dialog = Some(Dialog::NewWorktree {
             fresh: true,
             repo: root.to_owned(),
@@ -3617,9 +2666,10 @@ impl WorkspaceView {
     }
 
     fn open_delete(&mut self, repo: &Path, worktree: &Path) {
-        let ws = Arc::clone(&self.ws);
+        let ws = Arc::clone(&self.core.ws);
         let (root, wt) = (repo.to_owned(), worktree.to_owned());
         let loading = self
+            .core
             .jobs
             .spawn(move || dialogs::delete_preview(&*ws, &root, &wt));
         let terminals = self.terminals_in(worktree);
@@ -3640,11 +2690,17 @@ impl WorkspaceView {
     /// Terminals open in `wt`, from what the view already knows (no backend call): its panes
     /// plus live sessions tagged with it.
     fn terminals_in(&self, wt: &Path) -> usize {
-        let mut ids: BTreeSet<SessionId> = dialogs::layout_sessions(&self.layout, wt)
+        let mut ids: BTreeSet<SessionId> = dialogs::layout_sessions(&self.core.layout, wt)
             .into_iter()
             .collect();
         let tag = tag_of(wt);
-        ids.extend(self.infos.values().filter(|i| i.tag == tag).map(|i| i.id));
+        ids.extend(
+            self.core
+                .infos
+                .values()
+                .filter(|i| i.tag == tag)
+                .map(|i| i.id),
+        );
         ids.len()
     }
 
@@ -3660,10 +2716,11 @@ impl WorkspaceView {
         }) = &mut self.dialog
         {
             *note = None;
-            let ws = Arc::clone(&self.ws);
+            let ws = Arc::clone(&self.core.ws);
             let (root, wt) = (repo.clone(), worktree.clone());
             *verifying = Some(
-                self.jobs
+                self.core
+                    .jobs
                     .spawn(move || dialogs::delete_preview(&*ws, &root, &wt)),
             );
         }
@@ -3682,7 +2739,7 @@ impl WorkspaceView {
         else {
             return;
         };
-        if self.epoch_pending {
+        if self.core.epoch_pending {
             // A note, not an error: Delete works again once the daemon answers.
             *note = Some("waiting for the daemon; press Delete again".to_owned());
             return;
@@ -3692,6 +2749,7 @@ impl WorkspaceView {
         // others). One still queued here never starts once cancelled below.
         let tag = tag_of(worktree);
         if self
+            .core
             .pending_spawns
             .iter()
             .any(|p| p.tag == tag && matches!(p.job, SpawnJob::Running(_)))
@@ -3703,23 +2761,24 @@ impl WorkspaceView {
         // stopped the delete does not start. The kills (and the session lookup) run off the
         // UI thread; `terminals_stopped` continues.
         let wt = worktree.clone();
-        let ids = dialogs::layout_sessions(&self.layout, &wt);
+        let ids = dialogs::layout_sessions(&self.core.layout, &wt);
         let (starting, live): (Vec<SessionId>, Vec<SessionId>) =
             ids.into_iter().partition(|id| is_provisional(*id));
-        for p in &mut self.pending_spawns {
+        for p in &mut self.core.pending_spawns {
             if starting.contains(&p.placeholder) || p.tag == tag {
                 p.cancelled = true;
             }
         }
-        let backend = Arc::clone(&self.scoped);
+        let backend = Arc::clone(&self.core.scoped);
         // On `kill_jobs`, after every pane close this view already started: a closed pane's
         // agent may still be exiting in the worktree, and the delete must wait for it.
         *stopping = Some((
-            self.epoch,
-            self.kill_jobs
+            self.core.epoch,
+            self.core
+                .kill_jobs
                 .spawn(move || dialogs::stop_worktree_sessions(&*backend, live, &wt)),
         ));
-        self.sessions_gen += 1;
+        self.core.sessions_gen += 1;
     }
 
     /// The worktree's terminals are stopped: let git delete it with the confirmed branch and
@@ -3738,16 +2797,18 @@ impl WorkspaceView {
         };
         let shown = shown.clone();
         for id in ids {
-            self.attached.remove(&id);
+            self.core.attached.remove(&id);
+            self.core.terminals.remove(&id);
             self.views.remove(&id);
-            self.infos.remove(&id);
+            self.core.infos.remove(&id);
         }
-        self.sessions_gen += 1;
-        self.infos_at = None;
-        let ws = Arc::clone(&self.ws);
+        self.core.sessions_gen += 1;
+        self.core.infos_at = None;
+        let ws = Arc::clone(&self.core.ws);
         let (repo, wt) = (repo.clone(), worktree.clone());
         *busy = Some(
-            self.jobs
+            self.core
+                .jobs
                 .spawn(move || dialogs::delete_if_still_confirmed(&*ws, &repo, &wt, &shown)),
         );
     }
@@ -3756,7 +2817,7 @@ impl WorkspaceView {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
-        let home = self.home.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let home = self.core.home.clone().unwrap_or_else(|| PathBuf::from("/"));
         let caption = match &dialog {
             Dialog::AddRepo { .. } => "git repo or folder".to_owned(),
             Dialog::NewWorktree { repo_name, .. } => format!("in {repo_name}"),
@@ -3806,7 +2867,7 @@ impl WorkspaceView {
                 } => {
                     let out = add_repo_ui(
                         ui,
-                        (&self.jobs, &self.ws),
+                        (&self.core.jobs, &self.core.ws),
                         &home,
                         *fresh,
                         input,
@@ -3836,8 +2897,8 @@ impl WorkspaceView {
                     let first = std::mem::take(fresh);
                     new_worktree_ui(
                         ui,
-                        &self.jobs,
-                        &self.ws,
+                        &self.core.jobs,
+                        &self.core.ws,
                         NewWorktreeFields {
                             fresh: first,
                             repo,
@@ -3894,10 +2955,11 @@ impl WorkspaceView {
                                 *preview = None;
                                 *note = Some(dialogs::CHANGED_NOTE.to_owned());
                                 *terminals = self.terminals_in(worktree);
-                                let ws = Arc::clone(&self.ws);
+                                let ws = Arc::clone(&self.core.ws);
                                 let (root, wt) = (repo.clone(), worktree.clone());
                                 *loading = Some(
-                                    self.jobs
+                                    self.core
+                                        .jobs
                                         .spawn(move || dialogs::delete_preview(&*ws, &root, &wt)),
                                 );
                             }
@@ -3913,7 +2975,7 @@ impl WorkspaceView {
                         match r {
                             // The ids were another lineage's by now: what was stopped is
                             // not known, so git must not run.
-                            Ok(_) if epoch != self.epoch || self.epoch_pending => {
+                            Ok(_) if epoch != self.core.epoch || self.core.epoch_pending => {
                                 *error = Some(dialogs::DAEMON_CHANGED.to_owned());
                             }
                             Ok(ids) => stopped = Some(ids),
@@ -3961,8 +3023,8 @@ impl WorkspaceView {
             DialogOutcome::Keep => self.dialog = Some(dialog),
             DialogOutcome::Cancel => {}
             DialogOutcome::Created(path) => {
-                self.pending_select = Some(path);
-                self.start_refresh();
+                self.core.pending_select = Some(path);
+                self.core.start_refresh();
             }
             DialogOutcome::DeleteConfirmed => {
                 self.dialog = Some(dialog);
@@ -3978,10 +3040,10 @@ impl WorkspaceView {
             }
             DialogOutcome::Deleted => {
                 if let Dialog::Delete { worktree, .. } = &dialog {
-                    dialogs::forget_worktree(&mut self.layout, worktree);
-                    self.mark_changed();
+                    dialogs::forget_worktree(&mut self.core.layout, worktree);
+                    self.core.mark_changed();
                 }
-                self.start_refresh();
+                self.core.start_refresh();
             }
             DialogOutcome::CloseConfirmed => {
                 if let Dialog::Close {
@@ -4374,8 +3436,8 @@ fn close_ui(ui: &mut egui::Ui, tab: bool, agents: usize) -> DialogOutcome {
 
 impl Drop for WorkspaceView {
     fn drop(&mut self) {
-        if self.changed_at.is_some() {
-            self.save_now();
+        if self.core.changed_at.is_some() {
+            self.core.save_now();
         }
         if self.settings_changed_at.is_some() {
             self.save_settings_now();
@@ -4787,7 +3849,12 @@ fn take_commands(ui: &egui::Ui, platform: Platform) -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{self, LayoutFile};
+    use twenty2nd_client::WorktreeStatus;
+    use twenty2nd_core::workspace::core::SPAWN_SIZE;
+    use twenty2nd_core::workspace::spawn::{PendingSpawn, PendingTyping};
     use twenty2nd_proto::AgentState;
+    use twenty2nd_proto::{SessionInfo, SpawnSpec};
 
     /// R5 whole-app shape audit (`visual_check.rs`; needs this module's harness).
     mod visual_check {
@@ -4905,10 +3972,10 @@ mod tests {
         ) -> Harness {
             let mut h = Harness::unstarted_on(ws, accounts, startup, |_, _| {}, Some(bin));
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !h.view.started && Instant::now() < deadline {
+            while !h.view.core.started && Instant::now() < deadline {
                 h.frame(vec![]);
             }
-            assert!(h.view.started, "snapshot never loaded");
+            assert!(h.view.core.started, "snapshot never loaded");
             h.settle();
             h
         }
@@ -4922,10 +3989,10 @@ mod tests {
         ) -> Harness {
             let mut h = Harness::unstarted(ws, accounts, startup, seed);
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !h.view.started && Instant::now() < deadline {
+            while !h.view.core.started && Instant::now() < deadline {
                 h.frame(vec![]);
             }
-            assert!(h.view.started, "snapshot never loaded");
+            assert!(h.view.core.started, "snapshot never loaded");
             h.settle();
             h
         }
@@ -5062,7 +4129,7 @@ mod tests {
         /// Run frames until every shell being started has its id (≤ 15 s).
         fn settle(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !self.view.pending_spawns.is_empty() && Instant::now() < deadline {
+            while !self.view.core.pending_spawns.is_empty() && Instant::now() < deadline {
                 self.frame(vec![]);
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -5137,16 +4204,16 @@ mod tests {
         }
 
         /// Wait out a sessions refresh already on its way. It was asked before the edit a test
-        /// is about to make to `view.infos` and the backend, so applying it afterwards would
+        /// is about to make to `view.core.infos` and the backend, so applying it afterwards would
         /// overwrite the view's copy with the old answer (under load it can land many frames
         /// late). Any refresh started after this returns reads the edited backend.
         fn no_refresh_in_flight(&mut self) {
-            self.until(|v| v.sessions_poll.is_none());
+            self.until(|v| v.core.sessions_poll.is_none());
         }
 
         fn tab(&self) -> Tab {
-            let sel = self.view.layout.selected.clone().unwrap();
-            self.view.layout.worktrees[&sel]
+            let sel = self.view.core.layout.selected.clone().unwrap();
+            self.view.core.layout.worktrees[&sel]
                 .active_tab()
                 .unwrap()
                 .clone()
@@ -5204,7 +4271,7 @@ mod tests {
         if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
             set(i);
         }
-        if let Some(i) = h.view.infos.get_mut(&first) {
+        if let Some(i) = h.view.core.infos.get_mut(&first) {
             set(i);
         }
         h.frame(vec![]);
@@ -5371,7 +4438,7 @@ mod tests {
         let mut h = Harness::with_shared(Arc::clone(&ws));
         h.view.select(Path::new("/r/app-x"));
         h.settle();
-        h.view.layout.collapsed.push("/r/other".into());
+        h.view.core.layout.collapsed.push("/r/other".into());
         h.view
             .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
         h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
@@ -5381,17 +4448,22 @@ mod tests {
             delete_dialog(v).is_some_and(|(p, n, idle)| p.is_some() && n.is_some() && idle)
         });
         assert_eq!(
-            h.view.layout.selected.as_deref(),
+            h.view.core.layout.selected.as_deref(),
             Some(Path::new("/r/app-x"))
         );
         // Deleting for real drops it.
         h.view.confirm_delete();
         h.until(|v| v.dialog.is_none());
         assert_ne!(
-            h.view.layout.selected.as_deref(),
+            h.view.core.layout.selected.as_deref(),
             Some(Path::new("/r/app-x"))
         );
-        assert!(!h.view.layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert!(!h
+            .view
+            .core
+            .layout
+            .worktrees
+            .contains_key(Path::new("/r/app-x")));
     }
 
     #[test]
@@ -5438,7 +4510,12 @@ mod tests {
             h.frame(vec![]);
         }
         assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
-        assert!(h.view.layout.worktrees.contains_key(Path::new("/r/app-x")));
+        assert!(h
+            .view
+            .core
+            .layout
+            .worktrees
+            .contains_key(Path::new("/r/app-x")));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 3);
         // Opening it again refuses up front too.
         h.view.dialog = None;
@@ -5507,6 +4584,7 @@ mod tests {
 
     fn panes_of(h: &Harness, wt: &str) -> Vec<SessionId> {
         h.view
+            .core
             .layout
             .worktrees
             .get(Path::new(wt))
@@ -5528,7 +4606,7 @@ mod tests {
             );
             // Rebuilt from the live session's tag instead.
             assert_eq!(panes_of(&h, "/r/app"), vec![1]);
-            assert_eq!(h.view.layout.epoch, Some(1));
+            assert_eq!(h.view.core.layout.epoch, Some(1));
         }
     }
 
@@ -5574,7 +4652,12 @@ mod tests {
         // The new epoch arrives: old handles are dropped and a fresh shell opens.
         h.backend.set_epoch(Some(2));
         h.frame(vec![]);
-        h.until(|v| v.layout.worktrees.contains_key(Path::new("/elsewhere")));
+        h.until(|v| {
+            v.core
+                .layout
+                .worktrees
+                .contains_key(Path::new("/elsewhere"))
+        });
         let calls = h.backend.calls()[mark..].to_vec();
         assert!(
             !calls
@@ -5610,9 +4693,9 @@ mod tests {
         // session); the view has not noticed yet.
         h.backend.set_epoch(Some(2));
         let mark = h.backend.calls().len();
-        h.view.attached.clear();
+        h.view.core.attached.clear();
         h.view.attach(id);
-        h.view.typing.push(PendingTyping {
+        h.view.core.typing.push(PendingTyping {
             id,
             bytes: b"x".to_vec(),
             deadline: Instant::now(),
@@ -5622,6 +4705,7 @@ mod tests {
         assert_eq!(h.backend.calls()[mark..], [], "a command reached epoch 2");
         assert!(h
             .view
+            .core
             .message
             .as_deref()
             .is_some_and(|m| m.contains("epoch")));
@@ -5668,7 +4752,7 @@ mod tests {
             .calls()
             .iter()
             .any(|c| matches!(c, Call::Write(..))));
-        h.until(|v| v.pending_spawns.is_empty());
+        h.until(|v| v.core.pending_spawns.is_empty());
         let real = h.tab().leaves()[0].1;
         assert!(!is_provisional(real));
         assert!(h.backend.calls().contains(&Call::Attach(real)));
@@ -5683,15 +4767,15 @@ mod tests {
         h.settle();
         h.view.run(Command::NewTab);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !h.view.pending_spawns.is_empty() {
+        while !h.view.core.pending_spawns.is_empty() {
             assert!(Instant::now() < deadline, "spawn never finished");
             h.view.poll_spawns();
             std::thread::sleep(Duration::from_millis(2));
         }
         let id = h.tab().focused_session().expect("the new shell");
         // No refresh has run since the spawn result: the list does not know the shell yet.
-        h.view.infos.clear();
-        assert!(h.view.fresh_spawns.contains(&id));
+        h.view.core.infos.clear();
+        assert!(h.view.core.fresh_spawns.contains(&id));
         assert!(
             h.view.terminal_count() >= 1,
             "quit would skip the confirmation"
@@ -5777,7 +4861,7 @@ mod tests {
         h.view.new_tab();
         assert!(
             matches!(
-                h.view.pending_spawns.as_slice(),
+                h.view.core.pending_spawns.as_slice(),
                 [PendingSpawn {
                     job: SpawnJob::Running(_),
                     ..
@@ -5792,7 +4876,7 @@ mod tests {
             "terminals were stopped while a shell was still starting"
         );
         assert_eq!(note, Some(STARTING_NOTE));
-        h.until(|v| v.pending_spawns.is_empty());
+        h.until(|v| v.core.pending_spawns.is_empty());
         *lock(&h.backend.delay) = Duration::ZERO;
         let spawned = h.tab().focused_session().expect("the new shell");
         assert!(!is_provisional(spawned));
@@ -5829,7 +4913,7 @@ mod tests {
         let focused = h.tab().focused_session().unwrap();
         *lock(&h.backend.fail_kill) = true;
         h.command(Command::ClosePane);
-        h.until(|v| v.message.is_some());
+        h.until(|v| v.core.message.is_some());
         for _ in 0..3 {
             h.frame(vec![]);
         }
@@ -5841,6 +4925,7 @@ mod tests {
         );
         assert!(h
             .view
+            .core
             .message
             .as_deref()
             .is_some_and(|m| m.contains("may still be running")));
@@ -5849,13 +4934,16 @@ mod tests {
     #[test]
     fn closing_a_pane_waits_while_epoch_is_unknown() {
         let mut h = Harness::new();
-        let before = h.view.layout.clone();
+        let before = h.view.core.layout.clone();
         h.backend.set_epoch(None);
         h.frame(vec![]);
         h.view.close_pane();
         h.view.close_tab(None);
-        assert_eq!(h.view.layout, before, "pane must not be forgotten");
-        assert_eq!(h.view.message.as_deref(), Some("waiting for the daemon"));
+        assert_eq!(h.view.core.layout, before, "pane must not be forgotten");
+        assert_eq!(
+            h.view.core.message.as_deref(),
+            Some("waiting for the daemon")
+        );
         assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     }
 
@@ -5899,8 +4987,8 @@ mod tests {
             exit: None,
             status: Default::default(),
         });
-        h.view.infos_at = None;
-        h.until(|v| v.infos.contains_key(&99));
+        h.view.core.infos_at = None;
+        h.until(|v| v.core.infos.contains_key(&99));
         ws.checkout(Path::new("/r/app-x"), None, "2");
         h.view.confirm_delete();
         h.until(|v| delete_dialog(v).is_some_and(|(_, n, idle)| n.is_some() && idle));
@@ -5944,7 +5032,7 @@ mod tests {
         let list_bottom = 800.0 - STATUS_H - sidebar::FOOT_H - sidebar::COUNTS_H;
         h.click(egui::pos2(100.0, list_bottom - 30.0 - 15.0));
         assert_eq!(
-            h.view.layout.selected.as_deref(),
+            h.view.core.layout.selected.as_deref(),
             Some(Path::new("/r/app-39"))
         );
     }
@@ -5979,7 +5067,10 @@ mod tests {
     #[test]
     fn start_opens_one_shell_in_first_worktree() {
         let h = Harness::new();
-        assert_eq!(h.view.layout.selected.as_deref(), Some(Path::new("/r/app")));
+        assert_eq!(
+            h.view.core.layout.selected.as_deref(),
+            Some(Path::new("/r/app"))
+        );
         assert_eq!(h.backend.calls()[0], Call::Spawn("/r/app".into()));
         assert_eq!(h.tab().leaves().len(), 1);
     }
@@ -6004,8 +5095,8 @@ mod tests {
         // Cmd+W kills the focused pane's session (off the UI thread), then closes the pane.
         h.command(Command::ClosePane);
         h.until(|v| {
-            let sel = v.layout.selected.clone().unwrap();
-            let wt = &v.layout.worktrees[&sel];
+            let sel = v.core.layout.selected.clone().unwrap();
+            let wt = &v.core.layout.worktrees[&sel];
             wt.active_tab().unwrap().leaves().len() == 1
         });
         assert!(h.backend.calls().contains(&Call::Kill(focused)));
@@ -6089,7 +5180,7 @@ mod tests {
     #[test]
     fn empty_state_is_a_rounded_card_in_the_pane_area() {
         let mut h = Harness::new();
-        h.view.layout.selected = None;
+        h.view.core.layout.selected = None;
         h.frame(vec![]);
         let out = h.frame(vec![]);
         let fills: Vec<_> = pane_shapes(&out)
@@ -6306,9 +5397,9 @@ mod tests {
         let mut h = Harness::new();
         h.new_tab();
         h.settle();
-        let sel = h.view.layout.selected.clone().unwrap();
-        assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 2);
-        assert_eq!(h.view.layout.worktrees[&sel].focused_group().active, 1);
+        let sel = h.view.core.layout.selected.clone().unwrap();
+        assert_eq!(h.view.core.layout.worktrees[&sel].tabs().count(), 2);
+        assert_eq!(h.view.core.layout.worktrees[&sel].focused_group().active, 1);
         let modifiers = egui::Modifiers {
             mac_cmd: true,
             command: true,
@@ -6323,7 +5414,7 @@ mod tests {
             modifiers,
         }]);
         assert_eq!(
-            h.view.layout.selected.as_deref(),
+            h.view.core.layout.selected.as_deref(),
             Some(Path::new("/r/app-x"))
         );
         h.settle();
@@ -6338,6 +5429,7 @@ mod tests {
         let mut h = Harness::new();
         let wt = h
             .view
+            .core
             .ws
             .create_worktree(
                 Path::new("/r/app"),
@@ -6347,13 +5439,13 @@ mod tests {
                 },
             )
             .unwrap();
-        h.view.pending_select = Some(wt.path.clone());
+        h.view.core.pending_select = Some(wt.path.clone());
         h.view.start_refresh();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while h.view.layout.selected.as_ref() != Some(&wt.path) && Instant::now() < deadline {
+        while h.view.core.layout.selected.as_ref() != Some(&wt.path) && Instant::now() < deadline {
             h.frame(vec![]);
         }
-        assert_eq!(h.view.layout.selected.as_ref(), Some(&wt.path));
+        assert_eq!(h.view.core.layout.selected.as_ref(), Some(&wt.path));
         h.settle();
         assert!(h.backend.calls().contains(&Call::Spawn(tag_of(&wt.path))));
         assert_eq!(h.tab().leaves().len(), 1);
@@ -6366,55 +5458,13 @@ mod tests {
         h.frame(vec![]);
         h.command(Command::OpenLauncher);
         h.frame(vec![Event::Text("z".into())]);
-        let sel = h.view.layout.selected.clone().unwrap();
-        assert_eq!(h.view.layout.worktrees[&sel].tabs().count(), 1);
+        let sel = h.view.core.layout.selected.clone().unwrap();
+        assert_eq!(h.view.core.layout.worktrees[&sel].tabs().count(), 1);
         assert!(!h
             .backend
             .calls()
             .iter()
             .any(|c| matches!(c, Call::Write(..))));
-    }
-
-    #[test]
-    fn tilde_shortens_home() {
-        let home = Path::new("/Users/me");
-        assert_eq!(tilde(Path::new("/Users/me/code/x"), Some(home)), "~/code/x");
-        assert_eq!(tilde(Path::new("/Users/me"), Some(home)), "~");
-        assert_eq!(tilde(Path::new("/opt/x"), Some(home)), "/opt/x");
-    }
-
-    #[test]
-    fn common_parent_of_repos() {
-        let a = PathBuf::from("/c/code/api");
-        let b = PathBuf::from("/c/code/web");
-        let c = PathBuf::from("/c/other/x");
-        assert_eq!(
-            common_parent([a.as_path(), b.as_path()].into_iter()),
-            Some(PathBuf::from("/c/code"))
-        );
-        assert_eq!(
-            common_parent([a.as_path(), c.as_path()].into_iter()),
-            Some(PathBuf::from("/c"))
-        );
-        assert_eq!(common_parent(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn snapshot_reads_demo_workspace() {
-        let ws = MemoryWorkspace::demo();
-        let s = load_snapshot(&ws);
-        assert!(s.loaded);
-        assert_eq!(s.repos.len(), 2);
-        let dirty: u32 = s
-            .repos
-            .iter()
-            .flat_map(|r| &r.worktrees)
-            .filter_map(|w| w.status.as_ref())
-            .map(|st| st.dirty_files)
-            .sum();
-        assert_eq!(dirty, 3);
-        let child = &s.repos[0].worktrees[1].worktree.path;
-        assert!(s.find(child).is_some());
     }
 
     fn temp_accounts() -> (tempfile::TempDir, Arc<AccountsHome>) {
@@ -6458,9 +5508,9 @@ mod tests {
             sync: AccountsHome::sync_all,
         };
         let mut h = Harness::unstarted(two_worktrees(), Some(home), startup, |_, _| {});
-        h.until(|v| v.snapshot.loaded);
+        h.until(|v| v.core.snapshot.loaded);
         assert!(
-            !h.view.accounts.settled(),
+            !h.view.core.accounts.settled(),
             "install finished too early for the test"
         );
         // A click on a worktree with no tabs opens a shell while install is still running.
@@ -6587,14 +5637,15 @@ mod tests {
     fn log_in_opens_a_focused_tab_in_the_selected_worktree() {
         let (_dir, home) = temp_accounts();
         let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-        let sel = h.view.layout.selected.clone().unwrap();
-        let before = h.view.layout.worktrees[&sel].tabs().count();
+        let sel = h.view.core.layout.selected.clone().unwrap();
+        let before = h.view.core.layout.worktrees[&sel].tabs().count();
         h.view
+            .core
             .accounts
             .act(AccountAction::LogIn(Tool::Claude, account("work")));
         let writes = wait_writes(&mut h, 1);
         h.settle();
-        let wt = &h.view.layout.worktrees[&sel];
+        let wt = &h.view.core.layout.worktrees[&sel];
         assert_eq!(wt.tabs().count(), before + 1);
         assert_eq!(wt.focused_group().active, before);
         let (id, bytes) = writes.last().unwrap().clone();
@@ -6610,9 +5661,10 @@ mod tests {
         let fake_home = dir.path().join("home");
         std::fs::create_dir_all(&fake_home).unwrap();
         let mut h = Harness::with_accounts(Arc::new(MemoryWorkspace::new(vec![])), Some(home));
-        h.view.home = Some(fake_home.clone());
-        assert_eq!(h.view.layout.selected, None);
+        h.view.core.home = Some(fake_home.clone());
+        assert_eq!(h.view.core.layout.selected, None);
         h.view
+            .core
             .accounts
             .act(AccountAction::LogIn(Tool::Codex, account("side")));
         let writes = wait_writes(&mut h, 1);
@@ -6622,8 +5674,11 @@ mod tests {
         let spec = lock(&h.backend.specs).last().unwrap().clone();
         assert_eq!(spec.tag, tag_of(&fake_home));
         assert_eq!(spec.command.cwd.as_deref(), Some(fake_home.as_path()));
-        assert_eq!(h.view.layout.selected.as_deref(), Some(fake_home.as_path()));
-        assert_eq!(h.view.layout.worktrees[&fake_home].tabs().count(), 1);
+        assert_eq!(
+            h.view.core.layout.selected.as_deref(),
+            Some(fake_home.as_path())
+        );
+        assert_eq!(h.view.core.layout.worktrees[&fake_home].tabs().count(), 1);
     }
 
     #[test]
@@ -6639,6 +5694,7 @@ mod tests {
         assert_eq!(env_of(&specs[0], "ZDOTDIR"), None);
         assert!(h
             .view
+            .core
             .accounts
             .banner()
             .is_some_and(|b| b.starts_with("accounts unavailable")));
@@ -6662,6 +5718,7 @@ mod tests {
         let mut h = Harness::with_accounts(two_worktrees(), Some(home));
         *lock(&h.backend.prompt_on_spawn) = false;
         h.view
+            .core
             .accounts
             .act(AccountAction::LogIn(Tool::Claude, account("work")));
         h.frame(vec![]);
@@ -6670,7 +5727,7 @@ mod tests {
             h.frame(vec![]);
         }
         assert!(login_writes(&h).is_empty(), "typed before the prompt");
-        let id = *h.view.typing.first().map(|t| &t.id).unwrap();
+        let id = *h.view.core.typing.first().map(|t| &t.id).unwrap();
         h.backend.show_text(id, "~ % ");
         h.frame(vec![]);
         assert_eq!(
@@ -6680,7 +5737,7 @@ mod tests {
                 b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r".to_vec()
             )]
         );
-        assert!(h.view.typing.is_empty());
+        assert!(h.view.core.typing.is_empty());
     }
 
     #[cfg(unix)]
@@ -6689,8 +5746,9 @@ mod tests {
         let (_dir, home) = temp_accounts();
         let mut h = Harness::with_accounts(two_worktrees(), Some(home));
         *lock(&h.backend.prompt_on_spawn) = false;
-        h.view.type_wait = Duration::from_millis(100);
+        h.view.core.type_wait = Duration::from_millis(100);
         h.view
+            .core
             .accounts
             .act(AccountAction::LogIn(Tool::Codex, account("side")));
         let writes = wait_writes(&mut h, 1);
@@ -6711,10 +5769,10 @@ mod tests {
     #[test]
     fn session_detail_is_fetched_off_the_ui_thread_and_follows_changes() {
         let mut h = Harness::with_shared(memory_ws());
-        h.view.detail_every = Duration::from_millis(20);
+        h.view.core.detail_every = Duration::from_millis(20);
         // The first shell's info arrives with the next sessions poll (slow under a loaded run).
-        h.until(|v| !v.infos.is_empty());
-        let id = *h.view.infos.keys().next().expect("a shell session");
+        h.until(|v| !v.core.infos.is_empty());
+        let id = *h.view.core.infos.keys().next().expect("a shell session");
         lock(&h.backend.details).insert(id, detail(10, "zsh"));
         h.until(|v| v.session_detail(id).is_some());
         assert_eq!(h.view.session_detail(id).unwrap().fg_name, "zsh");
@@ -6734,8 +5792,8 @@ mod tests {
     fn session_detail_is_dropped_when_the_epoch_changes() {
         let mut h = Harness::with_shared(memory_ws());
         // The first shell's info arrives with the next sessions poll (slow under a loaded run).
-        h.until(|v| !v.infos.is_empty());
-        let id = *h.view.infos.keys().next().expect("a shell session");
+        h.until(|v| !v.core.infos.is_empty());
+        let id = *h.view.core.infos.keys().next().expect("a shell session");
         lock(&h.backend.details).insert(id, detail(10, "zsh"));
         h.until(|v| v.session_detail(id).is_some());
         h.backend.restart_daemon();
