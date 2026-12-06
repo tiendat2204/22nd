@@ -1,0 +1,48 @@
+[package]
+name = "twenty2nd-gpui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "22nd's gpui frontend (macOS)"
+
+[lib]
+name = "twenty2nd_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "22nd-gpui"
+path = "src/main.rs"
+
+[features]
+# Test hooks (`ime_probe`); the tests turn it on through the dev-dependency on this crate.
+test-support = []
+
+[dependencies]
+twenty2nd-core = { path = "../core", features = [] }
+twenty2nd-design = { path = "../design", features = [] }
+twenty2nd-client = { path = "../client" }
+twenty2nd-proto = { path = "../proto" }
+twenty2nd-term = { path = "../term" }
+twenty2nd-os = { path = "../os" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit", "runtime_shaders"] }
+anyhow = "1"
+futures = "0.3"
+
+[dev-dependencies]
+twenty2nd-gpui = { path = ".", features = ["test-support"] }
+twenty2nd-core = { path = "../core", features = ["test-util"] }
+twenty2nd-design = { path = "../design", features = ["test-util"] }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit", "test-support"] }
+tempfile = "3"
+# The real CoreText text system for `bundled_fonts_load` (the test platform's is a no-op).
+gpui_apple = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit"] }
+
+# Zed's workspace [patch] (git dependents do not inherit patches).
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+
+# Its own workspace: egui 0.38 and gpui cannot share one build (spike 5), so app-gpui is never
+# part of the repo's workspace or Cargo.lock.
+[workspace]

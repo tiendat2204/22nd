@@ -7,6 +7,7 @@ pub mod tokens {
     include!(concat!(env!("OUT_DIR"), "/tokens.rs"));
 }
 
+pub mod band;
 pub mod color;
 pub mod fonts;
 pub mod glass;

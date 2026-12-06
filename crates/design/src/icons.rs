@@ -10,6 +10,7 @@
 //! ```text
 //! pyftsubset lucide.ttf --unicodes=<the code points below> --no-hinting --desubroutinize \
 //!     --output-file=lucide-22nd.ttf
+//! python3 -I scripts/patch-lucide-m.py   # U+006D -> glyph 1: gpui skips fonts without "m"
 //! ```
 //!
 //! To add an icon: add a row to [`Icon`]'s table below, re-run the subset with the extra code

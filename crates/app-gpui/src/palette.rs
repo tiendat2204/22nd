@@ -1,0 +1,88 @@
+//! Colour only where it carries meaning (design decision 11): the neutral tokens the views use for
+//! repo squares, program plates and Δ counts, and every text/background pair the gpui views draw
+//! (checked ≥ 4.5:1 in 22nd Dark and Light by `contrast_pairs_meet_4_5`).
+//!
+//! Each view task appends its pairs to [`contrast_pairs`].
+
+use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAND_TEXT};
+use twenty2nd_design::theme::Theme;
+use twenty2nd_design::Rgba;
+
+/// The neutral tokens derived from a theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    /// Repo squares and program plates: `fg` at alpha 20 (Dark) / 18 (Light).
+    pub plate: Rgba,
+    /// A glyph with emphasis (the active tab's, or every tab's with `Always`).
+    pub glyph_on: Rgba,
+    /// A glyph without emphasis.
+    pub glyph: Rgba,
+    /// A Δ count above zero.
+    pub delta: Rgba,
+    /// A Δ count of zero.
+    pub delta_zero: Rgba,
+}
+
+impl Palette {
+    pub fn of(theme: &Theme) -> Palette {
+        let alpha = if theme.dark { 20 } else { 18 };
+        let fg = theme.fg;
+        Palette {
+            plate: Rgba::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), alpha),
+            glyph_on: theme.fg,
+            glyph: theme.dim,
+            delta: theme.dim,
+            delta_zero: theme.faint,
+        }
+    }
+}
+
+/// Every text/background pair the gpui views draw in `theme`: (where, text, background).
+pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
+    vec![
+        // G1: the placeholder title row and main area.
+        ("title row text", theme.dim, theme.window),
+        ("main area text", theme.fg, theme.bg),
+        ("wiring banner", theme.waiting, theme.window),
+        // G1: the daemon gate band and its buttons (the same dark band in both themes).
+        ("gate headline", BAND_ACCENT, BAND_BG),
+        ("gate body", BAND_TEXT, BAND_BG),
+        ("gate detail", BAND_DETAIL, BAND_BG),
+        ("gate button", BAND_TEXT, BAND_BUTTON),
+        ("gate button busy", BAND_DETAIL, BAND_BUTTON),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twenty2nd_design::theme::{contrast, dark, light};
+
+    #[test]
+    fn palette_plate_is_fg_at_20_and_18() {
+        for (theme, alpha) in [(dark(), 20), (light(), 18)] {
+            let p = Palette::of(theme);
+            assert_eq!(p.plate.a(), alpha, "{}", theme.name);
+            let c = crate::color::rgba(p.plate);
+            let fg = crate::color::rgba(theme.fg);
+            for (a, b) in [(c.r, fg.r), (c.g, fg.g), (c.b, fg.b)] {
+                // Premultiplied bytes at alpha 18-20 keep about 4 bits per channel.
+                assert!((a - b).abs() < 0.05, "{}: {c:?} vs {fg:?}", theme.name);
+            }
+            assert_eq!(
+                (p.glyph_on, p.glyph, p.delta, p.delta_zero),
+                (theme.fg, theme.dim, theme.dim, theme.faint)
+            );
+        }
+    }
+
+    #[test]
+    fn contrast_pairs_meet_4_5() {
+        for theme in [dark(), light()] {
+            for (name, text, bg) in contrast_pairs(theme) {
+                let ratio = contrast(text, bg);
+                assert!(ratio >= 4.5, "{} {name}: {ratio:.2}", theme.name);
+            }
+        }
+    }
+}

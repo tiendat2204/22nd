@@ -18,7 +18,7 @@ members = [
     "spikes/win-conpty",
 ]
 # Vendored crates are patches, not members.
-exclude = ["vendor"]
+exclude = ["vendor", "crates/app-gpui"]
 
 [workspace.lints.cargo]
 # Track 0 declares every dependency up front; parallel tracks start using them later.

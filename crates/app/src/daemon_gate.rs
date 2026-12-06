@@ -11,20 +11,22 @@ use twenty2nd_core::daemon::quit::{quit_message, QuitGuard};
 use twenty2nd_core::daemon::wiring::{FailureKind, Wiring};
 #[cfg(unix)]
 use twenty2nd_core::daemon::{gate::RUN_WITHOUT_DAEMON, DaemonGate, GateAction};
+#[cfg(unix)]
+use twenty2nd_design::band;
+#[cfg(unix)]
+use twenty2nd_ui::color::c32;
 
 use crate::theme::t;
 
-/// Error band background (dark red), its accent, and its text: a self-consistent dark band in
-/// either theme (22nd Dark's `fg` and `dim` on the dark red), so it reads on Light's page too.
-/// The page around it and its border follow the theme.
+/// Error band background, its accent and its text (`design::band`).
 #[cfg(unix)]
-const BAND_BG: Color32 = Color32::from_rgb(0x3b, 0x0d, 0x0d);
+const BAND_BG: Color32 = c32(band::BAND_BG);
 #[cfg(unix)]
-const BAND_ACCENT: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+const BAND_ACCENT: Color32 = c32(band::BAND_ACCENT);
 #[cfg(unix)]
-const BAND_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
+const BAND_TEXT: Color32 = c32(band::BAND_TEXT);
 #[cfg(unix)]
-const BAND_DETAIL: Color32 = Color32::from_rgb(0xc4, 0xc4, 0xcc);
+const BAND_DETAIL: Color32 = c32(band::BAND_DETAIL);
 
 /// Draw the band across the top of the window; returns the wiring once the app can start.
 #[cfg(unix)]

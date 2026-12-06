@@ -7,22 +7,7 @@ use twenty2nd_design::fonts::{PLEX_MONO_BOLD_TTF, PLEX_MONO_TTF};
 
 pub use twenty2nd_ui::theme::{apply_with, t, Scheme};
 
-/// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
-/// anything else, or nothing, names none.
-pub fn scheme_override_from(value: Option<&str>) -> Option<Scheme> {
-    match value.map(str::to_ascii_lowercase).as_deref() {
-        Some("light") => Some(Scheme::Light),
-        Some("dark") => Some(Scheme::Dark),
-        Some("auto") => Some(Scheme::Auto),
-        _ => None,
-    }
-}
-
-/// `Some` only when `TWENTY2ND_SCHEME` is set to `light`, `dark` or `auto`: it then beats the
-/// scheme saved in `settings.json` (tests and screenshots).
-pub fn scheme_override() -> Option<Scheme> {
-    scheme_override_from(std::env::var("TWENTY2ND_SCHEME").ok().as_deref())
-}
+pub use twenty2nd_core::prefs::settings::scheme_override;
 
 /// Font family name for IBM Plex Mono Bold (regular Plex Mono is `FontFamily::Monospace`).
 pub const MONO_BOLD: &str = "plex-mono-bold";
@@ -182,17 +167,6 @@ mod tests {
             .copied()
             .filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c)))
             .collect()
-    }
-
-    #[test]
-    fn scheme_override_value() {
-        assert_eq!(scheme_override_from(Some("light")), Some(Scheme::Light));
-        assert_eq!(scheme_override_from(Some("LIGHT")), Some(Scheme::Light));
-        assert_eq!(scheme_override_from(Some("Dark")), Some(Scheme::Dark));
-        assert_eq!(scheme_override_from(Some("auto")), Some(Scheme::Auto));
-        assert_eq!(scheme_override_from(Some("sepia")), None);
-        assert_eq!(scheme_override_from(Some("")), None);
-        assert_eq!(scheme_override_from(None), None);
     }
 
     /// Before any `apply` (and in every app test, which never picks another), the theme is

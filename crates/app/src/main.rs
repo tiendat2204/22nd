@@ -186,9 +186,27 @@ impl eframe::App for App {
     }
 }
 
+/// The instance lock, or exit code 3 (one stderr line, one `22nd.log` line) while another
+/// frontend holds it. A lock file that cannot be opened fails open, with a stderr line.
+fn take_instance_lock(root: &std::path::Path) -> Option<twenty2nd_core::instance::InstanceLock> {
+    use twenty2nd_core::instance::{acquire, busy_message, Acquired, Frontend};
+    match acquire(root, Frontend::Egui) {
+        Ok(Acquired::Held(lock)) => Some(lock),
+        Ok(Acquired::Busy { holder }) => {
+            let line = busy_message(holder.as_deref());
+            eprintln!("22nd: {line}");
+            fail_open_log(root, &line);
+            std::process::exit(3);
+        }
+        Err(e) => {
+            eprintln!("22nd: cannot take the instance lock: {e}");
+            None
+        }
+    }
+}
+
 /// Appends one `unix-seconds message` line to `<root>/22nd.log`. Best effort: the app is already
 /// failing open, so a log that cannot be written is ignored.
-#[cfg(any(windows, test))]
 fn fail_open_log(root: &std::path::Path, message: &str) {
     use std::io::Write as _;
     let now = std::time::SystemTime::now()
@@ -281,6 +299,8 @@ fn main() -> eframe::Result {
     if let Err(e) = paths.ensure() {
         eprintln!("22nd: cannot create {}: {e}", paths.root.display());
     }
+    // One frontend at a time (the gpui `22nd-gpui` shares the data root): held until exit.
+    let _instance = take_instance_lock(&paths.root);
     // Fail open, but not silently: a release Windows build has no console, so the line also
     // goes to `22nd.log` under the data root (needs the root, hence after `ensure`).
     #[cfg(windows)]

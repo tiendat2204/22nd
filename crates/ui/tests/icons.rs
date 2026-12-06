@@ -35,7 +35,10 @@ fn subset_font_holds_exactly_the_icons() {
     let family = FontFamily::Name(LUCIDE.into());
     let covered: BTreeSet<char> =
         ctx.fonts_mut(|f| f.characters(&family).keys().copied().collect());
-    let expected: BTreeSet<char> = Icon::ALL.iter().map(|i| i.char()).collect();
+    let mut expected: BTreeSet<char> = Icon::ALL.iter().map(|i| i.char()).collect();
+    // `scripts/patch-lucide-m.py` maps "m" to glyph 1 (gpui skips fonts without "m"); Lucide is
+    // only ever a fallback behind fonts with their own "m", so egui never draws it.
+    expected.insert('m');
     assert_eq!(covered, expected);
 }
 
