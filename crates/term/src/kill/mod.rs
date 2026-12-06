@@ -52,4 +52,80 @@ mod tests {
         assert!(terminate_session(&session, Duration::from_millis(500)));
         assert!(!group_exists(pid));
     }
+
+    /// SIGKILLs `pid` on drop, so a failing test leaves nothing running.
+    struct KillOnDrop(i32);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                // SAFETY: plain syscall on a pid this test started.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+    }
+
+    fn wait_for_pid(path: &std::path::Path) -> i32 {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "job never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Daemon audit item 10: a `nohup cmd &` job of a job-control shell runs in its own
+    /// process group, is not the PTY's foreground job and ignores SIGHUP; it must still be
+    /// killed with the session. A process outside the session (here the test's own child, in
+    /// the test's session) is never touched.
+    #[test]
+    fn terminate_kills_nohup_background_job_in_own_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("bg.pid");
+        let mut outsider = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("outsider");
+        let script = format!(
+            "set -m; nohup /bin/sleep 300 >/dev/null 2>&1 & echo $! > '{}'; exec /bin/sleep 300",
+            pidfile.display()
+        );
+        let session = Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: Some(dir.path().to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        let leader = session.pid().expect("pid");
+        let bg = wait_for_pid(&pidfile);
+        let _guard = KillOnDrop(bg);
+        // SAFETY: plain syscalls.
+        let (bg_group, bg_sid) = unsafe { (libc::getpgid(bg), libc::getsid(bg)) };
+        assert_ne!(
+            bg_group, leader,
+            "the job must run in its own process group"
+        );
+        assert_eq!(bg_sid, leader, "the job stays in the session");
+
+        assert!(terminate(&session, Duration::from_millis(300)));
+        assert!(!pid_exists(bg), "nohup job survived the kill");
+        assert!(
+            matches!(outsider.try_wait(), Ok(None)),
+            "a process outside the session was signalled"
+        );
+        let _ = outsider.kill();
+        let _ = outsider.wait();
+    }
 }
