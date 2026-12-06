@@ -6,7 +6,7 @@
 //! takes the Esc; the `has_dialog` checks here are defensive). It never takes the keyboard
 //! focus; while open it asks for one frame a minute so "refreshed …" and "resets in …" move.
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Id, Order, Rect, Sense, Shape};
 use twenty2nd_accounts::{Selection, Tool};
@@ -18,39 +18,21 @@ use twenty2nd_ui::paint::hline;
 use crate::accounts_panel::AccountsPanel;
 use crate::accounts_view::{selected_label, AccountAction, ToolState};
 use crate::draw::{self, mono};
+use crate::quota::popover::{self as texts, section_bars, tool_name};
 use crate::quota::{self, Bar, ProviderUsage};
 use crate::theme::t;
 
 /// Popover width (mockup v2 `.pop`).
-pub const WIDTH: f32 = 330.0;
+pub const WIDTH: f32 = texts::WIDTH;
 /// Card radius (mockup v2), an approved exception to square corners like its shadow.
 pub(crate) const RADIUS: u8 = 10;
 /// Radius of the buttons' frames and hover plates inside the card.
 #[cfg(test)]
 pub(crate) const INNER_RADII: [u8; 2] = [4, 6];
-const PAD: f32 = 12.0;
-const HEAD_H: f32 = 36.0;
-const BUSY_H: f32 = 22.0;
-/// The "Update available" row.
-const UPDATE_H: f32 = 36.0;
-const TOP_H: f32 = 26.0;
-const LABEL_H: f32 = 18.0;
-const BAR_ROW_H: f32 = 14.0;
-const BAR_H: f32 = 6.0;
-/// Room right of a bar for its percent.
-const PCT_W: f32 = 40.0;
-const BTN_H: f32 = 26.0;
-/// The button row with its padding above and below.
-const BUTTONS_H: f32 = BTN_H + 20.0;
-/// Free space kept between the popover's top and the window's top.
-const MARGIN: f32 = 8.0;
-/// The sections never get less than this, however small the window.
-const MIN_SECTIONS_H: f32 = 60.0;
-const LOGO: f32 = 16.0;
-/// Gap between the popover's bottom edge and the ⚙ button.
-const GAP: f32 = 8.0;
-/// How often the open popover redraws on its own (its times are in minutes).
-const TICK: Duration = Duration::from_secs(60);
+use texts::{
+    BAR_H, BAR_ROW_H, BTN_H, BUSY_H, GAP, HEAD_H, LABEL_H, LOGO, MARGIN, PAD, PCT_W, TICK, TOP_H,
+    UPDATE_H,
+};
 
 /// What the owner asked for in the popover; the caller runs it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -128,11 +110,7 @@ impl QuotaPopover {
         // The popover never grows past the space above ⚙: the provider sections scroll, the
         // header and the buttons stay.
         let room = anchor.min.y - GAP - ctx.content_rect().min.y - MARGIN;
-        let fixed = HEAD_H
-            + if update.is_some() { UPDATE_H } else { 0.0 }
-            + if busy.is_some() { BUSY_H } else { 0.0 }
-            + BUTTONS_H;
-        let sections_h = (room - fixed).max(MIN_SECTIONS_H);
+        let sections_h = texts::sections_height(room, update.is_some(), busy.is_some());
 
         let area = egui::Area::new(Id::unique("22nd-quota-popover"))
             .order(Order::Foreground)
@@ -178,7 +156,7 @@ impl QuotaPopover {
                     ui.painter().text(
                         pos2(r.min.x + PAD, r.center().y),
                         Align2::LEFT_CENTER,
-                        "No Claude or Codex found on this machine",
+                        texts::NO_TOOLS,
                         mono(11.0),
                         t().faint,
                     );
@@ -239,15 +217,15 @@ fn update_row(ui: &mut egui::Ui, tag: &str) -> bool {
     painter.text(
         pos2(r.min.x + PAD, r.center().y),
         Align2::LEFT_CENTER,
-        format!("Update available: {tag}"),
+        texts::update_text(tag),
         mono(11.0),
         t().fg,
     );
     let font = fonts::body();
-    let w = draw::width(&painter, "Details", font.clone()) + 20.0;
+    let w = draw::width(&painter, texts::DETAILS, font.clone()) + 20.0;
     let btn = Rect::from_center_size(pos2(r.max.x - PAD - w / 2.0, r.center().y), vec2(w, 22.0));
     let resp = ui.interact(btn, Id::unique("22nd-quota-popover-update"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Details"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, texts::DETAILS));
     let fill = if resp.hovered() {
         t().surface
     } else {
@@ -260,7 +238,13 @@ fn update_row(ui: &mut egui::Ui, tag: &str) -> bool {
         egui::Stroke::new(1.0, t().rule),
         egui::StrokeKind::Inside,
     );
-    painter.text(btn.center(), Align2::CENTER_CENTER, "Details", font, t().fg);
+    painter.text(
+        btn.center(),
+        Align2::CENTER_CENTER,
+        texts::DETAILS,
+        font,
+        t().fg,
+    );
     hline(&painter, r.max.y - 0.5, r.x_range(), t().rule2);
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -272,7 +256,7 @@ fn header(ui: &mut egui::Ui, refreshed: &str) -> bool {
     painter.text(
         pos2(r.min.x + PAD, r.center().y),
         Align2::LEFT_CENTER,
-        "Accounts & quota",
+        texts::TITLE,
         fonts::strong(13.0),
         t().fg,
     );
@@ -302,16 +286,9 @@ fn header(ui: &mut egui::Ui, refreshed: &str) -> bool {
         t().faint,
     );
     hline(&painter, r.max.y - 0.5, r.x_range(), t().rule);
-    resp.on_hover_text("Refresh quota and logins")
+    resp.on_hover_text(texts::REFRESH_TIP)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
-}
-
-fn display_name(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Claude => "Claude",
-        Tool::Codex => "Codex",
-    }
 }
 
 /// One provider: logo, name and the active login (a click opens the picker), the picker
@@ -347,7 +324,7 @@ fn section(
     painter.text(
         pos2(logo_r.max.x + 8.0, top.center().y),
         Align2::LEFT_CENTER,
-        display_name(state.tool),
+        tool_name(state.tool),
         fonts::strong(13.0),
         t().fg,
     );
@@ -375,7 +352,7 @@ fn section(
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                format!("{} account", display_name(state.tool)),
+                format!("{} account", tool_name(state.tool)),
             )
         });
         hovered = resp.hovered();
@@ -424,21 +401,8 @@ fn section(
         hline(ui.painter(), top + 0.5, ui.max_rect().x_range(), t().rule2);
     }
     ui.add_space(2.0);
-    match usage {
-        Some(u) if !u.all.is_empty() => {
-            for b in &u.all {
-                bar_ui(ui, b, now);
-            }
-        }
-        _ => bar_ui(
-            ui,
-            &Bar {
-                label: "quota".to_owned(),
-                pct: None,
-                resets_at: None,
-            },
-            now,
-        ),
+    for b in &section_bars(usage) {
+        bar_ui(ui, b, now);
     }
     ui.add_space(10.0);
     let y = ui.cursor().min.y;
@@ -474,10 +438,8 @@ fn bar_ui(ui: &mut egui::Ui, b: &Bar, now: SystemTime) {
         pos2(row.max.x - PAD - PCT_W, row.center().y + BAR_H / 2.0),
     );
     quota::draw_bar(painter, bar, b.pct);
-    let (text, color) = match b.pct {
-        Some(p) => (format!("{p}%"), quota::level_color(p)),
-        None => ("—".to_owned(), t().faint),
-    };
+    let (text, color) = texts::percent(b.pct);
+    let color = twenty2nd_ui::color::c32(color);
     painter.text(
         pos2(row.max.x - PAD, row.center().y),
         Align2::RIGHT_CENTER,
@@ -522,8 +484,8 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
         painter.text(r.center(), Align2::CENTER_CENTER, label, font, t().fg);
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     };
-    let manage = button(ui, "Manage accounts");
-    let settings = button(ui, "Open Settings");
+    let manage = button(ui, texts::MANAGE);
+    let settings = button(ui, texts::OPEN_SETTINGS);
     (manage, settings)
 }
 

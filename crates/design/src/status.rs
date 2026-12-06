@@ -101,3 +101,181 @@ pub fn badge_text(kind: &BadgeKind) -> String {
         raw
     }
 }
+
+/// A badge's block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeFill {
+    /// No block (`Δ0`).
+    None,
+    /// A solid flat block.
+    Solid(crate::Rgba),
+    /// The theme's `hatch_base` under the hatch, framed by the rule hairline: unknown or absent.
+    Hatch,
+}
+
+/// A badge's type: weight, size, letter spacing and case.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BadgeFont {
+    /// Plex SemiBold (600) rather than Regular.
+    pub strong: bool,
+    pub size: f32,
+    pub tracking: f32,
+    /// Shown in CAPS.
+    pub caps: bool,
+}
+
+/// CAPS 10/600, +0.08em (`.tag`).
+const CAPS: BadgeFont = BadgeFont {
+    strong: true,
+    size: crate::tokens::BADGE_LABEL_SIZE,
+    tracking: crate::tokens::BADGE_TRACKING,
+    caps: true,
+};
+/// Counts and busy text: 11/500, no tracking (`.t-num`, `.t-busy`).
+const COUNT: BadgeFont = BadgeFont {
+    strong: false,
+    size: crate::tokens::BADGE_NUM_SIZE,
+    tracking: 0.0,
+    caps: false,
+};
+
+/// How a badge paints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BadgeLook {
+    pub fill: BadgeFill,
+    pub text: crate::Rgba,
+    pub icon: Option<crate::icons::Icon>,
+    /// A `BADGE_DOT` square after the icon (signed in).
+    pub dot: Option<crate::Rgba>,
+    pub font: BadgeFont,
+}
+
+fn agent_look(
+    t: &crate::theme::Theme,
+    state: AgentState,
+) -> (BadgeFill, crate::Rgba, crate::icons::Icon) {
+    use crate::icons::Icon;
+    match state {
+        AgentState::Run => (
+            BadgeFill::Solid(t.running),
+            t.ink_on(t.running),
+            Icon::Activity,
+        ),
+        AgentState::Wait => (
+            BadgeFill::Solid(t.waiting),
+            t.ink_on(t.waiting),
+            Icon::BellDot,
+        ),
+        AgentState::Done => (
+            BadgeFill::Solid(t.running),
+            t.ink_on(t.running),
+            Icon::CircleCheck,
+        ),
+        AgentState::Idle => (BadgeFill::Solid(t.surface), t.dim, Icon::CircleDashed),
+        AgentState::Unknown => (BadgeFill::Hatch, t.faint, Icon::CircleHelp),
+    }
+}
+
+/// The colours, icon and type of `kind` (the README's badge rows) in `t`. Colour means one
+/// thing only: green live, yellow waiting/degraded, red loses work, surface neutral, fg
+/// selected.
+pub fn badge_look_in(t: &crate::theme::Theme, kind: &BadgeKind) -> BadgeLook {
+    use crate::icons::Icon;
+    use crate::tokens::{
+        BADGE_NUM_SIZE, BADGE_SESSION_SIZE, BADGE_TEXT_SIZE, COLOR_DESTRUCTIVE,
+        COLOR_DESTRUCTIVE_FG, COLOR_G5,
+    };
+    let look = |fill, text, icon, font| BadgeLook {
+        fill,
+        text,
+        icon,
+        dot: None,
+        font,
+    };
+    let surface = BadgeFill::Solid(t.surface);
+    let text = |size, strong| BadgeFont {
+        strong,
+        size,
+        tracking: 0.0,
+        caps: false,
+    };
+    match *kind {
+        BadgeKind::Agent(state) | BadgeKind::AgentCount(state, _) => {
+            let (fill, color, icon) = agent_look(t, state);
+            look(fill, color, Some(icon), CAPS)
+        }
+        BadgeKind::Dirty(0) => look(BadgeFill::None, COLOR_G5, None, COUNT),
+        BadgeKind::Dirty(_) => look(surface, t.fg, None, COUNT),
+        BadgeKind::Ahead(_) => look(surface, t.fg, Some(Icon::ArrowUp), COUNT),
+        BadgeKind::Behind(_) => look(surface, t.fg, Some(Icon::ArrowDown), COUNT),
+        BadgeKind::Branch(_) => look(
+            BadgeFill::Solid(t.rule2),
+            t.fg,
+            Some(Icon::GitBranch),
+            text(BADGE_TEXT_SIZE, false),
+        ),
+        BadgeKind::AgentName(_) => look(
+            BadgeFill::Solid(t.fg),
+            t.bg,
+            Some(Icon::Bot),
+            text(BADGE_TEXT_SIZE, true),
+        ),
+        BadgeKind::AccountSelected(_) => look(
+            BadgeFill::Solid(t.fg),
+            t.bg,
+            Some(Icon::Check),
+            text(BADGE_TEXT_SIZE, true),
+        ),
+        BadgeKind::SignedIn => BadgeLook {
+            dot: Some(t.running),
+            ..look(surface, t.fg, Some(Icon::CircleCheck), CAPS)
+        },
+        BadgeKind::SignedOut => look(BadgeFill::Hatch, t.faint, Some(Icon::LogOut), CAPS),
+        BadgeKind::AccountUnknown => look(BadgeFill::Hatch, t.faint, Some(Icon::CircleHelp), CAPS),
+        BadgeKind::System => look(surface, t.dim, Some(Icon::Monitor), CAPS),
+        BadgeKind::Upgrading => look(BadgeFill::Hatch, t.dim, Some(Icon::LoaderCircle), COUNT),
+        BadgeKind::Reconnecting => look(
+            BadgeFill::Solid(t.waiting),
+            t.ink_on(t.waiting),
+            Some(Icon::Unplug),
+            text(BADGE_NUM_SIZE, true),
+        ),
+        BadgeKind::Error(_) => look(
+            BadgeFill::Solid(COLOR_DESTRUCTIVE),
+            COLOR_DESTRUCTIVE_FG,
+            Some(Icon::OctagonX),
+            CAPS,
+        ),
+        BadgeKind::Session(_) => look(
+            BadgeFill::Solid(t.fg),
+            t.bg,
+            None,
+            text(BADGE_SESSION_SIZE, true),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_caps_follow_their_font() {
+        let t = crate::theme::dark();
+        for kind in [
+            BadgeKind::Agent(AgentState::Run),
+            BadgeKind::AgentCount(AgentState::Wait, 3),
+            BadgeKind::Branch("main"),
+            BadgeKind::System,
+            BadgeKind::Error("x"),
+            BadgeKind::Session("[22nd]"),
+        ] {
+            assert_eq!(kind.caps(), badge_look_in(t, &kind).font.caps, "{kind:?}");
+        }
+        assert_eq!(
+            badge_look_in(t, &BadgeKind::SignedIn).dot,
+            Some(t.running),
+            "signed in has the green square"
+        );
+    }
+}

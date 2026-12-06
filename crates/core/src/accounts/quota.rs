@@ -214,6 +214,105 @@ pub fn refreshed_text(at: Option<SystemTime>, now: SystemTime) -> String {
     }
 }
 
+/// The ⚙ popover ("Accounts & quota"): its width, texts and what each provider section
+/// shows. Frontends lay it out and paint it.
+pub mod popover {
+    use twenty2nd_accounts::Tool;
+    use twenty2nd_design::theme::t;
+    use twenty2nd_design::Rgba;
+
+    use super::{Bar, ProviderUsage};
+
+    /// The popover's width (mockup v2 `.pop`).
+    pub const WIDTH: f32 = 330.0;
+    /// Its geometry (points): the side padding, then each row's height.
+    pub const PAD: f32 = 12.0;
+    pub const HEAD_H: f32 = 36.0;
+    /// The "busy" line while an accounts job runs.
+    pub const BUSY_H: f32 = 22.0;
+    /// The "Update available" row.
+    pub const UPDATE_H: f32 = 36.0;
+    /// A section's top line (logo, name, active login).
+    pub const TOP_H: f32 = 26.0;
+    /// A window's label line, then its bar row and the bar itself.
+    pub const LABEL_H: f32 = 18.0;
+    pub const BAR_ROW_H: f32 = 14.0;
+    pub const BAR_H: f32 = 6.0;
+    /// Room right of a bar for its percent.
+    pub const PCT_W: f32 = 40.0;
+    pub const BTN_H: f32 = 26.0;
+    /// The button row with its padding above and below.
+    pub const BUTTONS_H: f32 = BTN_H + 20.0;
+    /// Free space kept between the popover and the window's edge.
+    pub const MARGIN: f32 = 8.0;
+    /// The sections never get less than this, however small the window.
+    pub const MIN_SECTIONS_H: f32 = 60.0;
+    /// The provider logo's size.
+    pub const LOGO: f32 = 16.0;
+    /// Gap between the popover's edge and the ⚙ button.
+    pub const GAP: f32 = 8.0;
+    /// How often the open popover redraws on its own (its times are in minutes).
+    pub const TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The height the scrolling provider sections may take: the room between the anchor's
+    /// edge and the window's (`room`, already less [`GAP`] and [`MARGIN`]) less the fixed
+    /// rows, never under [`MIN_SECTIONS_H`].
+    pub fn sections_height(room: f32, update: bool, busy: bool) -> f32 {
+        let fixed = HEAD_H
+            + if update { UPDATE_H } else { 0.0 }
+            + if busy { BUSY_H } else { 0.0 }
+            + BUTTONS_H;
+        (room - fixed).max(MIN_SECTIONS_H)
+    }
+    /// Its title.
+    pub const TITLE: &str = "Accounts & quota";
+    /// The refresh button's hover text.
+    pub const REFRESH_TIP: &str = "Refresh quota and logins";
+    /// The buttons at the bottom.
+    pub const MANAGE: &str = "Manage accounts";
+    pub const OPEN_SETTINGS: &str = "Open Settings";
+    /// The update row's button.
+    pub const DETAILS: &str = "Details";
+    /// Shown instead of the sections when no provider is installed.
+    pub const NO_TOOLS: &str = "No Claude or Codex found on this machine";
+    /// The label of the one grey bar a section without a report shows.
+    pub const NO_REPORT_LABEL: &str = "quota";
+
+    /// A provider's name as its section title.
+    pub fn tool_name(tool: Tool) -> &'static str {
+        match tool {
+            Tool::Claude => "Claude",
+            Tool::Codex => "Codex",
+        }
+    }
+
+    /// `Update available: <tag>`.
+    pub fn update_text(tag: &str) -> String {
+        format!("Update available: {tag}")
+    }
+
+    /// What a section shows: every window of the active login, or one grey bar with "—" when
+    /// there is no report (quota off or not fetched yet).
+    pub fn section_bars(usage: Option<&ProviderUsage>) -> Vec<Bar> {
+        match usage {
+            Some(u) if !u.all.is_empty() => u.all.clone(),
+            _ => vec![Bar {
+                label: NO_REPORT_LABEL.to_owned(),
+                pct: None,
+                resets_at: None,
+            }],
+        }
+    }
+
+    /// A bar's percent and its colour: `42%` in the level colour, `—` in `faint` when unknown.
+    pub fn percent(pct: Option<u8>) -> (String, Rgba) {
+        match pct {
+            Some(p) => (format!("{p}%"), super::level_color(p)),
+            None => ("—".to_owned(), t().faint),
+        }
+    }
+}
+
 /// A reason from the service in words for the tooltip.
 pub fn reason_text(reason: &str) -> String {
     match reason {
@@ -308,6 +407,45 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
     use twenty2nd_usage::{AccountRef, LABEL_5H, LABEL_WEEK};
+
+    #[test]
+    fn popover_texts_and_section_bars() {
+        use super::popover::*;
+        assert_eq!(tool_name(Tool::Claude), "Claude");
+        assert_eq!(tool_name(Tool::Codex), "Codex");
+        assert_eq!(update_text("v1.2"), "Update available: v1.2");
+        let off = section_bars(None);
+        assert_eq!(off.len(), 1);
+        assert_eq!((off[0].label.as_str(), off[0].pct), (NO_REPORT_LABEL, None));
+        let empty = ProviderUsage {
+            tool: Tool::Claude,
+            five_h: None,
+            week: None,
+            all: Vec::new(),
+        };
+        assert_eq!(section_bars(Some(&empty)), off, "no windows: the grey bar");
+        let bar = Bar {
+            label: "5h".into(),
+            pct: Some(42),
+            resets_at: None,
+        };
+        let full = ProviderUsage {
+            all: vec![bar.clone()],
+            ..empty
+        };
+        assert_eq!(section_bars(Some(&full)), vec![bar.clone()]);
+        assert_eq!(percent(Some(42)), ("42%".to_owned(), level_color(42)));
+        assert_eq!(percent(None).0, "—");
+        assert_eq!(
+            sections_height(500.0, false, false),
+            500.0 - HEAD_H - BUTTONS_H
+        );
+        assert_eq!(
+            sections_height(500.0, true, true),
+            500.0 - HEAD_H - UPDATE_H - BUSY_H - BUTTONS_H
+        );
+        assert_eq!(sections_height(10.0, false, false), MIN_SECTIONS_H);
+    }
 
     fn target() -> UsageTarget {
         UsageTarget {

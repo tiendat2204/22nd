@@ -315,20 +315,7 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
 /// The chip's menu: one checkbox per setting, opened by a click.
 fn chip_menu(resp: &egui::Response, n: &NotifyChip, actions: &mut Vec<StatusAction>) {
     egui::Popup::menu(resp).show(|ui| {
-        let items = [
-            (
-                "Keep awake while agents run",
-                n.keep_awake,
-                StatusAction::KeepAwake,
-            ),
-            (
-                "Notifications",
-                n.notifications,
-                StatusAction::Notifications,
-            ),
-            ("Claude", n.claude, StatusAction::Claude),
-            ("Codex", n.codex, StatusAction::Codex),
-        ];
+        let items = n.menu_items();
         for (label, on, action) in items {
             let mut v = on;
             if ui.checkbox(&mut v, label).changed() {

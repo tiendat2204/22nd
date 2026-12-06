@@ -13,6 +13,9 @@ use crate::band;
 use crate::controls::{self, Action};
 use crate::draw::mono;
 use crate::theme::t;
+use twenty2nd_core::accounts::view::{
+    PICKER_NAME_X as NAME_X, PICKER_PAD as PAD, PICKER_ROW_H as ROW_H,
+};
 
 pub use twenty2nd_core::accounts::view::*;
 
@@ -82,7 +85,7 @@ pub fn row_ui(
     );
     // Right part first: the name and detail are cut to what is left.
     let right = Rect::from_min_max(
-        egui::pos2(r.min.x + PAD + 22.0, r.min.y),
+        egui::pos2(r.min.x + NAME_X, r.min.y),
         egui::pos2(r.max.x - 10.0, r.max.y),
     );
     let right_min = controls::in_rect(ui, right, true, |ui| {
@@ -100,11 +103,11 @@ pub fn row_ui(
     } else {
         fonts::body()
     };
-    let room = right_min - 8.0 - (r.min.x + PAD + 22.0);
+    let room = right_min - 8.0 - (r.min.x + NAME_X);
     let painter = ui.painter();
     let name = crate::sidebar::fit(painter, &name, font.clone(), room);
     let name_r = painter.text(
-        egui::pos2(r.min.x + PAD + 22.0, r.center().y),
+        egui::pos2(r.min.x + NAME_X, r.center().y),
         egui::Align2::LEFT_CENTER,
         name,
         font,
@@ -315,9 +318,6 @@ pub fn remove_ui(
         actions.extend(v.confirm_remove());
     }
 }
-
-const PAD: f32 = 14.0;
-const ROW_H: f32 = 30.0;
 
 /// Hairline under `r`.
 fn rule(painter: &egui::Painter, r: Rect, color: Color32) {

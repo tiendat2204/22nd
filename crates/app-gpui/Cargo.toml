@@ -25,6 +25,7 @@ twenty2nd-client = { path = "../client" }
 twenty2nd-proto = { path = "../proto" }
 twenty2nd-term = { path = "../term" }
 twenty2nd-os = { path = "../os" }
+# Tool / Selection / AccountId in the accounts views (already in core's graph).
 twenty2nd-accounts = { path = "../accounts" }
 twenty2nd-notify = { path = "../notify" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit"] }
