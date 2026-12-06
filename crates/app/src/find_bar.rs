@@ -1176,6 +1176,7 @@ mod tests {
         assert_eq!(r.counter(), "1/2");
     }
 
+    /// Writes `find-*.png` into `$FIND_SCREENSHOT_DIR` (skipped when unset).
     #[test]
     fn screenshots() {
         let Some(dir) = std::env::var_os("FIND_SCREENSHOT_DIR") else {

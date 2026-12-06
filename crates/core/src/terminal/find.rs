@@ -446,7 +446,6 @@ impl FindBar {
     /// fingerprint) searches again too. Without the count (a mirror before its first
     /// update), output is a rise of the offset, or a change of the shown cells,
     /// that no input of the user's explains: search again on it and let the history each
-    /// result carries rebase the selection.
     /// result carries rebase the selection. `user_input`: the frame carries input of the
     /// user's (see [`FindFrame::user_input`]).
     fn track_output(
