@@ -177,6 +177,10 @@ struct Searches {
     threads: usize,
 }
 
+/// Test hook type: `Some(confirmed)` replaces the real termination.
+#[cfg(test)]
+type TerminateHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
 /// Searches running at once over all sessions; more are refused with an error.
 const MAX_SEARCH_THREADS: usize = 4;
 
@@ -206,6 +210,9 @@ pub struct Registry {
     /// Test hook: runs as a scan begins, before it looks the session up.
     #[cfg(test)]
     search_begin_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test hook: `Some(confirmed)` replaces the real termination of a killed session.
+    #[cfg(test)]
+    terminate_hook: Mutex<Option<TerminateHook>>,
 }
 
 fn basename(program: &str) -> String {
@@ -235,6 +242,8 @@ impl Registry {
             search_hook: Mutex::new(None),
             #[cfg(test)]
             search_begin_hook: Mutex::new(None),
+            #[cfg(test)]
+            terminate_hook: Mutex::new(None),
         })
     }
 
@@ -290,7 +299,7 @@ impl Registry {
         let id = {
             let mut inner = lock(&self.inner);
             if inner.draining {
-                bail!("the daemon is being upgraded; try again in a moment");
+                bail!(twenty2nd_proto::DAEMON_DRAINING);
             }
             let id = inner.next_id;
             inner.next_id += 1;
@@ -352,6 +361,15 @@ impl Registry {
     pub fn insert_adopted(&self, info: SessionInfo, session: Session) {
         let id = info.id;
         let entry = self.entry_for(id, session, info.tag, info.size);
+        {
+            // The restored title (a spinner, say) was set before this probe existed. Read it
+            // under the probe lock: a newer title takes the same lock after updating it, so
+            // it cannot be overwritten by this replay.
+            let mut probe = lock(&entry.probe);
+            if let Some(title) = entry.session.title() {
+                probe.on_event(&twenty2nd_term::TermEvent::Title(title), Instant::now());
+            }
+        }
         log(format_args!("adopt id={id}"));
         {
             let mut inner = lock(&self.inner);
@@ -370,7 +388,14 @@ impl Registry {
     /// abandoned, not killed, and left out.
     pub fn freeze_all(&self) -> Vec<(SessionInfo, Frozen)> {
         lock(&self.inner).draining = true;
-        while lock(&self.inner).spawning > 0 {
+        // From here on `kill_then` refuses new kills. Kills in progress finish first (at most `KILL_GRACE` + `KILL_CONFIRM`): the old
+        // daemon `_exit`s once the handoff is done, and a kill thread dying with it would
+        // never SIGKILL a child that ignores SIGHUP. An unconfirmed kill puts its session back,
+        // to be handed over.
+        while {
+            let inner = lock(&self.inner);
+            inner.spawning > 0 || !inner.terminating.is_empty()
+        } {
             std::thread::sleep(Duration::from_millis(2));
         }
         let snapshot: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
@@ -610,9 +635,10 @@ impl Registry {
         }
     }
 
-    /// Scroll the viewport so the live-relative `line` is visible.
-    pub fn scroll_to(&self, id: SessionId, line: i32) -> anyhow::Result<()> {
-        self.entry(id)?.session.scroll_to(line);
+    /// Scroll the viewport so `line` is visible: live-relative when `history` rows had been
+    /// scrolled into history (mod 2^32), so it is moved by the rows that landed since.
+    pub fn scroll_to(&self, id: SessionId, line: i32, history: u32) -> anyhow::Result<()> {
+        self.entry(id)?.session.scroll_to_since(line, history);
         self.broadcast(RegistryEvent::Dirty(id));
         Ok(())
     }
@@ -635,8 +661,9 @@ impl Registry {
 
     /// [`kill`](Self::kill), then `done(confirmed)` on the kill thread once termination is
     /// over: `true` when the leader and every signalled process group are gone (after a
-    /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time.
-    /// Not called when the kill is refused (`Err`).
+    /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time (the
+    /// session is then live and listed again, and a later kill retries). Not called when the
+    /// kill is refused (`Err`).
     ///
     /// Until termination is over the session is "terminating": `list` still reports it,
     /// `Removed` is not broadcast yet, and another kill of it (from any client) is not told
@@ -653,11 +680,16 @@ impl Registry {
                 t.waiters.push(Box::new(done));
                 return Ok(());
             }
+            // While draining, the session is (or is about to be) frozen for the new daemon,
+            // and `freeze_all` only waits for kills that started before it.
+            if inner.draining
+                && (inner.sessions.contains_key(&id)
+                    || inner.frozen_list.iter().any(|s| s.id == id))
+            {
+                bail!("session {id} is being handed over to a new daemon; try again");
+            }
             let entry = match inner.sessions.remove(&id) {
                 Some(entry) => entry,
-                None if inner.draining && inner.frozen_list.iter().any(|s| s.id == id) => {
-                    bail!("session {id} is being handed over to a new daemon; try again")
-                }
                 None => bail!(twenty2nd_proto::no_such_session(id)),
             };
             let info = lock(&entry.last_info)
@@ -680,20 +712,24 @@ impl Registry {
             entry
         };
         let me = self.me.clone();
+        #[cfg(test)]
+        let hook = lock(&self.terminate_hook).clone();
         let spawned = std::thread::Builder::new()
             .name("22nd-kill".into())
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
                 // A panic must still answer every waiter (as not confirmed).
-                let confirmed =
-                    crate::server::survive("kill", || kill::terminate(&entry.session, KILL_GRACE))
-                        .unwrap_or(false);
+                let terminate = || kill::terminate(&entry.session, KILL_GRACE);
+                #[cfg(test)]
+                let terminate = || hook.as_ref().and_then(|h| h()).unwrap_or_else(terminate);
+                let confirmed = crate::server::survive("kill", terminate).unwrap_or(false);
                 entry.log_exit_once(id);
-                // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
-                drop(entry);
-                if let Some(registry) = me.upgrade() {
-                    registry.finish_kill(id, confirmed);
+                match me.upgrade() {
+                    Some(registry) => registry.finish_kill(id, confirmed, entry),
+                    // Dropping the session reaps the child (or SIGKILLs and reaps it
+                    // off-thread).
+                    None => drop(entry),
                 }
             });
         if let Err(e) = spawned {
@@ -717,14 +753,34 @@ impl Registry {
         Ok(())
     }
 
-    /// Termination of `id` is over: stop listing it, tell clients, answer every kill of it.
-    fn finish_kill(&self, id: SessionId, confirmed: bool) {
-        let waiters = lock(&self.inner)
-            .terminating
-            .remove(&id)
-            .map(|t| t.waiters)
-            .unwrap_or_default();
-        self.broadcast(RegistryEvent::Removed(id));
+    /// Termination of `id` is over; answer every kill of it. Confirmed: stop listing it and
+    /// tell clients. Not confirmed (a process may still run, say in uninterruptible sleep):
+    /// the session goes back to the live ones, still listed and killable again, as the
+    /// in-process backend does; dropping it here would hide a running process from the client
+    /// and let a retried delete go ahead. During a takeover it is then handed over.
+    fn finish_kill(&self, id: SessionId, confirmed: bool, entry: Arc<Entry>) {
+        let waiters = {
+            let mut inner = lock(&self.inner);
+            if !confirmed {
+                inner.sessions.insert(id, Arc::clone(&entry));
+            }
+            inner
+                .terminating
+                .remove(&id)
+                .map(|t| t.waiters)
+                .unwrap_or_default()
+        };
+        if confirmed {
+            // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
+            drop(entry);
+            self.broadcast(RegistryEvent::Removed(id));
+        } else {
+            log(format_args!("kill id={id} not confirmed, session kept"));
+            let info = entry.info(id);
+            *lock(&entry.last_info) = Some(info.clone());
+            drop(entry);
+            self.broadcast(RegistryEvent::Info(info));
+        }
         for done in waiters {
             done(confirmed);
         }
@@ -732,6 +788,13 @@ impl Registry {
 
     pub fn screen(&self, id: SessionId) -> Option<Screen> {
         self.get(id).map(|e| e.session.screen())
+    }
+
+    /// The screen and the rows ever scrolled into history it was taken at (mod 2^32, the base
+    /// of a search's `history`), sampled together.
+    pub fn screen_counted(&self, id: SessionId) -> Option<(Screen, u32)> {
+        let (screen, scrolled) = self.get(id)?.session.screen_counted();
+        Some((screen, scrolled as u32))
     }
 
     /// Poll exit, title and agent status of every session; broadcast `Info` for changes.
@@ -1077,6 +1140,42 @@ mod tests {
         assert!(reg.kill(id).is_err(), "gone: no such session");
     }
 
+    /// Daemon audit item 11: a kill that cannot confirm the process tree gone (a child stuck
+    /// in uninterruptible sleep) keeps the session listed and live, so the client sees it and a
+    /// later kill retries, instead of the session vanishing with its process still running.
+    #[test]
+    fn unconfirmed_kill_keeps_the_session() {
+        let reg = Registry::new(1, null_probe_factory());
+        let (events, rx_events) = mpsc::channel();
+        reg.subscribe(events);
+        let size = Size { cols: 80, rows: 24 };
+        let id = reg.spawn(sh("exec cat"), size).unwrap();
+        // Stands in for a child SIGKILL cannot end: termination is reported unconfirmed.
+        *lock(&reg.terminate_hook) = Some(Arc::new(|| Some(false)));
+        let (tx, rx) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(
+            reg.list().iter().any(|s| s.id == id),
+            "an unconfirmed kill dropped the session"
+        );
+        assert!(
+            !rx_events
+                .try_iter()
+                .any(|e| e == RegistryEvent::Removed(id)),
+            "Removed sent for a session whose process may still run"
+        );
+        assert!(reg.contains(id), "the session must be killable again");
+        *lock(&reg.terminate_hook) = None;
+        let (tx, rx) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "retry");
+        assert!(!reg.list().iter().any(|s| s.id == id));
+        assert!(rx_events
+            .try_iter()
+            .any(|e| e == RegistryEvent::Removed(id)));
+    }
+
     /// Review finding I2: a client that never reads must not make its event queue grow with
     /// output; at most one `Dirty` and one `Info` per session wait for it.
     #[test]
@@ -1105,6 +1204,54 @@ mod tests {
         );
         registry.kill(a).unwrap();
         registry.kill(b).unwrap();
+    }
+
+    /// Probe that records every title it was told about.
+    struct TitleProbe(Arc<Mutex<Vec<String>>>);
+    impl StatusProbe for TitleProbe {
+        fn on_output(&mut self, _now: Instant) {}
+        fn on_input(&mut self, _now: Instant) {}
+        fn on_event(&mut self, event: &twenty2nd_term::TermEvent, _now: Instant) {
+            if let twenty2nd_term::TermEvent::Title(t) = event {
+                lock(&self.0).push(t.clone());
+            }
+        }
+        fn poll(&mut self, _fg: Option<i32>, _now: Instant) -> twenty2nd_proto::AgentStatus {
+            Default::default()
+        }
+    }
+
+    /// Daemon audit item 14: an adopted session's probe starts from the restored title (a
+    /// spinner title present at takeover means Running), not from nothing.
+    #[test]
+    fn adopted_probe_sees_restored_title() {
+        let old = Registry::new(1, null_probe_factory());
+        let size = Size { cols: 80, rows: 24 };
+        let id = old
+            .spawn(
+                sh("printf '\\033]0;\\342\\240\\213 work\\007'; exec cat"),
+                size,
+            )
+            .unwrap();
+        let start = Instant::now();
+        while !old.list().iter().any(|s| s.id == id && s.title.is_some()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "title never set");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frozen = old.freeze_all();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let factory: ProbeFactory = Arc::new({
+            let seen = Arc::clone(&seen);
+            move || Box::new(TitleProbe(Arc::clone(&seen)))
+        });
+        let new = Registry::new(1, factory);
+        for (info, f) in frozen {
+            new.insert_adopted(info, Session::adopt(f).unwrap());
+        }
+        assert_eq!(*lock(&seen), vec!["\u{280B} work".to_owned()]);
+        let (tx, rx) = mpsc::channel();
+        new.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 
     /// Hardening R2: `list` stays complete through a takeover: before the sessions are taken

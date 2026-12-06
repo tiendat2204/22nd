@@ -34,6 +34,11 @@ pub struct Frozen {
     pub master: OwnedFd,
     pub pid: i32,
     pub state: Vec<u8>,
+    /// The state with all history, kept only when `state` had to drop some to fit the
+    /// handover budget: [`Session::adopt`] prefers it, so a failed handover re-adopting in
+    /// this process gives back everything the live session had. Never sent to another
+    /// process (the adopter there gets `state`, and this is `None`).
+    pub local_state: Option<Vec<u8>>,
     pub exit: Option<Exit>,
     /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
     /// adopter: the pgid may by then name an unrelated group.
@@ -380,7 +385,17 @@ impl Session {
         let title = self.title();
         // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
         // blank screen rather than lose (and kill) the child.
-        let state = state::export(&mut lock(&self.term), title.as_deref()).unwrap_or_default();
+        let (state, local_state) = {
+            let mut term = lock(&self.term);
+            match state::export_within(&mut term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
+                Ok((state, true)) => {
+                    let full = state::export_within(&mut term, title.as_deref(), None);
+                    (state, full.ok().map(|(bytes, _)| bytes))
+                }
+                Ok((state, false)) => (state, None),
+                Err(_) => (Vec::new(), None),
+            }
+        };
         self.disarmed = true;
         if let Some(child) = lock(&self.child).take() {
             // Dropping portable-pty's child would not signal it either, but it must not be
@@ -391,6 +406,7 @@ impl Session {
             master,
             pid,
             state,
+            local_state,
             exit,
             leader_group_owned,
         })
@@ -445,9 +461,11 @@ impl Session {
             master,
             pid,
             state,
+            local_state,
             exit,
             leader_group_owned,
         } = frozen;
+        let state = local_state.unwrap_or(state);
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
             Parts::new(|proxy| {
@@ -651,6 +669,25 @@ impl Session {
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
         search::scroll_term_to(&mut lock(&self.term), line);
+    }
+
+    /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
+    /// at (both under the one lock the parser holds while it adds rows).
+    pub fn screen_counted(&self) -> (Screen, u64) {
+        let term = lock(&self.term);
+        (
+            screen::snapshot(&term),
+            self.scrolled.load(Ordering::SeqCst),
+        )
+    }
+
+    /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
+    /// [`scrolled_rows`](Self::scrolled_rows) was `base` (mod 2^32, like a search's base):
+    /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
+    pub fn scroll_to_since(&self, line: i32, base: u32) {
+        let mut term = lock(&self.term);
+        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
+        search::scroll_term_to(&mut term, line);
     }
 
     /// How the child ended, once it has exited. For an adopted session the code is `None`:

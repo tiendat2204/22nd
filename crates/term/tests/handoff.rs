@@ -402,3 +402,47 @@ fn paused_adopt_reads_nothing_until_resume() {
     s.resume();
     wait_for(&s, |scr| screen_text(scr).contains("got-one"), TIMEOUT);
 }
+
+/// Daemon audit item 7: the state sent to a new daemon drops the oldest history to fit
+/// `MAX_STATE_BYTES`, but a failed handover re-adopts in this process from the `Frozen` it
+/// kept: that must give back all the history the live session had, not the trimmed copy.
+#[test]
+fn local_readopt_keeps_history_the_wire_state_trimmed() {
+    let lines = twenty2nd_term::scrollback_lines() + 200;
+    let script = format!(
+        "echo $$ > F; awk 'BEGIN {{ for (i = 0; i < {lines}; i++) {{ s = sprintf(\"\\033[38;2;%d;80;%dm%05d\", i % 256, (i * 7) % 256, i); for (j = 0; j < 290; j++) s = s sprintf(\"%c\", 97 + (i + j) % 26); print s }} }}'; echo; echo done; read x"
+    );
+    let dir = tmp();
+    let session = Session::spawn(
+        sh(&script, dir.path()),
+        Size {
+            cols: 300,
+            rows: 24,
+        },
+    )
+    .expect("spawn");
+    let pid = wait_pid(&dir.path().join("F"));
+    let _reap = Reap(pid);
+    wait_for(
+        &session,
+        |scr| screen_text(scr).lines().any(|l| l.trim_end() == "done"),
+        Duration::from_secs(60),
+    );
+    let history = session.history_size();
+    assert!(
+        history >= twenty2nd_term::scrollback_lines(),
+        "history {history}"
+    );
+    let frozen = session.freeze().expect("freeze");
+    assert!(
+        frozen.state.len() <= twenty2nd_term::state::MAX_STATE_BYTES,
+        "the state sent on the wire must stay within budget: {} bytes",
+        frozen.state.len()
+    );
+    let back = Session::adopt(frozen).expect("adopt");
+    assert_eq!(
+        back.history_size(),
+        history,
+        "history lost on local re-adopt"
+    );
+}

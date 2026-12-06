@@ -43,7 +43,10 @@ use crate::diff::ScreenUpdate;
 /// 3: `ClientMsg::KillReq`, answered by `DaemonMsg::Killed` or `DaemonMsg::Error`.
 /// 4: `ClientMsg::Detail`, answered by `DaemonMsg::Detail`.
 /// 5: `ClientMsg::Search` (answered by `DaemonMsg::Matches`) and `ClientMsg::ScrollTo`.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: `ScreenUpdate::scrolled` (rows ever scrolled into history, sent also when only it
+///    changed) and `ClientMsg::ScrollTo::history` (the line's base, so output in flight does
+///    not move the target).
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
@@ -58,6 +61,10 @@ pub type SessionId = u64;
 pub fn no_such_session(id: SessionId) -> String {
     format!("no such session: {id}")
 }
+
+/// The `DaemonMsg::Error` message for a spawn refused while a takeover drains the daemon.
+/// Clients compare against it to retry the spawn once the takeover is over.
+pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
 
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,11 +185,15 @@ pub enum ClientMsg {
         query: String,
         case_sensitive: bool,
     },
-    /// Scroll the session's viewport so the live-relative `line` (a `Match::line`) is
-    /// visible. No answer; the new screen follows as usual.
+    /// Scroll the session's viewport so that `line` (a `Match::line`) is visible. `line` is
+    /// live-relative as of `history` rows ever scrolled into history (mod 2^32, the base of
+    /// `Matches::history` / `ScreenUpdate::scrolled`): the daemon moves it by the rows that
+    /// landed since, so `line + history` is the stable target. No answer; the new screen
+    /// follows as usual.
     ScrollTo {
         session: SessionId,
         line: i32,
+        history: u32,
     },
 }
 
@@ -374,10 +385,15 @@ impl fmt::Debug for ClientMsg {
                 .field("query", &ByteCount(query.len()))
                 .field("case_sensitive", case_sensitive)
                 .finish(),
-            ClientMsg::ScrollTo { session, line } => f
+            ClientMsg::ScrollTo {
+                session,
+                line,
+                history,
+            } => f
                 .debug_struct("ScrollTo")
                 .field("session", session)
                 .field("line", line)
+                .field("history", history)
                 .finish(),
         }
     }

@@ -426,6 +426,14 @@ fn rows_scrolled<T>(term: &Term<T>, before: Option<[*const Cell; 2]>) -> u64 {
 }
 
 /// Scroll so `line` is on screen; when it was not, put it in the middle row.
+/// `line`, live-relative when the rows-scrolled count was `base` (mod 2^32), relative to the
+/// live screen now that the count is `now`: the rows scrolled since moved it up as many lines.
+/// A `base` ahead of `now` (from a count that restarted, e.g. across a takeover) moves it down.
+pub(crate) fn line_now(line: i32, base: u32, now: u64) -> i32 {
+    let since = (now as u32).wrapping_sub(base) as i32;
+    line.saturating_sub(since)
+}
+
 pub(crate) fn scroll_term_to<T: EventListener>(term: &mut Term<T>, line: i32) {
     let grid = term.grid();
     let rows = grid.screen_lines() as i32;
@@ -532,6 +540,60 @@ mod tests {
         // Back to live output.
         s.scroll_to(9);
         assert_eq!(s.screen().display_offset, 0);
+    }
+
+    #[test]
+    fn line_now_moves_by_the_rows_scrolled_since() {
+        assert_eq!(line_now(-5, 100, 100), -5);
+        assert_eq!(line_now(-5, 100, 103), -8);
+        // The count wraps at 2^32 like a search's base.
+        assert_eq!(line_now(-5, u32::MAX, 1 << 32), -6);
+        assert_eq!(line_now(-5, u32::MAX - 1, (1 << 33) + 1), -8);
+        // A count that restarted lower moves it down rather than far away.
+        assert_eq!(line_now(-5, 100, 98), -3);
+        assert_eq!(line_now(i32::MIN + 1, 0, 5), i32::MIN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scroll_to_since_aims_where_the_line_is_after_more_output() {
+        let s = spawn(
+            "i=0; while [ $i -lt 100 ]; do echo line$i; i=$((i+1)); done; echo DONE; \
+             read x; i=0; while [ $i -lt 7 ]; do echo more$i; i=$((i+1)); done; echo AGAIN; sleep 30",
+            40,
+            10,
+        );
+        wait_done(&s);
+        let (m, base) = s.search_until("line5", o(true), &|| false).unwrap();
+        let (screen, counted) = s.screen_counted();
+        assert_eq!(counted, s.scrolled_rows());
+        assert_eq!(screen, s.screen());
+        s.write(b"\r").unwrap();
+        let t = Instant::now();
+        // All of it (the program then sleeps): the count no longer moves.
+        while !s
+            .screen()
+            .cells
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .contains("AGAIN")
+        {
+            assert!(t.elapsed() < Duration::from_secs(10), "no more output");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.scrolled_rows() >= base + 8);
+        s.scroll_to_since(m[0].line, base as u32);
+        let sc = s.screen();
+        let now = m[0].line - (s.scrolled_rows() - base) as i32;
+        let row = (now + sc.display_offset as i32) as usize;
+        assert!(row < 10, "line not in view");
+        let cols = sc.size.cols as usize;
+        let text: String = sc.cells[row * cols..row * cols + 6]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(text, "line5 ");
     }
 
     #[cfg(unix)]

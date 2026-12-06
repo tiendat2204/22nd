@@ -42,6 +42,11 @@ pub struct ScreenUpdate {
     pub rows: Vec<(u16, Vec<Cell>)>,
     /// `Screen::wrapped` for every row (always complete, even in a partial update).
     pub wrapped: Vec<bool>,
+    /// Rows ever scrolled into the session's history when this screen was taken, mod 2^32
+    /// (the base of `DaemonMsg::Matches::history`). It grows with output also when the cells
+    /// shown do not change (scrolled back at the scrollback cap, identical rows), and an update
+    /// is sent when only it changed. Not part of `Screen`: [`apply`] leaves it to the caller.
+    pub scrolled: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +77,9 @@ fn row(s: &Screen, r: usize) -> &[Cell] {
 }
 
 /// Update that turns `prev` into `next`: every row when `prev` is `None` or its size differs
-/// (`full`), else only the rows whose cells differ. Non-cell fields are always carried.
-pub fn diff(prev: Option<&Screen>, next: &Screen) -> ScreenUpdate {
+/// (`full`), else only the rows whose cells differ. Non-cell fields are always carried;
+/// `scrolled` is `next`'s rows-scrolled count (see [`ScreenUpdate::scrolled`]).
+pub fn diff(prev: Option<&Screen>, next: &Screen, scrolled: u32) -> ScreenUpdate {
     let base = prev.filter(|p| p.size == next.size && p.cells.len() == next.cells.len());
     let full = base.is_none();
     let rows = (0..next.size.rows as usize)
@@ -91,6 +97,7 @@ pub fn diff(prev: Option<&Screen>, next: &Screen) -> ScreenUpdate {
         full,
         rows,
         wrapped: next.wrapped.clone(),
+        scrolled,
     }
 }
 
@@ -243,7 +250,7 @@ mod tests {
     #[test]
     fn diff_full_when_no_prev() {
         let s = screen(10, 4);
-        let u = diff(None, &s);
+        let u = diff(None, &s, 0);
         assert!(u.full);
         assert_eq!(u.rows.len(), 4);
         assert!(u.rows.iter().enumerate().all(|(i, r)| r.0 as usize == i));
@@ -255,7 +262,7 @@ mod tests {
         let a = screen(10, 8);
         let mut b = a.clone();
         set(&mut b, 3, 5, 'x');
-        let u = diff(Some(&a), &b);
+        let u = diff(Some(&a), &b, 0);
         assert!(!u.full);
         assert_eq!(u.rows.len(), 1);
         assert_eq!(u.rows[0].0, 5);
@@ -269,9 +276,10 @@ mod tests {
         b.cursor = (4, 2);
         b.app_cursor = true;
         b.display_offset = 3;
-        let u = diff(Some(&a), &b);
+        let u = diff(Some(&a), &b, 7);
         assert!(!u.full);
         assert!(u.rows.is_empty());
+        assert_eq!(u.scrolled, 7, "the count rides along");
         assert_eq!(u.cursor, (4, 2));
         assert!(u.app_cursor);
         assert_eq!(u.display_offset, 3);
@@ -281,7 +289,7 @@ mod tests {
     fn diff_full_on_resize() {
         let a = screen(10, 8);
         let b = screen(12, 8);
-        let u = diff(Some(&a), &b);
+        let u = diff(Some(&a), &b, 0);
         assert!(u.full);
         assert_eq!(u.size, Size { cols: 12, rows: 8 });
         assert_eq!(u.rows.len(), 8);
@@ -297,7 +305,7 @@ mod tests {
         };
         let a = screen(20, 10);
         let mut base = None;
-        apply(&mut base, diff(None, &a)).unwrap();
+        apply(&mut base, diff(None, &a, 0)).unwrap();
         assert_eq!(base.as_ref(), Some(&a));
 
         let mut prev = a;
@@ -311,7 +319,7 @@ mod tests {
             b.alt_screen = next(2) == 1;
             b.bracketed_paste = next(2) == 1;
             b.cursor_visible = next(2) == 1;
-            apply(&mut base, diff(Some(&prev), &b)).unwrap();
+            apply(&mut base, diff(Some(&prev), &b, 0)).unwrap();
             assert_eq!(base.as_ref(), Some(&b));
             prev = b;
         }
@@ -323,17 +331,17 @@ mod tests {
         let mut b = a.clone();
         b.wrapped[1] = true;
         // Only the flag changes: no cell rows to send, but the flag must still arrive.
-        let u = diff(Some(&a), &b);
+        let u = diff(Some(&a), &b, 0);
         assert!(u.rows.is_empty());
         let mut base = Some(a.clone());
         apply(&mut base, u).unwrap();
         assert_eq!(base.as_ref(), Some(&b));
 
         let mut fresh = None;
-        apply(&mut fresh, diff(None, &b)).unwrap();
+        apply(&mut fresh, diff(None, &b, 0)).unwrap();
         assert_eq!(fresh.as_ref(), Some(&b));
 
-        let mut bad = diff(Some(&a), &b);
+        let mut bad = diff(Some(&a), &b, 0);
         bad.wrapped.pop();
         assert_eq!(apply(&mut base, bad), Err(DiffError::SizeMismatch));
     }
@@ -352,6 +360,7 @@ mod tests {
             full: true,
             rows: Vec::new(),
             wrapped: vec![false; rows as usize],
+            scrolled: 0,
         };
         for u in [
             huge(u16::MAX, u16::MAX),
@@ -381,7 +390,10 @@ mod tests {
         let mut b = a.clone();
         set(&mut b, 0, 1, 'x');
         let mut base = None;
-        assert_eq!(apply(&mut base, diff(Some(&a), &b)), Err(DiffError::NoBase));
+        assert_eq!(
+            apply(&mut base, diff(Some(&a), &b, 0)),
+            Err(DiffError::NoBase)
+        );
         assert!(base.is_none());
     }
 
@@ -390,7 +402,7 @@ mod tests {
         let a = screen(10, 4);
         let mut b = a.clone();
         set(&mut b, 0, 1, 'x');
-        let u = diff(Some(&a), &b);
+        let u = diff(Some(&a), &b, 0);
         let mut base = Some(screen(11, 4));
         assert_eq!(apply(&mut base, u.clone()), Err(DiffError::SizeMismatch));
 
