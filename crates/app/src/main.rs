@@ -59,19 +59,14 @@ use twenty2nd_proto::paths::Paths;
 use workspace_view::WorkspaceView;
 
 /// Before the daemon could be used: the error band. Then: the workspace.
-enum Stage {
-    /// Only with a daemon (Unix): Windows runs in-process until W2.
-    #[cfg(unix)]
-    Gate(daemon_gate::DaemonGate),
-    Running(Box<WorkspaceView>),
-}
+type Stage = twenty2nd_core::daemon::Stage<WorkspaceView>;
 
 struct App {
     stage: Stage,
     /// For the workspace the daemon gate starts.
     #[cfg(unix)]
     paths: Paths,
-    quit: daemon_gate::QuitGuard,
+    quit: twenty2nd_core::daemon::QuitGuard,
     /// `settings.json`, shared with the view; the daemon gate takes its scheme and themes from
     /// it (the view applies them itself once running).
     #[cfg(unix)]
@@ -84,7 +79,7 @@ struct App {
 impl App {
     #[cfg(unix)]
     fn start(&mut self, ctx: &egui::Context, wiring: wiring::Wiring) {
-        self.quit = daemon_gate::QuitGuard::new(wiring.in_process);
+        self.quit = twenty2nd_core::daemon::QuitGuard::new(wiring.in_process);
         self.stage = Stage::Running(Box::new(start_view(
             ctx,
             wiring,
@@ -159,7 +154,7 @@ impl eframe::App for App {
                     .unwrap_or_else(|e| e.into_inner())
                     .prefs(theme::scheme_override());
                 theme::apply_with(&ctx, prefs.scheme, prefs.themes);
-                if let Some(wiring) = gate.ui(ui) {
+                if let Some(wiring) = daemon_gate::gate_ui(gate, ui) {
                     self.start(&ctx, wiring);
                 }
             }
@@ -181,7 +176,7 @@ impl eframe::App for App {
                 if close && self.quit.on_close_requested(view.terminal_count()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
-                self.quit.ui(&ctx);
+                daemon_gate::quit_ui(&mut self.quit, &ctx);
             }
         }
     }
@@ -330,14 +325,18 @@ fn main() -> eframe::Result {
             theme::install_style(&cc.egui_ctx);
             let (stage, quit) = match startup {
                 wiring::Startup::Ready(wiring) => {
-                    let quit = daemon_gate::QuitGuard::new(wiring.in_process);
+                    let quit = twenty2nd_core::daemon::QuitGuard::new(wiring.in_process);
                     let view = start_view(&cc.egui_ctx, wiring, &paths, Arc::clone(&settings));
                     (Stage::Running(Box::new(view)), quit)
                 }
                 #[cfg(unix)]
                 wiring::Startup::Failed { ws, failure } => (
-                    Stage::Gate(daemon_gate::DaemonGate::new(paths.clone(), ws, failure)),
-                    daemon_gate::QuitGuard::default(),
+                    Stage::Gate(twenty2nd_core::daemon::DaemonGate::new(
+                        paths.clone(),
+                        ws,
+                        failure,
+                    )),
+                    twenty2nd_core::daemon::QuitGuard::default(),
                 ),
             };
             let app = App {
