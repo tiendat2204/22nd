@@ -12,6 +12,8 @@ pub const BAND_ACCENT: Rgba = Rgba::from_rgb(0xf8, 0x71, 0x71);
 pub const BAND_TEXT: Rgba = Rgba::from_rgb(0xf4, 0xf4, 0xf5);
 /// The error detail (22nd Dark's `dim`).
 pub const BAND_DETAIL: Rgba = Rgba::from_rgb(0xc4, 0xc4, 0xcc);
+/// A button on the band (gpui): a lighter red, still dark enough for the band's text.
+pub const BAND_BUTTON: Rgba = Rgba::from_rgb(0x5c, 0x1c, 0x1c);
 
 #[cfg(test)]
 mod tests {
@@ -23,6 +25,9 @@ mod tests {
         assert_eq!((BAND_TEXT, BAND_DETAIL), (dark().fg, dark().dim));
         for c in [BAND_TEXT, BAND_DETAIL, BAND_ACCENT] {
             assert!(contrast(c, BAND_BG) >= 4.5, "{c:?}");
+        }
+        for c in [BAND_TEXT, BAND_DETAIL] {
+            assert!(contrast(c, BAND_BUTTON) >= 4.5, "{c:?} on the button");
         }
     }
 }

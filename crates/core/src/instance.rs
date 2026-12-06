@@ -79,6 +79,24 @@ pub fn legacy_running(list: &dyn Fn() -> Vec<String>) -> bool {
     list().iter().any(|name| name == "22nd")
 }
 
+/// Whether `root` is the default data root (what `data_root_for` gives with `TWENTY2ND_HOME`
+/// unset). A pre-lock egui app always runs on the default root, so [`legacy_running`] matters
+/// only there: a run on another root (a temp `TWENTY2ND_HOME`) shares nothing with it.
+pub fn is_default_root(
+    root: &Path,
+    p: twenty2nd_os::Platform,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    let without_override = |k: &str| {
+        if k == "TWENTY2ND_HOME" {
+            None
+        } else {
+            env(k)
+        }
+    };
+    twenty2nd_proto::paths::data_root_for(p, &without_override).is_ok_and(|d| d == root)
+}
+
 /// One line naming the frontend that holds the lock, from its `"<pid> <egui|gpui>"` line
 /// (`None`: a pre-lock egui app found by [`legacy_running`], or an unreadable lock file).
 pub fn busy_message(holder: Option<&str>) -> String {
@@ -127,6 +145,33 @@ mod tests {
         assert!(!legacy_running(&names(&["22nd-daemon", "zsh"])));
         assert!(legacy_running(&names(&["22nd"])));
         assert!(!legacy_running(&names(&[])));
+    }
+
+    #[test]
+    fn only_the_default_root_is_default() {
+        use std::ffi::OsString;
+        use twenty2nd_os::Platform;
+        let home = |k: &str| (k == "HOME").then(|| OsString::from("/Users/x"));
+        let default = Path::new("/Users/x/Library/Application Support/22nd");
+        assert!(is_default_root(default, Platform::Mac, &home));
+        assert!(!is_default_root(
+            Path::new("/tmp/run"),
+            Platform::Mac,
+            &home
+        ));
+        // TWENTY2ND_HOME set to the default path still names the default root.
+        let both = |k: &str| match k {
+            "HOME" => Some(OsString::from("/Users/x")),
+            "TWENTY2ND_HOME" => Some(OsString::from("/tmp/run")),
+            _ => None,
+        };
+        assert!(!is_default_root(
+            Path::new("/tmp/run"),
+            Platform::Mac,
+            &both
+        ));
+        assert!(is_default_root(default, Platform::Mac, &both));
+        assert!(!is_default_root(default, Platform::Mac, &|_| None));
     }
 
     #[test]

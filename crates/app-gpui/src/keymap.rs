@@ -235,9 +235,9 @@ fn intern(s: String) -> &'static str {
 /// report instead).
 fn alternatives(c: Command) -> &'static [&'static str] {
     match c {
-        Command::NextTab => &["cmd-}"],
-        Command::PrevTab => &["cmd-{"],
-        Command::SplitGroupDown => &["cmd-|"],
+        Command::NextTab => &["cmd-shift-}"],
+        Command::PrevTab => &["cmd-shift-{"],
+        Command::SplitGroupDown => &["cmd-shift-|"],
         Command::TermFontBigger => &["cmd-+", "cmd-shift-="],
         Command::OpenLauncher => &["cmd-k"],
         _ => &[],
@@ -315,6 +315,41 @@ mod tests {
                 .find(|b| b.keystrokes().len() == 1 && b.keystrokes()[0].inner() == &want);
             let b = found.unwrap_or_else(|| panic!("{label}: no binding for {want:?}"));
             assert_eq!(command_of(b.action()), Some(c), "{label}");
+        }
+    }
+
+    /// gpui keystroke text back to core's chord (the inverse of `keystroke`).
+    fn chord_of(ks: &gpui::Keystroke) -> Option<Chord> {
+        let key = *Key::ALL.iter().find(|&&k| key_name(k) == ks.key)?;
+        let m = &ks.modifiers;
+        let mods = Modifiers {
+            alt: m.alt,
+            ctrl: m.control,
+            shift: m.shift,
+            mac_cmd: m.platform,
+            command: m.platform,
+        };
+        Some((key, mods))
+    }
+
+    /// Every binding, hand-typed ones and alternatives included, is a chord core maps to the
+    /// same command or view key.
+    #[test]
+    fn every_binding_parses_back_to_core() {
+        use twenty2nd_core::commands::{command_for_on, view_key_on};
+        for b in bindings() {
+            let ks = b.keystrokes()[0].inner();
+            let (key, m) = chord_of(ks).unwrap_or_else(|| panic!("unknown key in {ks:?}"));
+            let action = b.action();
+            match (command_of(action), view_key_of(action)) {
+                (Some(c), _) => {
+                    assert_eq!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}")
+                }
+                (None, Some(vk)) => {
+                    assert_eq!(view_key_on(Platform::Mac, key, m), Some(vk), "{ks:?}")
+                }
+                (None, None) => panic!("{ks:?} is bound to {}", action.name()),
+            }
         }
     }
 

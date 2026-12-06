@@ -4,11 +4,9 @@
 //!
 //! Each view task appends its pairs to [`contrast_pairs`].
 
-use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_DETAIL, BAND_TEXT};
+use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAND_TEXT};
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::Rgba;
-
-use crate::gate_view::BUTTON_BG;
 
 /// The neutral tokens derived from a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +48,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("gate headline", BAND_ACCENT, BAND_BG),
         ("gate body", BAND_TEXT, BAND_BG),
         ("gate detail", BAND_DETAIL, BAND_BG),
-        ("gate button", BAND_TEXT, BUTTON_BG),
-        ("gate button busy", BAND_DETAIL, BUTTON_BG),
+        ("gate button", BAND_TEXT, BAND_BUTTON),
+        ("gate button busy", BAND_DETAIL, BAND_BUTTON),
     ]
 }
 

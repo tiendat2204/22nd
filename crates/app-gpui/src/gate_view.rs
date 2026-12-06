@@ -10,16 +10,12 @@ use gpui::{
 };
 use twenty2nd_core::daemon::gate::{DaemonGate, GateAction, RUN_WITHOUT_DAEMON};
 use twenty2nd_core::daemon::wiring::FailureKind;
-use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_DETAIL, BAND_TEXT};
+use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAND_TEXT};
 use twenty2nd_design::theme::Theme;
-use twenty2nd_design::Rgba;
 
 use crate::color::hsla;
 use crate::running::{TITLE_ROW, TRAFFIC_LIGHTS_INSET};
 use crate::title_drag::drag_area;
-
-/// The band's button fill: a lighter red, still dark enough for the band's text.
-pub const BUTTON_BG: Rgba = Rgba::from_rgb(0x5c, 0x1c, 0x1c);
 
 /// Debug selectors of the buttons (tests find and click them).
 pub const RETRY: &str = "gate-retry";
@@ -52,7 +48,7 @@ fn button(
         .rounded(px(6.))
         .flex()
         .items_center()
-        .bg(hsla(BUTTON_BG))
+        .bg(hsla(BAND_BUTTON))
         .text_color(hsla(if enabled { BAND_TEXT } else { BAND_DETAIL }))
         .when(enabled, move |d| {
             d.cursor_pointer()

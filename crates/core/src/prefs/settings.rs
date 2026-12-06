@@ -492,6 +492,10 @@ impl Default for Prefs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::test_env::tempdir;
+    use twenty2nd_design::theme::{dark, light};
+
     #[test]
     fn scheme_override_value() {
         assert_eq!(scheme_override_from(Some("light")), Some(Scheme::Light));
@@ -502,10 +506,6 @@ mod tests {
         assert_eq!(scheme_override_from(Some("")), None);
         assert_eq!(scheme_override_from(None), None);
     }
-
-    use super::*;
-    use crate::test_env::tempdir;
-    use twenty2nd_design::theme::{dark, light};
 
     fn write(root: &Path, text: &str) {
         std::fs::write(Settings::path(root), text).unwrap();

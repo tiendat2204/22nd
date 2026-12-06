@@ -143,6 +143,8 @@ fn auto_scheme_follows_window_appearance() {
 #[test]
 fn legacy_egui_process_blocks_start() {
     let mut h = Harness::new();
+    // A pre-lock egui `22nd` uses the default data root; only there does it count.
+    h.default_root = true;
     h.processes = vec!["22nd-daemon".into(), "22nd".into()];
     h.open();
     assert!(
@@ -153,8 +155,9 @@ fn legacy_egui_process_blocks_start() {
     assert_eq!(message, ALREADY_RUNNING);
     assert!(detail.contains("22nd"), "{detail}");
     assert_eq!(h.refused().map(|r| r.1), Some(detail));
-    // The lock is not kept while refusing.
+    // The lock file is never written while refusing.
     let root = h.paths().root.clone();
+    assert!(!twenty2nd_core::instance::lock_path(&root).exists());
     assert!(matches!(
         acquire(&root, Frontend::Egui).unwrap(),
         Acquired::Held(_)
@@ -199,4 +202,17 @@ fn a_settings_change_applies_live() {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(cx, |s| s.scheme = Scheme::Dark))
     });
     assert_eq!(t().name, dark().name);
+}
+
+#[test]
+fn a_legacy_process_does_not_block_another_data_root() {
+    let mut h = Harness::new();
+    h.processes = vec!["22nd".into()];
+    h.default_root = false;
+    h.open();
+    assert!(
+        h.has_main_window(),
+        "an egui 22nd on the default root is not ours to wait for"
+    );
+    assert_eq!(h.prompt(), None);
 }

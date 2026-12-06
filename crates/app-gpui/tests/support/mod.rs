@@ -42,6 +42,9 @@ pub struct Harness {
     paths: Paths,
     /// This user's process names the startup sees (`["22nd"]`: a pre-lock egui app runs).
     pub processes: Vec<String>,
+    /// Whether the data root counts as the default one (the legacy-process check runs only
+    /// there). The temp root is not, so `false` unless a test says otherwise.
+    pub default_root: bool,
     _dir: tempfile::TempDir,
     _serial: MutexGuard<'static, ()>,
 }
@@ -63,6 +66,7 @@ impl Harness {
             backend: Arc::new(FakeBackend::default()),
             paths,
             processes: Vec::new(),
+            default_root: false,
             _dir: dir,
             _serial: serial,
         }
@@ -117,6 +121,7 @@ impl Harness {
             paths: self.paths.clone(),
             args: Args::default(),
             processes: Box::new(move || processes.clone()),
+            default_root: self.default_root,
             begin: Box::new(move |_, _| begin),
         };
         self.cx.update(|cx| app::start(boot, cx));

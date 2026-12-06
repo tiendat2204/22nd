@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "22nd-gpui"
 path = "src/main.rs"
 
+[features]
+# Test hooks (`ime_probe`); the tests turn it on through the dev-dependency on this crate.
+test-support = []
+
 [dependencies]
 twenty2nd-core = { path = "../core", features = [] }
 twenty2nd-design = { path = "../design", features = [] }
@@ -27,6 +31,7 @@ anyhow = "1"
 futures = "0.3"
 
 [dev-dependencies]
+twenty2nd-gpui = { path = ".", features = ["test-support"] }
 twenty2nd-core = { path = "../core", features = ["test-util"] }
 twenty2nd-design = { path = "../design", features = ["test-util"] }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit", "test-support"] }

@@ -35,6 +35,8 @@ pub struct Boot {
     pub args: Args,
     /// This user's process names (only "22nd" matters; see `instance::legacy_running`).
     pub processes: Box<dyn Fn() -> Vec<String>>,
+    /// `paths.root` is the default data root: only then can a pre-lock egui app share it.
+    pub default_root: bool,
     /// Step 4.
     pub begin: BeginFn,
 }
@@ -42,10 +44,15 @@ pub struct Boot {
 impl Boot {
     /// Production: `wiring::make` and `pgrep`.
     pub fn production(paths: Paths, args: Args) -> Boot {
+        let default_root =
+            instance::is_default_root(&paths.root, twenty2nd_os::Platform::CURRENT, &|k| {
+                std::env::var_os(k)
+            });
         Boot {
             paths,
             args,
             processes: Box::new(processes_named_22nd),
+            default_root,
             begin: Box::new(|args, paths| {
                 Begin::from_startup(twenty2nd_core::daemon::wiring::make(args, paths), paths)
             }),
@@ -186,17 +193,17 @@ pub fn start(boot: Boot, cx: &mut App) {
         paths,
         args,
         processes,
+        default_root,
         begin,
     } = boot;
+    // A pre-lock egui `22nd` never takes the lock; checked first, so a refusal never touches
+    // the lock file.
+    if default_root && instance::legacy_running(&*processes) {
+        refuse(&paths, None, cx);
+        return;
+    }
     match instance::acquire(&paths.root, Frontend::Gpui) {
-        Ok(Acquired::Held(lock)) => {
-            if instance::legacy_running(&*processes) {
-                drop(lock);
-                refuse(&paths, None, cx);
-                return;
-            }
-            cx.set_global(HeldLock(lock));
-        }
+        Ok(Acquired::Held(lock)) => cx.set_global(HeldLock(lock)),
         Ok(Acquired::Busy { holder }) => {
             refuse(&paths, holder.as_deref(), cx);
             return;
