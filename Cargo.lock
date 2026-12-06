@@ -3722,6 +3722,8 @@ name = "twenty2nd-core"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "twenty2nd-os",
+ "twenty2nd-term",
 ]
 
 [[package]]

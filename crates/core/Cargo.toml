@@ -12,6 +12,8 @@ name = "twenty2nd_core"
 test-util = ["dep:tempfile"]
 
 [dependencies]
+twenty2nd-os = { path = "../os" }
+twenty2nd-term = { path = "../term" }
 # Only with `test-util` (`test_env::tempdir`).
 tempfile = { version = "3.27", optional = true }
 
