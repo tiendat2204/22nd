@@ -7,34 +7,17 @@ use super::rows::{card, dropdown_row, info_row, section, toggle_row, BUTTON_RADI
 use super::PageCx;
 use crate::draw::mono;
 use crate::settings::CursorStyle;
+#[cfg(test)]
 use crate::shortcuts::Platform;
 
 /// Every row label this page draws (the search index).
 #[cfg(test)]
 pub const LABELS: &[&str] = twenty2nd_core::settings_nav::TERMINAL_LABELS;
 
-/// The sizes offered, in points.
-const SIZES: [f32; 11] = [
-    11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0,
-];
-
-/// The sub line under "Font size": the platform's keys.
-fn font_hint(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mac => "⌘+ / ⌘− change it",
-        Platform::Windows => "Ctrl+= / Ctrl+− change it",
-    }
-}
-
-/// The font dropdown's entries: the list, plus the current size when ⌘+/⌘− left it between.
-fn size_options(current: f32) -> Vec<(f32, String)> {
-    let mut sizes = SIZES.to_vec();
-    if !sizes.contains(&current) {
-        sizes.push(current);
-        sizes.sort_by(f32::total_cmp);
-    }
-    sizes.into_iter().map(|v| (v, v.to_string())).collect()
-}
+// Moved to core (both frontends offer these).
+#[cfg(test)]
+use twenty2nd_core::settings_nav::FONT_SIZES as SIZES;
+use twenty2nd_core::settings_nav::{font_hint, font_size_options as size_options};
 
 /// The preview's cursor thickness (the terminal's own is 2 pt).
 const CURSOR_THICKNESS: f32 = 2.0;

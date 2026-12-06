@@ -517,3 +517,29 @@ impl Drop for Harness {
         self.cx.quit();
     }
 }
+
+/// G9a: driving a second window (Settings) and the app.
+impl Harness {
+    /// Send keys, text and clicks to `window` from now on (made the active window).
+    pub fn use_window(&mut self, window: AnyWindowHandle) {
+        self.window = Some(VisualTestContext::from_window(window, &self.cx));
+        self.activate_window();
+    }
+
+    /// The main window, once open.
+    pub fn main_handle(&self) -> Option<AnyWindowHandle> {
+        self.root.map(Into::into)
+    }
+
+    /// Run `f` on the app, then run what became ready (and draw).
+    pub fn app<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        let r = self.cx.update(f);
+        self.run_until_idle();
+        r
+    }
+
+    /// The window the platform has as active (key).
+    pub fn active_window(&self) -> Option<AnyWindowHandle> {
+        self.cx.read(|cx| cx.active_window())
+    }
+}

@@ -21,6 +21,20 @@ pub fn expand_tilde(input: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// `path` with `$HOME` replaced by `~` (the inverse of [`expand_tilde`]).
+pub fn tilde(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        if let Ok(rest) = path.strip_prefix(home) {
+            return if rest.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
+}
+
 /// Cheap checks before asking git (which has the final say).
 pub fn validate_branch_name(name: &str) -> Result<(), &'static str> {
     if name.trim().is_empty() {

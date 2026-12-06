@@ -1,7 +1,6 @@
 //! The Interface page: scheme and text size, the tab bar, and the panes.
 
 use eframe::egui;
-use twenty2nd_ui::theme::{contrast, dim_toward, t};
 
 use super::rows::{card, dropdown_row, section, segmented_row, toggle_row};
 use super::PageCx;
@@ -19,34 +18,12 @@ pub fn glass_supported() -> bool {
     crate::glass::supported()
 }
 
-/// The dimming levels offered, in percent (`Default` and `Off` are added around them).
-const DIM_LEVELS: [u8; 7] = [30, 40, 50, 60, 70, 80, 90];
-
-/// The dimming percentages that keep inactive text at 4.5:1 in the current theme (R6).
-fn readable_levels() -> Vec<u8> {
-    let th = t();
-    DIM_LEVELS
-        .into_iter()
-        .filter(|&p| {
-            let text = dim_toward(th.term_fg, th.pane_inactive, f32::from(p) / 100.0);
-            contrast(text, th.pane_inactive) >= 4.5
-        })
-        .collect()
-}
-
-/// The dimming dropdown's entries: `Default` (None), the readable levels, `Off` (100). A
-/// stored level that is not offered (another theme, a hand edit) shows as its own entry.
-fn dimming_options(current: Option<u8>) -> Vec<(Option<u8>, String)> {
-    let mut levels = readable_levels();
-    if let Some(p) = current.filter(|p| *p != 100 && !levels.contains(p)) {
-        levels.push(p);
-        levels.sort_unstable();
-    }
-    let mut v = vec![(None, "Default".to_owned())];
-    v.extend(levels.into_iter().map(|p| (Some(p), format!("{p} %"))));
-    v.push((Some(100), "Off".to_owned()));
-    v
-}
+// Moved to core (both frontends offer these).
+use twenty2nd_core::settings_nav::dimming_options;
+#[cfg(test)]
+use twenty2nd_core::settings_nav::DIM_LEVELS;
+#[cfg(test)]
+use twenty2nd_ui::theme::{contrast, dim_toward, t};
 
 fn as_refs(options: &[(Option<u8>, String)]) -> Vec<(Option<u8>, &str)> {
     options.iter().map(|(v, s)| (*v, s.as_str())).collect()

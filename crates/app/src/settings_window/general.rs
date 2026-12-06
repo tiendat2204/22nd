@@ -14,10 +14,9 @@ use super::rows::{
 use super::PageCx;
 use crate::app_icon::{self, AppIcon, Variant};
 use crate::draw::mono;
-use crate::update_check::{
-    now_unix, UpdateChannel, UpdateChecker, UpdateState, DOWNLOAD_URL, RUNNING,
-};
-use crate::workspace_view::tilde;
+#[cfg(test)]
+use crate::update_check::RUNNING;
+use crate::update_check::{now_unix, UpdateChannel, UpdateChecker, UpdateState, DOWNLOAD_URL};
 use twenty2nd_ui::theme::t;
 
 /// Every row label this page draws (the search index).
@@ -65,49 +64,8 @@ fn home() -> Option<std::path::PathBuf> {
     std::env::var_os(var).map(Into::into)
 }
 
-/// The Data folder row's text: `~/…` on the Mac, the plain path on Windows (no `~` form
-/// there, and `~/` would mix separators).
-fn data_folder_text(root: &Path, home: Option<&Path>, platform: Platform) -> String {
-    match platform {
-        Platform::Mac => tilde(root, home),
-        Platform::Windows => root.display().to_string(),
-    }
-}
-
-/// "checked just now", "checked 17m ago", "checked 3h ago", "checked 2d ago" (a clock that
-/// went back reads "just now").
-fn checked_text(at_unix: u64, now_unix: u64) -> String {
-    let mins = now_unix.saturating_sub(at_unix) / 60;
-    match mins {
-        0 => "checked just now".to_owned(),
-        1..=59 => format!("checked {mins}m ago"),
-        60..=1439 => format!("checked {}h ago", mins / 60),
-        _ => format!("checked {}d ago", mins / 1440),
-    }
-}
-
-/// The update card's title and sub line for `state` (`RUNNING` is this build).
-pub fn card_text(state: &UpdateState, now_unix: u64) -> (String, Option<String>) {
-    match state {
-        UpdateState::NotChecked => (format!("22nd v{RUNNING}"), Some("Not checked yet".into())),
-        UpdateState::Checking => ("Checking for updates…".into(), None),
-        UpdateState::UpToDate { at_unix } => (
-            "22nd is up to date".into(),
-            Some(format!("v{RUNNING} · {}", checked_text(*at_unix, now_unix))),
-        ),
-        UpdateState::Available { tag, .. } => (
-            format!("22nd {tag} is available"),
-            Some(format!("You have v{RUNNING}")),
-        ),
-        UpdateState::Failed { error, at_unix } => (
-            "Couldn't check for updates".into(),
-            Some(match at_unix {
-                Some(at) => format!("{error} · {}", checked_text(*at, now_unix)),
-                None => error.to_string(),
-            }),
-        ),
-    }
-}
+// Moved to core (both frontends draw these).
+pub use twenty2nd_core::settings_nav::{data_folder_text, update_card_text as card_text};
 
 /// Start a check for `channel` now; the root window repaints when it ends.
 fn start_check(updates: &UpdateChecker, ctx: &egui::Context, channel: UpdateChannel) {

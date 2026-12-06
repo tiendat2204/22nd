@@ -2,11 +2,20 @@
 //! search that jumps between pages, and the left column's daemon row. No drawing: the egui
 //! window and the gpui one both build on it.
 
+use std::path::Path;
+
 use twenty2nd_design::icons::Icon;
-use twenty2nd_design::theme::t;
+use twenty2nd_design::theme::{contrast, dim_toward, t};
 use twenty2nd_design::Rgba;
 
 use crate::accounts::screen::LABELS as ACCOUNTS_LABELS;
+use crate::commands::{hint, view_hint, Command, Platform, ViewKey};
+use crate::prefs::update_check::{UpdateState, RUNNING};
+use crate::workspace::dialogs::tilde;
+
+/// The Settings window's size, and the least size it may be made (both frontends).
+pub const WINDOW_SIZE: (f32, f32) = (860.0, 620.0);
+pub const MIN_SIZE: (f32, f32) = (640.0, 420.0);
 
 /// Themes page rows (also the page's own section titles).
 pub const THEMES_DARK: &str = "Dark mode";
@@ -86,6 +95,237 @@ pub const SHORTCUTS_LABELS: &[&str] = &[
     "Find previous",
     "Copy selection",
 ];
+
+// ----- Page helpers both frontends draw from -----
+
+/// What a Shortcuts page row's keys are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutKeys {
+    Command(Command),
+    View(ViewKey),
+    /// The launcher's plain terminal: the launcher's chord, then Enter.
+    NewTab,
+    /// Tabs 1 to 9.
+    SelectTab,
+}
+
+/// One Shortcuts card: its title and rows.
+pub type ShortcutGroup = (&'static str, &'static [(&'static str, ShortcutKeys)]);
+
+/// The Shortcuts page, in order. A command the launcher lists keeps the launcher's label.
+pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    (
+        "Tabs and panes",
+        &[
+            ("New terminal tab", ShortcutKeys::NewTab),
+            ("Close tab", ShortcutKeys::Command(Command::CloseTab)),
+            ("Close pane", ShortcutKeys::Command(Command::ClosePane)),
+            ("Next tab", ShortcutKeys::Command(Command::NextTab)),
+            ("Previous tab", ShortcutKeys::Command(Command::PrevTab)),
+            ("Go to tab 1 to 9", ShortcutKeys::SelectTab),
+            (
+                "Split pane right",
+                ShortcutKeys::Command(Command::SplitRight),
+            ),
+            ("Split pane down", ShortcutKeys::Command(Command::SplitDown)),
+            (
+                "Focus next pane",
+                ShortcutKeys::Command(Command::FocusNextPane),
+            ),
+            (
+                "Focus previous pane",
+                ShortcutKeys::Command(Command::FocusPrevPane),
+            ),
+            ("Zoom pane", ShortcutKeys::Command(Command::ZoomPane)),
+            (
+                "Split group right",
+                ShortcutKeys::Command(Command::SplitGroupRight),
+            ),
+            (
+                "Split group down",
+                ShortcutKeys::Command(Command::SplitGroupDown),
+            ),
+            (
+                "Focus next group",
+                ShortcutKeys::Command(Command::FocusNextGroup),
+            ),
+            (
+                "Focus previous group",
+                ShortcutKeys::Command(Command::FocusPrevGroup),
+            ),
+        ],
+    ),
+    (
+        "Worktrees",
+        &[
+            (
+                "Next worktree",
+                ShortcutKeys::Command(Command::NextWorktree),
+            ),
+            (
+                "Previous worktree",
+                ShortcutKeys::Command(Command::PrevWorktree),
+            ),
+            ("New worktree", ShortcutKeys::Command(Command::NewWorktree)),
+            ("Add repo", ShortcutKeys::Command(Command::AddRepo)),
+            (
+                "Show or hide changes",
+                ShortcutKeys::Command(Command::ToggleChanges),
+            ),
+            (
+                "Show or hide sidebar",
+                ShortcutKeys::Command(Command::ToggleSidebar),
+            ),
+        ],
+    ),
+    (
+        "Agents and tools",
+        &[
+            (
+                "Open launcher",
+                ShortcutKeys::Command(Command::OpenLauncher),
+            ),
+            (
+                "New Claude tab",
+                ShortcutKeys::Command(Command::NewClaudeTab),
+            ),
+            ("New Codex tab", ShortcutKeys::Command(Command::NewCodexTab)),
+            (
+                "Open settings",
+                ShortcutKeys::Command(Command::OpenSettings),
+            ),
+        ],
+    ),
+    (
+        "Terminal",
+        &[
+            (
+                "Bigger terminal text",
+                ShortcutKeys::Command(Command::TermFontBigger),
+            ),
+            (
+                "Smaller terminal text",
+                ShortcutKeys::Command(Command::TermFontSmaller),
+            ),
+            ("Find", ShortcutKeys::View(ViewKey::Find)),
+            ("Find next", ShortcutKeys::View(ViewKey::FindNext)),
+            ("Find previous", ShortcutKeys::View(ViewKey::FindPrev)),
+            ("Copy selection", ShortcutKeys::View(ViewKey::CopySelection)),
+        ],
+    ),
+];
+
+/// The keys shown for `keys` on `p`.
+pub fn shortcut_keys_text(p: Platform, keys: ShortcutKeys) -> String {
+    match keys {
+        ShortcutKeys::Command(c) => hint(p, c).to_owned(),
+        ShortcutKeys::View(v) => view_hint(p, v).to_owned(),
+        ShortcutKeys::NewTab => match p {
+            Platform::Mac => format!("{} then ↩", hint(p, Command::OpenLauncher)),
+            Platform::Windows => format!("{} then Enter", hint(p, Command::OpenLauncher)),
+        },
+        ShortcutKeys::SelectTab => match p {
+            Platform::Mac => "⌘1 to ⌘9".to_owned(),
+            Platform::Windows => "Ctrl+Alt+1 to 9".to_owned(),
+        },
+    }
+}
+
+/// The Terminal page's font sizes, in points.
+pub const FONT_SIZES: [f32; 11] = [
+    11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0,
+];
+
+/// The sub line under "Font size": the platform's keys.
+pub fn font_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "⌘+ / ⌘− change it",
+        Platform::Windows => "Ctrl+= / Ctrl+− change it",
+    }
+}
+
+/// The font dropdown's entries: the list, plus the current size when ⌘+/⌘− left it between.
+pub fn font_size_options(current: f32) -> Vec<(f32, String)> {
+    let mut sizes = FONT_SIZES.to_vec();
+    if !sizes.contains(&current) {
+        sizes.push(current);
+        sizes.sort_by(f32::total_cmp);
+    }
+    sizes.into_iter().map(|v| (v, v.to_string())).collect()
+}
+
+/// The dimming levels offered, in percent (`Default` and `Off` are added around them).
+pub const DIM_LEVELS: [u8; 7] = [30, 40, 50, 60, 70, 80, 90];
+
+/// The dimming percentages that keep inactive text at 4.5:1 in the current theme (R6).
+pub fn readable_dim_levels() -> Vec<u8> {
+    let th = t();
+    DIM_LEVELS
+        .into_iter()
+        .filter(|&p| {
+            let text = dim_toward(th.term_fg, th.pane_inactive, f32::from(p) / 100.0);
+            contrast(text, th.pane_inactive) >= 4.5
+        })
+        .collect()
+}
+
+/// The dimming dropdown's entries: `Default` (None), the readable levels, `Off` (100). A
+/// stored level that is not offered (another theme, a hand edit) shows as its own entry.
+pub fn dimming_options(current: Option<u8>) -> Vec<(Option<u8>, String)> {
+    let mut levels = readable_dim_levels();
+    if let Some(p) = current.filter(|p| *p != 100 && !levels.contains(p)) {
+        levels.push(p);
+        levels.sort_unstable();
+    }
+    let mut v = vec![(None, "Default".to_owned())];
+    v.extend(levels.into_iter().map(|p| (Some(p), format!("{p} %"))));
+    v.push((Some(100), "Off".to_owned()));
+    v
+}
+
+/// "checked just now", "checked 17m ago", "checked 3h ago", "checked 2d ago" (a clock that
+/// went back reads "just now").
+pub fn checked_text(at_unix: u64, now_unix: u64) -> String {
+    let mins = now_unix.saturating_sub(at_unix) / 60;
+    match mins {
+        0 => "checked just now".to_owned(),
+        1..=59 => format!("checked {mins}m ago"),
+        60..=1439 => format!("checked {}h ago", mins / 60),
+        _ => format!("checked {}d ago", mins / 1440),
+    }
+}
+
+/// The General page's update card title and sub line for `state` (`RUNNING` is this build).
+pub fn update_card_text(state: &UpdateState, now_unix: u64) -> (String, Option<String>) {
+    match state {
+        UpdateState::NotChecked => (format!("22nd v{RUNNING}"), Some("Not checked yet".into())),
+        UpdateState::Checking => ("Checking for updates…".into(), None),
+        UpdateState::UpToDate { at_unix } => (
+            "22nd is up to date".into(),
+            Some(format!("v{RUNNING} · {}", checked_text(*at_unix, now_unix))),
+        ),
+        UpdateState::Available { tag, .. } => (
+            format!("22nd {tag} is available"),
+            Some(format!("You have v{RUNNING}")),
+        ),
+        UpdateState::Failed { error, at_unix } => (
+            "Couldn't check for updates".into(),
+            Some(match at_unix {
+                Some(at) => format!("{error} · {}", checked_text(*at, now_unix)),
+                None => error.to_string(),
+            }),
+        ),
+    }
+}
+
+/// The Data folder row's text: `~/…` on the Mac, the plain path on Windows (no `~` form
+/// there, and `~/` would mix separators).
+pub fn data_folder_text(root: &Path, home: Option<&Path>, platform: Platform) -> String {
+    match platform {
+        Platform::Mac => tilde(root, home),
+        Platform::Windows => root.display().to_string(),
+    }
+}
 
 /// True when `label` matches the lowercased `query` (an empty query matches everything).
 pub fn matches(query: &str, label: &str) -> bool {
@@ -369,6 +609,12 @@ mod tests {
         assert_eq!(breaks, [Page::General, Page::Themes]);
         assert_eq!(Page::ALL[0].title(), "Accounts");
         assert_eq!(Page::ALL[6].title(), "Notifications");
+    }
+
+    #[test]
+    fn window_is_860_by_620_at_least_640_by_420() {
+        assert_eq!(WINDOW_SIZE, (860.0, 620.0));
+        assert_eq!(MIN_SIZE, (640.0, 420.0));
     }
 
     #[test]

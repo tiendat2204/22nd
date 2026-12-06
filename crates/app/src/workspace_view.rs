@@ -289,19 +289,8 @@ pub fn tag_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// `path` with `$HOME` replaced by `~`.
-pub fn tilde(path: &Path, home: Option<&Path>) -> String {
-    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
-        if let Ok(rest) = path.strip_prefix(home) {
-            return if rest.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
-}
+/// `path` with `$HOME` replaced by `~` (moved to core).
+pub use twenty2nd_core::workspace::dialogs::tilde;
 
 /// Deepest directory containing every path's parent.
 pub fn common_parent<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {

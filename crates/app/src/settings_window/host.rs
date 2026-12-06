@@ -30,9 +30,15 @@ pub const HOST: Host = Host::Viewport;
 /// Source of the settings window's `ViewportId::from_hash_of`.
 pub const VIEWPORT: &str = "22nd-settings";
 
-/// Window size (both hosts) and the native window's minimum.
-const SIZE: egui::Vec2 = egui::vec2(860.0, 620.0);
-const MIN_SIZE: egui::Vec2 = egui::vec2(640.0, 420.0);
+/// Window size (both hosts) and the native window's minimum (shared with the gpui window).
+const SIZE: egui::Vec2 = egui::vec2(
+    twenty2nd_core::settings_nav::WINDOW_SIZE.0,
+    twenty2nd_core::settings_nav::WINDOW_SIZE.1,
+);
+const MIN_SIZE: egui::Vec2 = egui::vec2(
+    twenty2nd_core::settings_nav::MIN_SIZE.0,
+    twenty2nd_core::settings_nav::MIN_SIZE.1,
+);
 /// The sheet keeps this much of the main window around it.
 const SHEET_MARGIN: f32 = 24.0;
 /// The sheet's scrim: `t().bg` at this opacity.

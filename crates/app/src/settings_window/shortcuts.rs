@@ -4,110 +4,16 @@ use eframe::egui;
 
 use super::rows::{card, info_row, section};
 use super::PageCx;
-use crate::shortcuts::{hint, view_hint, Command, Platform, ViewKey};
-
-/// What a row's keys are.
-#[derive(Clone, Copy)]
-enum Keys {
-    Command(Command),
-    View(ViewKey),
-    /// The launcher's plain terminal: the launcher's chord, then Enter.
-    NewTab,
-    /// Tabs 1 to 9.
-    SelectTab,
-}
-
-type Group = (&'static str, &'static [(&'static str, Keys)]);
-
-/// The page, in order. A command the launcher lists keeps the launcher's label.
-const GROUPS: &[Group] = &[
-    (
-        "Tabs and panes",
-        &[
-            ("New terminal tab", Keys::NewTab),
-            ("Close tab", Keys::Command(Command::CloseTab)),
-            ("Close pane", Keys::Command(Command::ClosePane)),
-            ("Next tab", Keys::Command(Command::NextTab)),
-            ("Previous tab", Keys::Command(Command::PrevTab)),
-            ("Go to tab 1 to 9", Keys::SelectTab),
-            ("Split pane right", Keys::Command(Command::SplitRight)),
-            ("Split pane down", Keys::Command(Command::SplitDown)),
-            ("Focus next pane", Keys::Command(Command::FocusNextPane)),
-            ("Focus previous pane", Keys::Command(Command::FocusPrevPane)),
-            ("Zoom pane", Keys::Command(Command::ZoomPane)),
-            ("Split group right", Keys::Command(Command::SplitGroupRight)),
-            ("Split group down", Keys::Command(Command::SplitGroupDown)),
-            ("Focus next group", Keys::Command(Command::FocusNextGroup)),
-            (
-                "Focus previous group",
-                Keys::Command(Command::FocusPrevGroup),
-            ),
-        ],
-    ),
-    (
-        "Worktrees",
-        &[
-            ("Next worktree", Keys::Command(Command::NextWorktree)),
-            ("Previous worktree", Keys::Command(Command::PrevWorktree)),
-            ("New worktree", Keys::Command(Command::NewWorktree)),
-            ("Add repo", Keys::Command(Command::AddRepo)),
-            (
-                "Show or hide changes",
-                Keys::Command(Command::ToggleChanges),
-            ),
-            (
-                "Show or hide sidebar",
-                Keys::Command(Command::ToggleSidebar),
-            ),
-        ],
-    ),
-    (
-        "Agents and tools",
-        &[
-            ("Open launcher", Keys::Command(Command::OpenLauncher)),
-            ("New Claude tab", Keys::Command(Command::NewClaudeTab)),
-            ("New Codex tab", Keys::Command(Command::NewCodexTab)),
-            ("Open settings", Keys::Command(Command::OpenSettings)),
-        ],
-    ),
-    (
-        "Terminal",
-        &[
-            (
-                "Bigger terminal text",
-                Keys::Command(Command::TermFontBigger),
-            ),
-            (
-                "Smaller terminal text",
-                Keys::Command(Command::TermFontSmaller),
-            ),
-            ("Find", Keys::View(ViewKey::Find)),
-            ("Find next", Keys::View(ViewKey::FindNext)),
-            ("Find previous", Keys::View(ViewKey::FindPrev)),
-            ("Copy selection", Keys::View(ViewKey::CopySelection)),
-        ],
-    ),
-];
+#[cfg(test)]
+use crate::shortcuts::{Command, Platform, ViewKey};
+// Moved to core (both frontends draw this table).
+#[cfg(test)]
+use twenty2nd_core::settings_nav::ShortcutKeys as Keys;
+use twenty2nd_core::settings_nav::{shortcut_keys_text as keys_text, SHORTCUT_GROUPS as GROUPS};
 
 /// Every row label this page draws (the search index).
 #[cfg(test)]
 pub const LABELS: &[&str] = twenty2nd_core::settings_nav::SHORTCUTS_LABELS;
-
-/// The keys shown for `keys` on `p`.
-fn keys_text(p: Platform, keys: Keys) -> String {
-    match keys {
-        Keys::Command(c) => hint(p, c).to_owned(),
-        Keys::View(v) => view_hint(p, v).to_owned(),
-        Keys::NewTab => match p {
-            Platform::Mac => format!("{} then ↩", hint(p, Command::OpenLauncher)),
-            Platform::Windows => format!("{} then Enter", hint(p, Command::OpenLauncher)),
-        },
-        Keys::SelectTab => match p {
-            Platform::Mac => "⌘1 to ⌘9".to_owned(),
-            Platform::Windows => "Ctrl+Alt+1 to 9".to_owned(),
-        },
-    }
-}
 
 pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
     let platform = cx.platform;
