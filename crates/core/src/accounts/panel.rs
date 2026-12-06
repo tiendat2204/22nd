@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use twenty2nd_accounts::home::SyncOutcome;
 #[cfg(unix)]
@@ -21,6 +21,7 @@ use crate::accounts::screen::{ScreenEvent, UsageModel};
 use crate::accounts::view::{AccountAction, AccountsView, ToolState};
 use crate::daemon::wiring::ShellEnvSource;
 use crate::jobs::{JobHandle, JobPoll, Jobs};
+use crate::models::clock::now_unix;
 use crate::waker::Waker;
 
 /// How long reading the owner's login-shell `PATH` may take.
@@ -142,12 +143,6 @@ pub struct AccountsPanel {
     targets: Vec<UsageTarget>,
     /// Why the last login could not start, shown on the Accounts page.
     problem: Option<String>,
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// The executable file `name` in one of the directories of `path`: the first one found.
