@@ -13,5 +13,6 @@ pub mod palette;
 pub mod running;
 pub mod settings_store;
 pub mod stage;
+pub mod terminal;
 pub mod title_drag;
 pub mod waker;

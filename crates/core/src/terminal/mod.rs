@@ -8,6 +8,28 @@ pub mod state;
 
 pub use state::{cell_at, exit_message, grid_size, TerminalState, PADDING_X};
 
+use std::time::Duration;
+
+/// Cursor on during the first half of each `2 * period_ms` (on, off, on, …).
+pub fn blink_visible(focused_for: Duration, period_ms: u64) -> bool {
+    period_ms == 0 || (focused_for.as_millis() / u128::from(period_ms)).is_multiple_of(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blink_visible_steps() {
+        let at = |ms| blink_visible(Duration::from_millis(ms), 500);
+        assert!(at(0));
+        assert!(at(499));
+        assert!(!at(500));
+        assert!(!at(999));
+        assert!(at(1000));
+    }
+}
+
 /// Cells the colour and glyph tests build rows from.
 #[cfg(test)]
 pub(crate) mod fixtures {

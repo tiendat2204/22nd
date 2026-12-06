@@ -3821,6 +3821,7 @@ name = "twenty2nd-ui"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "twenty2nd-core",
  "twenty2nd-design",
 ]
 
