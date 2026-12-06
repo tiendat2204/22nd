@@ -481,6 +481,24 @@ impl WorkspaceCore {
         fx
     }
 
+    /// The Settings window as the frontend shows it this frame: `sheet` when it is a sheet
+    /// over this window (its accounts bands then take this window's keys), `page` the page it
+    /// shows (`None`: closed). The accounts bands belong to the Accounts page: leaving the page
+    /// or closing Settings cancels an open one.
+    pub fn settings_shown(&mut self, sheet: bool, page: Option<Page>) {
+        self.settings_sheet = sheet;
+        if self.accounts.has_dialog() && page != Some(Page::Accounts) {
+            self.accounts.cancel_dialog();
+        }
+    }
+
+    /// Take the pending "scroll the sidebar to the selection" (the selection moved by
+    /// keyboard): true once, for the frame that draws the sidebar model, so the sidebar does
+    /// not scroll again every frame. Dropped too while the sidebar is hidden.
+    pub fn take_reveal(&mut self) -> bool {
+        std::mem::take(&mut self.reveal_selected)
+    }
+
     /// The ⚙ popover opened: it opens with every picker folded, over a closed launcher.
     pub fn popover_opened(&mut self) {
         self.accounts.close_picker();

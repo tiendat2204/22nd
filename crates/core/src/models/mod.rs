@@ -1,6 +1,7 @@
 //! Framework-free state of the app's views.
 
 pub mod clock;
+pub mod controls;
 pub mod diff;
 pub mod frame;
 pub mod group_geom;

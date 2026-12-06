@@ -675,7 +675,13 @@ impl WorkspaceCore {
     /// - [`Self::want_diff`] for the selected worktree while drawing the status line;
     /// - [`Self::launcher_live`] before drawing the launcher (it closes under a dialog);
     /// - [`Self::frame_mut`] after its layout, and [`Self::refresh_prefs`] at the top of a
-    ///   frame.
+    ///   frame;
+    /// - [`Self::run_shortcut`] (not [`Self::run`]) for key chords: it holds them while the
+    ///   epoch is unknown or the launcher is open;
+    /// - [`Self::take_reveal`] right after [`Self::sidebar_model`] (the scroll is asked once);
+    /// - [`Self::settings_shown`] with the Settings window's state (whether it is a sheet, the
+    ///   page it shows), which cancels an accounts band left behind;
+    /// - [`Self::popover_opened`] when its ⚙ popover opens (`Effects::toggle_popover`).
     ///
     /// (The egui app does not call `tick`: it runs these steps in place, in this order.)
     pub fn tick(&mut self, now: Instant, window_focused: bool) -> Tick {

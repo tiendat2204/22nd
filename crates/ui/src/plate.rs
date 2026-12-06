@@ -19,61 +19,8 @@ use crate::paint::{corner_marks_outside, hatch_clipped, stripes, vline};
 use crate::theme::{t, Theme};
 use crate::tokens::*;
 
-/// What a plate does, which sets its colour. One primary per surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Variant {
-    /// The one step forward: create worktree, add repo, add account, log in (fg plate).
-    Primary,
-    /// Cancel, close dialog, refresh (surface plate).
-    Secondary,
-    /// Loses data or kills work: delete worktree + branch, remove account, kill a terminal
-    /// with a running agent (`#7f1d1d` plate).
-    Destructive,
-    /// Starts something live: run agent, resume, re-attach (green plate).
-    Success,
-    /// Waiting on you, diverged or degraded: re-share config, retry daemon upgrade (yellow).
-    Warning,
-    /// Inline table actions, tab-bar hints, log out, the "add repo" row (no plate, dim text).
-    Ghost,
-    /// Inline remove, row-hover delete (no plate, `#f87171` text).
-    GhostDanger,
-    /// Split right/down, new tab, close tab: a square icon plate (26, or 22 small).
-    IconOnly,
-    /// [`Variant::IconOnly`] that hovers red: close a tab with a running agent.
-    IconOnlyDanger,
-}
-
-impl Variant {
-    /// Every variant, in the sheet's row order.
-    pub const ALL: [Variant; 9] = [
-        Variant::Primary,
-        Variant::Secondary,
-        Variant::Destructive,
-        Variant::Success,
-        Variant::Warning,
-        Variant::Ghost,
-        Variant::GhostDanger,
-        Variant::IconOnly,
-        Variant::IconOnlyDanger,
-    ];
-
-    /// A solid block at rest (as opposed to ghost and icon-only plates).
-    pub const fn is_filled(self) -> bool {
-        matches!(
-            self,
-            Variant::Primary
-                | Variant::Secondary
-                | Variant::Destructive
-                | Variant::Success
-                | Variant::Warning
-        )
-    }
-
-    /// A square plate with only an icon (the label is the accessible name).
-    pub const fn is_icon_only(self) -> bool {
-        matches!(self, Variant::IconOnly | Variant::IconOnlyDanger)
-    }
-}
+/// What a plate does, which sets its colour (the table lives in core, with the actions).
+pub use twenty2nd_core::models::controls::Variant;
 
 /// One of the sheet's columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -20,11 +20,11 @@ use twenty2nd_ui::tokens::PLATE_ICON_ONLY;
 use twenty2nd_ui::widgets;
 
 use crate::chrome;
-use crate::controls::{self, Action};
+use crate::controls::{self, Action, Tool};
 use crate::draw;
 use crate::egui_adapt::{ToCore, ToEgui};
 use crate::settings::{TabIcons, Visibility};
-use crate::shortcuts::{self, Command, Platform};
+use crate::shortcuts::Platform;
 use crate::theme::t;
 
 #[cfg(test)]
@@ -43,14 +43,8 @@ use model::{
 /// The logo inside the icon square.
 const LOGO: f32 = 14.0;
 
-/// The close plate's action: red hover when it would stop an agent.
-pub fn close_action(info: &TabInfo) -> Action {
-    if info.agent_running {
-        Action::CloseTabWithAgent
-    } else {
-        Action::CloseTab
-    }
-}
+/// The close plate's action: red hover when it would stop an agent (core's table).
+pub use twenty2nd_core::models::controls::close_action;
 
 /// The capsule title font (13 px).
 pub fn title_font() -> egui::FontId {
@@ -241,47 +235,11 @@ impl TabBarOptions {
         self.id_salt.with("new-plate")
     }
 
-    /// The bar's buttons at its right end, left to right: close group, then the eye and ⌘.
+    /// The bar's buttons at its right end, left to right: close group, then the eye and ⌘
+    /// (core's table).
     fn tools(&self) -> Vec<Tool> {
-        let mut tools = Vec::new();
-        if self.close_plate {
-            tools.push(Tool {
-                icon: Icon::X,
-                tip: "Close group (its tabs move beside it)".to_owned(),
-                action: TabAction::CloseGroup,
-                dot: false,
-            });
-        }
-        if let Some(b) = self.title_buttons {
-            let tip = |what: &str, c: Command| match shortcuts::hint(self.platform, c) {
-                "" => what.to_owned(),
-                key => format!("{what} {key}"),
-            };
-            tools.push(Tool {
-                icon: Icon::Eye,
-                tip: tip("Changes", Command::ToggleChanges),
-                action: TabAction::Changes,
-                dot: b.changes_dot,
-            });
-            tools.push(Tool {
-                icon: Icon::Command,
-                tip: tip("Open launcher", Command::OpenLauncher),
-                action: TabAction::Launcher,
-                dot: false,
-            });
-        }
-        tools
+        controls::bar_tools(self.close_plate, self.title_buttons, self.platform)
     }
-}
-
-/// One icon button at a bar's right end.
-#[derive(Debug, Clone, PartialEq)]
-struct Tool {
-    icon: Icon,
-    tip: String,
-    action: TabAction,
-    /// The accent dot at its top-right (the eye, with uncommitted changes).
-    dot: bool,
 }
 
 /// This bar's rects from the frame it last drew, kept in egui memory under the bar's ids.
@@ -409,7 +367,7 @@ fn draw_tab(
         && s.viewport.contains_rect(l.close)
         && controls::in_rect(ui, l.close, false, |ui| {
             controls::button(ui, close_action(info), true)
-                .on_hover_text("Close tab (⌘⇧W)")
+                .on_hover_text(controls::CLOSE_TAB_TIP)
                 .clicked()
         });
     let mut action = None;
@@ -431,7 +389,7 @@ fn draw_new_plate(ui: &mut egui::Ui, new: Rect, opts: &TabBarOptions) -> bool {
     ui.data_mut(|d| d.insert_temp(opts.new_plate_id(), at.to_core()));
     controls::in_rect(ui, at, false, |ui| {
         controls::button(ui, Action::NewTab, false)
-            .on_hover_text("Open (⌘T): new tab, tabs, worktrees, commands")
+            .on_hover_text(controls::NEW_TAB_TIP)
             .clicked()
     })
 }
@@ -450,8 +408,8 @@ fn draw_tools(
     if mode == ToolsMode::Overflow {
         let inner = tools_rect.shrink2(vec2(10.0, 0.0));
         controls::in_rect(ui, inner, false, |ui| {
-            let more =
-                controls::button(ui, Action::GroupMenu, false).on_hover_text("Group actions");
+            let more = controls::button(ui, Action::GroupMenu, false)
+                .on_hover_text(controls::GROUP_MENU_TIP);
             egui::Popup::menu(&more).show(|ui| {
                 for tool in tools {
                     // The tooltip already names the key.
@@ -537,15 +495,7 @@ pub fn show(
     let merge_new =
         opts.new_tab_plate && !tools.is_empty() && bar_w - new_w - OVERFLOW_W < MIN_TAB_W;
     let (mode, tools_w) = if merge_new {
-        tools.insert(
-            0,
-            Tool {
-                icon: Icon::Plus,
-                tip: "New tab or launcher (⌘T)".to_owned(),
-                action: TabAction::New,
-                dot: false,
-            },
-        );
+        tools.insert(0, controls::new_tab_tool());
         (ToolsMode::Overflow, OVERFLOW_W)
     } else {
         tools_mode(bar_w, new_w, tools.len()).unwrap_or((ToolsMode::Icons, 0.0))

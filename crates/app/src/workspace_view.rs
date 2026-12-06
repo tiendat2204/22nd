@@ -24,7 +24,7 @@ use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::GroupId;
 use crate::launcher;
 use crate::pane_status::PaneStatus;
-use crate::panes::{Dir, PaneId, DIVIDER, DIVIDER_HIT};
+use crate::panes::{Dir, PaneId};
 use crate::quota_popover::QuotaPopover;
 use crate::settings::{Outline, SharedSettings, TabBarPosition, Visibility};
 use crate::settings_window::rows::Rows;
@@ -37,6 +37,7 @@ use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t};
 use crate::theme_store::ThemeStore;
 use crate::update_check::{UpdateChecker, UpdateState};
+use twenty2nd_core::models::group_geom;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
@@ -454,8 +455,7 @@ impl WorkspaceView {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
         self.core.refresh_prefs();
-        self.core.settings_sheet =
-            self.settings_window.host() == crate::settings_window::host::Host::Sheet;
+        self.settings_shown();
         theme::apply_with(&ctx, self.core.prefs.scheme, self.core.prefs.themes);
         twenty2nd_ui::style::set_glass(&ctx, theme::t(), self.core.glass);
         let want = crate::app_icon::effective(self.core.prefs.app_icon, theme::t().dark);
@@ -526,7 +526,7 @@ impl WorkspaceView {
         let side = frame.sidebar;
         let model = self.core.sidebar_model();
         // A pending reveal is dropped while hidden too (nothing to scroll).
-        self.core.reveal_selected = false;
+        self.core.take_reveal();
         if !hidden {
             for action in sidebar::show(ui, side, &model) {
                 if !self.core.epoch_pending {
@@ -559,11 +559,17 @@ impl WorkspaceView {
         self.settings_window_ui(&ctx);
         // The accounts bands belong to the Settings Accounts page (it draws them); leaving
         // the page or closing Settings cancels an open one.
-        let accounts_page =
-            self.settings_window.is_open() && self.settings_window.page() == Page::Accounts;
-        if self.core.accounts.has_dialog() && !accounts_page {
-            self.core.accounts.cancel_dialog();
-        }
+        self.settings_shown();
+    }
+
+    /// Tell the core how Settings shows (a sheet or its own window, which page while open).
+    fn settings_shown(&mut self) {
+        let sheet = self.settings_window.host() == crate::settings_window::host::Host::Sheet;
+        let page = self
+            .settings_window
+            .is_open()
+            .then(|| self.settings_window.page());
+        self.core.settings_shown(sheet, page);
     }
 
     fn accounts_band_here(&self) -> bool {
@@ -1866,10 +1872,7 @@ fn divider_drag(
     split: Option<Rect>,
 ) -> Option<f32> {
     // The strip covers the whole gap and a little of the panes either side.
-    let hit = match dir {
-        Dir::Right => div.expand2(egui::vec2((DIVIDER_HIT - DIVIDER) / 2.0, 0.0)),
-        Dir::Down => div.expand2(egui::vec2(0.0, (DIVIDER_HIT - DIVIDER) / 2.0)),
-    };
+    let hit = group_geom::divider_hit(div.to_core(), dir).to_egui();
     // It takes clicks too, so a click in the gap focuses no pane (egui would otherwise give
     // it to the nearest terminal within its interact radius).
     let resp = ui.interact(hit, id, Sense::click_and_drag());
@@ -1886,11 +1889,11 @@ fn divider_drag(
     // The pointer holds the middle of the gap: `split_rect` puts the gap's start at
     // `min + (extent - DIVIDER) * ratio`.
     let (pos, split) = (resp.interact_pointer_pos()?, split?);
-    let half = DIVIDER / 2.0;
-    Some(match dir {
-        Dir::Right => (pos.x - split.min.x - half) / (split.width() - DIVIDER).max(1.0),
-        Dir::Down => (pos.y - split.min.y - half) / (split.height() - DIVIDER).max(1.0),
-    })
+    Some(group_geom::divider_ratio(
+        pos.to_core(),
+        dir,
+        split.to_core(),
+    ))
 }
 
 /// A pane's corner radius.
@@ -1913,40 +1916,14 @@ fn outline_pane(painter: &egui::Painter, rect: Rect, outline: Outline) {
     );
 }
 
-/// The parts of `body` around `area` (inside it): top, bottom, left, right.
+/// The parts of `body` around `area` (inside it): top, bottom, left, right (core's).
 fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
-    let pos2 = egui::pos2;
-    [
-        Rect::from_min_max(body.min, pos2(body.max.x, area.min.y)),
-        Rect::from_min_max(pos2(body.min.x, area.max.y), body.max),
-        Rect::from_min_max(pos2(body.min.x, area.min.y), pos2(area.min.x, area.max.y)),
-        Rect::from_min_max(pos2(area.max.x, area.min.y), pos2(body.max.x, area.max.y)),
-    ]
+    group_geom::gap_strips(body.to_core(), area.to_core()).map(ToEgui::to_egui)
 }
 
-/// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
-/// meets another group, where the group divider already is that gap. `column` is the area
-/// the groups share; `bar` the group's tab bar (`Rect::NOTHING` when hidden), whose edge
-/// keeps the gap.
+/// Where a group's panes go in its `body` (core's [`group_geom::pane_area`]).
 fn pane_area(body: Rect, column: Rect, bar: Rect) -> Rect {
-    let gap = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
-    // A gap on the column's outer edges and on the edge the group's bar is on.
-    let outer = |edge: f32, of_column: f32, of_bar: f32| {
-        if (edge - of_column).abs() <= 0.5 || (edge - of_bar).abs() <= 0.5 {
-            gap
-        } else {
-            0.0
-        }
-    };
-    let min = egui::pos2(
-        body.min.x + outer(body.min.x, column.min.x, bar.max.x),
-        body.min.y + outer(body.min.y, column.min.y, bar.max.y),
-    );
-    let max = egui::pos2(
-        body.max.x - outer(body.max.x, column.max.x, bar.min.x),
-        body.max.y - outer(body.max.y, column.max.y, bar.min.y),
-    );
-    Rect::from_min_max(min, max.max(min))
+    group_geom::pane_area(body.to_core(), column.to_core(), bar.to_core()).to_egui()
 }
 
 /// Empty pane area: a pane card (no hatch: square diagonals would cut its rounded corners)

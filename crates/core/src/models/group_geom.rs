@@ -9,6 +9,7 @@ use crate::geom::{pos2, vec2, Pos2, Rect};
 use crate::models::tabs;
 use crate::prefs::settings::TabBarPosition;
 use crate::workspace::groups::{GroupId, Side};
+use crate::workspace::panes::{Dir, DIVIDER, DIVIDER_HIT};
 
 /// Height of a group's tab bar (the title row's height, so one group looks as before).
 pub const BAR_H: f32 = LAYOUT_TITLE_HEIGHT;
@@ -56,6 +57,68 @@ pub fn bar_and_body(rect: Rect, position: TabBarPosition) -> (Rect, Rect) {
                 Rect::from_min_max(rect.min, pos2(split, rect.max.y)),
             )
         }
+    }
+}
+
+/// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
+/// meets another group, where the group divider already is that gap. `column` is the area
+/// the groups share; `bar` the group's tab bar (`Rect::NOTHING` when hidden), whose edge
+/// keeps the gap.
+pub fn pane_area(body: Rect, column: Rect, bar: Rect) -> Rect {
+    let gap = LAYOUT_PANE_GAP;
+    // A gap on the column's outer edges and on the edge the group's bar is on.
+    let outer = |edge: f32, of_column: f32, of_bar: f32| {
+        if (edge - of_column).abs() <= 0.5 || (edge - of_bar).abs() <= 0.5 {
+            gap
+        } else {
+            0.0
+        }
+    };
+    let min = pos2(
+        body.min.x + outer(body.min.x, column.min.x, bar.max.x),
+        body.min.y + outer(body.min.y, column.min.y, bar.max.y),
+    );
+    let max = pos2(
+        body.max.x - outer(body.max.x, column.max.x, bar.min.x),
+        body.max.y - outer(body.max.y, column.max.y, bar.min.y),
+    );
+    Rect::from_min_max(min, pos2(max.x.max(min.x), max.y.max(min.y)))
+}
+
+/// The parts of `body` around `area` (inside it): top, bottom, left, right. A click there
+/// (the pane gap) focuses no pane.
+pub fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
+    [
+        Rect::from_min_max(body.min, pos2(body.max.x, area.min.y)),
+        Rect::from_min_max(pos2(body.min.x, area.max.y), body.max),
+        Rect::from_min_max(pos2(body.min.x, area.min.y), pos2(area.min.x, area.max.y)),
+        Rect::from_min_max(pos2(area.max.x, area.min.y), pos2(body.max.x, area.max.y)),
+    ]
+}
+
+/// A divider's drag strip: the whole gap `div` and a little of the panes either side.
+pub fn divider_hit(div: Rect, dir: Dir) -> Rect {
+    let half = (DIVIDER_HIT - DIVIDER) / 2.0;
+    match dir {
+        Dir::Right => Rect::from_min_max(
+            pos2(div.min.x - half, div.min.y),
+            pos2(div.max.x + half, div.max.y),
+        ),
+        Dir::Down => Rect::from_min_max(
+            pos2(div.min.x, div.min.y - half),
+            pos2(div.max.x, div.max.y + half),
+        ),
+    }
+}
+
+/// The ratio a divider dragged to `pos` asks for in its `dir` split of `split`: the pointer
+/// holds the middle of the gap (`split_rect` puts the gap's start at
+/// `min + (extent - DIVIDER) * ratio`).
+pub fn divider_ratio(pos: Pos2, dir: Dir, split: Rect) -> f32 {
+    let half = DIVIDER / 2.0;
+    match dir {
+        Dir::Right => (pos.x - split.min.x - half) / (split.width() - DIVIDER).max(1.0),
+        Dir::Down => (pos.y - split.min.y - half) / (split.height() - DIVIDER).max(1.0),
     }
 }
 
@@ -214,6 +277,44 @@ pub fn drop_zone(drop: Drop, groups: &[GroupGeom]) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_area_keeps_the_gap_on_outer_and_bar_edges_only() {
+        let column = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+        let (bar, body) = bar_and_body(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 600.0)),
+            TabBarPosition::Above,
+        );
+        let g = LAYOUT_PANE_GAP;
+        let area = pane_area(body, column, bar);
+        // Left (column edge) and top (the bar's edge) and bottom keep the gap; the right edge
+        // meets the next group, whose divider is the gap.
+        assert_eq!(
+            area,
+            Rect::from_min_max(pos2(g, BAR_H + g), pos2(500.0, 600.0 - g))
+        );
+        let [top, bottom, left, right] = gap_strips(body, area);
+        assert_eq!(top.height(), g);
+        assert_eq!(bottom.height(), g);
+        assert_eq!(left.width(), g);
+        assert_eq!(right.width(), 0.0);
+    }
+
+    #[test]
+    fn divider_ratio_inverts_split_rect() {
+        let split = Rect::from_min_max(pos2(100.0, 50.0), pos2(900.0, 650.0));
+        for (dir, ratio) in [(Dir::Right, 0.3), (Dir::Down, 0.7)] {
+            let (_, _, div) = crate::workspace::panes::split_rect(split, dir, ratio);
+            let got = divider_ratio(div.center(), dir, split);
+            assert!((got - ratio).abs() < 1e-4, "{dir:?}: {got}");
+            let hit = divider_hit(div, dir);
+            assert!(hit.contains_rect(div));
+            assert_eq!(
+                hit.width() * hit.height() > div.width() * div.height(),
+                true
+            );
+        }
+    }
 
     fn bar_and_body_above(rect: Rect) -> (Rect, Rect) {
         bar_and_body(rect, TabBarPosition::Above)
