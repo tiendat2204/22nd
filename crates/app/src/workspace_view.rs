@@ -12,6 +12,7 @@ use twenty2nd_client::{
     Backend, BranchSource, ConnectionState, DeletePreview, Repo, RepoKind, Workspace,
     WorkspaceError, Worktree, WorktreeStatus,
 };
+use twenty2nd_core::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use twenty2nd_proto::{AgentKind, SessionDetail, SessionId, SessionInfo, SpawnSpec};
 use twenty2nd_term::Size;
 
@@ -112,21 +113,7 @@ type Details = Vec<(SessionId, Option<SessionDetail>)>;
 /// In-flight [`Details`], tagged with the epoch and `sessions_gen` it was asked under.
 type DetailsPoll = ((Option<u64>, u64), JobHandle<Details>);
 
-/// The current daemon epoch: sessions of different epochs are different sessions even when
-/// their ids are equal. `None` while it is not known (e.g. right after a reconnect).
-pub type EpochFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
-
-/// The backend as seen from one epoch: its session commands (attach, write, resize, scroll,
-/// kill) and listing are refused once the daemon is of another epoch, so an id the view holds
-/// can never reach a session of another lineage that happens to share it.
-pub type ScopeFn = Arc<dyn Fn(u64) -> Arc<dyn Backend> + Send + Sync>;
-
 type SessionsPoll = JobHandle<anyhow::Result<Vec<SessionInfo>>>;
-
-/// A scope that ignores the epoch: one lineage only (in-process sessions).
-pub fn identity_scope(backend: Arc<dyn Backend>) -> ScopeFn {
-    Arc::new(move |_| Arc::clone(&backend))
-}
 
 /// Placeholder session ids (a pane whose shell is still starting) count down from here;
 /// real ids from a daemon never get this high.

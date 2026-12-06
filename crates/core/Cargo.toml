@@ -12,6 +12,14 @@ name = "twenty2nd_core"
 test-util = ["dep:tempfile"]
 
 [dependencies]
+twenty2nd-client = { path = "../client" }
+twenty2nd-proto = { path = "../proto" }
+twenty2nd-term = { path = "../term" }
+twenty2nd-git = { path = "../git" }
+twenty2nd-accounts = { path = "../accounts" }
+twenty2nd-agent = { path = "../agent" }
+twenty2nd-os = { path = "../os" }
+anyhow = "1"
 # Only with `test-util` (`test_env::tempdir`).
 tempfile = { version = "3.27", optional = true }
 
