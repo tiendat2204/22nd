@@ -513,7 +513,7 @@ fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
     // The right group's find field is clicked.
     let body = h
         .view
-        .group_bodies
+        .group_bodies()
         .iter()
         .find(|(g, _)| *g == right)
         .map(|(_, r)| *r)

@@ -25,6 +25,7 @@ use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
+use crate::workspace::frame_cache::FrameCache;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
@@ -167,6 +168,8 @@ pub struct WorkspaceCore {
     pub agent_accounts: AgentAccounts,
     /// Wakes the frontend when a job finishes (each `Jobs` holds a clone).
     pub waker: Waker,
+    /// What the frontend laid out last frame (it writes this after its layout).
+    pub cache: FrameCache,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -239,6 +242,7 @@ impl WorkspaceCore {
             accounts: AccountsPanel::disabled(),
             agent_accounts: Default::default(),
             waker,
+            cache: FrameCache::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };

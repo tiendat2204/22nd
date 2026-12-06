@@ -13,7 +13,7 @@ use crate::theme::t;
 
 #[cfg(test)]
 pub use model::SIDE_TABS_W;
-pub use model::{Drop, GroupGeom, BAR_H, SIDE_TABS_MAX};
+pub use model::{Drop, GroupGeom, BAR_H};
 
 /// Padding either side of the ghost's label.
 const GHOST_PAD: f32 = 8.0;

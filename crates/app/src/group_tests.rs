@@ -79,7 +79,7 @@ fn bar_opts(id: GroupId) -> tabs::TabBarOptions {
 
 fn body_of(h: &Harness, id: GroupId) -> Rect {
     h.view
-        .group_bodies
+        .group_bodies()
         .iter()
         .find(|(g, _)| *g == id)
         .map(|(_, r)| *r)
@@ -342,7 +342,7 @@ fn groups_survive_a_restart_and_their_sessions_reattach() {
                 wt.focused,
                 Side::Bottom,
                 area.to_core(),
-                MIN_GROUP.to_core(),
+                MIN_GROUP,
             )
                 .unwrap();
             wt.set_ratio(&[], 0.3);
@@ -834,13 +834,13 @@ fn exited_zoomed_session_clears_zoom() {
 fn sidebar_hidden_round_trips_in_layout_json() {
     let mut h = Harness::new();
     assert!(!h.view.sidebar_hidden());
-    let shown = h.view.panes_area;
+    let shown = h.view.panes_area();
     h.command(Command::ToggleSidebar);
     assert!(h.view.sidebar_hidden());
     // The sidebar goes and the main column takes its width.
-    assert_eq!(h.view.panes_area.min.x, 0.0);
-    assert_eq!(h.view.panes_area.max.x, shown.max.x);
-    assert!(h.view.panes_area.width() > shown.width());
+    assert_eq!(h.view.panes_area().min.x, 0.0);
+    assert_eq!(h.view.panes_area().max.x, shown.max.x);
+    assert!(h.view.panes_area().width() > shown.width());
     h.view.save_now();
     let path = h._dir.path().join("layout.json");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -848,7 +848,7 @@ fn sidebar_hidden_round_trips_in_layout_json() {
     assert!(layout::load(&path).sidebar_hidden);
     h.command(Command::ToggleSidebar);
     assert!(!h.view.sidebar_hidden());
-    assert_eq!(h.view.panes_area, shown);
+    assert_eq!(h.view.panes_area(), shown);
     // Files written before the field load with the sidebar shown.
     let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
     old.as_object_mut().unwrap().remove("sidebar_hidden");
@@ -1849,11 +1849,11 @@ fn audit_view(h: &Harness, out: &egui::FullOutput) {
         TabBarPosition::Left | TabBarPosition::Right
     );
     let side: Vec<Rect> = if vertical {
-        h.view.group_bars.iter().map(|(_, r)| *r).collect()
+        h.view.group_bars().iter().map(|(_, r)| *r).collect()
     } else {
         Vec::new()
     };
-    crate::sidebar::assert_frame_shapes_in(&out.shapes, &h.view.frame, h.view.platform, None, &side);
+    crate::sidebar::assert_frame_shapes_in(&out.shapes, &h.view.frame(), h.view.platform, None, &side);
 }
 
 /// Window drags a press at `pos` (moved a little, released) starts.
@@ -1888,7 +1888,7 @@ fn drags_from(h: &mut Harness, pos: egui::Pos2) -> usize {
 fn hover_bar_reserves_space_and_draws_on_hover() {
     let mut h = tabs_harness(Platform::Mac, 1);
     let s = h.tab().leaves()[0].1;
-    let body = h.view.group_bodies[0].1;
+    let body = h.view.group_bodies()[0].1;
     let grid = grid_of(&h, s);
     let away = body.center();
     let out = h.frame(vec![Event::PointerMoved(away)]);
@@ -1896,10 +1896,10 @@ fn hover_bar_reserves_space_and_draws_on_hover() {
     set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::OnHover);
     let out = h.frame(vec![Event::PointerMoved(away)]);
     let out_idle = h.frame(vec![]);
-    let bar = h.view.group_bars[0].1;
+    let bar = h.view.group_bars()[0].1;
     assert!(capsules_in(&out, bar).is_empty(), "no capsules off-hover");
     assert!(capsules_in(&out_idle, bar).is_empty(), "no capsules off-hover");
-    assert_eq!(h.view.group_bodies[0].1, body, "the bar's room stays reserved");
+    assert_eq!(h.view.group_bodies()[0].1, body, "the bar's room stays reserved");
     assert_eq!(grid_of(&h, s), grid, "the grid never resizes");
     // Resting off the bar schedules nothing sooner than the bar shown always does.
     let idle_delay = out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
@@ -1976,12 +1976,12 @@ fn hidden_bars_keep_a_12px_drag_strip() {
         let grid = grid_of(&h, s);
         set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
         let out = h.frame(vec![]);
-        let main = h.view.frame.main;
+        let main = h.view.frame().main;
         assert_eq!(main.min.y, 12.0, "{platform:?}");
-        assert_eq!(h.view.frame.tabbar.height(), 12.0);
+        assert_eq!(h.view.frame().tabbar.height(), 12.0);
         assert!(capsules_in(&out, Rect::EVERYTHING).is_empty(), "{platform:?}: no bars");
-        assert!(h.view.group_bars.iter().all(|(_, b)| !b.is_positive()));
-        assert_eq!(h.view.group_bodies[0].1.min.y, 12.0);
+        assert!(h.view.group_bars().iter().all(|(_, b)| !b.is_positive()));
+        assert_eq!(h.view.group_bodies()[0].1.min.y, 12.0);
         assert!(grid_of(&h, s).rows > grid.rows, "{platform:?}: the panes take the room");
         audit_view(&h, &out);
         // The strip drags the window.
@@ -1999,7 +1999,7 @@ fn hidden_bars_keep_a_12px_drag_strip() {
     h.command(Command::ToggleSidebar);
     let out = h.frame(vec![]);
     assert!(h.view.sidebar_hidden());
-    assert_eq!(h.view.frame.main.min.y, 36.0);
+    assert_eq!(h.view.frame().main.min.y, 36.0);
     audit_view(&h, &out);
     h.click(toggle_center(&h));
     assert!(!h.view.sidebar_hidden(), "the toggle still shows the sidebar");
@@ -2010,7 +2010,7 @@ fn hidden_bars_keep_a_12px_drag_strip() {
     h.command(Command::ToggleSidebar);
     let out = h.frame(vec![]);
     assert!(h.view.sidebar_hidden());
-    assert_eq!(h.view.frame.main.min.y, 36.0);
+    assert_eq!(h.view.frame().main.min.y, 36.0);
     let pos = toggle_center(&h);
     let glyph = texts(&out, &Icon::PanelLeft.to_string());
     assert!(
@@ -2021,7 +2021,7 @@ fn hidden_bars_keep_a_12px_drag_strip() {
     h.frame(vec![Event::PointerMoved(pos)]);
     let out = h.frame(vec![]);
     audit_view(&h, &out);
-    let strip_at = egui::pos2(h.view.frame.main.center().x, 18.0);
+    let strip_at = egui::pos2(h.view.frame().main.center().x, 18.0);
     assert!(drags_from(&mut h, strip_at) > 0, "the rest of the strip drags");
     h.click(pos);
     assert!(!h.view.sidebar_hidden(), "the Windows toggle shows the sidebar");
@@ -2035,7 +2035,7 @@ fn side_positions_keep_toggle_and_corner_buttons() {
             let mut h = tabs_harness(platform, 2);
             set_prefs(&mut h, |s| s.tab_bar_position = position);
             let out = h.frame(vec![]);
-            let strip = h.view.frame.tabbar;
+            let strip = h.view.frame().tabbar;
             assert_eq!(strip.height(), 36.0, "{what}");
             // The title row: toggle, eye and ⌘ (at its right end); no capsules.
             let toggle = toggle_center(&h);
@@ -2050,8 +2050,8 @@ fn side_positions_keep_toggle_and_corner_buttons() {
             }
             assert!(capsules_in(&out, strip).is_empty(), "{what}: tabs moved out");
             // The tabs: a column on that side of the main area, under the strip.
-            let main = h.view.frame.main;
-            let bar = h.view.group_bars[0].1;
+            let main = h.view.frame().main;
+            let bar = h.view.group_bars()[0].1;
             assert_eq!(bar.width(), group_view::SIDE_TABS_W, "{what}");
             assert!(bar.min.y >= strip.max.y);
             match position {
@@ -2061,7 +2061,7 @@ fn side_positions_keep_toggle_and_corner_buttons() {
             let caps = capsules_in(&out, bar);
             assert_eq!(caps.len(), 2, "{what}");
             assert!(caps.iter().all(|c| bar.contains_rect(*c)), "{what}");
-            assert!(!h.view.group_bodies[0].1.intersects(bar.shrink(1.0)), "{what}");
+            assert!(!h.view.group_bodies()[0].1.intersects(bar.shrink(1.0)), "{what}");
             audit_view(&h, &out);
             // They work, and the eye / ⌘ leave the keyboard where it was.
             let cmd = glyphs_in(&out, strip, Icon::Command)[0];
@@ -2314,7 +2314,7 @@ fn launcher_anchors_at_the_group_top_in_every_bar_position() {
         h.frame(vec![]);
         set_prefs(&mut h, |s| s.tab_bar_behaviour = behaviour);
         h.frame(vec![]);
-        let body = h.view.group_bodies[0].1;
+        let body = h.view.group_bodies()[0].1;
         h.command(Command::OpenLauncher);
         h.frame(vec![]);
         h.frame(vec![]);

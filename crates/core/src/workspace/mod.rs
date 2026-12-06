@@ -4,6 +4,7 @@
 pub mod closing;
 pub mod core;
 pub mod dialogs;
+pub mod frame_cache;
 pub mod groups;
 pub mod layout;
 pub mod pane_status;

@@ -48,42 +48,15 @@ use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
-const PANE_HEAD_H: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_HEADER_HEIGHT;
+pub use twenty2nd_core::workspace::frame_cache::{
+    min_extent_ratio, min_group, min_group_w, MIN_PANE, PANE_HEAD_H,
+};
+#[cfg(test)]
+pub use twenty2nd_core::workspace::frame_cache::{MIN_GROUP, MIN_GROUP_W};
 #[cfg(test)]
 const STATUS_H: f32 = twenty2nd_ui::tokens::LAYOUT_STATUS_HEIGHT;
 /// The info column's diff stat is re-read after this long.
 const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
-/// Smallest pane a split may create (about 20 columns by 4 rows plus the header).
-const MIN_PANE: egui::Vec2 = egui::vec2(180.0, PANE_HEAD_H + 80.0);
-/// Smallest tab group a group split may create: a minimum pane under a tab bar.
-/// Narrowest a group may be dragged to: its bar keeps `…` and a slice of the active tab.
-const MIN_GROUP_W: f32 = 140.0;
-/// A group's smallest size: its bar over a minimum pane with the pane gap around it.
-const MIN_GROUP: egui::Vec2 = egui::vec2(
-    MIN_PANE.x + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
-    group_view::BAR_H + MIN_PANE.y + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
-);
-
-/// A group's smallest size with its tabs at `position`: with a Left / Right column (at most
-/// `SIDE_TABS_MAX` of the group) the group is wide enough for a minimum pane beside it
-/// (review B4); its column is then over 120 px.
-fn min_group(position: TabBarPosition) -> egui::Vec2 {
-    match position {
-        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP,
-        TabBarPosition::Left | TabBarPosition::Right => egui::vec2(
-            MIN_GROUP.x / (1.0 - group_view::SIDE_TABS_MAX),
-            MIN_GROUP.y - group_view::BAR_H,
-        ),
-    }
-}
-
-/// Narrowest a group may be dragged to with its tabs at `position`.
-fn min_group_w(position: TabBarPosition) -> f32 {
-    match position {
-        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP_W,
-        TabBarPosition::Left | TabBarPosition::Right => min_group(position).x,
-    }
-}
 /// How long the selection must rest before an open CHANGES view moves to it.
 const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 /// How long the settings rest before `settings.json` is written.
@@ -201,19 +174,6 @@ pub struct WorkspaceView {
     settings_changed_at: Option<Instant>,
     /// Each drawn session's egui view (rendering only; its state is in `core.terminals`).
     views: HashMap<SessionId, TerminalView>,
-    /// Pane area of the last frame, used to check splits.
-    panes_area: Rect,
-    /// The main column (tab bars and panes) of the last frame, which the groups divide.
-    groups_area: Rect,
-    /// Each group's body (beside its bar) in the last frame.
-    group_bodies: Vec<(GroupId, Rect)>,
-    /// Each group's tab bar in the last frame (`Rect::NOTHING` while the bars are hidden).
-    group_bars: Vec<(GroupId, Rect)>,
-    /// The window frame as last drawn (its title strip follows the tab bar settings).
-    frame: chrome::FrameLayout,
-    /// Each group's pane area (its body inside the gap) in the last frame, used to check
-    /// in-tab splits.
-    pane_areas: Vec<(GroupId, Rect)>,
     dialog: Option<Dialog>,
     /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
     reveal_selected: bool,
@@ -272,12 +232,6 @@ impl WorkspaceView {
             scheme_override: theme::scheme_override(),
             settings_changed_at: None,
             views: HashMap::new(),
-            panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
-            groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
-            group_bodies: Vec::new(),
-            group_bars: Vec::new(),
-            frame: chrome::frame_layout(Rect::ZERO, Platform::CURRENT, false),
-            pane_areas: Vec::new(),
             dialog: None,
             reveal_selected: false,
             diff: None,
@@ -383,6 +337,49 @@ impl WorkspaceView {
             ctx.request_repaint_after(d);
         }
         self.sync_views();
+    }
+
+    // The tests read last frame's layout (`core.frame()`) in egui rects.
+    #[cfg(test)]
+    fn group_bodies(&self) -> Vec<(GroupId, Rect)> {
+        let c = self.core.frame();
+        c.group_bodies
+            .iter()
+            .map(|(g, r)| (*g, r.to_egui()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn group_bars(&self) -> Vec<(GroupId, Rect)> {
+        let c = self.core.frame();
+        c.group_bars
+            .iter()
+            .map(|(g, r)| (*g, r.to_egui()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn pane_areas(&self) -> Vec<(GroupId, Rect)> {
+        let c = self.core.frame();
+        c.pane_areas
+            .iter()
+            .map(|(g, r)| (*g, r.to_egui()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn panes_area(&self) -> Rect {
+        self.core.frame().panes_area.to_egui()
+    }
+
+    #[cfg(test)]
+    fn frame(&self) -> chrome::FrameLayout {
+        self.core.frame().frame.map(ToEgui::to_egui)
+    }
+
+    #[cfg(test)]
+    fn focused_body(&self) -> Rect {
+        self.core.focused_body().to_egui()
     }
 
     /// Drop the views of sessions whose terminal state the core has dropped.
@@ -579,7 +576,7 @@ impl WorkspaceView {
         let hidden = self.sidebar_hidden();
         let strip_h = chrome::title_strip_height(self.prefs.tab_bar_behaviour, hidden);
         let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
-        self.frame = frame;
+        self.core.frame_mut().frame = frame.map(ToCore::to_core);
         chrome::set_glass_opaque(&ctx, self.glass.then_some([frame.main, frame.status]));
         if self.glass {
             // Over the blur: the translucent tint behind the sidebar and title row (Classic
@@ -607,7 +604,7 @@ impl WorkspaceView {
             }
         }
         let panes = frame.main;
-        self.panes_area = panes;
+        self.core.frame_mut().panes_area = panes.to_core();
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
             if self.bars_in_title_row() {
                 self.groups_ui(ui, frame.tabbar, panes);
@@ -788,25 +785,10 @@ impl WorkspaceView {
         }
     }
 
-    /// The focused group's pane area in the last frame.
-    fn focused_body(&self) -> Rect {
-        let focused = self
-            .core
-            .layout
-            .selected
-            .as_ref()
-            .and_then(|s| self.core.layout.worktrees.get(s))
-            .map(|w| w.focused);
-        self.pane_areas
-            .iter()
-            .find(|(g, _)| Some(*g) == focused)
-            .map_or(self.panes_area, |(_, r)| *r)
-    }
-
     /// A new tab group with a fresh shell on `side` of the focused group (⌘\, ⌘⇧\, the
     /// bar's split plates).
     fn split_group(&mut self, side: Side) {
-        let area = self.groups_area;
+        let area = self.core.frame().groups_area;
         let position = self.prefs.tab_bar_position;
         let Some(sel) = self.core.layout.selected.clone() else {
             return;
@@ -818,13 +800,7 @@ impl WorkspaceView {
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
         if trial
-            .split_group(
-                target,
-                side,
-                probe,
-                area.to_core(),
-                min_group(position).to_core(),
-            )
+            .split_group(target, side, probe, area, min_group(position))
             .is_none()
         {
             self.core.message = Some("group too small to split".to_owned());
@@ -835,13 +811,7 @@ impl WorkspaceView {
         };
         let pane = self.core.layout.alloc_pane();
         if let Some(wt) = self.core.layout.worktrees.get_mut(&sel) {
-            wt.split_group(
-                target,
-                side,
-                Tab::new(pane, id),
-                area.to_core(),
-                min_group(position).to_core(),
-            );
+            wt.split_group(target, side, Tab::new(pane, id), area, min_group(position));
             wt.collapse_empty();
         }
         self.core.mark_changed();
@@ -864,14 +834,14 @@ impl WorkspaceView {
     }
 
     fn split(&mut self, dir: Dir) {
-        let area = self.focused_body();
+        let area = self.core.focused_body();
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
         // A split while zoomed is a split of the restored layout, refused or not.
         tab.zoomed = None;
         let mut trial = tab.clone();
-        if !trial.split(dir, PaneId(u64::MAX), 0, area.to_core(), MIN_PANE.to_core()) {
+        if !trial.split(dir, PaneId(u64::MAX), 0, area, MIN_PANE) {
             self.core.message = Some("pane too small to split".to_owned());
             return;
         }
@@ -883,7 +853,7 @@ impl WorkspaceView {
         };
         let pane = self.core.layout.alloc_pane();
         if let Some(tab) = self.active_tab_mut() {
-            tab.split(dir, pane, id, area.to_core(), MIN_PANE.to_core());
+            tab.split(dir, pane, id, area, MIN_PANE);
         }
         self.core.mark_changed();
     }
@@ -1195,13 +1165,18 @@ impl WorkspaceView {
             TabBarPosition::Left | TabBarPosition::Right
         );
         let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
-        let plate = plate
-            .filter(|p| !vertical && !hidden_bars && p.center().y <= self.groups_area.center().y);
+        let plate = plate.filter(|p| {
+            !vertical
+                && !hidden_bars
+                && p.center().y <= self.core.frame().groups_area.to_egui().center().y
+        });
         let body = group.and_then(|g| {
-            self.group_bodies
+            self.core
+                .frame()
+                .group_bodies
                 .iter()
                 .find(|(id, _)| *id == g)
-                .map(|(_, body)| *body)
+                .map(|(_, body)| body.to_egui())
         });
         let anchor = plate.unwrap_or_else(|| match body {
             Some(body) => Rect::from_min_size(
@@ -1210,7 +1185,7 @@ impl WorkspaceView {
             ),
             // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
             None => Rect::from_min_size(
-                self.groups_area.min + egui::vec2(160.0, 0.0),
+                self.core.frame().groups_area.to_egui().min + egui::vec2(160.0, 0.0),
                 egui::vec2(28.0, group_view::BAR_H),
             ),
         });
@@ -1775,7 +1750,7 @@ impl WorkspaceView {
     /// drag-and-drop on top. `bar_row` is the title row when the top bars are in it.
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
-        self.groups_area = column;
+        self.core.frame_mut().groups_area = column.to_core();
         // The window background shows in the gaps between and around the panes. Under Glass
         // the title row's bars sit on the translucent tint and only the panes' region is
         // opaque.
@@ -1827,6 +1802,11 @@ impl WorkspaceView {
                     ui.ctx(),
                     &tabs::TabBarOptions::new(("22nd-group-bar", id.0)),
                 );
+                // Replaced as a whole: no bar, no `+` plate.
+                self.core
+                    .frame_mut()
+                    .tab_rects
+                    .insert(id, tabs::TabBarRects::default());
                 (Vec::new(), self.group_tab_count(id), false)
             } else {
                 let (opts, count, action) =
@@ -1834,11 +1814,11 @@ impl WorkspaceView {
                 if let Some(a) = action {
                     actions.push((id, a));
                 }
-                (
-                    tabs::tab_bar_rects(ui.ctx(), &opts).visible,
-                    count,
-                    opts.vertical,
-                )
+                // What the bar recorded this frame, replacing its last entry as a whole.
+                let rects = tabs::tab_bar_rects(ui.ctx(), &opts);
+                let visible = rects.visible.clone();
+                self.core.frame_mut().tab_rects.insert(id, rects);
+                (visible, count, opts.vertical)
             };
             #[cfg(test)]
             let before = self.group_shape();
@@ -1855,11 +1835,15 @@ impl WorkspaceView {
                 vertical,
             });
         }
-        self.group_bodies = geoms.iter().map(|g| (g.id, g.body.to_egui())).collect();
-        self.group_bars = geoms.iter().map(|g| (g.id, g.bar.to_egui())).collect();
-        self.pane_areas = geoms
+        let cache = self.core.frame_mut();
+        cache.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        cache.group_bars = geoms.iter().map(|g| (g.id, g.bar)).collect();
+        cache.pane_areas = geoms
             .iter()
-            .map(|g| (g.id, pane_area(g.body.to_egui(), column, g.bar.to_egui())))
+            .map(|g| {
+                let area = pane_area(g.body.to_egui(), column, g.bar.to_egui());
+                (g.id, area.to_core())
+            })
             .collect();
         self.group_dividers(ui, column);
         // Bar actions and pane clicks run after every group is drawn, so no group changes
@@ -2083,7 +2067,7 @@ impl WorkspaceView {
     /// Move the dragged tab to `target`. The tab is found by its key (a pane id), since
     /// indexes may have shifted while it was dragged.
     fn drop_tab(&mut self, drag: &tabs::TabDrag, target: TabDrop) {
-        let area = self.groups_area;
+        let area = self.core.frame().groups_area;
         let position = self.prefs.tab_bar_position;
         let Some(wt) = self.selected_tabs_mut() else {
             return;
@@ -2096,14 +2080,7 @@ impl WorkspaceView {
             TabDrop::Join { group } if group == from => false,
             TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
             TabDrop::Split { group, side } => wt
-                .move_tab_to_new_group(
-                    from,
-                    index,
-                    group,
-                    side,
-                    area.to_core(),
-                    min_group(position).to_core(),
-                )
+                .move_tab_to_new_group(from, index, group, side, area, min_group(position))
                 .is_some(),
         };
         if moved {
@@ -2856,7 +2833,7 @@ impl WorkspaceView {
             },
         };
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let area = self.panes_area;
+        let area = self.core.frame().panes_area.to_egui();
         let inner = band::band(ctx, area, "22nd-dialog", &spec, |ui| {
             match &mut dialog {
                 Dialog::AddRepo {
@@ -3453,15 +3430,6 @@ fn dir_name(path: &Path) -> String {
 
 /// A divider's drag strip: the resize cursor on hover, and while dragged the ratio of the
 /// pointer's place in `split` (the area the divider cuts).
-/// `ratio` kept so that neither side of a split `extent` long is under `min` (no limit when
-/// `extent` cannot hold two of them).
-fn min_extent_ratio(ratio: f32, extent: f32, min: f32) -> f32 {
-    if extent < 2.0 * min {
-        return ratio;
-    }
-    ratio.clamp(min / extent, 1.0 - min / extent)
-}
-
 fn divider_drag(
     ui: &egui::Ui,
     div: Rect,
@@ -5128,7 +5096,7 @@ mod tests {
     }
 
     fn pane_area_of(h: &Harness) -> Rect {
-        h.view.pane_areas[0].1
+        h.view.pane_areas()[0].1
     }
 
     /// The focused tab's pane rects in `area`, in egui types.
@@ -5152,7 +5120,7 @@ mod tests {
         assert_eq!(fills.len(), 2, "{fills:?}");
         let (a, b) = (fills[0].rect, fills[1].rect);
         assert_eq!(b.min.x - a.max.x, GAP, "gap between");
-        let body = h.view.group_bodies[0].1;
+        let body = h.view.group_bodies()[0].1;
         assert_eq!(a.min.x - body.min.x, GAP, "gap left");
         assert_eq!(body.max.x - b.max.x, GAP, "gap right");
         assert_eq!(a.min.y - body.min.y, GAP, "gap top");
@@ -5191,7 +5159,7 @@ mod tests {
         assert_eq!(fills[0].fill, t().pane);
         assert_eq!(fills[0].rect, pane_area_of(&h));
         // No square `bg` sheet over the body any more.
-        let body = h.view.group_bodies[0].1;
+        let body = h.view.group_bodies()[0].1;
         let mut square_bg = false;
         fn walk(s: &egui::Shape, body: Rect, found: &mut bool) {
             match s {
@@ -5917,7 +5885,7 @@ mod tests {
         assert_eq!(fonts::ui_text_size(), fonts::UiTextSize::Medium, "restored");
         let (large, at) = meta(&out);
         assert_eq!(large, medium, "Large text cuts the root further");
-        let sidebar = h.view.frame.sidebar;
+        let sidebar = h.view.frame().sidebar;
         assert!(
             at.max.x <= sidebar.max.x - twenty2nd_ui::tokens::LAYOUT_SIDE_PAD + 0.5,
             "{at:?}"
