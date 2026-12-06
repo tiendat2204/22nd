@@ -72,6 +72,53 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("terminal preedit", theme.term_fg, theme.term_bg),
         ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
         ("terminal selected text", theme.term_fg, theme.selection),
+        // G9a: the Settings window. Left column on `window`, the selected page row and the
+        // search field on `surface`, the page on `bg`, rows on `card`, buttons on their fill.
+        ("settings column text", theme.fg, theme.window),
+        ("settings page without a hit", theme.faint, theme.window),
+        ("settings no results (column)", theme.faint, theme.window),
+        ("settings daemon running", theme.running, theme.window),
+        ("settings daemon in-app", theme.dim, theme.window),
+        ("settings daemon reconnecting", theme.waiting, theme.window),
+        ("settings selected page", theme.fg, theme.surface),
+        ("settings search text", theme.fg, theme.surface),
+        ("settings search placeholder", theme.dim, theme.surface),
+        ("settings back / forward", theme.dim, theme.surface),
+        ("settings page title", theme.fg, theme.bg),
+        ("settings section title", theme.fg, theme.bg),
+        ("settings section note", theme.faint, theme.bg),
+        ("settings no results (page)", theme.faint, theme.bg),
+        ("settings row label", theme.fg, theme.card),
+        ("settings row sub line", theme.faint, theme.card),
+        ("settings row value", theme.dim, theme.card),
+        (
+            "settings primary button",
+            theme.ink_on(theme.accent),
+            theme.accent,
+        ),
+        (
+            "settings plain button",
+            theme.ink_on(theme.surface),
+            theme.surface,
+        ),
+        ("settings disabled button", theme.dim, theme.surface),
+        ("settings cursor preview", theme.term_fg, theme.term_bg),
+        (
+            "settings primary button hover",
+            theme.ink_on(theme.accent),
+            theme.primary_hover,
+        ),
+        ("settings icon tile name", theme.dim, theme.card),
+        ("settings icon tile name selected", theme.fg, theme.card),
+        ("settings icon tile caption", theme.faint, theme.card),
+        // G9a: the page plates are neutral (decision 11): a `dim` glyph on `card` with a
+        // `rule` border; the selected page's plate is `accent` with its ink.
+        ("settings page plate glyph", theme.dim, theme.card),
+        (
+            "settings selected plate glyph",
+            theme.ink_on(theme.accent),
+            theme.accent,
+        ),
         // G3: the IME preedit sits on the pane surface when the shell sets one.
         ("terminal preedit on pane", theme.term_fg, theme.pane),
     ];

@@ -1,12 +1,7 @@
 //! The General page: what starts with the app, keeping the machine awake, the data folder.
 //! Phase 4 adds an update card at the top and an App icon section right after it.
 
-use std::ffi::OsString;
-use std::path::Path;
-use std::process::{Command, Stdio};
-
 use eframe::egui;
-use twenty2nd_os::Platform;
 
 use super::rows::{
     block, card, info_row, section, segmented_row, titled_button_row, toggle_row, ButtonKind, Rows,
@@ -14,100 +9,22 @@ use super::rows::{
 use super::PageCx;
 use crate::app_icon::{self, AppIcon, Variant};
 use crate::draw::mono;
-use crate::update_check::{
-    now_unix, UpdateChannel, UpdateChecker, UpdateState, DOWNLOAD_URL, RUNNING,
-};
-use crate::workspace_view::tilde;
+#[cfg(test)]
+use crate::update_check::RUNNING;
+use crate::update_check::{now_unix, UpdateChannel, UpdateChecker, UpdateState, DOWNLOAD_URL};
 use twenty2nd_ui::theme::t;
 
 /// Every row label this page draws (the search index).
 #[cfg(test)]
 pub const LABELS: &[&str] = twenty2nd_core::settings_nav::GENERAL_LABELS;
 
-/// The program and arguments that open `path` in the file manager.
-pub fn reveal_command(path: &Path, p: Platform) -> (String, Vec<OsString>) {
-    let arg = vec![path.as_os_str().to_owned()];
-    match p {
-        Platform::Mac => ("open".to_owned(), arg),
-        // explorer.exe sits in the Windows folder, one above System32.
-        Platform::Windows => (
-            twenty2nd_os::winpath::system32_exe(
-                std::env::var("SystemRoot").ok().as_deref(),
-                "..\\explorer.exe",
-            ),
-            arg,
-        ),
-    }
-}
-
-/// Open `path` in Finder / Explorer. Detached; a failure goes to stderr only.
-pub fn reveal(path: &Path) {
-    let (program, args) = reveal_command(path, Platform::CURRENT);
-    match Command::new(&program)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            // Reaped off the UI thread.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("22nd: could not open {}: {e}", path.display()),
-    }
-}
-
 fn home() -> Option<std::path::PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(var).map(Into::into)
 }
 
-/// The Data folder row's text: `~/…` on the Mac, the plain path on Windows (no `~` form
-/// there, and `~/` would mix separators).
-fn data_folder_text(root: &Path, home: Option<&Path>, platform: Platform) -> String {
-    match platform {
-        Platform::Mac => tilde(root, home),
-        Platform::Windows => root.display().to_string(),
-    }
-}
-
-/// "checked just now", "checked 17m ago", "checked 3h ago", "checked 2d ago" (a clock that
-/// went back reads "just now").
-fn checked_text(at_unix: u64, now_unix: u64) -> String {
-    let mins = now_unix.saturating_sub(at_unix) / 60;
-    match mins {
-        0 => "checked just now".to_owned(),
-        1..=59 => format!("checked {mins}m ago"),
-        60..=1439 => format!("checked {}h ago", mins / 60),
-        _ => format!("checked {}d ago", mins / 1440),
-    }
-}
-
-/// The update card's title and sub line for `state` (`RUNNING` is this build).
-pub fn card_text(state: &UpdateState, now_unix: u64) -> (String, Option<String>) {
-    match state {
-        UpdateState::NotChecked => (format!("22nd v{RUNNING}"), Some("Not checked yet".into())),
-        UpdateState::Checking => ("Checking for updates…".into(), None),
-        UpdateState::UpToDate { at_unix } => (
-            "22nd is up to date".into(),
-            Some(format!("v{RUNNING} · {}", checked_text(*at_unix, now_unix))),
-        ),
-        UpdateState::Available { tag, .. } => (
-            format!("22nd {tag} is available"),
-            Some(format!("You have v{RUNNING}")),
-        ),
-        UpdateState::Failed { error, at_unix } => (
-            "Couldn't check for updates".into(),
-            Some(match at_unix {
-                Some(at) => format!("{error} · {}", checked_text(*at, now_unix)),
-                None => error.to_string(),
-            }),
-        ),
-    }
-}
+// Moved to core (both frontends draw these).
+pub use twenty2nd_core::settings_nav::{data_folder_text, reveal, update_card_text as card_text};
 
 /// Start a check for `channel` now; the root window repaints when it ends.
 fn start_check(updates: &UpdateChecker, ctx: &egui::Context, channel: UpdateChannel) {
@@ -455,35 +372,6 @@ mod tests {
         fx.toggle("Check for updates automatically");
         assert!(!fx.settings.auto_update_check);
         assert!(fx.source.urls().is_empty(), "a toggle sends nothing");
-    }
-
-    /// Review A10: the Mac shows `~/…`; Windows shows the path as is (a `~/` prefix there
-    /// would mix separators and is not a Windows form).
-    #[test]
-    fn data_folder_text_per_platform() {
-        let root = Path::new("/home/me/data/22nd");
-        let home = Some(Path::new("/home/me"));
-        assert_eq!(data_folder_text(root, home, Platform::Mac), "~/data/22nd");
-        assert_eq!(
-            data_folder_text(root, home, Platform::Windows),
-            root.display().to_string()
-        );
-    }
-
-    #[test]
-    fn reveal_command_per_platform() {
-        let p = Path::new("/data/22nd");
-        let (prog, args) = reveal_command(p, Platform::Mac);
-        assert_eq!(prog, "open");
-        assert_eq!(args, [OsString::from("/data/22nd")]);
-        let (prog, args) = reveal_command(p, Platform::Windows);
-        assert!(
-            // `%SystemRoot%` may be `C:\\WINDOWS` (review A7).
-            prog.to_lowercase().ends_with("\\explorer.exe")
-                && prog.to_lowercase().contains("windows"),
-            "{prog}"
-        );
-        assert_eq!(args, [OsString::from("/data/22nd")]);
     }
 
     #[test]

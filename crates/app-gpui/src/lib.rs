@@ -13,6 +13,7 @@ pub mod menu;
 pub mod palette;
 pub mod running;
 pub mod settings_store;
+pub mod settings_window;
 pub mod sidebar;
 pub mod stage;
 pub mod terminal;

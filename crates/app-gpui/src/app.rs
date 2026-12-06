@@ -13,7 +13,7 @@ use twenty2nd_core::daemon::wiring::Args;
 use twenty2nd_core::instance::{self, Acquired, Frontend, InstanceLock};
 use twenty2nd_proto::paths::Paths;
 
-use crate::keymap::{OpenSettings, Quit};
+use crate::keymap::Quit;
 use crate::menu::About;
 use crate::settings_store::SettingsStore;
 use crate::stage::{Begin, Root};
@@ -148,8 +148,6 @@ fn install(cx: &mut App) {
     // The main window's root handles Quit itself; this is Quit from elsewhere (another window,
     // the menu with no focus). Deferred: the dispatching window is still being updated here.
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
-    // The Settings window arrives with G9a.
-    cx.on_action(|_: &OpenSettings, _| {});
     cx.on_action(|_: &About, cx| cx.defer(about));
     cx.on_window_closed(|cx, id| {
         let main = cx.try_global::<MainWindow>().map(|m| m.0.window_id());
@@ -216,6 +214,8 @@ pub fn start(boot: Boot, cx: &mut App) {
     let scheme = scheme_override().unwrap_or(settings.scheme);
     cx.set_global(StartupIcon(startup_variant(settings.app_icon, scheme)));
     SettingsStore::install(Arc::new(Mutex::new(settings)), cx);
+    // ⌘, / the menu open it; it saves `settings.json` after a change.
+    crate::settings_window::install(&paths.root, cx);
     let begin = begin(&args, &paths);
     open_main(begin, paths, cx);
 }
