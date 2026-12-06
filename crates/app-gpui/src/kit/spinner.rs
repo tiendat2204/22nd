@@ -13,6 +13,8 @@ use gpui::{App, Global, Window};
 
 /// Seconds per spinner turn.
 pub const TURN_SECS: f32 = 0.9;
+/// [`TURN_SECS`] in f64 (`f64::from(0.9_f32)` is 0.8999999762, which drifts over days).
+const TURN_SECS_F64: f64 = 0.9;
 /// The spinner's frame interval (about 20 fps keeps the CPU low).
 pub const FRAME: Duration = Duration::from_millis(50);
 
@@ -44,7 +46,9 @@ impl Spinner {
 
     /// The spinner's start angle in turns (0..1) at `now`.
     pub fn phase(&self, now: Instant) -> f32 {
-        (now.saturating_duration_since(self.epoch).as_secs_f32() / TURN_SECS).fract()
+        // f64 modulo first: f32 seconds lose the sub-frame precision after days of uptime.
+        let secs = now.saturating_duration_since(self.epoch).as_secs_f64();
+        ((secs % TURN_SECS_F64) / TURN_SECS_F64) as f32
     }
 
     /// `Some(FRAME)` only if a Running mark was painted in an active window in the last frame.
@@ -117,6 +121,10 @@ mod tests {
         assert!(at(0.0).abs() < 1e-6);
         assert!((at(0.45) - 0.5).abs() < 1e-4);
         assert!((at(0.9 + 0.225) - 0.25).abs() < 1e-3);
+        // 30 days is a whole number of 0.9 s turns: phase 0.5 at +0.45 s.
+        let late = s.epoch + Duration::from_secs(30 * 86_400) + Duration::from_millis(450);
+        assert!((s.phase(late) - 0.5).abs() < 1e-3, "{}", s.phase(late));
+        assert_eq!(TURN_SECS_F64 as f32, TURN_SECS);
         let before = s
             .epoch
             .checked_sub(Duration::from_secs(1))

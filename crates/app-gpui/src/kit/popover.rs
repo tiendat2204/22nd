@@ -1,7 +1,9 @@
 //! A popover under an anchor rectangle (the quota popover, the notify chip menu): a `card` panel
 //! drawn over everything through `deferred(anchored())`, flipped above the anchor when it does
-//! not fit below and kept 8 pt inside the window. A mouse-down outside it, or Esc while the focus
-//! is inside it (the `Popover` key context), calls `on_dismiss`. A mouse-down on the anchor
+//! not fit below and kept 8 pt inside the window. A mouse-down outside it calls `on_dismiss`.
+//! Esc calls it too, but only while the focus is inside the panel (the `Popover` key context),
+//! which needs focusable content there; a `TextField` child takes Esc itself and emits
+//! `Escaped`, which the owner routes (e.g. to dismiss). A mouse-down on the anchor
 //! itself is left to the anchor (its own click toggles the popover; dismissing here too would
 //! close it and reopen it on that click).
 

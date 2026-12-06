@@ -90,6 +90,23 @@ impl TextBuffer {
             .unwrap_or(self.text.len())
     }
 
+    /// `offset` moved to the nearer grapheme boundary (ties go left), so a click never lands
+    /// inside a cluster such as decomposed (NFD) Vietnamese "ệ" = e + U+0302 + U+0323.
+    pub fn snap_to_grapheme(&self, offset: usize) -> usize {
+        let o = offset.min(self.text.len());
+        let next = self.next_boundary(o);
+        let prev = if o == 0 { 0 } else { self.prev_boundary(o) };
+        // `o` itself is a boundary when the cluster starting at `prev` ends before it.
+        if self.next_boundary(prev) == o || o == 0 || o == self.text.len() {
+            return o;
+        }
+        if o - prev <= next - o {
+            prev
+        } else {
+            next
+        }
+    }
+
     pub fn prev_word(&self, offset: usize) -> usize {
         self.text
             .unicode_word_indices()
@@ -477,6 +494,25 @@ mod tests {
         assert_eq!(b.next_boundary(2), 2);
         assert_eq!(b.next_boundary(0), 1);
         assert_eq!(b.prev_boundary(2), 1);
+    }
+
+    #[test]
+    fn snap_to_grapheme_in_decomposed_vietnamese() {
+        // "việt" in NFD: v, i, e + U+0323 + U+0302, t.
+        let b = buf("vie\u{323}\u{302}t");
+        let e = 2;
+        let t = b.text.len() - 1;
+        assert_eq!(b.next_boundary(e), t, "e and its marks are one grapheme");
+        assert_eq!(b.snap_to_grapheme(e), e);
+        assert_eq!(b.snap_to_grapheme(t), t);
+        assert_eq!(
+            b.snap_to_grapheme(e + 1),
+            e,
+            "just after the base: back to it"
+        );
+        assert_eq!(b.snap_to_grapheme(t - 1), t, "just before t: forward to it");
+        assert_eq!(b.snap_to_grapheme(0), 0);
+        assert_eq!(b.snap_to_grapheme(99), b.text.len());
     }
 
     #[test]

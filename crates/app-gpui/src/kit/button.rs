@@ -1,5 +1,7 @@
-//! The icon-only button (title bar, headers, tab bars): a `dim` glyph on nothing, a `surface`
-//! plate and an `fg` glyph on hover, a deeper plate while pressed, and an optional tooltip.
+//! The icon-only button (title bar, headers, tab bars), egui's `chrome::icon_button`: a
+//! `TOGGLE_SIZE` (28 pt) square, radius `TOGGLE_RADIUS` (6), a 15 pt glyph in `faint` that never
+//! changes colour, and a `surface` plate on hover. gpui adds a pressed state (the plate at 60 %
+//! alpha) and, for [`icon_button_toggled`], the plate kept while "on".
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -11,14 +13,15 @@ use twenty2nd_design::icons::Icon;
 use twenty2nd_design::theme::t;
 
 use crate::color::hsla;
+use crate::fonts::MONO;
 use crate::kit::icon::icon;
 
 /// The button's square, in points.
 pub const SIZE: f32 = 28.0;
 /// Its corner radius.
 pub const RADIUS: f32 = 6.0;
-/// The glyph size (`plate.icon_only_glyph`).
-pub const GLYPH: f32 = 14.0;
+/// The glyph size (egui's `ICON_GLYPH`).
+pub const GLYPH: f32 = 15.0;
 
 /// An icon button. Mouse down stops propagation (so a title bar under it never starts a window
 /// drag); `on_click` runs on a click.
@@ -31,8 +34,8 @@ pub fn icon_button(
     icon_button_toggled(id, icon, tooltip, false, on_click)
 }
 
-/// [`icon_button`] that shows an "on" state (its panel is open): the plate and the `fg` glyph
-/// stay without hover.
+/// [`icon_button`] that shows an "on" state (its panel is open): the `surface` plate stays
+/// without hover. The glyph stays `faint`.
 pub fn icon_button_toggled(
     id: impl Into<ElementId>,
     glyph: Icon,
@@ -44,11 +47,9 @@ pub fn icon_button_toggled(
     let surface = hsla(theme.surface);
     let mut pressed = surface;
     pressed.a *= 0.6;
-    let ink = hsla(if on { theme.fg } else { theme.dim });
-    let fg = hsla(theme.fg);
+    let ink = hsla(theme.faint);
     let mut button = div()
         .id(id)
-        .group("icon-button")
         .flex_none()
         .size(px(SIZE))
         .rounded(px(RADIUS))
@@ -63,7 +64,7 @@ pub fn icon_button_toggled(
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .child(icon(glyph, GLYPH, ink).group_hover("icon-button", move |s| s.text_color(fg)));
+        .child(icon(glyph, GLYPH, ink));
     if let Some(text) = tooltip {
         button = button.tooltip(move |_, cx| tip(text.clone(), cx));
     }
@@ -83,6 +84,7 @@ impl Render for Tip {
             .bg(hsla(theme.card))
             .border_1()
             .border_color(hsla(theme.rule))
+            .font_family(MONO)
             .text_size(px(12.))
             .text_color(hsla(theme.fg))
             .child(self.0.clone())

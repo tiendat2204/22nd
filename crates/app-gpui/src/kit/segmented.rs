@@ -1,9 +1,9 @@
 //! A segmented control (the mockup's `.seg`, egui's `segmented_row`): a `surface` track, the
-//! selected segment on `card` in `fg` SemiBold, the others in `dim`.
+//! selected segment on `card` in `fg`, the others in `dim`; all regular Plex Mono 12.5.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, App, ElementId, FontWeight, InteractiveElement as _, MouseButton, ParentElement as _,
+    div, px, App, ElementId, InteractiveElement as _, MouseButton, ParentElement as _,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_design::theme::t;
@@ -55,12 +55,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                 .rounded(px(INNER_RADIUS))
                 .flex()
                 .items_center()
-                .when(on, |d| {
-                    d.bg(card)
-                        .text_color(fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .shadow_sm()
-                })
+                .when(on, |d| d.bg(card).text_color(fg))
                 .when(!on, |d| {
                     d.text_color(dim)
                         .cursor_pointer()

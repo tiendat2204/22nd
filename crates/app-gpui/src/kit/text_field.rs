@@ -166,6 +166,7 @@ impl TextField {
 
     /// Replace the text (no [`FieldEvent::Changed`]); the caret goes to the end.
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.end_composition(cx);
         self.buf = TextBuffer::with_text(s);
         self.reported = s.to_owned();
         cx.notify();
@@ -193,6 +194,13 @@ impl TextField {
         }
     }
 
+    /// End an open composition before a key action acts: gpui runs a binding (⌘V, ⌘X, ⌥⌫,
+    /// an arrow) with the marked range still open when the input method declines the key, and
+    /// the edit must apply to the selection, not to the word being composed.
+    fn end_ime(&mut self) {
+        self.buf.unmark();
+    }
+
     fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus);
         if self.buf.text != self.reported {
@@ -208,6 +216,7 @@ impl TextField {
     }
 
     fn left(&mut self, _: &Left, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if self.buf.caret_at_start() {
             cx.emit(FieldEvent::Nav(NavKey::Left));
             return;
@@ -223,6 +232,7 @@ impl TextField {
     }
 
     fn right(&mut self, _: &Right, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if self.buf.caret_at_end() {
             cx.emit(FieldEvent::Nav(NavKey::Right));
             return;
@@ -238,79 +248,93 @@ impl TextField {
     }
 
     fn word_left(&mut self, _: &WordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.prev_word(self.buf.cursor());
         self.buf.move_to(to);
         self.moved(w, cx);
     }
 
     fn word_right(&mut self, _: &WordRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.next_word(self.buf.cursor());
         self.buf.move_to(to);
         self.moved(w, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.prev_boundary(self.buf.cursor());
         self.buf.select_to(to);
         self.moved(w, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.next_boundary(self.buf.cursor());
         self.buf.select_to(to);
         self.moved(w, cx);
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.prev_word(self.buf.cursor());
         self.buf.select_to(to);
         self.moved(w, cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         let to = self.buf.next_word(self.buf.cursor());
         self.buf.select_to(to);
         self.moved(w, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         self.buf.select_all();
         self.moved(w, cx);
     }
 
     fn home(&mut self, _: &Home, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         self.buf.move_to(0);
         self.moved(w, cx);
     }
 
     fn end(&mut self, _: &End, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         self.buf.move_to(self.buf.text.len());
         self.moved(w, cx);
     }
 
     fn select_home(&mut self, _: &SelectHome, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         self.buf.select_to(0);
         self.moved(w, cx);
     }
 
     fn select_end(&mut self, _: &SelectEnd, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         self.buf.select_to(self.buf.text.len());
         self.moved(w, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if self.buf.backspace() {
             self.edited(w, cx);
         }
     }
 
     fn delete(&mut self, _: &Delete, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if self.buf.delete() {
             self.edited(w, cx);
         }
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if self.buf.selected.is_empty() {
             let to = self.buf.prev_word(self.buf.cursor());
             self.buf.select_to(to);
@@ -320,7 +344,14 @@ impl TextField {
     }
 
     fn delete_to_start(&mut self, _: &DeleteToStart, w: &mut Window, cx: &mut Context<Self>) {
-        self.buf.select_to(0);
+        self.end_ime();
+        // macOS: ⌘⌫ deletes the selection when there is one, else back to the start.
+        if self.buf.selected.is_empty() {
+            if self.buf.cursor() == 0 {
+                return;
+            }
+            self.buf.select_to(0);
+        }
         self.buf.replace(None, "");
         self.edited(w, cx);
     }
@@ -335,6 +366,7 @@ impl TextField {
     }
 
     fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.buf.replace(None, &one_line(&text));
             self.edited(w, cx);
@@ -350,6 +382,7 @@ impl TextField {
     }
 
     fn cut(&mut self, _: &Cut, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         if !self.buf.selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.buf.selected_text().to_owned(),
@@ -360,26 +393,32 @@ impl TextField {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Submitted { shift: false });
     }
 
     fn submit_shift(&mut self, _: &SubmitShift, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Submitted { shift: true });
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Escaped);
     }
 
     fn nav_up(&mut self, _: &NavUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Nav(NavKey::Up));
     }
 
     fn nav_down(&mut self, _: &NavDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Nav(NavKey::Down));
     }
 
     fn nav_tab(&mut self, _: &NavTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_ime();
         cx.emit(FieldEvent::Nav(NavKey::Tab));
     }
 
@@ -391,11 +430,15 @@ impl TextField {
         if self.buf.text.is_empty() || line.text != self.buf.text {
             return 0;
         }
-        line.closest_index_for_x(p.x - bounds.left() + self.scroll_x)
+        let i = line.closest_index_for_x(p.x - bounds.left() + self.scroll_x);
+        self.buf.snap_to_grapheme(i)
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus, cx);
+        // A click moves the caret: the next setMarkedText must start there, not edit the old
+        // composition.
+        self.end_ime();
         let i = self.index_for_mouse(ev.position);
         if ev.click_count >= 2 {
             // Double click: the word under the pointer (a triple click: everything).
@@ -534,10 +577,8 @@ impl EntityInputHandler for TextField {
         if line.text != self.buf.text {
             return None;
         }
-        Some(
-            self.buf
-                .offset_to_utf16(line.closest_index_for_x(local.x + self.scroll_x)),
-        )
+        let i = line.closest_index_for_x(local.x + self.scroll_x);
+        Some(self.buf.offset_to_utf16(self.buf.snap_to_grapheme(i)))
     }
 }
 

@@ -214,6 +214,71 @@ fn blur_ends_composition_in_field() {
     assert_eq!(field_text(&mut h, &host, false), "viê");
 }
 
+/// gpui runs a key binding with the marked range still open when the input method declines
+/// the key: the edit applies to the selection / caret, and the composition is committed first.
+#[test]
+fn editing_keys_end_composition_and_act_on_the_selection() {
+    let mut h = Harness::new();
+    let (host, _log) = mount_fields(&mut h);
+    let a = h.read_entity(&host, |f| f.a.clone());
+    let marked = |h: &mut Harness| h.read_entity(&a, |f| f.marked_range());
+
+    // Backspace deletes the grapheme before the caret, not the whole composition.
+    h.type_text("abc ");
+    h.ime_marks(&["v", "vi"]);
+    h.keys("backspace");
+    assert_eq!(field_text(&mut h, &host, false), "abc v");
+    assert_eq!(marked(&mut h), None);
+
+    // Paste inserts at the caret instead of replacing the composition.
+    h.ime_marks(&["đ"]);
+    h.set_clipboard("X");
+    h.keys("cmd-v");
+    assert_eq!(field_text(&mut h, &host, false), "abc vđX");
+    assert_eq!(marked(&mut h), None);
+
+    // Cut takes the selection and deletes that, leaving the composition as typed.
+    h.ime_marks(&["c", "ch"]);
+    h.update_entity(&a, |f, window, cx| {
+        use gpui::EntityInputHandler as _;
+        f.set_selected_text_range(0..3, window, cx)
+    });
+    h.keys("cmd-x");
+    assert_eq!(h.clipboard_text().as_deref(), Some("abc"));
+    assert_eq!(field_text(&mut h, &host, false), " vđXch");
+    assert_eq!(marked(&mut h), None);
+
+    // A click ends the composition too (the next one starts at the click).
+    h.ime_marks(&["v"]);
+    h.click_on("field-a");
+    assert_eq!(marked(&mut h), None);
+    // The cut left the caret at 0, where "v" was composed.
+    assert_eq!(field_text(&mut h, &host, false), "v vđXch");
+
+    // set_text drops an open composition.
+    h.ime_marks(&["x"]);
+    h.update_entity(&a, |f, _, cx| f.set_text("new", cx));
+    assert_eq!(marked(&mut h), None);
+}
+
+/// ⌘⌫ deletes the selection when there is one (macOS), else back to the start.
+#[test]
+fn cmd_backspace_deletes_selection_else_to_start() {
+    let mut h = Harness::new();
+    let (host, _log) = mount_fields(&mut h);
+    h.type_text("hello world");
+    h.keys("shift-left shift-left shift-left shift-left shift-left cmd-backspace");
+    assert_eq!(field_text(&mut h, &host, false), "hello ");
+    h.keys("left cmd-backspace");
+    assert_eq!(field_text(&mut h, &host, false), " ");
+    h.keys("cmd-backspace");
+    assert_eq!(
+        field_text(&mut h, &host, false),
+        " ",
+        "nothing before the caret"
+    );
+}
+
 #[test]
 fn end_composition_commits_in_place() {
     let mut h = Harness::new();
