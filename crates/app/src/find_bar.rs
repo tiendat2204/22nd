@@ -244,7 +244,7 @@ mod tests {
 
     use super::*;
     use crate::fake_backend::{blank_screen, lock, Call, FakeBackend};
-    use crate::terminal_view::TerminalView;
+    use crate::terminal_view::OwnedView;
 
     const SESSION: SessionId = 7;
 
@@ -359,7 +359,7 @@ mod tests {
     struct Rig {
         ctx: egui::Context,
         probe: Arc<Probe>,
-        view: TerminalView,
+        view: OwnedView,
         time: f64,
         textures: raster::Textures,
         /// Whether the pane has the keyboard (groups and tabs move it).
@@ -384,7 +384,7 @@ mod tests {
     #[cfg(unix)]
     fn rig_over(backend: Arc<dyn twenty2nd_client::Backend>, id: SessionId) -> Rig {
         let mut r = rig(GRID, None);
-        r.view = TerminalView::new(backend, id);
+        r.view = OwnedView::new(backend, id);
         r.view.set_platform(twenty2nd_os::Platform::Mac);
         r.frame(vec![]);
         r
@@ -407,7 +407,7 @@ mod tests {
             scrolled: Mutex::new(None),
         });
         // The rig presses Mac chords (⌘F, ⌘G): pin the Mac whatever the host.
-        let mut view = TerminalView::new(probe.clone(), SESSION);
+        let mut view = OwnedView::new(probe.clone(), SESSION);
         view.set_platform(twenty2nd_os::Platform::Mac);
         let mut r = Rig {
             ctx: egui::Context::default(),

@@ -14,6 +14,7 @@ pub mod palette;
 pub mod running;
 pub mod settings_store;
 pub mod settings_window;
+pub mod sidebar;
 pub mod stage;
 pub mod terminal;
 pub mod title_drag;

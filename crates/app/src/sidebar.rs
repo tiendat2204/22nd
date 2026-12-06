@@ -26,8 +26,7 @@ use model::{
     COUNT_ROW_H, FOOT_BTN, FOOT_PAD, GAP, GLYPH, MARK_W, RADIUS, ROW_INSET_X, ROW_PAD_L, SQUARE,
 };
 pub use model::{
-    repo_language, ListRow, RepoRow, SidebarAction, SidebarModel, StatusCounts, Totals,
-    WorktreeRow, PAD,
+    ListRow, RepoRow, SidebarAction, SidebarModel, StatusCounts, Totals, WorktreeRow, PAD,
 };
 #[cfg(test)]
 pub use model::{COUNTS_H, FOOT_H};

@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Align2, EventFilter, FontFamily, FontId, IMEPurpose, Pos2, Rect, Sense, Stroke,
     ViewportCommand,
 };
+#[cfg(test)]
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use twenty2nd_core::terminal::glyphs::{row_glyphs_with, Glyph, Marks, RunStyle};
 use twenty2nd_core::terminal::input::{translate, TermInput};
 use twenty2nd_core::terminal::{cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_design::Rgba;
+#[cfg(test)]
 use twenty2nd_proto::SessionId;
 use twenty2nd_term::{Cell, Screen, Size};
 
@@ -24,7 +26,9 @@ use crate::selection::{row_span, Anchored, Point};
 use crate::settings::CursorStyle;
 use crate::shortcuts::{consume_view_key, Platform, ViewKey};
 use crate::theme::MONO_BOLD;
-use twenty2nd_ui::color::{c32, rgba};
+use twenty2nd_ui::color::c32;
+#[cfg(test)]
+use twenty2nd_ui::color::rgba;
 use twenty2nd_ui::theme::{t, Theme};
 use twenty2nd_ui::tokens::CURSOR_BLINK_MS;
 use twenty2nd_ui::widgets::blink_visible;
@@ -34,31 +38,62 @@ pub use twenty2nd_core::terminal::colors::TermLook;
 /// The bar and underline cursors' thickness, in points.
 const CURSOR_THICKNESS: f32 = 2.0;
 
+/// A session's egui view: draws its [`TerminalState`] (held by the workspace core) from
+/// `backend.screen(id)` each frame and forwards input to the backend.
 pub struct TerminalView {
     backend: Arc<dyn Backend>,
-    /// Everything about the session's view that is not egui's (see [`TerminalState`]); the
-    /// view derefs to it.
+}
+
+impl TerminalView {
+    /// View of a session, rendered from `backend.screen(id)` each frame.
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self { backend }
+    }
+
+    /// Draw the session `state` belongs to into `rect`. Only a `focused` view takes the
+    /// keyboard and IME; any view reports clicks so the caller can focus it.
+    pub fn ui(
+        &self,
+        state: &mut TerminalState,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        focused: bool,
+    ) -> egui::Response {
+        Frame {
+            backend: &self.backend,
+            state,
+        }
+        .ui(ui, rect, focused)
+    }
+}
+
+/// A session's view and state, owned together (the widget tests drive one session alone).
+#[cfg(test)]
+pub(crate) struct OwnedView {
+    view: TerminalView,
     state: TerminalState,
 }
 
-impl Deref for TerminalView {
+#[cfg(test)]
+impl Deref for OwnedView {
     type Target = TerminalState;
     fn deref(&self) -> &TerminalState {
         &self.state
     }
 }
 
-impl DerefMut for TerminalView {
+#[cfg(test)]
+impl DerefMut for OwnedView {
     fn deref_mut(&mut self) -> &mut TerminalState {
         &mut self.state
     }
 }
 
-impl TerminalView {
-    /// View of session `id`, rendered from `backend.screen(id)` each frame.
+#[cfg(test)]
+impl OwnedView {
     pub fn new(backend: Arc<dyn Backend>, id: SessionId) -> Self {
         Self {
-            backend,
+            view: TerminalView::new(backend),
             state: TerminalState::new(id),
         }
     }
@@ -69,19 +104,29 @@ impl TerminalView {
     }
 
     /// The find bar, while open.
-    #[cfg(test)]
     pub(crate) fn find(&self) -> Option<&FindBar> {
         self.state.find.as_ref()
     }
 
-    #[cfg(test)]
     pub(crate) fn find_mut(&mut self) -> Option<&mut FindBar> {
         self.state.find.as_mut()
     }
 
+    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
+        self.view.ui(&mut self.state, ui, rect, focused)
+    }
+}
+
+/// One frame of a session's view: the backend it draws from and its state.
+struct Frame<'a> {
+    backend: &'a Arc<dyn Backend>,
+    state: &'a mut TerminalState,
+}
+
+impl Frame<'_> {
     /// Draw the session into `rect`. Only a `focused` view takes the keyboard and IME; any
     /// view reports clicks so the caller can focus it.
-    pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
+    fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool) -> egui::Response {
         let id = egui::Id::unique(("22nd-terminal", self.state.id));
         let response = ui.interact(rect, id, Sense::click_and_drag());
         if self.state.find.is_some() && (response.clicked() || response.drag_started()) {
@@ -251,6 +296,7 @@ impl TerminalView {
             surface,
         });
         let lift = self
+            .state
             .look
             .improve_contrast
             .then_some((&mut self.state.contrast, surface));
@@ -646,7 +692,7 @@ mod tests {
     mod on_backend {
         use std::sync::Arc;
 
-        use super::super::{TermLook, TerminalView};
+        use super::super::{OwnedView, TermLook};
         use crate::fake_backend::{blank_screen, Call, FakeBackend};
         use eframe::egui::{self, Event, Rect};
         use twenty2nd_term::Size;
@@ -657,7 +703,7 @@ mod tests {
 
         fn frame(
             ctx: &egui::Context,
-            view: &mut TerminalView,
+            view: &mut OwnedView,
             area: Rect,
             focused: bool,
             events: Vec<Event>,
@@ -676,7 +722,7 @@ mod tests {
         /// `frame` with `held` as the frame's modifiers.
         fn frame_held(
             ctx: &egui::Context,
-            view: &mut TerminalView,
+            view: &mut OwnedView,
             events: Vec<Event>,
             held: egui::Modifiers,
         ) -> egui::FullOutput {
@@ -746,7 +792,7 @@ mod tests {
         }
 
         /// A Windows view over "hello" with "ell" selected when `select`.
-        fn windows_view(select: bool) -> (Arc<FakeBackend>, TerminalView, egui::Context) {
+        fn windows_view(select: bool) -> (Arc<FakeBackend>, OwnedView, egui::Context) {
             let (backend, mut view) = setup();
             view.set_platform(twenty2nd_os::Platform::Windows);
             let screen = text_screen(&["hello"], 0);
@@ -869,7 +915,7 @@ mod tests {
         /// `frame` at egui time `time`, the window focused or not.
         fn frame_at(
             ctx: &egui::Context,
-            view: &mut TerminalView,
+            view: &mut OwnedView,
             time: f64,
             pane_focused: bool,
             window_focused: bool,
@@ -968,7 +1014,7 @@ mod tests {
             }
             backend.screens.lock().unwrap().insert(7, screen);
             let ctx = egui::Context::default();
-            let color = |view: &mut TerminalView| {
+            let color = |view: &mut OwnedView| {
                 let out = frame(&ctx, view, rect(800.0, 600.0), false, vec![]);
                 texts_and_fills(&out)
                     .0
@@ -1000,7 +1046,7 @@ mod tests {
             let fill = egui::Color32::from_rgb(0x77, 0x77, 0x77);
             view.set_pane(fill, 1.0, super::PADDING_X);
             view.set_look(look(|l| l.improve_contrast = true));
-            let hello = |view: &mut TerminalView| {
+            let hello = |view: &mut OwnedView| {
                 let out = frame(&ctx, view, rect(800.0, 600.0), true, vec![]);
                 texts_and_fills(&out)
                     .0
@@ -1029,7 +1075,7 @@ mod tests {
                 .unwrap()
                 .insert(7, text_screen(&["hello"], 0));
             let ctx = egui::Context::default();
-            let cursor_rects = |view: &mut TerminalView, pane: bool| {
+            let cursor_rects = |view: &mut OwnedView, pane: bool| {
                 let out = frame(&ctx, view, rect(800.0, 600.0), pane, vec![]);
                 let colour = if pane { t().term_fg } else { t().faint };
                 rects(&out)
@@ -1314,14 +1360,14 @@ mod tests {
             assert!(writes(&backend).is_empty());
         }
 
-        fn setup() -> (Arc<FakeBackend>, TerminalView) {
+        fn setup() -> (Arc<FakeBackend>, OwnedView) {
             let backend = Arc::new(FakeBackend::default());
             backend
                 .screens
                 .lock()
                 .unwrap()
                 .insert(7, blank_screen(Size { cols: 80, rows: 24 }));
-            let mut view = TerminalView::new(backend.clone(), 7);
+            let mut view = OwnedView::new(backend.clone(), 7);
             // Mac conventions whatever the host; the Windows tests switch explicitly.
             view.set_platform(twenty2nd_os::Platform::Mac);
             (backend, view)
@@ -1379,7 +1425,7 @@ mod tests {
         #[test]
         fn missing_screen_draws_placeholder() {
             let backend = Arc::new(FakeBackend::default());
-            let mut view = TerminalView::new(backend.clone(), 9);
+            let mut view = OwnedView::new(backend.clone(), 9);
             let ctx = egui::Context::default();
             frame(
                 &ctx,

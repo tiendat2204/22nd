@@ -92,10 +92,10 @@ fn accounts_harness_at(
             }),
             config,
         ));
-        h.view.accounts.set_usage(usage);
+        h.view.core.accounts.set_usage(usage);
     }
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .states()
             .iter()
             .any(|s| s.installed && !s.accounts.is_empty())
@@ -114,7 +114,7 @@ fn screen_harness() -> (
 ) {
     let (mut h, dir, home, calls) = accounts_harness(true);
     h.view.settings_window.open(Some(Page::Accounts));
-    h.until(|v| v.accounts.quota_updated().is_some());
+    h.until(|v| v.core.accounts.quota_updated().is_some());
     // The page has drawn once (statuses, the first report).
     h.frame(vec![]);
     (h, dir, home, calls)
@@ -134,7 +134,7 @@ fn sheet_harness() -> (
         crate::settings_window::host::Host::Sheet,
     );
     h.view.settings_window.open(Some(Page::Accounts));
-    h.until(|v| v.accounts.quota_updated().is_some());
+    h.until(|v| v.core.accounts.quota_updated().is_some());
     h.frame(vec![]);
     (h, dir, home, calls)
 }
@@ -362,7 +362,7 @@ fn remove_needs_the_confirm_band() {
         .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .unwrap();
     h.click(lowest.center());
-    h.until(|v| v.accounts.states().iter().all(|s| s.accounts.is_empty()));
+    h.until(|v| v.core.accounts.states().iter().all(|s| s.accounts.is_empty()));
     assert!(home.accounts(Tool::Claude).unwrap().is_empty());
     assert!(h.view.settings_window.is_open(), "Settings stays open");
 }
@@ -372,9 +372,9 @@ fn remove_needs_the_confirm_band() {
 fn esc_closes_the_band_before_the_screen() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     click_exact(&mut h, "Remove…");
-    assert!(h.view.accounts.has_dialog());
+    assert!(h.view.core.accounts.has_dialog());
     h.frame(vec![esc()]);
-    assert!(!h.view.accounts.has_dialog());
+    assert!(!h.view.core.accounts.has_dialog());
     assert!(h.view.settings_window.is_open());
     h.frame(vec![esc()]);
     assert!(!h.view.settings_window.is_open());
@@ -398,14 +398,14 @@ fn bands_dock_inside_settings_content() {
     // Leaving the page cancels the band (as closing the screen did).
     h.view.settings_window.close();
     h.frame(vec![]);
-    assert!(!h.view.accounts.has_dialog());
+    assert!(!h.view.core.accounts.has_dialog());
 }
 
 #[cfg(unix)]
 #[test]
 fn the_switches_call_the_service() {
     let (mut h, _dir, _home, _calls) = screen_harness();
-    let usage = Arc::clone(h.view.accounts.usage_for_test());
+    let usage = Arc::clone(h.view.core.accounts.usage_for_test());
     assert!(usage.settings().enabled && usage.settings().claude_keychain);
     // The rows sit below the fold of the 620 pt window: search brings each one up.
     h.view.settings_window.set_query("keychain");
@@ -485,11 +485,11 @@ fn quota_refresh_goes_through_the_service() {
 #[test]
 fn log_in_on_the_screen_opens_a_login_tab() {
     let (mut h, _dir, _home, _calls) = screen_harness();
-    let sel = h.view.layout.selected.clone().unwrap();
-    let tabs = h.view.layout.worktrees[&sel].tabs().count();
+    let sel = h.view.core.layout.selected.clone().unwrap();
+    let tabs = h.view.core.layout.worktrees[&sel].tabs().count();
     click_exact(&mut h, "Log in");
     h.frame(vec![]);
-    let wt = &h.view.layout.worktrees[&sel];
+    let wt = &h.view.core.layout.worktrees[&sel];
     assert_eq!(wt.tabs().count(), tabs + 1);
     assert_eq!(
         wt.focused_group().active,
@@ -535,14 +535,15 @@ fn login_tab_focuses_main_window() {
 fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     // Without running a frame (which would clear it): the daemon is not ready.
-    h.view.epoch_pending = true;
+    h.view.core.epoch_pending = true;
     h.view
+        .core
         .accounts
         .act(AccountAction::LogIn(Tool::Claude, account("work")));
     let ctx = h.ctx.clone();
     h.view.poll_accounts(&ctx);
     assert!(h.view.settings_window.is_open());
-    h.view.epoch_pending = false;
+    h.view.core.epoch_pending = false;
     let out = h.frame(vec![]);
     assert!(has_text(&out, "waiting for the daemon"));
 }
@@ -553,12 +554,12 @@ fn a_login_that_cannot_start_leaves_the_screen_up_with_the_reason() {
 fn use_button_selects_account() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     assert_eq!(
-        h.view.accounts.selection_of(Tool::Claude),
+        h.view.core.accounts.selection_of(Tool::Claude),
         Some(twenty2nd_accounts::Selection::Account(account("work")))
     );
     click_exact(&mut h, "Use");
     h.until(|v| {
-        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+        v.core.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
     });
     // Now `work` offers Use and the system login is in use.
     let out = h.frame(vec![]);
@@ -741,19 +742,19 @@ fn a_band_in_the_settings_window_leaves_the_main_keyboard_alone() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     h.settle();
     click_exact(&mut h, "Remove…");
-    assert!(h.view.accounts.has_dialog(), "the band is open");
+    assert!(h.view.core.accounts.has_dialog(), "the band is open");
     let before = writes(&h);
     h.frame(vec![Event::Text("x".into())]);
     assert!(writes(&h) > before, "typing reaches the terminal");
     // ⌘T opens the launcher (and it stays open).
     h.cmd(egui::Key::T, false);
     assert!(h.view.launcher.is_some(), "⌘T works");
-    assert!(h.view.accounts.has_dialog(), "the band stays open");
+    assert!(h.view.core.accounts.has_dialog(), "the band stays open");
     // The sheet covers the main window: there the band keeps the keyboard.
     let (mut h, _dir, _home, _calls) = sheet_harness();
     h.settle();
     click_exact(&mut h, "Remove…");
-    assert!(h.view.accounts.has_dialog());
+    assert!(h.view.core.accounts.has_dialog());
     let before = writes(&h);
     h.frame(vec![Event::Text("x".into())]);
     assert_eq!(writes(&h), before, "the sheet's band keeps the keys");
@@ -765,6 +766,7 @@ fn a_band_in_the_settings_window_leaves_the_main_keyboard_alone() {
 fn a_login_failure_dot_clears_when_dismissed() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     h.view
+        .core
         .accounts
         .login_failed("waiting for the daemon".into());
     h.frame(vec![]);
@@ -781,12 +783,12 @@ fn a_login_failure_dot_clears_when_dismissed() {
 fn warning_level_moves_the_gear_badge() {
     for (pct, level, dot) in [(79, 80, false), (70, 70, true)] {
         let (mut h, _dir, _home, _calls) = accounts_harness_at(true, ServiceConfig::default(), pct);
-        h.view.accounts.act(AccountAction::Select(
+        h.view.core.accounts.act(AccountAction::Select(
             Tool::Claude,
             twenty2nd_accounts::Selection::System,
         ));
         h.until(|v| {
-            v.accounts
+            v.core.accounts
                 .active_usage()
                 .iter()
                 .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(pct)))
@@ -802,12 +804,12 @@ fn warning_level_moves_the_gear_badge() {
 #[test]
 fn quota_leaves_the_status_bar_when_the_option_is_off() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .active_usage()
             .iter()
             .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
@@ -827,17 +829,17 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     use crate::session_accounts::Launched;
     let (mut h, _dir, home, _calls) = screen_harness();
     home.add(Tool::Claude, "Other", 0).unwrap();
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::Account(account("work")),
     ));
     h.until(|v| {
-        v.accounts.selection_of(Tool::Claude)
+        v.core.accounts.selection_of(Tool::Claude)
             == Some(twenty2nd_accounts::Selection::Account(account("work")))
     });
     let id: SessionId = 42;
-    let accounts = &h.view.accounts;
-    h.view.agent_accounts.observe(
+    let accounts = &h.view.core.accounts;
+    h.view.core.agent_accounts.observe(
         [(id, Some(Tool::Claude))],
         |t| accounts.selection_of(t),
         Instant::now(),
@@ -849,20 +851,20 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
         .into_iter()
         .find(|a| a.label == "Other")
         .unwrap();
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::Account(other.id.clone()),
     ));
     // No frames here: a sessions poll would not list the fake session 42 and forget it.
     let want = Some(twenty2nd_accounts::Selection::Account(other.id.clone()));
     let deadline = Instant::now() + Duration::from_secs(2);
-    while h.view.accounts.selection_of(Tool::Claude) != want && Instant::now() < deadline {
-        h.view.accounts.poll();
+    while h.view.core.accounts.selection_of(Tool::Claude) != want && Instant::now() < deadline {
+        h.view.core.accounts.poll();
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(h.view.accounts.selection_of(Tool::Claude), want);
-    let accounts = &h.view.accounts;
-    h.view.agent_accounts.observe(
+    assert_eq!(h.view.core.accounts.selection_of(Tool::Claude), want);
+    let accounts = &h.view.core.accounts;
+    h.view.core.agent_accounts.observe(
         [(id, Some(Tool::Claude))],
         |t| accounts.selection_of(t),
         Instant::now(),
@@ -875,8 +877,8 @@ fn a_running_pane_keeps_the_account_it_was_launched_with() {
     );
     assert_eq!(quota_account, Some(AccountRef::Account(account("work"))));
     // An agent adopted from before this run: unknown, and no quota for it.
-    h.view.agent_accounts.adopt([(7, None)]);
-    assert_eq!(h.view.agent_accounts.get(7), Some(&Launched::Unknown));
+    h.view.core.agent_accounts.adopt([(7, None)]);
+    assert_eq!(h.view.core.agent_accounts.get(7), Some(&Launched::Unknown));
     let (badge, quota_account) = h.view.launched_account(Tool::Claude, 7);
     assert_eq!(badge, Some(Some("—".to_owned())));
     assert_eq!(quota_account, None);
@@ -915,15 +917,15 @@ fn the_screen_passes_the_square_shape_audit() {
 fn active_usage_follows_the_pickers_selection() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     // `add` selected the new account; the owner picks the system login again.
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| {
-        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+        v.core.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
     });
     // Claude's system login (the picker's choice) has a 42% report: that is the bar.
-    let usage = h.view.accounts.active_usage();
+    let usage = h.view.core.accounts.active_usage();
     let claude = usage
         .iter()
         .find(|u| u.tool == Tool::Claude)
@@ -936,7 +938,7 @@ fn active_usage_follows_the_pickers_selection() {
 fn footer_names_the_active_login_per_provider() {
     let (mut h, _dir, _home, _calls) = screen_harness();
     let claude = |v: &WorkspaceView| {
-        v.accounts
+        v.core.accounts
             .footer_accounts()
             .into_iter()
             .find(|(t, _)| *t == Tool::Claude)
@@ -945,7 +947,7 @@ fn footer_names_the_active_login_per_provider() {
     // `add` selected the new account: its label is shown.
     let added = claude(&h.view).expect("claude in the footer");
     assert_eq!(added, "Work");
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
@@ -1048,12 +1050,12 @@ fn guard_an_accounts_band_closes_the_popover_and_takes_the_esc() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
     open_accounts(&mut h);
     h.view.settings_window.open(Some(Page::Accounts));
-    h.view.accounts.view_mut().start_add(Tool::Claude);
+    h.view.core.accounts.view_mut().start_add(Tool::Claude);
     h.frame(vec![]);
-    assert!(h.view.accounts.has_dialog());
+    assert!(h.view.core.accounts.has_dialog());
     assert!(!h.view.popover.is_open(), "the band closed the popover");
     h.frame(vec![esc()]);
-    assert!(!h.view.accounts.has_dialog(), "Esc closes the band");
+    assert!(!h.view.core.accounts.has_dialog(), "Esc closes the band");
     assert!(h.view.settings_window.is_open(), "and nothing else");
 }
 
@@ -1070,13 +1072,13 @@ fn guard_an_accounts_band_still_works_after_the_popover() {
     );
     open_accounts(&mut h);
     h.view.settings_window.open(Some(Page::Accounts));
-    h.view.accounts.view_mut().start_add(Tool::Claude);
+    h.view.core.accounts.view_mut().start_add(Tool::Claude);
     h.frame(vec![]);
     // The band's field has the keyboard.
     h.frame(vec![Event::Text("Side".into())]);
     h.press(egui::Key::Enter, egui::Modifiers::NONE);
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .states()
             .iter()
             .any(|s| s.accounts.iter().any(|a| a.label == "Side"))
@@ -1092,12 +1094,12 @@ fn guard_an_accounts_band_still_works_after_the_popover() {
 #[test]
 fn popover_shows_every_window_of_the_active_account() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .active_usage()
             .iter()
             .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
@@ -1122,7 +1124,7 @@ fn popover_shows_every_window_of_the_active_account() {
 fn popover_shows_a_dash_for_unknown_quota() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
     // `Work` is selected; its fetch fails (Unknown): bars with no number.
-    h.until(|v| !v.accounts.active_usage().is_empty());
+    h.until(|v| !v.core.accounts.active_usage().is_empty());
     open_accounts(&mut h);
     let out = h.frame(vec![]);
     assert!(has_text(&out, "Work"));
@@ -1139,7 +1141,7 @@ fn popover_shows_a_dash_for_unknown_quota() {
 fn popover_shows_a_grey_dash_when_quota_is_off() {
     // No usage service: no report for the installed provider.
     let (mut h, _dir, _home, _calls) = accounts_harness(false);
-    assert!(h.view.accounts.active_usage().is_empty());
+    assert!(h.view.core.accounts.active_usage().is_empty());
     open_accounts(&mut h);
     let out = h.frame(vec![]);
     assert!(has_text(&out, "Claude"), "the section is still there");
@@ -1156,7 +1158,7 @@ fn popover_picker_switches_the_account() {
     assert!(has_text(&out, "System (your login)"), "the picker opened");
     click_text(&mut h, "System (your login)");
     h.until(|v| {
-        v.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
+        v.core.accounts.selection_of(Tool::Claude) == Some(twenty2nd_accounts::Selection::System)
     });
     assert!(h.view.popover.is_open(), "picking keeps the popover open");
 }
@@ -1169,12 +1171,12 @@ fn first_esc_folds_the_picker_second_closes_the_popover() {
     open_accounts(&mut h);
     click_text(&mut h, "Work");
     assert!(
-        h.view.accounts.picker_open(Tool::Claude),
+        h.view.core.accounts.picker_open(Tool::Claude),
         "the picker opened"
     );
     h.frame(vec![esc()]);
     assert!(
-        !h.view.accounts.picker_open(Tool::Claude),
+        !h.view.core.accounts.picker_open(Tool::Claude),
         "Esc folds the picker"
     );
     assert!(h.view.popover.is_open(), "the popover stays");
@@ -1208,7 +1210,7 @@ fn popover_refresh_goes_through_the_service() {
 fn popover_keeps_keys_from_the_terminal_and_idles() {
     let (_dir, home) = temp_accounts();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
-    h.until(|v| v.accounts.idle());
+    h.until(|v| v.core.accounts.idle());
     open_accounts(&mut h);
     let writes = |h: &Harness| {
         lock(&h.backend.log)
@@ -1253,18 +1255,18 @@ fn popover_screen() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .active_usage()
             .iter()
             .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
     });
     open_accounts(&mut h);
-    h.view.accounts.toggle_picker(Tool::Claude);
+    h.view.core.accounts.toggle_picker(Tool::Claude);
     crate::theme::install_fonts(&h.ctx);
     crate::theme::install_style(&h.ctx);
     h.ctx.set_pixels_per_point(2.0);
@@ -1308,9 +1310,9 @@ fn a_long_picker_scrolls_inside_a_capped_popover() {
     }
     let mut h = Harness::with_accounts(two_worktrees(), Some(Arc::clone(&home)));
     h.size = egui::vec2(800.0, 500.0);
-    h.until(|v| v.accounts.states().iter().any(|s| s.accounts.len() == 16));
+    h.until(|v| v.core.accounts.states().iter().any(|s| s.accounts.len() == 16));
     open_accounts(&mut h);
-    h.view.accounts.toggle_picker(Tool::Claude);
+    h.view.core.accounts.toggle_picker(Tool::Claude);
     let out = h.frame(vec![]);
     let pop = h.view.popover.rect().expect("the popover's rect");
     assert!(pop.min.y >= 0.0 && pop.max.y <= 500.0, "on screen: {pop:?}");
@@ -1349,12 +1351,12 @@ fn a_long_picker_scrolls_inside_a_capped_popover() {
 #[test]
 fn quota_bars_and_the_open_popover_pass_the_shape_audit() {
     let (mut h, _dir, _home, _calls) = accounts_harness(true);
-    h.view.accounts.act(AccountAction::Select(
+    h.view.core.accounts.act(AccountAction::Select(
         Tool::Claude,
         twenty2nd_accounts::Selection::System,
     ));
     h.until(|v| {
-        v.accounts
+        v.core.accounts
             .active_usage()
             .iter()
             .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(42)))
