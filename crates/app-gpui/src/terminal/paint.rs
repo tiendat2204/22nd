@@ -13,19 +13,7 @@ use twenty2nd_design::theme::Theme;
 use twenty2nd_design::Rgba;
 use twenty2nd_term::Screen;
 
-/// A find match's columns on one viewport row.
-///
-/// TODO(C7): a stand-in with the fields of the egui app's `find_bar::Span`, which C7 moves to
-/// `twenty2nd_core::terminal::find::Span`. Once C7 merges, replace this struct with
-/// `pub use twenty2nd_core::terminal::find::Span;` (the fields are the same).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    pub row: u16,
-    pub col_start: u16,
-    /// Exclusive.
-    pub col_end: u16,
-    pub current: bool,
-}
+pub use twenty2nd_core::terminal::find::Span;
 
 /// One row's paint. Column ranges are half-open `(start, end)`.
 #[derive(Debug, Clone, Default, PartialEq)]

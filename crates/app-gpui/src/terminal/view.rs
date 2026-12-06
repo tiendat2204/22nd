@@ -22,6 +22,7 @@ use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::vec2;
 use twenty2nd_core::input::{InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
+use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::translate;
 use twenty2nd_core::terminal::{blink_visible, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
@@ -104,6 +105,8 @@ pub struct TerminalView {
     clock_zero: Instant,
     /// Repaints at each blink phase change, while blinking.
     blink: Option<Task<()>>,
+    /// The find bar, while open (G7 mounts its field; the view draws its matches).
+    find: Option<FindBar>,
     renders: u64,
     frame: FrameInfo,
     waker: Waker,
@@ -134,6 +137,7 @@ impl TerminalView {
             origin: gpui::Point::default(),
             clock_zero: cx.background_executor().now(),
             blink: None,
+            find: None,
             renders: 0,
             frame: FrameInfo::default(),
             waker,
@@ -152,6 +156,20 @@ impl TerminalView {
     /// The waker that repaints this view (the parser wakeup goes here).
     pub fn waker(&self) -> Waker {
         self.waker.clone()
+    }
+
+    /// The find bar, while open.
+    pub fn find(&self) -> Option<&FindBar> {
+        self.find.as_ref()
+    }
+
+    pub fn find_mut(&mut self) -> Option<&mut FindBar> {
+        self.find.as_mut()
+    }
+
+    /// Open (`Some`) or close (`None`) the find bar; its matches are highlighted.
+    pub fn set_find(&mut self, find: Option<FindBar>) {
+        self.find = find;
     }
 
     /// The caller focused or unfocused this pane.
@@ -322,8 +340,16 @@ impl TerminalView {
             level: self.state.text_level,
             surface: self.state.surface.unwrap_or(theme.term_bg),
         });
-        // TODO(C7): the find bar's spans (`core::terminal::find::spans`), once G7 mounts it.
-        let find = None;
+        let spans = self.find.as_ref().map(|f| {
+            spans(
+                f.matches(),
+                f.current(),
+                screen.display_offset,
+                screen.size.rows,
+                screen.size.cols,
+            )
+        });
+        let find = spans.as_deref();
         let rows = plan_rows(
             &screen,
             theme,
