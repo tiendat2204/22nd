@@ -376,7 +376,9 @@ impl FindBar {
     /// scrolled into history, a rise of that count is output, also once the scrollback is full
     /// and the display offset stops growing: rebase the hits (every live-relative line moves up
     /// by the rows added) and search again, which drops what was evicted. In-process and the
-    /// daemon mirror (protocol 6) both have it. Without the count (a mirror before its first
+    /// daemon mirror (protocol 6) both have it. A row rewritten in place adds no row to history:
+    /// while scrolled back with the count unmoved, a change of the shown cells (their
+    /// fingerprint) searches again too. Without the count (a mirror before its first
     /// update), output is a rise of the offset, or a change of the shown cells,
     /// that no input of the user's explains: search again on it and let the history each
     /// result carries rebase the selection.
@@ -420,6 +422,14 @@ impl FindBar {
                 self.output_rev += 1;
             }
             self.last_scrolled = Some(now);
+            // The count only sees rows going into history: a row rewritten in place on the
+            // screen shown (a progress bar, a full-screen redraw) leaves it still. While
+            // scrolled back, a change of the shown cells with the count unmoved is that.
+            let view = (quiet && offset > 0 && !self.visible_only).then(|| view_hash(screen));
+            if rows == 0 && view.is_some() && self.last_view.is_some() && view != self.last_view {
+                self.output_rev += 1;
+            }
+            self.last_view = view;
         } else if quiet && !self.visible_only {
             if self.last_offset > 0 && offset > self.last_offset {
                 self.rebase(offset - self.last_offset);
@@ -1348,6 +1358,29 @@ mod tests {
         assert!(r.probe.searches.load(Ordering::SeqCst) > searches);
         assert_eq!(r.counter(), "1/1");
         assert_eq!(r.view.find().unwrap().matches()[0].line, -3);
+    }
+
+    /// Daemon mode (protocol 6, with the counter), scrolled back: a program rewrites a row
+    /// on screen in place. No row goes into history, so the counter stays; the shown cells
+    /// changed, and the search runs again.
+    #[test]
+    fn in_place_rewrite_while_scrolled_back_searches_again_with_the_counter() {
+        let mut r = rig(GRID, None);
+        r.probe.count(100);
+        set_offset(&r, 5);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.counter(), "3/3");
+        let searches = r.probe.searches.load(Ordering::SeqCst);
+        put(&r.probe.inner, &["foo bar foo", "foo here", "Foo baz"]);
+        set_offset(&r, 5);
+        r.frame(vec![]);
+        r.wait(0.5);
+        assert!(
+            r.probe.searches.load(Ordering::SeqCst) > searches,
+            "an in-place rewrite left the results stale"
+        );
+        assert!(r.counter().ends_with("/4"), "{}", r.counter());
     }
 
     /// A takeover restarts the daemon's count lower (the new daemon counts from its history):
