@@ -143,7 +143,7 @@ fn start_view(
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        glass::clear_color(self.glass.see_through(), theme::t())
+        glass::clear_color(self.glass.see_through(), theme::t().src)
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -166,7 +166,7 @@ impl eframe::App for App {
                 // Glass from the last frame's settings and theme (this frame's are read in
                 // `view.ui`), so the view draws for the clear colour this frame gets.
                 let want = view.glass_wanted() && glass::supported();
-                let dark = glass::glass_dark(theme::t());
+                let dark = glass::glass_dark(theme::t().src);
                 if self.glass.sync(frame, want, dark, &mut self.vibrancy) {
                     ctx.request_repaint();
                 }
@@ -174,7 +174,7 @@ impl eframe::App for App {
                 view.ui(ui);
                 // A change made this frame (Settings, the scheme) is applied on the next.
                 let want = view.glass_wanted() && glass::supported();
-                if !self.glass.settled(want, glass::glass_dark(theme::t())) {
+                if !self.glass.settled(want, glass::glass_dark(theme::t().src)) {
                     ctx.request_repaint();
                 }
                 if close && self.quit.on_close_requested(view.terminal_count()) {

@@ -23,6 +23,7 @@ use eframe::egui::{
 };
 use host::{Host, HostState, HOST};
 use rows::Rows;
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::theme::t;
@@ -58,65 +59,15 @@ const HEAD_H: f32 = 52.0;
 const CONTENT_PAD: i8 = 18;
 const PILL: egui::Vec2 = vec2(60.0, 26.0);
 
-/// One page of the window, in list order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Page {
-    Accounts,
-    General,
-    Interface,
-    Themes,
-    Terminal,
-    Shortcuts,
-    Notifications,
+pub use twenty2nd_core::settings_nav::{DaemonRow, DaemonState, Nav, Page};
+
+/// What the egui window adds to a [`Page`]: its plate and its drawing.
+trait PageView: Sized {
+    fn plate(self) -> (Color32, Option<Color32>, Icon);
+    fn show(self, ui: &mut Ui, cx: &mut PageCx);
 }
 
-impl Page {
-    /// List order; groups break after General and after Themes.
-    pub const ALL: [Page; 7] = [
-        Page::Accounts,
-        Page::General,
-        Page::Interface,
-        Page::Themes,
-        Page::Terminal,
-        Page::Shortcuts,
-        Page::Notifications,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Page::Accounts => "Accounts",
-            Page::General => "General",
-            Page::Interface => "Interface",
-            Page::Themes => "Themes",
-            Page::Terminal => "Terminal",
-            Page::Shortcuts => "Shortcuts",
-            Page::Notifications => "Notifications",
-        }
-    }
-
-    /// The page's search index: every row label it draws.
-    pub fn labels(self) -> &'static [&'static str] {
-        match self {
-            Page::Accounts => accounts::LABELS,
-            Page::General => general::LABELS,
-            Page::Interface => interface::LABELS,
-            Page::Themes => themes::LABELS,
-            Page::Terminal => terminal::LABELS,
-            Page::Shortcuts => shortcuts::LABELS,
-            Page::Notifications => notifications::LABELS,
-        }
-    }
-
-    /// A gap follows this page in the list.
-    fn group_break(self) -> bool {
-        matches!(self, Page::General | Page::Themes)
-    }
-
-    /// Some row label matches the normalised `query`.
-    fn hit(self, query: &str) -> bool {
-        self.labels().iter().any(|l| rows::matches(query, l))
-    }
-
+impl PageView for Page {
     /// The plate's fill, its rule when it needs one, and the icon.
     fn plate(self) -> (Color32, Option<Color32>, Icon) {
         let th = t();
@@ -160,75 +111,6 @@ pub struct PageCx<'a> {
     pub themes: &'a ThemeStore,
 }
 
-/// Where the terminals live.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DaemonState {
-    /// A daemon the app is connected to.
-    Running,
-    /// In the app's own process (`--in-process`, Windows today).
-    InProcess,
-    /// The daemon's epoch is unknown: reconnecting.
-    Reconnecting,
-}
-
-/// The left column's daemon row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DaemonRow {
-    pub state: DaemonState,
-    pub terminals: usize,
-}
-
-impl DaemonRow {
-    /// "Running · 3 terminals", "In-app · 3 terminals" or "Reconnecting…".
-    pub fn text(&self) -> String {
-        let n = match self.terminals {
-            1 => "1 terminal".to_owned(),
-            n => format!("{n} terminals"),
-        };
-        match self.state {
-            DaemonState::Running => format!("Running · {n}"),
-            DaemonState::InProcess => format!("In-app · {n}"),
-            DaemonState::Reconnecting => "Reconnecting…".to_owned(),
-        }
-    }
-
-    pub fn color(&self) -> Color32 {
-        match self.state {
-            DaemonState::Running => t().running,
-            DaemonState::InProcess => t().dim,
-            DaemonState::Reconnecting => t().waiting,
-        }
-    }
-
-    fn icon(&self) -> Icon {
-        match self.state {
-            DaemonState::Running => Icon::Activity,
-            DaemonState::InProcess => Icon::SquareTerminal,
-            DaemonState::Reconnecting => Icon::Unplug,
-        }
-    }
-}
-
-/// The page history and the search; kept while the window is closed (it reopens on the
-/// page it showed), the search cleared on close.
-#[derive(Debug)]
-struct Nav {
-    history: Vec<Page>,
-    at: usize,
-    /// The search as typed.
-    query: String,
-}
-
-impl Default for Nav {
-    fn default() -> Self {
-        Nav {
-            history: vec![Page::Accounts],
-            at: 0,
-            query: String::new(),
-        }
-    }
-}
-
 /// What a pass of the window asks for.
 #[derive(Debug, Default, Clone, Copy)]
 struct NavOut {
@@ -238,43 +120,13 @@ struct NavOut {
     close: bool,
 }
 
-impl Nav {
-    fn page(&self) -> Page {
-        self.history[self.at]
-    }
+trait NavView {
+    fn ui(&mut self, ui: &mut Ui, daemon: DaemonRow, cx: &mut PageCx) -> NavOut;
+    fn left_ui(&mut self, ui: &mut Ui, left: Rect, daemon: DaemonRow, platform: Platform);
+    fn page_ui(&mut self, ui: &mut Ui, right: Rect, cx: &mut PageCx) -> bool;
+}
 
-    /// Show `page`, dropping the forward history (as a browser does).
-    fn go(&mut self, page: Page) {
-        if page == self.page() {
-            return;
-        }
-        self.history.truncate(self.at + 1);
-        self.history.push(page);
-        self.at += 1;
-    }
-
-    fn back(&mut self) {
-        self.at = self.at.saturating_sub(1);
-    }
-
-    fn forward(&mut self) {
-        if self.at + 1 < self.history.len() {
-            self.at += 1;
-        }
-    }
-
-    /// Set the search; when the shown page has no hit, open the first page that has one.
-    fn set_query(&mut self, q: &str) {
-        self.query = q.to_owned();
-        let query = rows::normalize(q);
-        if query.is_empty() || self.page().hit(&query) {
-            return;
-        }
-        if let Some(first) = Page::ALL.into_iter().find(|p| p.hit(&query)) {
-            self.go(first);
-        }
-    }
-
+impl NavView for Nav {
     fn ui(&mut self, ui: &mut Ui, daemon: DaemonRow, cx: &mut PageCx) -> NavOut {
         // An open dropdown list closes on Esc without consuming it: that Esc is the list's
         // (review A2). Read before the pages draw, while the list is still open.
@@ -297,7 +149,7 @@ impl Nav {
         // A page with an open band (accounts) took its Esc already.
         let mut close = false;
         if !popup_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.query.is_empty() {
+            if self.query().is_empty() {
                 close = true;
             } else {
                 self.set_query("");
@@ -332,7 +184,7 @@ impl Nav {
             pos2(field.min.x + 32.0, field.min.y),
             pos2(field.max.x - 8.0, field.max.y),
         );
-        let mut query = self.query.clone();
+        let mut query = self.query().to_owned();
         let edit = egui::TextEdit::singleline(&mut query)
             .id_salt("22nd-settings-search")
             .frame(egui::Frame::NONE)
@@ -353,7 +205,7 @@ impl Nav {
         }
         y = field.max.y + 10.0;
 
-        let q = rows::normalize(&self.query);
+        let q = rows::normalize(self.query());
         if !q.is_empty() && !Page::ALL.iter().any(|p| p.hit(&q)) {
             painter.text(
                 pos2(x0 + 4.0, y),
@@ -367,7 +219,7 @@ impl Nav {
 
         // Daemon row (mockup `.daemon`).
         let av_c = pos2(x0 + 8.0 + 15.0, y + 6.0 + 15.0);
-        let fill = daemon.color();
+        let fill = c32(daemon.color());
         painter.circle_filled(av_c, 15.0, fill);
         painter.text(
             av_c,
@@ -434,7 +286,7 @@ impl Nav {
             Rect::from_min_max(pill.min, pos2(pill.center().x, pill.max.y)),
             Rect::from_min_max(pos2(pill.center().x, pill.min.y), pill.max),
         ];
-        let can = [self.at > 0, self.at + 1 < self.history.len()];
+        let can = [self.can_back(), self.can_forward()];
         for (i, half) in halves.into_iter().enumerate() {
             let resp = ui.interact(
                 half,
@@ -472,7 +324,7 @@ impl Nav {
 
         let content = Rect::from_min_max(pos2(right.min.x, head.max.y), right.max);
         let before = cx.settings.clone();
-        *cx.rows = Rows::new(&self.query);
+        *cx.rows = Rows::new(self.query());
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
             ui.set_clip_rect(content.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
@@ -638,7 +490,7 @@ impl SettingsWindow {
     /// Closes the window; it reopens on the same page, the search cleared.
     pub fn close(&mut self) {
         self.state = None;
-        self.nav.query.clear();
+        self.nav.set_query("");
     }
 
     pub fn is_open(&self) -> bool {
@@ -652,7 +504,7 @@ impl SettingsWindow {
 
     #[cfg(test)]
     pub fn query(&self) -> &str {
-        &self.nav.query
+        self.nav.query()
     }
 
     /// A focus request is waiting for the next pass.

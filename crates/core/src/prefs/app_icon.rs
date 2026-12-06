@@ -52,9 +52,57 @@ pub fn effective(icon: AppIcon, dark: bool) -> Variant {
     }
 }
 
+/// Where an icon goes.
+pub trait IconSink {
+    /// The frontend's handle for the platform call (egui: its `Context`).
+    type Ctx: ?Sized;
+    fn set(&mut self, ctx: &Self::Ctx, v: Variant);
+}
+
+/// Applies the wanted icon once per change, never once per frame.
+#[derive(Debug, Default)]
+pub struct IconSync {
+    applied: Option<Variant>,
+}
+
+impl IconSync {
+    pub fn sync<S: IconSink + ?Sized>(&mut self, ctx: &S::Ctx, want: Variant, sink: &mut S) {
+        if self.applied != Some(want) {
+            self.applied = Some(want);
+            sink.set(ctx, want);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Fake(Vec<Variant>);
+    impl IconSink for Fake {
+        type Ctx = ();
+        fn set(&mut self, _ctx: &(), v: Variant) {
+            self.0.push(v);
+        }
+    }
+
+    #[test]
+    fn sync_applies_once_per_change() {
+        let mut sink = Fake::default();
+        let mut sync = IconSync::default();
+        for _ in 0..100 {
+            sync.sync(&(), effective(AppIcon::Auto, true), &mut sink);
+        }
+        assert_eq!(sink.0, [Variant::Night]);
+        for _ in 0..100 {
+            sync.sync(&(), effective(AppIcon::Auto, false), &mut sink);
+        }
+        assert_eq!(sink.0, [Variant::Night, Variant::Paper]);
+        // An explicit pick equal to what Auto resolved to changes nothing.
+        sync.sync(&(), effective(AppIcon::Paper, true), &mut sink);
+        assert_eq!(sink.0.len(), 2);
+    }
 
     #[test]
     fn effective_follows_scheme_for_auto() {

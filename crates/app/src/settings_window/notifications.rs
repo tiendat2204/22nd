@@ -6,7 +6,8 @@ use super::rows::{card, section, toggle_row};
 use super::PageCx;
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &["Notifications", "Claude", "Codex"];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::NOTIFICATIONS_LABELS;
 
 pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
     let rows = &mut *cx.rows;

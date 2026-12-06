@@ -10,20 +10,8 @@ use crate::settings::{
 };
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &[
-    "Interface style",
-    "Colour scheme",
-    "Tint with theme",
-    "UI text size",
-    "Tab bar position",
-    "Tab bar behaviour",
-    "Status on tabs",
-    "Coloured tab icons",
-    "Pane style",
-    "Pane header",
-    "Active pane outline",
-    "Inactive pane dimming",
-];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::INTERFACE_LABELS;
 
 /// Whether the window material ("Interface style") can be drawn: where the Glass spike passed
 /// and applying it has not failed this run.

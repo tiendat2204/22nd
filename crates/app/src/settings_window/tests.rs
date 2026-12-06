@@ -6,7 +6,7 @@ use twenty2nd_ui::theme::t;
 
 use super::host::Host;
 use super::rows::Rows;
-use super::{DaemonRow, DaemonState, Page, PageCx, SettingsWindow};
+use super::{DaemonRow, DaemonState, Page, PageCx, PageView, SettingsWindow};
 use crate::accounts_panel::AccountsPanel;
 use crate::settings::Settings;
 use crate::shortcuts::Platform;
@@ -534,9 +534,18 @@ fn daemon_row_text() {
         "In-app · 3 terminals"
     );
     assert_eq!(row(DaemonState::Reconnecting, 3).text(), "Reconnecting…");
-    assert_eq!(row(DaemonState::Running, 0).color(), t().running);
-    assert_eq!(row(DaemonState::InProcess, 0).color(), t().dim);
-    assert_eq!(row(DaemonState::Reconnecting, 0).color(), t().waiting);
+    assert_eq!(
+        row(DaemonState::Running, 0).color(),
+        twenty2nd_ui::color::rgba(t().running)
+    );
+    assert_eq!(
+        row(DaemonState::InProcess, 0).color(),
+        twenty2nd_ui::color::rgba(t().dim)
+    );
+    assert_eq!(
+        row(DaemonState::Reconnecting, 0).color(),
+        twenty2nd_ui::color::rgba(t().waiting)
+    );
     let ctx = Context::default();
     let mut fx = Fx::new();
     let mut win = sheet();
@@ -548,7 +557,7 @@ fn daemon_row_text() {
         let d = row(state, 2);
         let out = frame_on(&ctx, &mut win, &mut fx, d, vec![]);
         let (_, color) = nav_text(&out, &d.text()).expect("drawn in the column");
-        assert_eq!(color, d.color());
+        assert_eq!(color, twenty2nd_ui::color::c32(d.color()));
     }
 }
 

@@ -90,39 +90,8 @@ const GROUPS: &[Group] = &[
 ];
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &[
-    "New terminal tab",
-    "Close tab",
-    "Close pane",
-    "Next tab",
-    "Previous tab",
-    "Go to tab 1 to 9",
-    "Split pane right",
-    "Split pane down",
-    "Focus next pane",
-    "Focus previous pane",
-    "Zoom pane",
-    "Split group right",
-    "Split group down",
-    "Focus next group",
-    "Focus previous group",
-    "Next worktree",
-    "Previous worktree",
-    "New worktree",
-    "Add repo",
-    "Show or hide changes",
-    "Show or hide sidebar",
-    "Open launcher",
-    "New Claude tab",
-    "New Codex tab",
-    "Open settings",
-    "Bigger terminal text",
-    "Smaller terminal text",
-    "Find",
-    "Find next",
-    "Find previous",
-    "Copy selection",
-];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::SHORTCUTS_LABELS;
 
 /// The keys shown for `keys` on `p`.
 fn keys_text(p: Platform, keys: Keys) -> String {
