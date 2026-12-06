@@ -4,21 +4,23 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
-pub use twenty2nd_ui::theme::{apply, t, Scheme};
+pub use twenty2nd_ui::theme::{apply_with, t, Scheme};
 
 /// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
-/// anything else, or nothing, is `Auto`.
-pub fn scheme_from(value: Option<&str>) -> Scheme {
+/// anything else, or nothing, names none.
+pub fn scheme_override_from(value: Option<&str>) -> Option<Scheme> {
     match value.map(str::to_ascii_lowercase).as_deref() {
-        Some("light") => Scheme::Light,
-        Some("dark") => Scheme::Dark,
-        _ => Scheme::Auto,
+        Some("light") => Some(Scheme::Light),
+        Some("dark") => Some(Scheme::Dark),
+        Some("auto") => Some(Scheme::Auto),
+        _ => None,
     }
 }
 
-/// The scheme from the `TWENTY2ND_SCHEME` environment variable, until Settings chooses it.
-pub fn scheme_from_env() -> Scheme {
-    scheme_from(std::env::var("TWENTY2ND_SCHEME").ok().as_deref())
+/// `Some` only when `TWENTY2ND_SCHEME` is set to `light`, `dark` or `auto`: it then beats the
+/// scheme saved in `settings.json` (tests and screenshots).
+pub fn scheme_override() -> Option<Scheme> {
+    scheme_override_from(std::env::var("TWENTY2ND_SCHEME").ok().as_deref())
 }
 
 /// Font family name for IBM Plex Mono Bold (regular Plex Mono is `FontFamily::Monospace`).
@@ -186,14 +188,14 @@ mod tests {
     }
 
     #[test]
-    fn scheme_from_env_value() {
-        assert_eq!(scheme_from(Some("light")), Scheme::Light);
-        assert_eq!(scheme_from(Some("LIGHT")), Scheme::Light);
-        assert_eq!(scheme_from(Some("Dark")), Scheme::Dark);
-        assert_eq!(scheme_from(Some("auto")), Scheme::Auto);
-        assert_eq!(scheme_from(Some("sepia")), Scheme::Auto);
-        assert_eq!(scheme_from(Some("")), Scheme::Auto);
-        assert_eq!(scheme_from(None), Scheme::Auto);
+    fn scheme_override_value() {
+        assert_eq!(scheme_override_from(Some("light")), Some(Scheme::Light));
+        assert_eq!(scheme_override_from(Some("LIGHT")), Some(Scheme::Light));
+        assert_eq!(scheme_override_from(Some("Dark")), Some(Scheme::Dark));
+        assert_eq!(scheme_override_from(Some("auto")), Some(Scheme::Auto));
+        assert_eq!(scheme_override_from(Some("sepia")), None);
+        assert_eq!(scheme_override_from(Some("")), None);
+        assert_eq!(scheme_override_from(None), None);
     }
 
     /// Before any `apply` (and in every app test, which never picks another), the theme is

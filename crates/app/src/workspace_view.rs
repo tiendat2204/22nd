@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, Rect, Sense};
@@ -21,7 +21,7 @@ use crate::chrome;
 use crate::controls;
 use crate::dialogs;
 use crate::diff_view::{DiffView, Outcome};
-use crate::draw::{self, mono, spans, UI};
+use crate::draw::{self, mono, spans};
 use crate::group_view::{self, Drop as TabDrop, GroupGeom};
 use crate::groups::{GroupId, Side};
 use crate::jobs::{refresh_due, JobHandle, JobPoll, Jobs, REFRESH_INTERVAL};
@@ -30,14 +30,22 @@ use crate::layout::{self, LayoutFile};
 use crate::pane_status::{self, PaneStatus, StatusTracker};
 use crate::panes::{Dir, PaneId, Tab, DIVIDER, DIVIDER_HIT};
 use crate::quota_popover::QuotaPopover;
+use crate::settings::{
+    Outline, PaneStyle, Prefs, Settings, SharedSettings, TabBarPosition, Visibility,
+};
+use crate::settings_window::rows::Rows;
+use crate::settings_window::{DaemonRow, DaemonState, Page, PageCx, SettingsWindow};
 use crate::shortcuts::{command_for_on, Command, Platform};
 use crate::sidebar::{self, RepoRow, SidebarAction, SidebarModel, StatusCounts, WorktreeRow};
 use crate::status_line::{self, Notice, StatusModel};
 use crate::tabs::{self, TabAction};
-use crate::terminal_view::TerminalView;
+use crate::terminal_view::{TermLook, TerminalView};
 use crate::theme::{self, t, Scheme};
+use crate::theme_store::ThemeStore;
+use crate::update_check::{self, UpdateChecker, UpdateState};
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
+use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
@@ -56,6 +64,27 @@ const MIN_GROUP: egui::Vec2 = egui::vec2(
     MIN_PANE.x + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
     group_view::BAR_H + MIN_PANE.y + 2.0 * twenty2nd_ui::tokens::LAYOUT_PANE_GAP,
 );
+
+/// A group's smallest size with its tabs at `position`: with a Left / Right column (at most
+/// `SIDE_TABS_MAX` of the group) the group is wide enough for a minimum pane beside it
+/// (review B4); its column is then over 120 px.
+fn min_group(position: TabBarPosition) -> egui::Vec2 {
+    match position {
+        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP,
+        TabBarPosition::Left | TabBarPosition::Right => egui::vec2(
+            MIN_GROUP.x / (1.0 - group_view::SIDE_TABS_MAX),
+            MIN_GROUP.y - group_view::BAR_H,
+        ),
+    }
+}
+
+/// Narrowest a group may be dragged to with its tabs at `position`.
+fn min_group_w(position: TabBarPosition) -> f32 {
+    match position {
+        TabBarPosition::Above | TabBarPosition::Below => MIN_GROUP_W,
+        TabBarPosition::Left | TabBarPosition::Right => min_group(position).x,
+    }
+}
 const SESSIONS_POLL: Duration = Duration::from_millis(500);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 /// How often the selected worktree's sessions' foreground detail is refreshed.
@@ -63,6 +92,17 @@ const DETAIL_POLL: Duration = Duration::from_secs(1);
 /// How long the selection must rest before an open CHANGES view moves to it.
 const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// How long the settings rest before `settings.json` is written.
+pub(crate) const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// The launcher's inset from the top left of the group's panes when it does not hang from a
+/// `+` plate.
+const LAUNCHER_INSET: f32 = 12.0;
+/// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
+const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
+
+fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
+    settings.lock().unwrap_or_else(|e| e.into_inner())
+}
 const SPAWN_SIZE: Size = Size { cols: 80, rows: 24 };
 /// While the daemon epoch is unknown, look again this often.
 const EPOCH_RETRY: Duration = Duration::from_millis(250);
@@ -369,9 +409,21 @@ pub struct WorkspaceView {
     /// Whose shortcut table applies (always `Platform::CURRENT` outside tests, which pin the
     /// Mac so their Cmd chords mean the same on any host).
     platform: Platform,
-    /// Light, dark or follow the OS; applied at the top of every frame. From
-    /// `TWENTY2ND_SCHEME` until Settings chooses it.
-    scheme: Scheme,
+    /// `settings.json`, shared with the Settings window; read once per frame into `prefs`.
+    settings: SharedSettings,
+    /// Where `settings.json` is saved; `None` until `set_settings` (nothing is written).
+    settings_root: Option<PathBuf>,
+    /// The settings as of the top of this frame (scheme resolved through `scheme_override`).
+    prefs: Prefs,
+    /// Applies the chosen app icon once per change (never once per frame).
+    icon_sync: crate::app_icon::IconSync,
+    /// Glass shows this frame (the window clears to transparent over the blur): the sidebar
+    /// and title row take the translucent tint, the pane region an opaque fill. Set by `App`.
+    glass: bool,
+    /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
+    scheme_override: Option<Scheme>,
+    /// When a settings change started the save debounce.
+    settings_changed_at: Option<Instant>,
     backend: Arc<dyn Backend>,
     ws: Arc<dyn Workspace>,
     jobs: Jobs,
@@ -389,8 +441,12 @@ pub struct WorkspaceView {
     panes_area: Rect,
     /// The main column (tab bars and panes) of the last frame, which the groups divide.
     groups_area: Rect,
-    /// Each group's body (below its bar) in the last frame.
+    /// Each group's body (beside its bar) in the last frame.
     group_bodies: Vec<(GroupId, Rect)>,
+    /// Each group's tab bar in the last frame (`Rect::NOTHING` while the bars are hidden).
+    group_bars: Vec<(GroupId, Rect)>,
+    /// The window frame as last drawn (its title strip follows the tab bar settings).
+    frame: chrome::FrameLayout,
     /// Each group's pane area (its body inside the gap) in the last frame, used to check
     /// in-tab splits.
     pane_areas: Vec<(GroupId, Rect)>,
@@ -481,6 +537,12 @@ pub struct WorkspaceView {
     popover: QuotaPopover,
     /// The group whose `+` it hangs under.
     launcher_group: Option<GroupId>,
+    /// The Settings window (drawn last in `ui`, while open).
+    settings_window: SettingsWindow,
+    /// The update check (General's card, the ⚙ badge and popover row).
+    updates: UpdateChecker,
+    /// The terminals run in this process (no daemon): the Settings daemon row says so.
+    in_process: bool,
     ctx: egui::Context,
 }
 
@@ -490,9 +552,11 @@ impl WorkspaceView {
         backend: Arc<dyn Backend>,
         ws: Arc<dyn Workspace>,
         layout_path: PathBuf,
+        reopen: bool,
     ) -> Self {
-        // Matched to `sessions` only once the epoch is known (`bind_layout`).
-        let layout = layout::load(&layout_path);
+        // Matched to `sessions` only once the epoch is known (`bind_layout`). With `reopen`
+        // off the saved tabs are not read; live terminals still come back as tabs.
+        let layout = layout::load_for_launch(&layout_path, reopen);
         let sessions = backend.sessions().unwrap_or_default();
         let shell = std::env::var("SHELL")
             .ok()
@@ -502,7 +566,13 @@ impl WorkspaceView {
         let scoped = Arc::clone(&backend);
         let mut view = WorkspaceView {
             platform: Platform::CURRENT,
-            scheme: theme::scheme_from_env(),
+            settings: Arc::new(Mutex::new(Settings::default())),
+            settings_root: None,
+            prefs: Prefs::default(),
+            icon_sync: crate::app_icon::IconSync::default(),
+            glass: false,
+            scheme_override: theme::scheme_override(),
+            settings_changed_at: None,
             backend,
             ws,
             jobs: Jobs::new(ctx.clone()),
@@ -519,6 +589,8 @@ impl WorkspaceView {
             panes_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             groups_area: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 636.0)),
             group_bodies: Vec::new(),
+            group_bars: Vec::new(),
+            frame: chrome::frame_layout(Rect::ZERO, Platform::CURRENT, false),
             pane_areas: Vec::new(),
             message: None,
             shell,
@@ -565,8 +637,16 @@ impl WorkspaceView {
             launcher: None,
             popover: QuotaPopover::default(),
             launcher_group: None,
+            settings_window: SettingsWindow::new(),
+            // No network until the app hands over the real source (`set_updates`).
+            updates: UpdateChecker::new(Arc::new(update_check::NoSource)),
+            in_process: false,
             ctx: ctx.clone(),
         };
+        // Screenshots and `scripts/measure-rss.sh`: Settings open from the first frame.
+        if std::env::var_os("TWENTY2ND_OPEN_SETTINGS").is_some_and(|v| v == "1") {
+            view.settings_window.open_at_launch();
+        }
         view.start_refresh();
         // Agents already running were launched before this run: their account is unknown.
         let running: Vec<(SessionId, Option<Tool>)> = view
@@ -752,6 +832,94 @@ impl WorkspaceView {
         self.zoomed_alive = alive;
     }
 
+    /// Use `settings` (loaded from `root/settings.json`) from the next frame on.
+    pub fn set_settings(&mut self, settings: SharedSettings, root: PathBuf) {
+        self.settings = settings;
+        self.settings_root = Some(root);
+    }
+
+    /// Use `updates` (the app's checker over `curl`; tests pass a fake source).
+    pub fn set_updates(&mut self, updates: UpdateChecker) {
+        self.updates = updates;
+    }
+
+    /// At launch, after `set_settings`: run the check when automatic checks are on and one is
+    /// due, else show the stored result without a request (only a result for the chosen
+    /// channel counts).
+    pub fn start_update_check(&mut self, now_unix: u64) {
+        let (auto, channel, last) = {
+            let s = lock_settings(&self.settings);
+            (
+                s.auto_update_check,
+                s.update_channel,
+                s.last_update_check.clone(),
+            )
+        };
+        match update_check::launch_action(auto, last.as_ref(), channel, now_unix) {
+            update_check::LaunchAction::Check => {
+                let ctx = self.ctx.clone();
+                self.updates.check(channel, now_unix, move || {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT)
+                });
+            }
+            update_check::LaunchAction::Restore => {
+                self.updates.restore_for(last.as_ref(), channel);
+            }
+        }
+    }
+
+    /// A finished check goes into `settings.json` (once, never a failure).
+    fn save_finished_update_check(&mut self) {
+        if let Some(done) = self.updates.take_finished() {
+            lock_settings(&self.settings).last_update_check = Some(done);
+            self.settings_changed();
+        }
+    }
+
+    /// The terminals run in this process (`--in-process`, Windows today).
+    pub fn set_in_process(&mut self, in_process: bool) {
+        self.in_process = in_process;
+    }
+
+    /// The Settings window's daemon row.
+    pub fn daemon_row(&self) -> DaemonRow {
+        let state = if self.epoch_pending {
+            DaemonState::Reconnecting
+        } else if self.in_process {
+            DaemonState::InProcess
+        } else {
+            DaemonState::Running
+        };
+        DaemonRow {
+            state,
+            terminals: self.terminal_count(),
+        }
+    }
+
+    /// A setting changed: save `settings.json` after `SETTINGS_SAVE_DEBOUNCE` of quiet.
+    pub(crate) fn settings_changed(&mut self) {
+        self.settings_changed_at = Some(Instant::now());
+    }
+
+    fn save_settings_now(&mut self) {
+        self.settings_changed_at = None;
+        let Some(root) = &self.settings_root else {
+            return;
+        };
+        let settings = lock_settings(&self.settings).clone();
+        if settings.unreadable {
+            // The owner's file could not be read at launch: these are defaults, and writing
+            // them would replace it (review A1).
+            return;
+        }
+        if let Err(e) = settings.save(root) {
+            eprintln!("22nd: saving settings failed: {e}; trying again shortly");
+            // Due again `SETTINGS_SAVE_RETRY` from now (review A8).
+            self.settings_changed_at =
+                Some(Instant::now() + SETTINGS_SAVE_RETRY - SETTINGS_SAVE_DEBOUNCE);
+        }
+    }
+
     fn save_now(&mut self) {
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
@@ -759,16 +927,33 @@ impl WorkspaceView {
         self.changed_at = None;
     }
 
+    /// Draw the frame for Glass (`on`: the window clears to transparent this frame) or
+    /// Classic.
+    pub fn set_glass(&mut self, on: bool) {
+        self.glass = on;
+    }
+
+    /// The owner chose Glass (as of the last frame's settings; `App` gates it on support).
+    pub fn glass_wanted(&self) -> bool {
+        self.prefs.interface_style == crate::settings::InterfaceStyle::Glass
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
-        theme::apply(&ctx, self.scheme);
+        self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
+        theme::apply_with(&ctx, self.prefs.scheme, self.prefs.themes);
+        twenty2nd_ui::style::set_glass(&ctx, theme::t(), self.glass);
+        let want = crate::app_icon::effective(self.prefs.app_icon, theme::t().dark);
+        self.icon_sync
+            .sync(&ctx, want, &mut crate::app_icon::PlatformSink);
+        fonts::set_ui_text_size(self.prefs.ui_text_size);
         self.check_epoch(&ctx);
         self.poll_spawns();
         self.poll_closing();
         self.poll_typing(&ctx);
         self.poll_jobs();
-        self.poll_accounts();
+        self.poll_accounts(&ctx);
         let focus_gained = ui.input(|i| {
             i.events
                 .iter()
@@ -803,22 +988,17 @@ impl WorkspaceView {
             self.agent_accounts.counts(),
             self.agent_accounts.unknown_counts(),
         );
-        // Before the Accounts screen may return early: runs ending behind it still latch Done.
         self.update_pane_statuses(ui.ctx());
-        // The Accounts screen replaces the whole window until Esc / back.
-        if self.accounts.screen_open() {
-            self.popover.close();
-            self.accounts.screen_ui(ui, ui.max_rect());
-            // Esc / back closed it: draw the workspace in this same frame (no blank frame).
-            if self.accounts.screen_open() {
-                return;
-            }
-        }
-        if self.dialog.is_none() && !self.accounts.has_dialog() {
+        if self.dialog.is_none() && !self.accounts_band_here() {
             // While the launcher is open the shortcuts are still taken (the field and the
             // terminals must not see them): ⌘T / ⌘K close it, the rest do nothing.
             for command in take_commands(ui, self.platform) {
-                if self.epoch_pending {
+                // Settings and the font size name no session: they work while reconnecting.
+                let sessionless = matches!(
+                    command,
+                    Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
+                );
+                if self.epoch_pending && !sessionless {
                     continue;
                 }
                 if self.launcher.is_some() {
@@ -832,7 +1012,18 @@ impl WorkspaceView {
         }
 
         let hidden = self.sidebar_hidden();
-        let frame = chrome::frame_layout(ui.max_rect(), self.platform, hidden);
+        let strip_h = chrome::title_strip_height(self.prefs.tab_bar_behaviour, hidden);
+        let frame = chrome::frame_layout_with(ui.max_rect(), self.platform, hidden, strip_h);
+        self.frame = frame;
+        chrome::set_glass_opaque(&ctx, self.glass.then_some([frame.main, frame.status]));
+        if self.glass {
+            // Over the blur: the translucent tint behind the sidebar and title row (Classic
+            // shows the opaque clear colour there). The status line stays opaque, and
+            // `groups_ui` fills the pane region opaquely.
+            let tint = ctx.global_style().visuals.panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
+            ui.painter().rect_filled(frame.status, 0.0, t().bg);
+        }
         if self.platform == Platform::Mac {
             // Windows keeps its native title bar: no second title row.
             if chrome::title_cell(ui, frame.title_cell, hidden) && !self.epoch_pending {
@@ -853,21 +1044,85 @@ impl WorkspaceView {
         let panes = frame.main;
         self.panes_area = panes;
         if !self.changes_ui(ui, Rect::from_min_max(frame.tabbar.min, panes.max)) {
-            self.groups_ui(ui, frame.tabbar, panes);
+            if self.bars_in_title_row() {
+                self.groups_ui(ui, frame.tabbar, panes);
+            } else {
+                // Only the tabs move (spec call 3): the title row keeps its strip.
+                self.title_strip_ui(ui, frame.tabbar);
+                let top = Rect::from_min_max(panes.min, egui::pos2(panes.max.x, panes.min.y));
+                self.groups_ui(ui, top, panes);
+            }
         }
         self.status_line(ui, frame.status, &model);
         if !hidden {
             chrome::sidebar_marks(ui.painter(), &frame);
         }
         self.dialog_ui(&ctx);
-        // An accounts dialog takes its Esc before the popover sees it.
-        self.accounts.dialog_ui(&ctx, self.panes_area);
         self.popover_ui(&ctx, side, &model.quota);
         self.launcher_ui(&ctx);
+        self.save_finished_update_check();
         self.maybe_save(now, &ctx);
+        self.settings_window_ui(&ctx);
+        // The accounts bands belong to the Settings Accounts page (it draws them); leaving
+        // the page or closing Settings cancels an open one.
+        let accounts_page =
+            self.settings_window.is_open() && self.settings_window.page() == Page::Accounts;
+        if self.accounts.has_dialog() && !accounts_page {
+            self.accounts.cancel_dialog();
+        }
+    }
+
+    /// An accounts band (add, remove, log out) is open over this window, so it takes the
+    /// keyboard. The bands live on the Settings Accounts page: in Settings' own native window
+    /// they leave the main window's keys alone; the in-window sheet covers this window.
+    fn accounts_band_here(&self) -> bool {
+        self.accounts.has_dialog()
+            && self.settings_window.host() == crate::settings_window::host::Host::Sheet
+    }
+
+    /// The Settings window, last so it draws over everything. A changed setting is saved
+    /// after the debounce and applies from the next frame on (asked for now).
+    fn settings_window_ui(&mut self, ctx: &egui::Context) {
+        if !self.settings_window.is_open() {
+            return;
+        }
+        let daemon = self.daemon_row();
+        let shared = Arc::clone(&self.settings);
+        let mut settings = lock_settings(&shared);
+        let mut rows = Rows::default();
+        let data_root = self.settings_root.clone().unwrap_or_default();
+        // No root known: no store folder, never a relative `themes/` (review C4).
+        let themes = self
+            .settings_root
+            .as_deref()
+            .map_or_else(ThemeStore::none, ThemeStore::new);
+        let mut cx = PageCx {
+            settings: &mut settings,
+            rows: &mut rows,
+            accounts: &mut self.accounts,
+            notify: &mut self.notify,
+            data_root: &data_root,
+            platform: self.platform,
+            updates: &self.updates,
+            themes: &themes,
+        };
+        let changed = self.settings_window.show(ctx, daemon, &mut cx);
+        drop(settings);
+        if changed {
+            self.settings_changed();
+            ctx.request_repaint();
+        }
     }
 
     fn maybe_save(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some(at) = self.settings_changed_at {
+            let due = at + SETTINGS_SAVE_DEBOUNCE;
+            if now >= due {
+                self.save_settings_now();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
         if let Some(at) = self.changed_at {
             let due = at + SAVE_DEBOUNCE;
             if now >= due {
@@ -905,18 +1160,19 @@ impl WorkspaceView {
         }
     }
 
-    fn poll_accounts(&mut self) {
+    fn poll_accounts(&mut self, ctx: &egui::Context) {
         self.accounts.poll();
         if let Some(m) = self.accounts.take_messages().pop() {
             self.message = Some(m);
         }
         for (tool, id) in self.accounts.take_logins() {
-            // An accepted login closes the Accounts screen so its prompts are visible; a
-            // refusal leaves the screen up with the reason.
+            // An accepted login brings the main window (its new tab) in front of Settings,
+            // which stays open; a refusal leaves the reason on the Accounts page.
             match self.login_tab(tool, id) {
                 Ok(()) => {
                     self.accounts.login_started();
                     self.changes = None; // the login tab's prompts must be visible
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 }
                 Err(why) => {
                     self.message = Some(why.clone());
@@ -1418,6 +1674,7 @@ impl WorkspaceView {
     /// bar's split plates).
     fn split_group(&mut self, side: Side) {
         let area = self.groups_area;
+        let position = self.prefs.tab_bar_position;
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
@@ -1428,7 +1685,7 @@ impl WorkspaceView {
         let mut trial = wt.clone();
         let probe = Tab::new(PaneId(u64::MAX), 0);
         if trial
-            .split_group(target, side, probe, area, MIN_GROUP)
+            .split_group(target, side, probe, area, min_group(position))
             .is_none()
         {
             self.message = Some("group too small to split".to_owned());
@@ -1439,7 +1696,7 @@ impl WorkspaceView {
         };
         let pane = self.layout.alloc_pane();
         if let Some(wt) = self.layout.worktrees.get_mut(&sel) {
-            wt.split_group(target, side, Tab::new(pane, id), area, MIN_GROUP);
+            wt.split_group(target, side, Tab::new(pane, id), area, min_group(position));
             wt.collapse_empty();
         }
         self.mark_changed();
@@ -1759,7 +2016,9 @@ impl WorkspaceView {
                 | Command::AddRepo
                 | Command::NewWorktree
                 | Command::OpenLauncher
-                | Command::OpenAccounts
+                | Command::OpenSettings
+                | Command::TermFontBigger
+                | Command::TermFontSmaller
                 | Command::ToggleSidebar => {}
                 _ => self.changes = None,
             }
@@ -1799,7 +2058,17 @@ impl WorkspaceView {
             Command::AddRepo => self.open_add_repo(),
             Command::ToggleChanges if self.changes.is_some() => self.changes = None,
             Command::ToggleChanges => self.open_changes(),
-            Command::OpenAccounts => self.accounts.open_screen(),
+            Command::OpenSettings => self.settings_window.open(None),
+            Command::TermFontBigger | Command::TermFontSmaller => {
+                let by = if command == Command::TermFontBigger {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if lock_settings(&self.settings).step_font_size(by) {
+                    self.settings_changed();
+                }
+            }
             Command::ZoomPane => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.toggle_zoom();
@@ -1850,12 +2119,32 @@ impl WorkspaceView {
                 &tabs::TabBarOptions::new(("22nd-group-bar", g.0)),
             )
         });
-        // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
-        let anchor = plate.unwrap_or_else(|| {
-            Rect::from_min_size(
+        // The `+` sits in a bar at the group's top: hang the list under it. A bar Below, a
+        // side column or a lower group's bar would leave a cramped list at the bottom or in
+        // the column (review B2): hang it from the top of the group's panes instead.
+        let vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
+        let plate = plate
+            .filter(|p| !vertical && !hidden_bars && p.center().y <= self.groups_area.center().y);
+        let body = group.and_then(|g| {
+            self.group_bodies
+                .iter()
+                .find(|(id, _)| *id == g)
+                .map(|(_, body)| *body)
+        });
+        let anchor = plate.unwrap_or_else(|| match body {
+            Some(body) => Rect::from_min_size(
+                body.min + egui::vec2(LAUNCHER_INSET, 0.0),
+                egui::vec2(28.0, LAUNCHER_INSET),
+            ),
+            // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
+            None => Rect::from_min_size(
                 self.groups_area.min + egui::vec2(160.0, 0.0),
                 egui::vec2(28.0, group_view::BAR_H),
-            )
+            ),
         });
         self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
@@ -1920,7 +2209,7 @@ impl WorkspaceView {
         if self.launcher.is_none() {
             return;
         }
-        if self.dialog.is_some() || self.accounts.has_dialog() || self.epoch_pending {
+        if self.dialog.is_some() || self.accounts_band_here() || self.epoch_pending {
             self.launcher = None;
             return;
         }
@@ -2107,7 +2396,7 @@ impl WorkspaceView {
             self.changes_retarget = None;
         }
         let keys = self.dialog.is_none()
-            && !self.accounts.has_dialog()
+            && !self.accounts_band_here()
             && self.launcher.is_none()
             && !self.popover.is_open();
         let windows = self.platform == Platform::Windows;
@@ -2191,17 +2480,28 @@ impl WorkspaceView {
             self.accounts.close_picker();
         }
         let gear = sidebar::footer_buttons(sidebar::side_regions(side).foot).0;
-        let out = self.popover.ui(ctx, gear, &mut self.accounts, usage);
-        if out.manage || out.open_settings {
-            // The Settings window comes in phase 3; until then both open the Accounts screen.
-            self.run(Command::OpenAccounts);
+        let update = match self.updates.state() {
+            UpdateState::Available { tag, .. } => Some(tag),
+            _ => None,
+        };
+        let out = self
+            .popover
+            .ui(ctx, gear, &mut self.accounts, usage, update.as_deref());
+        if out.update_details {
+            self.settings_window.open(Some(Page::General));
+        } else if out.manage {
+            self.settings_window.open(Some(Page::Accounts));
+        } else if out.open_settings {
+            self.settings_window.open(None);
+        }
+        if out.manage || out.open_settings || out.update_details {
             ctx.request_repaint();
         }
     }
 
     /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
     /// and forget sessions that are gone. A pane is watched when it has keyboard focus, is not
-    /// behind CHANGES or the Accounts screen, and the window is focused (unknown counts as
+    /// behind CHANGES, and the window is focused (unknown counts as
     /// focused, as for notifications).
     fn update_pane_statuses(&mut self, ctx: &egui::Context) {
         let window = ctx.input(|i| i.viewport().focused).unwrap_or(true);
@@ -2327,7 +2627,9 @@ impl WorkspaceView {
             reveal_selected: self.reveal_selected,
             counts: self.status_counts(),
             footer_accounts: self.accounts.footer_accounts(),
-            gear_badge: crate::quota::needs_attention(&quota) || self.accounts.needs_attention(),
+            gear_badge: crate::quota::needs_attention(&quota, self.prefs.quota_warning_level)
+                || self.accounts.needs_attention()
+                || self.updates.update_available(),
             quota,
         }
     }
@@ -2366,13 +2668,82 @@ impl WorkspaceView {
         }
     }
 
-    /// The main column: the selected worktree's tab groups, each a tab bar over its panes,
-    /// the dividers between groups, then tab drag-and-drop on top.
+    /// Whether the top groups' tab bars are the title row (tab bar Above, shown).
+    fn bars_in_title_row(&self) -> bool {
+        self.prefs.tab_bar_position == TabBarPosition::Above
+            && self.prefs.tab_bar_behaviour != Visibility::Hidden
+    }
+
+    /// The title strip while the tab bars are not the title row: Left / Right / Below keep a
+    /// bar-high strip with the sidebar toggle (Windows: at its left), the eye and ⌘ at its
+    /// right and a drag area elsewhere; Hidden keeps a plain drag strip.
+    fn title_strip_ui(&mut self, ui: &mut egui::Ui, strip: Rect) {
+        if self.prefs.tab_bar_behaviour == Visibility::Hidden {
+            ui.painter_at(strip)
+                .rect_filled(strip, 0.0, chrome::chrome_bg(ui.ctx(), strip));
+            let hidden = self.sidebar_hidden();
+            // Windows with the sidebar hidden: the strip (36 px then) holds the toggle at its
+            // left end, the only mouse path back to the sidebar (ruling R7); the Mac's sits
+            // in the title cell.
+            let toggle = self.platform == Platform::Windows && hidden;
+            let mut drag = strip;
+            if toggle {
+                let slot = chrome::bar_toggle_slot(strip);
+                drag.min.x = slot.max.x;
+                if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                    && !self.epoch_pending
+                {
+                    self.run(Command::ToggleSidebar);
+                }
+            }
+            chrome::drag_area(ui, drag, egui::Id::unique("22nd-title-strip-drag"));
+            return;
+        }
+        let toggle = self.platform == Platform::Windows;
+        let mut opts = tabs::TabBarOptions::new("22nd-title-strip");
+        opts.new_tab_plate = false;
+        opts.platform = self.platform;
+        opts.title_buttons = Some(tabs::TitleButtons {
+            changes_dot: self
+                .layout
+                .selected
+                .as_deref()
+                .is_some_and(|wt| self.header_parts(wt).2),
+        });
+        if toggle {
+            opts.leading = chrome::TOGGLE_LEADING;
+        }
+        let action = tabs::title_strip(ui, strip, &opts);
+        if toggle {
+            let slot = chrome::bar_toggle_slot(strip);
+            let hidden = self.sidebar_hidden();
+            if chrome::sidebar_toggle(ui, chrome::toggle_rect(slot), self.platform, hidden)
+                && !self.epoch_pending
+            {
+                self.run(Command::ToggleSidebar);
+            }
+        }
+        // Window-wide: the keyboard stays with the group that had it.
+        if let Some(action) = action.filter(|_| !self.epoch_pending) {
+            match action {
+                TabAction::Changes => self.run(Command::ToggleChanges),
+                TabAction::Launcher if self.launcher.is_none() => self.run(Command::OpenLauncher),
+                _ => {}
+            }
+        }
+    }
+
+    /// The main column: the selected worktree's tab groups, each a tab bar beside its panes
+    /// (at the tab bar position; none while hidden), the dividers between groups, then tab
+    /// drag-and-drop on top. `bar_row` is the title row when the top bars are in it.
     fn groups_ui(&mut self, ui: &mut egui::Ui, bar_row: Rect, main: Rect) {
         let column = bar_row.union(main);
         self.groups_area = column;
-        // The window background shows in the gaps between and around the panes.
-        ui.painter_at(column).rect_filled(column, 0.0, t().window);
+        // The window background shows in the gaps between and around the panes. Under Glass
+        // the title row's bars sit on the translucent tint and only the panes' region is
+        // opaque.
+        let opaque = if self.glass { main } else { column };
+        ui.painter_at(column).rect_filled(opaque, 0.0, t().window);
         let wt = self
             .layout
             .selected
@@ -2386,9 +2757,16 @@ impl WorkspaceView {
         let mut geoms = Vec::new();
         let mut actions = Vec::new();
         let mut pane_clicks = Vec::new();
+        let title_row = self.bars_in_title_row();
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
         for (id, rect) in rects {
-            let (mut bar, body) = group_view::bar_and_body(rect);
-            let top_row = bar.min.y <= column.min.y + 0.5;
+            let (mut bar, body) = if hidden_bars {
+                // No bars at all: the body is the whole group; shortcuts still switch tabs.
+                (Rect::NOTHING, rect)
+            } else {
+                group_view::bar_and_body(rect, self.prefs.tab_bar_position)
+            };
+            let top_row = title_row && bar.min.y <= column.min.y + 0.5;
             if top_row {
                 // Mac with the sidebar hidden: the title cell (traffic lights, toggle) holds
                 // the top row's left end; the bar starts after it, the body keeps full width.
@@ -2399,14 +2777,23 @@ impl WorkspaceView {
             let toggle =
                 self.platform == Platform::Windows && top_row && bar.min.x <= column.min.x + 0.5;
             let corner = top_row && bar.max.x >= column.max.x - 0.5;
-            let (opts, count, action) =
-                self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
-            if let Some(a) = action {
-                actions.push((id, a));
-            }
+            let (visible, count, vertical) = if hidden_bars {
+                tabs::forget_new_plate(
+                    ui.ctx(),
+                    &tabs::TabBarOptions::new(("22nd-group-bar", id.0)),
+                );
+                (Vec::new(), self.group_tab_count(id), false)
+            } else {
+                let (opts, count, action) =
+                    self.group_bar(ui, bar, id, n, id == focused, (top_row, toggle, corner));
+                if let Some(a) = action {
+                    actions.push((id, a));
+                }
+                (tabs::visible_tabs(ui.ctx(), &opts), count, opts.vertical)
+            };
             #[cfg(test)]
             let before = self.group_shape();
-            let clicks = self.panes(ui, body, pane_area(body, column), id, id == focused);
+            let clicks = self.panes(ui, body, pane_area(body, column, bar), id, id == focused);
             #[cfg(test)]
             assert_eq!(self.group_shape(), before, "group {id:?} changed mid-frame");
             pane_clicks.push((id, clicks));
@@ -2414,14 +2801,16 @@ impl WorkspaceView {
                 id,
                 bar,
                 body,
-                tabs: tabs::visible_tabs(ui.ctx(), &opts),
+                tabs: visible,
                 count,
+                vertical,
             });
         }
         self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
+        self.group_bars = geoms.iter().map(|g| (g.id, g.bar)).collect();
         self.pane_areas = geoms
             .iter()
-            .map(|g| (g.id, pane_area(g.body, column)))
+            .map(|g| (g.id, pane_area(g.body, column, g.bar)))
             .collect();
         self.group_dividers(ui, column);
         // Bar actions and pane clicks run after every group is drawn, so no group changes
@@ -2482,6 +2871,12 @@ impl WorkspaceView {
         });
         opts.drag_source = (!self.epoch_pending).then_some(group.0);
         opts.drag_window = top_row;
+        opts.show_status = self.prefs.status_on_tabs;
+        opts.icons = self.prefs.coloured_tab_icons;
+        opts.vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
         opts.focus = match (groups, focused) {
             (0 | 1, _) => tabs::BarFocus::Only,
             (_, true) => tabs::BarFocus::Focused,
@@ -2490,7 +2885,13 @@ impl WorkspaceView {
         if toggle {
             opts.leading = chrome::TOGGLE_LEADING;
         }
-        let action = tabs::show(ui, rect, &infos, active, &opts);
+        // "Show on hover": the room stays reserved (the grid never resizes); the tabs show
+        // while the pointer is in it or a tab is being dragged.
+        let action = if tabs::bar_shown(ui, rect, self.prefs.tab_bar_behaviour) {
+            tabs::show(ui, rect, &infos, active, &opts)
+        } else {
+            tabs::show_idle(ui, rect, &opts)
+        };
         if toggle {
             let slot = chrome::bar_toggle_slot(rect);
             let hidden = self.sidebar_hidden();
@@ -2501,6 +2902,16 @@ impl WorkspaceView {
             }
         }
         (opts, infos.len(), action)
+    }
+
+    /// How many tabs group `group` of the selected worktree holds.
+    fn group_tab_count(&self, group: GroupId) -> usize {
+        self.layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.group(group))
+            .map_or(0, |g| g.tabs.len())
     }
 
     /// A click on group `group`'s bar: it takes the focus, then the action runs there.
@@ -2545,6 +2956,7 @@ impl WorkspaceView {
 
     /// Hairlines between groups, each with a drag strip that moves it.
     fn group_dividers(&mut self, ui: &egui::Ui, column: Rect) {
+        let position = self.prefs.tab_bar_position;
         let Some(wt) = self
             .layout
             .selected
@@ -2564,10 +2976,10 @@ impl WorkspaceView {
                 let ratio = match (dir, area) {
                     // The ratio shares out the extent less the gap.
                     (Dir::Right, Some(a)) => {
-                        min_extent_ratio(ratio, a.width() - DIVIDER, MIN_GROUP_W)
+                        min_extent_ratio(ratio, a.width() - DIVIDER, min_group_w(position))
                     }
                     (Dir::Down, Some(a)) => {
-                        min_extent_ratio(ratio, a.height() - DIVIDER, MIN_GROUP.y)
+                        min_extent_ratio(ratio, a.height() - DIVIDER, min_group(position).y)
                     }
                     _ => ratio,
                 };
@@ -2618,6 +3030,7 @@ impl WorkspaceView {
     /// indexes may have shifted while it was dragged.
     fn drop_tab(&mut self, drag: &tabs::TabDrag, target: TabDrop) {
         let area = self.groups_area;
+        let position = self.prefs.tab_bar_position;
         let Some(wt) = self.selected_tabs_mut() else {
             return;
         };
@@ -2629,7 +3042,7 @@ impl WorkspaceView {
             TabDrop::Join { group } if group == from => false,
             TabDrop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
             TabDrop::Split { group, side } => wt
-                .move_tab_to_new_group(from, index, group, side, area, MIN_GROUP)
+                .move_tab_to_new_group(from, index, group, side, area, min_group(position))
                 .is_some(),
         };
         if moved {
@@ -2683,6 +3096,8 @@ impl WorkspaceView {
             }
         }
         let mut out = PaneClicks::default();
+        let prefs = self.prefs;
+        let metrics = pane_metrics(prefs.pane_style);
         let zoomable = tab.leaves().len() > 1;
         for (pane, rect) in tab.layout(area) {
             let Some(session) = tab
@@ -2696,28 +3111,44 @@ impl WorkspaceView {
             let focused = pane == tab.focused && group_focused;
             let fill = if focused { t().pane } else { t().pane_inactive };
             painter.rect_filled(rect, pane_radius(), fill);
-            let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), PANE_HEAD_H));
+            // Hidden gives the terminal the whole pane; OnHover keeps the row so the grid
+            // never resizes when the pointer comes and goes.
+            let head_h = if prefs.pane_header == Visibility::Hidden {
+                0.0
+            } else {
+                metrics.header_h
+            };
+            let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), head_h));
             let body = Rect::from_min_max(egui::pos2(rect.min.x, head.max.y), rect.max);
             let zoomed = tab.zoomed == Some(pane);
-            if let Some(cmd) = self.pane_header(
-                ui,
-                head,
-                (group, pane),
-                session,
-                focused,
-                (zoomed, zoomable),
-            ) {
-                out.header = Some((pane, cmd));
+            let show_head = match prefs.pane_header {
+                Visibility::Always => true,
+                Visibility::OnHover => ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+                    rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+                }),
+                Visibility::Hidden => false,
+            };
+            if show_head {
+                if let Some(cmd) = self.pane_header(
+                    ui,
+                    head,
+                    (group, pane),
+                    session,
+                    focused,
+                    (zoomed, zoomable),
+                ) {
+                    out.header = Some((pane, cmd));
+                }
             }
             if is_provisional(session) {
                 if focused {
-                    outline_pane(&painter, rect);
+                    outline_pane(&painter, rect, prefs.active_outline);
                 }
                 painter.text(
                     body.center(),
                     Align2::CENTER_CENTER,
                     "starting…",
-                    mono(UI),
+                    mono(draw::ui_size()),
                     t().faint,
                 );
                 continue;
@@ -2726,6 +3157,7 @@ impl WorkspaceView {
             let term_rect = body;
             let backend = Arc::clone(&self.scoped);
             let platform = self.platform;
+            let band_here = self.accounts_band_here();
             let view = self.views.entry(session).or_insert_with(|| {
                 let mut v = TerminalView::new(backend, session);
                 v.set_platform(platform);
@@ -2733,17 +3165,24 @@ impl WorkspaceView {
             });
             // The open ⚙ popover keeps the keys (its Esc must not reach the shell).
             let keyboard = self.dialog.is_none()
-                && !self.accounts.has_dialog()
+                && !band_here
                 && self.launcher.is_none()
                 && !self.popover.is_open();
-            view.set_pane(fill, if focused { 1.0 } else { inactive_text(t()) });
+            let level = if focused { 1.0 } else { prefs.dim_level(t()) };
+            view.set_pane(fill, level, metrics.pad);
+            view.set_look(TermLook {
+                font_size: prefs.font_size,
+                improve_contrast: prefs.improve_contrast,
+                cursor: prefs.cursor_style,
+                blink: prefs.cursor_blink,
+            });
             let resp = view.ui(ui, term_rect, focused && keyboard);
             if !focused && (resp.clicked() || resp.drag_started() || view.bar_pressed()) {
                 out.focus = Some(pane);
             }
             if focused {
                 // Over the terminal, which draws to the same layer.
-                outline_pane(&painter, rect);
+                outline_pane(&painter, rect, prefs.active_outline);
             }
         }
         // Dividers last so their drag strips sit above the terminals. Nothing is drawn: the
@@ -3086,6 +3525,7 @@ impl WorkspaceView {
         m.notify = Some(self.notify.chip());
         m.focus = self.focus_facts(status_line::now_unix());
         m.quota = model.quota.clone();
+        m.show_quota = self.prefs.show_quota_in_status_bar;
         let (hour, minute, second) = status_line::local_time();
         m.clock = status_line::clock_text(hour, minute);
         // The clock (and an uptime) only move while someone can see them.
@@ -3770,7 +4210,7 @@ fn branch_row(ui: &mut egui::Ui, name: &str, selected: bool) -> egui::Response {
             egui::pos2(rect.min.x + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             name,
-            mono(UI),
+            mono(draw::ui_size()),
             if selected { t().fg } else { t().dim },
         );
     }
@@ -3886,6 +4326,9 @@ impl Drop for WorkspaceView {
         if self.changed_at.is_some() {
             self.save_now();
         }
+        if self.settings_changed_at.is_some() {
+            self.save_settings_now();
+        }
     }
 }
 
@@ -3946,23 +4389,40 @@ fn pane_radius() -> egui::CornerRadius {
     egui::CornerRadius::same(twenty2nd_ui::tokens::LAYOUT_PANE_RADIUS as u8)
 }
 
-/// How strongly an inactive pane's terminal text shows (the mockup's `.pane.dim` opacity):
-/// 55 % in Dark; 62 % in Light, where 55 % would leave the default text under 4.5:1 on the
-/// inactive pane (ruling R6 over spec §5).
-fn inactive_text(theme: &twenty2nd_ui::theme::Theme) -> f32 {
-    if theme.dark {
-        0.55
-    } else {
-        0.62
+/// Pane sizes that follow the pane style (spec §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneMetrics {
+    /// The header row's height.
+    pub header_h: f32,
+    /// The terminal grid's inset inside the pane body.
+    pub pad: f32,
+}
+
+/// Comfortable 36 / 16, Compact 26 / 8.
+pub fn pane_metrics(style: PaneStyle) -> PaneMetrics {
+    match style {
+        PaneStyle::Comfortable => PaneMetrics {
+            header_h: PANE_HEAD_H,
+            pad: twenty2nd_ui::tokens::LAYOUT_PANE_PAD,
+        },
+        PaneStyle::Compact => PaneMetrics {
+            header_h: 26.0,
+            pad: 8.0,
+        },
     }
 }
 
-/// The keyboard focus: a 1.5 pt accent line just inside the pane's rounded edge.
-fn outline_pane(painter: &egui::Painter, rect: Rect) {
+/// The keyboard focus: a 1.5 pt line just inside the pane's rounded edge, in the chosen colour.
+fn outline_pane(painter: &egui::Painter, rect: Rect, outline: Outline) {
+    let color = match outline {
+        Outline::Accent => t().accent,
+        Outline::White => t().fg,
+        Outline::Off => return,
+    };
     painter.rect_stroke(
         rect,
         pane_radius(),
-        egui::Stroke::new(1.5, t().accent),
+        egui::Stroke::new(1.5, color),
         egui::StrokeKind::Inside,
     );
 }
@@ -3980,23 +4440,25 @@ fn gap_strips(body: Rect, area: Rect) -> [Rect; 4] {
 
 /// Where a group's panes go in its `body`: inside the pane gap, except along an edge that
 /// meets another group, where the group divider already is that gap. `column` is the area
-/// the groups share.
-fn pane_area(body: Rect, column: Rect) -> Rect {
+/// the groups share; `bar` the group's tab bar (`Rect::NOTHING` when hidden), whose edge
+/// keeps the gap.
+fn pane_area(body: Rect, column: Rect, bar: Rect) -> Rect {
     let gap = twenty2nd_ui::tokens::LAYOUT_PANE_GAP;
-    let outer = |edge: f32, of_column: f32| {
-        if (edge - of_column).abs() <= 0.5 {
+    // A gap on the column's outer edges and on the edge the group's bar is on.
+    let outer = |edge: f32, of_column: f32, of_bar: f32| {
+        if (edge - of_column).abs() <= 0.5 || (edge - of_bar).abs() <= 0.5 {
             gap
         } else {
             0.0
         }
     };
     let min = egui::pos2(
-        body.min.x + outer(body.min.x, column.min.x),
-        body.min.y + gap,
+        body.min.x + outer(body.min.x, column.min.x, bar.max.x),
+        body.min.y + outer(body.min.y, column.min.y, bar.max.y),
     );
     let max = egui::pos2(
-        body.max.x - outer(body.max.x, column.max.x),
-        body.max.y - outer(body.max.y, column.max.y),
+        body.max.x - outer(body.max.x, column.max.x, bar.min.x),
+        body.max.y - outer(body.max.y, column.max.y, bar.min.y),
     );
     Rect::from_min_max(min, max.max(min))
 }
@@ -4012,9 +4474,9 @@ fn empty_state(painter: &egui::Painter, card: Rect, hint: &str) {
     ];
     let w = parts
         .iter()
-        .map(|(t, _, _)| draw::width(painter, t, mono(UI)))
+        .map(|(t, _, _)| draw::width(painter, t, mono(draw::ui_size())))
         .sum::<f32>();
-    let cell = draw::width(painter, "M", mono(UI));
+    let cell = draw::width(painter, "M", mono(draw::ui_size()));
     let line = Rect::from_min_size(
         card.min + egui::vec2(LAYOUT_PANE_PAD_X - 8.0, LAYOUT_PANE_PAD_Y),
         egui::vec2(w + cell + 24.0, 24.0),
@@ -4312,7 +4774,13 @@ mod tests {
         time: f64,
         /// The window size every frame runs at.
         size: egui::Vec2,
+        /// Held by the one test that runs a non-default UI text size (it is process-wide):
+        /// every other Harness frame waits for it (ruling R1 pattern).
+        text_size: Option<std::sync::RwLockWriteGuard<'static, ()>>,
     }
+
+    /// Every Harness frame reads under this lock; [`Harness::large_text`] writes under it.
+    static TEXT_SIZE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn wt(path: &str, branch: &str, is_main: bool) -> Worktree {
         Worktree {
@@ -4437,12 +4905,22 @@ mod tests {
             backend.set_epoch(Some(1));
             seed(&dir.path().join("layout.json"), &backend);
             let epoch_of = Arc::clone(&backend);
-            let mut view =
-                WorkspaceView::new(&ctx, backend.clone(), ws, dir.path().join("layout.json"));
+            let mut view = WorkspaceView::new(
+                &ctx,
+                backend.clone(),
+                ws,
+                dir.path().join("layout.json"),
+                true,
+            );
             // The tests press Mac chords: pin the Mac table whatever the host.
             view.platform = Platform::Mac;
             // Tests see 22nd Dark whatever `TWENTY2ND_SCHEME` says.
-            view.scheme = Scheme::Dark;
+            view.scheme_override = None;
+            let settings = Settings {
+                scheme: Scheme::Dark,
+                ..Default::default()
+            };
+            view.set_settings(Arc::new(Mutex::new(settings)), dir.path().to_path_buf());
             let scope_of = Arc::clone(&backend);
             view.set_epoch_source(
                 Arc::new(move || *lock(&epoch_of.epoch)),
@@ -4472,10 +4950,33 @@ mod tests {
                 _dir: dir,
                 time: 0.0,
                 size: egui::vec2(1280.0, 800.0),
+                text_size: None,
             }
         }
 
+        /// From now on this harness draws with `size` (saved in its settings), holding the
+        /// text-size lock until it drops so no other Harness frame runs meanwhile; after each
+        /// of its frames the process-wide size goes back to Medium.
+        fn ui_text_size(&mut self, size: fonts::UiTextSize) {
+            if self.text_size.is_none() {
+                self.text_size = Some(TEXT_SIZE_LOCK.write().unwrap_or_else(|e| e.into_inner()));
+            }
+            lock_settings(&self.view.settings).ui_text_size = size;
+        }
+
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            let _read = self
+                .text_size
+                .is_none()
+                .then(|| TEXT_SIZE_LOCK.read().unwrap_or_else(|e| e.into_inner()));
+            let out = self.frame_unlocked(events);
+            if self.text_size.is_some() {
+                fonts::set_ui_text_size(fonts::UiTextSize::Medium);
+            }
+            out
+        }
+
+        fn frame_unlocked(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.1;
             let input = egui::RawInput {
                 events,
@@ -5509,6 +6010,40 @@ mod tests {
         assert!(!square_bg);
     }
 
+    /// Review B4: with the tabs in a Left / Right column a minimum group (split or dragged)
+    /// still holds a minimum pane beside a column of at least 120 px.
+    #[test]
+    fn a_minimum_group_with_a_side_column_still_holds_a_minimum_pane() {
+        use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
+        for position in [
+            TabBarPosition::Above,
+            TabBarPosition::Below,
+            TabBarPosition::Left,
+            TabBarPosition::Right,
+        ] {
+            let min = min_group(position);
+            for w in [min.x, min_group_w(position)] {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, min.y));
+                let (bar, body) = group_view::bar_and_body(rect, position);
+                assert!(
+                    body.width() >= MIN_PANE.x + 2.0 * GAP - 0.01 || w == MIN_GROUP_W,
+                    "{position:?} {w}: body {body:?}"
+                );
+                if matches!(position, TabBarPosition::Left | TabBarPosition::Right) {
+                    assert!(
+                        body.width() >= MIN_PANE.x + 2.0 * GAP - 0.01,
+                        "{position:?} {w}"
+                    );
+                    assert!(bar.width() >= 120.0, "{position:?} {w}: column {bar:?}");
+                }
+                assert!(
+                    body.height() >= MIN_PANE.y + 2.0 * GAP - 0.01,
+                    "{position:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_minimum_group_still_holds_a_minimum_pane() {
         use twenty2nd_ui::tokens::LAYOUT_PANE_GAP as GAP;
@@ -6101,7 +6636,148 @@ mod tests {
         assert!(h.view.session_detail(id).is_none());
     }
 
-    /// The Accounts screen, the quota switches and the per-session account.
+    /// Review Focus 2: a setting changed and the view dropped inside the save debounce is on
+    /// disk for the next launch.
+    #[test]
+    fn pending_change_is_saved_on_drop() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        lock_settings(&h.view.settings).font_size = 18.5;
+        h.view.settings_changed();
+        let root = h.view.settings_root.clone().expect("harness root");
+        assert!(!Settings::path(&root).exists(), "saved before the debounce");
+        let Harness { view, _dir, .. } = h;
+        drop(view);
+        assert_eq!(Settings::load(&root).font_size, 18.5);
+    }
+
+    /// A change is written once the debounce has passed, without dropping the view.
+    #[test]
+    fn settings_change_is_saved_after_the_debounce() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        let root = h.view.settings_root.clone().expect("harness root");
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(Settings::load(&root).cursor_blink);
+        assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// Review A1: settings that came from an unreadable file are never saved over it this
+    /// run, neither after the debounce nor on drop.
+    #[test]
+    fn unreadable_settings_file_is_never_overwritten() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        std::fs::write(Settings::path(&root), "the owner's file").unwrap();
+        lock_settings(&h.view.settings).unreadable = true;
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_none(), "no retry either");
+        h.view.settings_changed();
+        let Harness { view, _dir, .. } = h;
+        drop(view);
+        assert_eq!(
+            std::fs::read_to_string(Settings::path(&root)).unwrap(),
+            "the owner's file"
+        );
+    }
+
+    /// Review A8: a failed save is retried later, not dropped.
+    #[test]
+    fn failed_settings_save_is_retried() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let root = h.view.settings_root.clone().expect("harness root");
+        let missing = root.join("not-yet");
+        h.view.settings_root = Some(missing.clone());
+        lock_settings(&h.view.settings).cursor_blink = true;
+        h.view.settings_changed();
+        std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+        h.frame(vec![]);
+        assert!(
+            h.view.settings_changed_at.is_some(),
+            "the save is still pending"
+        );
+        std::fs::create_dir(&missing).unwrap();
+        h.view.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+        h.frame(vec![]);
+        assert!(Settings::load(&missing).cursor_blink);
+        assert!(h.view.settings_changed_at.is_none());
+    }
+
+    /// Review B3 (T10): with Large UI text the sidebar head's meta line shows as much of the
+    /// root as with Medium (the head is a fixed block: its title and meta line keep their
+    /// token sizes), and the frame passes the shape audit.
+    #[test]
+    fn large_text_keeps_the_sidebar_head_and_passes_the_audit() {
+        let ws = MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/w/WebstormProjects/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/w/WebstormProjects/app", "main", true)],
+        )]);
+        let mut h = Harness::with(ws);
+        let meta = |out: &egui::FullOutput| {
+            fn walk(s: &egui::Shape, v: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+                    egui::Shape::Text(t) => v.push((
+                        t.galley.job.text.clone(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut v);
+            }
+            v.into_iter()
+                .find(|(t, _)| t.starts_with("01 REPOS"))
+                .expect("the head's meta line")
+        };
+        let (medium, _) = meta(&h.frame(vec![]));
+        assert!(medium.ends_with("PROJECTS"), "{medium}");
+        h.ui_text_size(fonts::UiTextSize::Large);
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert_eq!(fonts::ui_text_size(), fonts::UiTextSize::Medium, "restored");
+        let (large, at) = meta(&out);
+        assert_eq!(large, medium, "Large text cuts the root further");
+        let sidebar = h.view.frame.sidebar;
+        assert!(
+            at.max.x <= sidebar.max.x - twenty2nd_ui::tokens::LAYOUT_SIDE_PAD + 0.5,
+            "{at:?}"
+        );
+        crate::sidebar::assert_frame_shapes(&out.shapes, h.view.platform, false, None);
+        // The rest of the chrome does follow Large: the sidebar's rows grow.
+        assert!(lock_settings(&h.view.settings).ui_text_size == fonts::UiTextSize::Large);
+    }
+
+    /// The Harness pins Dark through the settings, whatever `TWENTY2ND_SCHEME` says.
+    #[test]
+    fn harness_runs_dark_through_settings() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        assert_eq!(h.view.prefs.scheme, Scheme::Dark);
+        assert_eq!(lock_settings(&h.view.settings).scheme, Scheme::Dark);
+        assert_eq!(t().name, "22nd Dark");
+    }
+
+    /// The Settings window through the whole view: commands, popover, daemon row.
+    mod settings_view_tests {
+        include!("settings_view_tests.rs");
+    }
+
+    /// The Settings Accounts page, the quota switches and the per-session account.
     mod accounts_screen_tests {
         include!("accounts_screen_tests.rs");
     }

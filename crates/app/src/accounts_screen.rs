@@ -1,42 +1,75 @@
-//! The full-window Accounts screen (Orca-style settings page, spec sheet look): one section per
-//! installed tool with a row per account (name, status, default marker, actions, quota), then
-//! the usage-quota switches. Pure drawing: `show` reads a [`ScreenModel`] and returns
-//! [`ScreenEvent`]s; the panel runs them (nothing here calls `AccountsHome` or the usage
-//! service, so nothing here can block the UI thread). Never reads credentials.
+//! The Settings Accounts page (spec section 7, mockup `#p-accounts`): one section per
+//! installed tool with a card holding a block per account (logo, name, status, Use / In use,
+//! its quota bars, its actions) and an "Add account" row, then the Options card (status-bar
+//! quota, warning level, the usage-quota switches, refresh). Drawn with the Settings rows.
+//! Pure drawing: [`page`] reads a [`ScreenModel`] and returns [`ScreenEvent`]s; the panel
+//! runs them (nothing here calls `AccountsHome` or the usage service, so nothing here can
+//! block the UI thread). Never reads credentials.
 
 use std::time::SystemTime;
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Id, Rect, Sense, Ui, Vec2};
 use twenty2nd_accounts::{Account, AccountStatus, Selection, Tool};
-use twenty2nd_ui::badge::{badge, BadgeKind};
-use twenty2nd_ui::fonts::{self, cap_text, tracked};
+use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::paint::hline;
-use twenty2nd_ui::tokens::{FONT_CAP_TRACKING, LAYOUT_TITLE_HEIGHT};
-use twenty2nd_usage::{AccountRef, UsageEntry, UsageTarget, Window};
+use twenty2nd_ui::logos::Logo;
+use twenty2nd_usage::{AccountRef, ServiceConfig, UsageEntry, UsageTarget, LABEL_5H, LABEL_WEEK};
 
 use crate::accounts_view::{diverged_text, status_text, AccountAction, ToolState};
-use crate::controls::{self, Action};
 use crate::draw::mono;
-use crate::quota::{self, QuotaCell};
+use crate::quota::{self, Bar, QuotaCell};
+use crate::settings_window::rows::{self, ButtonKind, Rows, BUTTON_RADIUS};
 use crate::theme::t;
 
 /// The note under the Keychain switch (spec, "Quota Claude").
 pub const KEYCHAIN_NOTE: &str = "Reads each Claude account's token from the macOS Keychain only to fetch usage. Never stored or sent elsewhere. If macOS asks, choose Allow — not Always Allow.";
 
-/// Shown under the Claude section head: MCP servers live in the system account.
+/// Shown in the Claude card: MCP servers live in the system account.
 pub const MCP_NOTE: &str =
     "MCP servers: add them with the system account; 22nd copies them to every account.";
 
-/// Widest the content column grows.
-const MAX_W: f32 = 940.0;
-const PAD: f32 = 24.0;
-/// Width of the quota column of an account row.
-const QUOTA_W: f32 = 380.0;
-const ROW_MIN_H: f32 = 78.0;
-const WINDOW_H: f32 = 20.0;
-const BAR_W: f32 = 120.0;
+/// Every row label the page draws (the Settings search index).
+pub const LABELS: &[&str] = &[
+    "Claude",
+    "Codex",
+    "MCP servers",
+    "Add account",
+    "In progress",
+    "Login failed",
+    "Accounts unavailable",
+    "No tools found",
+    "Show quota in status bar",
+    "Quota warning level",
+    "Usage quota",
+    "Read Claude token from Keychain",
+    "Quota",
+];
+
+/// The warning levels the dropdown offers.
+pub const WARNING_LEVELS: [u8; 4] = [60, 70, 80, 90];
+
+/// The warning dropdown's entries: the offered levels, plus `current` as its own entry when
+/// it is not one of them (a hand edit), as Interface's dimming dropdown does.
+pub fn warning_options(current: u8) -> Vec<(u8, String)> {
+    let mut levels = WARNING_LEVELS.to_vec();
+    if !levels.contains(&current) {
+        levels.push(current);
+        levels.sort_unstable();
+    }
+    levels.into_iter().map(|p| (p, format!("{p}%"))).collect()
+}
+
+const LOGO: f32 = 16.0;
+/// Text column of a block: right of the logo.
+const TEXT_X: f32 = LOGO + 8.0;
+const NAME_SIZE: f32 = 13.0;
+const SMALL: f32 = 11.5;
+const BTN_H: f32 = 24.0;
+const BAR_LINE_H: f32 = 20.0;
 const BAR_H: f32 = 6.0;
+const BAR_LABEL_W: f32 = 84.0;
+const PCT_W: f32 = 44.0;
+const RESET_W: f32 = 112.0;
 
 /// What the usage service knows, copied out for one frame.
 #[derive(Debug, Clone)]
@@ -46,27 +79,46 @@ pub struct UsageModel {
     pub claude_keychain: bool,
 }
 
-/// Everything one frame of the screen needs.
+/// The page's own options: two from `settings.json`, and whether the Keychain switch is
+/// drawn (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaOptions {
+    pub show_in_status_bar: bool,
+    pub warning_level: u8,
+    pub keychain_row: bool,
+}
+
+impl Default for QuotaOptions {
+    fn default() -> Self {
+        QuotaOptions {
+            show_in_status_bar: true,
+            warning_level: 80,
+            keychain_row: true,
+        }
+    }
+}
+
+/// Everything one pass of the page needs.
 pub struct ScreenModel<'a> {
     /// Installed tools only.
     pub tools: &'a [ToolState],
-    /// `None`: no usage service (quota shows `—`).
+    /// `None`: no usage service (quota shows `—`, its switches are not drawn).
     pub usage: Option<&'a UsageModel>,
     /// What runs in the background (`loading accounts…`).
     pub busy: Option<&'a str>,
-    /// A notice shown instead of the tools: the setup problem (`accounts unavailable: …`,
-    /// management is off) or, where accounts are deferred (Windows before W3), the "arrive in
-    /// W3" notice from `AccountsPanel::screen_notice`.
+    /// A notice shown instead of the tools: the setup problem (`accounts unavailable: …`) or,
+    /// where accounts are deferred (Windows before W3), the "arrive in W3" notice from
+    /// `AccountsPanel::screen_notice`.
     pub banner: Option<&'a str>,
     /// The last thing that went wrong (a login that could not start); sections stay usable.
     pub problem: Option<&'a str>,
     pub now: SystemTime,
+    pub options: QuotaOptions,
 }
 
-/// What the owner asked for on the screen.
+/// What the owner asked for on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenEvent {
-    Back,
     Action(AccountAction),
     /// Open the add band for the tool.
     Add(Tool),
@@ -75,9 +127,15 @@ pub enum ScreenEvent {
     SetEnabled(bool),
     SetClaudeKeychain(bool),
     RefreshQuota,
+    /// Settings: "Show quota in status bar".
+    ShowQuota(bool),
+    /// Settings: "Quota warning level" (percent).
+    WarningLevel(u8),
+    /// Forget the last login failure (its row and the ⚙ dot).
+    DismissProblem,
 }
 
-/// One account line.
+/// One account block.
 struct Row<'a> {
     state: &'a ToolState,
     account: Option<&'a Account>,
@@ -125,192 +183,219 @@ impl Row<'_> {
     }
 }
 
-/// Caption: CAPS, tracked, faint.
-fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_job(tracked(
-        &cap_text(text),
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        color,
-        1.4,
-    ));
-    let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, color);
-    rect
+/// The section title and the block's search label.
+fn display_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Claude => "Claude",
+        Tool::Codex => "Codex",
+    }
 }
 
-/// A full-width row of height `h`; returns it centred in a column of at most `MAX_W`.
-fn column_row(ui: &mut Ui, h: f32) -> Rect {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let w = (r.width() - 2.0 * PAD).clamp(0.0, MAX_W);
-    let x = r.min.x + (r.width() - w) / 2.0;
-    Rect::from_min_size(pos2(x, r.min.y), vec2(w, h))
+/// "quota refreshes every 15 minutes": today's poll interval of the usage service.
+pub fn refresh_note() -> String {
+    let mins = ServiceConfig::default()
+        .poll_interval
+        .as_secs()
+        .div_ceil(60);
+    match mins {
+        1 => "quota refreshes every minute".to_owned(),
+        m => format!("quota refreshes every {m} minutes"),
+    }
 }
 
-/// Draw the screen into `rect`; returns what was asked.
-pub fn show(ui: &mut Ui, rect: Rect, model: &ScreenModel) -> Vec<ScreenEvent> {
+/// Draw the page with `rows`; returns what was asked.
+pub fn page(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel) -> Vec<ScreenEvent> {
     let mut events = Vec::new();
-    ui.painter().rect_filled(rect, 0.0, t().bg);
-    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), LAYOUT_TITLE_HEIGHT));
-    top_bar(ui, bar, model, &mut events);
-    let body = Rect::from_min_max(pos2(rect.min.x, bar.max.y), rect.max);
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(body)
-            .id_salt("22nd-accounts-screen")
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    egui::ScrollArea::vertical()
-        .id_salt("22nd-accounts-screen-scroll")
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            heading(ui, model);
+    if model.busy.is_some() || model.problem.is_some() || model.banner.is_some() {
+        rows::card(ui, rows, |ui, rows| {
+            if let Some(busy) = model.busy {
+                rows::info_row(ui, rows, "In progress", Some(busy), "");
+            }
             if let Some(problem) = model.problem {
-                notice(ui, problem);
+                if rows::button_row(
+                    ui,
+                    rows,
+                    "Login failed",
+                    Some(problem),
+                    &[("Dismiss", ButtonKind::Plain)],
+                )
+                .is_some()
+                {
+                    events.push(ScreenEvent::DismissProblem);
+                }
             }
             if let Some(banner) = model.banner {
-                notice(ui, banner);
-            } else {
-                for state in model.tools {
-                    tool_section(ui, state, model, &mut events);
-                }
-                if model.tools.is_empty() {
-                    notice(ui, "No Claude or Codex found on this machine.");
-                }
+                rows::info_row(ui, rows, "Accounts unavailable", Some(banner), "");
             }
-            settings_section(ui, model, &mut events);
-            ui.add_space(40.0);
         });
+    }
+    if model.banner.is_none() {
+        for state in model.tools {
+            tool_section(ui, rows, state, model, &mut events);
+        }
+        if model.tools.is_empty() {
+            rows::card(ui, rows, |ui, rows| {
+                rows::info_row(
+                    ui,
+                    rows,
+                    "No tools found",
+                    Some("No Claude or Codex found on this machine."),
+                    "",
+                );
+            });
+        }
+    }
+    options(ui, rows, model, &mut events);
     events
-}
-
-/// Back plate after the traffic lights, window drag over the rest.
-fn top_bar(ui: &mut Ui, bar: Rect, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
-    crate::chrome::drag_area(ui, bar, ui.scope_id().with("22nd-accounts-drag"));
-    let x = bar.min.x + crate::chrome::traffic_lights_width(twenty2nd_os::Platform::CURRENT) + 18.0;
-    let back = Rect::from_min_max(pos2(x, bar.min.y), pos2(x + 160.0, bar.max.y));
-    let clicked = controls::in_rect(ui, back, false, |ui| {
-        controls::plate(Action::BackFromScreen, None)
-            .shortcut("esc")
-            .small()
-            .show(ui)
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-    });
-    if clicked {
-        events.push(ScreenEvent::Back);
-    }
-    if let Some(busy) = model.busy {
-        ui.painter().text(
-            pos2(bar.max.x - PAD, bar.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{} {busy}", Icon::LoaderCircle),
-            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-            t().faint,
-        );
-    }
-    hline(ui.painter(), bar.max.y - 0.5, bar.x_range(), t().rule);
-}
-
-fn heading(ui: &mut Ui, model: &ScreenModel) {
-    let c = column_row(ui, 92.0);
-    let painter = ui.painter();
-    let title = painter.layout_job(tracked(
-        "ACCOUNTS",
-        fonts::side_title(),
-        t().fg,
-        twenty2nd_ui::tokens::FONT_SIDE_TITLE_TRACKING,
-    ));
-    painter.galley(pos2(c.min.x, c.min.y + 26.0), title, t().fg);
-    let sub = match model.usage {
-        Some(u) if u.enabled => "Sign in, pick a default and watch quota per account.",
-        _ => "Sign in and pick a default per account. Quota is off.",
-    };
-    painter.text(
-        pos2(c.min.x, c.max.y - 14.0),
-        Align2::LEFT_CENTER,
-        sub,
-        mono(11.0),
-        t().faint,
-    );
-}
-
-fn notice(ui: &mut Ui, text: &str) {
-    let c = column_row(ui, 40.0);
-    ui.painter().text(
-        pos2(c.min.x, c.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        mono(11.5),
-        t().waiting,
-    );
 }
 
 fn tool_section(
     ui: &mut Ui,
+    rows: &mut Rows,
     state: &ToolState,
     model: &ScreenModel,
     events: &mut Vec<ScreenEvent>,
 ) {
-    // Section head: tool name, its shared folder, and the add plate.
-    let head = column_row(ui, 40.0);
-    let painter = ui.painter();
-    let name = caption(
-        painter,
-        pos2(head.min.x, head.center().y),
-        state.tool.name(),
-        t().fg,
-    );
-    painter.text(
-        pos2(name.max.x + 12.0, head.center().y),
-        Align2::LEFT_CENTER,
-        state.tool.shared_display(),
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        t().faint,
-    );
-    let add = controls::in_rect(ui, head, true, |ui| {
-        controls::plate(Action::AddAccountRow, None)
-            .small()
-            .show(ui)
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+    let title = display_name(state.tool);
+    let quota_on = model.usage.is_some_and(|u| u.enabled);
+    if state.tool == Tool::Claude && quota_on {
+        rows::section_sub(ui, rows, title, &refresh_note());
+    } else {
+        rows::section(ui, rows, title);
+    }
+    rows::card(ui, rows, |ui, rows| {
+        if state.tool == Tool::Claude {
+            rows::info_row(ui, rows, "MCP servers", Some(MCP_NOTE), "");
+        }
+        let blocks = std::iter::once(Row {
+            state,
+            account: None,
+        })
+        .chain(state.accounts.iter().map(|a| Row {
+            state,
+            account: Some(a),
+        }));
+        for row in blocks {
+            rows::block(ui, rows, title, |ui| account_block(ui, &row, model, events));
+        }
+        if rows::button_row(
+            ui,
+            rows,
+            "Add account",
+            None,
+            &[("Add…", ButtonKind::Primary)],
+        )
+        .is_some()
+        {
+            events.push(ScreenEvent::Add(state.tool));
+        }
     });
-    if add {
-        events.push(ScreenEvent::Add(state.tool));
-    }
-    hline(ui.painter(), head.max.y - 0.5, head.x_range(), t().rule);
-    if state.tool == Tool::Claude {
-        let note = column_row(ui, 26.0);
-        ui.painter().text(
-            pos2(note.min.x + 14.0, note.center().y),
-            Align2::LEFT_CENTER,
-            crate::sidebar::fit(
-                ui.painter(),
-                MCP_NOTE,
-                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-                note.width() - 28.0,
-            ),
-            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-            t().faint,
-        );
-        hline(ui.painter(), note.max.y - 0.5, note.x_range(), t().rule2);
-    }
-    let rows = std::iter::once(Row {
-        state,
-        account: None,
-    })
-    .chain(state.accounts.iter().map(|a| Row {
-        state,
-        account: Some(a),
-    }));
-    for row in rows {
-        account_row(ui, &row, model, events);
-    }
-    ui.add_space(20.0);
 }
 
-fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
+/// A plain button (mockup `.btn`) at `rect`; true when clicked.
+fn button(ui: &mut Ui, rect: Rect, text: &str, id: Id) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let fill = if resp.hovered() {
+        t().secondary_hover
+    } else {
+        t().surface
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, BUTTON_RADIUS, fill);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        mono(12.0),
+        t().ink_on(fill),
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn button_w(ui: &Ui, text: &str) -> f32 {
+    crate::draw::width(ui.painter(), text, mono(12.0)) + 20.0
+}
+
+/// One account: header (logo, name, status, Use / In use), its bars, its notes and actions.
+fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
     let tool = row.state.tool;
+    let w = ui.available_width();
+    let base = Id::unique(("22nd-accounts-block", tool.name(), row.selection_key()));
+
+    // Header.
+    let (head, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    let painter = ui.painter().clone();
+    let logo = match tool {
+        Tool::Claude => Logo::Claude,
+        Tool::Codex => Logo::OpenAi,
+    };
+    let px = if ui.ctx().pixels_per_point() >= 1.5 {
+        32
+    } else {
+        16
+    };
+    let tex = twenty2nd_ui::logos::texture(ui.ctx(), logo, px, t().dark);
+    let logo_r = Rect::from_min_size(pos2(head.min.x, head.min.y + 2.0), Vec2::splat(LOGO));
+    painter.image(
+        tex.id(),
+        logo_r,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    // Right: In use, or Use.
+    let right_w = if row.selected() {
+        let r = painter.text(
+            pos2(head.max.x, head.min.y + 10.0),
+            Align2::RIGHT_CENTER,
+            "In use",
+            mono(12.0),
+            t().dim,
+        );
+        r.width()
+    } else {
+        let bw = button_w(ui, "Use");
+        let b = Rect::from_min_size(pos2(head.max.x - bw, head.min.y), vec2(bw, BTN_H));
+        if button(ui, b, "Use", base.with("use")) {
+            events.push(ScreenEvent::Action(AccountAction::Select(
+                tool,
+                row.selection(),
+            )));
+        }
+        bw
+    };
+    let text_room = (head.width() - TEXT_X - right_w - 12.0).max(20.0);
+    let name = row.name();
+    let name_font = fonts::strong(NAME_SIZE);
+    painter.text(
+        pos2(head.min.x + TEXT_X, head.min.y + 10.0),
+        Align2::LEFT_CENTER,
+        crate::sidebar::fit(&painter, &name, name_font.clone(), text_room),
+        name_font,
+        t().fg,
+    );
+    let name_hit =
+        Rect::from_min_size(pos2(head.min.x, head.min.y), vec2(TEXT_X + text_room, 20.0));
+    ui.interact(name_hit, base.with("name"), Sense::hover())
+        .widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{} {name}", tool.name()))
+        });
+    let detail = row.detail();
+    if !detail.is_empty() {
+        let color = match row.status() {
+            Some(AccountStatus::SignedOut) => t().waiting,
+            _ => t().faint,
+        };
+        painter.text(
+            pos2(head.min.x + TEXT_X, head.min.y + 27.0),
+            Align2::LEFT_CENTER,
+            crate::sidebar::fit(&painter, &detail, mono(SMALL), text_room),
+            mono(SMALL),
+            color,
+        );
+    }
+
+    // Bars.
     let entry = model
         .usage
         .and_then(|u| u.entries.iter().find(|e| e.target == row.target()));
@@ -321,377 +406,215 @@ fn account_row(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<Scr
             reason: "usage quota is not available".to_owned(),
         }
     };
-    let windows = match &cell {
-        QuotaCell::Bars { windows, .. } => windows.len().max(1),
-        QuotaCell::Dash { .. } => 1,
-    };
-    let diverged = row.diverged();
-    let h = ROW_MIN_H.max(windows as f32 * WINDOW_H + 28.0);
-    let c = column_row(ui, h);
-    let left = Rect::from_min_max(c.min, pos2(c.max.x - QUOTA_W, c.max.y));
-    let right = Rect::from_min_max(pos2(c.max.x - QUOTA_W, c.min.y), c.max);
-    if row.selected() {
-        ui.painter().rect_filled(
-            Rect::from_min_size(c.min, vec2(2.0, c.height())),
-            0.0,
-            t().fg,
-        );
-    }
-    // Line 1: icon, name, status badge, default marker.
-    let line1 = Rect::from_min_size(
-        pos2(left.min.x + 14.0, left.min.y + 10.0),
-        vec2(left.width() - 14.0, 24.0),
-    );
-    controls::in_rect(ui, line1, false, |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let icon = if row.account.is_some() {
-            Icon::UserRound
-        } else {
-            Icon::Monitor
-        };
-        ui.label(
-            RichText::new(icon.to_string())
-                .font(fonts::icon(13.0))
-                .color(t().faint),
-        );
-        let name = ui.add(
-            egui::Label::new(
-                RichText::new(row.name())
-                    .font(if row.selected() {
-                        fonts::strong(12.5)
-                    } else {
-                        fonts::body()
-                    })
-                    .color(if row.selected() { t().fg } else { t().dim }),
-            )
-            .truncate()
-            .selectable(false),
-        );
-        name.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Label,
-                true,
-                format!("{} {}", tool.name(), row.name()),
-            )
-        });
-        match row.account {
-            None => {
-                badge(ui, BadgeKind::System);
-            }
-            Some(_) => {
-                badge(ui, controls::account_badge(row.status()));
+    ui.add_space(6.0);
+    match &cell {
+        QuotaCell::Bars { windows, .. } => {
+            for w in windows {
+                bar_line(
+                    ui,
+                    &Bar {
+                        label: w.label.clone(),
+                        pct: Some(w.used_pct),
+                        resets_at: w.resets_at,
+                    },
+                    model.now,
+                );
             }
         }
-        if row.selected() {
-            ui.label(
-                RichText::new(format!("{} default", Icon::Check))
-                    .font(mono(twenty2nd_ui::tokens::FONT_CAP_SIZE))
-                    .color(t().fg),
-            );
-        }
-    });
-    // Line 2: e-mail / status text.
-    let detail = row.detail();
-    if !detail.is_empty() {
-        let color = match row.status() {
-            Some(AccountStatus::SignedOut) => t().waiting,
-            _ => t().faint,
-        };
-        ui.painter().text(
-            pos2(left.min.x + 14.0 + 21.0, left.min.y + 44.0),
-            Align2::LEFT_CENTER,
-            crate::sidebar::fit(
-                ui.painter(),
-                &detail,
-                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-                left.width() - 14.0 - 21.0 - 8.0,
-            ),
-            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-            color,
-        );
-    }
-    // Line 3: actions.
-    let actions = Rect::from_min_size(
-        pos2(left.min.x + 14.0 + 12.0, left.max.y - 32.0),
-        vec2(left.width() - 26.0, 22.0),
-    );
-    let signed_out = matches!(row.status(), Some(AccountStatus::SignedOut));
-    let signed_in = matches!(row.status(), Some(AccountStatus::SignedIn { .. }));
-    controls::in_rect(ui, actions, false, |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        if !row.selected() && controls::button(ui, Action::SetDefault, true).clicked() {
-            events.push(ScreenEvent::Action(AccountAction::Select(
-                tool,
-                row.selection(),
-            )));
-        }
-        let Some(account) = row.account else {
-            return;
-        };
-        if signed_out {
-            if controls::button(ui, Action::LogIn, true).clicked() {
-                events.push(ScreenEvent::Action(AccountAction::LogIn(
-                    tool,
-                    account.id.clone(),
-                )));
-            }
-        } else if controls::button(ui, Action::LogInInline, true).clicked() {
-            events.push(ScreenEvent::Action(AccountAction::LogIn(
-                tool,
-                account.id.clone(),
-            )));
-        }
-        if signed_in && controls::button(ui, Action::LogOutInline, true).clicked() {
-            events.push(ScreenEvent::Action(AccountAction::LogOut(
-                tool,
-                account.id.clone(),
-            )));
-        }
-        if controls::button(ui, Action::RemoveAccountInline, true).clicked() {
-            events.push(ScreenEvent::AskRemove(account.clone()));
-        }
-    });
-    quota_cell(
-        ui,
-        right,
-        &cell,
-        model.now,
-        row.account.is_none() && tool == Tool::Claude,
-    );
-    hline(ui.painter(), c.max.y - 0.5, c.x_range(), t().rule2);
-    // One warning band per diverged entry.
-    let mut ids = Vec::new();
-    for name in diverged {
-        let w = column_row(ui, 34.0);
-        let text = diverged_text(name);
-        ui.painter().text(
-            pos2(w.min.x + 14.0, w.center().y),
-            Align2::LEFT_CENTER,
-            format!("{}  {text}", Icon::TriangleAlert),
-            mono(11.0),
-            t().waiting,
-        );
-        let clicked = controls::in_rect(ui, w, true, |ui| {
-            controls::button(ui, Action::Reshare, true).clicked()
-        });
-        if clicked {
-            ids.push(name.clone());
-        }
-        hline(ui.painter(), w.max.y - 0.5, w.x_range(), t().rule2);
-    }
-    if let Some(a) = row.account {
-        for name in ids {
-            events.push(ScreenEvent::Action(AccountAction::Relink(
-                tool,
-                a.id.clone(),
-                name,
-            )));
-        }
-    }
-}
-
-/// Bar colour by how full the window is.
-pub fn bar_color(pct: u8) -> Color32 {
-    quota::level_color(pct)
-}
-
-fn quota_cell(ui: &mut Ui, rect: Rect, cell: &QuotaCell, now: SystemTime, _system_claude: bool) {
-    let x0 = rect.min.x + 12.0;
-    match cell {
         QuotaCell::Dash { reason } => {
-            let at = pos2(x0, rect.min.y + 20.0);
-            let r = ui
-                .painter()
-                .text(at, Align2::LEFT_CENTER, "—", mono(12.0), t().faint);
-            let hit = Rect::from_min_size(r.min, vec2(QUOTA_W - 12.0, 24.0));
-            ui.interact(
-                hit,
-                ui.scope_id().with(("22nd-quota-dash", rect.min.y as i32)),
-                Sense::hover(),
-            )
-            .on_hover_text(reason);
-            ui.painter().text(
-                pos2(x0 + 22.0, rect.min.y + 20.0),
+            for label in [LABEL_5H, LABEL_WEEK] {
+                bar_line(
+                    ui,
+                    &Bar {
+                        label: label.to_owned(),
+                        pct: None,
+                        resets_at: None,
+                    },
+                    model.now,
+                );
+            }
+            let (line, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+            let painter = ui.painter();
+            painter.text(
+                pos2(line.min.x + TEXT_X, line.center().y),
                 Align2::LEFT_CENTER,
-                crate::sidebar::fit(
-                    ui.painter(),
-                    reason,
-                    mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-                    QUOTA_W - 40.0,
-                ),
-                mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+                crate::sidebar::fit(painter, reason, mono(SMALL), w - TEXT_X),
+                mono(SMALL),
                 t().faint,
             );
         }
-        QuotaCell::Bars { windows, updated } => {
-            for (i, w) in windows.iter().enumerate() {
-                let y = rect.min.y + 20.0 + i as f32 * WINDOW_H;
-                window_line(ui, x0, y, w, now);
+    }
+
+    // Diverged entries: a note and Re-share each.
+    for name in row.diverged() {
+        ui.add_space(4.0);
+        let (line, _) = ui.allocate_exact_size(vec2(w, BTN_H), Sense::hover());
+        let bw = button_w(ui, "Re-share");
+        let b = Rect::from_min_size(pos2(line.max.x - bw, line.min.y), vec2(bw, BTN_H));
+        let painter = ui.painter();
+        painter.text(
+            pos2(line.min.x + TEXT_X, line.center().y),
+            Align2::LEFT_CENTER,
+            crate::sidebar::fit(
+                painter,
+                &format!("{}  {}", Icon::TriangleAlert, diverged_text(name)),
+                mono(SMALL),
+                line.width() - TEXT_X - bw - 8.0,
+            ),
+            mono(SMALL),
+            t().waiting,
+        );
+        if button(ui, b, "Re-share", base.with(("reshare", name))) {
+            if let Some(a) = row.account {
+                events.push(ScreenEvent::Action(AccountAction::Relink(
+                    tool,
+                    a.id.clone(),
+                    name.clone(),
+                )));
             }
-            let _ = updated;
         }
+    }
+
+    // Actions (22nd accounts only).
+    let Some(account) = row.account else {
+        return;
+    };
+    ui.add_space(6.0);
+    let (line, _) = ui.allocate_exact_size(vec2(w, BTN_H), Sense::hover());
+    let signed_in = matches!(row.status(), Some(AccountStatus::SignedIn { .. }));
+    let mut x = line.min.x + TEXT_X;
+    let mut next = |ui: &mut Ui, text: &str, key: &str| -> bool {
+        let bw = button_w(ui, text);
+        let b = Rect::from_min_size(pos2(x, line.min.y), vec2(bw, BTN_H));
+        x += bw + 6.0;
+        button(ui, b, text, base.with(key))
+    };
+    if next(ui, "Log in", "login") {
+        events.push(ScreenEvent::Action(AccountAction::LogIn(
+            tool,
+            account.id.clone(),
+        )));
+    }
+    if signed_in && next(ui, "Log out", "logout") {
+        events.push(ScreenEvent::Action(AccountAction::LogOut(
+            tool,
+            account.id.clone(),
+        )));
+    }
+    if next(ui, "Remove…", "remove") {
+        events.push(ScreenEvent::AskRemove(account.clone()));
     }
 }
 
-fn window_line(ui: &mut Ui, x0: f32, y: f32, w: &Window, now: SystemTime) {
+impl Row<'_> {
+    /// A stable key for the block's widget ids.
+    fn selection_key(&self) -> String {
+        self.account
+            .map_or_else(|| "system".to_owned(), |a| a.id.to_string())
+    }
+}
+
+/// One window: label, bar, percent coloured by level (`—` in `faint` on a grey empty bar
+/// when unknown), time to reset (none without `resets_at`).
+fn bar_line(ui: &mut Ui, b: &Bar, now: SystemTime) {
+    let w = ui.available_width();
+    let (line, _) = ui.allocate_exact_size(vec2(w, BAR_LINE_H), Sense::hover());
     let painter = ui.painter();
+    let x0 = line.min.x + TEXT_X;
+    let y = line.center().y;
     painter.text(
         pos2(x0, y),
         Align2::LEFT_CENTER,
-        crate::sidebar::fit(
-            painter,
-            &w.label,
-            mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-            52.0,
-        ),
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
+        crate::sidebar::fit(painter, &b.label, mono(SMALL), BAR_LABEL_W - 6.0),
+        mono(SMALL),
         t().dim,
     );
-    let bar = Rect::from_min_size(pos2(x0 + 58.0, y - BAR_H / 2.0), vec2(BAR_W, BAR_H));
-    painter.rect_filled(bar, 0.0, t().surface);
-    let fill = Rect::from_min_size(bar.min, vec2(BAR_W * f32::from(w.used_pct) / 100.0, BAR_H));
-    painter.rect_filled(fill, 0.0, bar_color(w.used_pct));
-    painter.text(
-        pos2(bar.max.x + 8.0, y),
-        Align2::LEFT_CENTER,
-        format!("{}%", w.used_pct),
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        t().fg,
-    );
-    let reset = quota::reset_text(w.resets_at, now);
-    painter.text(
-        pos2(bar.max.x + 48.0, y),
-        Align2::LEFT_CENTER,
-        reset,
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        t().faint,
-    );
-}
-
-fn settings_section(ui: &mut Ui, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
-    let head = column_row(ui, 40.0);
-    caption(
-        ui.painter(),
-        pos2(head.min.x, head.center().y),
-        "usage quota",
-        t().fg,
-    );
-    let updated = model
-        .usage
-        .and_then(|u| quota::last_updated(&u.entries))
-        .map(|t| format!("updated {}", quota::clock_of(t)))
-        .unwrap_or_else(|| "updated —".to_owned());
-    let refresh = controls::in_rect(ui, head, true, |ui| {
-        let clicked = controls::plate(Action::RefreshQuota, None)
-            .small()
-            .show(ui)
-            .on_hover_text("Asks for fresh numbers; the service spaces and backs off requests")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(updated)
-                .font(mono(twenty2nd_ui::tokens::FONT_CAP_SIZE))
-                .color(t().faint),
-        );
-        clicked
-    });
-    if refresh {
-        events.push(ScreenEvent::RefreshQuota);
-    }
-    hline(ui.painter(), head.max.y - 0.5, head.x_range(), t().rule);
-    let (enabled, keychain) = model
-        .usage
-        .map_or((false, false), |u| (u.enabled, u.claude_keychain));
-    let available = model.usage.is_some();
-    if let Some(on) = switch_row(
-        ui,
-        "Usage quota",
-        "Shows how much of each account's 5h / weekly limit is used.",
-        enabled,
-        available,
-        56.0,
-    ) {
-        events.push(ScreenEvent::SetEnabled(on));
-    }
-    if let Some(on) = switch_row(
-        ui,
-        "Read Claude token from Keychain",
-        KEYCHAIN_NOTE,
-        keychain,
-        available,
-        84.0,
-    ) {
-        events.push(ScreenEvent::SetClaudeKeychain(on));
-    }
-}
-
-/// A row with a label, a note under it and an ON / OFF switch at the right. `Some(new)` when
-/// clicked.
-fn switch_row(
-    ui: &mut Ui,
-    label: &str,
-    note: &str,
-    on: bool,
-    enabled: bool,
-    h: f32,
-) -> Option<bool> {
-    let c = column_row(ui, h);
-    ui.painter().rect_filled(c, 0.0, t().card);
-    let switch_w = 64.0;
-    let text_w = c.width() - switch_w - 3.0 * 14.0;
-    ui.painter().text(
-        pos2(c.min.x + 14.0, c.min.y + 18.0),
-        Align2::LEFT_CENTER,
-        label,
-        fonts::strong(12.5),
-        t().fg,
-    );
-    let galley = ui.painter().layout(
-        note.to_owned(),
-        mono(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        t().faint,
-        text_w,
-    );
-    ui.painter()
-        .galley(pos2(c.min.x + 14.0, c.min.y + 32.0), galley, t().faint);
-    let sw = Rect::from_min_size(
-        pos2(c.max.x - 14.0 - switch_w, c.min.y + 8.0),
-        vec2(switch_w, 22.0),
-    );
-    let resp = ui.interact(
-        sw,
-        ui.scope_id().with(("22nd-switch", label)),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
-    let (fill, fg, text) = if on {
-        (t().running, t().ink_on(t().running), "ON")
-    } else {
-        (t().surface, t().dim, "OFF")
+    let bar_x = x0 + BAR_LABEL_W;
+    let bar_w = (line.max.x - bar_x - PCT_W - RESET_W).max(40.0);
+    let bar = Rect::from_min_size(pos2(bar_x, y - BAR_H / 2.0), vec2(bar_w, BAR_H));
+    quota::draw_bar(painter, bar, b.pct);
+    let (text, color) = match b.pct {
+        Some(p) => (format!("{p}%"), quota::level_color(p)),
+        None => ("—".to_owned(), t().faint),
     };
-    let fill = if enabled { fill } else { t().surface };
-    ui.painter().rect_filled(sw, 0.0, fill);
-    let galley = ui.painter().layout_job(tracked(
+    painter.text(
+        pos2(bar.max.x + PCT_W - 4.0, y),
+        Align2::RIGHT_CENTER,
         text,
-        fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        fg,
-        FONT_CAP_TRACKING,
-    ));
-    let at = Align2::CENTER_CENTER.anchor_size(sw.center(), galley.size());
-    ui.painter().galley(at.min, galley, fg);
-    hline(ui.painter(), c.max.y - 0.5, c.x_range(), t().rule2);
-    if enabled
-        && resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-    {
-        Some(!on)
-    } else {
-        None
+        mono(SMALL),
+        color,
+    );
+    let reset = quota::reset_text(b.resets_at, now);
+    if !reset.is_empty() {
+        painter.text(
+            pos2(line.max.x, y),
+            Align2::RIGHT_CENTER,
+            crate::sidebar::fit(painter, &reset, mono(SMALL), RESET_W - 8.0),
+            mono(SMALL),
+            t().faint,
+        );
     }
+}
+
+fn options(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel, events: &mut Vec<ScreenEvent>) {
+    rows::section(ui, rows, "Options");
+    rows::card(ui, rows, |ui, rows| {
+        let mut show = model.options.show_in_status_bar;
+        if rows::toggle_row(ui, rows, "Show quota in status bar", None, &mut show) {
+            events.push(ScreenEvent::ShowQuota(show));
+        }
+        let mut level = model.options.warning_level;
+        let labels = warning_options(level);
+        let choices: Vec<(u8, &str)> = labels.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        if rows::dropdown_row(
+            ui,
+            rows,
+            "Quota warning level",
+            Some("Yellow dot on ⚙"),
+            &mut level,
+            &choices,
+        ) {
+            events.push(ScreenEvent::WarningLevel(level));
+        }
+        if let Some(usage) = model.usage {
+            let mut enabled = usage.enabled;
+            if rows::toggle_row(
+                ui,
+                rows,
+                "Usage quota",
+                Some("Shows how much of each account's 5h / weekly limit is used."),
+                &mut enabled,
+            ) {
+                events.push(ScreenEvent::SetEnabled(enabled));
+            }
+            if model.options.keychain_row {
+                let mut keychain = usage.claude_keychain;
+                if rows::toggle_row(
+                    ui,
+                    rows,
+                    "Read Claude token from Keychain",
+                    Some(KEYCHAIN_NOTE),
+                    &mut keychain,
+                ) {
+                    events.push(ScreenEvent::SetClaudeKeychain(keychain));
+                }
+            }
+        }
+        let updated = model
+            .usage
+            .and_then(|u| quota::last_updated(&u.entries))
+            .map(|t| format!("updated {}", quota::clock_of(t)))
+            .unwrap_or_else(|| "updated —".to_owned());
+        if rows::button_row(
+            ui,
+            rows,
+            "Quota",
+            Some(&updated),
+            &[("Refresh", ButtonKind::Plain)],
+        )
+        .is_some()
+        {
+            events.push(ScreenEvent::RefreshQuota);
+        }
+    });
 }

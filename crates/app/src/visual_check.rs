@@ -352,3 +352,102 @@ fn title_row_shows_tab_capsules() {
         }
     }
 }
+
+/// Glass (Task 9): the sidebar and title row take the translucent tint, while everything in
+/// the pane / group region stays fully opaque; the frame audit still passes.
+#[test]
+fn glass_fills_keep_panes_opaque() {
+    let size = egui::vec2(1440.0, 900.0);
+    let mut h = main_state();
+    h.view.set_glass(true);
+    let out = shot(&mut h, size, 1.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        h.view.platform,
+        false,
+    );
+    let tint = Color32::from_rgba_unmultiplied(
+        t().bg.r(),
+        t().bg.g(),
+        t().bg.b(),
+        twenty2nd_ui::style::glass_alpha(t()),
+    );
+    let shapes = flat(&out);
+    let rects: Vec<&egui::epaint::RectShape> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let sidebar = rects
+        .iter()
+        .find(|r| r.fill == tint && r.rect.contains_rect(frame.sidebar))
+        .expect("the tinted fill behind the sidebar");
+    assert!(sidebar.fill.a() >= crate::glass::GLASS_TINT_ALPHA && sidebar.fill.a() < 255);
+    // Nothing opaque covers the sidebar or the title row: the chrome's own `bg` gives way.
+    for area in [frame.sidebar, frame.title_cell, frame.tabbar] {
+        assert!(
+            !rects.iter().any(|r| r.fill.a() == 255 && r.rect.contains_rect(area)),
+            "an opaque fill over {area:?}"
+        );
+    }
+    assert!(
+        rects
+            .iter()
+            .any(|r| r.fill == tint && r.rect.contains_rect(frame.title_cell.union(frame.tabbar))),
+        "the title row is tinted too"
+    );
+    // The pane region: the opaque window fill under it, and no see-through fill on it.
+    let main = frame.main;
+    assert!(
+        rects
+            .iter()
+            .any(|r| r.fill == t().window && r.fill.a() == 255 && r.rect.contains_rect(main)),
+        "opaque window fill behind the panes"
+    );
+    let mut fills = 0;
+    for s in &shapes {
+        let (fill, rect) = match s {
+            Shape::Rect(r) => (r.fill, r.rect),
+            Shape::Path(p) => (p.fill, p.visual_bounding_rect()),
+            _ => continue,
+        };
+        if fill.a() > 0 && main.contains_rect(rect) {
+            fills += 1;
+            assert_eq!(fill.a(), 255, "{s:?} in the pane region");
+        }
+    }
+    assert!(fills >= 2, "pane fills seen: {fills}");
+    check(&out, 1.0, h.view.platform);
+}
+
+/// Classic draws today's frame: no tint anywhere, the window fill over the whole main column
+/// (title row's tab bar included), and the existing audit passes unchanged.
+#[test]
+fn classic_frame_unchanged() {
+    let size = egui::vec2(1440.0, 900.0);
+    let mut h = main_state();
+    let out = shot(&mut h, size, 1.0);
+    let frame = chrome::frame_layout(
+        Rect::from_min_size(egui::Pos2::ZERO, size),
+        h.view.platform,
+        false,
+    );
+    let shapes = flat(&out);
+    for s in &shapes {
+        if let Shape::Rect(r) = s {
+            let a = r.fill.a();
+            assert!(
+                !(crate::glass::GLASS_TINT_ALPHA..255).contains(&a),
+                "a Glass tint in Classic: {s:?}"
+            );
+        }
+    }
+    let column = frame.tabbar.union(frame.main);
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+        if r.fill == t().window && r.rect.contains_rect(column))));
+    for ppp in [1.0, 1.5, 2.0] {
+        check(&shot(&mut h, size, ppp), ppp, h.view.platform);
+    }
+}

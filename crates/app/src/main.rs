@@ -4,6 +4,7 @@
 mod accounts_panel;
 mod accounts_screen;
 mod accounts_view;
+mod app_icon;
 mod band;
 mod bundle_paths;
 mod chrome;
@@ -19,7 +20,9 @@ mod draw;
 #[cfg(test)]
 #[allow(dead_code, reason = "parts used by the dialog tests")]
 mod fake_backend;
+mod file_pick;
 mod find_bar;
+mod glass;
 mod group_view;
 mod groups;
 mod jobs;
@@ -33,6 +36,8 @@ mod quota_popover;
 mod raster;
 mod selection;
 mod session_accounts;
+mod settings;
+mod settings_window;
 mod shortcuts;
 mod sidebar;
 mod status_line;
@@ -41,10 +46,12 @@ mod terminal_view;
 #[cfg(test)]
 mod test_env;
 mod theme;
+mod theme_store;
+mod update_check;
 mod wiring;
 mod workspace_view;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use twenty2nd_proto::paths::Paths;
@@ -64,34 +71,59 @@ struct App {
     #[cfg(unix)]
     paths: Paths,
     quit: daemon_gate::QuitGuard,
-    /// Light, Dark or Auto (`TWENTY2ND_SCHEME` until Settings), applied every frame whatever
-    /// the stage, so the daemon gate follows it too.
-    scheme: theme::Scheme,
+    /// `settings.json`, shared with the view; the daemon gate takes its scheme and themes from
+    /// it (the view applies them itself once running).
+    #[cfg(unix)]
+    settings: settings::SharedSettings,
+    /// Puts Glass on and off once per change, two frames each way.
+    glass: glass::GlassSync,
+    vibrancy: glass::PlatformVibrancy,
 }
 
 impl App {
     #[cfg(unix)]
     fn start(&mut self, ctx: &egui::Context, wiring: wiring::Wiring) {
         self.quit = daemon_gate::QuitGuard::new(wiring.in_process);
-        self.stage = Stage::Running(Box::new(start_view(ctx, wiring, &self.paths)));
+        self.stage = Stage::Running(Box::new(start_view(
+            ctx,
+            wiring,
+            &self.paths,
+            Arc::clone(&self.settings),
+        )));
     }
 }
 
 /// The workspace on `wiring`, with accounts when `$HOME` is known.
-fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> WorkspaceView {
+fn start_view(
+    ctx: &egui::Context,
+    wiring: wiring::Wiring,
+    paths: &Paths,
+    settings: settings::SharedSettings,
+) -> WorkspaceView {
     let wiring::Wiring {
         backend,
         ws,
         epoch,
         scope,
         banner,
-        in_process: _,
+        in_process,
     } = wiring;
     let repaint = ctx.clone();
     backend.set_wakeup(Arc::new(move || repaint.request_repaint()));
-    let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout());
+    // Read once: the toggle takes effect next launch.
+    let reopen = settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reopen_on_launch;
+    let mut view = WorkspaceView::new(ctx, backend, ws, paths.layout(), reopen);
+    view.set_settings(settings, paths.root.clone());
+    view.set_updates(update_check::UpdateChecker::new(Arc::new(
+        update_check::CurlSource::default(),
+    )));
+    view.start_update_check(update_check::now_unix());
     view.set_epoch_source(epoch, scope);
     view.set_banner(banner);
+    view.set_in_process(in_process);
     view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
     if let Some(home) = wiring::accounts(paths) {
         let probe = accounts_panel::login_path_probe();
@@ -111,22 +143,40 @@ fn start_view(ctx: &egui::Context, wiring: wiring::Wiring, paths: &Paths) -> Wor
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::t().bg.to_normalized_gamma_f32()
+        glass::clear_color(self.glass.see_through(), theme::t())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let close = ctx.input(|i| i.viewport().close_requested());
-        theme::apply(&ctx, self.scheme);
         match &mut self.stage {
             #[cfg(unix)]
             Stage::Gate(gate) => {
+                let prefs = self
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefs(theme::scheme_override());
+                theme::apply_with(&ctx, prefs.scheme, prefs.themes);
                 if let Some(wiring) = gate.ui(ui) {
                     self.start(&ctx, wiring);
                 }
             }
             Stage::Running(view) => {
+                // Glass from the last frame's settings and theme (this frame's are read in
+                // `view.ui`), so the view draws for the clear colour this frame gets.
+                let want = view.glass_wanted() && glass::supported();
+                let dark = glass::glass_dark(theme::t());
+                if self.glass.sync(frame, want, dark, &mut self.vibrancy) {
+                    ctx.request_repaint();
+                }
+                view.set_glass(self.glass.see_through());
                 view.ui(ui);
+                // A change made this frame (Settings, the scheme) is applied on the next.
+                let want = view.glass_wanted() && glass::supported();
+                if !self.glass.settled(want, glass::glass_dark(theme::t())) {
+                    ctx.request_repaint();
+                }
                 if close && self.quit.on_close_requested(view.terminal_count()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
@@ -202,10 +252,13 @@ fn log_run_result(root: &std::path::Path, result: eframe::Result) -> eframe::Res
     result
 }
 
-/// The 256 px app icon (the bundle uses `22nd.icns`; this one is for `cargo run`).
-fn app_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/22nd-256.png"))
-        .unwrap_or_default()
+/// The window icon at start (the bundle's Finder icon is `22nd.icns`): an explicit scheme
+/// (`TWENTY2ND_SCHEME`, else the saved one) decides Auto's variant; Auto's system look is
+/// assumed dark and the first frame corrects it.
+fn startup_icon(settings: &settings::SharedSettings) -> egui::IconData {
+    let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+    let scheme = theme::scheme_override().unwrap_or(s.scheme);
+    app_icon::icon_data(app_icon::startup_variant(s.app_icon, scheme))
 }
 
 #[cfg_attr(
@@ -240,12 +293,12 @@ fn main() -> eframe::Result {
     install_panic_log(paths.root.clone());
     #[cfg(windows)]
     let log_root = paths.root.clone();
+    // Imported themes first, so the stored choice resolves on the first frame.
+    theme_store::ThemeStore::new(&paths.root).load_all();
+    let settings: settings::SharedSettings =
+        Arc::new(Mutex::new(settings::Settings::load(&paths.root)));
     // Before the window opens, so connecting never stalls a frame.
     let startup = wiring::make(&args, &paths);
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(unused_mut, reason = "menu is macOS only")
-    )]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("22nd")
@@ -254,9 +307,12 @@ fn main() -> eframe::Result {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_icon(app_icon()),
+            .with_icon(startup_icon(&settings))
+            // Glass needs a see-through window; Classic clears it to the opaque theme colour.
+            .with_transparent(glass::supported()),
         ..Default::default()
     };
+    glass::watch_surfaces(&mut options);
     #[cfg(target_os = "macos")]
     if !startup.keeps_default_menu() {
         // Terminals may live in this process: the menu's Quit would exit without asking.
@@ -274,7 +330,7 @@ fn main() -> eframe::Result {
             let (stage, quit) = match startup {
                 wiring::Startup::Ready(wiring) => {
                     let quit = daemon_gate::QuitGuard::new(wiring.in_process);
-                    let view = start_view(&cc.egui_ctx, wiring, &paths);
+                    let view = start_view(&cc.egui_ctx, wiring, &paths, Arc::clone(&settings));
                     (Stage::Running(Box::new(view)), quit)
                 }
                 #[cfg(unix)]
@@ -288,7 +344,10 @@ fn main() -> eframe::Result {
                 #[cfg(unix)]
                 paths,
                 quit,
-                scheme: theme::scheme_from_env(),
+                #[cfg(unix)]
+                settings,
+                glass: glass::GlassSync::default(),
+                vibrancy: glass::PlatformVibrancy::default(),
             };
             Ok(Box::new(app))
         }),

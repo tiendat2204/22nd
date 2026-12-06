@@ -1,0 +1,756 @@
+//! `settings.json`: the owner's UI preferences (spec call 4), loaded once, shared with the
+//! view and saved with a debounce. Holds no account data. `notify.json` and `layout.json`
+//! keep their own jobs.
+//!
+//! Loading is per key: a wrong-typed or out-of-range value costs only that field (it falls
+//! back to its default or clamps), unknown keys are kept in `extra` and written back, and a
+//! file that is not a JSON object (or not UTF-8) is moved aside to `settings.json.bad`. A file
+//! that exists but cannot be read (permissions, a Windows sharing lock) gives the defaults
+//! with `unreadable` set, and the view then never saves over it this run.
+//!
+//! Adding a field: the struct, `Default`, one line in `Settings::from_map`, and `Prefs` plus
+//! `Settings::prefs` when the view reads it per frame.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::app_icon::AppIcon;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use twenty2nd_ui::theme::Theme;
+use twenty2nd_ui::themes::{pair, ThemePair};
+
+use crate::update_check::{LastCheck, UpdateChannel};
+
+pub use twenty2nd_ui::fonts::UiTextSize;
+pub use twenty2nd_ui::theme::Scheme;
+
+pub const SETTINGS_VERSION: u32 = 1;
+/// The terminal font size range, in points.
+pub const FONT_MIN: f32 = 10.0;
+pub const FONT_MAX: f32 = 24.0;
+/// Inactive-pane dimming percentages: 100 is off.
+const DIM_MIN: u8 = 30;
+const DIM_MAX: u8 = 100;
+const QUOTA_MIN: u8 = 50;
+/// The largest level the dropdown offers (`accounts_screen::WARNING_LEVELS`).
+const QUOTA_MAX: u8 = 90;
+
+pub type SharedSettings = Arc<Mutex<Settings>>;
+
+/// Serde for [`Scheme`] (the ui crate has no serde): `auto`, `light`, `dark`.
+mod scheme_serde {
+    use super::Scheme;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Scheme, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Scheme::Auto => "auto",
+            Scheme::Light => "light",
+            Scheme::Dark => "dark",
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Scheme, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "auto" => Ok(Scheme::Auto),
+            "light" => Ok(Scheme::Light),
+            "dark" => Ok(Scheme::Dark),
+            other => Err(serde::de::Error::custom(format!("unknown scheme {other}"))),
+        }
+    }
+}
+
+/// Serde for [`UiTextSize`]: `small`, `medium`, `large`.
+mod text_size_serde {
+    use super::UiTextSize;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &UiTextSize, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            UiTextSize::Small => "small",
+            UiTextSize::Medium => "medium",
+            UiTextSize::Large => "large",
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<UiTextSize, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "small" => Ok(UiTextSize::Small),
+            "medium" => Ok(UiTextSize::Medium),
+            "large" => Ok(UiTextSize::Large),
+            other => Err(serde::de::Error::custom(format!("unknown size {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabBarPosition {
+    Above,
+    Left,
+    Right,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    Always,
+    OnHover,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabIcons {
+    Always,
+    ActiveOnly,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneStyle {
+    Comfortable,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outline {
+    Accent,
+    White,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+/// The window material (spec §9): Glass only where the spike passed (`glass::supported`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceStyle {
+    #[default]
+    Classic,
+    Glass,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub version: u32,
+    #[serde(with = "scheme_serde")]
+    pub scheme: Scheme,
+    #[serde(with = "text_size_serde")]
+    pub ui_text_size: UiTextSize,
+    pub tab_bar_position: TabBarPosition,
+    pub tab_bar_behaviour: Visibility,
+    pub status_on_tabs: bool,
+    pub coloured_tab_icons: TabIcons,
+    pub pane_style: PaneStyle,
+    pub pane_header: Visibility,
+    pub active_outline: Outline,
+    /// `None`: the theme's default (`Theme::inactive_dim`); else 30..=100, 100 is off.
+    pub inactive_dimming: Option<u8>,
+    pub reopen_on_launch: bool,
+    pub font_size: f32,
+    pub improve_contrast: bool,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub show_quota_in_status_bar: bool,
+    pub quota_warning_level: u8,
+    // Phase 4: themes.
+    /// The Dark scheme's theme id. Kept as written even when no such theme exists (an imported
+    /// file was removed, or a newer build wrote it): it then resolves to 22nd Dark, and the id
+    /// is only replaced when the owner picks a theme.
+    pub dark_theme: String,
+    /// The Light scheme's theme id; like `dark_theme`, falling back to 22nd Light.
+    pub light_theme: String,
+    /// Off: the chosen themes' terminal colours and accent on 22nd Dark's or Light's chrome.
+    pub tint_with_theme: bool,
+    // Phase 4: updates. Not in `Prefs`: the General page reads these, and the view reads the
+    // update checker.
+    pub update_channel: UpdateChannel,
+    pub auto_update_check: bool,
+    /// The last successful check; `None` until one worked.
+    pub last_update_check: Option<LastCheck>,
+    /// The app icon (Dock / taskbar); Auto follows the colour scheme.
+    pub app_icon: AppIcon,
+    /// Classic or Glass; Glass draws only where `glass::supported()` (else Classic is used and
+    /// the stored value kept).
+    pub interface_style: InterfaceStyle,
+    /// The file existed but could not be read: these are the defaults, and saving them would
+    /// overwrite the owner's file, so the view does not save this run. Never written.
+    #[serde(skip)]
+    pub unreadable: bool,
+    /// Keys this version does not know, written back untouched.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            version: SETTINGS_VERSION,
+            scheme: Scheme::Auto,
+            ui_text_size: UiTextSize::Medium,
+            tab_bar_position: TabBarPosition::Above,
+            tab_bar_behaviour: Visibility::Always,
+            status_on_tabs: true,
+            coloured_tab_icons: TabIcons::Always,
+            pane_style: PaneStyle::Comfortable,
+            pane_header: Visibility::Always,
+            active_outline: Outline::Accent,
+            inactive_dimming: None,
+            reopen_on_launch: true,
+            font_size: 14.0,
+            improve_contrast: true,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
+            show_quota_in_status_bar: true,
+            quota_warning_level: 80,
+            dark_theme: "22nd-dark".to_owned(),
+            light_theme: "22nd-light".to_owned(),
+            tint_with_theme: true,
+            update_channel: UpdateChannel::Stable,
+            auto_update_check: true,
+            last_update_check: None,
+            app_icon: AppIcon::Auto,
+            interface_style: InterfaceStyle::Classic,
+            unreadable: false,
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Remove `key` from `map` and read it with `read`; `None` when absent or unreadable.
+fn take<T>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    read: impl FnOnce(Value) -> Result<T, serde_json::Error>,
+) -> Option<T> {
+    map.remove(key).and_then(|v| read(v).ok())
+}
+
+fn take_as<T: serde::de::DeserializeOwned>(map: &mut Map<String, Value>, key: &str) -> Option<T> {
+    take(map, key, serde_json::from_value)
+}
+
+fn take_number(map: &mut Map<String, Value>, key: &str) -> Option<f64> {
+    take_as::<f64>(map, key)
+}
+
+fn round_half(v: f32) -> f32 {
+    (v * 2.0).round() / 2.0
+}
+
+fn clamp_font(v: f32) -> f32 {
+    round_half(v).clamp(FONT_MIN, FONT_MAX)
+}
+
+fn clamp_percent(v: f64, min: u8, max: u8) -> u8 {
+    v.round().clamp(f64::from(min), f64::from(max)) as u8
+}
+
+static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+impl Settings {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join("settings.json")
+    }
+
+    /// The settings in `root/settings.json`; see the module docs for what a damaged file does.
+    pub fn load(root: &Path) -> Settings {
+        let path = Self::path(root);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) => {
+                eprintln!("22nd: reading settings.json failed ({e}); not saving over it");
+                return Settings {
+                    unreadable: true,
+                    ..Settings::default()
+                };
+            }
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => {
+                let version = map.get("version").and_then(Value::as_u64).unwrap_or(1);
+                if version > u64::from(SETTINGS_VERSION) {
+                    let backup = root.join(format!("settings.json.v{version}.bak"));
+                    if !backup.exists() {
+                        if let Err(e) = std::fs::copy(&path, &backup) {
+                            eprintln!("22nd: backing up settings.json failed: {e}");
+                        }
+                    }
+                }
+                Settings::from_map(map)
+            }
+            _ => {
+                let bad = root.join("settings.json.bad");
+                if let Err(e) = std::fs::rename(&path, &bad) {
+                    eprintln!("22nd: moving a damaged settings.json aside failed: {e}");
+                }
+                Settings::default()
+            }
+        }
+    }
+
+    /// One line per field: its default when the key is missing or wrong, clamped when a number.
+    fn from_map(mut m: Map<String, Value>) -> Settings {
+        let d = Settings::default();
+        m.remove("version");
+        let s = Settings {
+            version: SETTINGS_VERSION,
+            scheme: take(&mut m, "scheme", scheme_serde::deserialize).unwrap_or(d.scheme),
+            ui_text_size: take(&mut m, "ui_text_size", text_size_serde::deserialize)
+                .unwrap_or(d.ui_text_size),
+            tab_bar_position: take_as(&mut m, "tab_bar_position").unwrap_or(d.tab_bar_position),
+            tab_bar_behaviour: take_as(&mut m, "tab_bar_behaviour").unwrap_or(d.tab_bar_behaviour),
+            status_on_tabs: take_as(&mut m, "status_on_tabs").unwrap_or(d.status_on_tabs),
+            coloured_tab_icons: take_as(&mut m, "coloured_tab_icons")
+                .unwrap_or(d.coloured_tab_icons),
+            pane_style: take_as(&mut m, "pane_style").unwrap_or(d.pane_style),
+            pane_header: take_as(&mut m, "pane_header").unwrap_or(d.pane_header),
+            active_outline: take_as(&mut m, "active_outline").unwrap_or(d.active_outline),
+            inactive_dimming: take_number(&mut m, "inactive_dimming")
+                .map(|v| clamp_percent(v, DIM_MIN, DIM_MAX)),
+            reopen_on_launch: take_as(&mut m, "reopen_on_launch").unwrap_or(d.reopen_on_launch),
+            font_size: take_number(&mut m, "font_size")
+                .map_or(d.font_size, |v| clamp_font(v as f32)),
+            improve_contrast: take_as(&mut m, "improve_contrast").unwrap_or(d.improve_contrast),
+            cursor_style: take_as(&mut m, "cursor_style").unwrap_or(d.cursor_style),
+            cursor_blink: take_as(&mut m, "cursor_blink").unwrap_or(d.cursor_blink),
+            show_quota_in_status_bar: take_as(&mut m, "show_quota_in_status_bar")
+                .unwrap_or(d.show_quota_in_status_bar),
+            quota_warning_level: take_number(&mut m, "quota_warning_level")
+                .map_or(d.quota_warning_level, |v| {
+                    clamp_percent(v, QUOTA_MIN, QUOTA_MAX)
+                }),
+            dark_theme: take_as(&mut m, "dark_theme").unwrap_or(d.dark_theme),
+            light_theme: take_as(&mut m, "light_theme").unwrap_or(d.light_theme),
+            tint_with_theme: take_as(&mut m, "tint_with_theme").unwrap_or(d.tint_with_theme),
+            update_channel: take_as(&mut m, "update_channel").unwrap_or(d.update_channel),
+            auto_update_check: take_as(&mut m, "auto_update_check").unwrap_or(d.auto_update_check),
+            last_update_check: take_as(&mut m, "last_update_check"),
+            app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
+            interface_style: take_as(&mut m, "interface_style").unwrap_or(d.interface_style),
+            unreadable: false,
+            extra: Map::new(),
+        };
+        Settings { extra: m, ..s }
+    }
+
+    /// Write `root/settings.json` (version 1, pretty) through a temp file in the same folder.
+    pub fn save(&self, root: &Path) -> io::Result<()> {
+        let mut value = serde_json::to_value(self).map_err(io::Error::other)?;
+        if let Some(map) = value.as_object_mut() {
+            map.insert("version".into(), SETTINGS_VERSION.into());
+        }
+        let mut json = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
+        json.push(b'\n');
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = root.join(format!("settings.json.tmp-{}-{n}", std::process::id()));
+        let written = (|| {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, Self::path(root))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    /// Change the terminal font size by `by` points within `FONT_MIN..=FONT_MAX`; false when
+    /// that leaves it unchanged.
+    pub fn step_font_size(&mut self, by: f32) -> bool {
+        let next = clamp_font(self.font_size + by);
+        let changed = next != self.font_size;
+        self.font_size = next;
+        changed
+    }
+
+    /// The per-frame copy; `scheme_override` (`TWENTY2ND_SCHEME`) beats the saved scheme.
+    pub fn prefs(&self, scheme_override: Option<Scheme>) -> Prefs {
+        Prefs {
+            scheme: scheme_override.unwrap_or(self.scheme),
+            ui_text_size: self.ui_text_size,
+            tab_bar_position: self.tab_bar_position,
+            tab_bar_behaviour: self.tab_bar_behaviour,
+            status_on_tabs: self.status_on_tabs,
+            coloured_tab_icons: self.coloured_tab_icons,
+            pane_style: self.pane_style,
+            pane_header: self.pane_header,
+            active_outline: self.active_outline,
+            inactive_dimming: self.inactive_dimming,
+            reopen_on_launch: self.reopen_on_launch,
+            font_size: self.font_size,
+            improve_contrast: self.improve_contrast,
+            cursor_style: self.cursor_style,
+            cursor_blink: self.cursor_blink,
+            show_quota_in_status_bar: self.show_quota_in_status_bar,
+            quota_warning_level: self.quota_warning_level,
+            themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
+            app_icon: self.app_icon,
+            interface_style: self.interface_style,
+        }
+    }
+}
+
+/// Every setting the main window reads, as one `Copy` value it takes each frame (one lock per
+/// frame).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prefs {
+    /// Already resolved through the `TWENTY2ND_SCHEME` override.
+    pub scheme: Scheme,
+    pub ui_text_size: UiTextSize,
+    pub tab_bar_position: TabBarPosition,
+    pub tab_bar_behaviour: Visibility,
+    pub status_on_tabs: bool,
+    pub coloured_tab_icons: TabIcons,
+    pub pane_style: PaneStyle,
+    pub pane_header: Visibility,
+    pub active_outline: Outline,
+    pub inactive_dimming: Option<u8>,
+    pub reopen_on_launch: bool,
+    pub font_size: f32,
+    pub improve_contrast: bool,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub show_quota_in_status_bar: bool,
+    pub quota_warning_level: u8,
+    // Phase 4.
+    /// The chosen dark and light themes (unknown ids already fallen back, tint applied).
+    pub themes: ThemePair,
+    pub app_icon: AppIcon,
+    pub interface_style: InterfaceStyle,
+}
+
+impl Prefs {
+    /// How strongly an inactive pane's text shows, 0..=1: the theme's default
+    /// (`Theme::inactive_dim`: 22nd Dark 0.55, 22nd Light 0.62, ruling R17) or the chosen
+    /// percentage.
+    pub fn dim_level(&self, theme: &Theme) -> f32 {
+        match self.inactive_dimming {
+            Some(p) => f32::from(p) / 100.0,
+            None => theme.inactive_dim,
+        }
+    }
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Settings::default().prefs(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::tempdir;
+    use twenty2nd_ui::theme::{dark, light};
+
+    fn write(root: &Path, text: &str) {
+        std::fs::write(Settings::path(root), text).unwrap();
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempdir();
+        let s = Settings::load(dir.path());
+        assert_eq!(s.version, 1);
+        assert_eq!(s.scheme, Scheme::Auto);
+        assert_eq!(s.ui_text_size, UiTextSize::Medium);
+        assert_eq!(s.tab_bar_position, TabBarPosition::Above);
+        assert_eq!(s.tab_bar_behaviour, Visibility::Always);
+        assert!(s.status_on_tabs);
+        assert_eq!(s.coloured_tab_icons, TabIcons::Always);
+        assert_eq!(s.pane_style, PaneStyle::Comfortable);
+        assert_eq!(s.pane_header, Visibility::Always);
+        assert_eq!(s.active_outline, Outline::Accent);
+        assert_eq!(s.inactive_dimming, None);
+        assert!(s.reopen_on_launch);
+        assert_eq!(s.font_size, 14.0);
+        assert!(s.improve_contrast);
+        assert_eq!(s.cursor_style, CursorStyle::Block);
+        assert!(!s.cursor_blink);
+        assert!(s.show_quota_in_status_bar);
+        assert_eq!(s.quota_warning_level, 80);
+        assert!(s.extra.is_empty());
+    }
+
+    #[test]
+    fn unknown_channel_value_defaults_to_stable() {
+        let dir = tempdir();
+        write(
+            dir.path(),
+            r#"{"update_channel":"nightly","auto_update_check":false,"font_size":18,
+                "last_update_check":{"at_unix":5,"channel":"preview","latest_tag":"v1.0.0"}}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.update_channel, UpdateChannel::Stable);
+        assert!(!s.auto_update_check, "the other fields are kept");
+        assert_eq!(s.font_size, 18.0);
+        assert_eq!(
+            s.last_update_check,
+            Some(LastCheck {
+                at_unix: 5,
+                channel: UpdateChannel::Preview,
+                latest_tag: "v1.0.0".into()
+            })
+        );
+        // A wrong-typed record is dropped alone.
+        write(
+            dir.path(),
+            r#"{"update_channel":"preview","last_update_check":{"at_unix":"x"}}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.update_channel, UpdateChannel::Preview);
+        assert_eq!(s.last_update_check, None);
+        // It round-trips.
+        let s = Settings {
+            update_channel: UpdateChannel::Preview,
+            last_update_check: Some(LastCheck {
+                at_unix: 9,
+                channel: UpdateChannel::Preview,
+                latest_tag: "v2.0.0-rc.1".into(),
+            }),
+            ..Default::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), s);
+    }
+
+    #[test]
+    fn round_trip_keeps_values_and_unknown_keys() {
+        let dir = tempdir();
+        write(
+            dir.path(),
+            r#"{"scheme":"light","tab_bar_position":"left","pane_header":"on_hover",
+                "coloured_tab_icons":"active_only","inactive_dimming":70,
+                "ui_text_size":"large","future_key":{"a":1}}"#,
+        );
+        let first = Settings::load(dir.path());
+        assert_eq!(first.scheme, Scheme::Light);
+        assert_eq!(first.pane_header, Visibility::OnHover);
+        assert_eq!(first.inactive_dimming, Some(70));
+        assert_eq!(first.extra["future_key"]["a"], 1);
+        first.save(dir.path()).unwrap();
+        let second = Settings::load(dir.path());
+        assert_eq!(first, second);
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"future_key\""), "{text}");
+        assert!(text.contains("\"on_hover\""), "{text}");
+    }
+
+    #[test]
+    fn one_bad_field_keeps_the_others() {
+        let dir = tempdir();
+        write(dir.path(), r#"{"font_size":"big","pane_style":"compact"}"#);
+        let s = Settings::load(dir.path());
+        assert_eq!(s.font_size, 14.0);
+        assert_eq!(s.pane_style, PaneStyle::Compact);
+        write(
+            dir.path(),
+            r#"{"scheme":7,"cursor_style":"sparkle","cursor_blink":true}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.scheme, Scheme::Auto);
+        assert_eq!(s.cursor_style, CursorStyle::Block);
+        assert!(s.cursor_blink);
+    }
+
+    #[test]
+    fn out_of_range_values_clamp() {
+        let dir = tempdir();
+        let load = |text: &str| {
+            write(dir.path(), text);
+            Settings::load(dir.path())
+        };
+        assert_eq!(load(r#"{"font_size":99}"#).font_size, 24.0);
+        assert_eq!(load(r#"{"font_size":3}"#).font_size, 10.0);
+        assert_eq!(load(r#"{"font_size":13.3}"#).font_size, 13.5);
+        assert_eq!(
+            load(r#"{"quota_warning_level":300}"#).quota_warning_level,
+            90
+        );
+        assert_eq!(load(r#"{"quota_warning_level":1}"#).quota_warning_level, 50);
+        assert_eq!(load(r#"{"inactive_dimming":5}"#).inactive_dimming, Some(30));
+        assert_eq!(
+            load(r#"{"inactive_dimming":500}"#).inactive_dimming,
+            Some(100)
+        );
+        assert_eq!(load(r#"{"inactive_dimming":null}"#).inactive_dimming, None);
+    }
+
+    #[test]
+    fn non_object_file_is_moved_to_bad() {
+        for text in ["[1,2]", "not json"] {
+            let dir = tempdir();
+            write(dir.path(), text);
+            let s = Settings::load(dir.path());
+            assert_eq!(s, Settings::default());
+            let bad = dir.path().join("settings.json.bad");
+            assert_eq!(std::fs::read_to_string(bad).unwrap(), text);
+            assert!(!Settings::path(dir.path()).exists());
+        }
+    }
+
+    /// Review A1: bytes that are not UTF-8 are damaged like bad JSON: moved aside.
+    #[test]
+    fn non_utf8_file_is_moved_to_bad() {
+        let dir = tempdir();
+        let bytes = [b'{', 0xff, 0xfe, b'}'];
+        std::fs::write(Settings::path(dir.path()), bytes).unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s, Settings::default());
+        let bad = dir.path().join("settings.json.bad");
+        assert_eq!(std::fs::read(bad).unwrap(), bytes);
+        assert!(!Settings::path(dir.path()).exists());
+    }
+
+    /// Review A1: a file that exists but cannot be read (here a folder in its place; a
+    /// permission error or a Windows sharing lock alike) gives the defaults marked
+    /// `unreadable`, and is neither moved nor touched.
+    #[test]
+    fn unreadable_file_gives_defaults_marked_unreadable() {
+        let dir = tempdir();
+        std::fs::create_dir(Settings::path(dir.path())).unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.unreadable);
+        assert_eq!(
+            Settings {
+                unreadable: false,
+                ..s
+            },
+            Settings::default()
+        );
+        assert!(Settings::path(dir.path()).is_dir());
+        assert!(!dir.path().join("settings.json.bad").exists());
+        // A missing file is not unreadable.
+        let empty = tempdir();
+        assert!(!Settings::load(empty.path()).unreadable);
+    }
+
+    #[test]
+    fn newer_version_is_backed_up_once() {
+        let dir = tempdir();
+        write(
+            dir.path(),
+            r#"{"version":7,"pane_style":"compact","later":true}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.pane_style, PaneStyle::Compact);
+        assert_eq!(s.extra["later"], true);
+        let bak = dir.path().join("settings.json.v7.bak");
+        assert!(std::fs::read_to_string(&bak).unwrap().contains("\"later\""));
+        // A second load leaves the first backup alone, even when the file changed.
+        write(dir.path(), r#"{"version":7,"pane_style":"comfortable"}"#);
+        Settings::load(dir.path());
+        assert!(std::fs::read_to_string(&bak).unwrap().contains("\"later\""));
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).version, 1);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = tempdir();
+        let s = Settings {
+            font_size: 16.5,
+            ..Default::default()
+        };
+        s.save(dir.path()).unwrap();
+        s.save(dir.path()).unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["settings.json".to_owned()]);
+        assert_eq!(Settings::load(dir.path()).font_size, 16.5);
+        // A failed save (no such folder) reports the error and creates nothing.
+        let missing = dir.path().join("nope");
+        assert!(s.save(&missing).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn step_font_size_stops_at_the_limits() {
+        let mut s = Settings::default();
+        assert!(s.step_font_size(1.0));
+        assert_eq!(s.font_size, 15.0);
+        s.font_size = 23.5;
+        assert!(s.step_font_size(1.0));
+        assert_eq!(s.font_size, 24.0);
+        assert!(!s.step_font_size(1.0));
+        assert_eq!(s.font_size, 24.0);
+        s.font_size = 10.5;
+        assert!(s.step_font_size(-1.0));
+        assert_eq!(s.font_size, 10.0);
+        assert!(!s.step_font_size(-1.0));
+        assert_eq!(s.font_size, 10.0);
+    }
+
+    #[test]
+    fn interface_style_unknown_value_defaults_classic() {
+        let dir = tempdir();
+        assert_eq!(Settings::default().interface_style, InterfaceStyle::Classic);
+        write(
+            dir.path(),
+            r#"{"interface_style":"frosted","font_size":18}"#,
+        );
+        let s = Settings::load(dir.path());
+        assert_eq!(s.interface_style, InterfaceStyle::Classic);
+        assert_eq!(s.font_size, 18.0, "the other fields are kept");
+        write(dir.path(), r#"{"interface_style":7}"#);
+        assert_eq!(
+            Settings::load(dir.path()).interface_style,
+            InterfaceStyle::Classic
+        );
+        write(dir.path(), r#"{"interface_style":"glass"}"#);
+        let s = Settings::load(dir.path());
+        assert_eq!(s.interface_style, InterfaceStyle::Glass);
+        assert_eq!(s.prefs(None).interface_style, InterfaceStyle::Glass);
+        // Serialised as "classic" / "glass", and it round-trips.
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains(r#""interface_style": "glass""#), "{text}");
+        assert_eq!(Settings::load(dir.path()), s);
+        assert_eq!(
+            serde_json::to_value(InterfaceStyle::Classic).unwrap(),
+            "classic"
+        );
+    }
+
+    #[test]
+    fn env_override_beats_saved_scheme() {
+        let s = Settings {
+            scheme: Scheme::Dark,
+            ..Default::default()
+        };
+        assert_eq!(s.prefs(Some(Scheme::Light)).scheme, Scheme::Light);
+        assert_eq!(s.prefs(None).scheme, Scheme::Dark);
+    }
+
+    #[test]
+    fn dim_level_default_follows_theme() {
+        let mut s = Settings::default();
+        assert_eq!(s.prefs(None).dim_level(dark()), 0.55);
+        assert_eq!(s.prefs(None).dim_level(light()), 0.62);
+        s.inactive_dimming = Some(100);
+        assert_eq!(s.prefs(None).dim_level(dark()), 1.0);
+        s.inactive_dimming = Some(40);
+        assert_eq!(s.prefs(None).dim_level(light()), 0.4);
+    }
+}

@@ -674,20 +674,18 @@ fn a_run_ending_behind_changes_is_done() {
     assert_eq!(selected_mark(&h), Some(MarkKind::Done));
 }
 
+/// Settings is its own window: with the main window focused, a run ending while Settings is
+/// open is seen at once (nothing covers the terminals any more).
 #[test]
-fn a_run_ending_behind_the_accounts_screen_stays_done_until_seen() {
+fn a_run_ending_while_settings_is_open_is_seen() {
     use twenty2nd_ui::status_mark::MarkKind;
     let (mut h, id) = running_selected_pane();
-    h.view.accounts.open_screen();
+    h.view.settings_window.open(Some(Page::Accounts));
     h.frame(vec![]);
     set_agent(&mut h, id, AgentState::Waiting);
     h.frame(vec![]);
-    assert!(h.view.accounts.screen_open());
-    h.view.accounts.close_screen();
-    // The model built for the first frame after closing still shows Done.
-    assert_eq!(selected_mark(&h), Some(MarkKind::Done));
     h.frame(vec![]);
-    // That frame showed the pane focused again: now it has been seen.
+    assert!(h.view.settings_window.is_open());
     assert_eq!(selected_mark(&h), Some(MarkKind::Idle));
 }
 
@@ -1426,7 +1424,7 @@ fn run_age_comes_from_the_process_start() {
 fn inactive_pane_text_meets_contrast_in_both_themes() {
     use twenty2nd_ui::theme::{contrast, dark, dim_toward, light};
     for th in [dark(), light()] {
-        let c = dim_toward(th.term_fg, th.pane_inactive, inactive_text(th));
+        let c = dim_toward(th.term_fg, th.pane_inactive, Prefs::default().dim_level(th));
         assert!(
             contrast(c, th.pane_inactive) >= 4.5,
             "{}: {:.2}",
@@ -1434,8 +1432,8 @@ fn inactive_pane_text_meets_contrast_in_both_themes() {
             contrast(c, th.pane_inactive)
         );
     }
-    assert_eq!(inactive_text(dark()), 0.55);
-    assert_eq!(inactive_text(light()), 0.62);
+    assert_eq!(Prefs::default().dim_level(dark()), 0.55);
+    assert_eq!(Prefs::default().dim_level(light()), 0.62);
 }
 
 #[test]
@@ -1683,5 +1681,636 @@ fn windows_toggle_stays_reachable_over_changes() {
         h.click(pos);
         assert_eq!(h.view.sidebar_hidden(), !hidden, "the toggle works over CHANGES");
         assert!(h.view.changes.is_some(), "CHANGES stays open");
+    }
+}
+
+fn set_prefs(h: &mut Harness, f: impl FnOnce(&mut Settings)) {
+    f(&mut lock_settings(&h.view.settings));
+    h.frame(vec![]);
+}
+
+fn grid_of(h: &Harness, s: SessionId) -> twenty2nd_term::Size {
+    h.view.views[&s].last_size().expect("sized")
+}
+
+/// Stroke colours of the 1.5 pt pane outlines painted.
+fn outline_colors(out: &egui::FullOutput) -> Vec<Color32> {
+    fn walk(s: &egui::Shape, v: &mut Vec<Color32>) {
+        match s {
+            egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+            egui::Shape::Rect(r) if r.stroke.width == 1.5 => v.push(r.stroke.color),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+    v
+}
+
+#[test]
+fn pane_metrics_values() {
+    assert_eq!(pane_metrics(PaneStyle::Comfortable), PaneMetrics { header_h: 36.0, pad: 16.0 });
+    assert_eq!(pane_metrics(PaneStyle::Compact), PaneMetrics { header_h: 26.0, pad: 8.0 });
+}
+
+#[test]
+fn compact_style_shrinks_header_and_padding() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    let before = grid_of(&h, left_s);
+    set_prefs(&mut h, |s| s.pane_style = PaneStyle::Compact);
+    let out = h.frame(vec![]);
+    let rect = pane_rects(&h)[0].1;
+    let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 26.0));
+    let title_y = texts_in(&out, head).iter().map(|(_, r, _)| r.center().y).collect::<Vec<_>>();
+    assert!(!title_y.is_empty() && title_y.iter().all(|y| (*y - head.center().y).abs() < 4.0));
+    let after = grid_of(&h, left_s);
+    assert!(after.rows > before.rows && after.cols > before.cols, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn hover_header_reserves_its_row() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    set_prefs(&mut h, |s| s.pane_header = Visibility::OnHover);
+    let rect = pane_rects(&h)[0].1;
+    let away = pane_rects(&h)[1].1.center();
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let grid = grid_of(&h, left_s);
+    assert!(texts_in(&out, header_of(rect)).is_empty(), "no header shapes off-hover");
+    let out = h.frame(vec![Event::PointerMoved(rect.center())]);
+    assert!(!texts_in(&out, header_of(rect)).is_empty(), "header while hovered");
+    assert_eq!(grid_of(&h, left_s), grid, "the grid never resizes on hover");
+}
+
+#[test]
+fn hidden_header_gives_the_body_the_whole_pane() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    let before = grid_of(&h, left_s);
+    set_prefs(&mut h, |s| s.pane_header = Visibility::Hidden);
+    let rect = pane_rects(&h)[0].1;
+    let out = h.frame(vec![Event::PointerMoved(rect.center())]);
+    assert!(texts_in(&out, header_of(rect)).is_empty());
+    assert!(button_in(&out, rect, Icon::X).is_none());
+    assert!(grid_of(&h, left_s).rows > before.rows);
+}
+
+#[test]
+fn outline_follows_setting() {
+    let (mut h, _) = split_pair();
+    let out = h.frame(vec![]);
+    assert_eq!(outline_colors(&out), vec![t().accent]);
+    set_prefs(&mut h, |s| s.active_outline = Outline::White);
+    let out = h.frame(vec![]);
+    assert_eq!(outline_colors(&out), vec![t().fg]);
+    set_prefs(&mut h, |s| s.active_outline = Outline::Off);
+    let out = h.frame(vec![]);
+    assert!(outline_colors(&out).is_empty());
+}
+
+#[test]
+fn dimming_setting_overrides_theme_default() {
+    let (mut h, [(_, left_s), _]) = split_pair();
+    h.frame(vec![]);
+    assert_eq!(h.view.views[&left_s].text_level(), 0.55);
+    set_prefs(&mut h, |s| s.inactive_dimming = Some(30));
+    assert_eq!(h.view.views[&left_s].text_level(), 0.30);
+}
+
+#[test]
+fn header_buttons_still_work_in_compact() {
+    let (mut h, [(left, _), _]) = split_pair();
+    set_prefs(&mut h, |s| s.pane_style = PaneStyle::Compact);
+    let out = h.frame(vec![]);
+    let rect = pane_rects(&h)[0].1;
+    let at = button_in(&out, rect, Icon::Columns2).expect("split button");
+    assert!(at.y < rect.min.y + 26.0);
+    h.click(at);
+    h.settle();
+    assert_eq!(h.tab().leaves().len(), 3);
+    assert!(h.tab().leaves().iter().any(|(p, _)| *p == left));
+}
+
+// Tab bar preferences (UI refresh phase 3, Task 5): position, behaviour.
+
+use crate::settings::TabBarPosition;
+
+/// One worktree with `n` shells in one group, drawn once more after the last spawn.
+fn tabs_harness(platform: Platform, n: usize) -> Harness {
+    let mut h = Harness::with_shared(memory_ws());
+    h.view.platform = platform;
+    h.view.select(Path::new("/r/app-x"));
+    h.settle();
+    for _ in 1..n {
+        h.new_tab();
+        h.settle();
+    }
+    h.frame(vec![]);
+    h
+}
+
+/// The tab capsules painted (radius 15, 30 tall) whose rect meets `area`.
+fn capsules_in(out: &egui::FullOutput, area: Rect) -> Vec<Rect> {
+    fn walk(s: &egui::Shape, area: Rect, v: &mut Vec<Rect>) {
+        match s {
+            egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, area, v)),
+            egui::Shape::Rect(r)
+                if r.corner_radius == egui::CornerRadius::same(tabs::CAP_RADIUS)
+                    && r.blur_width == 0.0
+                    && (r.rect.height() - tabs::CAP_H).abs() < 0.01
+                    && r.rect.intersects(area) =>
+            {
+                v.push(r.rect)
+            }
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, area, &mut v));
+    v
+}
+
+/// The frame audit for the frame as drawn, with the Left / Right columns as tab bars.
+fn audit_view(h: &Harness, out: &egui::FullOutput) {
+    let vertical = matches!(
+        h.view.prefs.tab_bar_position,
+        TabBarPosition::Left | TabBarPosition::Right
+    );
+    let side: Vec<Rect> = if vertical {
+        h.view.group_bars.iter().map(|(_, r)| *r).collect()
+    } else {
+        Vec::new()
+    };
+    crate::sidebar::assert_frame_shapes_in(&out.shapes, &h.view.frame, h.view.platform, None, &side);
+}
+
+/// Window drags a press at `pos` (moved a little, released) starts.
+fn drags_from(h: &mut Harness, pos: egui::Pos2) -> usize {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let mut starts = 0;
+    for events in [
+        vec![button(true)],
+        vec![Event::PointerMoved(pos + egui::vec2(2.0, 0.0))],
+        vec![Event::PointerMoved(pos + egui::vec2(6.0, 1.0))],
+        vec![Event::PointerMoved(pos + egui::vec2(12.0, 1.0))],
+        vec![button(false)],
+    ] {
+        let out = h.frame(events);
+        starts += out
+            .viewport_output
+            .values()
+            .flat_map(|v| v.commands.iter())
+            .filter(|c| matches!(c, egui::ViewportCommand::StartDrag))
+            .count();
+    }
+    starts
+}
+
+#[test]
+fn hover_bar_reserves_space_and_draws_on_hover() {
+    let mut h = tabs_harness(Platform::Mac, 1);
+    let s = h.tab().leaves()[0].1;
+    let body = h.view.group_bodies[0].1;
+    let grid = grid_of(&h, s);
+    let away = body.center();
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let always_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::OnHover);
+    let out = h.frame(vec![Event::PointerMoved(away)]);
+    let out_idle = h.frame(vec![]);
+    let bar = h.view.group_bars[0].1;
+    assert!(capsules_in(&out, bar).is_empty(), "no capsules off-hover");
+    assert!(capsules_in(&out_idle, bar).is_empty(), "no capsules off-hover");
+    assert_eq!(h.view.group_bodies[0].1, body, "the bar's room stays reserved");
+    assert_eq!(grid_of(&h, s), grid, "the grid never resizes");
+    // Resting off the bar schedules nothing sooner than the bar shown always does.
+    let idle_delay = out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        idle_delay.saturating_add(Duration::from_millis(250)) >= always_delay,
+        "{idle_delay:?} < {always_delay:?}"
+    );
+    // Review B5: the title row's eye and ⌘ stay drawn off-hover, as in every other position.
+    for icon in [Icon::Eye, Icon::Command] {
+        assert!(
+            texts(&out_idle, &icon.to_string())
+                .iter()
+                .any(|(r, _, _)| bar.contains_rect(*r)),
+            "{icon:?} off-hover"
+        );
+    }
+    audit_view(&h, &out_idle);
+    // Off-hover the empty title row drags the window.
+    assert!(drags_from(&mut h, egui::pos2(bar.max.x - 200.0, bar.center().y)) > 0);
+    // And the ⌘ works without hovering the tabs into view first.
+    let cmd = texts(&out_idle, &Icon::Command.to_string())
+        .into_iter()
+        .find(|(r, _, _)| bar.contains_rect(*r))
+        .expect("the ⌘")
+        .0
+        .center();
+    h.click(cmd);
+    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    h.press(egui::Key::Escape, egui::Modifiers::NONE);
+    // Hovered: the capsules show; the grid stays.
+    let out = h.frame(vec![Event::PointerMoved(bar.center())]);
+    assert_eq!(capsules_in(&out, bar).len(), 1, "capsules on hover");
+    assert_eq!(grid_of(&h, s), grid);
+    audit_view(&h, &out);
+    // A tab being dragged keeps the bars drawn after the pointer leaves them.
+    let cap = capsules_in(&out, bar)[0].center();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(cap)]);
+    h.frame(vec![button(cap, true)]);
+    // The drag starts inside the bar (past egui's click distance), then leaves it.
+    for dx in [4.0, 10.0] {
+        h.frame(vec![Event::PointerMoved(cap + egui::vec2(dx, 0.0))]);
+    }
+    for k in 1..=4 {
+        h.frame(vec![Event::PointerMoved(cap.lerp(away, k as f32 / 4.0))]);
+    }
+    let out = h.frame(vec![]);
+    assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert_eq!(capsules_in(&out, bar).len(), 1, "capsules while a tab drags");
+    h.frame(vec![button(away, false)]);
+    let out = h.frame(vec![]);
+    assert!(capsules_in(&out, bar).is_empty());
+}
+
+#[test]
+fn hidden_bars_keep_a_12px_drag_strip() {
+    use chrome::title_strip_height as strip;
+    for shown in [Visibility::Always, Visibility::OnHover] {
+        for hidden in [false, true] {
+            assert_eq!(strip(shown, hidden), 36.0, "{shown:?}");
+        }
+    }
+    assert_eq!(strip(Visibility::Hidden, false), 12.0);
+    // R7, Mac and Windows: the toggle (the only mouse path back to the sidebar) keeps a row.
+    assert_eq!(strip(Visibility::Hidden, true), 36.0);
+    for platform in [Platform::Mac, Platform::Windows] {
+        let mut h = tabs_harness(platform, 2);
+        let s = h.tab().leaves()[0].1;
+        let grid = grid_of(&h, s);
+        set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+        let out = h.frame(vec![]);
+        let main = h.view.frame.main;
+        assert_eq!(main.min.y, 12.0, "{platform:?}");
+        assert_eq!(h.view.frame.tabbar.height(), 12.0);
+        assert!(capsules_in(&out, Rect::EVERYTHING).is_empty(), "{platform:?}: no bars");
+        assert!(h.view.group_bars.iter().all(|(_, b)| !b.is_positive()));
+        assert_eq!(h.view.group_bodies[0].1.min.y, 12.0);
+        assert!(grid_of(&h, s).rows > grid.rows, "{platform:?}: the panes take the room");
+        audit_view(&h, &out);
+        // The strip drags the window.
+        let strip_at = egui::pos2(main.center().x, 6.0);
+        assert!(drags_from(&mut h, strip_at) > 0, "{platform:?}: the strip drags");
+        // Shortcuts still switch tabs.
+        h.command(Command::NextTab);
+        let first = wt_of(&h).groups()[0].active;
+        h.command(Command::NextTab);
+        assert_ne!(wt_of(&h).groups()[0].active, first, "{platform:?}: ⌘⇧] switches");
+    }
+    // Mac with the sidebar hidden: the strip stays 36 for the traffic lights and the toggle.
+    let mut h = tabs_harness(Platform::Mac, 1);
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+    h.command(Command::ToggleSidebar);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    assert_eq!(h.view.frame.main.min.y, 36.0);
+    audit_view(&h, &out);
+    h.click(toggle_center(&h));
+    assert!(!h.view.sidebar_hidden(), "the toggle still shows the sidebar");
+    // R7 / review B1, Windows: the strip keeps 36 and the toggle at its left end; the drag
+    // area stays off the toggle.
+    let mut h = tabs_harness(Platform::Windows, 1);
+    set_prefs(&mut h, |s| s.tab_bar_behaviour = Visibility::Hidden);
+    h.command(Command::ToggleSidebar);
+    let out = h.frame(vec![]);
+    assert!(h.view.sidebar_hidden());
+    assert_eq!(h.view.frame.main.min.y, 36.0);
+    let pos = toggle_center(&h);
+    let glyph = texts(&out, &Icon::PanelLeft.to_string());
+    assert!(
+        glyph.iter().any(|(r, _, _)| r.contains(pos)),
+        "no toggle at {pos:?}: {glyph:?}"
+    );
+    audit_view(&h, &out);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let out = h.frame(vec![]);
+    audit_view(&h, &out);
+    let strip_at = egui::pos2(h.view.frame.main.center().x, 18.0);
+    assert!(drags_from(&mut h, strip_at) > 0, "the rest of the strip drags");
+    h.click(pos);
+    assert!(!h.view.sidebar_hidden(), "the Windows toggle shows the sidebar");
+}
+
+#[test]
+fn side_positions_keep_toggle_and_corner_buttons() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        for position in [TabBarPosition::Left, TabBarPosition::Right] {
+            let what = format!("{platform:?} {position:?}");
+            let mut h = tabs_harness(platform, 2);
+            set_prefs(&mut h, |s| s.tab_bar_position = position);
+            let out = h.frame(vec![]);
+            let strip = h.view.frame.tabbar;
+            assert_eq!(strip.height(), 36.0, "{what}");
+            // The title row: toggle, eye and ⌘ (at its right end); no capsules.
+            let toggle = toggle_center(&h);
+            assert!(
+                texts(&out, &Icon::PanelLeft.to_string()).iter().any(|(r, _, _)| r.contains(toggle)),
+                "{what}: no toggle"
+            );
+            for icon in [Icon::Eye, Icon::Command] {
+                let at = glyphs_in(&out, strip, icon);
+                assert_eq!(at.len(), 1, "{what}: {icon:?}");
+                assert!(at[0].x > strip.max.x - 100.0, "{what}: {icon:?} at {at:?}");
+            }
+            assert!(capsules_in(&out, strip).is_empty(), "{what}: tabs moved out");
+            // The tabs: a column on that side of the main area, under the strip.
+            let main = h.view.frame.main;
+            let bar = h.view.group_bars[0].1;
+            assert_eq!(bar.width(), group_view::SIDE_TABS_W, "{what}");
+            assert!(bar.min.y >= strip.max.y);
+            match position {
+                TabBarPosition::Left => assert_eq!(bar.min.x, main.min.x, "{what}"),
+                _ => assert_eq!(bar.max.x, main.max.x, "{what}"),
+            }
+            let caps = capsules_in(&out, bar);
+            assert_eq!(caps.len(), 2, "{what}");
+            assert!(caps.iter().all(|c| bar.contains_rect(*c)), "{what}");
+            assert!(!h.view.group_bodies[0].1.intersects(bar.shrink(1.0)), "{what}");
+            audit_view(&h, &out);
+            // They work, and the eye / ⌘ leave the keyboard where it was.
+            let cmd = glyphs_in(&out, strip, Icon::Command)[0];
+            h.click(cmd);
+            assert!(h.view.launcher.is_some(), "{what}: ⌘ opens the launcher");
+            h.press(egui::Key::Escape, egui::Modifiers::NONE);
+            let eye = glyphs_in(&out, strip, Icon::Eye)[0];
+            h.click(eye);
+            assert!(h.view.changes.is_some(), "{what}: the eye opens the changes");
+            h.press(egui::Key::Escape, egui::Modifiers::NONE);
+            h.click(toggle);
+            assert!(h.view.sidebar_hidden(), "{what}: the toggle hides");
+            let out = h.frame(vec![]);
+            audit_view(&h, &out);
+            h.click(toggle_center(&h));
+            assert!(!h.view.sidebar_hidden(), "{what}: the toggle shows");
+        }
+    }
+}
+
+#[test]
+fn drag_region_excludes_buttons_in_every_position() {
+    for platform in [Platform::Mac, Platform::Windows] {
+        for position in [
+            TabBarPosition::Above,
+            TabBarPosition::Left,
+            TabBarPosition::Right,
+            TabBarPosition::Below,
+        ] {
+            let what = format!("{platform:?} {position:?}");
+            let mut h = tabs_harness(platform, 1);
+            set_prefs(&mut h, |s| s.tab_bar_position = position);
+            let out = h.frame(vec![]);
+            let row = Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(h.size.x, twenty2nd_ui::tokens::LAYOUT_TITLE_HEIGHT),
+            );
+            let eye = glyphs_in(&out, row, Icon::Eye)[0];
+            let cmd = glyphs_in(&out, row, Icon::Command)[0];
+            for pos in [toggle_center(&h), eye, cmd] {
+                assert_eq!(drags_from(&mut h, pos), 0, "{what}: {pos:?} drags the window");
+                // Undo what the click did.
+                if h.view.sidebar_hidden() {
+                    h.command(Command::ToggleSidebar);
+                }
+                h.press(egui::Key::Escape, egui::Modifiers::NONE);
+                h.frame(vec![]);
+            }
+            // The empty rest of the title row does drag.
+            let free = egui::pos2(eye.x - 150.0, row.center().y);
+            assert!(drags_from(&mut h, free) > 0, "{what}: the title row's free part");
+        }
+    }
+}
+
+#[test]
+fn dragging_a_tab_down_the_left_column_reorders_it() {
+    let mut h = tabs_harness(Platform::Mac, 3);
+    set_prefs(&mut h, |s| s.tab_bar_position = TabBarPosition::Left);
+    h.frame(vec![]);
+    let before = group_sessions(&h)[0].clone();
+    assert_eq!(before.len(), 3);
+    let gid = wt_of(&h).groups()[0].id;
+    let seen = tabs::visible_tabs(&h.ctx, &bar_opts(gid));
+    assert_eq!(seen.len(), 3);
+    // The first tab, dropped just above the third one's centre: it lands second.
+    let from = seen[0].1.center();
+    let to = egui::pos2(from.x, seen[2].1.center().y - 2.0);
+    drag(&mut h, from, to);
+    let after = group_sessions(&h)[0].clone();
+    assert_eq!(after, vec![before[1], before[0], before[2]]);
+}
+
+// ---- the update check (phase 4, task 6) ----
+
+mod update_view {
+    use super::*;
+    use crate::settings_window::Page;
+    use crate::update_check::fake::{settle, FakeSource};
+    use crate::update_check::{endpoint, now_unix, LastCheck, UpdateChannel, UpdateChecker};
+
+    fn with_source(h: &mut Harness, tag: &str) -> Arc<FakeSource> {
+        let source = FakeSource::new(tag);
+        h.view.set_updates(UpdateChecker::new(source.clone()));
+        source
+    }
+
+    fn stored(at_unix: u64, channel: UpdateChannel, tag: &str) -> LastCheck {
+        LastCheck {
+            at_unix,
+            channel,
+            latest_tag: tag.into(),
+        }
+    }
+
+    fn rect_of(out: &egui::FullOutput, text: &str) -> Option<Rect> {
+        fn walk(s: &egui::Shape, text: &str) -> Option<Rect> {
+            match s {
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                egui::Shape::Text(t) if t.galley.job.text == text => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| walk(&c.shape, text))
+    }
+
+    #[test]
+    fn auto_off_skips_launch_check() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v999.0.0");
+        lock_settings(&h.view.settings).auto_update_check = false;
+        h.view.start_update_check(now_unix());
+        h.frame(vec![]);
+        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
+        assert!(source.urls().is_empty());
+    }
+
+    #[test]
+    fn due_launch_checks_once() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        assert_eq!(source.urls(), [endpoint(UpdateChannel::Stable)]);
+        assert!(h.view.updates.update_available());
+    }
+
+    #[test]
+    fn fresh_last_check_restores_without_a_request() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v0.0.1");
+        let now = now_unix();
+        lock_settings(&h.view.settings).last_update_check =
+            Some(stored(now - 3600, UpdateChannel::Stable, "v999.0.0"));
+        h.view.start_update_check(now);
+        h.frame(vec![]);
+        assert!(source.urls().is_empty(), "no request within a day");
+        assert!(h.view.updates.update_available(), "the stored result shows");
+    }
+
+    /// A stored result for the other channel is not this channel's result, even with
+    /// automatic checks off (no request either).
+    #[test]
+    fn stored_result_of_another_channel_is_not_shown() {
+        let mut h = Harness::new();
+        let source = with_source(&mut h, "v0.0.1");
+        let now = now_unix();
+        {
+            let mut s = lock_settings(&h.view.settings);
+            s.auto_update_check = false;
+            s.last_update_check = Some(stored(now - 60, UpdateChannel::Preview, "v999.0.0"));
+        }
+        h.view.start_update_check(now);
+        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
+        assert!(!h.view.updates.update_available());
+        assert!(source.urls().is_empty());
+    }
+
+    #[test]
+    fn finished_check_is_saved_to_settings_json() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v999.0.0");
+        let root = h.view.settings_root.clone().expect("harness root");
+        h.view.start_update_check(1_700_000_000);
+        settle(&h.view.updates);
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_some(), "a save is pending");
+        h.view.save_settings_now();
+        assert_eq!(
+            Settings::load(&root).last_update_check,
+            Some(stored(1_700_000_000, UpdateChannel::Stable, "v999.0.0"))
+        );
+    }
+
+    /// A failed check writes nothing.
+    #[test]
+    fn failed_check_is_not_saved() {
+        let mut h = Harness::new();
+        // The view's own source never reaches the network and always fails.
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        h.frame(vec![]);
+        assert!(h.view.settings_changed_at.is_none());
+        assert_eq!(lock_settings(&h.view.settings).last_update_check, None);
+    }
+
+    #[test]
+    fn gear_badge_lights_for_update() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v0.0.1");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        assert!(!h.view.sidebar_model().gear_badge, "up to date: no badge");
+        with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix() + 2 * 86_400);
+        settle(&h.view.updates);
+        assert!(h.view.sidebar_model().gear_badge);
+    }
+
+    #[test]
+    fn popover_update_row_opens_general() {
+        let mut h = Harness::new();
+        with_source(&mut h, "v999.0.0");
+        h.view.start_update_check(now_unix());
+        settle(&h.view.updates);
+        h.view.popover.toggle();
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert!(
+            rect_of(&out, "Update available: v999.0.0").is_some(),
+            "the row is shown"
+        );
+        let details = rect_of(&out, "Details").expect("Details button");
+        h.click(details.center());
+        assert!(h.view.settings_window.is_open());
+        assert_eq!(h.view.settings_window.page(), Page::General);
+        assert!(!h.view.popover.is_open(), "the popover gave way");
+    }
+}
+
+/// Review B2: ⌘T opens the launcher hanging from the top of the focused group's panes in every
+/// bar position (and with the bars hidden after being shown, where the `+` plate of the last
+/// shown bar is stale): never a cramped list at the window's bottom or in a side column.
+#[test]
+fn launcher_anchors_at_the_group_top_in_every_bar_position() {
+    let launcher_rect = |h: &Harness| {
+        h.ctx
+            .memory(|m| m.area_rect(egui::Id::unique("22nd-launcher")))
+            .expect("launcher drawn")
+    };
+    let cases = [
+        (TabBarPosition::Above, Visibility::Always),
+        (TabBarPosition::Below, Visibility::Always),
+        (TabBarPosition::Left, Visibility::Always),
+        (TabBarPosition::Right, Visibility::Always),
+        (TabBarPosition::Above, Visibility::Hidden),
+        (TabBarPosition::Below, Visibility::Hidden),
+    ];
+    // The Above bar's launcher: the same rows everywhere, so the same height.
+    let mut full = None;
+    for (position, behaviour) in cases {
+        let what = format!("{position:?} {behaviour:?}");
+        let mut h = tabs_harness(Platform::Mac, 2);
+        set_prefs(&mut h, |s| s.tab_bar_position = position);
+        h.frame(vec![]);
+        set_prefs(&mut h, |s| s.tab_bar_behaviour = behaviour);
+        h.frame(vec![]);
+        let body = h.view.group_bodies[0].1;
+        h.command(Command::OpenLauncher);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.view.launcher.is_some(), "{what}");
+        let r = launcher_rect(&h);
+        assert!(r.min.y <= h.size.y / 2.0, "{what}: {r:?} hangs low");
+        assert!(r.min.y >= body.min.y - group_view::BAR_H, "{what}: {r:?} vs {body:?}");
+        let full = *full.get_or_insert(r.height());
+        assert!(r.height() >= full - 0.5, "{what}: {r:?} is a cramped list");
+        assert!(r.min.x >= body.min.x - 0.5, "{what}: {r:?} over the bar column");
+        h.press(egui::Key::Escape, egui::Modifiers::NONE);
     }
 }

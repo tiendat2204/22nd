@@ -5,7 +5,9 @@ use eframe::egui::{
     self, Align2, Color32, Event, EventFilter, FontFamily, FontId, IMEPurpose, ImeEvent, Modifiers,
     MouseWheelUnit, Pos2, Rect, Sense, Stroke, ViewportCommand,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use twenty2nd_client::Backend;
 use twenty2nd_proto::SessionId;
@@ -14,14 +16,76 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::find_bar::{self, FindBar};
 use crate::selection::{row_span, Anchored, Point};
+use crate::settings::{CursorStyle, FONT_MAX, FONT_MIN};
 use crate::shortcuts::{consume_view_key, view_key_on, Platform, ViewKey};
 use crate::theme::MONO_BOLD;
-use twenty2nd_ui::theme::{contrast, dark, dim_toward, t, Rgb8, Theme};
+use twenty2nd_ui::theme::{contrast, dark, dim_toward, lift_contrast, t, Rgb8, Theme};
+use twenty2nd_ui::tokens::{CURSOR_BLINK_MS, FONT_TERM_LINE, FONT_TERM_SIZE};
+use twenty2nd_ui::widgets::blink_visible;
 
-const FONT_SIZE: f32 = twenty2nd_ui::tokens::FONT_TERM_SIZE;
+/// Contrast "improve contrast" lifts a foreground to (WCAG ratio).
+const IMPROVED_CONTRAST: f32 = 3.0;
+/// The bar and underline cursors' thickness, in points.
+const CURSOR_THICKNESS: f32 = 2.0;
+/// The most pairs the contrast cache holds before it starts over.
+const CONTRAST_CACHE_MAX: usize = 4096;
+
+/// How the terminal text and cursor look (the Terminal settings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TermLook {
+    pub font_size: f32,
+    pub improve_contrast: bool,
+    pub cursor: CursorStyle,
+    pub blink: bool,
+}
+
+impl Default for TermLook {
+    fn default() -> Self {
+        Self {
+            font_size: FONT_TERM_SIZE,
+            improve_contrast: false,
+            cursor: CursorStyle::Block,
+            blink: false,
+        }
+    }
+}
+
+impl TermLook {
+    /// Row height in points: the design's line height scaled with the font size.
+    fn line_height(&self) -> f32 {
+        (self.font_size * FONT_TERM_LINE / FONT_TERM_SIZE).round()
+    }
+}
+
+/// `lift_contrast` results per (foreground, background) pair, for the theme at address
+/// `theme`: keyed by address, not name, since an untinted copy or a re-imported theme shares
+/// its name with another.
+#[derive(Default)]
+struct ContrastCache {
+    theme: usize,
+    lifted: HashMap<(Color32, Color32), Color32>,
+}
+
+impl ContrastCache {
+    fn lift(&mut self, theme: &Theme, fg: Color32, bg: Color32) -> Color32 {
+        let key = std::ptr::from_ref(theme) as usize;
+        if self.theme != key || self.lifted.len() >= CONTRAST_CACHE_MAX {
+            self.lifted.clear();
+            self.theme = key;
+        }
+        *self
+            .lifted
+            .entry((fg, bg))
+            .or_insert_with(|| lift_contrast(fg, bg, IMPROVED_CONTRAST))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lifted.len()
+    }
+}
 /// Inset between the pane edge and the grid, in points.
 const PADDING_X: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
-const PADDING_Y: f32 = twenty2nd_ui::tokens::LAYOUT_PANE_PAD;
 
 /// Grid that fits in `available` points with cells of `cell` points (floored, at least 2x1).
 pub fn grid_size(available: egui::Vec2, cell: egui::Vec2) -> Size {
@@ -73,6 +137,13 @@ pub struct TerminalView {
     surface: Option<Color32>,
     /// How strongly the text shows (1.0: as is); an inactive pane's body is dimmed.
     text_level: f32,
+    /// The grid inset inside the pane (the pane style sets it).
+    pad: f32,
+    /// Font size, contrast and cursor from the settings.
+    look: TermLook,
+    contrast: ContrastCache,
+    /// When the cursor's blink cycle last started (`None` while it is not blinking).
+    blink_since: Option<f64>,
 }
 
 /// Text shown once the session's process has ended.
@@ -99,14 +170,37 @@ impl TerminalView {
             held: Modifiers::NONE,
             surface: None,
             text_level: 1.0,
+            pad: PADDING_X,
+            look: TermLook::default(),
+            contrast: ContrastCache::default(),
+            blink_since: None,
         }
     }
 
+    /// Show the text and cursor as `look` says; a font size change resizes the grid on the
+    /// next frame.
+    pub fn set_look(&mut self, mut look: TermLook) {
+        look.font_size = look.font_size.clamp(FONT_MIN, FONT_MAX);
+        self.look = look;
+    }
+
     /// Draw on a pane `surface` the caller has already painted (rounded), with the cells'
-    /// text at `level` (1.0: as is; less dims it toward the background it sits on).
-    pub fn set_pane(&mut self, surface: Color32, level: f32) {
+    /// text at `level` (1.0: as is; less dims it toward the background it sits on), the grid
+    /// inset `pad` from the pane's edges.
+    pub fn set_pane(&mut self, surface: Color32, level: f32, pad: f32) {
         self.surface = Some(surface);
         self.text_level = level;
+        self.pad = pad;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_size(&self) -> Option<Size> {
+        self.last_size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_level(&self) -> f32 {
+        self.text_level
     }
 
     /// Use `p`'s key conventions (tests pin one so they run the same on any host).
@@ -164,16 +258,18 @@ impl TerminalView {
             });
         }
 
-        let font = FontId::monospace(FONT_SIZE);
-        let bold = FontId::new(FONT_SIZE, FontFamily::Name(MONO_BOLD.into()));
+        let font_size = self.look.font_size;
+        let font = FontId::monospace(font_size);
+        let bold = FontId::new(font_size, FontFamily::Name(MONO_BOLD.into()));
         let cell = ui
             .ctx()
             .fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
-        // Rows are `FONT_TERM_LINE` apart (ui-2 `.term` 12.5/19); glyphs sit centred in them.
+        // Rows are `FONT_TERM_LINE` apart at the design size (ui-2 `.term` 14/22), scaled with
+        // the font size; glyphs sit centred in them.
         let row_h = cell.y;
-        let cell = egui::vec2(cell.x, cell.y.max(twenty2nd_ui::tokens::FONT_TERM_LINE));
+        let cell = egui::vec2(cell.x, cell.y.max(self.look.line_height()));
 
-        let inner = rect.shrink2(egui::vec2(PADDING_X, PADDING_Y));
+        let inner = rect.shrink(self.pad);
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         let origin = Pos2::new(snap(inner.min.x), snap(inner.min.y));
@@ -260,7 +356,24 @@ impl TerminalView {
         }
 
         let window_focused = ui.input(|i| i.focused);
-        let cursor = (screen.cursor_visible && self.preedit.is_empty()).then_some(screen.cursor);
+        // The cursor blinks only while it is on, the pane and the window are focused; any typing
+        // (which `handle_input` stamps) restarts the visible phase. Nothing repaints otherwise.
+        let now = ui.input(|i| i.time);
+        let blinking = self.look.blink && focused && window_focused;
+        let phase_visible = if blinking {
+            let since = *self.blink_since.get_or_insert(now);
+            let period = CURSOR_BLINK_MS as u64;
+            let elapsed = Duration::from_secs_f64((now - since).max(0.0));
+            let into = (elapsed.as_millis() % u128::from(period.max(1))) as u64;
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(period.max(1) - into));
+            blink_visible(elapsed, period)
+        } else {
+            self.blink_since = None;
+            true
+        };
+        let cursor = (screen.cursor_visible && self.preedit.is_empty() && phase_visible)
+            .then_some(screen.cursor);
         let renderer = Renderer {
             painter: &painter,
             origin,
@@ -274,7 +387,11 @@ impl TerminalView {
             level: self.text_level,
             surface,
         });
-        let colors = screen_colors(t(), &screen.cells, dim);
+        let lift = self
+            .look
+            .improve_contrast
+            .then_some((&mut self.contrast, surface));
+        let colors = screen_colors_with(t(), &screen.cells, dim, lift);
         renderer.backgrounds(&screen, &colors);
         let find_spans = self.find.as_ref().map_or_else(Vec::new, |f| {
             find_bar::spans(
@@ -289,9 +406,12 @@ impl TerminalView {
         if let Some((start, end)) = self.selection.as_ref().and_then(Anchored::visible) {
             renderer.selection(&screen, start, end);
         }
-        // Focused pane in a focused window: filled block with the glyph in the terminal
-        // background. Otherwise hollow.
-        let block = cursor.filter(|_| window_focused && focused);
+        // Block, focused pane in a focused window: filled with the glyph in the terminal
+        // background; otherwise a flat surface plate (no outline box), the glyph stays readable.
+        // Bar and underline never cover the glyph; they dim to `faint` when unfocused.
+        let active = window_focused && focused;
+        let shape = self.look.cursor;
+        let block = cursor.filter(|_| active && shape == CursorStyle::Block);
         if cursor.is_some() {
             let (col, row) = screen.cursor;
             let idx = row as usize * screen.size.cols as usize + col as usize;
@@ -299,28 +419,29 @@ impl TerminalView {
             if screen.cells.get(idx).is_some_and(|c| c.wide) {
                 rect.max.x += cell.x;
             }
-            if block.is_some() {
-                painter.rect_filled(rect, 0.0, t().term_fg);
-            } else {
-                // Unfocused: a flat surface block (no outline box), the glyph stays readable.
-                let _ = focused;
-                painter.rect_filled(rect, 0.0, t().surface);
+            let mut color = if active { t().term_fg } else { t().faint };
+            match shape {
+                CursorStyle::Block if active => {}
+                CursorStyle::Block => color = t().surface,
+                CursorStyle::Bar => rect.max.x = rect.min.x + CURSOR_THICKNESS,
+                CursorStyle::Underline => rect.min.y = rect.max.y - CURSOR_THICKNESS,
             }
+            painter.rect_filled(rect, 0.0, color);
         }
         // After the selection and the cursor fills, which are opaque and would hide the match.
         renderer.current_match_outline(t(), &find_spans);
         let selected = self.selection.as_ref().and_then(Anchored::visible);
-        let plate = cursor.filter(|_| block.is_none());
+        let plate = cursor.filter(|_| block.is_none() && shape == CursorStyle::Block);
         renderer.glyphs(&screen, &colors, block, plate, selected, &find_spans);
         if !self.preedit.is_empty() {
             renderer.preedit(&self.preedit, cursor_rect.min);
         }
         if let Some(exit) = self.backend.info(self.id).and_then(|i| i.exit) {
             painter.text(
-                rect.left_bottom() + egui::vec2(PADDING_X, -PADDING_Y),
+                rect.left_bottom() + egui::vec2(self.pad, -self.pad),
                 Align2::LEFT_BOTTOM,
                 exit_message(exit.code),
-                FontId::monospace(FONT_SIZE),
+                FontId::monospace(font_size),
                 t().dim,
             );
         }
@@ -434,6 +555,7 @@ impl TerminalView {
 
         if !input.bytes.is_empty() {
             self.selection = None;
+            self.blink_since = Some(ui.input(|i| i.time));
             // Typing while scrolled back jumps to the live output, like other terminals.
             if screen.display_offset > 0 {
                 let _ = self
@@ -708,7 +830,21 @@ struct Dim {
 /// [`cell_colors_in`] for every cell, in order, with foregrounds dimmed by `dim`. Neighbouring
 /// cells usually share a style, so a cell with the previous cell's colours and flags reuses
 /// its result (dimming included: it runs once per style run, not per cell).
+#[cfg(test)]
 fn screen_colors(theme: &Theme, cells: &[Cell], dim: Option<Dim>) -> Vec<(Color32, Color32)> {
+    screen_colors_with(theme, cells, dim, None)
+}
+
+/// [`screen_colors`] with, when `lift` is given, every visible foreground lifted to 3:1 on what
+/// it sits on first (before dimming): its own background, or `surface` (the pane fill) for
+/// default-background cells, which paint nothing. The work is cached per (foreground,
+/// backdrop) pair in the cache, so a changed surface never reuses an old result.
+fn screen_colors_with(
+    theme: &Theme,
+    cells: &[Cell],
+    dim: Option<Dim>,
+    mut lift: Option<(&mut ContrastCache, Color32)>,
+) -> Vec<(Color32, Color32)> {
     let mut out = Vec::with_capacity(cells.len());
     let mut prev = None;
     for cell in cells {
@@ -717,9 +853,15 @@ fn screen_colors(theme: &Theme, cells: &[Cell], dim: Option<Dim>) -> Vec<(Color3
             Some((k, c)) if k == key => c,
             _ => {
                 let (mut fg, bg) = cell_colors_in(theme, cell);
-                if let Some(d) = dim.filter(|_| !cell.hidden) {
-                    let under = if bg == theme.term_bg { d.surface } else { bg };
-                    fg = dim_toward(fg, under, d.level);
+                if !cell.hidden {
+                    if let Some((cache, surface)) = lift.as_mut() {
+                        let under = if bg == theme.term_bg { *surface } else { bg };
+                        fg = cache.lift(theme, fg, under);
+                    }
+                    if let Some(d) = dim {
+                        let under = if bg == theme.term_bg { d.surface } else { bg };
+                        fg = dim_toward(fg, under, d.level);
+                    }
                 }
                 prev = Some((key, (fg, bg)));
                 (fg, bg)
@@ -1740,10 +1882,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn contrast_is_cached_per_pair() {
+        let grey = Cell {
+            fg: Rgb(0x55, 0x55, 0x55),
+            ..plain('g')
+        };
+        let cells = vec![grey.clone(), grey.clone(), plain('x'), grey];
+        let mut cache = ContrastCache::default();
+        let colors = screen_colors_with(dark(), &cells, None, Some((&mut cache, TERM_BG)));
+        assert_eq!(cache.len(), 2, "one entry per distinct (fg, bg)");
+        assert_eq!(colors[0], colors[3]);
+        assert!(contrast(colors[0].0, colors[0].1) >= 3.0);
+        assert_eq!(colors[2].0, TERM_FG, "readable text is untouched");
+        let one = vec![plain('a'), plain('b')];
+        let mut cache = ContrastCache::default();
+        screen_colors_with(dark(), &one, None, Some((&mut cache, TERM_BG)));
+        assert_eq!(cache.len(), 1);
+        // A theme change starts the cache over.
+        screen_colors_with(light(), &one, None, Some((&mut cache, TERM_BG)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.theme, std::ptr::from_ref(light()) as usize);
+    }
+
+    /// Two themes with one name (an untinted copy, or a re-imported theme) are different
+    /// themes: the cache starts over rather than reuse the other's colours.
+    #[test]
+    fn contrast_cache_keys_by_theme_not_name() {
+        use twenty2nd_ui::themes::{find, untinted};
+        let moss = find("moss").unwrap();
+        let plain = untinted(moss);
+        assert_eq!(moss.name, plain.name);
+        let mut cache = ContrastCache::default();
+        cache.lift(moss, Color32::from_gray(0x55), Color32::from_gray(0x20));
+        assert_eq!(cache.len(), 1);
+        cache.lift(plain, Color32::from_gray(0x66), Color32::from_gray(0x20));
+        assert_eq!(cache.len(), 1, "a different theme starts over");
+    }
+
+    #[test]
+    fn improve_contrast_off_keeps_program_colours() {
+        let grey = Cell {
+            fg: Rgb(0x55, 0x55, 0x55),
+            ..plain('g')
+        };
+        let cells = [grey.clone()];
+        assert_eq!(
+            screen_colors(dark(), &cells, None)[0],
+            cell_colors_in(dark(), &grey)
+        );
+        assert_eq!(
+            screen_colors(dark(), &cells, None)[0].0,
+            Color32::from_rgb(0x55, 0x55, 0x55)
+        );
+    }
+
+    #[test]
+    fn hidden_cells_stay_hidden_with_contrast_on() {
+        let hidden = Cell {
+            hidden: true,
+            ..plain('h')
+        };
+        let mut cache = ContrastCache::default();
+        let (fg, bg) = screen_colors_with(dark(), &[hidden], None, Some((&mut cache, TERM_BG)))[0];
+        assert_eq!(fg, bg);
+        assert_eq!(cache.len(), 0);
+    }
+
     mod on_backend {
         use std::sync::Arc;
 
-        use super::super::TerminalView;
+        use super::super::{TermLook, TerminalView};
         use crate::fake_backend::{blank_screen, Call, FakeBackend};
         use eframe::egui::{self, Event, Rect};
         use twenty2nd_term::Size;
@@ -1890,6 +2099,31 @@ mod tests {
         }
 
         #[test]
+        fn pad_insets_the_grid() {
+            fn hello_x(shape: &egui::Shape) -> Option<f32> {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().find_map(hello_x),
+                    egui::Shape::Text(t) if t.galley.text() == "hello" => Some(t.pos.x),
+                    _ => None,
+                }
+            }
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            let ctx = egui::Context::default();
+            let mut x_at = |pad: f32| {
+                view.set_pane(twenty2nd_ui::theme::t().pane, 1.0, pad);
+                let out = frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+                out.shapes.iter().find_map(|c| hello_x(&c.shape)).unwrap()
+            };
+            assert_eq!(x_at(8.0), 8.0);
+            assert_eq!(x_at(16.0), 16.0);
+        }
+
+        #[test]
         fn inactive_body_is_dimmed_not_cursor_or_selection() {
             use twenty2nd_ui::theme::{dim_toward, t};
             let (backend, mut view) = setup();
@@ -1898,7 +2132,7 @@ mod tests {
             backend.screens.lock().unwrap().insert(7, screen.clone());
             let ctx = egui::Context::default();
             let surface = t().pane_inactive;
-            view.set_pane(surface, 0.55);
+            view.set_pane(surface, 0.55, super::PADDING_X);
             // The first frame sizes the grid, which drops any selection.
             frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
             let mut sel = crate::selection::Anchored::start(&screen, (0, 1));
@@ -1928,7 +2162,7 @@ mod tests {
             assert!(twenty2nd_ui::theme::contrast(world.1, t().selection) >= 4.5);
 
             // At full level (the active pane) the text is untouched.
-            view.set_pane(t().pane, 1.0);
+            view.set_pane(t().pane, 1.0, super::PADDING_X);
             let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
             let (texts, _) = texts_and_fills(&out);
             let hello = texts
@@ -1936,6 +2170,275 @@ mod tests {
                 .find(|(s, _)| s == "hello")
                 .expect("hello drawn");
             assert_eq!(hello.1, t().term_fg);
+        }
+
+        /// `frame` at egui time `time`, the window focused or not.
+        fn frame_at(
+            ctx: &egui::Context,
+            view: &mut TerminalView,
+            time: f64,
+            pane_focused: bool,
+            window_focused: bool,
+            events: Vec<Event>,
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                time: Some(time),
+                focused: window_focused,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, rect(800.0, 600.0), pane_focused);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        fn repaint_delay(out: &egui::FullOutput) -> std::time::Duration {
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        }
+
+        /// Every filled rect (rect, fill) in `out`.
+        fn rects(out: &egui::FullOutput) -> Vec<(Rect, egui::Color32)> {
+            fn walk(s: &egui::Shape, v: &mut Vec<(Rect, egui::Color32)>) {
+                match s {
+                    egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, v)),
+                    egui::Shape::Rect(r) => v.push((r.rect, r.fill)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut v);
+            }
+            v
+        }
+
+        fn resizes(b: &FakeBackend) -> usize {
+            b.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Resize(..)))
+                .count()
+        }
+
+        fn look(f: impl FnOnce(&mut TermLook)) -> TermLook {
+            let mut l = TermLook::default();
+            f(&mut l);
+            l
+        }
+
+        #[test]
+        fn font_size_changes_cell_and_resizes_once() {
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 1);
+            let rows_at = |size: f32| {
+                (((600.0 - 2.0 * super::PADDING_X) / (size * 22.0 / 14.0).round()).floor()) as u16
+            };
+            assert_eq!(view.last_size().unwrap().rows, rows_at(14.0));
+            assert_eq!(
+                rows_at(14.0),
+                (600.0 - 2.0 * super::PADDING_X).div_euclid(22.0) as u16
+            );
+            view.set_look(look(|l| l.font_size = 16.0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 2, "one resize for the step");
+            assert_eq!(view.last_size().unwrap().rows, rows_at(16.0));
+            // The ceiling: set again at 24, then once more (⌘+ held): no further resize.
+            view.set_look(look(|l| l.font_size = 24.0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 3);
+            view.set_look(look(|l| l.font_size = 24.0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 3, "24 stays");
+            assert_eq!(view.last_size().unwrap().rows, rows_at(24.0));
+            // Out-of-range sizes clamp in the view.
+            view.set_look(look(|l| l.font_size = 40.0));
+            frame(&ctx, &mut view, rect(800.0, 600.0), false, vec![]);
+            assert_eq!(resizes(&backend), 3, "40 clamps to 24");
+        }
+
+        #[test]
+        fn improve_contrast_lifts_dim_text_only_when_on() {
+            let (backend, mut view) = setup();
+            let mut screen = text_screen(&["hello"], 0);
+            for c in &mut screen.cells[..5] {
+                c.fg = twenty2nd_term::Rgb(0x55, 0x55, 0x55);
+            }
+            backend.screens.lock().unwrap().insert(7, screen);
+            let ctx = egui::Context::default();
+            let color = |view: &mut TerminalView| {
+                let out = frame(&ctx, view, rect(800.0, 600.0), false, vec![]);
+                texts_and_fills(&out)
+                    .0
+                    .into_iter()
+                    .find(|(s, _)| s == "hello")
+                    .unwrap()
+                    .1
+            };
+            let program = color(&mut view);
+            view.set_look(look(|l| l.improve_contrast = true));
+            let lifted = color(&mut view);
+            assert_ne!(program, lifted);
+            assert!(twenty2nd_ui::theme::contrast(lifted, twenty2nd_ui::theme::t().term_bg) >= 3.0);
+            view.set_look(TermLook::default());
+            assert_eq!(color(&mut view), program, "off again: the program's colour");
+        }
+
+        #[test]
+        fn contrast_lifts_against_the_pane_fill() {
+            use twenty2nd_ui::theme::contrast;
+            let (backend, mut view) = setup();
+            let mut screen = text_screen(&["hello"], 0);
+            for c in &mut screen.cells[..5] {
+                c.fg = twenty2nd_term::Rgb(0x55, 0x55, 0x55);
+            }
+            backend.screens.lock().unwrap().insert(7, screen);
+            let ctx = egui::Context::default();
+            // A light pane fill: default-background cells paint nothing, so the text sits on it.
+            let fill = egui::Color32::from_rgb(0x77, 0x77, 0x77);
+            view.set_pane(fill, 1.0, super::PADDING_X);
+            view.set_look(look(|l| l.improve_contrast = true));
+            let hello = |view: &mut TerminalView| {
+                let out = frame(&ctx, view, rect(800.0, 600.0), true, vec![]);
+                texts_and_fills(&out)
+                    .0
+                    .into_iter()
+                    .find(|(s, _)| s == "hello")
+                    .unwrap()
+                    .1
+            };
+            let c = hello(&mut view);
+            assert!(contrast(c, fill) >= 3.0, "{c:?} on the pane fill");
+            // The fill changing without a theme change must not reuse the old result.
+            let dark_fill = egui::Color32::from_rgb(0x30, 0x30, 0x30);
+            view.set_pane(dark_fill, 1.0, super::PADDING_X);
+            let c = hello(&mut view);
+            assert!(contrast(c, dark_fill) >= 3.0, "{c:?} on the new fill");
+        }
+
+        #[test]
+        fn bar_and_underline_cursor_shapes() {
+            use crate::settings::CursorStyle;
+            use twenty2nd_ui::theme::t;
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            let ctx = egui::Context::default();
+            let cursor_rects = |view: &mut TerminalView, pane: bool| {
+                let out = frame(&ctx, view, rect(800.0, 600.0), pane, vec![]);
+                let colour = if pane { t().term_fg } else { t().faint };
+                rects(&out)
+                    .into_iter()
+                    .filter(|(_, c)| *c == colour)
+                    .map(|(r, _)| r)
+                    .collect::<Vec<_>>()
+            };
+            view.set_look(look(|l| l.cursor = CursorStyle::Bar));
+            let bar = cursor_rects(&mut view, true);
+            assert_eq!(bar.len(), 1);
+            assert_eq!((bar[0].width(), bar[0].height()), (2.0, 22.0));
+            view.set_look(look(|l| l.cursor = CursorStyle::Underline));
+            let under = cursor_rects(&mut view, true);
+            assert_eq!(under.len(), 1);
+            assert_eq!(under[0].height(), 2.0);
+            assert!(under[0].width() > 2.0);
+            assert_eq!(under[0].max.y, bar[0].max.y, "at the cell's bottom");
+            // Unfocused pane: the same shape in `faint`.
+            let faint = cursor_rects(&mut view, false);
+            assert_eq!(faint.len(), 1);
+            assert_eq!(faint[0], under[0]);
+            // The glyph under a bar is not recoloured as under a block.
+            let out = frame(&ctx, &mut view, rect(800.0, 600.0), true, vec![]);
+            assert!(!rects(&out).iter().any(|(_, c)| *c == t().surface));
+        }
+
+        #[test]
+        fn blink_off_requests_no_repaint() {
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            let ctx = egui::Context::default();
+            for i in 0..4 {
+                frame_at(&ctx, &mut view, f64::from(i) * 0.1, true, true, vec![]);
+            }
+            let out = frame_at(&ctx, &mut view, 0.5, true, true, vec![]);
+            assert!(
+                repaint_delay(&out) > std::time::Duration::from_secs(1),
+                "{:?}",
+                repaint_delay(&out)
+            );
+        }
+
+        #[test]
+        fn blink_on_repaints_only_while_focused() {
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            view.set_look(look(|l| l.blink = true));
+            let ctx = egui::Context::default();
+            frame_at(&ctx, &mut view, 0.0, true, true, vec![]);
+            frame_at(&ctx, &mut view, 0.1, true, true, vec![]);
+            let out2 = frame_at(&ctx, &mut view, 0.2, true, true, vec![]);
+            assert!(repaint_delay(&out2) <= std::time::Duration::from_millis(500));
+            // Window unfocused: nothing.
+            let out = frame_at(&ctx, &mut view, 0.3, true, false, vec![]);
+            assert!(repaint_delay(&out) > std::time::Duration::from_secs(1));
+            // Pane unfocused: nothing.
+            let out = frame_at(&ctx, &mut view, 0.4, false, true, vec![]);
+            assert!(repaint_delay(&out) > std::time::Duration::from_secs(1));
+        }
+
+        #[test]
+        fn typing_restarts_blink_phase() {
+            use twenty2nd_ui::theme::t;
+            let (backend, mut view) = setup();
+            backend
+                .screens
+                .lock()
+                .unwrap()
+                .insert(7, text_screen(&["hello"], 0));
+            view.set_look(look(|l| l.blink = true));
+            let ctx = egui::Context::default();
+            let shown = |out: &egui::FullOutput| rects(out).iter().any(|(_, c)| *c == t().term_fg);
+            assert!(shown(&frame_at(&ctx, &mut view, 0.0, true, true, vec![])));
+            assert!(
+                !shown(&frame_at(&ctx, &mut view, 0.6, true, true, vec![])),
+                "off phase"
+            );
+            let typed = frame_at(
+                &ctx,
+                &mut view,
+                0.7,
+                true,
+                true,
+                vec![Event::Text("a".into())],
+            );
+            assert!(shown(&typed), "typing shows the cursor again");
+            assert!(
+                shown(&frame_at(&ctx, &mut view, 1.1, true, true, vec![])),
+                "still its first half"
+            );
+            assert!(
+                !shown(&frame_at(&ctx, &mut view, 1.3, true, true, vec![])),
+                "off half of the new cycle"
+            );
         }
 
         #[test]

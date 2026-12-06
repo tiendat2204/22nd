@@ -15,8 +15,8 @@ use twenty2nd_ui::paint::hline;
 use twenty2nd_ui::status_mark::{status_mark, MarkKind};
 use twenty2nd_ui::theme::Theme;
 use twenty2nd_ui::tokens::{
-    FONT_CAP_TRACKING, FONT_SIDE_LINE, FONT_SIDE_TITLE_TRACKING, LAYOUT_SIDE_COLS_HEIGHT,
-    LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
+    FONT_CAP_SIZE, FONT_CAP_TRACKING, FONT_SIDE_LINE, FONT_SIDE_TITLE_TRACKING,
+    LAYOUT_SIDE_COLS_HEIGHT, LAYOUT_SIDE_DELTA_WIDTH, LAYOUT_SIDE_HEAD_HEIGHT, LAYOUT_SIDE_PAD,
 };
 
 use crate::controls::{self, Action};
@@ -369,18 +369,28 @@ pub fn fit_widths(natural: &[f32], room: f32) -> Vec<f32> {
     out
 }
 
-/// Caption text in `cap` size with the caption tracking.
-fn caption_job(text: &str, color: Color32) -> egui::text::LayoutJob {
-    tracked(&cap_text(text), fonts::cap(), color, FONT_CAP_TRACKING)
+/// Caption text in `font` with the caption tracking.
+fn caption_job(text: &str, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+    tracked(&cap_text(text), font, color, FONT_CAP_TRACKING)
 }
 
-fn caption_width(painter: &Painter, text: &str) -> f32 {
-    painter.layout_job(caption_job(text, t().dim)).size().x
+/// The head's meta line keeps the token caption size whatever the UI text size: the head is
+/// a fixed block (as its Doto title, and the title cell's version), and Large text would cut
+/// the root to a few letters (review B3).
+fn head_font() -> egui::FontId {
+    egui::FontId::monospace(FONT_CAP_SIZE)
+}
+
+fn caption_width(painter: &Painter, text: &str, font: egui::FontId) -> f32 {
+    painter
+        .layout_job(caption_job(text, font, t().dim))
+        .size()
+        .x
 }
 
 /// `text` cut from the left (`…tail`) until its caption width fits `max_w`.
-fn fit_caption_left(painter: &Painter, text: &str, max_w: f32) -> String {
-    if caption_width(painter, text) <= max_w {
+fn fit_caption_left(painter: &Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
+    if caption_width(painter, text, font.clone()) <= max_w {
         return text.to_owned();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -388,16 +398,22 @@ fn fit_caption_left(painter: &Painter, text: &str, max_w: f32) -> String {
         let s: String = std::iter::once('…')
             .chain(chars[start..].iter().copied())
             .collect();
-        if caption_width(painter, &s) <= max_w {
+        if caption_width(painter, &s, font.clone()) <= max_w {
             return s;
         }
     }
     String::new()
 }
 
-/// Caption text (caps, tracked) at `pos`.
-fn caption(painter: &Painter, pos: egui::Pos2, align: Align2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_job(caption_job(text, color));
+/// Caption text (caps, tracked, in `font`) at `pos`.
+fn caption(
+    painter: &Painter,
+    pos: egui::Pos2,
+    align: Align2,
+    (text, font): (&str, egui::FontId),
+    color: Color32,
+) -> Rect {
+    let galley = painter.layout_job(caption_job(text, font, color));
     let rect = align.anchor_size(pos, galley.size());
     painter.galley(rect.min, galley, color);
     rect
@@ -417,7 +433,7 @@ fn radius() -> CornerRadius {
 pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, t().bg);
+    painter.rect_filled(rect, 0.0, crate::chrome::chrome_bg(ui.ctx(), rect));
     let regions = side_regions(rect);
     let totals = model.totals();
 
@@ -429,7 +445,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
         &painter,
         pos2(cols.min.x + PAD, cols.center().y),
         Align2::LEFT_CENTER,
-        "Branch",
+        ("Branch", fonts::cap()),
         t().dim,
     );
     let (delta_cell, _) = worktree_cells(cols);
@@ -437,7 +453,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &SidebarModel) -> Vec<SidebarA
         &painter,
         pos2(delta_cell.max.x, cols.center().y),
         Align2::RIGHT_CENTER,
-        "Δ",
+        ("Δ", fonts::cap()),
         t().dim,
     );
     hline(&painter, cols.max.y - 0.5, cols.x_range(), t().rule2);
@@ -632,13 +648,13 @@ fn head(
         Some(root) => {
             let room = head.width() - 2.0 * PAD - refresh_w;
             let with_root = format!("{counts} · {root}");
-            if caption_width(painter, &with_root) <= room {
+            if caption_width(painter, &with_root, head_font()) <= room {
                 with_root
             } else {
-                let rest = room - caption_width(painter, &format!("{counts} · "));
+                let rest = room - caption_width(painter, &format!("{counts} · "), head_font());
                 format!(
                     "{counts} · {}",
-                    fit_caption_left(painter, root, rest.max(0.0))
+                    fit_caption_left(painter, root, head_font(), rest.max(0.0))
                 )
             }
         }
@@ -648,7 +664,7 @@ fn head(
         painter,
         pos2(head.min.x + PAD, meta_y),
         Align2::LEFT_CENTER,
-        &meta,
+        (&meta, head_font()),
         t().dim,
     );
     let button = Rect::from_center_size(pos2(head.max.x - PAD - 11.0, meta_y), vec2(22.0, 22.0));
@@ -998,8 +1014,6 @@ pub(crate) fn assert_frame_shapes(
     sidebar_hidden: bool,
     popover: Option<Rect>,
 ) {
-    use crate::quota::{BAR_MAX_H, BAR_RADIUS};
-    use crate::quota_popover::{INNER_RADII, RADIUS as CARD_RADIUS};
     let screen = shapes
         .iter()
         .map(|s| s.clip_rect)
@@ -1007,6 +1021,23 @@ pub(crate) fn assert_frame_shapes(
         .unwrap_or(Rect::NOTHING);
     // The frame as drawn: with the sidebar hidden its area is the main column.
     let frame = crate::chrome::frame_layout(screen, platform, sidebar_hidden);
+    assert_frame_shapes_in(shapes, &frame, platform, popover, &[]);
+}
+
+/// [`assert_frame_shapes`] for the frame as drawn (`frame`: its title strip follows the tab
+/// bar settings) with the Left / Right tab columns at `side_bars`, where the tab capsules are
+/// allowed too.
+#[cfg(test)]
+pub(crate) fn assert_frame_shapes_in(
+    shapes: &[egui::epaint::ClippedShape],
+    frame: &crate::chrome::FrameLayout,
+    platform: crate::shortcuts::Platform,
+    popover: Option<Rect>,
+    side_bars: &[Rect],
+) {
+    use crate::quota::{BAR_MAX_H, BAR_RADIUS};
+    use crate::quota_popover::{INNER_RADII, RADIUS as CARD_RADIUS};
+    let frame = *frame;
     let status = frame.status;
     let main = frame.main.expand(0.5);
     let toggle_area = {
@@ -1119,12 +1150,22 @@ pub(crate) fn assert_frame_shapes(
             s
         })
         .collect();
-    assert_shapes_with_sidebar(&shapes, frame.sidebar);
+    assert_shapes_with_sidebar_in(&shapes, frame.sidebar, side_bars);
 }
 
 /// [`assert_sidebar_shapes`] with the sidebar at `sidebar`.
 #[cfg(test)]
 pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], sidebar: Rect) {
+    assert_shapes_with_sidebar_in(shapes, sidebar, &[]);
+}
+
+/// [`assert_shapes_with_sidebar`] with Left / Right tab columns at `side_bars`.
+#[cfg(test)]
+pub(crate) fn assert_shapes_with_sidebar_in(
+    shapes: &[egui::epaint::ClippedShape],
+    sidebar: Rect,
+    side_bars: &[Rect],
+) {
     use twenty2nd_ui::audit::{audit, Violation};
     let sidebar = sidebar.expand(0.5);
     let (side, rest): (Vec<_>, Vec<_>) = shapes
@@ -1132,7 +1173,7 @@ pub(crate) fn assert_shapes_with_sidebar(shapes: &[egui::epaint::ClippedShape], 
         .cloned()
         .partition(|s| sidebar.contains_rect(s.clip_rect));
     // Outside the sidebar: square, except the tab capsules inside tab bars.
-    crate::tabs::assert_tab_bar_shapes(&rest);
+    crate::tabs::assert_tab_bar_shapes_in(&rest, side_bars);
     // Rects rounded by the sidebar radius are fine: square them for the audit.
     fn square_ours(shape: &mut egui::Shape) {
         match shape {

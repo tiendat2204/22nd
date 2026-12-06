@@ -26,7 +26,7 @@ pub enum AccountAction {
     LogIn(Tool, AccountId),
     Remove(Tool, AccountId),
     Relink(Tool, AccountId, String),
-    /// Sign the account out, keep it (Accounts screen).
+    /// Sign the account out, keep it (Accounts page).
     LogOut(Tool, AccountId),
     /// Fresh quota numbers and login states.
     Refresh,
@@ -301,7 +301,7 @@ impl AccountsView {
     }
 
     /// The picker rows of `state`'s tool (`system` first, then its accounts) when its picker is
-    /// open; a click selects. It only selects: management lives on the Accounts screen.
+    /// open; a click selects. It only selects: management lives on the Settings Accounts page.
     pub fn picker_ui(&mut self, ui: &mut egui::Ui, state: &ToolState) -> Vec<AccountAction> {
         let mut actions = Vec::new();
         if !self.is_open(state.tool) {
@@ -892,7 +892,7 @@ mod tests {
         out
     }
 
-    /// The popover picker only selects: management lives on the Accounts screen.
+    /// The popover picker only selects: management lives on the Settings Accounts page.
     #[test]
     fn picker_rows_select_and_never_manage() {
         let ctx = egui::Context::default();

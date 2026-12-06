@@ -1,11 +1,14 @@
 //! Runtime colour themes: 22nd Dark and 22nd Light, and the current one ([`t`]) chosen from a
-//! [`Scheme`] once per frame by [`apply`].
+//! [`Scheme`] and a [`ThemePair`] once per frame by [`apply_with`]. The other built-in and the
+//! imported themes live in [`crate::themes`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
 use egui::Color32;
+
+pub use crate::themes::ThemePair;
 
 /// One complete colour theme.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,9 @@ pub struct Theme {
     pub term_bg: Color32,
     pub ansi: [Color32; 16],
     pub repo_hues: [Color32; 8],
+    /// The default inactive-pane level for terminal text (`dim_toward(term_fg, pane_inactive,
+    /// inactive_dim)`): the lowest that still reads at 4.5:1.
+    pub inactive_dim: f32,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -124,6 +130,7 @@ static DARK: Theme = Theme {
         rgb(0xfafafa),
     ],
     repo_hues: REPO_HUES,
+    inactive_dim: 0.55,
 };
 
 static LIGHT: Theme = Theme {
@@ -183,6 +190,7 @@ static LIGHT: Theme = Theme {
         rgb(0x18181b),
     ],
     repo_hues: REPO_HUES,
+    inactive_dim: 0.62,
 };
 
 /// The 22nd Dark theme.
@@ -223,9 +231,15 @@ fn set(theme: &'static Theme) {
     CURRENT.store(std::ptr::from_ref(theme).cast_mut(), Ordering::Release);
 }
 
-/// The theme `scheme` stands for in `ctx`: `Auto` follows the OS theme, or `ctx`'s fallback
-/// theme (dark unless changed) while the OS theme is unknown. Pure: changes nothing.
+/// [`resolve_with`] the default pair (22nd Dark, 22nd Light).
 pub fn resolve(ctx: &egui::Context, scheme: Scheme) -> &'static Theme {
+    resolve_with(ctx, scheme, ThemePair::default())
+}
+
+/// The theme `scheme` stands for in `ctx`, from `pair`: `Auto` follows the OS theme, or
+/// `ctx`'s fallback theme (dark unless changed) while the OS theme is unknown. Pure: changes
+/// nothing.
+pub fn resolve_with(ctx: &egui::Context, scheme: Scheme, pair: ThemePair) -> &'static Theme {
     let dark_wanted = match scheme {
         Scheme::Dark => true,
         Scheme::Light => false,
@@ -235,22 +249,29 @@ pub fn resolve(ctx: &egui::Context, scheme: Scheme) -> &'static Theme {
         }
     };
     if dark_wanted {
-        dark()
+        pair.dark
     } else {
-        light()
+        pair.light
     }
 }
 
-/// Make `resolve(ctx, scheme)` the current theme and give `ctx` its style. Call once per frame;
-/// it only touches `ctx`'s style when the theme there differs.
+/// [`apply_with`] the default pair (22nd Dark, 22nd Light).
 pub fn apply(ctx: &egui::Context, scheme: Scheme) {
-    let theme = resolve(ctx, scheme);
+    apply_with(ctx, scheme, ThemePair::default());
+}
+
+/// Make `resolve_with(ctx, scheme, pair)` the current theme and give `ctx` its style. Call once
+/// per frame; it only touches `ctx`'s style when the theme there differs. Themes are keyed by
+/// address: a re-imported theme of the same name is a new `&'static Theme`, so it restyles.
+pub fn apply_with(ctx: &egui::Context, scheme: Scheme, pair: ThemePair) {
+    let theme = resolve_with(ctx, scheme, pair);
     set(theme);
     let id = egui::Id::unique("twenty2nd_ui::theme::applied");
-    let applied = ctx.data(|d| d.get_temp::<&'static str>(id));
-    if applied != Some(theme.name) {
+    let key = std::ptr::from_ref(theme) as usize;
+    let applied = ctx.data(|d| d.get_temp::<usize>(id));
+    if applied != Some(key) {
         crate::style::apply(ctx, theme);
-        ctx.data_mut(|d| d.insert_temp(id, theme.name));
+        ctx.data_mut(|d| d.insert_temp(id, key));
         // This frame was laid out with the old style: draw the next one in the new theme.
         ctx.request_repaint();
     }
@@ -361,9 +382,55 @@ pub fn dim_toward(c: Color32, bg: Color32, level: f32) -> Color32 {
     Color32::from_rgb(mix(c.r(), bg.r()), mix(c.g(), bg.g()), mix(c.b(), bg.b()))
 }
 
+/// `fg` made readable on `bg`: unchanged when `contrast(fg, bg) >= min`, else mixed toward
+/// white (dark `bg`) or black (light `bg`) by the smallest amount that reaches `min` (binary
+/// search, 8 steps), so the hue holds as far as the mix allows. When the nearer pole cannot
+/// reach `min` (a mid-grey `bg`) the other one is used.
+pub fn lift_contrast(fg: Color32, bg: Color32, min: f32) -> Color32 {
+    if contrast(fg, bg) >= min {
+        return fg;
+    }
+    let toward = |pole: Color32, k: f32| dim_toward(pole, fg, k);
+    let (white, black) = (Color32::WHITE, Color32::BLACK);
+    let mut pole = if luminance(bg) < 0.5 { white } else { black };
+    if contrast(pole, bg) < min {
+        pole = if pole == white { black } else { white };
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(toward(pole, mid), bg) >= min {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    toward(pole, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lift_contrast_reaches_three_to_one() {
+        let (grey, dark_bg) = (rgb(0x555555), rgb(0x16181d));
+        let lifted = lift_contrast(grey, dark_bg, 3.0);
+        assert!(contrast(lifted, dark_bg) >= 3.0, "{lifted:?}");
+        assert!(luminance(lifted) > luminance(grey), "lighter on dark");
+        let on_white = lift_contrast(rgb(0xaaaaaa), Color32::WHITE, 3.0);
+        assert!(contrast(on_white, Color32::WHITE) >= 3.0);
+        assert!(
+            luminance(on_white) < luminance(rgb(0xaaaaaa)),
+            "darker on white"
+        );
+        // Already readable: unchanged.
+        let fine = rgb(0xdddddd);
+        assert_eq!(lift_contrast(fine, dark_bg, 3.0), fine);
+        // A mid-grey background still gets there, via the far pole.
+        let mid = rgb(0x808080);
+        assert!(contrast(lift_contrast(rgb(0x888888), mid, 3.0), mid) >= 3.0);
+    }
 
     #[test]
     fn dim_toward_endpoints() {
