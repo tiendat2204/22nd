@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod geom;
 pub mod input;
 pub mod jobs;
+pub mod models;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_env;

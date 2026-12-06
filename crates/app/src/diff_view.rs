@@ -9,11 +9,11 @@
 //! Keys: Esc closes, ↑/↓ pick a file, j/k scroll the diff, r reloads.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key, Layout, Rect, Sense, UiBuilder};
-use twenty2nd_git::diff::{changed_files, file_diff, ChangedFile, FileDiff, FileStatus, LineKind};
+use twenty2nd_core::models::diff::{split_path, DiffState, Doc, Files};
+use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
 use twenty2nd_ui::tokens::{
@@ -21,8 +21,10 @@ use twenty2nd_ui::tokens::{
 };
 use twenty2nd_ui::widgets::text_button;
 
-use crate::jobs::{JobHandle, JobPoll, Jobs};
+use crate::jobs::Jobs;
 use crate::theme::t;
+
+pub use twenty2nd_core::models::diff::{DiffDoc, DiffSource, GitSource, Outcome, Row};
 
 /// Width of the file list (shrinks on a narrow window).
 const LIST_W: f32 = 340.0;
@@ -32,217 +34,10 @@ const ROW_H: f32 = FONT_TERM_LINE;
 const FILE_ROW_H: f32 = LAYOUT_SIDE_ROW_HEIGHT;
 /// Side of a status plate.
 const PLATE: f32 = 16.0;
-/// Longer lines are cut for display (a minified bundle must not make a megabyte galley).
-const MAX_LINE_CHARS: usize = 1000;
-/// Rows scrolled by one `j` / `k`.
-const SCROLL_ROWS: f32 = 3.0;
 
-/// Where changes come from. The real one is git; tests plug in their own.
-pub trait DiffSource: Send + Sync {
-    fn files(&self, wt: &Path) -> Result<Vec<ChangedFile>, String>;
-    fn diff(&self, wt: &Path, file: &ChangedFile) -> Result<DiffDoc, String>;
-}
-
-/// Changes read with git (`twenty2nd_git::diff`).
-pub struct GitSource;
-
-impl DiffSource for GitSource {
-    fn files(&self, wt: &Path) -> Result<Vec<ChangedFile>, String> {
-        changed_files(wt).map_err(|e| e.to_string())
-    }
-
-    /// The staged hunks followed by the unstaged ones: the backend reports a file once,
-    /// whichever side it changed on, and a file can have both.
-    fn diff(&self, wt: &Path, file: &ChangedFile) -> Result<DiffDoc, String> {
-        let mut staged = file_diff(wt, &file.path, true).map_err(|e| e.to_string())?;
-        let unstaged = file_diff(wt, &file.path, false).map_err(|e| e.to_string())?;
-        staged.hunks.extend(unstaged.hunks);
-        staged.binary |= unstaged.binary;
-        staged.truncated |= unstaged.truncated;
-        Ok(DiffDoc::from_diff(staged))
-    }
-}
-
-/// One display row of a diff.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Row {
-    /// `@@ -1,4 +1,5 @@`
-    Hunk(String),
-    Line {
-        kind: LineKind,
-        old: Option<u32>,
-        new: Option<u32>,
-        text: String,
-    },
-}
-
-/// A diff flattened to rows with their numbers (built on the worker thread).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiffDoc {
-    pub rows: Vec<Row>,
-    pub binary: bool,
-    pub truncated: bool,
-    /// Digits of the largest old / new line number, for the gutters.
-    pub old_digits: usize,
-    pub new_digits: usize,
-    /// Characters of the longest row, for the horizontal extent.
-    pub max_cols: usize,
-}
-
-fn digits(n: u32) -> usize {
-    n.max(1).to_string().len()
-}
-
-/// `text` with tabs expanded and a very long line cut.
-fn display_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(MAX_LINE_CHARS + 8));
-    for (n, c) in text.chars().enumerate() {
-        if n >= MAX_LINE_CHARS {
-            out.push('…');
-            break;
-        }
-        match c {
-            '\t' => out.push_str("    "),
-            '\r' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-impl DiffDoc {
-    pub fn from_diff(diff: FileDiff) -> DiffDoc {
-        let mut doc = DiffDoc {
-            binary: diff.binary,
-            truncated: diff.truncated,
-            ..DiffDoc::default()
-        };
-        let (mut max_old, mut max_new) = (0u32, 0u32);
-        for hunk in diff.hunks {
-            let old_n = hunk
-                .lines
-                .iter()
-                .filter(|l| l.kind != LineKind::Add)
-                .count();
-            let new_n = hunk
-                .lines
-                .iter()
-                .filter(|l| l.kind != LineKind::Del)
-                .count();
-            doc.rows.push(Row::Hunk(format!(
-                "@@ -{},{old_n} +{},{new_n} @@",
-                hunk.old_start, hunk.new_start
-            )));
-            let (mut old, mut new) = (hunk.old_start, hunk.new_start);
-            for line in hunk.lines {
-                let (o, n) = match line.kind {
-                    LineKind::Context => {
-                        let r = (Some(old), Some(new));
-                        old += 1;
-                        new += 1;
-                        r
-                    }
-                    LineKind::Add => {
-                        new += 1;
-                        (None, Some(new - 1))
-                    }
-                    LineKind::Del => {
-                        old += 1;
-                        (Some(old - 1), None)
-                    }
-                };
-                max_old = max_old.max(o.unwrap_or(0));
-                max_new = max_new.max(n.unwrap_or(0));
-                let text = display_text(&line.text);
-                doc.max_cols = doc.max_cols.max(text.chars().count());
-                doc.rows.push(Row::Line {
-                    kind: line.kind,
-                    old: o,
-                    new: n,
-                    text,
-                });
-            }
-        }
-        doc.old_digits = digits(max_old);
-        doc.new_digits = digits(max_new);
-        doc
-    }
-}
-
-type FilesJob = JobHandle<Result<Vec<ChangedFile>, String>>;
-type DocJob = JobHandle<Result<DiffDoc, String>>;
-
-enum Files {
-    Loading(FilesJob),
-    Ready(Vec<ChangedFile>),
-    Failed(String),
-}
-
-enum Doc {
-    /// No file is selected.
-    None,
-    Loading {
-        path: String,
-        job: DocJob,
-    },
-    Ready {
-        path: String,
-        doc: DiffDoc,
-    },
-    Failed {
-        path: String,
-        message: String,
-    },
-}
-
-impl Doc {
-    fn path(&self) -> Option<&str> {
-        match self {
-            Doc::None => None,
-            Doc::Loading { path, .. } | Doc::Ready { path, .. } | Doc::Failed { path, .. } => {
-                Some(path)
-            }
-        }
-    }
-}
-
-/// What a frame of the view asks of its owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Stay,
-    Close,
-}
-
+/// The CHANGES view: the egui painting of a [`DiffState`].
 pub struct DiffView {
-    wt: PathBuf,
-    label: String,
-    source: Arc<dyn DiffSource>,
-    jobs: Jobs,
-    files: Files,
-    selected: usize,
-    /// The file to select again when the list reloads.
-    keep: Option<String>,
-    doc: Doc,
-    list_offset: f32,
-    diff_offset: f32,
-    /// Offset to apply to the list / diff on the next frame (keyboard moves).
-    set_list_offset: Option<f32>,
-    set_diff_offset: Option<f32>,
-    /// Id of the newest diff request; older queued requests skip their git call.
-    ticket: Arc<AtomicU64>,
-    /// Bumped on every reload so scroll states of old diffs are not reused.
-    generation: u64,
-    /// False once the view is dropped: its queued jobs, on a worker the next view shares,
-    /// skip their git calls.
-    alive: Arc<std::sync::atomic::AtomicBool>,
-    /// Width kept free at the header's left for the caller (the Windows sidebar toggle).
-    leading: f32,
-}
-
-impl Drop for DiffView {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::SeqCst);
-    }
+    state: DiffState,
 }
 
 impl DiffView {
@@ -257,137 +52,29 @@ impl DiffView {
         label: String,
         source: Arc<dyn DiffSource>,
     ) -> DiffView {
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let files = Files::Loading(spawn_files(&jobs, &source, &wt, &alive));
-        DiffView {
-            wt,
-            label,
-            source,
-            jobs,
-            files,
-            selected: 0,
-            keep: None,
-            doc: Doc::None,
-            list_offset: 0.0,
-            diff_offset: 0.0,
-            set_list_offset: None,
-            set_diff_offset: None,
-            ticket: Arc::new(AtomicU64::new(0)),
-            generation: 0,
-            alive,
-            leading: 0.0,
-        }
+        let mut state = DiffState::with_source(jobs, wt, label, source);
+        state.set_metrics(FILE_ROW_H, ROW_H);
+        DiffView { state }
     }
 
     /// Keep `w` free at the header's left end: the caller draws there (nothing is painted
     /// over it but the header's background and bottom rule).
     pub fn set_leading(&mut self, w: f32) {
-        self.leading = w.max(0.0);
+        self.state.set_leading(w);
     }
 
     #[cfg(test)]
     pub fn is_ready_for_test(&self) -> bool {
-        matches!(self.doc, Doc::Ready { .. })
+        self.state.is_ready_for_test()
     }
 
     pub fn worktree(&self) -> &Path {
-        &self.wt
-    }
-
-    /// Reload the list and the open diff.
-    pub fn refresh(&mut self) {
-        self.keep = self.current().map(|f| f.path.clone());
-        self.files = Files::Loading(spawn_files(&self.jobs, &self.source, &self.wt, &self.alive));
-        self.doc = Doc::None;
-        self.generation += 1;
-    }
-
-    fn list(&self) -> &[ChangedFile] {
-        match &self.files {
-            Files::Ready(v) => v,
-            _ => &[],
-        }
-    }
-
-    fn current(&self) -> Option<&ChangedFile> {
-        self.list().get(self.selected)
-    }
-
-    /// Collect finished jobs; start the diff of the selected file when it is not loaded.
-    fn poll(&mut self) {
-        if let Files::Loading(job) = &mut self.files {
-            match job.poll() {
-                JobPoll::Pending => {}
-                JobPoll::Ready(Ok(list)) => {
-                    self.selected = self
-                        .keep
-                        .take()
-                        .and_then(|k| list.iter().position(|f| f.path == k))
-                        .unwrap_or(0);
-                    self.files = Files::Ready(list);
-                    self.set_list_offset = Some(self.selected as f32 * FILE_ROW_H);
-                }
-                JobPoll::Ready(Err(e)) => self.files = Files::Failed(e),
-                JobPoll::Gone => self.files = Files::Failed("the git job failed".to_owned()),
-            }
-        }
-        // A new selection starts its diff at once, dropping any pending one; the worker is
-        // serial, so a job that is no longer wanted skips itself (see `ticket`).
-        let want = self.current().cloned();
-        match want {
-            Some(file) if self.doc.path() != Some(file.path.as_str()) => {
-                let source = Arc::clone(&self.source);
-                let wt = self.wt.clone();
-                let path = file.path.clone();
-                let mine = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
-                let latest = Arc::clone(&self.ticket);
-                let alive = Arc::clone(&self.alive);
-                let job = self.jobs.spawn(move || {
-                    if latest.load(Ordering::SeqCst) != mine || !alive.load(Ordering::SeqCst) {
-                        return Err("superseded".to_owned());
-                    }
-                    source.diff(&wt, &file)
-                });
-                // The previous diff's rows are dropped here.
-                self.doc = Doc::Loading { path, job };
-                self.diff_offset = 0.0;
-                self.set_diff_offset = Some(0.0);
-            }
-            None if !matches!(self.doc, Doc::None) => self.doc = Doc::None,
-            _ => {}
-        }
-        if let Doc::Loading { path, job } = &mut self.doc {
-            let result = match job.poll() {
-                JobPoll::Pending => return,
-                JobPoll::Ready(r) => r,
-                JobPoll::Gone => Err("the git job failed".to_owned()),
-            };
-            let path = std::mem::take(path);
-            self.doc = match result {
-                Ok(doc) => Doc::Ready { path, doc },
-                Err(message) => Doc::Failed { path, message },
-            };
-        }
-    }
-
-    fn step(&mut self, by: isize, view_h: f32) {
-        let n = self.list().len();
-        if n == 0 {
-            return;
-        }
-        self.selected = (self.selected as isize + by).clamp(0, n as isize - 1) as usize;
-        let top = self.selected as f32 * FILE_ROW_H;
-        let bottom = top + FILE_ROW_H;
-        if top < self.list_offset {
-            self.set_list_offset = Some(top);
-        } else if bottom > self.list_offset + view_h {
-            self.set_list_offset = Some(bottom - view_h);
-        }
+        self.state.worktree()
     }
 
     /// Draw into `rect`. `keys` is false while something else (a dialog) owns the keyboard.
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, keys: bool) -> Outcome {
-        self.poll();
+        self.state.poll();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, t().bg);
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), LAYOUT_TITLE_HEIGHT));
@@ -413,27 +100,27 @@ impl DiffView {
                 outcome = Outcome::Close;
             }
             if up {
-                self.step(-1, list.height());
+                self.state.step(-1, list.height());
             }
             if down {
-                self.step(1, list.height());
+                self.state.step(1, list.height());
             }
             let typing = ui.ctx().egui_wants_keyboard_input();
             let (j, k, r) = (j && !typing, k && !typing, r && !typing);
             if j {
-                self.set_diff_offset = Some(self.diff_offset + SCROLL_ROWS * ROW_H);
+                self.state.scroll_rows(1.0);
             }
             if k {
-                self.set_diff_offset = Some((self.diff_offset - SCROLL_ROWS * ROW_H).max(0.0));
+                self.state.scroll_rows(-1.0);
             }
             if r {
-                self.refresh();
+                self.state.refresh();
             }
             // A new selection (or reload) starts its diff in this same frame.
-            self.poll();
+            self.state.poll();
         }
 
-        match &self.files {
+        match self.state.files() {
             Files::Loading(_) => {
                 centered(&painter, body, "Loading…");
             }
@@ -459,7 +146,10 @@ impl DiffView {
         let painter = ui.painter_at(head);
         let mut outcome = Outcome::Stay;
         let after = Rect::from_min_max(
-            pos2((head.min.x + self.leading).min(head.max.x), head.min.y),
+            pos2(
+                (head.min.x + self.state.leading()).min(head.max.x),
+                head.min.y,
+            ),
             head.max,
         );
         let mut left = ui.new_child(
@@ -479,12 +169,12 @@ impl DiffView {
         painter.galley(pos2(tx, ty), title, t().fg);
 
         let (mut ins, mut del) = (0u32, 0u32);
-        for f in self.list() {
+        for f in self.state.list() {
             ins += f.insertions;
             del += f.deletions;
         }
-        let n = self.list().len();
-        let summary = match &self.files {
+        let n = self.state.list().len();
+        let summary = match self.state.files() {
             Files::Ready(_) => format!(
                 "{n} {}  +{ins} −{del}",
                 if n == 1 { "file" } else { "files" }
@@ -504,7 +194,7 @@ impl DiffView {
             x = r.min.x - 14.0;
         }
         let room = x - (tx + title_w + 14.0);
-        let label = fit_left(&painter, &self.label, fonts::status(), room);
+        let label = fit_left(&painter, self.state.label(), fonts::status(), room);
         painter.text(
             pos2(x, head.center().y),
             Align2::RIGHT_CENTER,
@@ -516,27 +206,24 @@ impl DiffView {
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui, area: Rect) {
-        let n = self.list().len();
+        let n = self.state.list().len();
         let mut clicked = None;
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(area)
-                .id_salt(("22nd-changes-list", self.generation)),
+                .id_salt(("22nd-changes-list", self.state.generation())),
         );
         child.set_clip_rect(area.intersect(ui.clip_rect()));
         // Rows are contiguous: the scroll pitch is the row height.
         child.spacing_mut().item_spacing.y = 0.0;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("22nd-changes-list-scroll", self.generation))
+            .id_salt(("22nd-changes-list-scroll", self.state.generation()))
             .auto_shrink([false, false]);
-        if let Some(offset) = self.set_list_offset.take() {
+        if let Some(offset) = self.state.take_list_scroll_request() {
             scroll = scroll.vertical_scroll_offset(offset);
         }
-        let selected = self.selected;
-        let list = match &self.files {
-            Files::Ready(v) => v.as_slice(),
-            _ => &[],
-        };
+        let selected = self.state.selected();
+        let list = self.state.list();
         let out = scroll.show_rows(&mut child, FILE_ROW_H, n, |ui, range| {
             for i in range {
                 let file = &list[i];
@@ -548,9 +235,9 @@ impl DiffView {
                 }
             }
         });
-        self.list_offset = out.state.clamped_offset().y;
+        self.state.report_list_scroll(out.state.clamped_offset().y);
         if let Some(i) = clicked {
-            self.selected = i;
+            self.state.select(i);
             ui.ctx().request_repaint();
         }
     }
@@ -559,13 +246,22 @@ impl DiffView {
         let painter = ui.painter_at(pane);
         let strip = Rect::from_min_size(pane.min, vec2(pane.width(), FILE_ROW_H));
         let area = Rect::from_min_max(pos2(pane.min.x, strip.max.y), pane.max);
-        if let Some(file) = self.current() {
+        if let Some(file) = self.state.current() {
             paint_file_strip(ui, strip, file);
         }
         hline(&painter, strip.max.y - 0.5, strip.x_range(), t().rule);
         // A diff of another file (the selection just moved) is never shown as this one's.
-        let stale = self.doc.path() != self.current().map(|f| f.path.as_str());
-        match &self.doc {
+        let stale = self.state.doc().path() != self.state.current().map(|f| f.path.as_str());
+        // The request is consumed only by a frame that paints rows.
+        let paints_rows =
+            !stale && matches!(self.state.doc(), Doc::Ready { doc, .. } if !doc.binary);
+        let set = if paints_rows {
+            self.state.take_scroll_request()
+        } else {
+            None
+        };
+        let generation = self.state.generation();
+        match self.state.doc() {
             _ if stale => {
                 centered(&painter, area, "Loading diff…");
             }
@@ -583,28 +279,11 @@ impl DiffView {
                 centered(&painter, area, "Binary file: no preview");
             }
             Doc::Ready { doc, path } => {
-                let set = self.set_diff_offset.take();
-                self.diff_offset = show_rows(ui, area, doc, (self.generation, path), set);
+                let offset = show_rows(ui, area, doc, (generation, path), set);
+                self.state.report_scroll(offset);
             }
         }
     }
-}
-
-fn spawn_files(
-    jobs: &Jobs,
-    source: &Arc<dyn DiffSource>,
-    wt: &Path,
-    alive: &Arc<std::sync::atomic::AtomicBool>,
-) -> FilesJob {
-    let source = Arc::clone(source);
-    let wt = wt.to_owned();
-    let alive = Arc::clone(alive);
-    jobs.spawn(move || {
-        if !alive.load(Ordering::SeqCst) {
-            return Err("superseded".to_owned());
-        }
-        source.files(&wt)
-    })
 }
 
 /// `text` with its start replaced by `…` until it fits `max_w`.
@@ -670,14 +349,6 @@ fn paint_plate(painter: &egui::Painter, at: egui::Pos2, status: &FileStatus) {
         fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
         t().ink_on(color),
     );
-}
-
-/// `src/a/` and `b.rs` of `src/a/b.rs`.
-pub fn split_path(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
-        Some(i) => path.split_at(i + 1),
-        None => ("", path),
-    }
 }
 
 /// `+N` and `−N` right-aligned at `right`; returns the left edge used.
@@ -919,10 +590,12 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, Shape};
     use std::process::Command;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    use twenty2nd_git::diff::{Hunk, Line};
+    use twenty2nd_core::models::diff::SCROLL_ROWS;
+    use twenty2nd_git::diff::{FileDiff, Hunk, Line};
 
     fn git(d: &Path, args: &[&str]) {
         crate::test_env::isolate_git();
@@ -1104,9 +777,9 @@ mod tests {
         let t = h.until_text(|t| has(t, "TWO"));
         assert!(has(&t, "two"), "deleted line shown: {t:?}");
         assert!(has_sub(&t, "@@ -1,3 +1,3 @@"), "hunk header: {t:?}");
-        assert_eq!(h.view.selected, 0);
+        assert_eq!(h.view.state.selected(), 0);
         h.key(Key::ArrowDown);
-        assert_eq!(h.view.selected, 1);
+        assert_eq!(h.view.state.selected(), 1);
         let t = h.until_text(|t| has(t, "last file"));
         assert!(!has(&t, "TWO"), "old diff replaced");
         h.key(Key::ArrowUp);
@@ -1131,7 +804,7 @@ mod tests {
         put(p, "big.txt", &big);
         let mut h = Harness::git(p);
         let t = h.until_text(|t| has_sub(t, "line 5"));
-        match &h.view.doc {
+        match h.view.state.doc() {
             Doc::Ready { doc, .. } => {
                 assert!(doc.truncated);
                 assert!(doc.rows.len() > 19_000);
@@ -1141,8 +814,8 @@ mod tests {
         // Only the visible rows are laid out.
         assert!(t.len() < 200, "{} texts on screen", t.len());
         // End of the diff: the notice row.
-        let end = h.view.diff_offset + 1.0e7;
-        h.view.set_diff_offset = Some(end);
+        let end = h.view.state.scroll() + 1.0e7;
+        h.view.state.set_scroll(end);
         let t = h.until_text(|t| has_sub(t, "truncated"));
         assert!(t.len() < 200);
     }
@@ -1173,18 +846,18 @@ mod tests {
         put(p, "big.txt", &big);
         let mut h = Harness::git(p);
         h.until_text(|t| has(t, "row 1"));
-        assert!(h.view.diff_offset < 1.0);
+        assert!(h.view.state.scroll() < 1.0);
         h.key(Key::J);
         h.frame(vec![]);
-        assert!((h.view.diff_offset - SCROLL_ROWS * ROW_H).abs() < 1.0);
+        assert!((h.view.state.scroll() - SCROLL_ROWS * ROW_H).abs() < 1.0);
         h.key(Key::K);
         h.frame(vec![]);
-        assert!(h.view.diff_offset < 1.0);
+        assert!(h.view.state.scroll() < 1.0);
         // r picks up a new file.
         put(p, "zz.txt", "z\n");
         h.key(Key::R);
         h.until_text(|t| has(t, "zz.txt"));
-        assert_eq!(h.view.list().len(), 2);
+        assert_eq!(h.view.state.list().len(), 2);
     }
 
     /// A source whose calls wait for the test to let them go.
@@ -1274,51 +947,6 @@ mod tests {
         assert!(delay >= Duration::from_secs(1), "repaint after {delay:?}");
     }
 
-    #[test]
-    fn rows_are_numbered_per_side() {
-        let doc = DiffDoc::from_diff(FileDiff {
-            hunks: vec![Hunk {
-                old_start: 8,
-                new_start: 10,
-                lines: vec![
-                    Line {
-                        kind: LineKind::Context,
-                        text: "a".into(),
-                    },
-                    Line {
-                        kind: LineKind::Del,
-                        text: "b".into(),
-                    },
-                    Line {
-                        kind: LineKind::Add,
-                        text: "\tB".into(),
-                    },
-                ],
-            }],
-            ..FileDiff::default()
-        });
-        assert_eq!(doc.rows[0], Row::Hunk("@@ -8,2 +10,2 @@".into()));
-        let nums: Vec<_> = doc.rows[1..]
-            .iter()
-            .map(|r| match r {
-                Row::Line { old, new, .. } => (*old, *new),
-                Row::Hunk(_) => unreachable!(),
-            })
-            .collect();
-        assert_eq!(
-            nums,
-            [(Some(8), Some(10)), (Some(9), None), (None, Some(11))]
-        );
-        assert_eq!((doc.old_digits, doc.new_digits), (1, 2));
-        assert!(matches!(&doc.rows[3], Row::Line { text, .. } if text == "    B"));
-    }
-
-    #[test]
-    fn path_split_keeps_the_filename() {
-        assert_eq!(split_path("a/b/c.rs"), ("a/b/", "c.rs"));
-        assert_eq!(split_path("c.rs"), ("", "c.rs"));
-    }
-
     /// 200 files, instant diffs; the diff of `fNNN.rs` has one line `NNN`.
     struct Many;
 
@@ -1357,7 +985,7 @@ mod tests {
         for _ in 0..199 {
             h.key(Key::ArrowDown);
         }
-        assert_eq!(h.view.selected, 199);
+        assert_eq!(h.view.state.selected(), 199);
         h.frame(vec![]);
         let t = h.until_text(|t| has(t, "body of f199.rs"));
         assert!(has(&t, "f199.rs"), "last file visible in the list: {t:?}");
@@ -1365,9 +993,9 @@ mod tests {
         let view_h = h.size.y - LAYOUT_TITLE_HEIGHT;
         let want = 200.0 * FILE_ROW_H - view_h;
         assert!(
-            (h.view.list_offset - want).abs() < 1.0,
+            (h.view.state.list_scroll() - want).abs() < 1.0,
             "offset {} want {want}",
-            h.view.list_offset
+            h.view.state.list_scroll()
         );
         // And back up: the first is visible again.
         for _ in 0..199 {
@@ -1419,7 +1047,7 @@ mod tests {
         // f000's diff is stuck in git; the user moves on twice meanwhile.
         h.key(Key::ArrowDown);
         h.key(Key::ArrowDown);
-        assert_eq!(h.view.selected, 2);
+        assert_eq!(h.view.state.selected(), 2);
         let t = h.frame(vec![]).1;
         assert!(has_sub(&texts(&t), "loading diff"));
         tx.send(()).unwrap();
