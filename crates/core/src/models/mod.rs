@@ -2,6 +2,9 @@
 
 pub mod clock;
 pub mod diff;
+pub mod frame;
+pub mod group_geom;
 pub mod measure;
 pub mod sidebar;
 pub mod status;
+pub mod tabs;
