@@ -62,8 +62,6 @@ pub fn fit_width(painter: &Painter, s: &str, font: FontId, max_w: f32) -> String
     measure::fit_width_by(s, max_w, |t| width(painter, t, font.clone()))
 }
 
-pub use measure::ellipsize;
-
 #[cfg(test)]
 mod tests {
     use super::*;

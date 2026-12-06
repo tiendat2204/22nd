@@ -2803,7 +2803,11 @@ impl WorkspaceView {
                 if let Some(a) = action {
                     actions.push((id, a));
                 }
-                (tabs::visible_tabs(ui.ctx(), &opts), count, opts.vertical)
+                (
+                    tabs::tab_bar_rects(ui.ctx(), &opts).visible,
+                    count,
+                    opts.vertical,
+                )
             };
             #[cfg(test)]
             let before = self.group_shape();
@@ -2813,18 +2817,18 @@ impl WorkspaceView {
             pane_clicks.push((id, clicks));
             geoms.push(GroupGeom {
                 id,
-                bar,
-                body,
+                bar: bar.to_core(),
+                body: body.to_core(),
                 tabs: visible,
                 count,
                 vertical,
             });
         }
-        self.group_bodies = geoms.iter().map(|g| (g.id, g.body)).collect();
-        self.group_bars = geoms.iter().map(|g| (g.id, g.bar)).collect();
+        self.group_bodies = geoms.iter().map(|g| (g.id, g.body.to_egui())).collect();
+        self.group_bars = geoms.iter().map(|g| (g.id, g.bar.to_egui())).collect();
         self.pane_areas = geoms
             .iter()
-            .map(|g| (g.id, pane_area(g.body, column, g.bar)))
+            .map(|g| (g.id, pane_area(g.body.to_egui(), column, g.bar.to_egui())))
             .collect();
         self.group_dividers(ui, column);
         // Bar actions and pane clicks run after every group is drawn, so no group changes
