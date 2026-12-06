@@ -1,33 +1,28 @@
-//! The quick-open launcher (Orca's `+` menu and Cmd+K in one): a square popup hung under a
-//! group's `+` button. One search field filters, across every worktree, the open tabs, the
-//! worktrees and the app commands; above them sits the quick-open list (Terminal, and Claude /
-//! Codex when installed) whose `›` opens a submenu to pick the account to run with.
-//!
-//! This module is the model (the fuzzy scorer, the rows) and the drawing. What a pick does is
-//! the view's business: [`Launcher::ui`] only reports [`Outcome`]s.
-
-use std::path::PathBuf;
+//! The quick-open launcher's drawing (Orca's `+` menu and Cmd+K in one): a square popup hung
+//! under a group's `+` button. The model (the fuzzy scorer, the rows, the state and what each
+//! key does) lives in `twenty2nd_core::launcher`; this module draws it with egui and reads the
+//! keys. What a pick does is the view's business: [`Launcher::ui`] only reports [`Outcome`]s.
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Event, Id, Key, Modifiers, Order, Rect, Sense, Shape, Ui,
     UiBuilder,
 };
-use twenty2nd_accounts::{Selection, Tool};
-use twenty2nd_ui::badge::{badge, badge_width, AgentState as BadgeAgent, BadgeKind};
+use twenty2nd_accounts::Tool;
+use twenty2nd_core::launcher::{self as model, LauncherKey};
+use twenty2nd_ui::badge::{badge, badge_width, BadgeKind};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, vline};
 use twenty2nd_ui::tokens::FONT_CAP_TRACKING;
 use twenty2nd_ui::widgets;
 
-use crate::accounts_view::{picker_rows, selected_label, ToolState};
+use crate::accounts_view::picker_rows;
 use crate::draw;
-use crate::panes::PaneId;
-use crate::shortcuts::{hint, Command, Platform, LISTED};
+use crate::egui_adapt::{ToCore, ToEgui};
 use crate::theme::t;
 
-/// Popup width.
-pub const WIDTH: f32 = 400.0;
+pub use twenty2nd_core::launcher::*;
+
 /// Submenu width.
 const SUB_WIDTH: f32 = 248.0;
 const PAD: f32 = 12.0;
@@ -35,337 +30,27 @@ const ROW_H: f32 = 26.0;
 const HEAD_H: f32 = 24.0;
 /// The list scrolls past this height.
 const LIST_MAX_H: f32 = 312.0;
-/// Rows per section while searching.
-const PER_SECTION: usize = 6;
-/// Quick-open rows rank a little under an open tab or worktree of the same name, so typing
-/// `claude` jumps to the open Claude tab rather than starting another.
-const QUICK_PENALTY: i32 = 4;
 
-/// What a quick-open row starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quick {
-    Terminal,
-    Agent(Tool),
-}
-
-/// What a row stands for.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Target {
-    Quick(Quick),
-    /// An open tab: its worktree and its first pane (pane ids are unique).
-    Tab {
-        worktree: PathBuf,
-        pane: PaneId,
-    },
-    Worktree(PathBuf),
-    Command(Command),
-}
-
-/// What the view should do about a pick.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pick {
-    Target(Target),
-    /// Run `tool` with exactly this account.
-    Account(Tool, Selection),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outcome {
-    Pick(Pick),
-    Close,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Section {
-    QuickOpen,
-    Tabs,
-    Worktrees,
-    Commands,
-}
-
-impl Section {
-    fn title(self) -> &'static str {
-        match self {
-            Section::QuickOpen => "QUICK OPEN",
-            Section::Tabs => "TABS",
-            Section::Worktrees => "WORKTREES",
-            Section::Commands => "COMMANDS",
-        }
-    }
-}
-
-/// One candidate (a tab, a worktree) as the view describes it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    pub target: Target,
-    pub icon: Icon,
-    pub label: String,
-    /// Second line of text, searched too (`repo:branch`, the account in use).
-    pub detail: String,
-    /// The shortcut, when it has one.
-    pub hint: String,
-    /// A tab with an agent: its state badge.
-    pub state: Option<BadgeAgent>,
-}
-
-/// What the launcher searches, rebuilt by the view while it is open.
-#[derive(Debug, Clone, Default)]
-pub struct Input {
-    pub tabs: Vec<Entry>,
-    pub worktrees: Vec<Entry>,
-    /// Every tool with its accounts; only the installed ones are offered.
-    pub tools: Vec<ToolState>,
-}
-
-/// One visible row.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub section: Section,
-    pub entry: Entry,
-    pub score: i32,
-    /// A quick-open agent: the row has an account submenu.
-    pub tool: Option<Tool>,
-}
-
-/// Fuzzy score of `query` (one word) in `text`: `None` unless its characters occur in `text`
-/// in order, ignoring case. A match is worth more at the start of the text and of words
-/// (after a non-letter or a lower-to-upper step), in a run, and with small gaps; a text equal
-/// to or starting with the query earns a bonus on top.
-pub fn score(query: &str, text: &str) -> Option<i32> {
-    let q: Vec<char> = query.chars().map(lower).collect();
-    if q.is_empty() {
-        return Some(0);
-    }
-    let orig: Vec<char> = text.chars().collect();
-    let t: Vec<char> = orig.iter().copied().map(lower).collect();
-    if q.len() > t.len() {
-        return None;
-    }
-    let boundary = |i: usize| {
-        i == 0 || {
-            let (p, c) = (orig[i - 1], orig[i]);
-            !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase())
-        }
-    };
-    const NONE: i32 = i32::MIN / 2;
-    // `prev[i]`: the best score with the query so far matched and its last character at `i`.
-    let mut prev = vec![NONE; t.len()];
-    for (j, &qc) in q.iter().enumerate() {
-        let mut cur = vec![NONE; t.len()];
-        for i in j..t.len() {
-            if t[i] != qc {
-                continue;
-            }
-            let bonus = 1 + if boundary(i) { 8 } else { 0 } + if i == 0 { 6 } else { 0 };
-            let before = if j == 0 {
-                Some(-(i.min(8) as i32))
-            } else {
-                (j - 1..i)
-                    .filter(|&k| prev[k] > NONE)
-                    .map(|k| {
-                        prev[k]
-                            + if k + 1 == i {
-                                6
-                            } else {
-                                -((i - k - 1).min(4) as i32)
-                            }
-                    })
-                    .max()
-            };
-            if let Some(b) = before {
-                cur[i] = b + bonus;
-            }
-        }
-        prev = cur;
-    }
-    let mut best = prev.into_iter().max().filter(|&s| s > NONE)?;
-    let (q, t): (String, String) = (q.iter().collect(), t.iter().collect());
-    if t == q {
-        best += 40;
-    } else if t.starts_with(&q) {
-        best += 20;
-    }
-    Some(best)
-}
-
-fn lower(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
-}
-
-/// Score of a query of several words: every word must match the label or the detail (a
-/// detail match counts a little less); the words' scores add up.
-pub fn score_entry(query: &str, label: &str, detail: &str) -> Option<i32> {
-    let mut total = 0;
-    for word in query.split_whitespace() {
-        let in_label = score(word, label);
-        let in_detail = score(word, detail).map(|s| s - 6);
-        total += in_label.into_iter().chain(in_detail).max()?;
-    }
-    Some(total)
-}
-
-fn command_icon(c: Command) -> Icon {
-    match c {
-        Command::NewTab => Icon::SquareTerminal,
-        Command::CloseTab | Command::ClosePane => Icon::X,
-        Command::SplitRight | Command::SplitGroupRight => Icon::Columns2,
-        Command::SplitDown | Command::SplitGroupDown => Icon::Rows2,
-        Command::AddRepo => Icon::FolderPlus,
-        Command::NewWorktree => Icon::GitBranchPlus,
-        Command::NextWorktree | Command::PrevWorktree => Icon::GitBranch,
-        Command::OpenSettings => Icon::Settings,
-        Command::TermFontBigger | Command::TermFontSmaller => Icon::Terminal,
-        _ => Icon::ChevronRight,
-    }
-}
-
-/// Every app command as a launcher entry.
-pub fn command_entries() -> Vec<Entry> {
-    LISTED
-        .iter()
-        .map(|&(c, label)| Entry {
-            target: Target::Command(c),
-            icon: command_icon(c),
-            label: label.to_owned(),
-            detail: String::new(),
-            hint: hint(Platform::CURRENT, c).to_owned(),
-            state: None,
-        })
-        .collect()
-}
-
-/// The quick-open list: Terminal, then each installed tool with the account it would use.
-fn quick_entries(input: &Input) -> Vec<Entry> {
-    let mut out = vec![Entry {
-        target: Target::Quick(Quick::Terminal),
-        icon: Icon::SquareTerminal,
-        label: "Terminal".to_owned(),
-        detail: "new shell".to_owned(),
-        hint: String::new(),
-        state: None,
-    }];
-    for state in input.tools.iter().filter(|s| s.installed) {
-        let (label, hint) = match state.tool {
-            Tool::Claude => ("Claude", "⌘⌥T"),
-            Tool::Codex => ("Codex", "⌘⌥C"),
-        };
-        out.push(Entry {
-            target: Target::Quick(Quick::Agent(state.tool)),
-            icon: Icon::Bot,
-            label: label.to_owned(),
-            detail: selected_label(state),
-            hint: hint.to_owned(),
-            state: None,
-        });
-    }
-    out
-}
-
-/// The rows for `query`. Empty: the quick-open list alone. Otherwise each section's best
-/// matches, best first, in the order QUICK OPEN, TABS, WORKTREES, COMMANDS.
-pub fn rows(query: &str, input: &Input) -> Vec<Row> {
-    let query = query.trim();
-    let tool_of = |e: &Entry| match e.target {
-        Target::Quick(Quick::Agent(t)) => Some(t),
-        _ => None,
-    };
-    let mut out = Vec::new();
-    if query.is_empty() {
-        for entry in quick_entries(input) {
-            out.push(Row {
-                section: Section::QuickOpen,
-                tool: tool_of(&entry),
-                score: 0,
-                entry,
-            });
-        }
-        return out;
-    }
-    let mut section = |s: Section, entries: Vec<Entry>, penalty: i32| {
-        let mut hits: Vec<Row> = entries
-            .into_iter()
-            .filter_map(|e| {
-                let score = score_entry(query, &e.label, &e.detail)? - penalty;
-                Some(Row {
-                    section: s,
-                    tool: tool_of(&e),
-                    score,
-                    entry: e,
-                })
-            })
-            .collect();
-        hits.sort_by_key(|r| std::cmp::Reverse(r.score));
-        out.extend(hits.into_iter().take(PER_SECTION));
-    };
-    section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
-    section(Section::Tabs, input.tabs.clone(), 0);
-    section(Section::Worktrees, input.worktrees.clone(), 0);
-    section(Section::Commands, command_entries(), 0);
-    out
-}
-
-/// The row Enter would run: the highest score, the first on a tie.
-pub fn best(rows: &[Row]) -> usize {
-    let mut best = 0;
-    for (i, r) in rows.iter().enumerate() {
-        if r.score > rows[best].score {
-            best = i;
-        }
-    }
-    best
-}
-
-fn pick_of(row: &Row) -> Pick {
-    Pick::Target(row.entry.target.clone())
-}
-
-/// An open account submenu.
-#[derive(Debug, Clone, Copy)]
-struct Sub {
-    /// The quick-open row it belongs to.
-    row: usize,
-    tool: Tool,
-    sel: usize,
-}
-
-/// The launcher's state while open.
+/// The launcher while open: the model plus its egui drawing.
 pub struct Launcher {
-    query: String,
-    sel: usize,
-    sub: Option<Sub>,
-    /// The `+` it hangs under (a press on it is the button's own toggle, not "outside").
-    anchor: Rect,
-    /// The query the selection was last chosen for.
-    ranked_for: String,
-    /// The selection moved by key: scroll it into view.
-    reveal: bool,
-    /// Last frame's rectangles, for outside clicks and the submenu's hover.
-    popup: Rect,
-    sub_rect: Rect,
+    core: model::Launcher,
 }
 
 impl Launcher {
     pub fn new(anchor: Rect) -> Self {
         Launcher {
-            query: String::new(),
-            sel: 0,
-            sub: None,
-            anchor,
-            ranked_for: String::new(),
-            reveal: false,
-            popup: Rect::NOTHING,
-            sub_rect: Rect::NOTHING,
+            core: model::Launcher::new(anchor.to_core()),
         }
     }
 
     #[cfg(test)]
     pub fn query(&self) -> &str {
-        &self.query
+        self.core.query()
     }
 
     #[cfg(test)]
     pub fn selected(&self) -> usize {
-        self.sel
+        self.core.selected()
     }
 
     #[cfg(test)]
@@ -374,7 +59,7 @@ impl Launcher {
         allow(dead_code, reason = "used by the Unix-only account tests")
     )]
     pub fn submenu_open(&self) -> bool {
-        self.sub.is_some()
+        self.core.submenu_open()
     }
 
     fn field_id() -> Id {
@@ -388,94 +73,57 @@ impl Launcher {
         };
         egui::TextEdit::load_state(ctx, id)
             .and_then(|s| s.cursor.char_range())
-            .is_none_or(|r| r.primary.index.0 >= self.query.chars().count())
-    }
-
-    fn open_sub(&mut self, row: usize, rows: &[Row], input: &Input) {
-        let Some(tool) = rows.get(row).and_then(|r| r.tool) else {
-            return;
-        };
-        let Some(state) = input.tools.iter().find(|s| s.tool == tool) else {
-            return;
-        };
-        let sel = picker_rows(state)
-            .iter()
-            .position(|r| r.selected)
-            .unwrap_or(0);
-        self.sub = Some(Sub { row, tool, sel });
-    }
-
-    fn sub_choice(&self, sub: Sub, input: &Input) -> Option<Pick> {
-        let state = input.tools.iter().find(|s| s.tool == sub.tool)?;
-        let rows = picker_rows(state);
-        let row = rows.get(sub.sel)?;
-        Some(Pick::Account(sub.tool, row.select.clone()))
+            .is_none_or(|r| r.primary.index.0 >= self.core.query().chars().count())
     }
 
     /// Keys, before the field sees them (it would move its caret on the arrows and give up
-    /// its focus on Enter).
+    /// its focus on Enter): the same egui keys in the same order, each forwarded to the model.
     fn keys(&mut self, ctx: &egui::Context, rows: &[Row], input: &Input) -> Option<Outcome> {
         let take = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         if take(Key::Escape) {
-            return Some(Outcome::Close);
+            return self.core.key(LauncherKey::Escape, true, rows, input);
         }
         take(Key::Tab);
         let (down, up) = (take(Key::ArrowDown), take(Key::ArrowUp));
-        let step = |at: usize, len: usize| -> usize {
-            if len == 0 {
-                0
-            } else if down {
-                (at + 1) % len
-            } else if up {
-                (at + len - 1) % len
-            } else {
-                at
-            }
-        };
-        if let Some(sub) = self.sub {
-            let n = input
-                .tools
-                .iter()
-                .find(|s| s.tool == sub.tool)
-                .map_or(0, |s| picker_rows(s).len());
-            if down || up {
-                self.sub = Some(Sub {
-                    sel: step(sub.sel, n),
-                    ..sub
-                });
-            }
+        // Both in one frame: down wins, as before.
+        if down {
+            self.core.key(LauncherKey::Down, true, rows, input);
+        } else if up {
+            self.core.key(LauncherKey::Up, true, rows, input);
+        }
+        if self.core.submenu_open() {
             if take(Key::ArrowLeft) {
-                self.sub = None;
+                self.core.key(LauncherKey::Left, true, rows, input);
             }
-            take(Key::ArrowRight);
+            if take(Key::ArrowRight) {
+                self.core.key(LauncherKey::Right, true, rows, input);
+            }
             return None;
         }
-        if down || up {
-            self.sel = step(self.sel, rows.len());
-            self.reveal = true;
-        }
-        let opens = rows.get(self.sel).is_some_and(|r| r.tool.is_some());
+        let opens = rows
+            .get(self.core.selected())
+            .is_some_and(|r| r.tool.is_some());
         if opens && self.caret_at_end(ctx) && take(Key::ArrowRight) {
-            self.open_sub(self.sel, rows, input);
+            self.core.key(LauncherKey::Right, true, rows, input);
         }
         None
     }
 
     /// Draw the launcher and run its keys. `Some` when a row was picked or it should close.
     pub fn ui(&mut self, ctx: &egui::Context, input: &Input) -> Option<Outcome> {
-        let mut rows = rows(&self.query, input);
+        let mut rows = model::rows(self.core.query(), input);
         if let Some(out) = self.keys(ctx, &rows, input) {
             return Some(out);
         }
         let screen = ctx.content_rect();
         let width = WIDTH.min(screen.width() - 16.0);
-        let x = self
-            .anchor
+        let anchor = self.core.anchor().to_egui();
+        let x = anchor
             .min
             .x
             .min(screen.max.x - width - 8.0)
             .max(screen.min.x + 8.0);
-        let pos = pos2(x, self.anchor.max.y + 2.0);
+        let pos = pos2(x, anchor.max.y + 2.0);
         let list_h = LIST_MAX_H.min((screen.max.y - pos.y - 110.0).max(ROW_H * 3.0));
 
         let mut changed = false;
@@ -499,8 +147,11 @@ impl Launcher {
                     ui.add_space(PAD);
                     ui.vertical(|ui| {
                         ui.spacing_mut().text_edit_width = width - 2.0 * PAD;
-                        let r =
-                            widgets::field(ui, &mut self.query, "Search tabs, worktrees, commands");
+                        let mut query = self.core.query().to_owned();
+                        let r = widgets::field(ui, &mut query, "Search tabs, worktrees, commands");
+                        if r.changed() {
+                            self.core.set_query(&query);
+                        }
                         ui.ctx().data_mut(|d| d.insert_temp(Self::field_id(), r.id));
                         // Typing never leaves the field while the launcher is open.
                         if !r.has_focus() && ui.input(|i| i.focused) {
@@ -513,26 +164,19 @@ impl Launcher {
                 let rule_y = ui.cursor().min.y;
                 ui.add_space(1.0);
                 if changed {
-                    rows = self::rows(&self.query, input);
+                    rows = model::rows(self.core.query(), input);
                 }
-                if self.ranked_for != self.query {
-                    self.ranked_for = self.query.clone();
-                    self.sel = best(&rows);
-                    self.sub = None;
-                    self.reveal = true;
-                }
-                self.sel = self.sel.min(rows.len().saturating_sub(1));
+                self.core.rank(&rows);
                 // Enter acts on what is listed now: the same frame's typing is already in
                 // the query and the rows are ranked for it.
                 if ui
                     .ctx()
                     .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
                 {
-                    enter = match self.sub {
-                        Some(sub) => self.sub_choice(sub, input),
-                        None => rows.get(self.sel).map(pick_of),
-                    };
+                    enter = self.core.accept(&rows, input);
                 }
+                let reveal = self.core.reveal_take();
+                let (selected, sub_row) = (self.core.selected(), self.core.sub_row());
                 egui::ScrollArea::vertical()
                     .max_height(list_h)
                     .auto_shrink([false, true])
@@ -544,10 +188,10 @@ impl Launcher {
                                 last = Some(row.section);
                                 header(ui, row.section, width);
                             }
-                            let active = self.sel == i || self.sub.is_some_and(|s| s.row == i);
+                            let active = selected == i || sub_row == Some(i);
                             let (rect, hit) = row_ui(ui, row, width, active);
                             row_rects.push(rect);
-                            if self.reveal && self.sel == i && self.sub.is_none() {
+                            if reveal && selected == i && sub_row.is_none() {
                                 ui.scroll_to_rect(rect, None);
                             }
                             if hit.hovered() && moved {
@@ -578,7 +222,7 @@ impl Launcher {
                         }
                     });
                 let foot_y = ui.cursor().min.y;
-                footer(ui, width, self.sub.is_some());
+                footer(ui, width, self.core.submenu_open());
                 let rect = Rect::from_min_max(
                     pos2(ui.min_rect().min.x, ui.min_rect().min.y),
                     pos2(ui.min_rect().min.x + width, ui.cursor().min.y),
@@ -594,34 +238,34 @@ impl Launcher {
                 vline(p, rect.max.x - 0.5, rect.y_range(), t().rule);
                 rect
             });
-        self.popup = area.inner;
-        self.reveal = false;
+        let popup = area.inner.to_core();
+        self.core.set_rects(popup, self.core.sub_rect());
         if let Some(pick) = enter {
             return Some(Outcome::Pick(pick));
         }
 
         // Pointer: hover follows the mouse (and opens an agent row's submenu), `›` opens it.
         if let Some(i) = hovered {
-            self.sel = i;
+            self.core.select(i);
             match rows.get(i).and_then(|r| r.tool) {
                 Some(_) => {
-                    if self.sub.is_none_or(|s| s.row != i) {
-                        self.open_sub(i, &rows, input);
+                    if self.core.sub_row() != Some(i) {
+                        self.core.open_sub(i, &rows, input);
                     }
                 }
                 None => {
                     let inside = ctx
                         .input(|i| i.pointer.latest_pos())
-                        .is_some_and(|p| self.sub_rect.contains(p));
+                        .is_some_and(|p| self.core.sub_rect().to_egui().contains(p));
                     if !inside {
-                        self.sub = None;
+                        self.core.close_sub();
                     }
                 }
             }
         }
         if let Some(i) = chevron {
-            self.sel = i;
-            self.open_sub(i, &rows, input);
+            self.core.select(i);
+            self.core.open_sub(i, &rows, input);
         }
         if let Some(i) = clicked {
             return rows.get(i).map(|r| Outcome::Pick(pick_of(r)));
@@ -636,9 +280,9 @@ impl Launcher {
                 Event::PointerButton {
                     pos, pressed: true, ..
                 } => {
-                    !self.popup.contains(*pos)
-                        && !self.sub_rect.contains(*pos)
-                        && !self.anchor.contains(*pos)
+                    !self.core.popup().to_egui().contains(*pos)
+                        && !self.core.sub_rect().to_egui().contains(*pos)
+                        && !anchor.contains(*pos)
                 }
                 Event::WindowFocused(false) => true,
                 _ => false,
@@ -655,19 +299,23 @@ impl Launcher {
         row_rects: &[Rect],
         fallback_y: f32,
     ) -> Option<Outcome> {
-        let Some(sub) = self.sub else {
-            self.sub_rect = Rect::NOTHING;
+        let (Some((tool, sub_sel)), Some(sub_row)) =
+            (self.core.sub_selected(), self.core.sub_row())
+        else {
+            self.core
+                .set_rects(self.core.popup(), Rect::NOTHING.to_core());
             return None;
         };
-        let state = input.tools.iter().find(|s| s.tool == sub.tool)?;
+        let state = input.tools.iter().find(|s| s.tool == tool)?;
         let choices = picker_rows(state);
         let screen = ctx.content_rect();
-        let y = row_rects.get(sub.row).map_or(fallback_y, |r| r.min.y - 1.0);
-        let right = self.popup.max.x + 2.0;
+        let y = row_rects.get(sub_row).map_or(fallback_y, |r| r.min.y - 1.0);
+        let popup = self.core.popup().to_egui();
+        let right = popup.max.x + 2.0;
         let x = if right + SUB_WIDTH <= screen.max.x - 4.0 {
             right
         } else {
-            (self.popup.min.x - 2.0 - SUB_WIDTH).max(screen.min.x + 4.0)
+            (popup.min.x - 2.0 - SUB_WIDTH).max(screen.min.x + 4.0)
         };
         let y = y
             .min(screen.max.y - (HEAD_H + ROW_H * choices.len() as f32) - 4.0)
@@ -675,7 +323,7 @@ impl Launcher {
         let mut picked: Option<usize> = None;
         let mut hovered: Option<usize> = None;
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-        let tool_name = match sub.tool {
+        let tool_name = match tool {
             Tool::Claude => "CLAUDE ACCOUNT",
             Tool::Codex => "CODEX ACCOUNT",
         };
@@ -694,7 +342,7 @@ impl Launcher {
                     hit.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Button, true, choice.text.as_str())
                     });
-                    let active = sub.sel == i || hit.hovered();
+                    let active = sub_sel == i || hit.hovered();
                     paint_row_bg(ui, rect, active);
                     let mid = rect.center().y;
                     if choice.selected {
@@ -751,14 +399,12 @@ impl Launcher {
                 vline(p, rect.max.x - 0.5, rect.y_range(), t().rule);
                 rect
             });
-        self.sub_rect = area.inner;
+        self.core.set_rects(self.core.popup(), area.inner.to_core());
         if let Some(i) = hovered {
-            self.sub = Some(Sub { sel: i, ..sub });
+            self.core.set_sub_selected(i);
         }
         if let Some(i) = picked {
-            return self
-                .sub_choice(Sub { sel: i, ..sub }, input)
-                .map(Outcome::Pick);
+            return self.core.pick_sub(i, input).map(Outcome::Pick);
         }
         None
     }
@@ -891,167 +537,4 @@ fn footer(ui: &mut Ui, width: f32, submenu: bool) {
         font,
         t().faint,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subsequence_in_order_only() {
-        assert!(score("cld", "Claude").is_some());
-        assert!(score("clx", "Claude").is_none());
-        assert!(score("dlc", "Claude").is_none());
-        assert_eq!(score("", "anything"), Some(0));
-        assert!(score("toolong", "ab").is_none());
-    }
-
-    #[test]
-    fn case_is_ignored() {
-        assert_eq!(score("CLAUDE", "claude"), score("claude", "CLAUDE"));
-        assert!(score("Split", "split pane").is_some());
-    }
-
-    #[test]
-    fn prefix_beats_scattered() {
-        let prefix = score("spl", "Split pane right").unwrap();
-        let scattered = score("spl", "Close pane, keep layout").unwrap();
-        assert!(prefix > scattered, "{prefix} vs {scattered}");
-        assert!(
-            score("terminal", "Terminal").unwrap() > score("terminal", "Terminal tab").unwrap()
-        );
-    }
-
-    #[test]
-    fn word_boundary_beats_mid_word() {
-        // `w` starts a word in "new worktree" and sits mid-word in "show".
-        let boundary = score("w", "new worktree").unwrap();
-        let mid = score("w", "show").unwrap();
-        assert!(boundary > mid, "{boundary} vs {mid}");
-        // Camel humps count as boundaries.
-        assert!(score("ct", "closeTab").unwrap() > score("ct", "octet").unwrap());
-    }
-
-    #[test]
-    fn runs_beat_gaps() {
-        let run = score("pane", "pane").unwrap();
-        let gap = score("pane", "p_a_n_e").unwrap();
-        assert!(run > gap);
-        assert!(score("abc", "abc xyz").unwrap() > score("abc", "a-b-c xyz").unwrap());
-    }
-
-    #[test]
-    fn multiword_needs_every_word() {
-        assert!(score_entry("new term", "New terminal tab", "").is_some());
-        assert!(score_entry("new zzz", "New terminal tab", "").is_none());
-        // A word may match the detail instead of the label.
-        assert!(score_entry("claude main", "claude", "app:main").is_some());
-        let label = score_entry("main", "main", "app").unwrap();
-        let detail = score_entry("main", "x", "main").unwrap();
-        assert!(label > detail);
-    }
-
-    fn entry(target: Target, label: &str, detail: &str) -> Entry {
-        Entry {
-            target,
-            icon: Icon::SquareTerminal,
-            label: label.to_owned(),
-            detail: detail.to_owned(),
-            hint: String::new(),
-            state: None,
-        }
-    }
-
-    fn input() -> Input {
-        Input {
-            tabs: vec![
-                entry(
-                    Target::Tab {
-                        worktree: "/r/app".into(),
-                        pane: PaneId(1),
-                    },
-                    "zsh",
-                    "app:main",
-                ),
-                entry(
-                    Target::Tab {
-                        worktree: "/r/app-x".into(),
-                        pane: PaneId(2),
-                    },
-                    "claude",
-                    "app:feature-x",
-                ),
-            ],
-            worktrees: vec![
-                entry(Target::Worktree("/r/app".into()), "main", "app"),
-                entry(Target::Worktree("/r/app-x".into()), "feature-x", "app"),
-            ],
-            tools: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn empty_query_lists_quick_open_only() {
-        let r = rows("", &input());
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].entry.target, Target::Quick(Quick::Terminal));
-        assert_eq!(r[0].section, Section::QuickOpen);
-        assert_eq!(best(&r), 0);
-    }
-
-    #[test]
-    fn sections_are_ordered_and_ranked() {
-        let r = rows("x", &input());
-        let sections: Vec<Section> = r.iter().map(|r| r.section).collect();
-        let mut sorted = sections.clone();
-        sorted.sort_by_key(|s| match s {
-            Section::QuickOpen => 0,
-            Section::Tabs => 1,
-            Section::Worktrees => 2,
-            Section::Commands => 3,
-        });
-        assert_eq!(sections, sorted);
-        // Within TABS the better match comes first.
-        let tabs: Vec<&str> = r
-            .iter()
-            .filter(|r| r.section == Section::Tabs)
-            .map(|r| r.entry.label.as_str())
-            .collect();
-        assert_eq!(tabs.first(), Some(&"claude"));
-    }
-
-    #[test]
-    fn best_match_is_preselected() {
-        let r = rows("feature", &input());
-        let i = best(&r);
-        assert_eq!(r[i].entry.target, Target::Worktree("/r/app-x".into()));
-        // `main` finds the worktree before the command that merely contains the letters.
-        let r = rows("main", &input());
-        assert!(matches!(r[best(&r)].entry.target, Target::Worktree(_)));
-    }
-
-    #[test]
-    fn commands_come_from_the_shortcut_list() {
-        let r = rows("split group", &input());
-        assert!(r
-            .iter()
-            .any(|r| r.entry.target == Target::Command(Command::SplitGroupRight)));
-        let r = rows("settings", &input());
-        assert!(r
-            .iter()
-            .any(|r| r.entry.target == Target::Command(Command::OpenSettings)));
-        let r = rows("terminal text", &input());
-        for c in [Command::TermFontBigger, Command::TermFontSmaller] {
-            assert!(
-                r.iter().any(|r| r.entry.target == Target::Command(c)),
-                "{c:?}"
-            );
-        }
-        assert_eq!(command_entries().len(), LISTED.len());
-    }
-
-    #[test]
-    fn no_match_is_empty() {
-        assert!(rows("qqqqzzzz", &input()).is_empty());
-    }
 }
