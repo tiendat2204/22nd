@@ -7,6 +7,8 @@ use std::time::Duration;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+pub(crate) use unix::{clock_mark, start_mark};
+#[cfg(unix)]
 pub use unix::{group_exists, pid_exists, terminate, KillTarget};
 
 /// After the kill: how long to wait for the session's processes to be gone before giving up on
@@ -121,6 +123,64 @@ mod tests {
 
         assert!(terminate(&session, Duration::from_millis(300)));
         assert!(!pid_exists(bg), "nohup job survived the kill");
+        assert!(
+            matches!(outsider.try_wait(), Ok(None)),
+            "a process outside the session was signalled"
+        );
+        let _ = outsider.kill();
+        let _ = outsider.wait();
+    }
+
+    /// Codex review: the shell has already exited and been reaped (its own group is gone, so
+    /// the leader's group is no longer owned) when the pane is closed. A `nohup cmd &` job it
+    /// left in its own process group is still in the terminal's session and must be killed.
+    /// A process outside the session is never touched.
+    #[test]
+    fn terminate_kills_nohup_job_left_by_an_exited_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("bg.pid");
+        let mut outsider = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("outsider");
+        let script = format!(
+            // The pause keeps the job's start clear of the shell's own (Linux records start
+            // times in clock ticks; one sharing the shell's tick is not accepted).
+            "sleep 0.1; set -m; nohup /bin/sleep 300 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            pidfile.display()
+        );
+        let session = Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: Some(dir.path().to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        let leader = session.pid().expect("pid");
+        let bg = wait_for_pid(&pidfile);
+        let _guard = KillOnDrop(bg);
+        let start = std::time::Instant::now();
+        while session.exited().is_none() || session.leader_group_owned() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "shell never exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: plain syscalls.
+        let (bg_group, bg_sid) = unsafe { (libc::getpgid(bg), libc::getsid(bg)) };
+        assert_ne!(bg_group, leader, "the job runs in its own process group");
+        assert_eq!(bg_sid, leader, "the job stays in the session");
+
+        assert!(terminate(&session, Duration::from_millis(300)));
+        assert!(
+            !pid_exists(bg),
+            "nohup job of an exited shell survived the kill"
+        );
         assert!(
             matches!(outsider.try_wait(), Ok(None)),
             "a process outside the session was signalled"
