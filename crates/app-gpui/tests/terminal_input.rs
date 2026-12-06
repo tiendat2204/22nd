@@ -492,3 +492,45 @@ fn a_key_that_types_ends_the_composition_first() {
     assert_eq!(written(&h, id), "viê\x03".as_bytes());
     assert_eq!(h.read_entity(&view, |v| v.ime().marked_range()), None);
 }
+
+/// A terminal in a 640 x 400 box at the window's top-left (room around it to drag into).
+struct SmallPane(Entity<TerminalView>);
+
+impl Render for SmallPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(div().w(px(640.)).h(px(400.)).child(self.0.clone()))
+    }
+}
+
+#[test]
+fn drag_outside_the_pane_selects_to_the_clamped_edge() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| {
+        cx.new(|cx| SmallPane(cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx))))
+    });
+    h.set_window_active(true);
+    let view = h.read_entity(&host, |p| p.0.clone());
+    let handle = focus_handle(&mut h, &view);
+    h.focus(&handle);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&["hello world"], 0));
+    let from = cell_center(&mut h, &view, 6, 0);
+    // Below and to the right of the pane, still in the window.
+    h.drag(from, (1100., 760.));
+    let visible = h.read_entity(&view, |v| {
+        v.state().selection.as_ref().and_then(|s| s.visible())
+    });
+    assert_eq!(
+        visible,
+        Some(((6, 0), (79, 23))),
+        "clamped to the grid's last cell"
+    );
+    assert!(
+        !h.read_entity(&view, |v| v.dragging()),
+        "the release ends the drag"
+    );
+}

@@ -671,7 +671,16 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// A left drag is under way (the element then follows the pointer window-wide).
+    pub fn dragging(&self) -> bool {
+        self.press.is_some()
+    }
+
+    /// The pointer moved during a left drag, anywhere in the window: the element routes every
+    /// move here while [`dragging`](Self::dragging), so the selection keeps following outside
+    /// the pane, clamped to the grid by `cell_at` (as egui). A drag that never leaves its press
+    /// cell selects nothing (egui's click), so a one-cell selection cannot be made by mouse.
+    pub fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(press) = self.press else {
             return;
         };
@@ -857,7 +866,6 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_copy_selection))
             .on_action(cx.listener(Self::on_paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
         // The caller paints the pane's surface when it set one; else the terminal background.

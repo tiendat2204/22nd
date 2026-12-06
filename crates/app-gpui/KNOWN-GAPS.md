@@ -40,5 +40,8 @@ A fix would be the same kind of vendored `gpui_macos` patch calling
 
 ## Others (accepted for phase 2)
 
+- A one-cell mouse selection: a drag that never leaves its press cell selects nothing (egui's
+  click-clears rule, kept as is).
+
 - VoiceOver / AX: gpui exposes no controls to accessibility.
 - Windows stays on egui until phase 3.

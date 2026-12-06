@@ -14,6 +14,8 @@ use gpui::{
 };
 use twenty2nd_design::Rgba;
 
+use gpui::{DispatchPhase, MouseMoveEvent};
+
 use super::ime::TermInputHandler;
 use super::metrics::term_font;
 use super::paint::CursorShape;
@@ -317,6 +319,16 @@ impl Element for TerminalElement {
         );
         if focus.is_focused(window) {
             crate::ime_probe::register(&self.view, cx);
+        }
+        // A drag-select follows the pointer outside the pane (a div's move listener only
+        // fires while its hitbox is hovered).
+        if self.view.read(cx).dragging() {
+            let view = self.view.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    view.update(cx, |v, cx| v.drag_move(ev, cx));
+                }
+            });
         }
         let lh = p.line_height;
         let underline = |window: &mut Window, (o, w, c): Underline| {
