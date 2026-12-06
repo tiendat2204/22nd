@@ -375,8 +375,9 @@ impl FindBar {
     /// fingerprint of a scrolled view is `None`). With a backend that counts the rows ever
     /// scrolled into history, a rise of that count is output, also once the scrollback is full
     /// and the display offset stops growing: rebase the hits (every live-relative line moves up
-    /// by the rows added) and search again, which drops what was evicted. Without the count
-    /// (the daemon mirror), output is a rise of the offset, or a change of the shown cells,
+    /// by the rows added) and search again, which drops what was evicted. In-process and the
+    /// daemon mirror (protocol 6) both have it. Without the count (a mirror before its first
+    /// update), output is a rise of the offset, or a change of the shown cells,
     /// that no input of the user's explains: search again on it and let the history each
     /// result carries rebase the selection.
     fn track_output(&mut self, ui: &Ui, backend: &dyn Backend, id: SessionId, screen: &Screen) {
