@@ -17,6 +17,7 @@ use support::Harness;
 use twenty2nd_accounts::{AccountsHome, Selection, SharedDirs, Tool};
 use twenty2nd_core::accounts::panel::AccountsPanel;
 use twenty2nd_core::accounts::quota::{Bar, ProviderUsage};
+use twenty2nd_core::accounts::view::AccountAction;
 use twenty2nd_core::models::status::{
     clock_text, diff_text, prio, uptime, Focus, Notice, NotifyChip, Part, StatusAction, StatusModel,
 };
@@ -77,6 +78,10 @@ fn usage(tool: Tool, pct: u8) -> ProviderUsage {
 struct Line {
     model: StatusModel,
     actions: Rc<RefCell<Vec<StatusAction>>>,
+    /// A "terminal" under the line that logs its keys (it has the focus at the start).
+    term: FocusHandle,
+    typed: Vec<String>,
+    diff_clicks: usize,
 }
 
 impl Render for Line {
@@ -98,22 +103,41 @@ impl Render for Line {
             })
             .ok();
         });
+        let diff = cx.entity().downgrade();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .justify_end()
-            .child(status_line(&self.model, t(), on_action))
+            .child(
+                div()
+                    .track_focus(&self.term)
+                    .flex_1()
+                    .on_key_down(cx.listener(|l, e: &gpui::KeyDownEvent, _, _| {
+                        l.typed.push(e.keystroke.key.clone());
+                    })),
+            )
+            .child(
+                status_line(&self.model, t(), on_action).on_diff(move |_, cx| {
+                    diff.update(cx, |l, _| l.diff_clicks += 1).ok();
+                }),
+            )
     }
 }
 
 fn mount_line(h: &mut Harness, m: StatusModel) -> (Entity<Line>, Rc<RefCell<Vec<StatusAction>>>) {
     let actions = Rc::new(RefCell::new(Vec::new()));
     let log = actions.clone();
-    let line = h.mount(move |_, cx| {
-        cx.new(|_| Line {
-            model: m,
-            actions: log,
+    let line = h.mount(move |window, cx| {
+        cx.new(|cx| {
+            let term = cx.focus_handle();
+            window.focus(&term, cx);
+            Line {
+                model: m,
+                actions: log,
+                term,
+                typed: Vec::new(),
+                diff_clicks: 0,
+            }
         })
     });
     h.activate_window();
@@ -242,8 +266,44 @@ fn chip_menu_toggles_keep_awake_and_notifications() {
     let chip = h.read_entity(&line, |l| l.model.notify.unwrap());
     assert!(chip.keep_awake && !chip.notifications);
     assert!(h.has_element("chip-menu"), "the menu stays open");
+    h.keys("x");
+    assert!(
+        h.read_entity(&line, |l| l.typed.is_empty()),
+        "the open menu keeps typing from the terminal"
+    );
     h.keys("escape");
     assert!(!h.has_element("chip-menu"), "Esc closes it");
+    h.keys("y");
+    assert_eq!(
+        h.read_entity(&line, |l| l.typed.clone()),
+        vec!["y"],
+        "the focus is back on the terminal"
+    );
+}
+
+#[test]
+fn chip_menu_closes_when_the_chip_is_dropped() {
+    let mut h = Harness::with_real_text();
+    let mut m = model();
+    m.notify = Some(NotifyChip::default());
+    let (line, _) = mount_line(&mut h, m);
+    h.click_on("status-chip-button");
+    assert!(h.has_element("chip-menu"));
+    // Too narrow for the chip: its menu goes, and the keys go back to the terminal.
+    h.resize(420., 800.);
+    assert!(!h.has_element("status-chip-button"), "the chip is dropped");
+    assert!(!h.has_element("chip-menu"));
+    h.keys("z");
+    assert_eq!(h.read_entity(&line, |l| l.typed.clone()), vec!["z"]);
+}
+
+#[test]
+fn diff_click_shows_changes() {
+    let mut h = Harness::with_real_text();
+    let (line, _) = mount_line(&mut h, model());
+    h.resize(1800., 800.);
+    h.click_on("status-diff");
+    assert_eq!(h.read_entity(&line, |l| l.diff_clicks), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -256,6 +316,8 @@ struct Host {
     /// The quota handed to the popover.
     usage: Vec<ProviderUsage>,
     events: Vec<PopoverEvent>,
+    /// The account actions the host ran on its panel.
+    acted: Vec<AccountAction>,
     renders: u64,
     term: FocusHandle,
     typed: Vec<String>,
@@ -265,9 +327,18 @@ struct Host {
 impl Host {
     fn new(panel: AccountsPanel, window: &mut Window, cx: &mut Context<Host>) -> Host {
         let popover = cx.new(QuotaPopover::new);
-        cx.observe(&popover, |_, _, cx| cx.notify()).detach();
+        // No `observe`: the popover redraws its host itself (the host is drawn `.cached()`).
         cx.subscribe(&popover, |h: &mut Host, _, e: &PopoverEvent, _| {
-            h.events.push(*e)
+            h.events.push(e.clone());
+            let act = match e {
+                PopoverEvent::Act(a) => Some(a.clone()),
+                PopoverEvent::Refresh => Some(AccountAction::Refresh),
+                _ => None,
+            };
+            if let Some(a) = act {
+                h.acted.push(a.clone());
+                h.panel.act(a);
+            }
         })
         .detach();
         let term = cx.focus_handle();
@@ -278,6 +349,7 @@ impl Host {
             popover,
             usage: Vec::new(),
             events: Vec::new(),
+            acted: Vec::new(),
             renders: 0,
             term,
             typed: Vec::new(),
@@ -365,10 +437,27 @@ fn select(panel: &mut AccountsPanel, s: Selection) {
     }
 }
 
+/// The window's root: draws the host as a cached view (it redraws only when notified).
+struct Cached {
+    host: Entity<Host>,
+}
+
+impl Render for Cached {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            gpui::AnyView::from(self.host.clone())
+                .cached(gpui::StyleRefinement::default().size_full()),
+        )
+    }
+}
+
 fn mount_host(h: &mut Harness, panel: AccountsPanel) -> Entity<Host> {
-    let host = h.mount(move |window, cx| cx.new(|cx| Host::new(panel, window, cx)));
+    let root = h.mount(move |window, cx| {
+        let host = cx.new(|cx| Host::new(panel, window, cx));
+        cx.new(|_| Cached { host })
+    });
     h.activate_window();
-    host
+    h.read_entity(&root, |r| r.host.clone())
 }
 
 fn open(h: &mut Harness, host: &Entity<Host>) {
@@ -499,6 +588,11 @@ fn popover_picker_switches_the_account() {
     assert_eq!(rows[0].name, "System (your login)");
     assert!(rows[1].selected && rows[1].name.contains("Work"));
     h.click_on(PICK[0]);
+    assert_eq!(
+        h.read_entity(&host, |host| host.acted.clone()),
+        vec![AccountAction::Select(Tool::Claude, Selection::System)],
+        "the pick runs on the panel at once, not at the next render"
+    );
     until(&mut h, &host, "system selected", |host| {
         host.panel.selection_of(Tool::Claude) == Some(Selection::System)
     });
@@ -556,6 +650,11 @@ fn popover_buttons_emit_and_close() {
             PopoverEvent::Manage,
             PopoverEvent::OpenSettings
         ]
+    );
+    assert_eq!(
+        h.read_entity(&host, |host| host.acted.clone()),
+        vec![AccountAction::Refresh],
+        "the refresh reached the panel"
     );
 }
 
@@ -622,4 +721,33 @@ fn a_long_picker_scrolls_inside_a_capped_popover() {
     let pop = h.read_entity(&host, |host| host.popover.clone());
     let max = h.read_entity(&pop, |p| p.scroll_handle().max_offset());
     assert!(max.y > px(0.), "the sections scroll: {max:?}");
+}
+
+/// Every popover test draws its host through `.cached()` without `observe`; this one checks
+/// the two paths with no input behind them: the minute tick and the focus going back.
+#[test]
+fn popover_redraws_a_cached_host_without_observe() {
+    let (_dir, panel) = panel_with(&["Work"]);
+    let mut h = Harness::with_real_text();
+    let host = mount_host(&mut h, panel);
+    open(&mut h, &host);
+    let before = h.read_entity(&host, |host| host.renders);
+    h.advance(Duration::from_secs(61));
+    assert!(
+        h.read_entity(&host, |host| host.renders) > before,
+        "the minute tick redraws the cached host"
+    );
+    // A click (no host notify from the test) folds out the picker and redraws.
+    h.click_on(WHO[0]);
+    assert!(h.has_element(PICK[0]), "the picker is drawn");
+    h.keys("escape");
+    assert!(!h.has_element(PICK[0]), "the fold is drawn");
+    h.keys("escape");
+    assert!(!h.has_element("quota-popover"), "the close is drawn");
+    h.keys("q");
+    assert_eq!(
+        h.read_entity(&host, |host| host.typed.clone()),
+        vec!["q"],
+        "the focus went back to the terminal"
+    );
 }

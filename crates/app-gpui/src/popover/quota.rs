@@ -11,16 +11,18 @@
 //! - The provider sections scroll inside the room between the anchor and the window's edge.
 //! - Open and idle, it redraws once a minute ("refreshed …", "resets in …" move), never more.
 //!
-//! Panel changes (picker toggles, selections, refresh) are queued by the click handlers and
-//! run on the panel at the next [`QuotaPopover::render_with`]; the owner observes the entity
-//! (`cx.observe(&popover, |_, _, cx| cx.notify())`) so that render follows at once.
+//! Account actions (a picked login, a refresh) go to the owner as [`PopoverEvent`]s at once;
+//! it runs them on its panel in its subscription. The picker's fold / unfold is view state:
+//! handlers queue it and it lands at the next [`QuotaPopover::render_with`]. Every handler and
+//! the minute tick notify the view that drew the popover (`window.current_view()`), so a
+//! `.cached()` owner that does not observe the entity still redraws.
 
 use std::time::SystemTime;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, AnyElement, App, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    div, px, AnyElement, App, Bounds, Context, EntityId, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
 };
 use twenty2nd_accounts::{Selection, Tool};
@@ -44,12 +46,13 @@ use twenty2nd_design::Rgba;
 use crate::badge::{badge, badge_width};
 use crate::color::hsla;
 use crate::kit::icon;
+use crate::kit::logo::logo;
 use crate::kit::measure::{font_for, GpuiMeasure};
 use crate::kit::popover::{popover, Dismiss};
-use crate::status_line::{bar, logo};
+use crate::status_line::bar;
 
-/// What the owner runs; the popover closes itself first (except on Refresh).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the owner runs. The buttons close the popover first; Refresh and Act keep it open.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopoverEvent {
     /// "Manage accounts": Settings on its Accounts page.
     Manage,
@@ -57,8 +60,11 @@ pub enum PopoverEvent {
     OpenGeneral,
     /// "Open Settings": Settings on its last page.
     OpenSettings,
-    /// The refresh button (the popover has already asked the panel).
+    /// The refresh button: the owner runs `panel.act(AccountAction::Refresh)` (fresh quota
+    /// and login states).
     Refresh,
+    /// An account action from the picker (a login picked): the owner runs `panel.act(a)`.
+    Act(AccountAction),
 }
 
 /// One window of a section as drawn.
@@ -188,7 +194,6 @@ pub fn model(
 enum Op {
     TogglePicker(Tool),
     ClosePicker,
-    Act(AccountAction),
 }
 
 /// The ⚙ popover's state; draw it with [`QuotaPopover::render_with`].
@@ -207,6 +212,8 @@ pub struct QuotaPopover {
     scroll: ScrollHandle,
     tick: Option<Task<()>>,
     last: Option<PopoverModel>,
+    /// The view that drew the popover last: notified after every change.
+    host: Option<EntityId>,
 }
 
 impl EventEmitter<PopoverEvent> for QuotaPopover {}
@@ -225,6 +232,7 @@ impl QuotaPopover {
             scroll: ScrollHandle::new(),
             tick: None,
             last: None,
+            host: None,
         }
     }
 
@@ -276,6 +284,16 @@ impl QuotaPopover {
         &self.focus
     }
 
+    /// Redraw: this entity and the view that draws it (which may be cached and not observe
+    /// this entity).
+    fn poke(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        if let Some(host) = self.host {
+            let app: &mut App = cx;
+            app.notify(host);
+        }
+    }
+
     /// Run the queued panel changes.
     fn apply(&mut self, panel: &mut AccountsPanel) {
         for op in std::mem::take(&mut self.pending) {
@@ -284,7 +302,6 @@ impl QuotaPopover {
                 Op::ClosePicker => {
                     panel.close_picker();
                 }
-                Op::Act(a) => panel.act(a),
             }
         }
     }
@@ -297,7 +314,7 @@ impl QuotaPopover {
         } else {
             self.close();
         }
-        cx.notify();
+        self.poke(cx);
     }
 
     /// Run what `panel` was asked, then the popover (an empty element while closed). The
@@ -310,6 +327,7 @@ impl QuotaPopover {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.host = Some(window.current_view());
         self.apply(panel);
         if self.open && panel.has_dialog() {
             self.close();
@@ -344,7 +362,7 @@ impl QuotaPopover {
         if self.tick.is_none() {
             self.tick = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this.update(cx, |p, cx| p.poke(cx)).is_err() {
                     break;
                 }
             }));
@@ -402,7 +420,7 @@ impl QuotaPopover {
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         for s in &m.sections {
-            sections = sections.child(section(s, theme, &measure, this.clone(), window, cx));
+            sections = sections.child(section(s, theme, &measure, this.clone(), window));
         }
         content = content.child(sections);
         if m.sections.is_empty() {
@@ -437,7 +455,7 @@ impl QuotaPopover {
                 dismiss
                     .update(cx, |p, cx| {
                         p.close();
-                        cx.notify();
+                        p.poke(cx);
                     })
                     .ok();
             })
@@ -479,9 +497,8 @@ impl QuotaPopover {
                             .child(icon(Icon::RefreshCw, 13.0, hsla(theme.dim)))
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |p, cx| {
-                                    p.pending.push(Op::Act(AccountAction::Refresh));
                                     cx.emit(PopoverEvent::Refresh);
-                                    cx.notify();
+                                    p.poke(cx);
                                 })
                                 .ok();
                             }),
@@ -544,8 +561,8 @@ fn button(
         .on_click(move |_, _, cx| {
             this.update(cx, |p, cx| {
                 p.close();
-                cx.emit(event);
-                cx.notify();
+                cx.emit(event.clone());
+                p.poke(cx);
             })
             .ok();
         })
@@ -577,7 +594,7 @@ fn update_row(text: &str, theme: &Theme, this: WeakEntity<QuotaPopover>) -> impl
                     this.update(cx, |p, cx| {
                         p.close();
                         cx.emit(PopoverEvent::OpenGeneral);
-                        cx.notify();
+                        p.poke(cx);
                     })
                     .ok();
                 }),
@@ -610,7 +627,6 @@ fn section(
     measure: &GpuiMeasure,
     this: WeakEntity<QuotaPopover>,
     window: &Window,
-    cx: &mut App,
 ) -> impl IntoElement {
     let (strong, strong_size) = font_for(TextStyle::Strong(13.0));
     let l = match s.tool {
@@ -657,7 +673,7 @@ fn section(
                 toggle
                     .update(cx, |p, cx| {
                         p.pending.push(Op::TogglePicker(tool));
-                        cx.notify();
+                        p.poke(cx);
                     })
                     .ok();
             });
@@ -674,7 +690,7 @@ fn section(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(logo(l, LOGO, theme, window, cx))
+                .child(logo(l, LOGO, theme.fg, window.scale_factor()))
                 .child(
                     div()
                         .font_family(strong.family)
@@ -814,9 +830,11 @@ fn pick_row(
         .child(badge(&r.badge, theme, badge_w))
         .on_click(move |_, _, cx| {
             this.update(cx, |p, cx| {
-                p.pending
-                    .push(Op::Act(AccountAction::Select(tool, select.clone())));
-                cx.notify();
+                cx.emit(PopoverEvent::Act(AccountAction::Select(
+                    tool,
+                    select.clone(),
+                )));
+                p.poke(cx);
             })
             .ok();
         })

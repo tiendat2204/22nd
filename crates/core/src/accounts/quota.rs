@@ -217,8 +217,6 @@ pub fn refreshed_text(at: Option<SystemTime>, now: SystemTime) -> String {
 /// The ⚙ popover ("Accounts & quota"): its width, texts and what each provider section
 /// shows. Frontends lay it out and paint it.
 pub mod popover {
-    use std::time::SystemTime;
-
     use twenty2nd_accounts::Tool;
     use twenty2nd_design::theme::t;
     use twenty2nd_design::Rgba;
@@ -312,11 +310,6 @@ pub mod popover {
             Some(p) => (format!("{p}%"), super::level_color(p)),
             None => ("—".to_owned(), t().faint),
         }
-    }
-
-    /// A bar's label line: (label, time to reset; empty when unknown).
-    pub fn bar_line(bar: &Bar, now: SystemTime) -> (String, String) {
-        (bar.label.clone(), super::reset_text(bar.resets_at, now))
     }
 }
 
@@ -443,8 +436,6 @@ mod tests {
         assert_eq!(section_bars(Some(&full)), vec![bar.clone()]);
         assert_eq!(percent(Some(42)), ("42%".to_owned(), level_color(42)));
         assert_eq!(percent(None).0, "—");
-        let now = UNIX_EPOCH + Duration::from_secs(1000);
-        assert_eq!(bar_line(&bar, now), ("5h".to_owned(), String::new()));
         assert_eq!(
             sections_height(500.0, false, false),
             500.0 - HEAD_H - BUTTONS_H

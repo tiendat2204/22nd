@@ -9,15 +9,13 @@
 //! (`Window::use_keyed_state`), so the status line stays a function of the model.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::{
-    canvas, div, img, px, AnyElement, App, Bounds, Div, FocusHandle, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, RenderImage, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    canvas, div, px, AnyElement, App, Bounds, Div, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_accounts::Tool;
 use twenty2nd_core::accounts::quota::{level_color, BAR_RADIUS};
@@ -27,7 +25,6 @@ use twenty2nd_core::models::status::{
     Part, Segment, StatusAction, StatusModel, UItem, BAR_H, BAR_W, ICON_W, LOCATION_SHARE, LOGO_PT,
     NOTICE_SHARE,
 };
-use twenty2nd_design::logos::{self, Logo};
 use twenty2nd_design::status::BadgeKind;
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::tokens::{BADGE_SPACING, LAYOUT_STATUS_HEIGHT, LAYOUT_STATUS_PAD};
@@ -36,6 +33,7 @@ use crate::badge::{badge, badge_width};
 use crate::color::hsla;
 use crate::kit::button::Tip;
 use crate::kit::icon;
+use crate::kit::logo::logo;
 use crate::kit::measure::{font_for, GpuiMeasure};
 
 /// What the status line sends its owner.
@@ -278,6 +276,23 @@ impl RenderOnce for StatusLine {
         let plan = plan(&self.model, &GpuiMeasure(window), theme, width, now);
         let (font, size) = font_for(TextStyle::Status);
         let session_w = badge_width(&GpuiMeasure(window), theme, &SESSION);
+        // The chip menu's state lives with the status line, so a chip dropped at a narrow
+        // width closes its menu (and gives the focus back) instead of leaving it on a handle
+        // nothing draws.
+        let chip_state = window.use_keyed_state("status-chip-menu", cx, |_, cx| ChipMenuState {
+            open: false,
+            anchor: Rc::new(Cell::new(Bounds::default())),
+            focus: cx.focus_handle(),
+            restore: None,
+        });
+        if !plan.has(prio::NOTIFY) && chip_state.read(cx).open {
+            let back = chip_state.update(cx, |s, cx| {
+                let back = s.close();
+                cx.notify();
+                back
+            });
+            window.defer(cx, move |window, cx| refocus(back, window, cx));
+        }
 
         let mut right = div()
             .flex_none()
@@ -286,13 +301,13 @@ impl RenderOnce for StatusLine {
             .gap(px(BADGE_SPACING))
             .mr(px(LAYOUT_STATUS_PAD));
         let mut first = true;
-        for (s, w) in plan.kept() {
+        for (i, (s, w)) in plan.kept().enumerate() {
             if s.sep_before && !first {
                 right = right.child(separator(theme, plan.sep - 2.0 * BADGE_SPACING));
             }
             first = false;
             let mut seg = div()
-                .id(selector(s))
+                .id(ElementId::NamedInteger(selector(s).into(), i as u64))
                 .debug_selector(|| selector(s).to_owned())
                 .flex_none()
                 .flex()
@@ -300,7 +315,7 @@ impl RenderOnce for StatusLine {
                 .gap(px(BADGE_SPACING))
                 .w(px(w));
             for p in &s.parts {
-                seg = seg.child(self.part(p, plan.detail, now, window, cx));
+                seg = seg.child(self.part(p, plan.detail, now, &chip_state, window, cx));
             }
             if s.priority == prio::DIFF {
                 if let Some(f) = &self.on_diff {
@@ -364,6 +379,7 @@ impl StatusLine {
         p: &Part,
         detail: Detail,
         now: SystemTime,
+        chip: &Entity<ChipMenuState>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -379,7 +395,7 @@ impl StatusLine {
                 .child(SharedString::from(s.to_string()))
                 .into_any_element(),
             Part::Icon(glyph, c) => icon(*glyph, ICON_W, hsla(*c)).into_any_element(),
-            Part::Chip(label, c) => self.chip(label, *c, window, cx),
+            Part::Chip(label, c) => self.chip(label, *c, chip, cx),
             Part::Usage(u) => {
                 let items = usage_items(u, detail, now);
                 let tooltip: SharedString = usage_tooltip(u, now).into();
@@ -395,7 +411,9 @@ impl StatusLine {
                     .tooltip(move |_, cx| tip(tooltip.clone(), cx));
                 for item in items {
                     row = row.child(match item {
-                        UItem::Logo(l) => logo(l, LOGO_PT, theme, window, cx).into_any_element(),
+                        UItem::Logo(l) => {
+                            logo(l, LOGO_PT, theme.dim, window.scale_factor()).into_any_element()
+                        }
                         UItem::Bar(pct) => bar(BAR_W, BAR_H, Some(pct), theme).into_any_element(),
                         UItem::Text(s, c) => div()
                             .flex_none()
@@ -415,15 +433,9 @@ impl StatusLine {
         &self,
         label: &str,
         color: twenty2nd_design::Rgba,
-        window: &mut Window,
+        state: &Entity<ChipMenuState>,
         cx: &mut App,
     ) -> AnyElement {
-        let state = window.use_keyed_state("status-chip-menu", cx, |_, cx| ChipMenuState {
-            open: false,
-            anchor: Rc::new(Cell::new(Bounds::default())),
-            focus: cx.focus_handle(),
-            restore: None,
-        });
         let (open, anchor_cell, focus) = {
             let s = state.read(cx);
             (s.open, s.anchor.clone(), s.focus.clone())
@@ -444,16 +456,20 @@ impl StatusLine {
                     .size_full()
             })
             .on_click(move |_, window, cx| {
-                toggle.update(cx, |s, cx| {
+                let back = toggle.update(cx, |s, cx| {
+                    cx.notify();
                     if s.open {
-                        s.close(window, cx);
+                        Some(s.close())
                     } else {
                         s.open = true;
                         s.restore = window.focused(cx);
-                        window.focus(&s.focus, cx);
+                        None
                     }
-                    cx.notify();
                 });
+                match back {
+                    Some(back) => refocus(back, window, cx),
+                    None => window.focus(&focus, cx),
+                }
             });
         if open {
             let chip_state = self.model.notify.unwrap_or_default();
@@ -462,18 +478,27 @@ impl StatusLine {
                 crate::popover::chip_menu::chip_menu(
                     &chip_state,
                     anchor_cell.get(),
-                    &focus,
+                    &state.read(cx).focus,
                     self.on_action.clone(),
                 )
                 .on_dismiss(move |window, cx| {
-                    dismiss.update(cx, |s, cx| {
-                        s.close(window, cx);
+                    let back = dismiss.update(cx, |s, cx| {
                         cx.notify();
+                        s.close()
                     });
+                    refocus(back, window, cx);
                 }),
             );
         }
         chip.into_any_element()
+    }
+}
+
+/// Give the focus back to `back`, or to nothing when there was none.
+fn refocus(back: Option<FocusHandle>, window: &mut Window, cx: &mut App) {
+    match back {
+        Some(back) => window.focus(&back, cx),
+        None => window.blur(cx),
     }
 }
 
@@ -488,11 +513,10 @@ pub struct ChipMenuState {
 }
 
 impl ChipMenuState {
-    fn close(&mut self, window: &mut Window, cx: &mut App) {
+    /// Close; returns where the focus goes back to.
+    fn close(&mut self) -> Option<FocusHandle> {
         self.open = false;
-        if let Some(prev) = self.restore.take() {
-            window.focus(&prev, cx);
-        }
+        self.restore.take()
     }
 }
 
@@ -537,35 +561,6 @@ pub fn bar(w: f32, h: f32, pct: Option<u8>, theme: &Theme) -> Div {
         }
         _ => track,
     }
-}
-
-/// The rasterised logos, one image per (logo, pixel size, dark): never decoded twice.
-#[derive(Default)]
-struct LogoImages(HashMap<(Logo, u32, bool), Arc<RenderImage>>);
-
-impl Global for LogoImages {}
-
-/// `logo` at `pt` points, from the build-time raster nearest to its pixel size.
-pub fn logo(l: Logo, pt: f32, theme: &Theme, window: &Window, cx: &mut App) -> impl IntoElement {
-    let px_size = logos::snap((pt * window.scale_factor()).ceil() as u32);
-    let key = (l, px_size, theme.dark);
-    let image = cx
-        .default_global::<LogoImages>()
-        .0
-        .entry(key)
-        .or_insert_with(|| logo_image(l, px_size, theme.dark))
-        .clone();
-    img(image).flex_none().size(px(pt))
-}
-
-fn logo_image(l: Logo, px_size: u32, dark: bool) -> Arc<RenderImage> {
-    // gpui images are BGRA.
-    let mut bytes = logos::raster(l, px_size, dark).to_vec();
-    for p in bytes.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(px_size, px_size, bytes).expect("square raster");
-    Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
 #[cfg(test)]
