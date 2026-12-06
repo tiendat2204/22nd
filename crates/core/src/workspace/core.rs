@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use twenty2nd_accounts::Tool;
@@ -22,13 +22,23 @@ use crate::accounts::session_accounts::AgentAccounts;
 use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::launcher::Launcher;
+use crate::notify::NotifyGlue;
+use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
+use crate::prefs::update_check::{self, UpdateChecker};
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
+use crate::workspace::commands::{ChangesTarget, Effects};
+use crate::workspace::dialogs_flow::Dialog;
+use crate::workspace::frame_cache::FrameCache;
+use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
+use twenty2nd_client::workspace::DiffStat;
+use twenty2nd_design::theme::Scheme;
 
 pub const SESSIONS_POLL: Duration = Duration::from_millis(500);
 pub const AGENT_POLL: Duration = Duration::from_secs(1);
@@ -67,6 +77,8 @@ pub struct Tick {
     pub removed: Vec<SessionId>,
     /// The latest status-line message, if it changed this tick (it is also in `message`).
     pub messages: Vec<String>,
+    /// What this tick's work asks of the frontend (a login tab raises the window).
+    pub effects: Effects,
 }
 
 impl Tick {
@@ -167,6 +179,53 @@ pub struct WorkspaceCore {
     pub agent_accounts: AgentAccounts,
     /// Wakes the frontend when a job finishes (each `Jobs` holds a clone).
     pub waker: Waker,
+    /// What the frontend laid out last frame (it writes this after its layout).
+    pub cache: FrameCache,
+    /// `settings.json`, shared with the Settings window; read once per frame into `prefs`.
+    pub settings: SharedSettings,
+    /// Where `settings.json` is saved; `None` until `set_settings` (nothing is written).
+    pub settings_root: Option<PathBuf>,
+    /// The settings as of the top of this frame (scheme resolved through `scheme_override`).
+    pub prefs: Prefs,
+    /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
+    pub scheme_override: Option<Scheme>,
+    /// When a settings change started the save debounce.
+    pub settings_changed_at: Option<Instant>,
+    /// The update check (General's card, the ⚙ badge and popover row).
+    pub updates: UpdateChecker,
+    /// The terminals run in this process (no daemon): the Settings daemon row says so.
+    pub in_process: bool,
+    /// Glass shows this frame (the window clears to transparent over the blur): the sidebar
+    /// and title row take the translucent tint, the pane region an opaque fill. Set by the app.
+    pub glass: bool,
+    /// The Settings window is a sheet over this window (not a window of its own), so its
+    /// accounts bands take this window's keys. The frontend says which.
+    pub settings_sheet: bool,
+    /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
+    pub reveal_selected: bool,
+    /// The modal dialog on screen, if any.
+    pub dialog: Option<Dialog>,
+    /// The quick-open launcher, while open.
+    pub launcher: Option<Launcher>,
+    /// The group whose `+` it hangs under.
+    pub launcher_group: Option<GroupId>,
+    /// CHANGES over the main column, while open.
+    pub changes: Option<ChangesTarget>,
+    /// Bumped whenever `changes` is set (opened, moved or closed): the frontend's diff view
+    /// follows it.
+    pub changes_gen: u64,
+    /// Views opened so far (tests count them).
+    pub changes_opens: u64,
+    /// The one worker every CHANGES view reads git on (made on first use).
+    pub changes_jobs: Option<Jobs>,
+    /// The worktree CHANGES should move to, and since when: it retargets once the selection
+    /// has rested for `CHANGES_DEBOUNCE` (stepping through worktrees reads no git).
+    pub changes_retarget: Option<(PathBuf, Instant)>,
+    /// Diff stat of the selected worktree (the status line's fact), and when it was read.
+    pub diff: Option<(PathBuf, Instant, Option<DiffStat>)>,
+    pub diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
+    /// Notifications and keep-awake (inert until `set_notify`).
+    pub notify: NotifyGlue,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -239,6 +298,29 @@ impl WorkspaceCore {
             accounts: AccountsPanel::disabled(),
             agent_accounts: Default::default(),
             waker,
+            cache: FrameCache::default(),
+            settings: Arc::new(Mutex::new(Settings::default())),
+            settings_root: None,
+            prefs: Prefs::default(),
+            scheme_override: scheme_override(),
+            settings_changed_at: None,
+            // No network until the app hands over the real source (`set_updates`).
+            updates: UpdateChecker::new(Arc::new(update_check::NoSource)),
+            in_process: false,
+            glass: false,
+            settings_sheet: false,
+            reveal_selected: false,
+            dialog: None,
+            launcher: None,
+            launcher_group: None,
+            changes: None,
+            changes_gen: 0,
+            changes_opens: 0,
+            changes_jobs: None,
+            changes_retarget: None,
+            diff: None,
+            diff_job: None,
+            notify: NotifyGlue::inert(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -580,25 +662,44 @@ impl WorkspaceCore {
         soonest(Some(REFRESH_INTERVAL), agents)
     }
 
-    /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`],
-    /// [`Self::tick_sessions`], [`Self::maybe_start`], [`Self::update_pane_statuses`]
-    /// (`focused` counts only while the window is focused) and [`Self::maybe_save`]. The
-    /// window gaining focus forces a refresh and tells the accounts; the run clock is
-    /// [`Self::clock`].
-    pub fn tick(&mut self, now: Instant, focused: Option<SessionId>, window_focused: bool) -> Tick {
+    /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
+    /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
+    /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
+    /// accounts' agent counts, [`Self::update_pane_statuses`] (the watched session is
+    /// [`Self::focused_session_now`], and only while the window is focused), a finished update
+    /// check, then the settings and layout saves. The run clock is [`Self::clock`].
+    ///
+    /// Not run here, because they belong to drawing: the frontend wires them itself.
+    /// - [`Self::changes_follow`] while it shows CHANGES (then follow `changes_gen`);
+    /// - [`Self::poll_dialog`] before drawing the dialog, [`Self::apply_dialog_outcome`] after;
+    /// - [`Self::want_diff`] for the selected worktree while drawing the status line;
+    /// - [`Self::launcher_live`] before drawing the launcher (it closes under a dialog);
+    /// - [`Self::frame_mut`] after its layout, and [`Self::refresh_prefs`] at the top of a
+    ///   frame.
+    ///
+    /// (The egui app does not call `tick`: it runs these steps in place, in this order.)
+    pub fn tick(&mut self, now: Instant, window_focused: bool) -> Tick {
         let before: BTreeSet<SessionId> = self.terminals.keys().copied().collect();
         let message = self.message.clone();
         let mut tick = Tick::default();
         tick.wait(self.tick_jobs());
+        tick.effects.merge(self.poll_accounts());
         let focus_gained = window_focused && !self.window_was_focused;
         self.window_was_focused = window_focused;
         if focus_gained {
             self.accounts.on_focus_gained();
         }
         tick.wait(self.tick_sessions(now, focus_gained));
+        if let Some(at) = self.notify_tick(now, window_focused) {
+            tick.wait(Some(at.saturating_duration_since(now)));
+        }
         self.maybe_start();
+        self.sync_agent_counts();
         let clock = self.clock(now);
-        self.update_pane_statuses(focused.filter(|_| window_focused), clock);
+        let focused = self.focused_session_now().filter(|_| window_focused);
+        self.update_pane_statuses(focused, clock);
+        self.save_finished_update_check();
+        tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));
         tick.removed = before
             .into_iter()
@@ -612,10 +713,14 @@ impl WorkspaceCore {
 }
 
 impl Drop for WorkspaceCore {
-    /// A layout change still inside the save debounce is on disk for the next launch.
+    /// A layout or settings change still inside its save debounce is on disk for the next
+    /// launch (the layout first).
     fn drop(&mut self) {
         if self.changed_at.is_some() {
             self.save_now();
+        }
+        if self.settings_changed_at.is_some() {
+            self.save_settings_now();
         }
     }
 }

@@ -28,6 +28,7 @@ mod group_view;
 mod groups;
 mod jobs;
 mod launcher;
+#[cfg(test)]
 mod layout;
 mod pane_status;
 mod panes;
@@ -36,6 +37,7 @@ mod quota_popover;
 #[cfg(test)]
 mod raster;
 mod selection;
+#[cfg(test)]
 mod session_accounts;
 mod settings;
 mod settings_window;

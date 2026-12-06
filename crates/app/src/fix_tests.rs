@@ -63,7 +63,7 @@ fn close_band_keeps_its_target_when_tabs_shift() {
     let (mut h, ids) = three_agent_tabs();
     // The band opens for the middle tab...
     h.view.request_close_tab(Some(1));
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: true, .. })));
+    assert!(matches!(h.view.core.dialog, Some(Dialog::Close { tab: true, .. })));
     // ...and the first tab goes meanwhile (a kill finished): indexes shift.
     lock(&h.backend.infos).remove(&ids[0]);
     h.view.forget_pane(ids[0]);
@@ -90,7 +90,7 @@ fn close_band_pane_target_is_the_pane_not_the_focus() {
     let (mut h, ids) = three_agent_tabs();
     // Band for the active (last) tab's pane; focus then moves to the first tab.
     h.view.request_close_pane();
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: false, .. })));
+    assert!(matches!(h.view.core.dialog, Some(Dialog::Close { tab: false, .. })));
     h.view.run(Command::SelectTab(0));
     h.press(egui::Key::Enter, egui::Modifiers::NONE);
     h.until(|v| v.core.closing.is_empty());
@@ -107,13 +107,13 @@ fn close_band_asks_again_when_more_agents_appeared() {
     assert_eq!(sessions.len(), 2);
     make_agent(&mut h, sessions[0]);
     h.view.request_close_tab(None);
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { agents: 1, .. })));
+    assert!(matches!(h.view.core.dialog, Some(Dialog::Close { agents: 1, .. })));
     // A second agent starts in the other pane while the band is open.
     make_agent(&mut h, sessions[1]);
     h.press(egui::Key::Enter, egui::Modifiers::NONE);
     h.settle();
     assert!(kills(&h).is_empty(), "nothing stopped without a fresh confirmation");
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { agents: 2, .. })));
+    assert!(matches!(h.view.core.dialog, Some(Dialog::Close { agents: 2, .. })));
     h.press(egui::Key::Enter, egui::Modifiers::NONE);
     h.until(|v| v.core.closing.is_empty());
     assert_eq!(kills(&h).len(), 2);
@@ -123,7 +123,7 @@ fn close_band_asks_again_when_more_agents_appeared() {
 fn close_band_from_another_epoch_does_nothing() {
     let (mut h, ids) = three_agent_tabs();
     h.view.request_close_tab(Some(1));
-    let Some(Dialog::Close { panes, tab, agents, .. }) = h.view.dialog.take() else {
+    let Some(Dialog::Close { panes, tab, agents, .. }) = h.view.core.dialog.take() else {
         panic!("band")
     };
     // Same ids, another lineage.
@@ -205,7 +205,7 @@ fn option_changed_logical_key_still_runs_the_shortcut_by_its_physical_key() {
         cmd_only(),
         false,
     )]);
-    assert!(h.view.launcher.is_some());
+    assert!(h.view.core.launcher.is_some());
 }
 
 /// The commands `take_commands` takes from one frame holding `events`.
@@ -371,13 +371,13 @@ fn another_groups_plus_moves_the_launcher() {
         tabs::new_plate(&h.ctx, &tabs::TabBarOptions::new(("22nd-group-bar", g.0))).unwrap()
     };
     h.click(plate(&h, groups[0]).center());
-    assert_eq!(h.view.launcher_group, Some(groups[0]));
-    assert!(h.view.launcher.is_some());
+    assert_eq!(h.view.core.launcher_group, Some(groups[0]));
+    assert!(h.view.core.launcher.is_some());
     h.click(plate(&h, groups[1]).center());
-    assert!(h.view.launcher.is_some(), "moved, not just closed");
-    assert_eq!(h.view.launcher_group, Some(groups[1]));
+    assert!(h.view.core.launcher.is_some(), "moved, not just closed");
+    assert_eq!(h.view.core.launcher_group, Some(groups[1]));
     h.click(plate(&h, groups[1]).center());
-    assert!(h.view.launcher.is_none(), "its own plus toggles it off");
+    assert!(h.view.core.launcher.is_none(), "its own plus toggles it off");
 }
 
 #[cfg(unix)]
@@ -422,7 +422,7 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
     h.frame(vec![Event::Text("close pane".into())]);
     h.frame(vec![]);
     assert_eq!(
-        h.view.launcher.as_ref().unwrap().query(),
+        h.view.core.launcher.as_ref().unwrap().query(),
         "close pane"
     );
     // `z` and Enter arrive together: "close panez" matches nothing, so Enter runs nothing.
@@ -439,10 +439,10 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
         },
     ]);
     h.frame(vec![]);
-    assert!(h.view.launcher.is_some(), "nothing was picked");
+    assert!(h.view.core.launcher.is_some(), "nothing was picked");
     assert_eq!(h.view.core.layout.worktrees[&sel].tabs().count(), before);
     assert!(kills(&h).is_empty());
-    assert_eq!(h.view.launcher.as_ref().unwrap().query(), "close panez");
+    assert_eq!(h.view.core.launcher.as_ref().unwrap().query(), "close panez");
 }
 
 #[test]
@@ -476,7 +476,7 @@ fn a_new_daemon_epoch_forgets_every_launch_record() {
 fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
     let mut h = Harness::new();
     h.view.run(Command::ToggleChanges);
-    assert_eq!(h.view.changes_opens, 1);
+    assert_eq!(h.view.core.changes_opens, 1);
     let first = h.view.core.layout.selected.clone().unwrap();
     // Hold ⌘⌥↓: five steps, a frame each, far inside the debounce.
     for _ in 0..5 {
@@ -485,15 +485,15 @@ fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
     }
     let last = h.view.core.layout.selected.clone().unwrap();
     assert_ne!(first, last);
-    assert_eq!(h.view.changes_opens, 1, "no view (thread, git run) per step");
+    assert_eq!(h.view.core.changes_opens, 1, "no view (thread, git run) per step");
     assert_eq!(h.view.changes.as_ref().unwrap().worktree(), first.as_path());
     // The selection rests: one retarget.
     std::thread::sleep(CHANGES_DEBOUNCE + Duration::from_millis(60));
     h.frame(vec![]);
-    assert_eq!(h.view.changes_opens, 2);
+    assert_eq!(h.view.core.changes_opens, 2);
     assert_eq!(h.view.changes.as_ref().unwrap().worktree(), last.as_path());
     // The worker is the one made for the first view.
-    assert!(h.view.changes_jobs.is_some());
+    assert!(h.view.core.changes_jobs.is_some());
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
     // The right group's find field is clicked.
     let body = h
         .view
-        .group_bodies
+        .group_bodies()
         .iter()
         .find(|(g, _)| *g == right)
         .map(|(_, r)| *r)
@@ -548,7 +548,7 @@ fn close_tab_confirm_covers_a_pane_that_was_still_starting() {
     assert!(is_provisional(leaves[1].1), "the new pane shows `starting…`");
     h.view.request_close_tab(None);
     assert!(matches!(
-        h.view.dialog,
+        h.view.core.dialog,
         Some(Dialog::Close { agents: 1, tab: true, .. })
     ));
     // The shell appears while the band is open: the pane's session id changes.

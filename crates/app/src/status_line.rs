@@ -25,14 +25,13 @@ use crate::quota::{self, ProviderUsage};
 use crate::theme::t;
 
 pub use twenty2nd_core::models::clock::{local_time, now_unix};
-pub use twenty2nd_core::models::status::{
-    changed_text, clock_text, diff_text, uptime, Focus, Notice, NotifyChip, StatusAction,
-    StatusModel,
-};
 use twenty2nd_core::models::status::{
     choose_usage_detail, keep_by_priority, prio, segments, usage_items, usage_tooltip, Detail,
     Part, Segment, UItem, BAR_H, BAR_W, ICON_W, LOCATION_SHARE, LOGO_PT, NOTICE_SHARE,
 };
+#[cfg(test)]
+pub use twenty2nd_core::models::status::{clock_text, diff_text, uptime, Focus, Notice};
+pub use twenty2nd_core::models::status::{NotifyChip, StatusAction, StatusModel};
 
 /// `s` cut with `…` so it is at most `max_w` wide in the status font.
 pub fn fit_text(painter: &Painter, s: &str, max_w: f32) -> String {

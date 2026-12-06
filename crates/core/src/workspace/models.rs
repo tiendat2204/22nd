@@ -1,0 +1,727 @@
+//! What the frontend draws, built from the workspace: the sidebar and status-line models, a
+//! tab's bar cell, the launcher's input, the focused pane's facts, notifications, and the pane
+//! header's fit and texts.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use twenty2nd_accounts::Tool;
+use twenty2nd_client::{ConnectionState, RepoKind};
+use twenty2nd_design::color::Rgba;
+use twenty2nd_design::icons::Icon;
+use twenty2nd_design::status::{AgentState, MarkKind};
+use twenty2nd_design::theme::t;
+use twenty2nd_design::tokens::{LAYOUT_PANE_PAD, LAYOUT_PANE_PAD_X};
+use twenty2nd_proto::{AgentKind, SessionId};
+
+use crate::accounts::quota;
+use crate::accounts::session_accounts::Launched;
+use crate::commands::{hint, Command, Platform};
+use crate::jobs::REFRESH_INTERVAL;
+use crate::launcher;
+use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
+use crate::models::status::{self, Focus, Notice, StatusModel};
+use crate::models::tabs::{self, TabInfo};
+use crate::notify::{NotifyGlue, SessionFacts, StatusAction};
+use crate::prefs::settings::{PaneStyle, TabBarPosition, Visibility};
+use crate::settings_nav::{DaemonRow, DaemonState};
+use crate::workspace::core::WorkspaceCore;
+use crate::workspace::dialogs;
+use crate::workspace::frame_cache::PANE_HEAD_H;
+use crate::workspace::pane_status::{self, PaneStatus};
+use crate::workspace::panes::Tab;
+use crate::workspace::snapshot::{common_parent, tag_of, tilde};
+use crate::workspace::spawn::is_provisional;
+
+/// The info column's diff stat is re-read after this long.
+pub const DIFF_MAX_AGE: Duration = REFRESH_INTERVAL;
+
+/// A path's last component (the whole path when it has none).
+pub fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
+/// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
+/// DONE, quiet → IDLE, no agent → no badge.
+pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
+    match status {
+        PaneStatus::None => None,
+        PaneStatus::Running => Some(AgentState::Run),
+        PaneStatus::Waiting => Some(AgentState::Wait),
+        PaneStatus::Done => Some(AgentState::Done),
+        PaneStatus::Idle => Some(AgentState::Idle),
+    }
+}
+
+impl WorkspaceCore {
+    /// `(repo name, branch, dirty)` for a worktree's pane headers.
+    pub fn header_parts(&self, wt: &Path) -> (String, Option<String>, bool) {
+        match self.snapshot.find(wt) {
+            Some((r, w)) => (
+                r.repo.name.clone(),
+                w.worktree.branch.clone(),
+                w.status.as_ref().is_some_and(|s| s.dirty_files > 0),
+            ),
+            None => (dir_name(wt), None, false),
+        }
+    }
+
+    /// The worktree's mark: the most urgent of its sessions'.
+    pub fn mark_of(&self, wt: &Path) -> Option<MarkKind> {
+        self.status_of(wt).into()
+    }
+
+    /// The agent badge of session `id`'s pane (pane header, status-line fact, launcher), from
+    /// the same tracked status as the sidebar marks; `None` without an agent.
+    pub fn pane_badge(&self, id: SessionId) -> Option<AgentState> {
+        self.pane_statuses.get(&id).copied().and_then(agent_badge)
+    }
+
+    pub fn status_counts(&self) -> StatusCounts {
+        let mut c = StatusCounts::default();
+        for s in self.pane_statuses.values() {
+            match s {
+                PaneStatus::Running => c.running += 1,
+                PaneStatus::Waiting => c.waiting += 1,
+                PaneStatus::Done => c.done += 1,
+                PaneStatus::Idle | PaneStatus::None => {}
+            }
+        }
+        c
+    }
+
+    pub fn sidebar_model(&self) -> SidebarModel {
+        let selected = self.layout.selected.as_deref();
+        let row = |path: &Path, label: String, dirty: Option<u32>, deletable: bool| WorktreeRow {
+            path: path.to_owned(),
+            label,
+            dirty,
+            mark: self.mark_of(path),
+            selected: selected == Some(path),
+            unread: self.notify.has_unread(&tag_of(path)),
+            deletable,
+        };
+        let repos = self
+            .snapshot
+            .repos
+            .iter()
+            .map(|r| RepoRow {
+                name: r.repo.name.clone(),
+                root: r.repo.root.clone(),
+                collapsed: self.layout.collapsed.contains(&r.repo.root),
+                can_branch: r.repo.kind == RepoKind::Git,
+                error: r.error.clone(),
+                lang: r.lang,
+                worktrees: r
+                    .worktrees
+                    .iter()
+                    .map(|w| {
+                        let label = w
+                            .worktree
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| dir_name(&w.worktree.path));
+                        row(
+                            &w.worktree.path,
+                            label,
+                            w.status.as_ref().map(|s| s.dirty_files),
+                            r.repo.kind == RepoKind::Git && !w.worktree.is_main,
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        let other = self
+            .other_keys()
+            .iter()
+            .map(|p| row(p, tilde(p, self.home.as_deref()), None, false))
+            .collect();
+        let quota = self.accounts.active_usage();
+        let root_label = common_parent(self.snapshot.repos.iter().map(|r| r.repo.root.as_path()))
+            .map(|p| tilde(&p, self.home.as_deref()));
+        SidebarModel {
+            repos,
+            other,
+            root_label,
+            reveal_selected: self.reveal_selected,
+            counts: self.status_counts(),
+            footer_accounts: self.accounts.footer_accounts(),
+            gear_badge: quota::needs_attention(&quota, self.prefs.quota_warning_level)
+                || self.accounts.needs_attention()
+                || self.updates.update_available(),
+            quota,
+        }
+    }
+
+    pub fn name_of(&self, id: SessionId) -> String {
+        tabs::session_name(self.infos.get(&id), &self.shell)
+    }
+
+    /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
+    /// Its title and program follow the focused session; its status is the most urgent of its
+    /// sessions'.
+    pub fn tab_info(&self, t: &Tab) -> TabInfo {
+        let focused = t.focused_session();
+        let name = focused.map_or_else(String::new, |s| self.name_of(s));
+        let focused_info = focused.and_then(|s| self.infos.get(&s));
+        let title = focused.map_or_else(String::new, |_| {
+            tabs::display_title(focused_info, &self.shell)
+        });
+        let leaves = t.leaves();
+        let statuses: Vec<_> = leaves
+            .iter()
+            .filter_map(|(_, s)| self.infos.get(s))
+            .map(|i| i.status)
+            .collect();
+        TabInfo {
+            key: leaves.first().map_or(0, |(p, _)| p.0),
+            name,
+            title,
+            program: tabs::Program::of(focused_info.and_then(|i| i.status.agent)),
+            status: pane_status::most_urgent(
+                leaves
+                    .iter()
+                    .filter_map(|(_, s)| self.pane_statuses.get(s).copied()),
+            ),
+            agent_running: dialogs::close_needs_confirm(&statuses),
+        }
+    }
+
+    /// Whether the top groups' tab bars are the title row (tab bar Above, shown).
+    pub fn bars_in_title_row(&self) -> bool {
+        self.prefs.tab_bar_position == TabBarPosition::Above
+            && self.prefs.tab_bar_behaviour != Visibility::Hidden
+    }
+
+    /// The selected worktree has uncommitted changes (the eye's dot).
+    pub fn changes_dot(&self) -> bool {
+        self.layout
+            .selected
+            .as_deref()
+            .is_some_and(|wt| self.header_parts(wt).2)
+    }
+
+    /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
+    pub fn launcher_input(&self) -> launcher::Input {
+        let mut order = self.worktree_order();
+        // The selected worktree's tabs first, then the rest in sidebar order.
+        if let Some(sel) = &self.layout.selected {
+            order.retain(|p| p != sel);
+            order.insert(0, sel.clone());
+        }
+        let mut tabs = Vec::new();
+        let mut worktrees = Vec::new();
+        for path in &order {
+            let (repo, branch, _) = self.header_parts(path);
+            let place = match &branch {
+                Some(b) => format!("{repo}:{b}"),
+                None => repo.clone(),
+            };
+            if let Some(wt) = self.layout.worktrees.get(path) {
+                for tab in wt.tabs() {
+                    let info = self.tab_info(tab);
+                    let Some(&(pane, session)) = tab.leaves().first() else {
+                        continue;
+                    };
+                    let state = self.pane_badge(session);
+                    tabs.push(launcher::Entry {
+                        target: launcher::Target::Tab {
+                            worktree: path.clone(),
+                            pane,
+                        },
+                        icon: tabs::tab_icon(&info),
+                        label: info.name,
+                        detail: place.clone(),
+                        hint: String::new(),
+                        state,
+                    });
+                }
+            }
+            let state = agent_badge(self.status_of(path));
+            worktrees.push(launcher::Entry {
+                target: launcher::Target::Worktree(path.clone()),
+                icon: Icon::FolderGit2,
+                label: branch.unwrap_or_else(|| dir_name(path)),
+                detail: repo,
+                hint: String::new(),
+                state,
+            });
+        }
+        launcher::Input {
+            tabs,
+            worktrees,
+            tools: self.accounts.states(),
+        }
+    }
+
+    /// Read `wt`'s diff stat on the job thread when the cached one is missing or older than
+    /// `REFRESH_INTERVAL`, only while the window is focused.
+    pub fn want_diff(&mut self, wt: &Path, window_focused: bool) {
+        if let Some(h) = &mut self.diff_job {
+            if let Some((path, d)) = h.try_take() {
+                self.diff = Some((path, Instant::now(), d));
+                self.diff_job = None;
+            }
+        }
+        let fresh = self
+            .diff
+            .as_ref()
+            .is_some_and(|(p, at, _)| p == wt && at.elapsed() < DIFF_MAX_AGE);
+        if fresh || self.diff_job.is_some() || !window_focused {
+            return;
+        }
+        let ws = Arc::clone(&self.ws);
+        let path = wt.to_owned();
+        self.diff_job = Some(self.jobs.spawn(move || {
+            let d = ws.diffstat(&path).ok();
+            (path, d)
+        }));
+    }
+
+    /// Facts about the focused pane of the selected worktree for the status line.
+    pub fn focus_facts(&self, now_unix: u64) -> Focus {
+        let mut f = Focus::default();
+        let Some(sel) = self.layout.selected.as_deref() else {
+            return f;
+        };
+        let wt = self.snapshot.find(sel).and_then(|(_, w)| w.status.as_ref());
+        f.branch = wt.and_then(|w| w.branch.clone());
+        f.diff = self
+            .diff
+            .as_ref()
+            .filter(|(p, _, _)| p == sel)
+            .and_then(|(_, _, d)| *d)
+            .filter(|d| d.files > 0)
+            .map(|d| status::diff_text(d.insertions, d.deletions, d.files));
+        if f.diff.is_none() {
+            // No diffstat yet (or it failed): the dirty-file count stands in.
+            f.diff = wt
+                .filter(|w| w.dirty_files > 0)
+                .map(|w| status::changed_text(w.dirty_files));
+        }
+        f.sync = wt.filter(|w| w.has_upstream).map(|w| (w.ahead, w.behind));
+        // The focused group's active tab's focused pane.
+        let Some(id) = self.focused_pane_session() else {
+            return f;
+        };
+        if let Some(info) = self.infos.get(&id) {
+            f.state = self.pane_badge(id);
+            if let Some(agent) = info.status.agent {
+                let (name, tool) = match agent {
+                    AgentKind::Claude => ("claude", Tool::Claude),
+                    AgentKind::Codex => ("codex", Tool::Codex),
+                };
+                f.agent = Some(name);
+                // The account the agent was launched with, not the picker's current one.
+                (f.account, f.account_ref) = self.launched_account(tool, id);
+            }
+        }
+        // pid and uptime belong to the agent (an uptime ticks every second, so a plain shell
+        // does not get one: idle stays idle).
+        if let (Some(d), Some(_)) = (self.session_detail(id), f.agent) {
+            f.pid = Some(d.fg_pid);
+            f.uptime = Some(status::uptime(d.fg_started_unix, now_unix));
+        }
+        f
+    }
+
+    /// The status-line account fact and the quota account of the agent running in session
+    /// `id`: what it was launched with, or `—` when that cannot be established.
+    pub fn launched_account(
+        &self,
+        tool: Tool,
+        id: SessionId,
+    ) -> (Option<Option<String>>, Option<twenty2nd_usage::AccountRef>) {
+        match self.agent_accounts.get(id) {
+            // Not recorded: the accounts are off, or not loaded yet. No badge.
+            None => (None, None),
+            Some(Launched::Unknown) => (Some(Some("—".to_owned())), None),
+            Some(Launched::System) => (Some(None), Some(twenty2nd_usage::AccountRef::System)),
+            Some(Launched::Account(a)) => {
+                let label = self
+                    .accounts
+                    .states()
+                    .into_iter()
+                    .find(|s| s.tool == tool)
+                    .and_then(|s| s.accounts.into_iter().find(|x| &x.id == a))
+                    .map_or_else(|| a.to_string(), |x| x.label);
+                (
+                    Some(Some(label)),
+                    Some(twenty2nd_usage::AccountRef::Account(a.clone())),
+                )
+            }
+        }
+    }
+
+    pub fn status_model(&self, model: &SidebarModel) -> StatusModel {
+        let mut m = StatusModel {
+            running: model.counts.running,
+            waiting: model.counts.waiting,
+            done: model.counts.done,
+            ptys: self.infos.len(),
+            ..StatusModel::default()
+        };
+        if let Some(sel) = &self.layout.selected {
+            let (repo, branch, _) = self.header_parts(sel);
+            m.location = Some(match branch {
+                Some(b) => format!("{repo}:{b}"),
+                None => repo,
+            });
+            if let Some(wt) = self.layout.worktrees.get(sel) {
+                // The focused group's tabs.
+                let wt = wt.focused_group();
+                m.tabs = wt
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let name = t
+                            .focused_session()
+                            .map_or_else(String::new, |s| self.name_of(s));
+                        tabs::tab_label(i, &name, i == wt.active)
+                    })
+                    .collect();
+            }
+        }
+        if self.epoch_pending || matches!(self.backend.connection(), ConnectionState::Reconnecting)
+        {
+            m.notices.push(Notice::Reconnecting);
+        }
+        if let ConnectionState::Lost(why) = self.backend.connection() {
+            m.notices.push(Notice::Lost(why));
+        }
+        for text in [
+            self.message.as_deref(),
+            self.banner.as_deref(),
+            self.accounts.banner(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            m.notices.push(Notice::Warning(text.to_owned()));
+        }
+        m
+    }
+
+    /// The whole status line: [`Self::status_model`] plus the notifications chip, the focused
+    /// pane's facts (as of `now_unix`), the quota and the clock (`hour`, `minute`).
+    pub fn status_line_model(
+        &self,
+        model: &SidebarModel,
+        now_unix: u64,
+        (hour, minute): (u32, u32),
+    ) -> StatusModel {
+        let mut m = self.status_model(model);
+        m.notify = Some(self.notify.chip());
+        m.focus = self.focus_facts(now_unix);
+        m.quota = model.quota.clone();
+        m.show_quota = self.prefs.show_quota_in_status_bar;
+        m.clock = status::clock_text(hour, minute);
+        m
+    }
+
+    /// The Settings window's daemon row.
+    pub fn daemon_row(&self) -> DaemonRow {
+        let state = if self.epoch_pending {
+            DaemonState::Reconnecting
+        } else if self.in_process {
+            DaemonState::InProcess
+        } else {
+            DaemonState::Running
+        };
+        DaemonRow {
+            state,
+            terminals: self.terminal_count(),
+        }
+    }
+
+    /// The status a pane header shows for `session` (none while its shell starts).
+    pub fn pane_header_status(&self, session: SessionId) -> PaneStatus {
+        if is_provisional(session) {
+            PaneStatus::None
+        } else {
+            self.pane_statuses
+                .get(&session)
+                .copied()
+                .unwrap_or(PaneStatus::None)
+        }
+    }
+
+    /// Notifications and keep-awake from now on (inert until set).
+    pub fn set_notify(&mut self, glue: NotifyGlue) {
+        self.notify = glue;
+    }
+
+    /// Feed `notify` from the sessions, the focused pane and the window focus. Returns when
+    /// it must run again (a notification hold expiring).
+    pub fn notify_tick(&mut self, now: Instant, window_focused: bool) -> Option<Instant> {
+        // Labels depend on the snapshot, so a changed snapshot also rebuilds the facts.
+        let key = (self.snapshot.loaded as u64) << 40
+            ^ (self.snapshot.repos.len() as u64) << 20
+            ^ self
+                .snapshot
+                .repos
+                .iter()
+                .map(|r| r.worktrees.len() as u64)
+                .sum::<u64>();
+        if !self.notify.facts_current(
+            key,
+            self.infos
+                .values()
+                .map(|i| (i.id, i.tag.as_str(), &i.status)),
+        ) {
+            let facts = self
+                .infos
+                .values()
+                .map(|i| SessionFacts {
+                    id: i.id,
+                    worktree: i.tag.clone(),
+                    label: self.worktree_label(&i.tag),
+                    status: i.status,
+                })
+                .collect();
+            self.notify.set_facts(key, facts);
+        }
+        let focused = self.focused_session_now();
+        let selected = self.layout.selected.as_deref().map(tag_of);
+        self.notify
+            .tick_cached(now, focused, selected.as_deref(), window_focused)
+    }
+
+    /// The session with keyboard focus in the selected worktree (the one place that knows
+    /// how a focused session is found): `None` while CHANGES covers the terminals, else the
+    /// focused group's focused pane. (Settings is its own window: while it has the focus the
+    /// main window's does not, which the callers already check.)
+    pub fn focused_session_now(&self) -> Option<SessionId> {
+        // A terminal hidden behind CHANGES is not being watched.
+        if self.changes.is_some() {
+            return None;
+        }
+        self.focused_pane_session()
+    }
+
+    /// The focused pane's session in the selected worktree: the focused group's active tab,
+    /// its focused pane (shown or not; the status line still describes it).
+    pub fn focused_pane_session(&self) -> Option<SessionId> {
+        self.layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.active_tab())
+            .and_then(|t| t.focused_session())
+            .filter(|s| !is_provisional(*s))
+    }
+
+    /// The worktree's branch, or its directory name.
+    pub fn worktree_label(&self, tag: &str) -> String {
+        let path = Path::new(tag);
+        self.snapshot
+            .find(path)
+            .and_then(|(_, w)| w.worktree.branch.clone())
+            .unwrap_or_else(|| dir_name(path))
+    }
+
+    /// The status line's toggles (keep awake, notifications, per agent).
+    pub fn notify_status_actions(&mut self, actions: &[StatusAction]) {
+        for a in actions {
+            self.notify.update_config(|c| match a {
+                StatusAction::KeepAwake => c.keep_awake = !c.keep_awake,
+                StatusAction::Notifications => c.notifications_enabled = !c.notifications_enabled,
+                StatusAction::Claude => c.notify_claude = !c.notify_claude,
+                StatusAction::Codex => c.notify_codex = !c.notify_codex,
+            });
+        }
+    }
+}
+
+/// Pane sizes that follow the pane style (spec §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneMetrics {
+    /// The header row's height.
+    pub header_h: f32,
+    /// The terminal grid's inset inside the pane body.
+    pub pad: f32,
+}
+
+/// Comfortable 36 / 16, Compact 26 / 8.
+pub fn pane_metrics(style: PaneStyle) -> PaneMetrics {
+    match style {
+        PaneStyle::Comfortable => PaneMetrics {
+            header_h: PANE_HEAD_H,
+            pad: LAYOUT_PANE_PAD,
+        },
+        PaneStyle::Compact => PaneMetrics {
+            header_h: 26.0,
+            pad: 8.0,
+        },
+    }
+}
+
+/// Pane header button: 26 x 26, radius 6, `surface` plate on hover.
+pub const HEADER_BTN: f32 = 26.0;
+pub const HEADER_BTN_RADIUS: u8 = 6;
+/// Space between two header buttons.
+pub const HEADER_BTN_GAP: f32 = 2.0;
+/// Space between the status mark (or text) and the first button.
+pub const HEADER_BTN_LEAD: f32 = 8.0;
+/// The buttons' Lucide glyph size.
+pub const HEADER_ICON_GLYPH: f32 = 15.0;
+/// From the last button's plate to the pane's right edge.
+pub const HEADER_RIGHT_INSET: f32 = 10.0;
+/// The program icon (16 px logo or terminal glyph) and the space after it.
+pub const HEADER_ICON: f32 = 16.0;
+pub const HEADER_ICON_GAP: f32 = 8.0;
+/// The status mark's box (the spinner's diameter) and the space before it.
+pub const HEADER_MARK: f32 = 11.0;
+pub const HEADER_MARK_GAP: f32 = 6.0;
+/// Space between the title and whatever is right of it (status text, mark or a button).
+pub const HEADER_STATUS_GAP: f32 = 12.0;
+pub const HEADER_TITLE_SIZE: f32 = 14.0;
+pub const HEADER_STATUS_SIZE: f32 = 11.0;
+/// A title is cut only below this width (or its own, when shorter); buttons go first.
+pub const HEADER_TITLE_MIN: f32 = 96.0;
+/// Close stays on a pane at least this wide.
+pub const HEADER_CLOSE_MIN_W: f32 = 120.0;
+
+/// A pane header button, in the order they sit left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderButton {
+    SplitRight,
+    SplitDown,
+    Zoom,
+    Close,
+}
+
+impl HeaderButton {
+    /// Glyph, tooltip (with the command's shortcut on `platform`) and command; the zoom
+    /// button restores a `zoomed` pane.
+    pub fn spec(self, zoomed: bool, platform: Platform) -> (Icon, String, Command) {
+        let (icon, tip, cmd) = match self {
+            HeaderButton::SplitRight => (Icon::Columns2, "Split right", Command::SplitRight),
+            HeaderButton::SplitDown => (Icon::Rows2, "Split down", Command::SplitDown),
+            HeaderButton::Zoom if zoomed => (Icon::Minimize2, "Restore", Command::ZoomPane),
+            HeaderButton::Zoom => (Icon::Maximize2, "Maximize", Command::ZoomPane),
+            HeaderButton::Close => (Icon::X, "Close pane", Command::ClosePane),
+        };
+        let key = hint(platform, cmd);
+        let tip = if key.is_empty() {
+            tip.to_owned()
+        } else {
+            format!("{tip} {key}")
+        };
+        (icon, tip, cmd)
+    }
+}
+
+/// What a pane header of a given width shows besides its icon and (possibly cut) title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderFit {
+    pub buttons: Vec<HeaderButton>,
+    /// The status text (the mark always stays).
+    pub status: bool,
+}
+
+/// Fit a header `width` wide whose title is `title_w` and status text `status_w` wide
+/// (0: none), with a status mark or not, and a maximize button when `zoom` (a tab of one
+/// pane has none). While the title would be cut below
+/// [`HEADER_TITLE_MIN`] (or its own width), split right, split down and maximize go in that
+/// order, then the status text; close stays on a pane at least [`HEADER_CLOSE_MIN_W`] wide.
+pub fn header_fit(width: f32, title_w: f32, status_w: f32, mark: bool, zoom: bool) -> HeaderFit {
+    use HeaderButton as B;
+    let fixed = LAYOUT_PANE_PAD_X + HEADER_ICON + HEADER_ICON_GAP + HEADER_RIGHT_INSET;
+    let mark_w = if mark {
+        HEADER_MARK + HEADER_MARK_GAP
+    } else {
+        0.0
+    };
+    let want = title_w.min(HEADER_TITLE_MIN);
+    let close = width >= HEADER_CLOSE_MIN_W;
+    let all: &[HeaderButton] = if zoom {
+        &[B::SplitRight, B::SplitDown, B::Zoom, B::Close]
+    } else {
+        &[B::SplitRight, B::SplitDown, B::Close]
+    };
+    let has_status = status_w > 0.0;
+    let mut tries: Vec<HeaderFit> = (0..all.len())
+        .map(|drop| HeaderFit {
+            buttons: all[drop..].to_vec(),
+            status: has_status,
+        })
+        .collect();
+    if has_status {
+        tries.push(HeaderFit {
+            buttons: vec![B::Close],
+            status: false,
+        });
+    }
+    let right = |f: &HeaderFit| {
+        let n = f.buttons.len() as f32;
+        let buttons = if n > 0.0 {
+            n * HEADER_BTN + (n - 1.0) * HEADER_BTN_GAP + HEADER_BTN_LEAD
+        } else {
+            0.0
+        };
+        let status = if f.status {
+            status_w + HEADER_STATUS_GAP
+        } else {
+            HEADER_STATUS_GAP
+        };
+        buttons + mark_w + status
+    };
+    let mut fit = tries
+        .iter()
+        .find(|f| width - fixed - right(f) >= want)
+        .unwrap_or_else(|| tries.last().expect("at least one try"))
+        .clone();
+    if !close {
+        fit.buttons.retain(|b| *b != B::Close);
+    }
+    fit
+}
+
+/// The header's status text and its colour (ruling R7 via [`PaneStatus`]): `running`, with
+/// the run's age when known (`running · 4m`); `needs you`; `done`; nothing when quiet or
+/// without an agent.
+pub fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(String, Rgba)> {
+    match status {
+        PaneStatus::Running => Some((
+            match age_secs {
+                Some(a) => format!("running · {}", short_age(a)),
+                None => "running".to_owned(),
+            },
+            t().running,
+        )),
+        PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
+        PaneStatus::Done => Some(("done".to_owned(), t().running)),
+        PaneStatus::Idle | PaneStatus::None => None,
+    }
+}
+
+/// The widest running text the header's fit reserves room for while the age ticks (monospace,
+/// so the character count is the width).
+pub const RUNNING_TEMPLATE: &str = "running · 59m";
+
+/// What the header's fit measures for status `text`: a running text no wider than
+/// [`RUNNING_TEMPLATE`] counts as the template, so the buttons do not come and go as the age
+/// ticks (only past an hour can the text grow).
+pub fn reserved_status(text: &str) -> &str {
+    if text.starts_with("running") && text.chars().count() <= RUNNING_TEMPLATE.chars().count() {
+        RUNNING_TEMPLATE
+    } else {
+        text
+    }
+}
+
+/// `42s`, `4m`, `1h 2m`.
+pub fn short_age(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}

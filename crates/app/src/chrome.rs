@@ -52,6 +52,7 @@ pub use model::{traffic_lights_width, HIDDEN_TITLE_WIDTH, TOGGLE_SIZE};
 pub type FrameLayout = model::FrameLayout<Rect>;
 
 /// Split `window` into the frame ([`model::frame_layout`]).
+#[cfg(test)]
 pub fn frame_layout(window: Rect, p: Platform, sidebar_hidden: bool) -> FrameLayout {
     model::frame_layout(window.to_core(), p, sidebar_hidden).map(ToEgui::to_egui)
 }

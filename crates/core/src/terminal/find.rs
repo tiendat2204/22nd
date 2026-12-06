@@ -217,10 +217,6 @@ impl FindBar {
         self.visible_only
     }
 
-    pub fn visible_only_mut(&mut self) -> &mut bool {
-        &mut self.visible_only
-    }
-
     /// The field should take the keyboard on this draw; true once.
     pub fn want_focus_take(&mut self) -> bool {
         std::mem::take(&mut self.want_focus)

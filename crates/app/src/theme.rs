@@ -5,7 +5,9 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use twenty2nd_design::fonts::{PLEX_MONO_BOLD_TTF, PLEX_MONO_TTF};
 
-pub use twenty2nd_ui::theme::{apply_with, t, Scheme};
+#[cfg(test)]
+pub use twenty2nd_ui::theme::Scheme;
+pub use twenty2nd_ui::theme::{apply_with, t};
 
 pub use twenty2nd_core::prefs::settings::scheme_override;
 

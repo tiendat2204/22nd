@@ -31,35 +31,14 @@ const HEAD_H: f32 = 24.0;
 /// The list scrolls past this height.
 const LIST_MAX_H: f32 = 312.0;
 
-/// The launcher while open: the model plus its egui drawing.
-pub struct Launcher {
-    core: model::Launcher,
+/// The open launcher's egui drawing, over its model (which the workspace core keeps).
+pub struct Launcher<'a> {
+    core: &'a mut model::Launcher,
 }
 
-impl Launcher {
-    pub fn new(anchor: Rect) -> Self {
-        Launcher {
-            core: model::Launcher::new(anchor.to_core()),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn query(&self) -> &str {
-        self.core.query()
-    }
-
-    #[cfg(test)]
-    pub fn selected(&self) -> usize {
-        self.core.selected()
-    }
-
-    #[cfg(test)]
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "used by the Unix-only account tests")
-    )]
-    pub fn submenu_open(&self) -> bool {
-        self.core.submenu_open()
+impl<'a> Launcher<'a> {
+    pub fn new(core: &'a mut model::Launcher) -> Self {
+        Launcher { core }
     }
 
     fn field_id() -> Id {

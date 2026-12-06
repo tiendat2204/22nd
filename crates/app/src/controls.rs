@@ -3,9 +3,7 @@
 //! [`spec`]; every status is a `badge` whose kind comes from the mappers below.
 
 use eframe::egui::{self, Align, Layout, Rect, Response, Ui, UiBuilder};
-use twenty2nd_ui::badge::AgentState;
 
-use crate::pane_status::PaneStatus;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::{PlateButton, Variant};
 
@@ -70,19 +68,6 @@ pub fn button(ui: &mut Ui, action: Action, small: bool) -> Response {
     let p = plate(action, None);
     let p = if small { p.small() } else { p };
     p.show(ui).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
-/// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
-/// DONE, quiet → IDLE, no agent → no badge.
-pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
-    match status {
-        PaneStatus::None => None,
-        PaneStatus::Running => Some(AgentState::Run),
-        PaneStatus::Waiting => Some(AgentState::Wait),
-        PaneStatus::Done => Some(AgentState::Done),
-        PaneStatus::Idle => Some(AgentState::Idle),
-    }
 }
 
 /// The account status badge (moved to core with the gpui port).
@@ -158,14 +143,5 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-    }
-
-    #[test]
-    fn agent_badge_per_state() {
-        assert_eq!(agent_badge(PaneStatus::Running), Some(AgentState::Run));
-        assert_eq!(agent_badge(PaneStatus::Waiting), Some(AgentState::Wait));
-        assert_eq!(agent_badge(PaneStatus::Done), Some(AgentState::Done));
-        assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
-        assert_eq!(agent_badge(PaneStatus::None), None);
     }
 }

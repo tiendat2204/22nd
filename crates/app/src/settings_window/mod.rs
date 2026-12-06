@@ -59,7 +59,9 @@ const HEAD_H: f32 = 52.0;
 const CONTENT_PAD: i8 = 18;
 const PILL: egui::Vec2 = vec2(60.0, 26.0);
 
-pub use twenty2nd_core::settings_nav::{DaemonRow, DaemonState, Nav, Page};
+#[cfg(test)]
+pub use twenty2nd_core::settings_nav::DaemonState;
+pub use twenty2nd_core::settings_nav::{DaemonRow, Nav, Page};
 
 /// What the egui window adds to a [`Page`]: its plate and its drawing.
 trait PageView: Sized {

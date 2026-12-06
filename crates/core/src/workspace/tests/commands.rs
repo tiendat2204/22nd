@@ -1,0 +1,576 @@
+//! `run`, the launcher's picks and keys, CHANGES, the settings and update check through
+//! `WorkspaceCore`, and what `tick` does for a frontend that calls nothing else.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use twenty2nd_accounts::Tool;
+
+use super::rig::Rig;
+use crate::commands::Command;
+use crate::fake_backend::Call;
+use crate::launcher::{LauncherKey, Pick, Quick, Target};
+use crate::models::sidebar::SidebarAction;
+use crate::prefs::settings::Settings;
+use crate::prefs::update_check::fake::{settle, FakeSource};
+use crate::prefs::update_check::{
+    endpoint, now_unix, LastCheck, UpdateChannel, UpdateChecker, UpdateState,
+};
+use crate::settings_nav::Page;
+use crate::workspace::commands::{
+    lock_settings, Effects, CHANGES_DEBOUNCE, SETTINGS_SAVE_DEBOUNCE,
+};
+use crate::workspace::dialogs_flow::Dialog;
+
+#[test]
+fn close_shortcuts_only_dismiss_changes_never_the_hidden_pane() {
+    let mut r = Rig::new();
+    let calls_before = r.backend.calls();
+    let tab = r.tab();
+    let fx = r.run(Command::ToggleChanges);
+    assert!(fx.toggle_changes);
+    assert!(r.core.changes.is_some());
+    let fx = r.run(Command::ClosePane);
+    assert!(fx.toggle_changes);
+    assert!(r.core.changes.is_none(), "Cmd+W dismisses CHANGES");
+    assert!(r.core.closing.is_empty(), "no kill was started");
+    r.settle();
+    assert_eq!(r.backend.calls(), calls_before, "no pane was closed");
+    assert_eq!(r.tab().leaves(), tab.leaves());
+}
+
+#[test]
+fn changes_view_follows_the_selected_worktree() {
+    let mut r = Rig::new();
+    r.run(Command::ToggleChanges);
+    r.core.select(Path::new("/r/app-x"));
+    let now = Instant::now();
+    assert!(
+        r.core.changes_follow(now).is_some(),
+        "waits for the selection to rest"
+    );
+    // It follows once the selection has rested (see the debounce).
+    assert_eq!(r.core.changes_follow(now + CHANGES_DEBOUNCE), None);
+    let open = r.core.changes.as_ref().expect("still open");
+    assert_eq!(open.worktree, Path::new("/r/app-x"));
+    assert_eq!(open.label, "x");
+}
+
+#[test]
+fn stepping_worktrees_under_changes_reads_git_once_after_the_selection_rests() {
+    let mut r = Rig::new();
+    r.run(Command::ToggleChanges);
+    assert_eq!(r.core.changes_opens, 1);
+    let first = r.core.layout.selected.clone().unwrap();
+    let start = Instant::now();
+    // Hold ⌘⌥↓: five steps, a frame each, far inside the debounce.
+    for _ in 0..5 {
+        r.run(Command::NextWorktree);
+        r.core.changes_follow(start);
+    }
+    let last = r.core.layout.selected.clone().unwrap();
+    assert_ne!(first, last);
+    assert_eq!(
+        r.core.changes_opens, 1,
+        "no view (thread, git run) per step"
+    );
+    assert_eq!(r.core.changes.as_ref().unwrap().worktree, first);
+    // The selection rests: one retarget.
+    r.core
+        .changes_follow(start + CHANGES_DEBOUNCE + Duration::from_millis(60));
+    assert_eq!(r.core.changes_opens, 2);
+    assert_eq!(r.core.changes.as_ref().unwrap().worktree, last);
+    // The worker is the one made for the first view.
+    assert!(r.core.changes_jobs.is_some());
+}
+
+#[test]
+fn changes_hide_the_watched_pane() {
+    let mut r = Rig::new();
+    let shell = r.tab_sessions()[0];
+    assert_eq!(r.core.focused_session_now(), Some(shell));
+    r.run(Command::ToggleChanges);
+    assert_eq!(r.core.focused_session_now(), None);
+    assert_eq!(r.core.focused_pane_session(), Some(shell));
+    // A pane command reveals the panes it acts on.
+    r.run(Command::NewTab);
+    assert!(r.core.changes.is_none());
+}
+
+#[test]
+fn font_chords_step_and_clamp() {
+    let mut r = Rig::new();
+    let font = |r: &Rig| lock_settings(&r.core.settings).font_size;
+    assert_eq!(font(&r), 14.0);
+    let fx = r.run(Command::TermFontBigger);
+    assert_eq!(fx.font_step, Some(1.0));
+    assert_eq!(font(&r), 15.0);
+    assert!(r.core.settings_changed_at.is_some(), "the change is saved");
+    for _ in 0..20 {
+        r.run(Command::TermFontBigger);
+    }
+    assert_eq!(font(&r), 24.0);
+    assert_eq!(
+        r.run(Command::TermFontBigger).font_step,
+        None,
+        "at the ceiling"
+    );
+    for _ in 0..20 {
+        r.run(Command::TermFontSmaller);
+    }
+    assert_eq!(font(&r), 10.0);
+}
+
+#[test]
+fn cmd_comma_opens_settings_once_and_focuses_it() {
+    let mut r = Rig::new();
+    assert_eq!(
+        r.run(Command::OpenSettings),
+        Effects {
+            open_settings: Some(None),
+            ..Effects::default()
+        }
+    );
+    // While reconnecting too (it names no session), unlike a session command.
+    r.core.epoch_pending = true;
+    assert_eq!(
+        r.core.run_shortcut(Command::OpenSettings).open_settings,
+        Some(None)
+    );
+    assert_eq!(r.core.run_shortcut(Command::NewTab), Effects::default());
+    assert_eq!(r.tab_sessions().len(), 1);
+}
+
+#[test]
+fn dialog_blocks_shortcuts_and_typing() {
+    // The frontend takes no shortcuts while a dialog is up; the launcher a dialog opens over
+    // closes on the next draw.
+    let mut r = Rig::new();
+    r.run(Command::OpenLauncher);
+    assert!(r.core.launcher.is_some());
+    r.core.open_add_repo();
+    assert!(!r.core.launcher_live());
+    assert!(r.core.launcher.is_none());
+    assert!(matches!(r.core.dialog, Some(Dialog::AddRepo { .. })));
+}
+
+#[test]
+fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
+    let mut r = Rig::new();
+    let fx = r.core.run_shortcut(Command::OpenLauncher);
+    assert!(fx.open_launcher);
+    assert!(r.core.launcher_live());
+    // ⌘T again closes it; other shortcuts do nothing while it is open.
+    assert_eq!(r.core.run_shortcut(Command::NewTab), Effects::default());
+    assert!(r.core.launcher.is_some());
+    r.core.run_shortcut(Command::OpenLauncher);
+    assert!(r.core.launcher.is_none());
+    // Esc.
+    r.run(Command::OpenLauncher);
+    r.core.launcher_key(LauncherKey::Escape, true);
+    assert!(r.core.launcher.is_none());
+    // The `+` of the focused group.
+    let group = r.wt().focused;
+    r.core
+        .group_action(group, crate::models::tabs::TabAction::New);
+    assert_eq!(r.core.launcher_group, Some(group));
+    assert!(r.core.launcher.is_some());
+}
+
+#[test]
+fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
+    let mut r = Rig::new();
+    r.run(Command::OpenLauncher);
+    r.run(Command::ToggleChanges);
+    let before = r.wt().tabs().count();
+    let fx = r
+        .core
+        .launcher_outcome(Some(crate::launcher::Outcome::Pick(Pick::Target(
+            Target::Quick(Quick::Terminal),
+        ))));
+    assert!(fx.toggle_changes, "CHANGES closes so the new tab shows");
+    assert!(r.core.launcher.is_none());
+    r.settle();
+    assert_eq!(r.wt().tabs().count(), before + 1);
+    let spawns = r
+        .backend
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Spawn(_)))
+        .count();
+    assert_eq!(spawns, 2, "the first shell and this one");
+}
+
+#[test]
+fn picking_a_tab_or_worktree_focuses_it() {
+    let mut r = Rig::new();
+    let first_pane = r.tab().focused;
+    r.command(Command::NewTab);
+    assert_eq!(r.wt().focused_group().active, 1);
+    // A tab: its worktree, group and index.
+    let sel = r.core.layout.selected.clone().unwrap();
+    r.core.launcher_pick(Pick::Target(Target::Tab {
+        worktree: sel,
+        pane: first_pane,
+    }));
+    assert_eq!(r.wt().focused_group().active, 0);
+    assert!(r.core.changed_at.is_some());
+    // A worktree: selected, and the sidebar scrolls to it.
+    r.core
+        .launcher_pick(Pick::Target(Target::Worktree("/r/app-x".into())));
+    assert_eq!(
+        r.core.layout.selected.as_deref(),
+        Some(Path::new("/r/app-x"))
+    );
+    assert!(r.core.reveal_selected);
+    // A command runs.
+    let fx = r
+        .core
+        .launcher_pick(Pick::Target(Target::Command(Command::OpenSettings)));
+    assert_eq!(fx.open_settings, Some(None));
+}
+
+#[test]
+fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
+    let mut r = Rig::new();
+    r.run(Command::OpenLauncher);
+    // The selection moved down a query's rows...
+    r.core.launcher_set_query("split");
+    let best = r.core.launcher.as_ref().unwrap().selected();
+    r.core.launcher_key(LauncherKey::Down, true);
+    assert_ne!(r.core.launcher.as_ref().unwrap().selected(), best);
+    // ...then typing ranks at once: the selection is the new query's best row.
+    r.core.launcher_set_query("spli");
+    let rows = r.core.launcher_rows();
+    assert!(rows.len() > 1);
+    assert_eq!(
+        r.core.launcher.as_ref().unwrap().selected(),
+        crate::launcher::best(&rows)
+    );
+    // Enter right after acts on the rows for the new query.
+    r.core.launcher_set_query("settings");
+    let fx = r.core.launcher_accept();
+    assert_eq!(fx.open_settings, Some(None));
+    assert!(r.core.launcher.is_none());
+}
+
+#[test]
+fn only_installed_tools_are_offered() {
+    // Without accounts no tool is installed: an agent launch says so and opens nothing.
+    let mut r = Rig::new();
+    let before = r.wt().tabs().count();
+    r.core
+        .launcher_pick(Pick::Target(Target::Quick(Quick::Agent(Tool::Claude))));
+    assert_eq!(r.core.message.as_deref(), Some("claude is not installed"));
+    assert_eq!(r.wt().tabs().count(), before);
+}
+
+#[test]
+fn sidebar_actions_select_collapse_and_open_the_popover() {
+    let mut r = Rig::new();
+    r.core
+        .sidebar_action(SidebarAction::Select("/r/app-x".into()));
+    assert_eq!(
+        r.core.layout.selected.as_deref(),
+        Some(Path::new("/r/app-x"))
+    );
+    r.core
+        .sidebar_action(SidebarAction::ToggleCollapse("/r/app".into()));
+    assert_eq!(
+        r.core.layout.collapsed,
+        vec![Path::new("/r/app").to_owned()]
+    );
+    r.core
+        .sidebar_action(SidebarAction::ToggleCollapse("/r/app".into()));
+    assert!(r.core.layout.collapsed.is_empty());
+    r.run(Command::OpenLauncher);
+    let fx = r.core.sidebar_action(SidebarAction::OpenSettingsPopover);
+    assert!(fx.toggle_popover);
+    r.core.popover_opened();
+    assert!(
+        r.core.launcher.is_none(),
+        "the popover opens over a closed launcher"
+    );
+    // Help opens the launcher (it lists every command).
+    let fx = r.core.sidebar_action(SidebarAction::Help);
+    assert!(fx.open_launcher && r.core.launcher.is_some());
+    // CHANGES of a worktree.
+    let fx = r
+        .core
+        .sidebar_action(SidebarAction::OpenChanges("/r/app".into()));
+    assert!(fx.toggle_changes);
+    assert_eq!(
+        r.core.changes.as_ref().map(|c| c.worktree.clone()),
+        Some("/r/app".into())
+    );
+    r.core.sidebar_action(SidebarAction::AddRepo);
+    assert!(matches!(r.core.dialog, Some(Dialog::AddRepo { .. })));
+}
+
+fn with_source(r: &mut Rig, tag: &str) -> std::sync::Arc<FakeSource> {
+    let source = FakeSource::new(tag);
+    r.core.set_updates(UpdateChecker::new(source.clone()));
+    source
+}
+
+fn stored(at_unix: u64, channel: UpdateChannel, tag: &str) -> LastCheck {
+    LastCheck {
+        at_unix,
+        channel,
+        latest_tag: tag.into(),
+    }
+}
+
+#[test]
+fn auto_off_skips_launch_check() {
+    let mut r = Rig::new();
+    let source = with_source(&mut r, "v999.0.0");
+    lock_settings(&r.core.settings).auto_update_check = false;
+    r.core.start_update_check(now_unix(), || {});
+    r.tick();
+    assert_eq!(r.core.updates.state(), UpdateState::NotChecked);
+    assert!(source.urls().is_empty());
+}
+
+#[test]
+fn due_launch_checks_once() {
+    let mut r = Rig::new();
+    let source = with_source(&mut r, "v999.0.0");
+    r.core.start_update_check(now_unix(), || {});
+    settle(&r.core.updates);
+    for _ in 0..5 {
+        r.tick();
+    }
+    assert_eq!(source.urls(), [endpoint(UpdateChannel::Stable)]);
+    assert!(r.core.updates.update_available());
+    assert!(r.core.sidebar_model().gear_badge, "the ⚙ badge lights");
+}
+
+#[test]
+fn fresh_last_check_restores_without_a_request() {
+    let mut r = Rig::new();
+    let source = with_source(&mut r, "v0.0.1");
+    let now = now_unix();
+    lock_settings(&r.core.settings).last_update_check =
+        Some(stored(now - 3600, UpdateChannel::Stable, "v999.0.0"));
+    r.core.start_update_check(now, || {});
+    r.tick();
+    assert!(source.urls().is_empty(), "no request within a day");
+    assert!(r.core.updates.update_available(), "the stored result shows");
+}
+
+#[test]
+fn finished_check_is_saved_to_settings_json() {
+    let mut r = Rig::new();
+    with_source(&mut r, "v999.0.0");
+    let root = r.core.settings_root.clone().expect("rig root");
+    r.core.start_update_check(1_700_000_000, || {});
+    settle(&r.core.updates);
+    r.tick();
+    assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+    r.core.save_settings_now();
+    assert_eq!(
+        Settings::load(&root).last_update_check,
+        Some(stored(1_700_000_000, UpdateChannel::Stable, "v999.0.0"))
+    );
+}
+
+#[test]
+fn failed_check_is_not_saved() {
+    let mut r = Rig::new();
+    // The core's own source never reaches the network and always fails.
+    r.core.start_update_check(now_unix(), || {});
+    settle(&r.core.updates);
+    r.tick();
+    assert!(r.core.settings_changed_at.is_none());
+    assert_eq!(lock_settings(&r.core.settings).last_update_check, None);
+}
+
+#[test]
+fn pending_change_is_saved_on_drop() {
+    let mut r = Rig::new();
+    lock_settings(&r.core.settings).font_size = 18.5;
+    r.core.settings_changed();
+    let root = r.core.settings_root.clone().expect("rig root");
+    assert!(!Settings::path(&root).exists(), "saved before the debounce");
+    let Rig { core, dir, .. } = r;
+    drop(core);
+    assert_eq!(Settings::load(&root).font_size, 18.5);
+    drop(dir);
+}
+
+#[test]
+fn settings_change_is_saved_after_the_debounce() {
+    let mut r = Rig::new();
+    lock_settings(&r.core.settings).cursor_blink = true;
+    r.core.settings_changed();
+    let root = r.core.settings_root.clone().expect("rig root");
+    std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+    r.tick();
+    assert!(Settings::load(&root).cursor_blink);
+    assert!(r.core.settings_changed_at.is_none());
+}
+
+#[test]
+fn unreadable_settings_file_is_never_overwritten() {
+    let mut r = Rig::new();
+    let root = r.core.settings_root.clone().expect("rig root");
+    std::fs::write(Settings::path(&root), "the owner's file").unwrap();
+    lock_settings(&r.core.settings).unreadable = true;
+    lock_settings(&r.core.settings).cursor_blink = true;
+    r.core.settings_changed();
+    std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+    r.tick();
+    assert!(r.core.settings_changed_at.is_none(), "no retry either");
+    r.core.settings_changed();
+    let Rig { core, dir, .. } = r;
+    drop(core);
+    assert_eq!(
+        std::fs::read_to_string(Settings::path(&root)).unwrap(),
+        "the owner's file"
+    );
+    drop(dir);
+}
+
+#[test]
+fn failed_settings_save_is_retried() {
+    let mut r = Rig::new();
+    let root = r.core.settings_root.clone().expect("rig root");
+    let missing = root.join("not-yet");
+    r.core.settings_root = Some(missing.clone());
+    lock_settings(&r.core.settings).cursor_blink = true;
+    r.core.settings_changed();
+    std::thread::sleep(SETTINGS_SAVE_DEBOUNCE + Duration::from_millis(50));
+    r.tick();
+    assert!(
+        r.core.settings_changed_at.is_some(),
+        "the save is still pending"
+    );
+    std::fs::create_dir(&missing).unwrap();
+    r.core.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+    r.tick();
+    assert!(Settings::load(&missing).cursor_blink);
+    assert!(r.core.settings_changed_at.is_none());
+}
+
+#[test]
+fn popover_buttons_open_settings() {
+    // The popover's own buttons are the frontend's; the ⚙ in the sidebar asks to toggle it.
+    let mut r = Rig::new();
+    let fx = r.core.sidebar_action(SidebarAction::OpenSettingsPopover);
+    assert_eq!(
+        fx,
+        Effects {
+            toggle_popover: true,
+            ..Effects::default()
+        }
+    );
+    let fx = r.run(Command::OpenSettings);
+    assert_eq!(fx.open_settings, Some(None));
+    let _ = Page::General;
+}
+
+#[test]
+fn tick_polls_the_accounts_so_a_tick_only_frontend_starts() {
+    // Real accounts settle only once polled: a frontend that calls nothing but `tick` must
+    // still see them settle, and the workspace start.
+    let mut r = super::rig::rig_on(super::rig::memory_ws());
+    let dir = crate::test_env::tempdir();
+    let home = std::sync::Arc::new(twenty2nd_accounts::AccountsHome::new(
+        dir.path().join("root"),
+        twenty2nd_accounts::SharedDirs::from_home(&dir.path().join("home")),
+    ));
+    let bin = dir.path().join("empty-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let probe: crate::accounts::panel::PathProbe =
+        std::sync::Arc::new(move || Some(bin.clone().into_os_string()));
+    r.core
+        .set_accounts(crate::accounts::panel::AccountsPanel::start_with(
+            crate::waker::Waker::noop(),
+            home,
+            probe,
+            crate::accounts::panel::Startup::default(),
+        ));
+    assert!(!r.core.accounts.settled());
+    r.until(|c| c.started);
+    assert!(r.core.accounts.settled());
+    assert!(r.core.layout.selected.is_some());
+}
+
+#[test]
+fn stored_result_of_another_channel_is_not_shown() {
+    let mut r = Rig::new();
+    let source = with_source(&mut r, "v0.0.1");
+    let now = now_unix();
+    {
+        let mut s = lock_settings(&r.core.settings);
+        s.auto_update_check = false;
+        s.last_update_check = Some(stored(now - 60, UpdateChannel::Preview, "v999.0.0"));
+    }
+    r.core.start_update_check(now, || {});
+    assert_eq!(r.core.updates.state(), UpdateState::NotChecked);
+    assert!(!r.core.updates.update_available());
+    assert!(source.urls().is_empty());
+}
+
+#[test]
+fn gear_badge_lights_for_update() {
+    let mut r = Rig::new();
+    with_source(&mut r, "v0.0.1");
+    r.core.start_update_check(now_unix(), || {});
+    settle(&r.core.updates);
+    assert!(!r.core.sidebar_model().gear_badge, "up to date: no badge");
+    with_source(&mut r, "v999.0.0");
+    r.core.start_update_check(now_unix() + 2 * 86_400, || {});
+    settle(&r.core.updates);
+    assert!(r.core.sidebar_model().gear_badge);
+}
+
+#[test]
+fn exited_zoomed_session_clears_zoom() {
+    let mut r = Rig::new();
+    r.command(Command::SplitRight);
+    r.run(Command::ZoomPane);
+    let session = r.tab().focused_session().unwrap();
+    assert!(r.tab().zoomed.is_some());
+    if let Some(i) = crate::fake_backend::lock(&r.backend.infos).get_mut(&session) {
+        i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
+    }
+    r.until(|c| {
+        let sel = c.layout.selected.as_ref().unwrap();
+        c.layout.worktrees[sel]
+            .active_tab()
+            .unwrap()
+            .zoomed
+            .is_none()
+    });
+    // A zoomed session that disappears (its pane goes) clears it too.
+    r.run(Command::FocusPrevPane);
+    r.run(Command::ZoomPane);
+    let other = r.tab().focused_session().unwrap();
+    assert!(r.tab().zoomed.is_some());
+    crate::fake_backend::lock(&r.backend.infos).remove(&other);
+    r.until(|c| {
+        let sel = c.layout.selected.as_ref().unwrap();
+        c.layout.worktrees[sel]
+            .active_tab()
+            .is_some_and(|t| t.leaves().len() == 1)
+    });
+    // The tab is still there, down to its one pane, and unzoomed.
+    assert_eq!(r.tab().leaves().len(), 1);
+    assert_eq!(r.tab().zoomed, None);
+}
+
+#[test]
+fn start_opens_one_shell_in_first_worktree() {
+    let r = Rig::new();
+    assert_eq!(r.core.layout.selected.as_deref(), Some(Path::new("/r/app")));
+    assert_eq!(r.tab().leaves().len(), 1);
+    let spawns: Vec<_> = r
+        .backend
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Spawn(_)))
+        .collect();
+    assert_eq!(spawns, vec![Call::Spawn("/r/app".into())]);
+}
