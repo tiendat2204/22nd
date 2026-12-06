@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod gate_view;
 pub mod ime_probe;
 pub mod keymap;
+pub mod kit;
 pub mod menu;
 pub mod palette;
 pub mod running;

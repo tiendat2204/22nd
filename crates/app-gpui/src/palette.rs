@@ -50,6 +50,21 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("gate detail", BAND_DETAIL, BAND_BG),
         ("gate button", BAND_TEXT, BAND_BUTTON),
         ("gate button busy", BAND_DETAIL, BAND_BUTTON),
+        // G1b: the widget kit. Text fields, dropdown triggers and segmented controls sit on
+        // the window, a pane or a settings card.
+        ("text field text", theme.fg, theme.bg),
+        ("text field text on card", theme.fg, theme.card),
+        ("text field placeholder", theme.dim, theme.bg),
+        ("text field placeholder on card", theme.dim, theme.card),
+        ("dropdown value", theme.dim, theme.bg),
+        ("dropdown value on card", theme.dim, theme.card),
+        ("dropdown value open", theme.dim, theme.surface),
+        ("dropdown entry", theme.fg, theme.card),
+        ("dropdown entry highlighted", theme.fg, theme.selection),
+        ("segment selected", theme.fg, theme.card),
+        ("segment", theme.dim, theme.surface),
+        ("tooltip", theme.fg, theme.card),
+        ("popover text", theme.fg, theme.card),
     ]
 }
 
