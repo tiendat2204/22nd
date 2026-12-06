@@ -177,6 +177,10 @@ struct Searches {
     threads: usize,
 }
 
+/// Test hook type: `Some(confirmed)` replaces the real termination.
+#[cfg(test)]
+type TerminateHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
 /// Searches running at once over all sessions; more are refused with an error.
 const MAX_SEARCH_THREADS: usize = 4;
 
@@ -206,6 +210,9 @@ pub struct Registry {
     /// Test hook: runs as a scan begins, before it looks the session up.
     #[cfg(test)]
     search_begin_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test hook: `Some(confirmed)` replaces the real termination of a killed session.
+    #[cfg(test)]
+    terminate_hook: Mutex<Option<TerminateHook>>,
 }
 
 fn basename(program: &str) -> String {
@@ -235,6 +242,8 @@ impl Registry {
             search_hook: Mutex::new(None),
             #[cfg(test)]
             search_begin_hook: Mutex::new(None),
+            #[cfg(test)]
+            terminate_hook: Mutex::new(None),
         })
     }
 
@@ -651,8 +660,9 @@ impl Registry {
 
     /// [`kill`](Self::kill), then `done(confirmed)` on the kill thread once termination is
     /// over: `true` when the leader and every signalled process group are gone (after a
-    /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time.
-    /// Not called when the kill is refused (`Err`).
+    /// SIGKILL if they ignored SIGHUP), `false` when that could not be confirmed in time (the
+    /// session is then live and listed again, and a later kill retries). Not called when the
+    /// kill is refused (`Err`).
     ///
     /// Until termination is over the session is "terminating": `list` still reports it,
     /// `Removed` is not broadcast yet, and another kill of it (from any client) is not told
@@ -701,20 +711,24 @@ impl Registry {
             entry
         };
         let me = self.me.clone();
+        #[cfg(test)]
+        let hook = lock(&self.terminate_hook).clone();
         let spawned = std::thread::Builder::new()
             .name("22nd-kill".into())
             .spawn(move || {
                 // Also when the leader has already exited: jobs it left in its group or in the
                 // PTY's foreground group may still run in the worktree.
                 // A panic must still answer every waiter (as not confirmed).
-                let confirmed =
-                    crate::server::survive("kill", || kill::terminate(&entry.session, KILL_GRACE))
-                        .unwrap_or(false);
+                let terminate = || kill::terminate(&entry.session, KILL_GRACE);
+                #[cfg(test)]
+                let terminate = || hook.as_ref().and_then(|h| h()).unwrap_or_else(terminate);
+                let confirmed = crate::server::survive("kill", terminate).unwrap_or(false);
                 entry.log_exit_once(id);
-                // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
-                drop(entry);
-                if let Some(registry) = me.upgrade() {
-                    registry.finish_kill(id, confirmed);
+                match me.upgrade() {
+                    Some(registry) => registry.finish_kill(id, confirmed, entry),
+                    // Dropping the session reaps the child (or SIGKILLs and reaps it
+                    // off-thread).
+                    None => drop(entry),
                 }
             });
         if let Err(e) = spawned {
@@ -738,14 +752,34 @@ impl Registry {
         Ok(())
     }
 
-    /// Termination of `id` is over: stop listing it, tell clients, answer every kill of it.
-    fn finish_kill(&self, id: SessionId, confirmed: bool) {
-        let waiters = lock(&self.inner)
-            .terminating
-            .remove(&id)
-            .map(|t| t.waiters)
-            .unwrap_or_default();
-        self.broadcast(RegistryEvent::Removed(id));
+    /// Termination of `id` is over; answer every kill of it. Confirmed: stop listing it and
+    /// tell clients. Not confirmed (a process may still run, say in uninterruptible sleep):
+    /// the session goes back to the live ones, still listed and killable again, as the
+    /// in-process backend does; dropping it here would hide a running process from the client
+    /// and let a retried delete go ahead. During a takeover it is then handed over.
+    fn finish_kill(&self, id: SessionId, confirmed: bool, entry: Arc<Entry>) {
+        let waiters = {
+            let mut inner = lock(&self.inner);
+            if !confirmed {
+                inner.sessions.insert(id, Arc::clone(&entry));
+            }
+            inner
+                .terminating
+                .remove(&id)
+                .map(|t| t.waiters)
+                .unwrap_or_default()
+        };
+        if confirmed {
+            // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
+            drop(entry);
+            self.broadcast(RegistryEvent::Removed(id));
+        } else {
+            log(format_args!("kill id={id} not confirmed, session kept"));
+            let info = entry.info(id);
+            *lock(&entry.last_info) = Some(info.clone());
+            drop(entry);
+            self.broadcast(RegistryEvent::Info(info));
+        }
         for done in waiters {
             done(confirmed);
         }
@@ -1096,6 +1130,42 @@ mod tests {
             .try_iter()
             .any(|e| e == RegistryEvent::Removed(id)));
         assert!(reg.kill(id).is_err(), "gone: no such session");
+    }
+
+    /// Daemon audit item 11: a kill that cannot confirm the process tree gone (a child stuck
+    /// in uninterruptible sleep) keeps the session listed and live, so the client sees it and a
+    /// later kill retries, instead of the session vanishing with its process still running.
+    #[test]
+    fn unconfirmed_kill_keeps_the_session() {
+        let reg = Registry::new(1, null_probe_factory());
+        let (events, rx_events) = mpsc::channel();
+        reg.subscribe(events);
+        let size = Size { cols: 80, rows: 24 };
+        let id = reg.spawn(sh("exec cat"), size).unwrap();
+        // Stands in for a child SIGKILL cannot end: termination is reported unconfirmed.
+        *lock(&reg.terminate_hook) = Some(Arc::new(|| Some(false)));
+        let (tx, rx) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(
+            reg.list().iter().any(|s| s.id == id),
+            "an unconfirmed kill dropped the session"
+        );
+        assert!(
+            !rx_events
+                .try_iter()
+                .any(|e| e == RegistryEvent::Removed(id)),
+            "Removed sent for a session whose process may still run"
+        );
+        assert!(reg.contains(id), "the session must be killable again");
+        *lock(&reg.terminate_hook) = None;
+        let (tx, rx) = mpsc::channel();
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "retry");
+        assert!(!reg.list().iter().any(|s| s.id == id));
+        assert!(rx_events
+            .try_iter()
+            .any(|e| e == RegistryEvent::Removed(id)));
     }
 
     /// Review finding I2: a client that never reads must not make its event queue grow with
