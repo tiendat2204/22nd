@@ -87,14 +87,26 @@ struct Payload {
     title: Option<String>,
 }
 
-/// Serialize `term`'s grids, cursors and modes. Leaves `term` as it was (it briefly swaps
-/// screens to reach the inactive grid, which alacritty keeps private).
-///
-/// The result aims to stay under [`MAX_STATE_BYTES`]: the oldest scrollback of the copy is
-/// dropped until it fits. With no scrollback left it is returned as is (a 1000x500 grid in
-/// both screens can exceed the budget); export never fails for size.
-#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+/// [`export_within`] with the [`MAX_STATE_BYTES`] budget.
+#[cfg(test)]
 pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    export_within(term, title, Some(MAX_STATE_BYTES)).map(|(bytes, _)| bytes)
+}
+
+/// Serialize `term`'s grids, cursors and modes. Leaves `term` as it was (it briefly swaps
+/// screens to reach the inactive grid, which alacritty keeps private). Also says whether
+/// anything had to be dropped to fit `budget`.
+///
+/// With a `budget` (`None`: keep everything) the result aims to stay under it: the oldest
+/// scrollback of the copy is dropped until it fits; with no scrollback left, cell extras
+/// (hyperlinks, combining marks, underline colours) are dropped. Then it is returned as is (a
+/// 1000x500 grid in both screens can exceed [`MAX_STATE_BYTES`]); export never fails for size.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn export_within<T>(
+    term: &mut Term<T>,
+    title: Option<&str>,
+    budget: Option<usize>,
+) -> anyhow::Result<(Vec<u8>, bool)> {
     let mode = *term.mode();
     let cols = term.grid().columns();
     let rows = term.grid().screen_lines();
@@ -123,17 +135,46 @@ pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Resu
         alt,
     };
     let mut payload = payload;
+    let mut trimmed = false;
     loop {
         let bytes = postcard::to_stdvec(&payload).context("encode terminal state")?;
         let history = payload.primary.history_size();
-        if bytes.len() <= MAX_STATE_BYTES || history == 0 {
-            return Ok(bytes);
+        let Some(budget) = budget.filter(|&b| bytes.len() > b) else {
+            return Ok((bytes, trimmed));
+        };
+        if history == 0 {
+            // No history left to drop, yet over budget: cell extras are what can still be
+            // unbounded (each linked cell serializes its own copy of an OSC 8 URI of any
+            // length; combining marks pile up per cell). Drop them, keep the text. Without
+            // extras the state is bounded by the grid caps; a frame the daemon still cannot
+            // send is handed over blank there (see `hand_over`).
+            let stripped =
+                strip_extras(&mut payload.primary) | payload.alt.as_mut().is_some_and(strip_extras);
+            if !stripped {
+                return Ok((bytes, trimmed));
+            }
+            trimmed = true;
+            continue;
         }
         // Scale history to the budget (with 10% slack), and at least halve it.
-        let scaled =
-            (history as u128 * MAX_STATE_BYTES as u128 * 9 / 10 / bytes.len() as u128) as usize;
+        let scaled = (history as u128 * budget as u128 * 9 / 10 / bytes.len() as u128) as usize;
         payload.primary.update_history(scaled.min(history / 2));
+        trimmed = true;
     }
+}
+
+/// Clear every cell's extras (hyperlink, combining marks, underline colour) in `grid`,
+/// history included. `true` when any cell had some.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+fn strip_extras(grid: &mut Grid<Cell>) -> bool {
+    let (cols, rows, history) = (grid.columns(), grid.screen_lines(), grid.history_size());
+    let mut any = false;
+    for line in -(history as i32)..rows as i32 {
+        for col in 0..cols {
+            any |= grid[Line(line)][Column(col)].extra.take().is_some();
+        }
+    }
+    any
 }
 
 /// Escape sequences that put a fresh `Term` into the modes in `mode` (relative to the
@@ -319,6 +360,44 @@ mod tests {
             .collect();
         assert_eq!(line, "09999");
         assert!(back.grid().history_size() > 0);
+    }
+
+    /// Daemon audit item 8 (ruling B2): trimming history alone cannot bound the state. Every
+    /// cell of a hyperlink carries its own copy of the URI when serialized (OSC 8 has no length
+    /// limit), so a screen of linked text with no history at all could exceed the 16 MiB frame
+    /// and be handed over blank. Past the history, export drops cell extras (links, combining
+    /// marks, underline colours) and keeps the text.
+    #[test]
+    fn linked_screen_without_history_fits_budget() {
+        let mut term = Term::new(
+            Config::default(),
+            &Dims {
+                cols: 100,
+                rows: 30,
+            },
+            VoidListener,
+        );
+        let uri = format!("https://example.invalid/{}", "x".repeat(10_000));
+        let mut out = format!("\x1b]8;;{uri}\x1b\\").into_bytes();
+        for row in 0..30 {
+            let text: String = (0..99)
+                .map(|c| char::from(b'a' + ((row + c) % 26) as u8))
+                .collect();
+            out.extend_from_slice(text.as_bytes());
+            if row < 29 {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, &out);
+        assert_eq!(term.grid().history_size(), 0);
+        let bytes = export(&mut term, None).expect("export");
+        assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
+        let (back, _) = import(&bytes, VoidListener).expect("import");
+        assert_eq!(back.grid()[Line(0)][Column(0)].c, 'a');
+        assert_eq!(
+            back.grid()[Line(29)][Column(98)].c,
+            char::from(b'a' + ((29 + 98) % 26) as u8)
+        );
     }
 
     #[test]

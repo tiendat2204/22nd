@@ -34,6 +34,11 @@ pub struct Frozen {
     pub master: OwnedFd,
     pub pid: i32,
     pub state: Vec<u8>,
+    /// The state with all history, kept only when `state` had to drop some to fit the
+    /// handover budget: [`Session::adopt`] prefers it, so a failed handover re-adopting in
+    /// this process gives back everything the live session had. Never sent to another
+    /// process (the adopter there gets `state`, and this is `None`).
+    pub local_state: Option<Vec<u8>>,
     pub exit: Option<Exit>,
     /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
     /// adopter: the pgid may by then name an unrelated group.
@@ -380,7 +385,17 @@ impl Session {
         let title = self.title();
         // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
         // blank screen rather than lose (and kill) the child.
-        let state = state::export(&mut lock(&self.term), title.as_deref()).unwrap_or_default();
+        let (state, local_state) = {
+            let mut term = lock(&self.term);
+            match state::export_within(&mut term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
+                Ok((state, true)) => {
+                    let full = state::export_within(&mut term, title.as_deref(), None);
+                    (state, full.ok().map(|(bytes, _)| bytes))
+                }
+                Ok((state, false)) => (state, None),
+                Err(_) => (Vec::new(), None),
+            }
+        };
         self.disarmed = true;
         if let Some(child) = lock(&self.child).take() {
             // Dropping portable-pty's child would not signal it either, but it must not be
@@ -391,6 +406,7 @@ impl Session {
             master,
             pid,
             state,
+            local_state,
             exit,
             leader_group_owned,
         })
@@ -445,9 +461,11 @@ impl Session {
             master,
             pid,
             state,
+            local_state,
             exit,
             leader_group_owned,
         } = frozen;
+        let state = local_state.unwrap_or(state);
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
             Parts::new(|proxy| {
