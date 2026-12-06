@@ -72,6 +72,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("terminal preedit", theme.term_fg, theme.term_bg),
         ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
         ("terminal selected text", theme.term_fg, theme.selection),
+        // G3: the IME preedit sits on the pane surface when the shell sets one.
+        ("terminal preedit on pane", theme.term_fg, theme.pane),
     ];
     // G4: the sidebar.
     pairs.extend(crate::sidebar::contrast_pairs(theme));

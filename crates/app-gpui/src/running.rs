@@ -34,10 +34,19 @@ pub struct Running {
 struct Placeholder {
     banner: Option<String>,
     terminal: Option<Entity<TerminalView>>,
+    /// The demo terminal took the keyboard on the first frame (G3 hand checks).
+    focused_demo: bool,
 }
 
 impl Render for Placeholder {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focused_demo {
+            if let Some(term) = &self.terminal {
+                let handle = gpui::Focusable::focus_handle(term.read(cx), cx);
+                window.focus(&handle, cx);
+                self.focused_demo = true;
+            }
+        }
         let theme = t();
         div()
             .size_full()
@@ -126,6 +135,7 @@ pub fn start(wiring: Wiring, paths: &Paths, _window: &mut Window, cx: &mut App) 
     let view = cx.new(|_| Placeholder {
         banner: wiring.banner.clone(),
         terminal,
+        focused_demo: false,
     });
     Running {
         view: view.into(),
