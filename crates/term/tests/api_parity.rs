@@ -25,6 +25,8 @@ fn session_api_has_the_same_shape_on_every_platform() {
     let _: fn(&Session) -> u64 = Session::scrolled_rows;
     let _: fn(&Session) -> usize = Session::history_size;
     let _: fn(&Session, i32) = Session::scroll_to;
+    let _: fn(&Session) -> (Screen, u64) = Session::screen_counted;
+    let _: fn(&Session, i32, u32) = Session::scroll_to_since;
     let _: fn(&Session) -> Option<Exit> = Session::exited;
     let _: fn(&Session) -> Option<i32> = Session::pid;
     let _: fn(&Session) -> Option<i32> = Session::foreground_pgid;

@@ -226,7 +226,7 @@ impl FindBar {
     fn scroll_to_current(&self, backend: &dyn Backend, id: SessionId) -> bool {
         self.current
             .and_then(|c| self.matches.get(c))
-            .is_some_and(|m| backend.scroll_to(id, m.line))
+            .is_some_and(|m| backend.scroll_to(id, m.line, self.history))
     }
 
     /// Ask for a search of the current query. `fresh`: the query changed. The answer is
@@ -244,7 +244,7 @@ impl FindBar {
         }
         self.searched_rev = self.output_rev;
         if self.query.is_empty() {
-            self.apply(SearchResult::default(), true);
+            self.apply(SearchResult::default(), true, None);
             self.fingerprint = fingerprint(screen, self.visible_only);
             return;
         }
@@ -261,7 +261,7 @@ impl FindBar {
                     history: 0,
                 };
                 self.fingerprint = fingerprint(screen, true);
-                self.apply(result, fresh);
+                self.apply(result, fresh, None);
             }
         }
     }
@@ -269,7 +269,22 @@ impl FindBar {
     /// Take a search result. A fresh one selects the match nearest the live screen; a refresh
     /// keeps the selection on the same text (its absolute position) however much output moved
     /// the live-relative lines.
-    fn apply(&mut self, result: SearchResult, fresh: bool) {
+    ///
+    /// `scrolled`: the backend's count of rows scrolled into history now (the count the screen
+    /// being shown was taken at). The answer's lines are relative to the count it was found at,
+    /// which may be older (in-process: rows landed since the scan) or newer (the daemon scans
+    /// rows its mirrored screen has not shown yet): move them to `scrolled`, and track output
+    /// from there, so that no row is counted twice or missed.
+    fn apply(&mut self, mut result: SearchResult, fresh: bool, scrolled: Option<u32>) {
+        if let Some(now) = scrolled.filter(|_| !self.visible_only) {
+            let ahead = result.history.wrapping_sub(now) as i32;
+            for m in &mut result.matches {
+                m.line = m.line.saturating_add(ahead);
+                m.end_line = m.end_line.saturating_add(ahead);
+            }
+            result.history = now;
+            self.last_scrolled = Some(now);
+        }
         let anchor = if fresh { None } else { self.anchor() };
         self.matches = result.matches;
         self.history = result.history;
@@ -312,7 +327,7 @@ impl FindBar {
         };
         self.lost = 0;
         self.inflight = None;
-        self.apply(result, fresh);
+        self.apply(result, fresh, backend.scrolled_rows(id));
         fresh && self.scroll_to_current(backend, id)
     }
 
@@ -360,8 +375,9 @@ impl FindBar {
     /// fingerprint of a scrolled view is `None`). With a backend that counts the rows ever
     /// scrolled into history, a rise of that count is output, also once the scrollback is full
     /// and the display offset stops growing: rebase the hits (every live-relative line moves up
-    /// by the rows added) and search again, which drops what was evicted. Without the count
-    /// (the daemon mirror), output is a rise of the offset, or a change of the shown cells,
+    /// by the rows added) and search again, which drops what was evicted. In-process and the
+    /// daemon mirror (protocol 6) both have it. Without the count (a mirror before its first
+    /// update), output is a rise of the offset, or a change of the shown cells,
     /// that no input of the user's explains: search again on it and let the history each
     /// result carries rebase the selection.
     fn track_output(&mut self, ui: &Ui, backend: &dyn Backend, id: SessionId, screen: &Screen) {
@@ -388,12 +404,20 @@ impl FindBar {
         let offset = u32::try_from(screen.display_offset).unwrap_or(u32::MAX);
         let scrolled = backend.scrolled_rows(id);
         if let Some(now) = scrolled {
-            let rows = self.last_scrolled.map_or(0, |last| now.wrapping_sub(last));
+            // Signed: a takeover restarts the daemon's count lower.
+            let rows = self
+                .last_scrolled
+                .map_or(0, |last| now.wrapping_sub(last) as i32);
             if rows > 0 && !self.visible_only {
-                self.rebase(rows);
+                self.rebase(rows as u32);
                 if offset > 0 {
                     self.output_rev += 1;
                 }
+            } else if rows < 0 {
+                // The count restarted (the session moved to a new daemon), not the rows: the
+                // lines stay, their anchor moves to the new count. Search again to be sure.
+                self.history = self.history.wrapping_add(rows as u32);
+                self.output_rev += 1;
             }
             self.last_scrolled = Some(now);
         } else if quiet && !self.visible_only {
@@ -462,6 +486,9 @@ impl FindBar {
             return out;
         }
 
+        // Output first: Enter steps through (and scrolls to) lines that already account for
+        // the rows that landed since the last frame.
+        self.track_output(ui, backend, id, screen);
         out.scrolled |= self.poll(backend, id);
         if let Some(forward) = nav {
             out.scrolled |= self.navigate(forward, backend, id, screen);
@@ -469,7 +496,6 @@ impl FindBar {
         if self.lost_at.is_some_and(f64::is_nan) {
             self.lost_at = Some(now);
         }
-        self.track_output(ui, backend, id, screen);
 
         // Real debounce: every change (typing, output) restarts the quiet period, but a search
         // never waits longer than MAX_WAIT since the first unsearched change.
@@ -871,6 +897,17 @@ mod tests {
         scrolled_to: Mutex<Vec<i32>>,
         /// While set, a search's answer is lost (a reconnect).
         lose: AtomicBool,
+        /// What `scrolled_rows` reports (`None`: a backend without the count). In-process it
+        /// moves with `history`; a daemon mirror's lags the daemon's own count.
+        scrolled: Mutex<Option<u32>>,
+    }
+
+    impl Probe {
+        /// In-process: `rows` scrolled so far, seen by the counter and by the next search.
+        fn count(&self, rows: u32) {
+            self.history.store(rows, Ordering::SeqCst);
+            *lock(&self.scrolled) = Some(rows);
+        }
     }
 
     impl twenty2nd_client::Backend for Probe {
@@ -928,9 +965,14 @@ mod tests {
                 }
             }
         }
-        fn scroll_to(&self, _: SessionId, line: i32) -> bool {
-            lock(&self.scrolled_to).push(line);
+        /// Logs the live line it lands on: `line` moved by the rows counted since `history`.
+        fn scroll_to(&self, _: SessionId, line: i32, history: u32) -> bool {
+            let now = self.history.load(Ordering::SeqCst);
+            lock(&self.scrolled_to).push(line - now.wrapping_sub(history) as i32);
             true
+        }
+        fn scrolled_rows(&self, _: SessionId) -> Option<u32> {
+            *lock(&self.scrolled)
         }
         fn screen(&self, id: SessionId) -> Option<Screen> {
             self.inner.screen(id)
@@ -995,6 +1037,7 @@ mod tests {
             ready: Mutex::new(None),
             scrolled_to: Default::default(),
             lose: AtomicBool::new(false),
+            scrolled: Mutex::new(None),
         });
         // The rig presses Mac chords (⌘F, ⌘G): pin the Mac whatever the host.
         let mut view = TerminalView::new(probe.clone(), SESSION);
@@ -1208,6 +1251,123 @@ mod tests {
         r.wait(0.5);
         assert_eq!(r.view.find().unwrap().matches()[0].line, -8);
         assert_eq!(r.probe.searches.load(Ordering::SeqCst), searches);
+    }
+
+    /// In-process, Enter on a changed query searches at once, relative to the rows scrolled
+    /// by then: a row that landed since the last frame must not shift those hits once more.
+    #[test]
+    fn enter_right_after_output_does_not_shift_a_fresh_search() {
+        let mut r = rig(GRID, Some(vec![hit(-5)]));
+        r.probe.count(100);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -5);
+        // A changed query, still inside the debounce.
+        r.frame(vec![Event::Text("x".into())]);
+        // One row lands before the Enter press; no frame sees it first.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-6)]);
+        r.probe.count(101);
+        r.press(egui::Key::Enter, Modifiers::NONE);
+        assert_eq!(r.view.find().unwrap().query, "foox");
+        assert_eq!(
+            r.view.find().unwrap().matches()[0].line,
+            -6,
+            "the hit stays on its text"
+        );
+        assert_eq!(lock(&r.probe.scrolled_to).last(), Some(&-6));
+    }
+
+    /// In-process, Enter on the same query steps and scrolls with lines found before the rows
+    /// that landed since the last frame: the scroll must aim where the match is now.
+    #[test]
+    fn enter_right_after_output_scrolls_to_where_the_match_is_now() {
+        let mut r = rig(GRID, Some(vec![hit(-20), hit(-5)]));
+        r.probe.count(100);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.counter(), "2/2");
+        r.probe.count(101);
+        r.press(egui::Key::Enter, Modifiers::NONE);
+        assert_eq!(r.counter(), "1/2");
+        assert_eq!(
+            lock(&r.probe.scrolled_to).last(),
+            Some(&-21),
+            "aimed at the row the match moved to"
+        );
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -21);
+    }
+
+    /// Daemon mode: the daemon answers from rows the mirrored screen has not shown yet. The
+    /// hits line up with the screen shown, and follow it when its frame arrives.
+    #[test]
+    fn a_search_answer_ahead_of_the_mirrored_screen_lines_up_with_it() {
+        let mut r = rig(GRID, Some(vec![hit(-5)]));
+        r.probe.count(100);
+        set_offset(&r, 10);
+        r.cmd_f();
+        r.type_query("foo");
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -5);
+        // The daemon's session scrolled two rows; its answer counts them, the mirror does not yet.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-7)]);
+        r.probe.history.store(102, Ordering::SeqCst);
+        r.view.find_mut().unwrap().output_rev += 1;
+        r.wait(0.4);
+        assert_eq!(
+            r.view.find().unwrap().matches()[0].line,
+            -5,
+            "relative to the screen shown"
+        );
+        // The frame with those rows arrives.
+        *lock(&r.probe.scrolled) = Some(102);
+        set_offset(&r, 12);
+        r.frame(vec![]);
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -7);
+        r.wait(0.4);
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -7);
+        assert_eq!(r.counter(), "1/1");
+    }
+
+    /// Daemon mode, scrolled back over identical rows: output lands off-screen, so neither the
+    /// cells nor (at the scrollback cap) the offset change. The mirrored counter still rises,
+    /// which re-runs the search.
+    #[test]
+    fn off_screen_output_while_scrolled_back_searches_again_by_the_counter() {
+        let rows = ["AAA"; 24];
+        let mut r = rig(&rows, Some(Vec::new()));
+        r.probe.count(5000);
+        set_offset(&r, 5000);
+        r.cmd_f();
+        r.type_query("BBB");
+        assert_eq!(r.counter(), "0 results");
+        let searches = r.probe.searches.load(Ordering::SeqCst);
+        // "BBB" and more rows land below; the screen shown is byte for byte the same.
+        *lock(&r.probe.scrollback) = Some(vec![hit(-3)]);
+        r.probe.count(5010);
+        r.frame(vec![]);
+        r.wait(0.4);
+        assert!(r.probe.searches.load(Ordering::SeqCst) > searches);
+        assert_eq!(r.counter(), "1/1");
+        assert_eq!(r.view.find().unwrap().matches()[0].line, -3);
+    }
+
+    /// A takeover restarts the daemon's count lower (the new daemon counts from its history):
+    /// the hits do not move, and stay anchored for the next answer.
+    #[test]
+    fn a_counter_that_restarts_lower_leaves_the_hits_in_place() {
+        let mut r = rig(GRID, Some(vec![hit(-20), hit(-5)]));
+        r.probe.count(900);
+        set_offset(&r, 10);
+        r.cmd_f();
+        r.type_query("foo");
+        r.press(egui::Key::Enter, Modifiers::SHIFT);
+        assert_eq!(r.counter(), "1/2");
+        r.probe.count(300);
+        r.frame(vec![]);
+        let bar = r.view.find().unwrap();
+        assert_eq!(bar.matches()[0].line, -20);
+        assert_eq!(bar.matches()[1].line, -5);
+        r.wait(0.4);
+        assert_eq!(r.counter(), "1/2", "the selection kept its text");
     }
 
     #[test]

@@ -490,3 +490,62 @@ fn kill_ack_waits_for_a_hup_ignoring_child() {
         "group survives"
     );
 }
+
+/// The mirror carries the daemon's rows-scrolled count (protocol 6), also when output moved
+/// only the count: scrolled back to the top of a full scrollback of identical rows, the cells
+/// and offset shown stay while rows land below. Find refreshes its hits on that count.
+#[test]
+fn mirror_follows_the_scrolled_count_while_the_cells_stay() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let mut child = Command::new(exe())
+        .env("TWENTY2ND_HOME", &paths.root)
+        .env("TWENTY2ND_SCROLLBACK_LINES", "100")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    daemons.add(child.id());
+    wait_until("daemon socket", TIMEOUT, || {
+        std::os::unix::net::UnixStream::connect(paths.socket()).is_ok()
+    });
+    let client = DaemonClient::connect(&paths).expect("connect");
+    let id = client
+        .spawn(
+            sh(
+                "i=0; while [ $i -lt 300 ]; do echo AAA; i=$((i+1)); done; echo DONE; read x; \
+                i=0; while [ $i -lt 61 ]; do echo AAA; i=$((i+1)); done; sleep 30",
+            ),
+            SIZE,
+        )
+        .unwrap();
+    client.attach(id).unwrap();
+    wait_until("DONE", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| screen_has(&s, "DONE"))
+    });
+    assert!(client.scrolled_rows(id).is_some_and(|n| n >= 100));
+    client.scroll(id, 1000).unwrap();
+    wait_until("scrolled to the top", TIMEOUT, || {
+        client.screen(id).is_some_and(|s| s.display_offset == 100)
+    });
+    let shown = client.screen(id).unwrap();
+    assert!((0..24).all(|r| row_text(&shown, r) == "AAA"));
+    let before = client.scrolled_rows(id).unwrap();
+    // The echoed Enter and 61 rows.
+    client.write(id, b"\r").unwrap();
+    wait_until("the count to move", TIMEOUT, || {
+        client
+            .scrolled_rows(id)
+            .is_some_and(|n| n.wrapping_sub(before) >= 62)
+    });
+    assert_eq!(
+        client.screen(id),
+        Some(shown),
+        "the cells shown never changed"
+    );
+    kill_sessions(&client);
+    drop(client);
+    let _ = child.kill();
+    let _ = child.wait();
+}
