@@ -275,6 +275,7 @@ pub fn bindings() -> Vec<KeyBinding> {
 pub fn install(cx: &mut App) {
     cx.bind_keys(bindings());
     crate::kit::bind_keys(cx);
+    crate::terminal::input::bind_keys(cx);
 }
 
 #[cfg(test)]

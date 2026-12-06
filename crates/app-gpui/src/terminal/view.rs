@@ -8,35 +8,51 @@
 //! Nothing repaints while idle: frames come from the parser wakeup, input, and the cursor
 //! blink, whose timer runs only while the pane and the window are focused and `cursor_blink`
 //! is on.
+//!
+//! Input (G3): key presses ([`super::input::key_events`]), the input handler's text and
+//! composition ([`super::ime`]), the clipboard actions and the wheel become core
+//! `InputEvent`s; each batch goes through core's `translate` and its bytes to `backend.write`.
+//! Only the caller's focused pane types; the wheel scrolls any hovered pane. A composition ends
+//! (committed where it was typed) on blur, on window deactivation, when the pane loses the
+//! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
+//! tell macOS to discard it, so the model commits rather than leave it open.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use std::ops::Range;
+
 use gpui::{
-    point, px, App, Bounds, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    point, px, size, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, Subscription, Task,
-    Window,
+    UTF16Selection, Window,
 };
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
-use twenty2nd_core::geom::vec2;
-use twenty2nd_core::input::{InputEvent, WheelUnit};
+use twenty2nd_core::geom::{vec2, Pos2};
+use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::translate;
-use twenty2nd_core::terminal::{blink_visible, exit_message, grid_size, TerminalState};
+use twenty2nd_core::terminal::selection::{Anchored, Point};
+use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
 use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::CURSOR_BLINK_MS;
 use twenty2nd_design::Rgba;
 use twenty2nd_proto::SessionId;
-use twenty2nd_term::Size;
+use twenty2nd_term::{Screen, Size};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::element::TerminalElement;
+use super::ime::{strip_c0, ImeModel};
+use super::input::{key_events, modifiers};
 use super::metrics::{measure_cell, CellMetrics};
 use super::paint::{plan_cursor, plan_rows, CursorPaint, RowPaint};
 use crate::color::hsla;
-use crate::keymap::TERMINAL;
+use crate::keymap::{Copy, CopySelection, Paste, Quit, TERMINAL};
 use crate::waker::waker_for;
 
 /// Shown while the session has no screen yet (connecting, or it just vanished).
@@ -61,8 +77,17 @@ pub struct SceneColors {
     pub match_tint: Rgba,
     pub term_fg: Rgba,
     pub term_bg: Rgba,
+    /// Under the IME preedit: the pane surface when the caller set one, else `term_bg`.
+    pub preedit_bg: Rgba,
     pub dim: Rgba,
     pub faint: Rgba,
+}
+
+/// What the view tells its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// A mouse press in the pane (it took the keyboard focus; the owner focuses the pane).
+    Pressed,
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -111,7 +136,18 @@ pub struct TerminalView {
     frame: FrameInfo,
     waker: Waker,
     activation: Option<Subscription>,
+    blur: Option<Subscription>,
+    /// The input method's composition (the preedit core draws is `state.preedit`).
+    ime: ImeModel,
+    /// The cell a left press started on, while the button is down.
+    press: Option<Point>,
+    /// The pane, last frame (window coordinates): what "hovered" means for the wheel.
+    bounds: Option<Bounds<Pixels>>,
+    /// The cursor cell, last frame (where the candidate window goes).
+    cursor_cell: Option<Point>,
 }
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     /// The view of session `id`, drawn from `backend.screen(id)` each frame. It does not touch
@@ -141,7 +177,17 @@ impl TerminalView {
             frame: FrameInfo::default(),
             waker,
             activation: None,
+            blur: None,
+            ime: ImeModel::default(),
+            press: None,
+            bounds: None,
+            cursor_cell: None,
         }
+    }
+
+    /// The input method's model (the open composition, if any).
+    pub fn ime(&self) -> &ImeModel {
+        &self.ime
     }
 
     pub fn state(&self) -> &TerminalState {
@@ -174,6 +220,9 @@ impl TerminalView {
     /// The caller focused or unfocused this pane.
     pub fn set_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.focused != focused {
+            if !focused {
+                self.end_composition(cx);
+            }
             self.focused = focused;
             self.sync_blink(cx);
             cx.notify();
@@ -300,6 +349,7 @@ impl TerminalView {
             match_tint: match_tint(theme),
             term_fg: theme.term_fg,
             term_bg: theme.term_bg,
+            preedit_bg: self.state.surface.unwrap_or(theme.term_bg),
             dim: theme.dim,
             faint: theme.faint,
         };
@@ -313,6 +363,7 @@ impl TerminalView {
             }
         };
         let pad = self.state.pad;
+        self.bounds = Some(bounds);
         let scale = window.scale_factor();
         let snap = |v: f32| (v * scale).round() / scale;
         let origin = point(
@@ -329,6 +380,7 @@ impl TerminalView {
         self.resize_to(size);
 
         let Some(screen) = self.backend.screen(id) else {
+            self.cursor_cell = None;
             self.frame = FrameInfo {
                 placeholder: true,
                 ..FrameInfo::default()
@@ -376,6 +428,7 @@ impl TerminalView {
         let active = self.focused && self.window_active;
         let visible = !composing && self.blink_phase_visible(cx);
         let cursor = plan_cursor(&screen, theme, self.state.look.cursor, active, visible);
+        self.cursor_cell = Some(screen.cursor);
         let at_cursor = point(
             origin.x + px(cell.w * f32::from(screen.cursor.0)),
             origin.y + px(cell.h * f32::from(screen.cursor.1)),
@@ -419,12 +472,14 @@ impl TerminalView {
         self.state.selection = None;
     }
 
-    /// The wheel scrolls the scrollback (core's translation; fractions carry over).
+    /// The wheel scrolls the scrollback (core's translation; fractions carry over). Any
+    /// hovered pane scrolls, focused or not.
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let id = self.state.id;
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
+        let hovered = self.bounds.is_some_and(|b| b.contains(&ev.position));
         let (unit, delta_y) = match ev.delta {
             ScrollDelta::Pixels(p) => (WheelUnit::Point, f32::from(p.y)),
             ScrollDelta::Lines(l) => (WheelUnit::Line, l.y),
@@ -435,7 +490,7 @@ impl TerminalView {
             self.state.held,
             &screen,
             self.state.selection.is_some(),
-            true,
+            hovered,
             cell.h,
         );
         self.state.scroll_acc += input.wheel_lines;
@@ -445,7 +500,322 @@ impl TerminalView {
             self.state.scroll_acc -= whole;
             cx.notify();
         }
+        if hovered {
+            cx.stop_propagation();
+        }
+    }
+
+    /// One batch of input events through core's `translate`, as egui's `handle_input`: only
+    /// while the caller has this pane focused. Bytes go to the session (ending a selection,
+    /// restarting the blink, and jumping back to the live output when scrolled back).
+    fn feed(&mut self, events: &[InputEvent], cx: &mut Context<Self>) {
+        if !self.focused || events.is_empty() {
+            return;
+        }
+        let id = self.state.id;
+        let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
+            return;
+        };
+        let input = translate(
+            self.state.platform,
+            events,
+            self.state.held,
+            &screen,
+            self.state.selection.is_some(),
+            false,
+            cell.h,
+        );
+        if input.quit {
+            cx.defer(|cx| cx.dispatch_action(&Quit));
+        }
+        if let Some(preedit) = input.preedit {
+            self.state.preedit = preedit;
+        }
+        if input.copy {
+            if let Some(sel) = &self.state.selection {
+                let text = sel.text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            // Windows Terminal dismisses the selection on copy (egui does the same there).
+            if self.state.platform == Platform::Windows {
+                self.state.selection = None;
+            }
+        }
+        if !input.bytes.is_empty() {
+            self.state.selection = None;
+            self.restart_blink(cx);
+            if screen.display_offset > 0 {
+                let _ = self.backend.scroll(id, -(screen.display_offset as i32));
+            }
+            // Fails only once the session has gone; nothing useful to do with the bytes then.
+            let _ = self.backend.write(id, &input.bytes);
+        }
+        cx.notify();
+    }
+
+    /// The open composition as a commit event (C0 controls dropped), and the model emptied.
+    fn take_composition(&mut self) -> Option<InputEvent> {
+        if !self.ime.is_composing() {
+            return None;
+        }
+        let commit = self.ime.unmark().commit;
+        Some(InputEvent::Ime(ImeEvent::Commit(
+            strip_c0(&commit).into_owned(),
+        )))
+    }
+
+    /// End an open composition, committed where it was typed (blur, window deactivation, the
+    /// pane losing focus, a mouse press, a paste).
+    pub fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if let Some(commit) = self.take_composition() {
+            self.feed(&[commit], cx);
+            // Unfocused, `feed` drops it: the preedit must still go.
+            self.state.preedit.clear();
+            cx.notify();
+        }
+    }
+
+    /// A key press: its `Key` event through `translate`. A key that types ends the composition
+    /// first (its word goes out before the key's bytes) and is consumed; anything else (plain
+    /// text keys, ⌘ chords the menus may want) propagates, and its text, if any, comes from
+    /// the input handler.
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.held = modifiers(&ev.keystroke.modifiers);
+        if !self.focused {
+            return;
+        }
+        let events = key_events(ev);
+        let Some(screen) = self.backend.screen(self.state.id) else {
+            return;
+        };
+        let probe = translate(
+            self.state.platform,
+            &events,
+            self.state.held,
+            &screen,
+            self.state.selection.is_some(),
+            false,
+            0.0,
+        );
+        if probe.bytes.is_empty() {
+            // ⌘Q without a handler on the way (the Quit binding normally takes it first).
+            if probe.quit {
+                self.feed(&events, cx);
+            }
+            return;
+        }
+        let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
+        batch.extend(events);
+        self.feed(&batch, cx);
         cx.stop_propagation();
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.state.held = modifiers(&ev.modifiers);
+    }
+
+    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.focused {
+            cx.propagate();
+            return;
+        }
+        self.feed(&[InputEvent::Copy], cx);
+    }
+
+    fn on_copy_selection(&mut self, _: &CopySelection, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_copy(&Copy, w, cx);
+    }
+
+    fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.focused {
+            cx.propagate();
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
+        batch.push(InputEvent::Paste(text));
+        self.feed(&batch, cx);
+    }
+
+    /// The viewport cell under `pos` (window coordinates) of `screen`.
+    fn cell_under(&self, pos: gpui::Point<Pixels>, screen: &Screen) -> Option<Point> {
+        let cell = self.cell()?;
+        Some(cell_at(
+            Pos2::new(f32::from(pos.x), f32::from(pos.y)),
+            Pos2::new(f32::from(self.origin.x), f32::from(self.origin.y)),
+            vec2(cell.w, cell.h),
+            screen.size,
+        ))
+    }
+
+    /// A left press takes the keyboard (the owner focuses the pane on `Pressed`), ends a
+    /// composition and the selection; a drag from it selects (egui's press-drag-release).
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        window.focus(&self.focus, cx);
+        cx.emit(TerminalEvent::Pressed);
+        self.state.selection = None;
+        self.press = self
+            .backend
+            .screen(self.state.id)
+            .and_then(|s| self.cell_under(ev.position, &s));
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(press) = self.press else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(screen) = self.backend.screen(self.state.id) else {
+            return;
+        };
+        let Some(at) = self.cell_under(ev.position, &screen) else {
+            return;
+        };
+        match &mut self.state.selection {
+            Some(sel) => sel.drag_to(&screen, at),
+            None if at != press => {
+                let mut sel = Anchored::start(&screen, press);
+                sel.drag_to(&screen, at);
+                self.state.selection = Some(sel);
+            }
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.press = None;
+    }
+}
+
+/// The input method's calls (through [`super::ime::TermInputHandler`], or the Harness). The
+/// "document" is the preedit alone; see `ImeModel`.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, r) = self.ime.text_for_range(range);
+        *adjusted = Some(r);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.ime.selected_range(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.ime.marked_range()
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+    }
+
+    /// `insertText`: a commit when marked text existed, else typed text.
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focused {
+            return;
+        }
+        let composing = self.ime.is_composing();
+        let commit = self.ime.insert_text(range, text).commit;
+        let event = if composing {
+            InputEvent::Ime(ImeEvent::Commit(strip_c0(&commit).into_owned()))
+        } else {
+            InputEvent::Text(commit)
+        };
+        self.feed(&[event], cx);
+    }
+
+    /// `setMarkedText`: the preedit (never sent).
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focused {
+            return;
+        }
+        self.ime.set_marked_text(range, text, selected);
+        let preedit = self.ime.marked().to_owned();
+        self.feed(&[InputEvent::Ime(ImeEvent::Preedit(preedit))], cx);
+    }
+
+    /// The cursor cell, moved right by the preedit before `range` (one cell per grapheme): the
+    /// candidate window opens under it.
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cell = self.cell()?;
+        let (col, row) = self.cursor_cell?;
+        let (prefix, _) = self.ime.text_for_range(0..range.start);
+        let cols = f32::from(col) + prefix.graphemes(true).count() as f32;
+        Some(Bounds::new(
+            point(
+                self.origin.x + px(cell.w * cols),
+                self.origin.y + px(cell.h * f32::from(row)),
+            ),
+            size(px(cell.w), px(cell.h)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.ime.set_selected_range(range);
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.ime.text_len())
     }
 }
 
@@ -462,9 +832,17 @@ impl Render for TerminalView {
             self.window_active = window.is_window_active();
             self.activation = Some(cx.observe_window_activation(window, |v, window, cx| {
                 v.window_active = window.is_window_active();
+                // The input method resets itself on deactivation without telling us.
+                if !v.window_active {
+                    v.end_composition(cx);
+                }
                 v.sync_blink(cx);
                 cx.notify();
             }));
+        }
+        if self.blur.is_none() {
+            let focus = self.focus.clone();
+            self.blur = Some(cx.on_blur(&focus, window, |v, _, cx| v.end_composition(cx)));
         }
         self.sync_blink(cx);
         let mut pane = gpui::div()
@@ -472,7 +850,16 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .key_context(TERMINAL)
             .size_full()
-            .on_scroll(cx.listener(Self::on_scroll));
+            .on_scroll(cx.listener(Self::on_scroll))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_copy_selection))
+            .on_action(cx.listener(Self::on_paste))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
         // The caller paints the pane's surface when it set one; else the terminal background.
         if self.state.surface.is_none() {
             pane = pane.bg(hsla(t().term_bg));

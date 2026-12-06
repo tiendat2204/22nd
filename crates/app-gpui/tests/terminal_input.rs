@@ -1,0 +1,494 @@
+//! Terminal input over the fake backend: keys, text, IME, clipboard, the wheel and mouse
+//! selection, all through core's `translate`. Twins of egui's `terminal_view.rs` input tests
+//! (same names where they exist); assertions are on the backend's write log and view state.
+
+mod support;
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    div, point, px, AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement,
+    Keystroke, Modifiers, ParentElement as _, PlatformInput, Render, ScrollDelta, ScrollEvent,
+    ScrollSource, Styled as _, TouchPhase, Window,
+};
+use support::Harness;
+use twenty2nd_client::Backend;
+use twenty2nd_core::commands::Platform;
+use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_gpui::keymap::Quit;
+use twenty2nd_gpui::terminal::view::{TerminalEvent, TerminalView};
+use twenty2nd_proto::SessionId;
+use twenty2nd_term::{Screen, Size};
+
+fn session(h: &Harness) -> SessionId {
+    let id = h.add_session();
+    lock(&h.backend().screens).insert(id, blank_screen(Size { cols: 80, rows: 24 }));
+    id
+}
+
+fn focus_handle(h: &mut Harness, view: &Entity<TerminalView>) -> FocusHandle {
+    h.with_window(|_, cx| view.read(cx).focus_handle(cx))
+}
+
+/// A view on a fresh session, mounted alone in an active window; focused unless `focused`
+/// is false (then only the window's keyboard focus is on it).
+fn setup_with(h: &mut Harness, focused: bool) -> (SessionId, Entity<TerminalView>) {
+    let id = session(h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let view = h.mount(move |_, cx| cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx)));
+    h.set_window_active(true);
+    let handle = focus_handle(h, &view);
+    h.focus(&handle);
+    if focused {
+        h.update_in(&view, |v, cx| v.set_focused(true, cx));
+    }
+    (id, view)
+}
+
+fn setup(h: &mut Harness) -> (SessionId, Entity<TerminalView>) {
+    setup_with(h, true)
+}
+
+/// Every byte written to session `id`, in order.
+fn written(h: &Harness, id: SessionId) -> Vec<u8> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Write(s, b) if s == id => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn writes_total(h: &Harness) -> usize {
+    h.backend()
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Write(..)))
+        .count()
+}
+
+fn scrolls(h: &Harness, id: SessionId) -> Vec<i32> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Scroll(s, n) if s == id => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+fn edit_screen(
+    h: &mut Harness,
+    view: &Entity<TerminalView>,
+    id: SessionId,
+    f: impl FnOnce(&mut Screen),
+) {
+    if let Some(s) = lock(&h.backend().screens).get_mut(&id) {
+        f(s);
+    }
+    h.update_in(view, |_, cx| cx.notify());
+}
+
+/// `rows` (top to bottom) written into a blank 80x24 screen, cursor below them.
+fn text_screen(rows: &[&str], display_offset: usize) -> Screen {
+    let mut s = blank_screen(Size { cols: 80, rows: 24 });
+    for (r, text) in rows.iter().enumerate() {
+        for (c, ch) in text.chars().enumerate() {
+            s.cells[r * 80 + c].ch = ch;
+        }
+    }
+    s.cursor = (0, rows.len() as u16);
+    s.cursor_visible = display_offset == 0;
+    s.display_offset = display_offset;
+    s
+}
+
+/// The centre of viewport cell (col, row) in window coordinates.
+fn cell_center(h: &mut Harness, view: &Entity<TerminalView>, col: u16, row: u16) -> (f32, f32) {
+    let (origin, cell) = h.read_entity(view, |v| (v.origin(), v.cell().expect("measured")));
+    (
+        f32::from(origin.x) + cell.w * (f32::from(col) + 0.5),
+        f32::from(origin.y) + cell.h * (f32::from(row) + 0.5),
+    )
+}
+
+fn drag_cells(h: &mut Harness, view: &Entity<TerminalView>, from: (u16, u16), to: (u16, u16)) {
+    let a = cell_center(h, view, from.0, from.1);
+    let b = cell_center(h, view, to.0, to.1);
+    h.drag(a, b);
+}
+
+#[test]
+fn plain_letter_is_sent_once_via_text() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    h.type_text("a");
+    assert_eq!(written(&h, id), b"a");
+}
+
+#[test]
+fn ctrl_letter_is_control_byte() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    h.keys("ctrl-c");
+    assert_eq!(written(&h, id), b"\x03");
+}
+
+#[test]
+fn shift_enter_is_esc_cr() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    h.keys("shift-enter");
+    assert_eq!(written(&h, id), b"\x1b\r");
+    h.keys("enter");
+    assert_eq!(
+        written(&h, id),
+        b"\x1b\r\r",
+        "Enter is CR once, not CR + the LF text"
+    );
+}
+
+#[test]
+fn arrow_up_is_ss3() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.app_cursor = true);
+    h.keys("up");
+    assert_eq!(written(&h, id), b"\x1bOA");
+}
+
+#[test]
+fn mac_option_text_is_plain() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    // macOS: Option+b is the key press, then "∫" from the input handler.
+    let ks = Keystroke {
+        modifiers: Modifiers::alt(),
+        key: "b".into(),
+        key_char: Some("∫".into()),
+    };
+    h.with_window(|window, cx| window.dispatch_keystroke(ks, cx));
+    h.run_until_idle();
+    assert_eq!(written(&h, id), "∫".as_bytes());
+}
+
+#[test]
+fn cmd_keys_are_not_typed_and_cmd_q_quits() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    let quits = Rc::new(Cell::new(0));
+    let seen = quits.clone();
+    h.with_window(move |_, cx| {
+        cx.on_action(move |_: &Quit, _| seen.set(seen.get() + 1));
+    });
+    h.keys("cmd-k cmd-shift-f cmd-1");
+    assert_eq!(written(&h, id), b"", "⌘ chords are never typed");
+    assert_eq!(quits.get(), 0);
+    h.keys("cmd-q");
+    assert_eq!(quits.get(), 1);
+    assert_eq!(written(&h, id), b"");
+}
+
+#[test]
+fn mac_copy_keeps_the_selection() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&["hello"], 0));
+    drag_cells(&mut h, &view, (1, 0), (3, 0));
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text().as_deref(), Some("ell"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(written(&h, id), b"");
+}
+
+#[test]
+fn mac_copy_without_selection_sends_nothing() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text(), None);
+    assert_eq!(written(&h, id), b"");
+}
+
+#[test]
+fn paste_uses_bracketed_mode() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.set_clipboard("x");
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"\x1b[200~x\x1b[201~");
+}
+
+#[test]
+fn mac_bracketed_paste_keeps_crlf_as_m4() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.set_clipboard("a\r\nb");
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"\x1b[200~a\r\nb\x1b[201~");
+}
+
+#[test]
+fn ime_commit_is_sent_once_even_with_matching_text() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    h.ime(&["ê", "ệ"], "ệ");
+    assert_eq!(written(&h, id), "ệ".as_bytes());
+    assert_eq!(h.read_entity(&view, |v| v.state().preedit.clone()), "");
+    // The next key is its own keystroke, not a copy of the commit.
+    h.type_text("a");
+    assert_eq!(written(&h, id), "ệa".as_bytes());
+}
+
+#[test]
+fn preedit_is_not_sent() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    h.ime_marks(&["t", "ti", "tie"]);
+    assert_eq!(written(&h, id), b"");
+    assert_eq!(h.read_entity(&view, |v| v.state().preedit.clone()), "tie");
+    assert_eq!(h.read_entity(&view, |v| v.ime().marked().to_owned()), "tie");
+    assert!(
+        !h.read_entity(&view, |v| v.frame().cursor),
+        "the preedit replaces the cursor"
+    );
+}
+
+#[test]
+fn telex_tieengs_vieetj_sends_exact_bytes() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    // Apple Vietnamese Simple Telex: Space commits the word, clears the mark, then inserts
+    // the space, all in one keystroke.
+    h.ime(
+        &["t", "ti", "tie", "tiê", "tiên", "tiêng", "tiếng"],
+        "tiếng",
+    );
+    h.ime_marks(&[""]);
+    h.ime(&[], " ");
+    h.ime(&["v", "vi", "vie", "viê", "viêt", "việt"], "việt");
+    let want: &[u8] = &[
+        0x74, 0x69, 0xe1, 0xba, 0xbf, 0x6e, 0x67, 0x20, 0x76, 0x69, 0xe1, 0xbb, 0x87, 0x74,
+    ];
+    assert_eq!(written(&h, id), want);
+    assert_eq!(h.read_entity(&view, |v| v.state().preedit.clone()), "");
+}
+
+#[test]
+fn ime_commit_with_c0_is_filtered() {
+    let mut h = Harness::new();
+    let (id, _view) = setup(&mut h);
+    // Option+e (dead ´), then Option+←: the arrow arrives as a C0 char in the commit.
+    h.ime(&["´"], "´\x1c");
+    assert_eq!(written(&h, id), "´".as_bytes());
+}
+
+/// Two terminals side by side; a press on one makes it the focused pane.
+struct TwoPanes {
+    a: Entity<TerminalView>,
+    b: Entity<TerminalView>,
+}
+
+impl TwoPanes {
+    fn new(backend: Arc<dyn Backend>, ids: (SessionId, SessionId), cx: &mut Context<Self>) -> Self {
+        let pane = |id, cx: &mut Context<Self>| {
+            let backend = Arc::clone(&backend);
+            cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx))
+        };
+        let (a, b) = (pane(ids.0, cx), pane(ids.1, cx));
+        for (this, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+            cx.subscribe(&this, move |_, pressed, e: &TerminalEvent, cx| match e {
+                TerminalEvent::Pressed => {
+                    other.update(cx, |v, cx| v.set_focused(false, cx));
+                    pressed.update(cx, |v, cx| v.set_focused(true, cx));
+                }
+            })
+            .detach();
+        }
+        TwoPanes { a, b }
+    }
+}
+
+impl Render for TwoPanes {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(px(640.)).h_full().child(self.a.clone()))
+            .child(div().w(px(640.)).h_full().child(self.b.clone()))
+    }
+}
+
+#[test]
+fn blur_ends_composition_in_terminal() {
+    let mut h = Harness::new();
+    let (ia, ib) = (session(&h), session(&h));
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| TwoPanes::new(backend, (ia, ib), cx)));
+    h.set_window_active(true);
+    let (a, b) = h.read_entity(&host, |p| (p.a.clone(), p.b.clone()));
+    let fa = focus_handle(&mut h, &a);
+    h.focus(&fa);
+    h.update_in(&a, |v, cx| v.set_focused(true, cx));
+
+    // Telex mid-word in A, then a click on B.
+    h.ime_marks(&["v", "vi", "vie", "viê", "việ"]);
+    assert_eq!(written(&h, ia), b"");
+    h.click(960., 400.);
+    assert!(h.read_entity(&b, |v| v.is_focused()));
+    assert!(!h.read_entity(&a, |v| v.is_focused()));
+
+    // A's composition was committed where it was typed, once; B got nothing.
+    assert_eq!(written(&h, ia), "việ".as_bytes());
+    assert_eq!(written(&h, ib), b"");
+    assert_eq!(h.read_entity(&a, |v| v.state().preedit.clone()), "");
+    assert_eq!(h.read_entity(&a, |v| v.ime().marked_range()), None);
+
+    // Nothing more reaches either session from the old composition.
+    let n = writes_total(&h);
+    h.update_in(&a, |_, cx| cx.notify());
+    h.update_in(&b, |_, cx| cx.notify());
+    assert_eq!(writes_total(&h), n);
+
+    // Typing goes on in B only.
+    h.type_text("x");
+    assert_eq!(written(&h, ib), b"x");
+    assert_eq!(written(&h, ia), "việ".as_bytes());
+
+    // A composition in B, then the window loses its key status (⌘-Tab): committed in B.
+    h.ime_marks(&["đ"]);
+    h.deactivate_window();
+    assert_eq!(written(&h, ib), "xđ".as_bytes());
+    assert_eq!(h.read_entity(&b, |v| v.state().preedit.clone()), "");
+    assert_eq!(written(&h, ia), "việ".as_bytes());
+}
+
+fn scroll_at(h: &mut Harness, x: f32, y: f32, dy: f32) {
+    let ev = PlatformInput::Scroll(ScrollEvent {
+        position: point(px(x), px(y)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    h.with_window(|window, cx| {
+        window.dispatch_event(ev, cx);
+    });
+    h.run_until_idle();
+}
+
+#[test]
+fn wheel_points_become_lines_only_when_hovered() {
+    let mut h = Harness::new();
+    // The wheel scrolls a hovered pane whether or not it has the keyboard.
+    let (id, view) = setup_with(&mut h, false);
+    let cell_h = h.read_entity(&view, |v| v.cell().unwrap().h);
+    scroll_at(&mut h, 400., 300., 3. * cell_h);
+    assert_eq!(scrolls(&h, id), vec![3]);
+    // Outside the pane: nothing.
+    scroll_at(&mut h, 2000., 2000., 3. * cell_h);
+    scroll_at(&mut h, -20., -20., 3. * cell_h);
+    assert_eq!(scrolls(&h, id), vec![3]);
+    // Fractions carry over.
+    scroll_at(&mut h, 400., 300., 0.5 * cell_h);
+    assert_eq!(scrolls(&h, id), vec![3]);
+    scroll_at(&mut h, 400., 300., 0.5 * cell_h);
+    assert_eq!(scrolls(&h, id), vec![3, 1]);
+    assert_eq!(written(&h, id), b"");
+}
+
+#[test]
+fn drag_selects_and_copy_takes_text() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["hello world", "second"], 0)
+    });
+    drag_cells(&mut h, &view, (6, 0), (2, 1));
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text().as_deref(), Some("world\nsec"));
+    // A click without a drag clears it; typing goes on as usual.
+    let (x, y) = cell_center(&mut h, &view, 0, 3);
+    h.click(x, y);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    // Typing clears a selection too.
+    drag_cells(&mut h, &view, (0, 0), (4, 0));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    h.type_text("q");
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(written(&h, id), b"q");
+}
+
+#[test]
+fn copy_after_scrolling_takes_the_selected_text() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let lines: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+    let rows: Vec<&str> = lines.iter().map(String::as_str).collect();
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&rows[3..], 0));
+    // Select "line 4" .. "line 5" (viewport rows 1-2).
+    drag_cells(&mut h, &view, (0, 1), (5, 2));
+    // Scroll back by 3: the same text is now on rows 4-5.
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&rows, 3));
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text().as_deref(), Some("line 4\nline 5"));
+}
+
+#[test]
+fn unfocused_view_sends_nothing() {
+    let mut h = Harness::new();
+    let (id, _view) = setup_with(&mut h, false);
+    h.type_text("a");
+    h.keys("enter ctrl-c");
+    h.set_clipboard("x");
+    h.keys("cmd-v");
+    h.ime(&["v"], "v");
+    assert_eq!(written(&h, id), b"");
+}
+
+#[test]
+fn typing_while_scrolled_back_jumps_to_the_live_output() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.display_offset = 5);
+    h.type_text("a");
+    assert_eq!(scrolls(&h, id), vec![-5]);
+    assert_eq!(written(&h, id), b"a");
+}
+
+#[test]
+fn ime_candidate_window_sits_at_the_cursor() {
+    use gpui::EntityInputHandler as _;
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.cursor = (4, 2));
+    h.ime_marks(&["vi"]);
+    let (origin, cell) = h.read_entity(&view, |v| (v.origin(), v.cell().unwrap()));
+    let b = h
+        .update_entity(&view, |v, window, cx| {
+            v.bounds_for_range(0..0, gpui::Bounds::default(), window, cx)
+        })
+        .expect("bounds");
+    assert_eq!(f32::from(b.origin.x), f32::from(origin.x) + 4. * cell.w);
+    assert_eq!(f32::from(b.origin.y), f32::from(origin.y) + 2. * cell.h);
+    assert_eq!(f32::from(b.size.height), cell.h);
+}
+
+#[test]
+fn a_key_that_types_ends_the_composition_first() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    // The input method gave the key back with the word still marked: the word goes first.
+    h.ime_marks(&["viê"]);
+    h.keys("ctrl-c");
+    assert_eq!(written(&h, id), "viê\x03".as_bytes());
+    assert_eq!(h.read_entity(&view, |v| v.ime().marked_range()), None);
+}
