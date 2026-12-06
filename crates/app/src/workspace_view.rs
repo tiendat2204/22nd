@@ -64,7 +64,6 @@ pub use twenty2nd_core::workspace::core::STARTING_NOTE;
 pub use twenty2nd_core::workspace::dialogs_flow::{Dialog, DialogOutcome};
 #[cfg(test)]
 pub use twenty2nd_core::workspace::snapshot::tag_of;
-pub use twenty2nd_core::workspace::snapshot::tilde;
 pub use twenty2nd_core::workspace::spawn::is_provisional;
 #[cfg(all(test, unix))]
 pub use twenty2nd_core::workspace::spawn::login_in_new_tab;

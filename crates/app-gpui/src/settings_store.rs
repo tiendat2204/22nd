@@ -1,6 +1,7 @@
 //! The app-wide settings: one entity every window observes (`cx.observe`), reached through a
-//! gpui `Global`. Saving stays with the workspace core (its `settings_changed` / save debounce);
-//! this store only mutates and notifies.
+//! gpui `Global`. This store only mutates and notifies: `settings_window/save.rs` saves
+//! `settings.json` after the debounce until G5a hands that to `WorkspaceCore`
+//! (`settings_changed` / save debounce).
 
 use gpui::{App, AppContext as _, Context, Entity, Global};
 

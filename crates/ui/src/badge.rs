@@ -11,7 +11,8 @@ use crate::paint::{hair_width, hatch_clipped};
 use crate::theme::{t, Theme};
 use crate::tokens::*;
 
-pub use twenty2nd_design::status::{badge_text, AgentState, BadgeKind};
+use twenty2nd_design::status::BadgeFill as DesignFill;
+pub use twenty2nd_design::status::{badge_text, AgentState, BadgeFont, BadgeKind};
 
 /// A badge's block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,32 +25,6 @@ pub enum BadgeFill {
     Hatch,
 }
 
-/// A badge's type: weight, size, letter spacing and case.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BadgeFont {
-    /// Plex SemiBold (600) rather than Regular.
-    pub strong: bool,
-    pub size: f32,
-    pub tracking: f32,
-    /// Shown in CAPS.
-    pub caps: bool,
-}
-
-/// CAPS 10/600, +0.08em (`.tag`).
-const CAPS: BadgeFont = BadgeFont {
-    strong: true,
-    size: BADGE_LABEL_SIZE,
-    tracking: BADGE_TRACKING,
-    caps: true,
-};
-/// Counts and busy text: 11/500, no tracking (`.t-num`, `.t-busy`).
-const COUNT: BadgeFont = BadgeFont {
-    strong: false,
-    size: BADGE_NUM_SIZE,
-    tracking: 0.0,
-    caps: false,
-};
-
 /// How a badge paints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BadgeLook {
@@ -61,106 +36,25 @@ pub struct BadgeLook {
     pub font: BadgeFont,
 }
 
-fn agent(t: &Theme, state: AgentState) -> (BadgeFill, Color32, Icon) {
-    match state {
-        AgentState::Run => (
-            BadgeFill::Solid(t.running),
-            t.ink_on(t.running),
-            Icon::Activity,
-        ),
-        AgentState::Wait => (
-            BadgeFill::Solid(t.waiting),
-            t.ink_on(t.waiting),
-            Icon::BellDot,
-        ),
-        AgentState::Done => (
-            BadgeFill::Solid(t.running),
-            t.ink_on(t.running),
-            Icon::CircleCheck,
-        ),
-        AgentState::Idle => (BadgeFill::Solid(t.surface), t.dim, Icon::CircleDashed),
-        AgentState::Unknown => (BadgeFill::Hatch, t.faint, Icon::CircleHelp),
-    }
-}
-
 /// The colours, icon and type of `kind` (the README's badge rows) in the current theme.
 pub fn badge_look(kind: &BadgeKind) -> BadgeLook {
     badge_look_in(t(), kind)
 }
 
-/// The colours, icon and type of `kind` in `t`.
+/// The colours, icon and type of `kind` in `t`: design's table
+/// ([`twenty2nd_design::status::badge_look_in`]) in egui colours.
 pub fn badge_look_in(t: &Theme, kind: &BadgeKind) -> BadgeLook {
-    let look = |fill, text, icon, font| BadgeLook {
-        fill,
-        text,
-        icon,
-        dot: None,
-        font,
-    };
-    let surface = BadgeFill::Solid(t.surface);
-    let text = |size, strong| BadgeFont {
-        strong,
-        size,
-        tracking: 0.0,
-        caps: false,
-    };
-    match *kind {
-        BadgeKind::Agent(state) => {
-            let (fill, color, icon) = agent(t, state);
-            look(fill, color, Some(icon), CAPS)
-        }
-        BadgeKind::AgentCount(state, _) => {
-            let (fill, color, icon) = agent(t, state);
-            look(fill, color, Some(icon), CAPS)
-        }
-        BadgeKind::Dirty(0) => look(BadgeFill::None, c32(COLOR_G5), None, COUNT),
-        BadgeKind::Dirty(_) => look(surface, t.fg, None, COUNT),
-        BadgeKind::Ahead(_) => look(surface, t.fg, Some(Icon::ArrowUp), COUNT),
-        BadgeKind::Behind(_) => look(surface, t.fg, Some(Icon::ArrowDown), COUNT),
-        BadgeKind::Branch(_) => look(
-            BadgeFill::Solid(t.rule2),
-            t.fg,
-            Some(Icon::GitBranch),
-            text(BADGE_TEXT_SIZE, false),
-        ),
-        BadgeKind::AgentName(_) => look(
-            BadgeFill::Solid(t.fg),
-            t.bg,
-            Some(Icon::Bot),
-            text(BADGE_TEXT_SIZE, true),
-        ),
-        BadgeKind::AccountSelected(_) => look(
-            BadgeFill::Solid(t.fg),
-            t.bg,
-            Some(Icon::Check),
-            text(BADGE_TEXT_SIZE, true),
-        ),
-        BadgeKind::SignedIn => BadgeLook {
-            dot: Some(t.running),
-            ..look(surface, t.fg, Some(Icon::CircleCheck), CAPS)
+    let look = twenty2nd_design::status::badge_look_in(t.src, kind);
+    BadgeLook {
+        fill: match look.fill {
+            DesignFill::None => BadgeFill::None,
+            DesignFill::Solid(c) => BadgeFill::Solid(c32(c)),
+            DesignFill::Hatch => BadgeFill::Hatch,
         },
-        BadgeKind::SignedOut => look(BadgeFill::Hatch, t.faint, Some(Icon::LogOut), CAPS),
-        BadgeKind::AccountUnknown => look(BadgeFill::Hatch, t.faint, Some(Icon::CircleHelp), CAPS),
-        BadgeKind::System => look(surface, t.dim, Some(Icon::Monitor), CAPS),
-        BadgeKind::Upgrading => look(BadgeFill::Hatch, t.dim, Some(Icon::LoaderCircle), COUNT),
-        BadgeKind::Reconnecting => look(
-            BadgeFill::Solid(t.waiting),
-            t.ink_on(t.waiting),
-            Some(Icon::Unplug),
-            text(BADGE_NUM_SIZE, true),
-        ),
-        BadgeKind::Error(_) => look(
-            BadgeFill::Solid(c32(COLOR_DESTRUCTIVE)),
-            c32(COLOR_DESTRUCTIVE_FG),
-            Some(Icon::OctagonX),
-            CAPS,
-        ),
-        BadgeKind::Session(_) => look(
-            BadgeFill::Solid(t.fg),
-            t.bg,
-            None,
-            text(BADGE_SESSION_SIZE, true),
-        ),
+        text: c32(look.text),
+        icon: look.icon,
+        dot: look.dot.map(c32),
+        font: look.font,
     }
 }
 

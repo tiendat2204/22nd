@@ -6,6 +6,7 @@
 
 use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAND_TEXT};
 use twenty2nd_design::theme::Theme;
+use twenty2nd_design::tokens::{COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG};
 use twenty2nd_design::Rgba;
 
 /// The neutral tokens derived from a theme.
@@ -72,6 +73,88 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("terminal preedit", theme.term_fg, theme.term_bg),
         ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
         ("terminal selected text", theme.term_fg, theme.selection),
+        // G9a: the Settings window. Left column on `window`, the selected page row and the
+        // search field on `surface`, the page on `bg`, rows on `card`, buttons on their fill.
+        ("settings column text", theme.fg, theme.window),
+        ("settings page without a hit", theme.faint, theme.window),
+        ("settings no results (column)", theme.faint, theme.window),
+        ("settings daemon running", theme.running, theme.window),
+        ("settings daemon in-app", theme.dim, theme.window),
+        ("settings daemon reconnecting", theme.waiting, theme.window),
+        ("settings selected page", theme.fg, theme.surface),
+        ("settings search text", theme.fg, theme.surface),
+        ("settings search placeholder", theme.dim, theme.surface),
+        ("settings back / forward", theme.dim, theme.surface),
+        ("settings page title", theme.fg, theme.bg),
+        ("settings section title", theme.fg, theme.bg),
+        ("settings section note", theme.faint, theme.bg),
+        ("settings no results (page)", theme.faint, theme.bg),
+        ("settings row label", theme.fg, theme.card),
+        ("settings row sub line", theme.faint, theme.card),
+        ("settings row value", theme.dim, theme.card),
+        (
+            "settings primary button",
+            theme.ink_on(theme.accent),
+            theme.accent,
+        ),
+        (
+            "settings plain button",
+            theme.ink_on(theme.surface),
+            theme.surface,
+        ),
+        ("settings disabled button", theme.dim, theme.surface),
+        ("settings cursor preview", theme.term_fg, theme.term_bg),
+        (
+            "settings primary button hover",
+            theme.ink_on(theme.accent),
+            theme.primary_hover,
+        ),
+        ("settings icon tile name", theme.dim, theme.card),
+        ("settings icon tile name selected", theme.fg, theme.card),
+        ("settings icon tile caption", theme.faint, theme.card),
+        // G9a: the page plates are neutral (decision 11): a `dim` glyph on `card` with a
+        // `rule` border; the selected page's plate is `accent` with its ink.
+        ("settings page plate glyph", theme.dim, theme.card),
+        (
+            "settings selected plate glyph",
+            theme.ink_on(theme.accent),
+            theme.accent,
+        ),
+        // G6: the status line (on `bg`), its badges on their fills, the quota popover and the
+        // chip menu (on `card`), the picker's hovered / selected rows.
+        ("status location", theme.fg, theme.bg),
+        ("status facts", theme.dim, theme.bg),
+        ("status warning", theme.waiting, theme.bg),
+        ("status usage low", theme.running, theme.bg),
+        ("status usage high", theme.error, theme.bg),
+        ("status chip awake", theme.running, theme.bg),
+        (
+            "badge on running",
+            theme.ink_on(theme.running),
+            theme.running,
+        ),
+        (
+            "badge on waiting",
+            theme.ink_on(theme.waiting),
+            theme.waiting,
+        ),
+        ("badge on surface", theme.fg, theme.surface),
+        ("badge dim on surface", theme.dim, theme.surface),
+        ("badge branch", theme.fg, theme.rule2),
+        ("badge inverse", theme.bg, theme.fg),
+        ("badge hatched", theme.faint, theme.hatch_base),
+        ("badge error", COLOR_DESTRUCTIVE_FG, COLOR_DESTRUCTIVE),
+        ("popover dim", theme.dim, theme.card),
+        ("popover faint", theme.faint, theme.card),
+        ("popover usage low", theme.running, theme.card),
+        ("popover usage mid", theme.waiting, theme.card),
+        ("popover usage high", theme.error, theme.card),
+        ("popover button hovered", theme.fg, theme.surface),
+        ("popover login open", theme.dim, theme.surface),
+        ("picker selected row", theme.fg, theme.selection),
+        ("chip menu row", theme.fg, theme.card),
+        // G3: the IME preedit sits on the pane surface when the shell sets one.
+        ("terminal preedit on pane", theme.term_fg, theme.pane),
     ];
     // G4: the sidebar.
     pairs.extend(crate::sidebar::contrast_pairs(theme));

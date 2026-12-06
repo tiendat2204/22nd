@@ -3,6 +3,7 @@
 //! the binary is `src/main.rs`.
 
 pub mod app;
+pub mod badge;
 pub mod color;
 pub mod fonts;
 pub mod gate_view;
@@ -11,10 +12,13 @@ pub mod keymap;
 pub mod kit;
 pub mod menu;
 pub mod palette;
+pub mod popover;
 pub mod running;
 pub mod settings_store;
+pub mod settings_window;
 pub mod sidebar;
 pub mod stage;
+pub mod status_line;
 pub mod terminal;
 pub mod title_drag;
 pub mod waker;

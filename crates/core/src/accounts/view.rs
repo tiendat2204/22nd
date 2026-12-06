@@ -37,6 +37,12 @@ pub struct ToolState {
     pub installed: bool,
 }
 
+/// A picker row's side padding and height (points); its name starts 22 pt after the padding,
+/// past the lead icon.
+pub const PICKER_PAD: f32 = 14.0;
+pub const PICKER_ROW_H: f32 = 30.0;
+pub const PICKER_NAME_X: f32 = PICKER_PAD + 22.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerRow {
     pub text: String,
@@ -134,6 +140,18 @@ pub fn selected_label(state: &ToolState) -> String {
             .iter()
             .find(|a| &a.id == id)
             .map_or_else(|| id.to_string(), |a| a.label.clone()),
+    }
+}
+
+/// The account status badge: signed in, signed out, or unknown (also while checking).
+pub fn account_badge(
+    status: Option<&AccountStatus>,
+) -> twenty2nd_design::status::BadgeKind<'static> {
+    use twenty2nd_design::status::BadgeKind;
+    match status {
+        Some(AccountStatus::SignedIn { .. }) => BadgeKind::SignedIn,
+        Some(AccountStatus::SignedOut) => BadgeKind::SignedOut,
+        Some(AccountStatus::Checking | AccountStatus::Unknown) | None => BadgeKind::AccountUnknown,
     }
 }
 
@@ -319,6 +337,26 @@ impl AccountsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_badge_per_status() {
+        use twenty2nd_design::status::BadgeKind;
+        let signed_in = AccountStatus::SignedIn {
+            email: None,
+            org: None,
+            plan: None,
+        };
+        assert_eq!(account_badge(Some(&signed_in)), BadgeKind::SignedIn);
+        assert_eq!(
+            account_badge(Some(&AccountStatus::SignedOut)),
+            BadgeKind::SignedOut
+        );
+        assert_eq!(
+            account_badge(Some(&AccountStatus::Checking)),
+            BadgeKind::AccountUnknown
+        );
+        assert_eq!(account_badge(None), BadgeKind::AccountUnknown);
+    }
 
     fn acct(id: &str, label: &str, tool: Tool) -> Account {
         Account {

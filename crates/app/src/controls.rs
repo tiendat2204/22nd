@@ -3,13 +3,7 @@
 //! [`spec`]; every status is a `badge` whose kind comes from the mappers below.
 
 use eframe::egui::{self, Align, Layout, Rect, Response, Ui, UiBuilder};
-use twenty2nd_accounts::AccountStatus;
-#[cfg(test)]
-use twenty2nd_ui::badge::AgentState;
-use twenty2nd_ui::badge::BadgeKind;
 
-#[cfg(test)]
-use crate::pane_status::PaneStatus;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::{PlateButton, Variant};
 
@@ -76,29 +70,8 @@ pub fn button(ui: &mut Ui, action: Action, small: bool) -> Response {
     p.show(ui).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
-/// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
-/// DONE, quiet → IDLE, no agent → no badge. (The workspace uses its twin,
-/// `twenty2nd_core::workspace::models::agent_badge`.)
-#[cfg(test)]
-pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
-    match status {
-        PaneStatus::None => None,
-        PaneStatus::Running => Some(AgentState::Run),
-        PaneStatus::Waiting => Some(AgentState::Wait),
-        PaneStatus::Done => Some(AgentState::Done),
-        PaneStatus::Idle => Some(AgentState::Idle),
-    }
-}
-
-/// The account status badge: signed in, signed out, or unknown (also while checking).
-pub fn account_badge(status: Option<&AccountStatus>) -> BadgeKind<'static> {
-    match status {
-        Some(AccountStatus::SignedIn { .. }) => BadgeKind::SignedIn,
-        Some(AccountStatus::SignedOut) => BadgeKind::SignedOut,
-        Some(AccountStatus::Checking | AccountStatus::Unknown) | None => BadgeKind::AccountUnknown,
-    }
-}
+/// The account status badge (moved to core with the gpui port).
+pub use twenty2nd_core::accounts::view::account_badge;
 
 /// Run `add` in a child of `ui` filling `rect`, laid out with `layout` (vertically centred).
 pub fn in_rect<R>(
@@ -170,33 +143,5 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-    }
-
-    #[test]
-    fn agent_badge_per_state() {
-        assert_eq!(agent_badge(PaneStatus::Running), Some(AgentState::Run));
-        assert_eq!(agent_badge(PaneStatus::Waiting), Some(AgentState::Wait));
-        assert_eq!(agent_badge(PaneStatus::Done), Some(AgentState::Done));
-        assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
-        assert_eq!(agent_badge(PaneStatus::None), None);
-    }
-
-    #[test]
-    fn account_badge_per_status() {
-        let signed_in = AccountStatus::SignedIn {
-            email: None,
-            org: None,
-            plan: None,
-        };
-        assert_eq!(account_badge(Some(&signed_in)), BadgeKind::SignedIn);
-        assert_eq!(
-            account_badge(Some(&AccountStatus::SignedOut)),
-            BadgeKind::SignedOut
-        );
-        assert_eq!(
-            account_badge(Some(&AccountStatus::Checking)),
-            BadgeKind::AccountUnknown
-        );
-        assert_eq!(account_badge(None), BadgeKind::AccountUnknown);
     }
 }
