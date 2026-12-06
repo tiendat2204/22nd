@@ -52,7 +52,7 @@ pass version_matches_cargo
 
 L="$APP/Contents/Resources/licenses"
 [ -s "$L/LICENSE" ] && [ -s "$L/OFL-IBMPlexMono.txt" ] || fail licences_copied "missing"
-if [ -f "$ROOT/crates/ui/assets/fonts/OFL-Doto.txt" ]; then
+if [ -f "$ROOT/crates/design/assets/fonts/OFL-Doto.txt" ]; then
   [ -s "$L/OFL-Doto.txt" ] || fail licences_copied "OFL-Doto.txt"
 fi
 pass licences_copied

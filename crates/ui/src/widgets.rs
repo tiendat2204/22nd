@@ -11,6 +11,7 @@ use egui::{
     RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
+use crate::color::c32;
 use crate::fonts;
 use crate::paint::{corner_marks, hatch, hline};
 use crate::theme::t;
@@ -196,7 +197,7 @@ pub fn text_button(ui: &mut Ui, label: &str) -> Response {
 
 /// [`text_button`] for destructive actions: `DESTRUCTIVE` behind it on hover.
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    flat_button(ui, label, COLOR_DESTRUCTIVE)
+    flat_button(ui, label, c32(COLOR_DESTRUCTIVE))
 }
 
 /// Frameless single-line text field with a hairline underline and an inverted block cursor

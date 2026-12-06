@@ -12,6 +12,7 @@ use egui::text::LayoutJob;
 use egui::{pos2, vec2, Color32, Galley, Painter, Rect, Response, Sense, Ui, WidgetInfo};
 use std::sync::Arc;
 
+use crate::color::c32;
 use crate::fonts::{self, cap_text, tracked};
 use crate::icons::Icon;
 use crate::paint::{corner_marks_outside, hatch_clipped, stripes, vline};
@@ -142,13 +143,16 @@ fn palette(t: &Theme, variant: Variant) -> Palette {
             (Some(t.surface), t.fg),
             (t.secondary_hover, t.fg),
             (t.secondary_pressed, t.dim),
-            COLOR_G3,
+            c32(COLOR_G3),
         ),
         Variant::Destructive => p(
-            (Some(COLOR_DESTRUCTIVE), COLOR_DESTRUCTIVE_FG),
-            (COLOR_DESTRUCTIVE_HOVER, COLOR_DESTRUCTIVE_FG),
-            (COLOR_DESTRUCTIVE_PRESSED, COLOR_DESTRUCTIVE_PRESSED_FG),
-            COLOR_DESTRUCTIVE_PRESSED,
+            (Some(c32(COLOR_DESTRUCTIVE)), c32(COLOR_DESTRUCTIVE_FG)),
+            (c32(COLOR_DESTRUCTIVE_HOVER), c32(COLOR_DESTRUCTIVE_FG)),
+            (
+                c32(COLOR_DESTRUCTIVE_PRESSED),
+                c32(COLOR_DESTRUCTIVE_PRESSED_FG),
+            ),
+            c32(COLOR_DESTRUCTIVE_PRESSED),
         ),
         Variant::Success => p(
             (Some(t.running), t.ink_on(t.running)),
@@ -170,15 +174,18 @@ fn palette(t: &Theme, variant: Variant) -> Palette {
         ),
         Variant::GhostDanger => p(
             (None, t.error),
-            (COLOR_DANGER_HOVER, COLOR_DESTRUCTIVE_PRESSED_FG),
-            (COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG),
+            (c32(COLOR_DANGER_HOVER), c32(COLOR_DESTRUCTIVE_PRESSED_FG)),
+            (c32(COLOR_DESTRUCTIVE), c32(COLOR_DESTRUCTIVE_FG)),
             t.surface,
         ),
         Variant::IconOnly => p((None, t.dim), (t.surface, t.fg), (t.fg, t.bg), t.surface),
         Variant::IconOnlyDanger => p(
             (None, t.dim),
-            (COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG),
-            (COLOR_DESTRUCTIVE_PRESSED, COLOR_DESTRUCTIVE_PRESSED_FG),
+            (c32(COLOR_DESTRUCTIVE), c32(COLOR_DESTRUCTIVE_FG)),
+            (
+                c32(COLOR_DESTRUCTIVE_PRESSED),
+                c32(COLOR_DESTRUCTIVE_PRESSED_FG),
+            ),
             t.surface,
         ),
     }
@@ -220,7 +227,7 @@ pub fn plate_look_in(theme: &Theme, variant: Variant, state: PlateState) -> Plat
         PlateState::Disabled if filled => PlateLook {
             fill: Some(theme.hatch_base),
             hatch: true,
-            text: COLOR_G5,
+            text: c32(COLOR_G5),
             key_rule: theme.rule,
             ..rest
         },
@@ -522,7 +529,7 @@ fn paint_plate(
             rect,
             PLATE_STRIPE_PITCH,
             PLATE_STRIPE_WIDTH,
-            COLOR_BUSY_STRIPE,
+            c32(COLOR_BUSY_STRIPE),
         );
     }
     if icon_only {

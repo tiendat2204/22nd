@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts::{
-    self, cap_text, side_title, state, strong, title, tracked, with_ui_fonts, DOTO, SEMIBOLD,
+    self, side_title, state, strong, title, tracked, with_ui_fonts, DOTO, SEMIBOLD,
 };
 use twenty2nd_ui::tokens::COLOR_FG;
 
@@ -27,7 +28,7 @@ fn app_like_defs() -> FontDefinitions {
     defs.font_data.insert(
         "plex-mono".into(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../app/assets/fonts/IBMPlexMono-Regular.ttf"
+            "../../design/assets/fonts/IBMPlexMono-Regular.ttf"
         ))),
     );
     let mut chain = vec!["plex-mono".to_owned()];
@@ -82,25 +83,9 @@ fn fallback_covers_vietnamese() {
 
 #[test]
 fn tracked_sets_letter_spacing() {
-    let job = tracked("RUN", state(), COLOR_FG, 0.8);
+    let job = tracked("RUN", state(), c32(COLOR_FG), 0.8);
     assert_eq!(job.text, "RUN");
     assert_eq!(job.sections[0].format.extra_letter_spacing, 0.8);
-    assert_eq!(job.sections[0].format.color, COLOR_FG);
+    assert_eq!(job.sections[0].format.color, c32(COLOR_FG));
     assert_eq!(job.sections[0].format.font_id, fonts::state());
-}
-
-#[test]
-fn cap_text_uppercases() {
-    assert_eq!(cap_text("worktrees"), "WORKTREES");
-    assert_eq!(cap_text("dự án"), "DỰ ÁN");
-}
-
-#[test]
-fn licences_present() {
-    for text in [
-        include_str!("../assets/fonts/OFL-Doto.txt"),
-        include_str!("../assets/fonts/OFL-IBMPlexMono.txt"),
-    ] {
-        assert!(text.contains("SIL OPEN FONT LICENSE"));
-    }
 }

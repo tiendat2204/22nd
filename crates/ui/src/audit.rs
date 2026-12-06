@@ -9,6 +9,7 @@
 use egui::epaint::{ClippedShape, ColorMode, CornerRadius, Shape};
 use egui::{Color32, Pos2, Rect, Stroke};
 
+use crate::color::c32;
 use crate::theme::t;
 use crate::tokens::COLOR_BUSY_STRIPE;
 
@@ -85,7 +86,7 @@ fn visit(shape: &Shape, found: &mut Vec<Violation>, segments: &mut Vec<[Pos2; 2]
 /// Hatch and busy-stripe diagonals are area fills: hatched plates side by side line up into
 /// equal pieces on one diagonal, which is not a dashed frame.
 fn is_pattern(color: Color32) -> bool {
-    color == t().hatch || color == COLOR_BUSY_STRIPE
+    color == t().hatch || color == c32(COLOR_BUSY_STRIPE)
 }
 
 /// No frame, or the rule hairline: the current theme's `rule`, at most 1.5 points (one hair up
@@ -342,7 +343,7 @@ mod tests {
                 let x = i as f32 * 40.0;
                 let rect = Rect::from_min_max(pos2(x, 0.0), pos2(x + 30.0, 26.0));
                 crate::paint::hatch(ui.painter(), rect);
-                crate::paint::stripes(ui.painter(), rect, 10.0, 2.0, COLOR_BUSY_STRIPE);
+                crate::paint::stripes(ui.painter(), rect, 10.0, 2.0, c32(COLOR_BUSY_STRIPE));
             }
         });
         out.textures_delta.clear();

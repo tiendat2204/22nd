@@ -1,8 +1,8 @@
-use egui::Color32;
-use twenty2nd_ui::theme_import::*;
+use twenty2nd_design::theme_import::*;
+use twenty2nd_design::Rgba;
 
-fn hex(v: u32) -> Color32 {
-    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+fn hex(v: u32) -> Rgba {
+    Rgba::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn itermcolors_reads_components() {
     let c = parse_itermcolors(&t);
     assert_eq!(c.background, Some(hex(0x282a36)));
     assert_eq!(c.palette[1], Some(hex(0xff0000)));
-    assert_eq!(c.foreground, Some(Color32::from_rgb(255, 0, 128)));
+    assert_eq!(c.foreground, Some(Rgba::from_rgb(255, 0, 128)));
     assert_eq!(c.cursor, None);
     assert!(parse(t.as_bytes()).is_ok());
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
+use twenty2nd_design::fonts::{PLEX_MONO_BOLD_TTF, PLEX_MONO_TTF};
 
 pub use twenty2nd_ui::theme::{apply_with, t, Scheme};
 
@@ -90,15 +91,11 @@ fn font_definitions((regular, bold_fallbacks): (Fallbacks, Fallbacks)) -> FontDe
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "plex-mono".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/IBMPlexMono-Regular.ttf"
-        ))),
+        Arc::new(FontData::from_static(PLEX_MONO_TTF)),
     );
     fonts.font_data.insert(
         MONO_BOLD.to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/IBMPlexMono-Bold.ttf"
-        ))),
+        Arc::new(FontData::from_static(PLEX_MONO_BOLD_TTF)),
     );
     let defaults = fonts
         .families

@@ -17,7 +17,8 @@ use alacritty_terminal::vte::ansi::{Color, Processor, StdSyncHandler};
 use eframe::egui;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
-const PLEX_MONO: &[u8] = include_bytes!("../../../crates/app/assets/fonts/IBMPlexMono-Regular.ttf");
+const PLEX_MONO: &[u8] =
+    include_bytes!("../../../crates/design/assets/fonts/IBMPlexMono-Regular.ttf");
 const FONT_SIZE: f32 = 15.0;
 const MAX_OSC_LOG: usize = 300;
 const MAX_KEY_LOG: usize = 10;

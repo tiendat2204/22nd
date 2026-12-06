@@ -15,6 +15,7 @@ twenty2nd-client = { path = "../client" }
 twenty2nd-git = { path = "../git" }
 twenty2nd-agent = { path = "../agent" }
 twenty2nd-ui = { path = "../ui" }
+twenty2nd-design = { path = "../design" }
 twenty2nd-accounts = { path = "../accounts" }
 twenty2nd-usage = { path = "../usage" }
 twenty2nd-notify = { path = "../notify" }

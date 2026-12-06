@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use egui::Color32;
+use crate::Rgba;
 
 /// Largest theme file accepted.
 pub const MAX_BYTES: usize = 1_048_576;
@@ -16,11 +16,11 @@ const MAX_DEPTH: usize = 8;
 /// Colours found in an imported file; every slot may be absent.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImportedColors {
-    pub background: Option<Color32>,
-    pub foreground: Option<Color32>,
-    pub cursor: Option<Color32>,
-    pub selection: Option<Color32>,
-    pub palette: [Option<Color32>; 16],
+    pub background: Option<Rgba>,
+    pub foreground: Option<Rgba>,
+    pub cursor: Option<Rgba>,
+    pub selection: Option<Rgba>,
+    pub palette: [Option<Rgba>; 16],
 }
 
 /// Why a file was refused.
@@ -70,13 +70,13 @@ pub fn parse(bytes: &[u8]) -> Result<ImportedColors, ImportError> {
 }
 
 /// `#rrggbb` or `rrggbb`, any case.
-fn parse_hex(s: &str) -> Option<Color32> {
+fn parse_hex(s: &str) -> Option<Rgba> {
     let s = s.strip_prefix('#').unwrap_or(s);
     if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = u32::from_str_radix(s, 16).ok()?;
-    Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    Some(Rgba::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
 /// The X11 colour names Ghostty takes that themes use in practice (ruling R11): the eight
@@ -101,7 +101,7 @@ const NAMED: [(&str, u32); 16] = [
 ];
 
 /// A Ghostty colour value: hex, or a [`NAMED`] colour in any case and spacing (as X11's).
-fn parse_color(s: &str) -> Option<Color32> {
+fn parse_color(s: &str) -> Option<Rgba> {
     parse_hex(s).or_else(|| {
         let key: String = s
             .chars()
@@ -111,7 +111,7 @@ fn parse_color(s: &str) -> Option<Color32> {
         NAMED
             .iter()
             .find(|(n, _)| *n == key)
-            .map(|&(_, v)| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+            .map(|&(_, v)| Rgba::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
     })
 }
 
@@ -308,7 +308,7 @@ fn component(entries: &[(String, Value)], key: &str) -> Option<u8> {
     Some((v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-fn color_of(entries: &[(String, Value)], name: &str) -> Option<Color32> {
+fn color_of(entries: &[(String, Value)], name: &str) -> Option<Rgba> {
     let dark = format!("{name} (Dark)");
     let find = |n: &str| {
         entries.iter().find_map(|(k, v)| match v {
@@ -317,7 +317,7 @@ fn color_of(entries: &[(String, Value)], name: &str) -> Option<Color32> {
         })
     };
     let inner = find(name).or_else(|| find(&dark))?;
-    Some(Color32::from_rgb(
+    Some(Rgba::from_rgb(
         component(inner, "Red Component")?,
         component(inner, "Green Component")?,
         component(inner, "Blue Component")?,
@@ -346,7 +346,7 @@ pub fn parse_itermcolors(text: &str) -> ImportedColors {
     c
 }
 
-fn hex(c: Color32) -> String {
+fn hex(c: Rgba) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 

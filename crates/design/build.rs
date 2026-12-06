@@ -23,7 +23,7 @@ fn rasterise(svg: &str, px: u32) -> Vec<u8> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px).expect("pixmap");
     let transform = resvg::tiny_skia::Transform::from_translate(dx, dy).pre_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    // tiny-skia stores premultiplied alpha; egui's `from_rgba_unmultiplied` wants straight.
+    // tiny-skia stores premultiplied alpha; `logos::raster` hands out straight alpha.
     pixmap
         .pixels()
         .iter()

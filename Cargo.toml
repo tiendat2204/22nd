@@ -8,6 +8,7 @@ members = [
     "crates/daemon",
     "crates/git",
     "crates/core",
+    "crates/design",
     "crates/app",
     "crates/ui",
     "crates/accounts",

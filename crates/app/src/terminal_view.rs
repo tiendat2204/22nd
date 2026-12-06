@@ -1909,9 +1909,10 @@ mod tests {
     /// themes: the cache starts over rather than reuse the other's colours.
     #[test]
     fn contrast_cache_keys_by_theme_not_name() {
+        use twenty2nd_ui::theme::egui_of;
         use twenty2nd_ui::themes::{find, untinted};
-        let moss = find("moss").unwrap();
-        let plain = untinted(moss);
+        let moss = egui_of(find("moss").unwrap());
+        let plain = egui_of(untinted(moss.src));
         assert_eq!(moss.name, plain.name);
         let mut cache = ContrastCache::default();
         cache.lift(moss, Color32::from_gray(0x55), Color32::from_gray(0x20));

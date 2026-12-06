@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, pos2, Align, Color32, Layout, Painter, Rect, Sense, UiBuilder};
 use twenty2nd_ui::badge::{badge, badge_width, AgentState, BadgeKind};
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::hline;
@@ -673,7 +674,7 @@ fn usage_part(ui: &mut egui::Ui, u: &ProviderUsage, paint: Paint) {
 
 fn sep(ui: &mut egui::Ui) {
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
-    text(ui, "│", COLOR_G3);
+    text(ui, "│", c32(COLOR_G3));
     ui.add_space(LAYOUT_STATUS_PAD - BADGE_SPACING);
 }
 
