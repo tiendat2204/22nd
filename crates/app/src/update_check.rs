@@ -395,6 +395,9 @@ pub enum UpdateState {
 
 struct Inner {
     state: UpdateState,
+    /// A check asked for while one was running (the owner switched channel): run once the
+    /// running one ends, which then publishes nothing of its own.
+    pending: Option<(UpdateChannel, u64)>,
     finished: Option<LastCheck>,
     /// Time of the last successful check (restored or fresh), shown beside a failure.
     last_ok: Option<u64>,
@@ -427,12 +430,81 @@ fn run_check(source: &dyn ReleaseSource, c: UpdateChannel) -> Result<String, Che
     Ok(tag)
 }
 
+type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
+
+fn call(wake: &Wake) {
+    (wake.lock().unwrap_or_else(|e| e.into_inner()))();
+}
+
+/// Run one check for `c` on its own thread (the state is already `Checking`).
+fn start(
+    source: Arc<dyn ReleaseSource>,
+    inner: Arc<Mutex<Inner>>,
+    c: UpdateChannel,
+    now_unix: u64,
+    wake: Wake,
+) {
+    let job_source = Arc::clone(&source);
+    let job_inner = Arc::clone(&inner);
+    let job_wake = Arc::clone(&wake);
+    let job = move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_check(job_source.as_ref(), c)
+        }))
+        .unwrap_or(Err(CheckError::Offline));
+        let next = {
+            let mut g = lock(&job_inner);
+            let next = g.pending.take().filter(|(p, _)| *p != c);
+            match result.and_then(|tag| outcome_state(&tag, now_unix).map(|s| (tag, s))) {
+                Ok((tag, state)) => {
+                    g.last_ok = Some(now_unix);
+                    g.finished = Some(LastCheck {
+                        at_unix: now_unix,
+                        channel: c,
+                        latest_tag: tag,
+                    });
+                    if next.is_none() {
+                        g.state = state;
+                    }
+                }
+                Err(error) => {
+                    if next.is_none() {
+                        g.state = UpdateState::Failed {
+                            error,
+                            at_unix: g.last_ok,
+                        }
+                    }
+                }
+            }
+            next
+        };
+        match next {
+            Some((p, at)) => start(job_source, job_inner, p, at, job_wake),
+            None => call(&job_wake),
+        }
+    };
+    if std::thread::Builder::new()
+        .name("update-check".into())
+        .spawn(job)
+        .is_err()
+    {
+        let mut g = lock(&inner);
+        g.state = UpdateState::Failed {
+            error: CheckError::Offline,
+            at_unix: g.last_ok,
+        };
+        drop(g);
+        call(&wake);
+    }
+}
+
 impl UpdateChecker {
     pub fn new(source: Arc<dyn ReleaseSource>) -> Self {
         UpdateChecker {
             source,
             inner: Arc::new(Mutex::new(Inner {
                 state: UpdateState::NotChecked,
+                pending: None,
                 finished: None,
                 last_ok: None,
             })),
@@ -463,61 +535,28 @@ impl UpdateChecker {
         }
     }
 
-    /// Start a check on its own thread; does nothing while one is running. `wake` runs once the
-    /// state changed, also when the thread could not be started.
+    /// Start a check on its own thread. While one is running, the request waits: when the
+    /// running check ends, the latest waiting channel is checked and the running check's
+    /// state is not shown (it answered for a channel no longer asked about). `wake` runs once
+    /// the state changed, also when the thread could not be started.
     pub fn check(&self, c: UpdateChannel, now_unix: u64, wake: impl Fn() + Send + 'static) {
-        let wake = Arc::new(Mutex::new(wake));
-        let job_wake = Arc::clone(&wake);
         {
             let mut g = lock(&self.inner);
             if g.state == UpdateState::Checking {
+                g.pending = Some((c, now_unix));
                 return;
             }
             g.state = UpdateState::Checking;
+            g.pending = None;
         }
-        let source = Arc::clone(&self.source);
-        let inner = Arc::clone(&self.inner);
-        let job = move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_check(source.as_ref(), c)
-            }))
-            .unwrap_or(Err(CheckError::Offline));
-            {
-                let mut g = lock(&inner);
-                match result.and_then(|tag| outcome_state(&tag, now_unix).map(|s| (tag, s))) {
-                    Ok((tag, state)) => {
-                        g.state = state;
-                        g.last_ok = Some(now_unix);
-                        g.finished = Some(LastCheck {
-                            at_unix: now_unix,
-                            channel: c,
-                            latest_tag: tag,
-                        });
-                    }
-                    Err(error) => {
-                        g.state = UpdateState::Failed {
-                            error,
-                            at_unix: g.last_ok,
-                        }
-                    }
-                }
-            }
-            (job_wake.lock().unwrap_or_else(|e| e.into_inner()))();
-        };
-        let inner = Arc::clone(&self.inner);
-        if std::thread::Builder::new()
-            .name("update-check".into())
-            .spawn(job)
-            .is_err()
-        {
-            let mut g = lock(&inner);
-            g.state = UpdateState::Failed {
-                error: CheckError::Offline,
-                at_unix: g.last_ok,
-            };
-            drop(g);
-            (wake.lock().unwrap_or_else(|e| e.into_inner()))();
-        }
+        let wake: Wake = Arc::new(Mutex::new(Box::new(wake)));
+        start(
+            Arc::clone(&self.source),
+            Arc::clone(&self.inner),
+            c,
+            now_unix,
+            wake,
+        );
     }
 
     pub fn state(&self) -> UpdateState {
@@ -877,6 +916,44 @@ mod tests {
         gate.wait();
         assert_eq!(settle(&c), UpdateState::UpToDate { at_unix: 1 });
         assert_eq!(f.urls.lock().unwrap().len(), 1);
+    }
+
+    /// Switching channel while a check runs: the old channel's result is not shown as the
+    /// new channel's, and the new channel is checked once the running check ends.
+    #[test]
+    fn channel_switch_during_a_check_checks_the_new_channel() {
+        let gate = Arc::new(Barrier::new(2));
+        let f = Arc::new(Fake {
+            urls: Mutex::default(),
+            reply: Mutex::new(Ok((200, br#"{"tag_name":"v0.0.1"}"#.to_vec()))),
+            gate: Some(gate.clone()),
+        });
+        let c = UpdateChecker::new(f.clone());
+        c.check(UpdateChannel::Stable, 1, || {});
+        c.check(UpdateChannel::Preview, 2, || {});
+        gate.wait();
+        // The Preview request should follow on its own and wait at the gate too; release it
+        // from a helper thread so a missing request fails the test instead of hanging it.
+        let g = gate.clone();
+        std::thread::spawn(move || g.wait());
+        let t = Instant::now();
+        while f.urls.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = settle(&c);
+        let urls = f.urls.lock().unwrap().clone();
+        assert_eq!(
+            urls,
+            vec![
+                endpoint(UpdateChannel::Stable).to_owned(),
+                endpoint(UpdateChannel::Preview).to_owned()
+            ]
+        );
+        assert_ne!(
+            c.state(),
+            UpdateState::UpToDate { at_unix: 1 },
+            "Stable's result shown"
+        );
     }
 
     #[test]

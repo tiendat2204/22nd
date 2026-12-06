@@ -517,7 +517,9 @@ pub fn titled_button_row(
         let disabled = *kind == ButtonKind::Disabled;
         let resp = ui.interact(
             b,
-            Id::unique(("22nd-settings-btn", label, i)),
+            // Keyed by the card too: two cards may draw a row with the same label (Accounts:
+            // "Add account" for Claude and for Codex), and card children share their ui id.
+            Id::unique(("22nd-settings-btn", label, i, rows.cards)),
             if disabled {
                 Sense::hover()
             } else {
@@ -622,6 +624,59 @@ mod tests {
             }
         }
         v
+    }
+
+    /// Two cards with a same-label button row (Accounts: "Add account" for Claude and Codex):
+    /// each button gets its own id, so the first stays clickable.
+    #[test]
+    fn same_label_buttons_in_two_cards_are_both_clickable() {
+        let ctx = Context::default();
+        let mut hit = [false; 2];
+        let draw = |ui: &mut Ui, hit: &mut [bool; 2], at: &mut Vec<Rect>| {
+            let mut rows = Rows::new("");
+            for slot in hit.iter_mut() {
+                card(ui, &mut rows, |ui, rows| {
+                    let before = ui.cursor().min;
+                    if button_row(
+                        ui,
+                        rows,
+                        "Add account",
+                        None,
+                        &[("Add…", ButtonKind::Primary)],
+                    )
+                    .is_some()
+                    {
+                        *slot = true;
+                    }
+                    let right = ui.max_rect().max.x;
+                    at.push(Rect::from_min_max(before, pos2(right, ui.cursor().min.y)));
+                });
+            }
+        };
+        let mut at = Vec::new();
+        pass(&ctx, vec![], &mut |ui| draw(ui, &mut hit, &mut at));
+        // The button sits at the right end of the first card's row.
+        let row = at[0];
+        let p = pos2(row.max.x - 30.0, row.center().y);
+        let press = |pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![Event::PointerMoved(p)],
+            vec![press(true)],
+            vec![press(false)],
+        ] {
+            let mut at = Vec::new();
+            pass(&ctx, events, &mut |ui| draw(ui, &mut hit, &mut at));
+        }
+        assert_eq!(
+            hit,
+            [true, false],
+            "the first card's button must take the click"
+        );
     }
 
     #[test]

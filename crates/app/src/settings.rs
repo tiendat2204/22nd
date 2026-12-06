@@ -299,6 +299,11 @@ impl Settings {
                 let bad = root.join("settings.json.bad");
                 if let Err(e) = std::fs::rename(&path, &bad) {
                     eprintln!("22nd: moving a damaged settings.json aside failed: {e}");
+                    // The damaged file is still the only copy: never save over it this run.
+                    return Settings {
+                        unreadable: true,
+                        ..Settings::default()
+                    };
                 }
                 Settings::default()
             }
@@ -619,6 +624,21 @@ mod tests {
         let bad = dir.path().join("settings.json.bad");
         assert_eq!(std::fs::read(bad).unwrap(), bytes);
         assert!(!Settings::path(dir.path()).exists());
+    }
+
+    /// A damaged file that cannot be moved aside (here a folder already named
+    /// `settings.json.bad`) must not be overwritten by the next save.
+    #[test]
+    fn damaged_file_that_cannot_be_moved_is_never_saved_over() {
+        let dir = tempdir();
+        write(dir.path(), "not json");
+        std::fs::create_dir(dir.path().join("settings.json.bad")).unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.unreadable, "saving would destroy the only copy");
+        assert_eq!(
+            std::fs::read_to_string(Settings::path(dir.path())).unwrap(),
+            "not json"
+        );
     }
 
     /// Review A1: a file that exists but cannot be read (here a folder in its place; a
