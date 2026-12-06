@@ -19,6 +19,7 @@ use twenty2nd_term::Size;
 
 use crate::accounts::panel::AccountsPanel;
 use crate::accounts::session_accounts::AgentAccounts;
+use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::terminal::TerminalState;
@@ -64,7 +65,7 @@ pub struct Tick {
     pub repaint_after: Option<Duration>,
     /// Sessions whose terminal state went this tick: the frontend drops their views.
     pub removed: Vec<SessionId>,
-    /// Status-line messages set this tick (the latest is also in `message`).
+    /// The latest status-line message, if it changed this tick (it is also in `message`).
     pub messages: Vec<String>,
 }
 
@@ -527,6 +528,30 @@ impl WorkspaceCore {
         self.terminals.get_mut(&id)
     }
 
+    /// Session `id`'s terminal state, made (for `platform`) when its pane is first drawn.
+    pub fn terminal_or_insert(&mut self, id: SessionId, platform: Platform) -> &mut TerminalState {
+        self.terminals.entry(id).or_insert_with(|| {
+            let mut s = TerminalState::new(id);
+            s.set_platform(platform);
+            s
+        })
+    }
+
+    /// The first selection (and its shell) once the snapshot is in, the epoch known and the
+    /// account shims settled, so the first shell gets them too. Runs once.
+    pub fn maybe_start(&mut self) {
+        if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
+            self.started = true;
+            self.initial_selection();
+        }
+    }
+
+    /// The run clock [`Self::tick`] uses (seconds since this core was made): build `now` for
+    /// [`Self::run_age`] with it.
+    pub fn clock(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.tick_origin).as_secs_f64()
+    }
+
     /// The sessions that have a terminal state (the frontend keeps a view for each).
     pub fn terminal_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.terminals.keys().copied()
@@ -556,9 +581,10 @@ impl WorkspaceCore {
     }
 
     /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`],
-    /// [`Self::tick_sessions`], [`Self::update_pane_statuses`] (`focused` counts only while
-    /// the window is focused) and [`Self::maybe_save`]. The window gaining focus forces a
-    /// refresh; the run clock is seconds since this core was made.
+    /// [`Self::tick_sessions`], [`Self::maybe_start`], [`Self::update_pane_statuses`]
+    /// (`focused` counts only while the window is focused) and [`Self::maybe_save`]. The
+    /// window gaining focus forces a refresh and tells the accounts; the run clock is
+    /// [`Self::clock`].
     pub fn tick(&mut self, now: Instant, focused: Option<SessionId>, window_focused: bool) -> Tick {
         let before: BTreeSet<SessionId> = self.terminals.keys().copied().collect();
         let message = self.message.clone();
@@ -566,10 +592,12 @@ impl WorkspaceCore {
         tick.wait(self.tick_jobs());
         let focus_gained = window_focused && !self.window_was_focused;
         self.window_was_focused = window_focused;
+        if focus_gained {
+            self.accounts.on_focus_gained();
+        }
         tick.wait(self.tick_sessions(now, focus_gained));
-        let clock = now
-            .saturating_duration_since(self.tick_origin)
-            .as_secs_f64();
+        self.maybe_start();
+        let clock = self.clock(now);
         self.update_pane_statuses(focused.filter(|_| window_focused), clock);
         tick.wait(self.maybe_save(now));
         tick.removed = before

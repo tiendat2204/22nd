@@ -74,13 +74,11 @@ fn rig() -> Rig {
 }
 
 impl Rig {
-    /// `rig()` once the snapshot is in and the first worktree has its shell, as the app
-    /// starts (it selects after the first snapshot).
+    /// `rig()` once `tick` has started it: the snapshot is in and the first worktree has
+    /// its shell.
     fn started() -> Rig {
         let mut r = rig();
-        r.until(|c| c.snapshot.loaded);
-        r.core.started = true;
-        r.core.initial_selection();
+        r.until(|c| c.started);
         r.settle();
         r
     }
@@ -306,7 +304,8 @@ fn details_poll_every_second() {
 #[test]
 fn save_debounces_one_second() {
     assert_eq!(SAVE_DEBOUNCE, Duration::from_secs(1));
-    let mut r = rig();
+    // Started first, so the start's own layout change is not the one timed here.
+    let mut r = Rig::started();
     let path = r.dir.path().join("layout.json");
     r.core.save_now();
     std::fs::remove_file(&path).unwrap();
@@ -339,4 +338,26 @@ fn tick_reports_removed_sessions() {
     let removed = r.until(|c| !c.terminals.contains_key(&id));
     assert_eq!(removed, vec![id]);
     assert!(r.core.terminal_ids().next().is_none());
+}
+
+#[test]
+fn tick_alone_starts_and_selects_the_first_worktree() {
+    let mut r = rig();
+    assert!(!r.core.started);
+    r.until(|c| c.started && c.layout.selected.is_some());
+    assert_eq!(r.core.layout.selected.as_deref(), Some(Path::new("/r/app")));
+    r.settle();
+    let tab = r.tab_sessions();
+    assert_eq!(tab.len(), 1, "the first worktree gets its shell");
+    assert!(!is_provisional(tab[0]));
+    assert!(r.core.attached.contains(&tab[0]));
+}
+
+#[test]
+fn clock_counts_seconds_since_the_core_was_made() {
+    let r = rig();
+    let a = r.core.clock(Instant::now());
+    let b = r.core.clock(Instant::now() + Duration::from_secs(2));
+    assert!(a >= 0.0);
+    assert!((b - a - 2.0).abs() < 0.5, "{a} {b}");
 }

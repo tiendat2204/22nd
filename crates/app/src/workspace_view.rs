@@ -43,7 +43,6 @@ use crate::theme::{self, t, Scheme};
 use crate::theme_store::ThemeStore;
 use crate::update_check::{self, UpdateChecker, UpdateState};
 use twenty2nd_client::workspace::DiffStat;
-use twenty2nd_core::terminal::TerminalState;
 use twenty2nd_ui::badge::AgentState as BadgeAgent;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::icons::Icon;
@@ -540,14 +539,7 @@ impl WorkspaceView {
         self.sync_views();
         self.notify_tick(&ctx, now);
         // The first shell waits for the account shims (a quick install), so it gets them too.
-        if self.core.snapshot.loaded
-            && !self.core.started
-            && !self.core.epoch_pending
-            && self.core.accounts.settled()
-        {
-            self.core.started = true;
-            self.core.initial_selection();
-        }
+        self.core.maybe_start();
 
         // Cmd+Q quits from anywhere, dialog or not.
         if ui.input(|i| {
@@ -2234,16 +2226,11 @@ impl WorkspaceView {
             let band_here = self.accounts_band_here();
             // A session's state and view are made together (a state the core dropped and
             // made again never meets an older view).
-            let state = match self.core.terminals.entry(session) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    self.views
-                        .insert(session, TerminalView::new(Arc::clone(&backend)));
-                    let mut s = TerminalState::new(session);
-                    s.set_platform(platform);
-                    e.insert(s)
-                }
-            };
+            if self.core.terminal(session).is_none() {
+                self.views
+                    .insert(session, TerminalView::new(Arc::clone(&backend)));
+            }
+            let state = self.core.terminal_or_insert(session, platform);
             let view = self
                 .views
                 .entry(session)
