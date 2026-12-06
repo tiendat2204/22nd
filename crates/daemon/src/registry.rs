@@ -352,6 +352,15 @@ impl Registry {
     pub fn insert_adopted(&self, info: SessionInfo, session: Session) {
         let id = info.id;
         let entry = self.entry_for(id, session, info.tag, info.size);
+        {
+            // The restored title (a spinner, say) was set before this probe existed. Read it
+            // under the probe lock: a newer title takes the same lock after updating it, so
+            // it cannot be overwritten by this replay.
+            let mut probe = lock(&entry.probe);
+            if let Some(title) = entry.session.title() {
+                probe.on_event(&twenty2nd_term::TermEvent::Title(title), Instant::now());
+            }
+        }
         log(format_args!("adopt id={id}"));
         {
             let mut inner = lock(&self.inner);
@@ -1105,6 +1114,54 @@ mod tests {
         );
         registry.kill(a).unwrap();
         registry.kill(b).unwrap();
+    }
+
+    /// Probe that records every title it was told about.
+    struct TitleProbe(Arc<Mutex<Vec<String>>>);
+    impl StatusProbe for TitleProbe {
+        fn on_output(&mut self, _now: Instant) {}
+        fn on_input(&mut self, _now: Instant) {}
+        fn on_event(&mut self, event: &twenty2nd_term::TermEvent, _now: Instant) {
+            if let twenty2nd_term::TermEvent::Title(t) = event {
+                lock(&self.0).push(t.clone());
+            }
+        }
+        fn poll(&mut self, _fg: Option<i32>, _now: Instant) -> twenty2nd_proto::AgentStatus {
+            Default::default()
+        }
+    }
+
+    /// Daemon audit item 14: an adopted session's probe starts from the restored title (a
+    /// spinner title present at takeover means Running), not from nothing.
+    #[test]
+    fn adopted_probe_sees_restored_title() {
+        let old = Registry::new(1, null_probe_factory());
+        let size = Size { cols: 80, rows: 24 };
+        let id = old
+            .spawn(
+                sh("printf '\\033]0;\\342\\240\\213 work\\007'; exec cat"),
+                size,
+            )
+            .unwrap();
+        let start = Instant::now();
+        while !old.list().iter().any(|s| s.id == id && s.title.is_some()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "title never set");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frozen = old.freeze_all();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let factory: ProbeFactory = Arc::new({
+            let seen = Arc::clone(&seen);
+            move || Box::new(TitleProbe(Arc::clone(&seen)))
+        });
+        let new = Registry::new(1, factory);
+        for (info, f) in frozen {
+            new.insert_adopted(info, Session::adopt(f).unwrap());
+        }
+        assert_eq!(*lock(&seen), vec!["\u{280B} work".to_owned()]);
+        let (tx, rx) = mpsc::channel();
+        new.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 
     /// Hardening R2: `list` stays complete through a takeover: before the sessions are taken
