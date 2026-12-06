@@ -37,6 +37,10 @@ use twenty2nd_term::{Screen, SearchOpts, Size};
 use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a spawn refused by a draining daemon keeps being retried: a takeover is bounded
+/// by its step timeouts (a kill in progress first, then one step plus adoption).
+const DRAIN_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+const DRAIN_RETRY: Duration = Duration::from_millis(100);
 /// A kill is answered once the process tree is gone: up to the daemon's 1 s SIGHUP grace plus
 /// 2 s to confirm a SIGKILL, with margin.
 const KILL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -206,16 +210,29 @@ enum SessionCommand {
 /// Write `msg` on the current connection; on failure drop it so the reader reconnects.
 fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Result<()> {
     let Some(stream) = writer.as_mut() else {
-        bail!("not connected to the daemon");
+        return Err(ConnectionError("not connected to the daemon".into()).into());
     };
     if let Err(e) = write_frame(stream, msg) {
         // Let the reader notice and reconnect.
         let _ = stream.shutdown(Shutdown::Both);
         *writer = None;
-        bail!("daemon connection failed: {e}");
+        return Err(ConnectionError(format!("daemon connection failed: {e}")).into());
     }
     Ok(())
 }
+
+/// A request failed because the connection was down or dropped before the answer (not
+/// because the daemon refused it).
+#[derive(Debug)]
+struct ConnectionError(String);
+
+impl std::fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConnectionError {}
 
 /// (epoch asked in, when, answer)
 type CachedDetail = (u64, Instant, Option<SessionDetail>);
@@ -372,7 +389,9 @@ impl Shared {
                 lock(&self.pending).remove(&req);
                 bail!("daemon did not answer within {} s", timeout.as_secs())
             }
-            Err(RecvTimeoutError::Disconnected) => bail!("daemon connection lost"),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(ConnectionError("daemon connection lost".into()).into())
+            }
         }
     }
 
@@ -819,6 +838,33 @@ impl DaemonClient {
         }
     }
 
+    /// One spawn request.
+    fn spawn_once(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        // The size the session will really run at (the daemon clamps the same way).
+        let size = clamp_size(size);
+        let tag = spec.tag.clone();
+        match self
+            .shared
+            .request(|req| ClientMsg::Spawn { req, spec, size })?
+        {
+            DaemonMsg::Spawned { session, .. } => {
+                // The daemon's `Info` may still be in flight; know the session right away.
+                lock(&self.shared.infos)
+                    .entry(session)
+                    .or_insert_with(|| SessionInfo {
+                        id: session,
+                        tag,
+                        title: None,
+                        size,
+                        exit: None,
+                        status: Default::default(),
+                    });
+                Ok(session)
+            }
+            _ => bail!("daemon sent an unexpected reply to Spawn"),
+        }
+    }
+
     fn unscoped(&self) -> EpochScoped<'_> {
         EpochScoped {
             shared: &self.shared,
@@ -1011,29 +1057,38 @@ impl Drop for DaemonClient {
 }
 
 impl Backend for DaemonClient {
+    /// Retried while a takeover drains the daemon (it refuses spawns for that moment): until
+    /// the takeover is over, at most [`DRAIN_RETRY_TIMEOUT`]. Retried only while that is
+    /// certain: the daemon said it is draining, or the connection to that same daemon dropped
+    /// (it exits once the new daemon took over, and refused this spawn until then). A
+    /// reconnect into another epoch (another daemon, not an upgrade) ends the retry.
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
-        // The size the session will really run at (the daemon clamps the same way).
-        let size = clamp_size(size);
-        let tag = spec.tag.clone();
-        match self
-            .shared
-            .request(|req| ClientMsg::Spawn { req, spec, size })?
-        {
-            DaemonMsg::Spawned { session, .. } => {
-                // The daemon's `Info` may still be in flight; know the session right away.
-                lock(&self.shared.infos)
-                    .entry(session)
-                    .or_insert_with(|| SessionInfo {
-                        id: session,
-                        tag,
-                        title: None,
-                        size,
-                        exit: None,
-                        status: Default::default(),
-                    });
-                Ok(session)
+        let deadline = Instant::now() + DRAIN_RETRY_TIMEOUT;
+        // (pid, epoch) of the daemon that said it was draining.
+        let mut draining: Option<(u32, Option<u64>)> = None;
+        loop {
+            let at = (self.daemon_pid(), self.epoch());
+            let err = match self.spawn_once(spec.clone(), size) {
+                Ok(id) => return Ok(id),
+                Err(e) => e,
+            };
+            let retry = if err.to_string() == twenty2nd_proto::DAEMON_DRAINING {
+                draining = Some(at);
+                true
+            } else {
+                err.is::<ConnectionError>() && draining.is_some_and(|(pid, _)| pid == at.0)
+            };
+            if !retry || Instant::now() >= deadline {
+                return Err(err);
             }
-            _ => bail!("daemon sent an unexpected reply to Spawn"),
+            std::thread::sleep(DRAIN_RETRY);
+            while self.connection() == ConnectionState::Reconnecting && Instant::now() < deadline {
+                std::thread::sleep(DRAIN_RETRY);
+            }
+            let same_lineage = draining.is_some_and(|(_, epoch)| epoch == self.epoch());
+            if self.connection() != ConnectionState::Connected || !same_lineage {
+                return Err(err);
+            }
         }
     }
 

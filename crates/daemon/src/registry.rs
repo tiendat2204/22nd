@@ -299,7 +299,7 @@ impl Registry {
         let id = {
             let mut inner = lock(&self.inner);
             if inner.draining {
-                bail!("the daemon is being upgraded; try again in a moment");
+                bail!(twenty2nd_proto::DAEMON_DRAINING);
             }
             let id = inner.next_id;
             inner.next_id += 1;
