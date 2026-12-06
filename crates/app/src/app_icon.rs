@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-pub use twenty2nd_core::prefs::app_icon::{effective, startup_variant, AppIcon, Variant};
+pub use twenty2nd_core::prefs::app_icon::{effective, startup_variant, AppIcon, IconSink, Variant};
 
 /// The variant's PNG at 256 or 512 px (anything else is the 256 one).
 pub fn png(v: Variant, px: u32) -> &'static [u8] {
@@ -34,15 +34,12 @@ pub fn icon_data(v: Variant) -> egui::IconData {
     eframe::icon_data::from_png_bytes(png(v, px)).unwrap_or_default()
 }
 
-/// Where an icon goes.
-pub trait IconSink {
-    fn set(&mut self, ctx: &egui::Context, v: Variant);
-}
-
 /// The running platform's way of changing the icon.
 pub struct PlatformSink;
 
 impl IconSink for PlatformSink {
+    type Ctx = egui::Context;
+
     #[cfg(target_os = "macos")]
     fn set(&mut self, _ctx: &egui::Context, v: Variant) {
         use objc2::{AnyThread, MainThreadMarker};
@@ -72,16 +69,18 @@ impl IconSink for PlatformSink {
 /// Settings tile textures once the General page has stopped drawing.
 #[derive(Debug, Default)]
 pub struct IconSync {
-    applied: Option<Variant>,
+    inner: twenty2nd_core::prefs::app_icon::IconSync,
 }
 
 impl IconSync {
-    pub fn sync(&mut self, ctx: &egui::Context, want: Variant, sink: &mut dyn IconSink) {
+    pub fn sync(
+        &mut self,
+        ctx: &egui::Context,
+        want: Variant,
+        sink: &mut dyn IconSink<Ctx = egui::Context>,
+    ) {
         release_stale(ctx);
-        if self.applied != Some(want) {
-            self.applied = Some(want);
-            sink.set(ctx, want);
-        }
+        self.inner.sync(ctx, want, sink);
     }
 }
 
@@ -168,6 +167,7 @@ mod tests {
     #[derive(Default)]
     struct Fake(Vec<Variant>);
     impl IconSink for Fake {
+        type Ctx = egui::Context;
         fn set(&mut self, _ctx: &egui::Context, v: Variant) {
             self.0.push(v);
         }

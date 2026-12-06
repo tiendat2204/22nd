@@ -21,15 +21,8 @@ use crate::workspace_view::tilde;
 use twenty2nd_ui::theme::t;
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &[
-    "Updates",
-    "Update channel",
-    "Check for updates automatically",
-    "App icon",
-    "Reopen tabs and panes on launch",
-    "Keep the computer awake while agents run",
-    "Data folder",
-];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::GENERAL_LABELS;
 
 /// The program and arguments that open `path` in the file manager.
 pub fn reveal_command(path: &Path, p: Platform) -> (String, Vec<OsString>) {
