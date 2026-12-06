@@ -123,10 +123,14 @@ fn start_view(
     view.set_notify(workspace_view::notify_glue::NotifyGlue::start(&paths.root));
     if let Some(home) = wiring::accounts(paths) {
         let probe = accounts_panel::login_path_probe();
-        let mut panel = accounts_panel::AccountsPanel::start(ctx, Arc::clone(&home), probe.clone());
+        let mut panel = accounts_panel::AccountsPanel::start(
+            egui_adapt::waker(ctx),
+            Arc::clone(&home),
+            probe.clone(),
+        );
         // One quota thread for the whole run; it repaints the UI only when a report lands.
         panel.set_usage(quota::start_service(
-            ctx,
+            egui_adapt::waker(ctx),
             paths.root.clone(),
             home,
             panel.source().clone(),

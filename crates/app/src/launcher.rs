@@ -719,7 +719,7 @@ impl Launcher {
                         Align2::RIGHT_CENTER,
                         &detail,
                         fonts::body(),
-                        choice.detail_color,
+                        twenty2nd_ui::color::c32(choice.detail_color),
                     );
                     let name = draw::fit_width(
                         ui.painter(),

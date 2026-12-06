@@ -4947,7 +4947,12 @@ mod tests {
                 });
                 let probe: crate::accounts_panel::PathProbe =
                     Arc::new(move || Some(login_bin.clone().into_os_string()));
-                view.set_accounts(AccountsPanel::start_with(&ctx, home, probe, startup));
+                view.set_accounts(AccountsPanel::start_with(
+                    crate::egui_adapt::waker(&ctx),
+                    home,
+                    probe,
+                    startup,
+                ));
             }
             Harness {
                 ctx,

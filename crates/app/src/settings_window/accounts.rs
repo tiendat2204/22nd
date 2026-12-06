@@ -1,6 +1,6 @@
 //! The Accounts page (spec section 7): the accounts screen's flows (log in, Use / In use,
 //! manage, remove, re-share, quota switches) drawn with the Settings rows by
-//! [`AccountsPanel::page_ui`](crate::accounts_panel::AccountsPanel::page_ui), plus the quota
+//! [`accounts_panel::page_ui`](crate::accounts_panel::page_ui), plus the quota
 //! options kept in `settings.json`.
 
 use eframe::egui;
@@ -19,7 +19,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
         // The Keychain holds Claude's token on macOS only.
         keychain_row: cx.platform == Platform::Mac,
     };
-    cx.accounts.page_ui(ui, cx.rows, &mut options);
+    crate::accounts_panel::page_ui(cx.accounts, ui, cx.rows, &mut options);
     cx.settings.show_quota_in_status_bar = options.show_in_status_bar;
     cx.settings.quota_warning_level = options.warning_level;
 }

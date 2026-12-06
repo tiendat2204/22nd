@@ -73,25 +73,7 @@ pub struct StatusModel {
     pub notify: Option<NotifyChip>,
 }
 
-/// State behind the chip and its menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NotifyChip {
-    /// The power assertion is held right now.
-    pub held: bool,
-    pub keep_awake: bool,
-    pub notifications: bool,
-    pub claude: bool,
-    pub codex: bool,
-}
-
-/// A click in the chip's menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusAction {
-    KeepAwake,
-    Notifications,
-    Claude,
-    Codex,
-}
+pub use twenty2nd_core::notify::{NotifyChip, StatusAction};
 
 /// One item of a segment, left to right.
 #[derive(Debug, Clone, PartialEq)]
