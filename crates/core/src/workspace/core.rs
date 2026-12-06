@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use twenty2nd_accounts::Tool;
@@ -22,14 +22,21 @@ use crate::accounts::session_accounts::AgentAccounts;
 use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::launcher::Launcher;
+use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
+use crate::prefs::update_check::{self, UpdateChecker};
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
+use crate::workspace::commands::ChangesTarget;
+use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::frame_cache::FrameCache;
+use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
+use twenty2nd_design::theme::Scheme;
 
 pub const SESSIONS_POLL: Duration = Duration::from_millis(500);
 pub const AGENT_POLL: Duration = Duration::from_secs(1);
@@ -170,6 +177,46 @@ pub struct WorkspaceCore {
     pub waker: Waker,
     /// What the frontend laid out last frame (it writes this after its layout).
     pub cache: FrameCache,
+    /// `settings.json`, shared with the Settings window; read once per frame into `prefs`.
+    pub settings: SharedSettings,
+    /// Where `settings.json` is saved; `None` until `set_settings` (nothing is written).
+    pub settings_root: Option<PathBuf>,
+    /// The settings as of the top of this frame (scheme resolved through `scheme_override`).
+    pub prefs: Prefs,
+    /// `TWENTY2ND_SCHEME` when set: it beats the saved scheme. Tests clear it.
+    pub scheme_override: Option<Scheme>,
+    /// When a settings change started the save debounce.
+    pub settings_changed_at: Option<Instant>,
+    /// The update check (General's card, the ⚙ badge and popover row).
+    pub updates: UpdateChecker,
+    /// The terminals run in this process (no daemon): the Settings daemon row says so.
+    pub in_process: bool,
+    /// Glass shows this frame (the window clears to transparent over the blur): the sidebar
+    /// and title row take the translucent tint, the pane region an opaque fill. Set by the app.
+    pub glass: bool,
+    /// The Settings window is a sheet over this window (not a window of its own), so its
+    /// accounts bands take this window's keys. The frontend says which.
+    pub settings_sheet: bool,
+    /// The selection moved by keyboard: scroll the sidebar to it on the next draw.
+    pub reveal_selected: bool,
+    /// The modal dialog on screen, if any.
+    pub dialog: Option<Dialog>,
+    /// The quick-open launcher, while open.
+    pub launcher: Option<Launcher>,
+    /// The group whose `+` it hangs under.
+    pub launcher_group: Option<GroupId>,
+    /// CHANGES over the main column, while open.
+    pub changes: Option<ChangesTarget>,
+    /// Bumped whenever `changes` is set (opened, moved or closed): the frontend's diff view
+    /// follows it.
+    pub changes_gen: u64,
+    /// Views opened so far (tests count them).
+    pub changes_opens: u64,
+    /// The one worker every CHANGES view reads git on (made on first use).
+    pub changes_jobs: Option<Jobs>,
+    /// The worktree CHANGES should move to, and since when: it retargets once the selection
+    /// has rested for `CHANGES_DEBOUNCE` (stepping through worktrees reads no git).
+    pub changes_retarget: Option<(PathBuf, Instant)>,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -243,6 +290,25 @@ impl WorkspaceCore {
             agent_accounts: Default::default(),
             waker,
             cache: FrameCache::default(),
+            settings: Arc::new(Mutex::new(Settings::default())),
+            settings_root: None,
+            prefs: Prefs::default(),
+            scheme_override: scheme_override(),
+            settings_changed_at: None,
+            // No network until the app hands over the real source (`set_updates`).
+            updates: UpdateChecker::new(Arc::new(update_check::NoSource)),
+            in_process: false,
+            glass: false,
+            settings_sheet: false,
+            reveal_selected: false,
+            dialog: None,
+            launcher: None,
+            launcher_group: None,
+            changes: None,
+            changes_gen: 0,
+            changes_opens: 0,
+            changes_jobs: None,
+            changes_retarget: None,
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -616,10 +682,14 @@ impl WorkspaceCore {
 }
 
 impl Drop for WorkspaceCore {
-    /// A layout change still inside the save debounce is on disk for the next launch.
+    /// A layout or settings change still inside its save debounce is on disk for the next
+    /// launch (the layout first).
     fn drop(&mut self) {
         if self.changed_at.is_some() {
             self.save_now();
+        }
+        if self.settings_changed_at.is_some() {
+            self.save_settings_now();
         }
     }
 }

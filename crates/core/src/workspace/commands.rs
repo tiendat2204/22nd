@@ -1,0 +1,630 @@
+//! [`WorkspaceCore::run`]: what a command does to the workspace, plus the other entry points a
+//! frontend calls with the user's intent (a launcher pick, a sidebar action, a login), the
+//! settings and update check the workspace owns, and the [`Effects`] that only the frontend
+//! can carry out (open its Settings window, close its popover, raise its window).
+
+use std::path::PathBuf;
+use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
+
+use twenty2nd_accounts::{AccountId, Tool};
+use twenty2nd_client::RepoKind;
+
+use crate::accounts::panel::{AccountsPanel, UNAVAILABLE};
+use crate::commands::Command;
+use crate::geom::{vec2, Rect};
+use crate::jobs::Jobs;
+use crate::launcher::{self, Launcher};
+use crate::models::group_geom::BAR_H;
+use crate::models::sidebar::SidebarAction;
+use crate::prefs::settings::{
+    InterfaceStyle, Settings, SharedSettings, TabBarPosition, Visibility,
+};
+use crate::prefs::update_check::{self, UpdateChecker};
+use crate::settings_nav::Page;
+use crate::workspace::core::WorkspaceCore;
+use crate::workspace::groups::{GroupId, Side};
+use crate::workspace::panes::{Dir, Tab};
+use crate::workspace::snapshot::tag_of;
+use crate::workspace::spawn::login_in_new_tab;
+
+/// How long the selection must rest before an open CHANGES view moves to it.
+pub const CHANGES_DEBOUNCE: Duration = Duration::from_millis(200);
+/// How long the settings rest before `settings.json` is written.
+pub const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// The launcher's inset from the top left of the group's panes when it does not hang from a
+/// `+` plate.
+pub const LAUNCHER_INSET: f32 = 12.0;
+/// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
+pub const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
+
+pub fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
+    settings.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What an operation asks of the frontend, beyond the state it changed in the core.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Effects {
+    /// The launcher opened (it is in [`WorkspaceCore::launcher`]): focus its field.
+    pub open_launcher: bool,
+    /// Open the Settings window, on this page (`None`: the page it was on).
+    pub open_settings: Option<Option<Page>>,
+    /// CHANGES opened, closed or moved ([`WorkspaceCore::changes`] says which): the frontend's
+    /// diff view follows it.
+    pub toggle_changes: bool,
+    /// The terminal font size stepped by this much (the settings already hold it).
+    pub font_step: Option<f32>,
+    /// Draw again now.
+    pub repaint: bool,
+    /// Close the ⚙ popover (it hangs off the sidebar, which was hidden).
+    pub close_popover: bool,
+    /// The ⚙ button was pressed: toggle the popover, and when it opens call
+    /// [`WorkspaceCore::popover_opened`].
+    pub toggle_popover: bool,
+    /// Bring the main window in front (a login tab opened in it).
+    pub focus_window: bool,
+}
+
+impl Effects {
+    /// Fold in what a nested operation asked for (the later one wins where both set a value).
+    pub fn merge(&mut self, other: Effects) {
+        self.open_launcher |= other.open_launcher;
+        if other.open_settings.is_some() {
+            self.open_settings = other.open_settings;
+        }
+        self.toggle_changes |= other.toggle_changes;
+        if other.font_step.is_some() {
+            self.font_step = other.font_step;
+        }
+        self.repaint |= other.repaint;
+        self.close_popover |= other.close_popover;
+        self.toggle_popover |= other.toggle_popover;
+        self.focus_window |= other.focus_window;
+    }
+}
+
+/// The worktree CHANGES shows, while open; the frontend draws its diff view over it.
+#[derive(Clone)]
+pub struct ChangesTarget {
+    pub worktree: PathBuf,
+    /// The view's title: the branch, else the path.
+    pub label: String,
+    /// The one worker every CHANGES view reads git on.
+    pub jobs: Jobs,
+}
+
+impl WorkspaceCore {
+    /// Run `command` on the workspace.
+    pub fn run(&mut self, command: Command) -> Effects {
+        let gen = self.changes_gen;
+        let mut fx = self.run_inner(command);
+        fx.toggle_changes |= self.changes_gen != gen;
+        fx
+    }
+
+    fn run_inner(&mut self, command: Command) -> Effects {
+        let mut fx = Effects::default();
+        // CHANGES hides the panes: a close shortcut only dismisses it (never closes a pane
+        // the user cannot see), and other pane commands reveal the panes they act on.
+        if self.changes.is_some() {
+            match command {
+                Command::CloseTab | Command::ClosePane => {
+                    self.close_changes();
+                    return fx;
+                }
+                Command::ToggleChanges
+                | Command::NextWorktree
+                | Command::PrevWorktree
+                | Command::AddRepo
+                | Command::NewWorktree
+                | Command::OpenLauncher
+                | Command::OpenSettings
+                | Command::TermFontBigger
+                | Command::TermFontSmaller
+                | Command::ToggleSidebar => {}
+                _ => self.close_changes(),
+            }
+        }
+        match command {
+            Command::NewTab => self.new_tab(),
+            Command::OpenLauncher => {
+                self.open_launcher(None);
+                fx.open_launcher = self.launcher.is_some();
+            }
+            Command::NewClaudeTab => self.launch_agent(Tool::Claude, None),
+            Command::NewCodexTab => self.launch_agent(Tool::Codex, None),
+            Command::CloseTab => self.request_close_tab(None),
+            Command::ClosePane => self.request_close_pane(),
+            Command::SplitRight => self.split(Dir::Right),
+            Command::SplitDown => self.split(Dir::Down),
+            Command::FocusNextPane | Command::FocusPrevPane => {
+                if let Some(tab) = self.active_tab_mut() {
+                    if command == Command::FocusNextPane {
+                        tab.focus_next();
+                    } else {
+                        tab.focus_prev();
+                    }
+                    self.mark_changed();
+                }
+            }
+            Command::NextTab => self.step_tab(1),
+            Command::PrevTab => self.step_tab(-1),
+            Command::SelectTab(i) => {
+                if self.selected_tabs_mut().is_some_and(|wt| wt.select_tab(i)) {
+                    self.mark_changed();
+                }
+            }
+            Command::SplitGroupRight => self.split_group(Side::Right),
+            Command::SplitGroupDown => self.split_group(Side::Bottom),
+            Command::FocusNextGroup => self.step_group(1),
+            Command::FocusPrevGroup => self.step_group(-1),
+            Command::NextWorktree => self.step_worktree(1),
+            Command::PrevWorktree => self.step_worktree(-1),
+            Command::AddRepo => self.open_add_repo(),
+            Command::ToggleChanges if self.changes.is_some() => self.close_changes(),
+            Command::ToggleChanges => self.open_changes(),
+            Command::OpenSettings => fx.open_settings = Some(None),
+            Command::TermFontBigger | Command::TermFontSmaller => {
+                let by = if command == Command::TermFontBigger {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if lock_settings(&self.settings).step_font_size(by) {
+                    self.settings_changed();
+                    fx.font_step = Some(by);
+                }
+            }
+            Command::ZoomPane => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.toggle_zoom();
+                }
+            }
+            Command::ToggleSidebar => {
+                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                // The ⚙ popover hangs off the sidebar's footer.
+                fx.close_popover = true;
+                self.mark_changed();
+            }
+            Command::NewWorktree => {
+                let repo = self
+                    .layout
+                    .selected
+                    .as_ref()
+                    .and_then(|s| self.snapshot.find(s))
+                    .map(|(r, _)| r.repo.clone())
+                    .or_else(|| {
+                        self.snapshot
+                            .repos
+                            .iter()
+                            .find(|r| r.repo.kind == RepoKind::Git)
+                            .map(|r| r.repo.clone())
+                    });
+                if let Some(repo) = repo.filter(|r| r.kind == RepoKind::Git) {
+                    self.open_new_worktree(&repo.root);
+                }
+            }
+        }
+        fx
+    }
+
+    /// An app shortcut pressed in the window: run it unless the daemon's epoch is unknown
+    /// (only Settings and the font size name no session) or the launcher is open (it keeps
+    /// the keys: ⌘T / ⌘K close it, the rest do nothing).
+    pub fn run_shortcut(&mut self, command: Command) -> Effects {
+        // Settings and the font size name no session: they work while reconnecting.
+        let sessionless = matches!(
+            command,
+            Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
+        );
+        if self.epoch_pending && !sessionless {
+            return Effects::default();
+        }
+        if self.launcher.is_some() {
+            if command == Command::OpenLauncher {
+                self.launcher = None;
+            }
+            return Effects::default();
+        }
+        self.run(command)
+    }
+
+    /// Open the launcher under group `group`'s `+` (default: the focused group's).
+    pub fn open_launcher(&mut self, group: Option<GroupId>) {
+        if self.epoch_pending {
+            return;
+        }
+        let (group, anchor) = self.launcher_anchor(group);
+        self.launcher_group = group;
+        self.launcher = Some(Launcher::new(anchor));
+    }
+
+    /// Where the launcher for group `group` (default: the focused group) hangs, from last
+    /// frame's layout: under the group's `+` plate in a top bar, else from the top of the
+    /// group's panes, else from the top of the column.
+    pub fn launcher_anchor(&self, group: Option<GroupId>) -> (Option<GroupId>, Rect) {
+        let group = group.or_else(|| {
+            self.layout
+                .selected
+                .as_ref()
+                .and_then(|s| self.layout.worktrees.get(s))
+                .map(|w| w.focused)
+        });
+        let plate = group.and_then(|g| self.cache.tab_rects.get(&g).and_then(|r| r.new_plate));
+        // The `+` sits in a bar at the group's top: hang the list under it. A bar Below, a
+        // side column or a lower group's bar would leave a cramped list at the bottom or in
+        // the column (review B2): hang it from the top of the group's panes instead.
+        let vertical = matches!(
+            self.prefs.tab_bar_position,
+            TabBarPosition::Left | TabBarPosition::Right
+        );
+        let hidden_bars = self.prefs.tab_bar_behaviour == Visibility::Hidden;
+        let groups_area = self.cache.groups_area;
+        let plate =
+            plate.filter(|p| !vertical && !hidden_bars && p.center().y <= groups_area.center().y);
+        let body = group.and_then(|g| {
+            self.cache
+                .group_bodies
+                .iter()
+                .find(|(id, _)| *id == g)
+                .map(|(_, body)| *body)
+        });
+        let anchor = plate.unwrap_or_else(|| match body {
+            Some(body) => Rect::from_min_size(
+                body.min + vec2(LAUNCHER_INSET, 0.0),
+                vec2(28.0, LAUNCHER_INSET),
+            ),
+            // Not drawn yet (or CHANGES covers the bars): hang it from the top of the column.
+            None => Rect::from_min_size(groups_area.min + vec2(160.0, 0.0), vec2(28.0, BAR_H)),
+        });
+        (group, anchor)
+    }
+
+    /// The launcher may stay open only while nothing else takes the keyboard (a dialog, an
+    /// accounts band here) and the daemon's epoch is known; otherwise it closes. True while
+    /// it is open.
+    pub fn launcher_live(&mut self) -> bool {
+        if self.launcher.is_none() {
+            return false;
+        }
+        if self.dialog.is_some() || self.accounts_band_here() || self.epoch_pending {
+            self.launcher = None;
+            return false;
+        }
+        true
+    }
+
+    /// Act on what the open launcher reported this frame.
+    pub fn launcher_outcome(&mut self, outcome: Option<launcher::Outcome>) -> Effects {
+        match outcome {
+            None => Effects::default(),
+            Some(launcher::Outcome::Close) => {
+                self.launcher = None;
+                Effects::default()
+            }
+            Some(launcher::Outcome::Pick(pick)) => {
+                self.launcher = None;
+                self.launcher_pick(pick)
+            }
+        }
+    }
+
+    pub fn launcher_pick(&mut self, pick: launcher::Pick) -> Effects {
+        use launcher::{Pick, Quick, Target};
+        let gen = self.changes_gen;
+        let mut fx = Effects::default();
+        match pick {
+            Pick::Target(Target::Command(c)) => fx.merge(self.run(c)),
+            Pick::Target(Target::Worktree(path)) => {
+                self.select(&path);
+                self.reveal_selected = true;
+            }
+            Pick::Target(Target::Tab { worktree, pane }) => {
+                self.close_changes();
+                self.focus_tab(&worktree, pane);
+            }
+            Pick::Target(Target::Quick(Quick::Terminal)) => {
+                self.close_changes();
+                self.new_tab();
+            }
+            Pick::Target(Target::Quick(Quick::Agent(tool))) => self.launch_agent(tool, None),
+            Pick::Account(tool, account) => self.launch_agent(tool, Some(account)),
+        }
+        fx.toggle_changes |= self.changes_gen != gen;
+        fx
+    }
+
+    /// Show the changes of the selected worktree over the main column.
+    pub fn open_changes(&mut self) {
+        let Some(wt) = self.layout.selected.clone() else {
+            return;
+        };
+        if self.changes.as_ref().map(|c| c.worktree.as_path()) == Some(wt.as_path()) {
+            return;
+        }
+        let (_, branch, _) = self.header_parts(&wt);
+        let label = branch.unwrap_or_else(|| wt.display().to_string());
+        let jobs = self
+            .changes_jobs
+            .get_or_insert_with(|| self.jobs.sibling())
+            .clone();
+        self.changes_opens += 1;
+        self.changes = Some(ChangesTarget {
+            worktree: wt,
+            label,
+            jobs,
+        });
+        self.changes_gen += 1;
+    }
+
+    /// Close CHANGES (it drops its buffers).
+    pub fn close_changes(&mut self) {
+        self.changes = None;
+        self.changes_gen += 1;
+    }
+
+    /// An open CHANGES follows the selected worktree once the selection has rested for
+    /// `CHANGES_DEBOUNCE` (stepping through worktrees reads no git); with nothing selected it
+    /// closes. Returns when to look again while it waits.
+    pub fn changes_follow(&mut self, now: Instant) -> Option<Duration> {
+        let shown = self.changes.as_ref()?.worktree.clone();
+        if self.layout.selected.as_deref() != Some(shown.as_path()) {
+            // Wait for the selection to rest: each step would otherwise start a git run.
+            let Some(target) = self.layout.selected.clone() else {
+                self.close_changes();
+                return None;
+            };
+            let since = match &self.changes_retarget {
+                Some((p, t)) if *p == target => *t,
+                _ => {
+                    self.changes_retarget = Some((target, now));
+                    now
+                }
+            };
+            if now.saturating_duration_since(since) >= CHANGES_DEBOUNCE {
+                self.changes_retarget = None;
+                self.close_changes();
+                self.open_changes();
+            } else {
+                return Some(CHANGES_DEBOUNCE - now.saturating_duration_since(since));
+            }
+        } else {
+            self.changes_retarget = None;
+        }
+        None
+    }
+
+    pub fn sidebar_action(&mut self, action: SidebarAction) -> Effects {
+        let gen = self.changes_gen;
+        let mut fx = Effects::default();
+        match action {
+            SidebarAction::Select(path) => self.select(&path),
+            SidebarAction::ToggleCollapse(root) => {
+                if let Some(i) = self.layout.collapsed.iter().position(|p| *p == root) {
+                    self.layout.collapsed.remove(i);
+                } else {
+                    self.layout.collapsed.push(root);
+                }
+                self.mark_changed();
+            }
+            SidebarAction::NewWorktree(root) => self.open_new_worktree(&root),
+            SidebarAction::DeleteWorktree { repo, worktree } => self.open_delete(&repo, &worktree),
+            SidebarAction::OpenChanges(path) => {
+                self.select(&path);
+                self.open_changes();
+            }
+            SidebarAction::RemoveRepo(root) => {
+                let ws = Arc::clone(&self.ws);
+                self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
+            }
+            SidebarAction::AddRepo => self.open_add_repo(),
+            SidebarAction::Refresh => {
+                if self.refreshing.is_none() {
+                    self.start_refresh();
+                }
+            }
+            SidebarAction::OpenSettingsPopover => fx.toggle_popover = true,
+            // The launcher lists every command with its shortcut.
+            SidebarAction::Help => {
+                if self.launcher.is_none() {
+                    fx.merge(self.run(Command::OpenLauncher));
+                }
+            }
+        }
+        fx.toggle_changes |= self.changes_gen != gen;
+        fx
+    }
+
+    /// The ⚙ popover opened: it opens with every picker folded, over a closed launcher.
+    pub fn popover_opened(&mut self) {
+        self.accounts.close_picker();
+        self.launcher = None;
+    }
+
+    /// Tell the accounts how many running agents use each account (the picker shows it).
+    pub fn sync_agent_counts(&mut self) {
+        self.accounts.set_agent_counts(
+            self.agent_accounts.counts(),
+            self.agent_accounts.unknown_counts(),
+        );
+    }
+
+    /// Accounts for this run (default: none, shells are plain login shells).
+    pub fn set_accounts(&mut self, accounts: AccountsPanel) {
+        self.accounts = accounts;
+    }
+
+    /// An accounts band (add, remove, log out) is open over this window, so it takes the
+    /// keyboard. The bands live on the Settings Accounts page: in Settings' own native window
+    /// they leave the main window's keys alone; the in-window sheet covers this window.
+    pub fn accounts_band_here(&self) -> bool {
+        self.accounts.has_dialog() && self.settings_sheet
+    }
+
+    /// Poll the accounts: their messages go to the status line, and each accepted login opens
+    /// its tab (CHANGES closes so its prompts show, and the window comes forward).
+    pub fn poll_accounts(&mut self) -> Effects {
+        let gen = self.changes_gen;
+        let mut fx = Effects::default();
+        self.accounts.poll();
+        if let Some(m) = self.accounts.take_messages().pop() {
+            self.message = Some(m);
+        }
+        for (tool, id) in self.accounts.take_logins() {
+            // An accepted login brings the main window (its new tab) in front of Settings,
+            // which stays open; a refusal leaves the reason on the Accounts page.
+            match self.login_tab(tool, id) {
+                Ok(()) => {
+                    self.accounts.login_started();
+                    self.close_changes(); // the login tab's prompts must be visible
+                    fx.focus_window = true;
+                }
+                Err(why) => {
+                    self.message = Some(why.clone());
+                    self.accounts.login_failed(why);
+                }
+            }
+        }
+        fx.toggle_changes |= self.changes_gen != gen;
+        fx
+    }
+
+    /// A new, focused tab in the selected worktree (no worktree: `$HOME`) that types the
+    /// account's login command.
+    pub fn login_tab(&mut self, tool: Tool, id: AccountId) -> Result<(), String> {
+        if self.epoch_pending {
+            return Err("waiting for the daemon".to_owned());
+        }
+        if self.accounts.source().installed_home().is_none() {
+            return Err(format!("{UNAVAILABLE}: cannot log in"));
+        }
+        let Some(cwd) = self.layout.selected.clone().or_else(|| self.home.clone()) else {
+            return Err("no folder to open the login tab in".to_owned());
+        };
+        let source = self.accounts.source().clone();
+        let tag = tag_of(&cwd);
+        let dir = cwd.clone();
+        let placeholder = self.spawn_session(tag.clone(), move |backend| {
+            let home = source
+                .installed_home()
+                .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+            login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
+        });
+        let pane = self.layout.alloc_pane();
+        self.layout
+            .worktrees
+            .entry(cwd.clone())
+            .or_default()
+            .open_tab(Tab::new(pane, placeholder));
+        self.mark_changed();
+        if self.layout.selected.as_deref() != Some(cwd.as_path()) {
+            self.select(&cwd);
+        }
+        Ok(())
+    }
+
+    /// The sidebar is hidden (saved in `layout.json`).
+    pub fn sidebar_hidden(&self) -> bool {
+        self.layout.sidebar_hidden
+    }
+
+    /// Use `settings` (loaded from `root/settings.json`) from the next frame on.
+    pub fn set_settings(&mut self, settings: SharedSettings, root: PathBuf) {
+        self.settings = settings;
+        self.settings_root = Some(root);
+    }
+
+    /// The settings as of now (the scheme resolved through `scheme_override`), for this frame.
+    pub fn refresh_prefs(&mut self) {
+        self.prefs = lock_settings(&self.settings).prefs(self.scheme_override);
+    }
+
+    /// Use `updates` (the app's checker over `curl`; tests pass a fake source).
+    pub fn set_updates(&mut self, updates: UpdateChecker) {
+        self.updates = updates;
+    }
+
+    /// At launch, after `set_settings`: run the check when automatic checks are on and one is
+    /// due, else show the stored result without a request (only a result for the chosen
+    /// channel counts). `wake` runs when the check finishes.
+    pub fn start_update_check(&mut self, now_unix: u64, wake: impl Fn() + Send + 'static) {
+        let (auto, channel, last) = {
+            let s = lock_settings(&self.settings);
+            (
+                s.auto_update_check,
+                s.update_channel,
+                s.last_update_check.clone(),
+            )
+        };
+        match update_check::launch_action(auto, last.as_ref(), channel, now_unix) {
+            update_check::LaunchAction::Check => {
+                self.updates.check(channel, now_unix, wake);
+            }
+            update_check::LaunchAction::Restore => {
+                self.updates.restore_for(last.as_ref(), channel);
+            }
+        }
+    }
+
+    /// A finished check goes into `settings.json` (once, never a failure).
+    pub fn save_finished_update_check(&mut self) {
+        if let Some(done) = self.updates.take_finished() {
+            lock_settings(&self.settings).last_update_check = Some(done);
+            self.settings_changed();
+        }
+    }
+
+    /// The terminals run in this process (`--in-process`, Windows today).
+    pub fn set_in_process(&mut self, in_process: bool) {
+        self.in_process = in_process;
+    }
+
+    /// A setting changed: save `settings.json` after `SETTINGS_SAVE_DEBOUNCE` of quiet.
+    pub fn settings_changed(&mut self) {
+        self.settings_changed_at = Some(Instant::now());
+    }
+
+    pub fn save_settings_now(&mut self) {
+        self.settings_changed_at = None;
+        let Some(root) = &self.settings_root else {
+            return;
+        };
+        let settings = lock_settings(&self.settings).clone();
+        if settings.unreadable {
+            // The owner's file could not be read at launch: these are defaults, and writing
+            // them would replace it (review A1).
+            return;
+        }
+        if let Err(e) = settings.save(root) {
+            eprintln!("22nd: saving settings failed: {e}; trying again shortly");
+            // Due again `SETTINGS_SAVE_RETRY` from now (review A8).
+            self.settings_changed_at =
+                Some(Instant::now() + SETTINGS_SAVE_RETRY - SETTINGS_SAVE_DEBOUNCE);
+        }
+    }
+
+    /// Save `settings.json` once a change has rested for `SETTINGS_SAVE_DEBOUNCE`; until then,
+    /// returns when it is due.
+    pub fn maybe_save_settings(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(at) = self.settings_changed_at {
+            let due = at + SETTINGS_SAVE_DEBOUNCE;
+            if now >= due {
+                self.save_settings_now();
+            } else {
+                return Some(due - now);
+            }
+        }
+        None
+    }
+
+    /// Draw the frame for Glass (`on`: the window clears to transparent this frame) or
+    /// Classic.
+    pub fn set_glass(&mut self, on: bool) {
+        self.glass = on;
+    }
+
+    /// The owner chose Glass (as of the last frame's settings; the app gates it on support).
+    pub fn glass_wanted(&self) -> bool {
+        self.prefs.interface_style == InterfaceStyle::Glass
+    }
+}

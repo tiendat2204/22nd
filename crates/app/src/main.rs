@@ -28,6 +28,7 @@ mod group_view;
 mod groups;
 mod jobs;
 mod launcher;
+#[cfg(test)]
 mod layout;
 mod pane_status;
 mod panes;

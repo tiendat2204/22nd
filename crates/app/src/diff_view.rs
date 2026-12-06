@@ -8,7 +8,9 @@
 //!
 //! Keys: Esc closes, ↑/↓ pick a file, j/k scroll the diff, r reloads.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key, Layout, Rect, Sense, UiBuilder};
@@ -68,6 +70,7 @@ impl DiffView {
         self.state.is_ready_for_test()
     }
 
+    #[cfg(test)]
     pub fn worktree(&self) -> &Path {
         self.state.worktree()
     }

@@ -13,17 +13,17 @@ fn modifiers_none() -> egui::Modifiers {
 }
 
 fn open(h: &Harness) -> bool {
-    h.view.launcher.is_some()
+    h.view.core.launcher.is_some()
 }
 
 /// The launcher's rows as the view would show them now.
 fn rows(h: &Harness) -> Vec<launcher::Row> {
-    let l = h.view.launcher.as_ref().expect("launcher open");
+    let l = h.view.core.launcher.as_ref().expect("launcher open");
     launcher::rows(l.query(), &h.view.launcher_input())
 }
 
 fn selected_target(h: &Harness) -> Target {
-    let l = h.view.launcher.as_ref().expect("launcher open");
+    let l = h.view.core.launcher.as_ref().expect("launcher open");
     rows(h)[l.selected()].entry.target.clone()
 }
 
@@ -291,7 +291,7 @@ fn claude_account_submenu_spawns_with_that_account_and_records_it() {
         Target::Quick(launcher::Quick::Agent(Tool::Claude))
     );
     h.press(egui::Key::ArrowRight, modifiers_none());
-    assert!(h.view.launcher.as_ref().unwrap().submenu_open());
+    assert!(h.view.core.launcher.as_ref().unwrap().submenu_open());
     // system, work, side: the submenu starts on the picker's choice (the last one added,
     // `side`); one step up is `work`.
     h.press(egui::Key::ArrowUp, modifiers_none());
@@ -368,9 +368,9 @@ fn quick_open_rows_and_shortcuts_use_the_current_account() {
     h.cmd(egui::Key::T, false);
     h.press(egui::Key::ArrowDown, modifiers_none());
     h.press(egui::Key::ArrowRight, modifiers_none());
-    assert!(h.view.launcher.as_ref().unwrap().submenu_open());
+    assert!(h.view.core.launcher.as_ref().unwrap().submenu_open());
     h.press(egui::Key::ArrowLeft, modifiers_none());
-    assert!(open(&h) && !h.view.launcher.as_ref().unwrap().submenu_open());
+    assert!(open(&h) && !h.view.core.launcher.as_ref().unwrap().submenu_open());
     h.press(egui::Key::Escape, modifiers_none());
     assert!(!open(&h));
 }
@@ -438,7 +438,7 @@ fn typing_never_reaches_the_pty_and_ime_works() {
     })]);
     h.frame(vec![Event::Ime(egui::ImeEvent::Commit("\u{ea}".into()))]);
     h.frame(vec![]);
-    assert_eq!(h.view.launcher.as_ref().unwrap().query(), "hello\u{ea}");
+    assert_eq!(h.view.core.launcher.as_ref().unwrap().query(), "hello\u{ea}");
     // Letters as key events (no text) and shortcuts never leave the launcher either.
     h.press(egui::Key::A, modifiers_none());
     h.cmd(egui::Key::D, false);
@@ -505,7 +505,7 @@ fn launcher_passes_the_shape_audit() {
     }
     h.press(egui::Key::ArrowDown, modifiers_none());
     h.press(egui::Key::ArrowRight, modifiers_none());
-    assert!(h.view.launcher.as_ref().unwrap().submenu_open());
+    assert!(h.view.core.launcher.as_ref().unwrap().submenu_open());
     for ppp in [1.0, 2.0] {
         super::visual_check::check(
             &super::visual_check::shot(&mut h, size, ppp),

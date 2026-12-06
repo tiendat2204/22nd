@@ -296,6 +296,7 @@ fn set_visible_tabs(ctx: &egui::Context, opts: &TabBarOptions, visible: Vec<(usi
 }
 
 /// Where this bar's `+` plate was drawn last frame (what the launcher hangs under).
+#[cfg(test)]
 pub fn new_plate(ctx: &egui::Context, opts: &TabBarOptions) -> Option<Rect> {
     tab_bar_rects(ctx, opts).new_plate.map(ToEgui::to_egui)
 }

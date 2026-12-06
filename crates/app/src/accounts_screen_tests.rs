@@ -429,19 +429,19 @@ fn the_switches_call_the_service() {
 #[test]
 fn quota_options_write_the_settings() {
     let (mut h, _dir, _home, _calls) = screen_harness();
-    assert!(lock_settings(&h.view.settings).show_quota_in_status_bar);
+    assert!(lock_settings(&h.view.core.settings).show_quota_in_status_bar);
     let out = h.frame(vec![]);
     let toggle = toggle_of(&out, "Show quota in status bar");
     h.click(toggle.center());
-    assert!(!lock_settings(&h.view.settings).show_quota_in_status_bar);
+    assert!(!lock_settings(&h.view.core.settings).show_quota_in_status_bar);
     assert!(
-        h.view.settings_changed_at.is_some(),
+        h.view.core.settings_changed_at.is_some(),
         "saved after the debounce"
     );
     // The warning level's dropdown: open it, pick 70%.
     click_exact(&mut h, "80%");
     click_exact(&mut h, "70%");
-    assert_eq!(lock_settings(&h.view.settings).quota_warning_level, 70);
+    assert_eq!(lock_settings(&h.view.core.settings).quota_warning_level, 70);
 }
 
 /// Review A6: a stored level the dropdown does not offer (a hand edit: 55, 75) shows as its
@@ -748,7 +748,7 @@ fn a_band_in_the_settings_window_leaves_the_main_keyboard_alone() {
     assert!(writes(&h) > before, "typing reaches the terminal");
     // ⌘T opens the launcher (and it stays open).
     h.cmd(egui::Key::T, false);
-    assert!(h.view.launcher.is_some(), "⌘T works");
+    assert!(h.view.core.launcher.is_some(), "⌘T works");
     assert!(h.view.core.accounts.has_dialog(), "the band stays open");
     // The sheet covers the main window: there the band keeps the keyboard.
     let (mut h, _dir, _home, _calls) = sheet_harness();
@@ -793,7 +793,7 @@ fn warning_level_moves_the_gear_badge() {
                 .iter()
                 .any(|u| u.five_h.as_ref().is_some_and(|b| b.pct == Some(pct)))
         });
-        lock_settings(&h.view.settings).quota_warning_level = level;
+        lock_settings(&h.view.core.settings).quota_warning_level = level;
         h.frame(vec![]);
         assert_eq!(h.view.sidebar_model().gear_badge, dot, "{pct}% at {level}%");
     }
@@ -818,7 +818,7 @@ fn quota_leaves_the_status_bar_when_the_option_is_off() {
         has_exact(&h.frame(vec![]), "42%"),
         "the status line's group"
     );
-    lock_settings(&h.view.settings).show_quota_in_status_bar = false;
+    lock_settings(&h.view.core.settings).show_quota_in_status_bar = false;
     h.frame(vec![]);
     assert!(!has_exact(&h.frame(vec![]), "42%"));
 }
@@ -1033,11 +1033,11 @@ fn a_dialog_band_closes_the_popover_and_esc_closes_only_the_band() {
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
     open_accounts(&mut h);
     h.command(Command::AddRepo);
-    assert!(h.view.dialog.is_some(), "the add-repo band is open");
+    assert!(h.view.core.dialog.is_some(), "the add-repo band is open");
     assert!(!h.view.popover.is_open(), "the band closed the popover");
     assert!(!has_text(&h.frame(vec![]), "Accounts & quota"));
     h.frame(vec![esc()]);
-    assert!(h.view.dialog.is_none(), "Esc closes the band");
+    assert!(h.view.core.dialog.is_none(), "Esc closes the band");
     assert!(!h.view.settings_window.is_open(), "and nothing else");
 }
 

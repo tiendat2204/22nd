@@ -113,11 +113,11 @@ fn ctrl_comma_opens_settings_on_windows() {
 #[test]
 fn font_chords_step_and_clamp() {
     let mut h = Harness::new();
-    let font = |h: &Harness| lock_settings(&h.view.settings).font_size;
+    let font = |h: &Harness| lock_settings(&h.view.core.settings).font_size;
     assert_eq!(font(&h), 14.0);
     h.press(egui::Key::Equals, cmd());
     assert_eq!(font(&h), 15.0);
-    assert!(h.view.settings_changed_at.is_some(), "the change is saved");
+    assert!(h.view.core.settings_changed_at.is_some(), "the change is saved");
     for _ in 0..20 {
         h.press(egui::Key::Equals, cmd());
     }

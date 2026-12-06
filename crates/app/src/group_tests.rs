@@ -317,7 +317,7 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
         i.status = running;
     }
     h.cmd(egui::Key::W, true);
-    assert!(matches!(h.view.dialog, Some(Dialog::Close { tab: true, agents: 1, .. })));
+    assert!(matches!(h.view.core.dialog, Some(Dialog::Close { tab: true, agents: 1, .. })));
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
 }
 
@@ -1382,17 +1382,17 @@ fn close_button_confirms_running_agent() {
     let l_rect = pane_rects(&h)[0].1;
     h.click(button_in(&out, l_rect, Icon::X).unwrap());
     assert!(
-        matches!(&h.view.dialog, Some(Dialog::Close { panes, tab: false, agents: 1, .. }) if panes == &vec![left]),
+        matches!(&h.view.core.dialog, Some(Dialog::Close { panes, tab: false, agents: 1, .. }) if panes == &vec![left]),
         "the left pane's close asks first"
     );
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
     // Cancel; the right pane (a plain shell) closes at once from its own button.
     h.press(egui::Key::Escape, egui::Modifiers::NONE);
-    assert!(h.view.dialog.is_none());
+    assert!(h.view.core.dialog.is_none());
     let out = h.frame(vec![]);
     let r_rect = pane_rects(&h).into_iter().find(|(p, _)| *p == right).unwrap().1;
     h.click(button_in(&out, r_rect, Icon::X).unwrap());
-    assert!(h.view.dialog.is_none());
+    assert!(h.view.core.dialog.is_none());
     h.until(|v| {
         let sel = v.core.layout.selected.as_ref().unwrap();
         v.core.layout.worktrees[sel].active_tab().unwrap().leaves().len() == 1
@@ -1621,9 +1621,9 @@ fn title_bar_shows_eye_and_command_buttons() {
     // ⌘ opens the launcher.
     let cmd = glyphs_in(&out, bar(&h, right), Icon::Command)[0];
     h.click(cmd);
-    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    assert!(h.view.core.launcher.is_some(), "⌘ opens the launcher");
     h.press(egui::Key::Escape, egui::Modifiers::NONE);
-    assert!(h.view.launcher.is_none());
+    assert!(h.view.core.launcher.is_none());
     // The eye opens the changes.
     let out = h.frame(vec![]);
     let eye = glyphs_in(&out, bar(&h, right), Icon::Eye)[0];
@@ -1699,7 +1699,7 @@ fn windows_toggle_stays_reachable_over_changes() {
 }
 
 fn set_prefs(h: &mut Harness, f: impl FnOnce(&mut Settings)) {
-    f(&mut lock_settings(&h.view.settings));
+    f(&mut lock_settings(&h.view.core.settings));
     h.frame(vec![]);
 }
 
@@ -1845,7 +1845,7 @@ fn capsules_in(out: &egui::FullOutput, area: Rect) -> Vec<Rect> {
 /// The frame audit for the frame as drawn, with the Left / Right columns as tab bars.
 fn audit_view(h: &Harness, out: &egui::FullOutput) {
     let vertical = matches!(
-        h.view.prefs.tab_bar_position,
+        h.view.core.prefs.tab_bar_position,
         TabBarPosition::Left | TabBarPosition::Right
     );
     let side: Vec<Rect> = if vertical {
@@ -1927,7 +1927,7 @@ fn hover_bar_reserves_space_and_draws_on_hover() {
         .0
         .center();
     h.click(cmd);
-    assert!(h.view.launcher.is_some(), "⌘ opens the launcher");
+    assert!(h.view.core.launcher.is_some(), "⌘ opens the launcher");
     h.press(egui::Key::Escape, egui::Modifiers::NONE);
     // Hovered: the capsules show; the grid stays.
     let out = h.frame(vec![Event::PointerMoved(bar.center())]);
@@ -2066,7 +2066,7 @@ fn side_positions_keep_toggle_and_corner_buttons() {
             // They work, and the eye / ⌘ leave the keyboard where it was.
             let cmd = glyphs_in(&out, strip, Icon::Command)[0];
             h.click(cmd);
-            assert!(h.view.launcher.is_some(), "{what}: ⌘ opens the launcher");
+            assert!(h.view.core.launcher.is_some(), "{what}: ⌘ opens the launcher");
             h.press(egui::Key::Escape, egui::Modifiers::NONE);
             let eye = glyphs_in(&out, strip, Icon::Eye)[0];
             h.click(eye);
@@ -2174,10 +2174,10 @@ mod update_view {
     fn auto_off_skips_launch_check() {
         let mut h = Harness::new();
         let source = with_source(&mut h, "v999.0.0");
-        lock_settings(&h.view.settings).auto_update_check = false;
+        lock_settings(&h.view.core.settings).auto_update_check = false;
         h.view.start_update_check(now_unix());
         h.frame(vec![]);
-        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
+        assert_eq!(h.view.core.updates.state(), UpdateState::NotChecked);
         assert!(source.urls().is_empty());
     }
 
@@ -2186,12 +2186,12 @@ mod update_view {
         let mut h = Harness::new();
         let source = with_source(&mut h, "v999.0.0");
         h.view.start_update_check(now_unix());
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         for _ in 0..5 {
             h.frame(vec![]);
         }
         assert_eq!(source.urls(), [endpoint(UpdateChannel::Stable)]);
-        assert!(h.view.updates.update_available());
+        assert!(h.view.core.updates.update_available());
     }
 
     #[test]
@@ -2199,12 +2199,12 @@ mod update_view {
         let mut h = Harness::new();
         let source = with_source(&mut h, "v0.0.1");
         let now = now_unix();
-        lock_settings(&h.view.settings).last_update_check =
+        lock_settings(&h.view.core.settings).last_update_check =
             Some(stored(now - 3600, UpdateChannel::Stable, "v999.0.0"));
         h.view.start_update_check(now);
         h.frame(vec![]);
         assert!(source.urls().is_empty(), "no request within a day");
-        assert!(h.view.updates.update_available(), "the stored result shows");
+        assert!(h.view.core.updates.update_available(), "the stored result shows");
     }
 
     /// A stored result for the other channel is not this channel's result, even with
@@ -2215,13 +2215,13 @@ mod update_view {
         let source = with_source(&mut h, "v0.0.1");
         let now = now_unix();
         {
-            let mut s = lock_settings(&h.view.settings);
+            let mut s = lock_settings(&h.view.core.settings);
             s.auto_update_check = false;
             s.last_update_check = Some(stored(now - 60, UpdateChannel::Preview, "v999.0.0"));
         }
         h.view.start_update_check(now);
-        assert_eq!(h.view.updates.state(), UpdateState::NotChecked);
-        assert!(!h.view.updates.update_available());
+        assert_eq!(h.view.core.updates.state(), UpdateState::NotChecked);
+        assert!(!h.view.core.updates.update_available());
         assert!(source.urls().is_empty());
     }
 
@@ -2229,11 +2229,11 @@ mod update_view {
     fn finished_check_is_saved_to_settings_json() {
         let mut h = Harness::new();
         with_source(&mut h, "v999.0.0");
-        let root = h.view.settings_root.clone().expect("harness root");
+        let root = h.view.core.settings_root.clone().expect("harness root");
         h.view.start_update_check(1_700_000_000);
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         h.frame(vec![]);
-        assert!(h.view.settings_changed_at.is_some(), "a save is pending");
+        assert!(h.view.core.settings_changed_at.is_some(), "a save is pending");
         h.view.save_settings_now();
         assert_eq!(
             Settings::load(&root).last_update_check,
@@ -2247,10 +2247,10 @@ mod update_view {
         let mut h = Harness::new();
         // The view's own source never reaches the network and always fails.
         h.view.start_update_check(now_unix());
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         h.frame(vec![]);
-        assert!(h.view.settings_changed_at.is_none());
-        assert_eq!(lock_settings(&h.view.settings).last_update_check, None);
+        assert!(h.view.core.settings_changed_at.is_none());
+        assert_eq!(lock_settings(&h.view.core.settings).last_update_check, None);
     }
 
     #[test]
@@ -2258,11 +2258,11 @@ mod update_view {
         let mut h = Harness::new();
         with_source(&mut h, "v0.0.1");
         h.view.start_update_check(now_unix());
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         assert!(!h.view.sidebar_model().gear_badge, "up to date: no badge");
         with_source(&mut h, "v999.0.0");
         h.view.start_update_check(now_unix() + 2 * 86_400);
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         assert!(h.view.sidebar_model().gear_badge);
     }
 
@@ -2271,7 +2271,7 @@ mod update_view {
         let mut h = Harness::new();
         with_source(&mut h, "v999.0.0");
         h.view.start_update_check(now_unix());
-        settle(&h.view.updates);
+        settle(&h.view.core.updates);
         h.view.popover.toggle();
         h.frame(vec![]);
         let out = h.frame(vec![]);
@@ -2318,7 +2318,7 @@ fn launcher_anchors_at_the_group_top_in_every_bar_position() {
         h.command(Command::OpenLauncher);
         h.frame(vec![]);
         h.frame(vec![]);
-        assert!(h.view.launcher.is_some(), "{what}");
+        assert!(h.view.core.launcher.is_some(), "{what}");
         let r = launcher_rect(&h);
         assert!(r.min.y <= h.size.y / 2.0, "{what}: {r:?} hangs low");
         assert!(r.min.y >= body.min.y - group_view::BAR_H, "{what}: {r:?} vs {body:?}");

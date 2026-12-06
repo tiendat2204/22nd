@@ -12,8 +12,10 @@ use crate::settings::TabBarPosition;
 use crate::theme::t;
 
 #[cfg(test)]
+pub use model::BAR_H;
+#[cfg(test)]
 pub use model::SIDE_TABS_W;
-pub use model::{Drop, GroupGeom, BAR_H};
+pub use model::{Drop, GroupGeom};
 
 /// Padding either side of the ghost's label.
 const GHOST_PAD: f32 = 8.0;
