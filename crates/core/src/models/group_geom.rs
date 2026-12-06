@@ -309,10 +309,7 @@ mod tests {
             assert!((got - ratio).abs() < 1e-4, "{dir:?}: {got}");
             let hit = divider_hit(div, dir);
             assert!(hit.contains_rect(div));
-            assert_eq!(
-                hit.width() * hit.height() > div.width() * div.height(),
-                true
-            );
+            assert!(hit.width() * hit.height() > div.width() * div.height());
         }
     }
 
