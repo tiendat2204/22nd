@@ -197,6 +197,14 @@ fn texts_and_case() {
     assert_eq!(shown(Session("[22nd]")), "[22nd]");
 }
 
+/// The case `badge_text` applies (design's `BadgeKind::caps`) is the caps of the badge's type.
+#[test]
+fn caps_follow_the_badge_font() {
+    for kind in all() {
+        assert_eq!(kind.caps(), badge_look(&kind).font.caps, "{kind:?}");
+    }
+}
+
 fn segments_in(out: &FullOutput, rect: Rect) -> usize {
     fn count(shape: &Shape, rect: Rect) -> usize {
         match shape {

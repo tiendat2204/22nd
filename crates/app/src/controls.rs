@@ -95,18 +95,6 @@ pub fn account_badge(status: Option<&AccountStatus>) -> BadgeKind<'static> {
     }
 }
 
-/// Sync badges: ahead always when tracking an upstream, behind only when non-zero.
-pub fn sync_badges(has_upstream: bool, ahead: u32, behind: u32) -> Vec<BadgeKind<'static>> {
-    if !has_upstream {
-        return Vec::new();
-    }
-    let mut out = vec![BadgeKind::Ahead(ahead)];
-    if behind > 0 {
-        out.push(BadgeKind::Behind(behind));
-    }
-    out
-}
-
 /// Run `add` in a child of `ui` filling `rect`, laid out with `layout` (vertically centred).
 pub fn in_rect<R>(
     ui: &mut Ui,
@@ -205,15 +193,5 @@ mod tests {
             BadgeKind::AccountUnknown
         );
         assert_eq!(account_badge(None), BadgeKind::AccountUnknown);
-    }
-
-    #[test]
-    fn sync_badges_follow_the_upstream() {
-        assert!(sync_badges(false, 2, 1).is_empty());
-        assert_eq!(sync_badges(true, 2, 0), vec![BadgeKind::Ahead(2)]);
-        assert_eq!(
-            sync_badges(true, 0, 4),
-            vec![BadgeKind::Ahead(0), BadgeKind::Behind(4)]
-        );
     }
 }

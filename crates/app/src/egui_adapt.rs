@@ -1,11 +1,13 @@
-//! egui glue for `twenty2nd_core`: geometry, key and modifier conversions, input events, and a
-//! [`Waker`] over an `egui::Context`.
+//! egui glue for `twenty2nd_core`: geometry, key and modifier conversions, input events, a
+//! [`Waker`] over an `egui::Context`, and a text [`Measure`] over an `egui::Painter`.
 //! Extension traits, not `From` impls: both sides are foreign types here (orphan rule).
 
 use eframe::egui;
 use twenty2nd_core::geom;
 use twenty2nd_core::input::{self, ImeEvent, InputEvent, WheelUnit};
+use twenty2nd_core::models::measure::{Measure, TextStyle};
 use twenty2nd_core::waker::Waker;
+use twenty2nd_ui::fonts;
 
 /// Core → egui.
 pub trait ToEgui {
@@ -458,6 +460,24 @@ fn event_to_core(event: &egui::Event) -> InputEvent {
 pub fn waker(ctx: &egui::Context) -> Waker {
     let ctx = ctx.clone();
     Waker::new(move || ctx.request_repaint())
+}
+
+/// Text widths for core's view-models, measured by `painter` in the chrome's fonts.
+pub struct PainterMeasure<'a>(pub &'a egui::Painter);
+
+impl Measure for PainterMeasure<'_> {
+    fn width(&self, text: &str, style: TextStyle) -> f32 {
+        let font = match style {
+            TextStyle::Body => fonts::body(),
+            TextStyle::Side => fonts::side(),
+            TextStyle::SideHead => fonts::side_title(),
+            TextStyle::Status => fonts::status(),
+            TextStyle::Cap => fonts::cap(),
+            TextStyle::Strong(size) => fonts::strong(size),
+            TextStyle::Mono(size) => crate::draw::mono(size),
+        };
+        crate::draw::width(self.0, text, font)
+    }
 }
 
 #[cfg(test)]
