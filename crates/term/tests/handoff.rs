@@ -446,3 +446,43 @@ fn local_readopt_keeps_history_the_wire_state_trimmed() {
         "history lost on local re-adopt"
     );
 }
+
+/// Codex review: the rollback copy kept by `freeze` must be bounded. Serialization gives
+/// every linked cell its own copy of the OSC 8 URI, so a long linked scrollback can encode to
+/// far more than the live session holds; several such sessions during one upgrade could take
+/// the daemon out of memory before the new daemon has the PTYs. Past the rollback cap the
+/// copy is not kept (re-adopting here then restores the trimmed wire state).
+#[test]
+fn rollback_copy_of_a_huge_linked_scrollback_is_bounded() {
+    let lines = twenty2nd_term::scrollback_lines() + 200;
+    let uri = format!("https://example.invalid/{}", "u".repeat(100));
+    let script = format!(
+        "echo $$ > F; printf '\\033]8;;{uri}\\033\\\\'; awk 'BEGIN {{ for (i = 0; i < {lines}; i++) {{ s = sprintf(\"%05d\", i); for (j = 0; j < 74; j++) s = s sprintf(\"%c\", 97 + (i + j) % 26); print s }} }}'; printf '\\033]8;;\\033\\\\'; echo; echo done; read x"
+    );
+    let dir = tmp();
+    let session = spawn(&script, dir.path());
+    let pid = wait_pid(&dir.path().join("F"));
+    let _reap = Reap(pid);
+    wait_for(
+        &session,
+        |scr| screen_text(scr).lines().any(|l| l.trim_end() == "done"),
+        Duration::from_secs(60),
+    );
+    assert!(session.history_size() >= twenty2nd_term::scrollback_lines());
+    let frozen = session.freeze().expect("freeze");
+    let max = twenty2nd_term::state::MAX_STATE_BYTES;
+    assert!(frozen.state.len() <= max, "{} bytes", frozen.state.len());
+    if let Some(local) = &frozen.local_state {
+        assert!(
+            local.len() <= twenty2nd_term::state::MAX_ROLLBACK_STATE_BYTES,
+            "unbounded rollback copy: {} bytes",
+            local.len()
+        );
+    }
+    let back = Session::adopt(frozen).expect("adopt");
+    wait_for(
+        &back,
+        |scr| screen_text(scr).lines().any(|l| l.trim_end() == "done"),
+        TIMEOUT,
+    );
+}

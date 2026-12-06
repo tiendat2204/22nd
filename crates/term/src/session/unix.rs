@@ -37,7 +37,9 @@ pub struct Frozen {
     /// The state with all history, kept only when `state` had to drop some to fit the
     /// handover budget: [`Session::adopt`] prefers it, so a failed handover re-adopting in
     /// this process gives back everything the live session had. Never sent to another
-    /// process (the adopter there gets `state`, and this is `None`).
+    /// process (the adopter there gets `state`, and this is `None`). Also `None` when the
+    /// untrimmed state would exceed [`MAX_ROLLBACK_STATE_BYTES`](crate::state::MAX_ROLLBACK_STATE_BYTES):
+    /// a rollback then restores the trimmed `state`.
     pub local_state: Option<Vec<u8>>,
     pub exit: Option<Exit>,
     /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
@@ -385,12 +387,20 @@ impl Session {
         let title = self.title();
         // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
         // blank screen rather than lose (and kill) the child.
+        //
+        // When the wire state had to be trimmed, the untrimmed state is kept for a rollback in
+        // this process, but only if it fits `MAX_ROLLBACK_STATE_BYTES` whole: its encoding is
+        // not bounded by the grids (each linked cell carries its own copy of the URI), and an
+        // upgrade freezes every session before the new daemon takes any. Past the cap no copy
+        // is kept and a rollback restores the trimmed state. Both exports measure before they
+        // encode, so no buffer on this path is larger than its cap.
         let (state, local_state) = {
             let mut term = lock(&self.term);
             match state::export_within(&mut term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
                 Ok((state, true)) => {
-                    let full = state::export_within(&mut term, title.as_deref(), None);
-                    (state, full.ok().map(|(bytes, _)| bytes))
+                    let cap = state::MAX_ROLLBACK_STATE_BYTES;
+                    let full = state::export_whole(&mut term, title.as_deref(), cap);
+                    (state, full.ok().flatten())
                 }
                 Ok((state, false)) => (state, None),
                 Err(_) => (Vec::new(), None),

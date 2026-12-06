@@ -25,6 +25,12 @@ pub const MAX_COLS: usize = 1000;
 /// Soft size limit for an exported state: history is trimmed (oldest first) to fit.
 pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Cap for the untrimmed copy a handover keeps for rolling back in this process
+/// (`Frozen::local_state`): a state that does not fit whole is not kept at all, so an upgrade
+/// with several long, linked scrollbacks (each linked cell encodes its own copy of the URI)
+/// cannot take the daemon out of memory before the new daemon has the PTYs.
+pub const MAX_ROLLBACK_STATE_BYTES: usize = 4 * MAX_STATE_BYTES;
+
 /// The alacritty_terminal build whose `Grid`/`Cell` layout the payload uses. Must match
 /// Cargo.lock (a unit test checks), so a dependency bump reads as a mismatch, not garbage.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
@@ -93,20 +99,10 @@ pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Resu
     export_within(term, title, Some(MAX_STATE_BYTES)).map(|(bytes, _)| bytes)
 }
 
-/// Serialize `term`'s grids, cursors and modes. Leaves `term` as it was (it briefly swaps
-/// screens to reach the inactive grid, which alacritty keeps private). Also says whether
-/// anything had to be dropped to fit `budget`.
-///
-/// With a `budget` (`None`: keep everything) the result aims to stay under it: the oldest
-/// scrollback of the copy is dropped until it fits; with no scrollback left, cell extras
-/// (hyperlinks, combining marks, underline colours) are dropped. Then it is returned as is (a
-/// 1000x500 grid in both screens can exceed [`MAX_STATE_BYTES`]); export never fails for size.
+/// The payload for `term`: copies of its grids, cursors and modes. Leaves `term` as it was
+/// (it briefly swaps screens to reach the inactive grid, which alacritty keeps private).
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
-pub(crate) fn export_within<T>(
-    term: &mut Term<T>,
-    title: Option<&str>,
-    budget: Option<usize>,
-) -> anyhow::Result<(Vec<u8>, bool)> {
+fn payload<T>(term: &mut Term<T>, title: Option<&str>) -> Payload {
     let mode = *term.mode();
     let cols = term.grid().columns();
     let rows = term.grid().screen_lines();
@@ -121,7 +117,7 @@ pub(crate) fn export_within<T>(
         (term.grid().clone(), None)
     };
     let active = alt.as_ref().unwrap_or(&primary);
-    let payload = Payload {
+    Payload {
         version: STATE_VERSION,
         alacritty: ALACRITTY.to_owned(),
         cols: cols as u32,
@@ -133,14 +129,58 @@ pub(crate) fn export_within<T>(
         title: title.map(str::to_owned),
         primary,
         alt,
-    };
-    let mut payload = payload;
+    }
+}
+
+/// The whole state, nothing dropped, but only if it encodes to at most `cap` bytes (`None`
+/// past it). It is measured before it is encoded, so no buffer over `cap` is allocated.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn export_whole<T>(
+    term: &mut Term<T>,
+    title: Option<&str>,
+    cap: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let payload = payload(term, title);
+    let size =
+        postcard::experimental::serialized_size(&payload).context("measure terminal state")?;
+    if size > cap {
+        return Ok(None);
+    }
+    postcard::to_stdvec(&payload)
+        .context("encode terminal state")
+        .map(Some)
+}
+
+/// Serialize `term`'s grids, cursors and modes. Leaves `term` as it was (it briefly swaps
+/// screens to reach the inactive grid, which alacritty keeps private). Also says whether
+/// anything had to be dropped to fit `budget`.
+///
+/// With a `budget` (`None`: keep everything) the result aims to stay under it: the oldest
+/// scrollback of the copy is dropped until it fits; with no scrollback left, cell extras
+/// (hyperlinks, combining marks, underline colours) are dropped. Then it is returned as is (a
+/// 1000x500 grid in both screens can exceed [`MAX_STATE_BYTES`]); export never fails for size.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn export_within<T>(
+    term: &mut Term<T>,
+    title: Option<&str>,
+    budget: Option<usize>,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut payload = payload(term, title);
     let mut trimmed = false;
     loop {
-        let bytes = postcard::to_stdvec(&payload).context("encode terminal state")?;
+        // Measured first, encoded only once it fits (or nothing is left to drop): the encoding
+        // can be far larger than the grids it comes from (see below), so with a budget no
+        // buffer bigger than that budget is allocated while trimming.
+        let size =
+            postcard::experimental::serialized_size(&payload).context("measure terminal state")?;
         let history = payload.primary.history_size();
-        let Some(budget) = budget.filter(|&b| bytes.len() > b) else {
-            return Ok((bytes, trimmed));
+        let encode = |payload: &Payload| {
+            postcard::to_stdvec(payload)
+                .context("encode terminal state")
+                .map(|bytes| (bytes, trimmed))
+        };
+        let Some(budget) = budget.filter(|&b| size > b) else {
+            return encode(&payload);
         };
         if history == 0 {
             // No history left to drop, yet over budget: cell extras are what can still be
@@ -151,13 +191,13 @@ pub(crate) fn export_within<T>(
             let stripped =
                 strip_extras(&mut payload.primary) | payload.alt.as_mut().is_some_and(strip_extras);
             if !stripped {
-                return Ok((bytes, trimmed));
+                return encode(&payload);
             }
             trimmed = true;
             continue;
         }
         // Scale history to the budget (with 10% slack), and at least halve it.
-        let scaled = (history as u128 * budget as u128 * 9 / 10 / bytes.len() as u128) as usize;
+        let scaled = (history as u128 * budget as u128 * 9 / 10 / size as u128) as usize;
         payload.primary.update_history(scaled.min(history / 2));
         trimmed = true;
     }
@@ -398,6 +438,19 @@ mod tests {
             back.grid()[Line(29)][Column(98)].c,
             char::from(b'a' + ((29 + 98) % 26) as u8)
         );
+    }
+
+    /// The rollback copy of a handover: whole, or not at all past its cap.
+    #[test]
+    fn export_whole_keeps_everything_or_nothing() {
+        let mut term = term_after(&b"line\r\n".repeat(300));
+        let full = export_whole(&mut term, None, MAX_ROLLBACK_STATE_BYTES)
+            .expect("export")
+            .expect("fits");
+        let (back, _) = import(&full, VoidListener).expect("import");
+        assert_eq!(back.grid().history_size(), term.grid().history_size());
+        let none = export_whole(&mut term, None, full.len() - 1).expect("export");
+        assert!(none.is_none(), "a state over the cap is not kept");
     }
 
     #[test]
