@@ -39,7 +39,7 @@ impl Palette {
 
 /// Every text/background pair the gpui views draw in `theme`: (where, text, background).
 pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
-    vec![
+    let mut pairs = vec![
         // G1: the placeholder title row and main area.
         ("title row text", theme.dim, theme.window),
         ("main area text", theme.fg, theme.bg),
@@ -72,7 +72,10 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("terminal preedit", theme.term_fg, theme.term_bg),
         ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
         ("terminal selected text", theme.term_fg, theme.selection),
-    ]
+    ];
+    // G4: the sidebar.
+    pairs.extend(crate::sidebar::contrast_pairs(theme));
+    pairs
 }
 
 #[cfg(test)]
