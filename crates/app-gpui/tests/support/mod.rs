@@ -349,6 +349,48 @@ impl Harness {
         self.run_until_idle();
     }
 
+    /// The pointer moves to (x, y) with no button down (hover).
+    pub fn hover(&mut self, x: f32, y: f32) {
+        self.vcx()
+            .simulate_mouse_move(Self::at(x, y), None, Modifiers::default());
+        self.run_until_idle();
+    }
+
+    /// A right click (secondary button) at (x, y).
+    pub fn right_click(&mut self, x: f32, y: f32) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(position, None, Modifiers::default());
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+
+    /// One wheel step of `dy` points at (x, y) (negative scrolls the content up, towards
+    /// its end).
+    pub fn scroll_wheel(&mut self, x: f32, y: f32, dy: f32) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(position, None, Modifiers::default());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        self.run_until_idle();
+    }
+
     /// The button comes up outside the window (a drag dropped off it).
     pub fn release_outside(&mut self) {
         let outside = Self::at(-50., -50.);
