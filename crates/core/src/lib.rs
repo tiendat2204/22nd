@@ -7,12 +7,15 @@ pub mod daemon;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake_backend;
 pub mod geom;
+pub mod glass;
 pub mod input;
 pub mod instance;
 pub mod jobs;
+pub mod launcher;
 pub mod models;
 pub mod notify;
 pub mod prefs;
+pub mod settings_nav;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_env;

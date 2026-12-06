@@ -20,12 +20,13 @@ use crate::draw::mono;
 use crate::settings::Scheme;
 use crate::theme_store::{choose, ThemeStore};
 
-const DARK: &str = "Dark mode";
-const LIGHT: &str = "Light mode";
-const IMPORT: &str = "Import a Ghostty or iTerm theme";
+use twenty2nd_core::settings_nav::{
+    THEMES_DARK as DARK, THEMES_IMPORT as IMPORT, THEMES_LIGHT as LIGHT,
+};
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &[DARK, LIGHT, IMPORT];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::THEMES_LABELS;
 
 /// After the title of the section whose list is in use.
 const IN_USE: &str = " · in use";

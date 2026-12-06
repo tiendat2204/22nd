@@ -10,14 +10,8 @@ use crate::settings::CursorStyle;
 use crate::shortcuts::Platform;
 
 /// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = &[
-    "Font size",
-    "Improve text contrast",
-    "Font",
-    "Cursor preview",
-    "Cursor style",
-    "Blink",
-];
+#[cfg(test)]
+pub const LABELS: &[&str] = twenty2nd_core::settings_nav::TERMINAL_LABELS;
 
 /// The sizes offered, in points.
 const SIZES: [f32; 11] = [

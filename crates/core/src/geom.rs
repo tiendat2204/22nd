@@ -188,6 +188,71 @@ impl Rect {
     pub fn y_range(&self) -> (f32, f32) {
         (self.min.y, self.max.y)
     }
+
+    /// Move by `amnt`, keeping the size (computed as egui does: `min + amnt`, then the size).
+    #[must_use]
+    pub fn translate(self, amnt: Vec2) -> Rect {
+        Rect::from_min_size(self.min + amnt, self.size())
+    }
+
+    /// The overlap of both (inside-out when they do not overlap).
+    #[must_use]
+    pub fn intersect(self, other: Rect) -> Rect {
+        Rect {
+            min: self.min.max(other.min),
+            max: self.max.min(other.max),
+        }
+    }
+
+    /// Whether they overlap or touch.
+    pub fn intersects(self, other: Rect) -> bool {
+        self.min.x <= other.max.x
+            && other.min.x <= self.max.x
+            && self.min.y <= other.max.y
+            && other.min.y <= self.max.y
+    }
+
+    /// Both corners of `other` inside (inclusive).
+    pub fn contains_rect(&self, other: Rect) -> bool {
+        self.contains(other.min) && self.contains(other.max)
+    }
+
+    /// Positive width and height.
+    pub fn is_positive(&self) -> bool {
+        self.min.x < self.max.x && self.min.y < self.max.y
+    }
+
+    /// `max` left of or above `min`.
+    pub fn is_negative(&self) -> bool {
+        self.max.x < self.min.x || self.max.y < self.min.y
+    }
+
+    /// Distance from the rect to `pos`: zero inside, infinite for a negative rect.
+    pub fn distance_to_pos(&self, pos: Pos2) -> f32 {
+        self.distance_sq_to_pos(pos).sqrt()
+    }
+
+    /// [`Rect::distance_to_pos`], squared.
+    pub fn distance_sq_to_pos(&self, pos: Pos2) -> f32 {
+        if self.is_negative() {
+            return f32::INFINITY;
+        }
+        let dx = if self.min.x > pos.x {
+            self.min.x - pos.x
+        } else if pos.x > self.max.x {
+            pos.x - self.max.x
+        } else {
+            0.0
+        };
+        let dy = if self.min.y > pos.y {
+            self.min.y - pos.y
+        } else if pos.y > self.max.y {
+            pos.y - self.max.y
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy
+    }
 }
 
 #[cfg(test)]

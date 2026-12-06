@@ -9,9 +9,6 @@ use super::PageCx;
 use crate::accounts_screen::QuotaOptions;
 use crate::shortcuts::Platform;
 
-/// Every row label this page draws (the search index).
-pub const LABELS: &[&str] = crate::accounts_screen::LABELS;
-
 pub fn show(ui: &mut egui::Ui, cx: &mut PageCx) {
     let mut options = QuotaOptions {
         show_in_status_bar: cx.settings.show_quota_in_status_bar,

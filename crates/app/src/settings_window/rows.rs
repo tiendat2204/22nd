@@ -59,15 +59,7 @@ pub struct Rows {
     cards: usize,
 }
 
-/// True when `label` matches the lowercased `query` (an empty query matches everything).
-pub fn matches(query: &str, label: &str) -> bool {
-    query.is_empty() || label.to_lowercase().contains(query)
-}
-
-/// The query as [`Rows`] keeps it.
-pub fn normalize(query: &str) -> String {
-    query.trim().to_lowercase()
-}
+pub use twenty2nd_core::settings_nav::{matches, normalize};
 
 impl Rows {
     pub fn new(query: &str) -> Self {
