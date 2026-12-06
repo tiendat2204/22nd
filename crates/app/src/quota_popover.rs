@@ -418,7 +418,7 @@ fn section(
             ui.add_space(1.0);
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - 2.0);
-                accounts.picker_ui(ui, state);
+                crate::accounts_panel::picker_ui(accounts, ui, state);
             });
         });
         hline(ui.painter(), top + 0.5, ui.max_rect().x_range(), t().rule2);

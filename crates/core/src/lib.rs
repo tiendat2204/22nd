@@ -1,6 +1,7 @@
 //! The framework-free core of 22nd: workspace state and logic with no UI-framework dependency.
 //! The egui app (`crates/app`) adapts it at the edges; the gpui frontend will do the same.
 
+pub mod accounts;
 pub mod commands;
 pub mod daemon;
 #[cfg(any(test, feature = "test-util"))]
@@ -9,6 +10,7 @@ pub mod geom;
 pub mod input;
 pub mod jobs;
 pub mod models;
+pub mod notify;
 pub mod prefs;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]
