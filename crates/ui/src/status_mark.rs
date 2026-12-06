@@ -7,13 +7,7 @@ use egui::{Painter, Pos2, Shape, Stroke};
 
 use crate::theme::Theme;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MarkKind {
-    Running,
-    Waiting,
-    Done,
-    Idle,
-}
+pub use twenty2nd_design::status::MarkKind;
 
 /// Seconds per spinner turn.
 const TURN_SECS: f64 = 0.9;

@@ -81,7 +81,7 @@ fn renders_a_png() {
         &textures,
         size,
         1.0,
-        twenty2nd_ui::tokens::COLOR_BG,
+        twenty2nd_ui::color::c32(twenty2nd_ui::tokens::COLOR_BG),
     );
     let png = raster::png(&fb, size);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");

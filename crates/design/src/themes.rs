@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use egui::Color32;
+use crate::Rgba;
 
 use crate::theme::{contrast, dark, dim_toward, light, Theme};
 
@@ -15,32 +15,32 @@ pub struct ThemeSeed {
     pub name: &'static str,
     /// Which list the theme belongs to; `None` decides by the background ([`is_dark_bg`]).
     pub dark: Option<bool>,
-    pub bg: Color32,
-    pub fg: Color32,
+    pub bg: Rgba,
+    pub fg: Rgba,
     /// `None`: ANSI blue (`ansi[4]`).
-    pub accent: Option<Color32>,
+    pub accent: Option<Rgba>,
     /// `None`: the background mixed 30 % toward the accent.
-    pub selection: Option<Color32>,
-    pub ansi: [Color32; 16],
+    pub selection: Option<Rgba>,
+    pub ansi: [Rgba; 16],
 }
 
 /// `a` mixed toward `b` by `k` (0.0 keeps `a`, 1.0 gives `b`).
-fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+fn mix(a: Rgba, b: Rgba, k: f32) -> Rgba {
     dim_toward(b, a, k)
 }
 
-const fn rgb(hex: u32) -> Color32 {
-    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+const fn rgb(hex: u32) -> Rgba {
+    Rgba::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
 /// The 16 ANSI colours from the eight normal ones: slots 9–14 are the normal colour 25 % toward
 /// white (dark) or 20 % toward black (light), slot 8 is black 35 % toward `fg`, slot 15 is `fg`.
-pub fn ansi16(normal: [Color32; 8], fg: Color32, dark: bool) -> [Color32; 16] {
-    let bright = |c: Color32| {
+pub fn ansi16(normal: [Rgba; 8], fg: Rgba, dark: bool) -> [Rgba; 16] {
+    let bright = |c: Rgba| {
         if dark {
-            mix(c, Color32::WHITE, 0.25)
+            mix(c, Rgba::WHITE, 0.25)
         } else {
-            mix(c, Color32::BLACK, 0.20)
+            mix(c, Rgba::BLACK, 0.20)
         }
     };
     std::array::from_fn(|i| match i {
@@ -52,23 +52,23 @@ pub fn ansi16(normal: [Color32; 8], fg: Color32, dark: bool) -> [Color32; 16] {
 }
 
 /// Whether `bg` is a dark background: white reads at least as well on it as black.
-pub fn is_dark_bg(bg: Color32) -> bool {
-    contrast(bg, Color32::WHITE) >= contrast(bg, Color32::BLACK)
+pub fn is_dark_bg(bg: Rgba) -> bool {
+    contrast(bg, Rgba::WHITE) >= contrast(bg, Rgba::BLACK)
 }
 
-fn reaches(text: Color32, backgrounds: &[Color32], min: f32) -> bool {
+fn reaches(text: Rgba, backgrounds: &[Rgba], min: f32) -> bool {
     backgrounds.iter().all(|&bg| contrast(text, bg) >= min)
 }
 
 /// `text`, or the first 5 % step of it toward white (on a dark first background) or black that
 /// reaches `min` on every background; the extreme itself when no step does. Never fails.
-pub fn readable(text: Color32, backgrounds: &[Color32], min: f32) -> Color32 {
+pub fn readable(text: Rgba, backgrounds: &[Rgba], min: f32) -> Rgba {
     if reaches(text, backgrounds, min) {
         return text;
     }
     let target = match backgrounds.first() {
-        Some(&bg) if !is_dark_bg(bg) => Color32::BLACK,
-        _ => Color32::WHITE,
+        Some(&bg) if !is_dark_bg(bg) => Rgba::BLACK,
+        _ => Rgba::WHITE,
     };
     (1..=20)
         .map(|i| dim_toward(target, text, i as f32 / 20.0))
@@ -125,14 +125,14 @@ fn fill_states(t: &mut Theme) {
     t.secondary_hover = mix(t.bg, t.fg, 0.20);
     t.secondary_pressed = mix(t.bg, t.fg, 0.05);
     let (hover, hover_k, pressed_k) = if t.dark {
-        (Color32::WHITE, 0.3, 0.3)
+        (Rgba::WHITE, 0.3, 0.3)
     } else {
-        (Color32::BLACK, 0.15, 0.3)
+        (Rgba::BLACK, 0.15, 0.3)
     };
     t.running_hover = mix(t.running, hover, hover_k);
-    t.running_pressed = mix(t.running, Color32::BLACK, pressed_k);
+    t.running_pressed = mix(t.running, Rgba::BLACK, pressed_k);
     t.waiting_hover = mix(t.waiting, hover, hover_k);
-    t.waiting_pressed = mix(t.waiting, Color32::BLACK, pressed_k);
+    t.waiting_pressed = mix(t.waiting, Rgba::BLACK, pressed_k);
 }
 
 /// A full theme from `seed`: UI chrome mixed from bg and fg, status colours from the ANSI

@@ -11,7 +11,7 @@ use eframe::egui::{
     Vec2,
 };
 use twenty2nd_ui::fonts;
-use twenty2nd_ui::theme::{resolve_with, t, Theme};
+use twenty2nd_ui::theme::{egui_of, resolve_with, t, Theme};
 use twenty2nd_ui::themes::{builtins, find, imported, ThemeDef, ThemePair};
 
 use super::rows::{self, button_row, card, section, section_marked, ButtonKind};
@@ -227,7 +227,12 @@ fn theme_row(ui: &mut Ui, themes: &[ThemeDef], chosen: &str) -> Option<&'static 
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !on {
             clicked = Some(def.id);
         }
-        paint_card(ui, Rect::from_min_size(min, PREVIEW), def.theme, on);
+        paint_card(
+            ui,
+            Rect::from_min_size(min, PREVIEW),
+            egui_of(def.theme),
+            on,
+        );
     }
     clicked
 }
@@ -578,7 +583,7 @@ mod tests {
     fn page_text_contrast() {
         use twenty2nd_ui::theme::contrast;
         for def in builtins() {
-            let th = def.theme;
+            let th = egui_of(def.theme);
             for (name, c, bg) in [
                 ("dim name on card", th.dim, th.card),
                 ("fg name on card", th.fg, th.card),

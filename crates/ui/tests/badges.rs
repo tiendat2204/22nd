@@ -30,7 +30,7 @@ fn ctx_at(ppp: f32) -> egui::Context {
     defs.font_data.insert(
         "plex-mono".into(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../app/assets/fonts/IBMPlexMono-Regular.ttf"
+            "../../design/assets/fonts/IBMPlexMono-Regular.ttf"
         ))),
     );
     for family in [FontFamily::Monospace, FontFamily::Proportional] {

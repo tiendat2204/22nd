@@ -370,7 +370,7 @@ fn glass_fills_keep_panes_opaque() {
         t().bg.r(),
         t().bg.g(),
         t().bg.b(),
-        twenty2nd_ui::style::glass_alpha(t()),
+        twenty2nd_ui::style::glass_alpha(t().src),
     );
     let shapes = flat(&out);
     let rects: Vec<&egui::epaint::RectShape> = shapes

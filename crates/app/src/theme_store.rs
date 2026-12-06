@@ -9,8 +9,8 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use eframe::egui::Color32;
-use twenty2nd_ui::theme::{dark, light};
+use twenty2nd_design::theme::{dark, light};
+use twenty2nd_design::Rgba;
 use twenty2nd_ui::theme_import::{
     parse, stored_name, to_ghostty, ImportError, ImportedColors, MAX_BYTES,
 };
@@ -32,11 +32,7 @@ pub fn seed_from(name: &'static str, c: &ImportedColors) -> ThemeSeed {
     let bg = c.background.unwrap_or(dark().term_bg);
     let is_dark = is_dark_bg(bg);
     let base = if is_dark { dark() } else { light() };
-    let fallback_fg = if is_dark {
-        Color32::WHITE
-    } else {
-        Color32::BLACK
-    };
+    let fallback_fg = if is_dark { Rgba::WHITE } else { Rgba::BLACK };
     ThemeSeed {
         name,
         dark: None,
@@ -135,7 +131,11 @@ fn id_for(slug: &str) -> String {
 
 /// Derive and register `colors` under `id`. The name is leaked, once per registration (startup
 /// and owner imports only), because the registry holds `&'static` themes.
-fn register(id: &str, name: &str, colors: &ImportedColors) -> &'static twenty2nd_ui::theme::Theme {
+fn register(
+    id: &str,
+    name: &str,
+    colors: &ImportedColors,
+) -> &'static twenty2nd_design::theme::Theme {
     let name: &'static str = Box::leak(name.to_owned().into_boxed_str());
     register_imported(id, derive(&seed_from(name, colors)))
 }
@@ -305,13 +305,14 @@ pub fn choose(settings: &mut Settings, id: &str) {
 mod tests {
     use super::*;
     use crate::test_env::tempdir;
-    use eframe::egui::Color32;
-    use twenty2nd_ui::theme::{contrast, dark, light};
+    use twenty2nd_design::theme::{contrast, dark, light};
+    use twenty2nd_design::Rgba;
+    use twenty2nd_ui::theme::egui_of;
     use twenty2nd_ui::theme_import::MAX_BYTES;
     use twenty2nd_ui::themes::{find, pair};
 
-    fn hex(v: u32) -> Color32 {
-        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    fn hex(v: u32) -> Rgba {
+        Rgba::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
     }
 
     /// Write `text` to `<dir>/<name>` (the import source) and return its path.
@@ -334,7 +335,7 @@ mod tests {
         cursor-color = #f8f8f2\nselection-background = 44475a\npalette = 0=#21222c\n\
         palette=4=#bd93f9\npalette = 15=#ffffff\nfont-size = 13\n";
 
-    fn plist_color(name: &str, c: Color32) -> String {
+    fn plist_color(name: &str, c: Rgba) -> String {
         let f = |v: u8| f64::from(v) / 255.0;
         format!(
             "<key>{name}</key><dict><key>Blue Component</key><real>{}</real>\
@@ -459,7 +460,7 @@ mod tests {
         c.palette[1] = Some(hex(0xff0000));
         let seed = seed_from("Partial", &c);
         assert_eq!(seed.name, "Partial");
-        assert_eq!(seed.fg, Color32::WHITE, "missing fg on dark bg");
+        assert_eq!(seed.fg, Rgba::WHITE, "missing fg on dark bg");
         assert_eq!(seed.dark, None);
         assert_eq!(seed.accent, None);
         assert_eq!(seed.ansi[1], hex(0xff0000));
@@ -474,7 +475,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(light_seed.fg, Color32::BLACK, "missing fg on light bg");
+        assert_eq!(light_seed.fg, Rgba::BLACK, "missing fg on light bg");
         assert_eq!(light_seed.ansi, light().ansi);
         assert_eq!(light_seed.selection, Some(hex(0xcccccc)));
     }
@@ -739,10 +740,10 @@ mod tests {
     fn default_dimming_follows_the_theme() {
         let moss = find("moss").unwrap();
         let mut s = Settings::default();
-        assert_eq!(s.prefs(None).dim_level(moss), moss.inactive_dim);
-        assert_eq!(s.prefs(None).dim_level(dark()), 0.55);
-        assert_eq!(s.prefs(None).dim_level(light()), 0.62);
+        assert_eq!(s.prefs(None).dim_level(egui_of(moss)), moss.inactive_dim);
+        assert_eq!(s.prefs(None).dim_level(egui_of(dark())), 0.55);
+        assert_eq!(s.prefs(None).dim_level(egui_of(light())), 0.62);
         s.inactive_dimming = Some(40);
-        assert_eq!(s.prefs(None).dim_level(moss), 0.4);
+        assert_eq!(s.prefs(None).dim_level(egui_of(moss)), 0.4);
     }
 }

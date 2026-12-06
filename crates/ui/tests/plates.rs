@@ -10,6 +10,7 @@ use egui::{
     Rect, Shape, Ui,
 };
 use twenty2nd_ui::audit::assert_portfolio_shapes;
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts::with_ui_fonts;
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::plate::*;
@@ -33,7 +34,7 @@ fn defs() -> FontDefinitions {
     defs.font_data.insert(
         "plex-mono".into(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../app/assets/fonts/IBMPlexMono-Regular.ttf"
+            "../../design/assets/fonts/IBMPlexMono-Regular.ttf"
         ))),
     );
     let mut chain = vec!["plex-mono".to_owned()];
@@ -193,7 +194,7 @@ fn busy_keeps_colour_under_stripes() {
 #[test]
 fn key_rules_per_variant() {
     let rule = |v| plate_look(v, PlateState::Default).key_rule;
-    assert_eq!(rule(Variant::Primary), COLOR_KEY_RULE);
+    assert_eq!(rule(Variant::Primary), c32(COLOR_KEY_RULE));
     assert_eq!(COLOR_KEY_RULE.a(), 0x38, "bg at 22 % ink");
     assert_eq!(rule(Variant::Success), rule(Variant::Primary));
     assert_eq!(rule(Variant::Secondary), hex(0x3f3f46));

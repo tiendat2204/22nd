@@ -4,22 +4,14 @@
 
 use egui::{pos2, vec2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use crate::color::c32;
 use crate::fonts::{self, cap_text, tracked};
 use crate::icons::Icon;
 use crate::paint::{hair_width, hatch_clipped};
 use crate::theme::{t, Theme};
 use crate::tokens::*;
 
-/// An agent's state as the sidebar and status line show it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AgentState {
-    Run,
-    Wait,
-    /// The agent finished while nobody watched its pane (green, like running).
-    Done,
-    Idle,
-    Unknown,
-}
+pub use twenty2nd_design::status::AgentState;
 
 /// What a badge reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,7 +150,7 @@ pub fn badge_look_in(t: &Theme, kind: &BadgeKind) -> BadgeLook {
             let (fill, color, icon) = agent(t, state);
             look(fill, color, Some(icon), CAPS)
         }
-        BadgeKind::Dirty(0) => look(BadgeFill::None, COLOR_G5, None, COUNT),
+        BadgeKind::Dirty(0) => look(BadgeFill::None, c32(COLOR_G5), None, COUNT),
         BadgeKind::Dirty(_) => look(surface, t.fg, None, COUNT),
         BadgeKind::Ahead(_) => look(surface, t.fg, Some(Icon::ArrowUp), COUNT),
         BadgeKind::Behind(_) => look(surface, t.fg, Some(Icon::ArrowDown), COUNT),
@@ -195,8 +187,8 @@ pub fn badge_look_in(t: &Theme, kind: &BadgeKind) -> BadgeLook {
             text(BADGE_NUM_SIZE, true),
         ),
         BadgeKind::Error(_) => look(
-            BadgeFill::Solid(COLOR_DESTRUCTIVE),
-            COLOR_DESTRUCTIVE_FG,
+            BadgeFill::Solid(c32(COLOR_DESTRUCTIVE)),
+            c32(COLOR_DESTRUCTIVE_FG),
             Some(Icon::OctagonX),
             CAPS,
         ),

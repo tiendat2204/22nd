@@ -11,6 +11,7 @@ use egui::{
     Layout, Order, Painter, Pos2, Rangef, Rect, Ui, UiBuilder, Vec2,
 };
 use twenty2nd_ui::badge::{badge, AgentState, BadgeKind};
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts::{self, cap_text, tracked, with_ui_fonts, DOTO};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
@@ -26,7 +27,7 @@ pub fn font_definitions() -> FontDefinitions {
     defs.font_data.insert(
         "plex-mono".into(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../../app/assets/fonts/IBMPlexMono-Regular.ttf"
+            "../../../design/assets/fonts/IBMPlexMono-Regular.ttf"
         ))),
     );
     let mut chain = vec!["plex-mono".to_owned()];
@@ -92,7 +93,7 @@ fn section(p: &Painter, x: Rangef, top: f32, no: &str, title: &str, meta: &str) 
         Align2::LEFT_CENTER,
         no,
         doto(18.0),
-        COLOR_FG,
+        c32(COLOR_FG),
         0.0,
     );
     text(
@@ -101,7 +102,7 @@ fn section(p: &Painter, x: Rangef, top: f32, no: &str, title: &str, meta: &str) 
         Align2::LEFT_CENTER,
         title,
         fonts::strong(11.0),
-        COLOR_FG,
+        c32(COLOR_FG),
         1.54,
     );
     text(
@@ -110,16 +111,16 @@ fn section(p: &Painter, x: Rangef, top: f32, no: &str, title: &str, meta: &str) 
         Align2::RIGHT_CENTER,
         &cap_text(meta),
         mono(10.0),
-        COLOR_FAINT,
+        c32(COLOR_FAINT),
         1.2,
     );
-    hline(p, top + 39.5, x, COLOR_RULE);
+    hline(p, top + 39.5, x, c32(COLOR_RULE));
 }
 
 /// The whole sheet. Paint it on a `SIZE` screen at the origin.
 pub fn show(ui: &mut Ui) {
     let p = ui.painter().clone();
-    p.rect_filled(Rect::from_min_size(Pos2::ZERO, SIZE), 0.0, COLOR_BG);
+    p.rect_filled(Rect::from_min_size(Pos2::ZERO, SIZE), 0.0, c32(COLOR_BG));
     header(&p);
     buttons(ui, &p);
     badges(ui, &p);
@@ -136,7 +137,7 @@ fn header(p: &Painter) {
         Align2::LEFT_BOTTOM,
         "COMPONENTS",
         doto(34.0),
-        COLOR_FG,
+        c32(COLOR_FG),
         0.0,
     );
     text(
@@ -145,7 +146,7 @@ fn header(p: &Painter) {
         Align2::LEFT_BOTTOM,
         &cap_text("direction a — filled spec plates"),
         mono(12.0),
-        COLOR_DIM,
+        c32(COLOR_DIM),
         1.2,
     );
     for (i, line) in [
@@ -161,11 +162,11 @@ fn header(p: &Painter) {
             Align2::RIGHT_CENTER,
             &cap_text(line),
             mono(10.5),
-            COLOR_FAINT,
+            c32(COLOR_FAINT),
             1.26,
         );
     }
-    hline(p, 75.5, full, COLOR_RULE);
+    hline(p, 75.5, full, c32(COLOR_RULE));
 }
 
 /// One sheet row: the variant, its swatch, function text and plate content.
@@ -183,7 +184,7 @@ struct Row {
 const ROWS: [Row; 8] = [
     Row {
         variant: Variant::Primary,
-        swatch: COLOR_FG,
+        swatch: c32(COLOR_FG),
         name: "primary",
         functions: ["create worktree, add repo,", "add account, log in"],
         icon: Icon::GitBranchPlus,
@@ -193,7 +194,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::Secondary,
-        swatch: COLOR_SURFACE,
+        swatch: c32(COLOR_SURFACE),
         name: "secondary",
         functions: ["cancel, close dialog,", "refresh"],
         icon: Icon::X,
@@ -203,7 +204,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::Destructive,
-        swatch: COLOR_DESTRUCTIVE,
+        swatch: c32(COLOR_DESTRUCTIVE),
         name: "destructive",
         functions: ["delete worktree + branch,", "remove account, kill agent"],
         icon: Icon::Trash2,
@@ -213,7 +214,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::Success,
-        swatch: COLOR_RUNNING,
+        swatch: c32(COLOR_RUNNING),
         name: "success",
         functions: ["run agent, resume,", "re-attach session"],
         icon: Icon::Play,
@@ -223,7 +224,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::Warning,
-        swatch: COLOR_WAITING,
+        swatch: c32(COLOR_WAITING),
         name: "warning",
         functions: ["re-share config,", "retry daemon upgrade"],
         icon: Icon::Link2,
@@ -233,7 +234,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::Ghost,
-        swatch: COLOR_DIM,
+        swatch: c32(COLOR_DIM),
         name: "ghost",
         functions: ["table rows, tab-bar hints,", "log out, add repo row"],
         icon: Icon::LogOut,
@@ -243,7 +244,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::GhostDanger,
-        swatch: COLOR_DANGER,
+        swatch: c32(COLOR_DANGER),
         name: "ghost · danger",
         functions: ["remove account row,", "delete from row hover"],
         icon: Icon::UserX,
@@ -253,7 +254,7 @@ const ROWS: [Row; 8] = [
     },
     Row {
         variant: Variant::IconOnly,
-        swatch: COLOR_DIM,
+        swatch: c32(COLOR_DIM),
         name: "icon-only",
         functions: ["split right/down, new tab,", "close tab, refresh"],
         icon: Icon::Columns2,
@@ -313,11 +314,16 @@ fn buttons(ui: &mut Ui, p: &Painter) {
             Align2::LEFT_CENTER,
             &cap_text(head),
             mono(10.0),
-            COLOR_FAINT,
+            c32(COLOR_FAINT),
             1.2,
         );
     }
-    hline(p, head_y + 25.5, Rangef::new(COLS[0], COLS[7]), COLOR_RULE);
+    hline(
+        p,
+        head_y + 25.5,
+        Rangef::new(COLS[0], COLS[7]),
+        c32(COLOR_RULE),
+    );
 
     for (r, row) in ROWS.iter().enumerate() {
         let top = head_y + 26.0 + 56.0 * r as f32;
@@ -335,7 +341,7 @@ fn buttons(ui: &mut Ui, p: &Painter) {
             Align2::LEFT_CENTER,
             &cap_text(row.name),
             fonts::strong(11.0),
-            COLOR_FG,
+            c32(COLOR_FG),
             1.1,
         );
         for (i, line) in row.functions.iter().enumerate() {
@@ -345,7 +351,7 @@ fn buttons(ui: &mut Ui, p: &Painter) {
                 Align2::LEFT_CENTER,
                 line,
                 mono(10.5),
-                COLOR_FAINT,
+                c32(COLOR_FAINT),
                 0.0,
             );
         }
@@ -377,7 +383,7 @@ fn buttons(ui: &mut Ui, p: &Painter) {
             p,
             top + 55.5,
             Rangef::new(COLS[0], COLS[7]),
-            COLOR_RULE_SOFT,
+            c32(COLOR_RULE_SOFT),
         );
     }
 }
@@ -417,7 +423,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
             Align2::LEFT_CENTER,
             &cap_text(name),
             mono(10.0),
-            COLOR_FAINT,
+            c32(COLOR_FAINT),
             1.2,
         );
         row_at(ui, RIGHT_X + 96.0, cy, |ui| {
@@ -426,7 +432,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
                 badge(ui, *kind);
             }
         });
-        hline(p, top + 30.5, right, COLOR_RULE_SOFT);
+        hline(p, top + 30.5, right, c32(COLOR_RULE_SOFT));
     }
 
     // The rules paragraph.
@@ -442,7 +448,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
         0.0,
         TextFormat {
             font_id: fonts::strong(10.5),
-            ..format(COLOR_FG)
+            ..format(c32(COLOR_FG))
         },
     );
     job.append(
@@ -452,7 +458,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
          the same plates at 18 px: solid = live fact, hatch = unknown/absent. only one light \
          plate (primary) per surface.",
         0.0,
-        format(COLOR_DIM),
+        format(c32(COLOR_DIM)),
     );
     job.wrap = TextWrapping {
         max_width: RIGHT_END - RIGHT_X,
@@ -461,7 +467,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
     let rules_top = 116.0 + 31.0 * 8.0 + 10.0;
     let galley = p.layout_job(job);
     let rules_bottom = rules_top + galley.size().y;
-    p.galley(pos2(RIGHT_X, rules_top), galley, COLOR_DIM);
+    p.galley(pos2(RIGHT_X, rules_top), galley, c32(COLOR_DIM));
 
     // 05 anatomy.
     let top = rules_bottom.max(486.0) + 6.0;
@@ -494,7 +500,7 @@ fn badges(ui: &mut Ui, p: &Painter) {
             Align2::LEFT_CENTER,
             line,
             mono(10.0),
-            COLOR_FAINT,
+            c32(COLOR_FAINT),
             0.0,
         );
     }
@@ -557,7 +563,7 @@ fn icon_use(icon: Icon) -> &'static str {
 
 fn icons(p: &Painter, top: f32) {
     let full = Rangef::new(PAD_X, RIGHT_END);
-    let kb = include_bytes!("../../assets/fonts/lucide-22nd.ttf").len() as f32 / 1024.0;
+    let kb = include_bytes!("../../../design/assets/fonts/lucide-22nd.ttf").len() as f32 / 1024.0;
     section(
         p,
         full,
@@ -576,14 +582,19 @@ fn icons(p: &Painter, top: f32) {
         p,
         PAD_X,
         Rangef::new(grid_top, grid_top + 66.0 * rows as f32),
-        COLOR_RULE_SOFT,
+        c32(COLOR_RULE_SOFT),
     );
     for (i, icon) in Icon::ALL.into_iter().enumerate() {
         let x0 = PAD_X + cell_w * (i % 11) as f32;
         let y0 = grid_top + 66.0 * (i / 11) as f32;
         let x1 = x0 + cell_w;
-        vline(p, x1 - 1.0, Rangef::new(y0, y0 + 66.0), COLOR_RULE_SOFT);
-        hline(p, y0 + 65.0, Rangef::new(x0, x1), COLOR_RULE_SOFT);
+        vline(
+            p,
+            x1 - 1.0,
+            Rangef::new(y0, y0 + 66.0),
+            c32(COLOR_RULE_SOFT),
+        );
+        hline(p, y0 + 65.0, Rangef::new(x0, x1), c32(COLOR_RULE_SOFT));
         let gy = y0 + 8.0 + 10.0;
         let big = text(
             p,
@@ -591,7 +602,7 @@ fn icons(p: &Painter, top: f32) {
             Align2::LEFT_CENTER,
             &icon.to_string(),
             fonts::icon(14.0),
-            COLOR_FG,
+            c32(COLOR_FG),
             0.0,
         );
         text(
@@ -600,7 +611,7 @@ fn icons(p: &Painter, top: f32) {
             Align2::LEFT_CENTER,
             &icon.to_string(),
             fonts::icon(12.0),
-            COLOR_DIM,
+            c32(COLOR_DIM),
             0.0,
         );
         text(
@@ -609,7 +620,7 @@ fn icons(p: &Painter, top: f32) {
             Align2::LEFT_CENTER,
             icon.name(),
             mono(10.5),
-            COLOR_FG,
+            c32(COLOR_FG),
             0.0,
         );
         text(
@@ -618,7 +629,7 @@ fn icons(p: &Painter, top: f32) {
             Align2::LEFT_CENTER,
             icon_use(icon),
             mono(9.5),
-            COLOR_FAINT,
+            c32(COLOR_FAINT),
             0.19,
         );
     }
@@ -640,31 +651,31 @@ fn colours(p: &Painter, top: f32) {
         p,
         PAD_X,
         Rangef::new(grid_top, grid_top + 104.0),
-        COLOR_RULE_SOFT,
+        c32(COLOR_RULE_SOFT),
     );
     let roles: [(Option<Color32>, &str, [&str; 2]); 6] = [
         (
-            Some(COLOR_FG),
+            Some(c32(COLOR_FG)),
             "fg #fafafa",
             ["primary · selected", "the one forward step"],
         ),
         (
-            Some(COLOR_SURFACE),
+            Some(c32(COLOR_SURFACE)),
             "surface #27272a",
             ["secondary · neutral", "idle · counts"],
         ),
         (
-            Some(COLOR_DESTRUCTIVE),
+            Some(c32(COLOR_DESTRUCTIVE)),
             "destructive #7f1d1d",
             ["loses data or kills", "work · text #f87171"],
         ),
         (
-            Some(COLOR_RUNNING),
+            Some(c32(COLOR_RUNNING)),
             "run #4ade80",
             ["agent running · start", "something live"],
         ),
         (
-            Some(COLOR_WAITING),
+            Some(c32(COLOR_WAITING)),
             "wait #facc15",
             ["waiting on you · diverged", "· degraded daemon"],
         ),
@@ -681,7 +692,7 @@ fn colours(p: &Painter, top: f32) {
             p,
             x1 - 1.0,
             Rangef::new(grid_top, grid_top + 104.0),
-            COLOR_RULE_SOFT,
+            c32(COLOR_RULE_SOFT),
         );
         let chip = Rect::from_min_max(
             pos2(x0 + 10.0, grid_top + 12.0),
@@ -692,7 +703,7 @@ fn colours(p: &Painter, top: f32) {
                 p.rect_filled(chip, 0.0, *c);
             }
             None => {
-                p.rect_filled(chip, 0.0, COLOR_HATCH_BASE);
+                p.rect_filled(chip, 0.0, c32(COLOR_HATCH_BASE));
                 hatch_clipped(p, chip);
             }
         }
@@ -702,7 +713,7 @@ fn colours(p: &Painter, top: f32) {
             Align2::LEFT_CENTER,
             &cap_text(name),
             fonts::strong(10.5),
-            COLOR_FG,
+            c32(COLOR_FG),
             1.05,
         );
         for (j, line) in lines.iter().enumerate() {
@@ -712,7 +723,7 @@ fn colours(p: &Painter, top: f32) {
                 Align2::LEFT_CENTER,
                 line,
                 mono(10.5),
-                COLOR_FAINT,
+                c32(COLOR_FAINT),
                 0.0,
             );
         }

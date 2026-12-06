@@ -3,6 +3,7 @@
 //! its buttons. The rest of the window is dimmed and takes no input while a band is open.
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Order, Rect, Sense, Ui, UiBuilder};
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts::{self, cap_text, tracked};
 use twenty2nd_ui::icons::Icon;
 use twenty2nd_ui::paint::{hline, vline};
@@ -48,7 +49,7 @@ const FIRST_GUESS: f32 = 150.0;
 pub fn tone_colors(tone: Tone) -> (Color32, Color32) {
     match tone {
         Tone::Primary => (t().fg, t().fg),
-        Tone::Destructive => (COLOR_DESTRUCTIVE, t().error),
+        Tone::Destructive => (c32(COLOR_DESTRUCTIVE), t().error),
     }
 }
 
@@ -84,7 +85,7 @@ pub fn band<R>(
             let _band = ui.interact(rect, id.with("band"), Sense::click());
             let painter = ui.painter().clone();
             for r in dim_rects(screen, rect) {
-                painter.rect_filled(r, 0.0, COLOR_SCRIM);
+                painter.rect_filled(r, 0.0, c32(COLOR_SCRIM));
             }
             painter.rect_filled(rect, 0.0, t().card);
             let (rule, kind_color) = tone_colors(spec.tone);
@@ -258,7 +259,7 @@ mod tests {
 
     #[test]
     fn destructive_band_is_red() {
-        assert_eq!(tone_colors(Tone::Destructive).0, COLOR_DESTRUCTIVE);
+        assert_eq!(tone_colors(Tone::Destructive).0, c32(COLOR_DESTRUCTIVE));
         assert_eq!(tone_colors(Tone::Destructive).1, t().error);
         assert_eq!(tone_colors(Tone::Primary).0, t().fg);
     }

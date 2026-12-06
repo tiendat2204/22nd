@@ -52,7 +52,7 @@ fn main() {
         &textures,
         size,
         ppp,
-        twenty2nd_ui::tokens::COLOR_BG,
+        twenty2nd_ui::color::c32(twenty2nd_ui::tokens::COLOR_BG),
     );
     std::fs::write(&out, raster::png(&fb, size)).expect("write png");
     println!("{out} {}x{}", size[0], size[1]);

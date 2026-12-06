@@ -1,0 +1,21 @@
+[package]
+name = "twenty2nd-design"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "twenty2nd_design"
+
+[features]
+# `theme::set_for_test` for other crates' tests.
+test-util = []
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+resvg = { version = "0.50", default-features = false }

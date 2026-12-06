@@ -57,8 +57,8 @@ cp "$ICON" "$C/Resources/22nd.icns"
 printf 'APPL????' > "$C/PkgInfo"
 
 cp "$ROOT/LICENSE" "$C/Resources/licenses/LICENSE"
-cp "$ROOT/crates/app/assets/fonts/OFL.txt" "$C/Resources/licenses/OFL-IBMPlexMono.txt"
-DOTO_OFL="$ROOT/crates/ui/assets/fonts/OFL-Doto.txt"
+cp "$ROOT/crates/design/assets/fonts/OFL.txt" "$C/Resources/licenses/OFL-IBMPlexMono.txt"
+DOTO_OFL="$ROOT/crates/design/assets/fonts/OFL-Doto.txt"
 if [ -f "$DOTO_OFL" ]; then
   cp "$DOTO_OFL" "$C/Resources/licenses/OFL-Doto.txt"
 else

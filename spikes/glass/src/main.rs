@@ -29,7 +29,7 @@ const CHROME: Color32 = Color32::from_rgba_unmultiplied_const(11, 11, 14, 140);
 const LINES: usize = 40;
 
 /// Plex Mono SemiBold, the one Plex cut the app embeds: closer to the app's text than egui's Hack.
-const PLEX_TTF: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/IBMPlexMono-SemiBold.ttf");
+const PLEX_TTF: &[u8] = include_bytes!("../../../crates/design/assets/fonts/IBMPlexMono-SemiBold.ttf");
 
 /// The native effect currently on the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
