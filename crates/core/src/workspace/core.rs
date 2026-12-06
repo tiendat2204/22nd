@@ -552,7 +552,9 @@ impl WorkspaceCore {
     /// Feed every session's agent status to the tracker (it latches Done on unwatched panes)
     /// and forget sessions that are gone. `focused` is the watched session: the one with
     /// keyboard focus, not behind CHANGES, in a focused window (the frontend decides). `now`
-    /// is the frontend's clock in seconds (what [`WorkspaceCore::run_age`] is given).
+    /// must come from [`WorkspaceCore::clock`] (what [`Self::tick`] passes), the clock
+    /// [`Self::run_age`] is given too. (The egui app, which does not call `tick`, feeds both
+    /// egui's time instead: one clock for the two is what matters.)
     pub fn update_pane_statuses(&mut self, focused: Option<SessionId>, now: f64) {
         let mut next = HashMap::with_capacity(self.infos.len());
         for (id, info) in &self.infos {
@@ -592,8 +594,9 @@ impl WorkspaceCore {
     }
 
     /// How long `session`'s run has gone (seconds), for `running · 4m`: since its foreground
-    /// process started when its detail is known, else since the run was first seen. `now` is
-    /// the frontend's clock, `now_unix` the wall clock.
+    /// process started when its detail is known, else since the run was first seen. `now`
+    /// must come from [`WorkspaceCore::clock`]: the run start it is measured against was
+    /// stamped by [`Self::update_pane_statuses`] on that clock. `now_unix` is the wall clock.
     pub fn run_age(&self, session: SessionId, now: f64, now_unix: u64) -> Option<f64> {
         match self.details.get(&session) {
             Some(d) => Some(now_unix.saturating_sub(d.fg_started_unix) as f64),

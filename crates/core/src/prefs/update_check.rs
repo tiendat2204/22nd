@@ -41,12 +41,8 @@ pub const DOWNLOAD_URL: &str = "https://tiendat.work/22nd";
 /// Seconds between automatic checks.
 pub const DAY: u64 = 86_400;
 
-/// Seconds since the Unix epoch (0 before it).
-pub fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
+/// Seconds since the Unix epoch (0 before it): the one in [`crate::models::clock`].
+pub use crate::models::clock::now_unix;
 
 /// The GitHub API URL for a channel.
 pub fn endpoint(c: UpdateChannel) -> &'static str {

@@ -79,7 +79,8 @@ pub struct TerminalState {
     /// Font size, contrast and cursor from the settings.
     pub look: TermLook,
     pub contrast: ContrastCache,
-    /// When the cursor's blink cycle last started (`None` while it is not blinking).
+    /// When the cursor's blink cycle last started, in the frontend's monotonic seconds (the
+    /// clock it gives [`super::find::FindFrame::now`]; `None` while it is not blinking).
     pub blink_since: Option<f64>,
     /// The Cmd+F find bar, while open.
     pub find: Option<FindBar>,
