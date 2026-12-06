@@ -285,15 +285,27 @@ impl Settings {
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => {
                 let version = map.get("version").and_then(Value::as_u64).unwrap_or(1);
+                let mut backed_up = true;
                 if version > u64::from(SETTINGS_VERSION) {
                     let backup = root.join(format!("settings.json.v{version}.bak"));
                     if !backup.exists() {
                         if let Err(e) = std::fs::copy(&path, &backup) {
                             eprintln!("22nd: backing up settings.json failed: {e}");
+                            backed_up = false;
                         }
                     }
                 }
-                Settings::from_map(map)
+                let settings = Settings::from_map(map);
+                if backed_up {
+                    settings
+                } else {
+                    // A newer build's file with no backup: saving as version 1 would drop what
+                    // this build can't read, so never save over it this run.
+                    Settings {
+                        unreadable: true,
+                        ..settings
+                    }
+                }
             }
             _ => {
                 let bad = root.join("settings.json.bad");
@@ -662,6 +674,23 @@ mod tests {
         // A missing file is not unreadable.
         let empty = tempdir();
         assert!(!Settings::load(empty.path()).unreadable);
+    }
+
+    /// A newer build's file whose backup can't be written (here the backup path is a dangling
+    /// symlink into a missing folder) must not be saved over: its values would be lost.
+    #[cfg(unix)]
+    #[test]
+    fn newer_version_without_a_backup_is_never_saved_over() {
+        let dir = tempdir();
+        write(dir.path(), r#"{"version":2,"font_size":16}"#);
+        std::os::unix::fs::symlink(
+            dir.path().join("missing/target"),
+            dir.path().join("settings.json.v2.bak"),
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.unreadable, "saving would drop the newer build's values");
+        assert_eq!(s.font_size, 16.0);
     }
 
     #[test]
