@@ -39,6 +39,26 @@ pub enum StatusAction {
     Codex,
 }
 
+impl NotifyChip {
+    /// The chip menu's rows, top to bottom: (label, on, the action a click sends).
+    pub fn menu_items(&self) -> [(&'static str, bool, StatusAction); 4] {
+        [
+            (
+                "Keep awake while agents run",
+                self.keep_awake,
+                StatusAction::KeepAwake,
+            ),
+            (
+                "Notifications",
+                self.notifications,
+                StatusAction::Notifications,
+            ),
+            ("Claude", self.claude, StatusAction::Claude),
+            ("Codex", self.codex, StatusAction::Codex),
+        ]
+    }
+}
+
 /// `KeepAwake` over a boxed backend (the trait is foreign, so `Box<dyn _>` cannot impl it).
 struct DynPower(Box<dyn PowerBackend + Send>);
 
@@ -526,6 +546,37 @@ pub mod fakes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chip_menu_items_follow_the_chip() {
+        let chip = NotifyChip {
+            held: false,
+            keep_awake: true,
+            notifications: false,
+            claude: true,
+            codex: false,
+        };
+        let items = chip.menu_items();
+        let labels: Vec<&str> = items.iter().map(|i| i.0).collect();
+        assert_eq!(
+            labels,
+            [
+                "Keep awake while agents run",
+                "Notifications",
+                "Claude",
+                "Codex"
+            ]
+        );
+        assert_eq!(
+            items.map(|i| (i.1, i.2)),
+            [
+                (true, StatusAction::KeepAwake),
+                (false, StatusAction::Notifications),
+                (true, StatusAction::Claude),
+                (false, StatusAction::Codex),
+            ]
+        );
+    }
+
     use super::fakes::*;
     use super::*;
     use std::sync::atomic::Ordering;

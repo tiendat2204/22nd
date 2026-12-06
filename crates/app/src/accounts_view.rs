@@ -13,6 +13,7 @@ use crate::band;
 use crate::controls::{self, Action};
 use crate::draw::mono;
 use crate::theme::t;
+use twenty2nd_core::accounts::view::{PICKER_PAD as PAD, PICKER_ROW_H as ROW_H};
 
 pub use twenty2nd_core::accounts::view::*;
 
@@ -315,9 +316,6 @@ pub fn remove_ui(
         actions.extend(v.confirm_remove());
     }
 }
-
-const PAD: f32 = 14.0;
-const ROW_H: f32 = 30.0;
 
 /// Hairline under `r`.
 fn rule(painter: &egui::Painter, r: Rect, color: Color32) {

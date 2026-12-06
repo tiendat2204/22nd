@@ -6,6 +6,7 @@
 
 use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAND_TEXT};
 use twenty2nd_design::theme::Theme;
+use twenty2nd_design::tokens::{COLOR_DESTRUCTIVE, COLOR_DESTRUCTIVE_FG};
 use twenty2nd_design::Rgba;
 
 /// The neutral tokens derived from a theme.
@@ -72,6 +73,39 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("terminal preedit", theme.term_fg, theme.term_bg),
         ("terminal block cursor glyph", theme.term_bg, theme.term_fg),
         ("terminal selected text", theme.term_fg, theme.selection),
+        // G6: the status line (on `bg`), its badges on their fills, the quota popover and the
+        // chip menu (on `card`), the picker's hovered / selected rows.
+        ("status location", theme.fg, theme.bg),
+        ("status facts", theme.dim, theme.bg),
+        ("status warning", theme.waiting, theme.bg),
+        ("status usage low", theme.running, theme.bg),
+        ("status usage high", theme.error, theme.bg),
+        ("status chip awake", theme.running, theme.bg),
+        (
+            "badge on running",
+            theme.ink_on(theme.running),
+            theme.running,
+        ),
+        (
+            "badge on waiting",
+            theme.ink_on(theme.waiting),
+            theme.waiting,
+        ),
+        ("badge on surface", theme.fg, theme.surface),
+        ("badge dim on surface", theme.dim, theme.surface),
+        ("badge branch", theme.fg, theme.rule2),
+        ("badge inverse", theme.bg, theme.fg),
+        ("badge hatched", theme.faint, theme.hatch_base),
+        ("badge error", COLOR_DESTRUCTIVE_FG, COLOR_DESTRUCTIVE),
+        ("popover dim", theme.dim, theme.card),
+        ("popover faint", theme.faint, theme.card),
+        ("popover usage low", theme.running, theme.card),
+        ("popover usage mid", theme.waiting, theme.card),
+        ("popover usage high", theme.error, theme.card),
+        ("popover button hovered", theme.fg, theme.surface),
+        ("popover login open", theme.dim, theme.surface),
+        ("picker selected row", theme.fg, theme.selection),
+        ("chip menu row", theme.fg, theme.card),
     ]
 }
 
