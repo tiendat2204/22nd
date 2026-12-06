@@ -290,6 +290,12 @@ pub struct Session {
     /// Cleared once the leader's process group was seen empty after the leader exited: from
     /// then on its pgid may name an unrelated group. See [`Session::leader_group_owned`].
     leader_group_kept: AtomicBool,
+    /// When the leader started, on the [`clock_mark`](crate::kill::clock_mark) clock (read
+    /// while it cannot have been reaped yet, or never trusted). See [`Session::leader_lifetime`].
+    leader_start: Option<u64>,
+    /// A [`clock_mark`](crate::kill::clock_mark) taken just before this process reaped the
+    /// leader.
+    leader_reaped: Mutex<Option<u64>>,
     /// Set by the reader when the master reports EOF or an error (all slave ends closed).
     hung_up: Arc<AtomicBool>,
     /// Opens the reader of a session adopted paused (see [`Session::adopt_paused`]).
@@ -500,9 +506,13 @@ impl Session {
         let mut session = Session::start(master, parts, None, Some(pid), exit, paused)?;
         session.adopted = true;
         if lock(&session.exit).is_none() {
+            let mark = crate::kill::clock_mark();
             match try_reap(pid) {
                 Reap::Running => session.own_child = true,
-                Reap::Exited(exit) => *lock(&session.exit) = Some(exit),
+                Reap::Exited(exit) => {
+                    *lock(&session.exit) = Some(exit);
+                    *lock(&session.leader_reaped) = mark;
+                }
                 Reap::NotOurs => {}
             }
         }
@@ -594,6 +604,10 @@ impl Session {
             adopted: false,
             own_child: false,
             leader_group_kept: AtomicBool::new(exit.is_none() || pid.is_some_and(group_exists)),
+            // A spawned child, or an adopted one before anything here reaps it: if it is ours
+            // (the only case `leader_reaped` is ever set) its pid is still its own.
+            leader_start: pid.and_then(crate::kill::start_mark),
+            leader_reaped: Mutex::new(None),
             exit: Mutex::new(exit),
             hung_up,
             go,
@@ -706,16 +720,22 @@ impl Session {
         let mut exit = lock(&self.exit);
         let was_running = exit.is_none();
         if exit.is_none() {
+            // Taken before the reap: the leader's pid cannot be handed out again until then.
+            let mark = crate::kill::clock_mark();
             if let Some(child) = lock(&self.child).as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     *exit = Some(Exit {
                         code: Some(status.exit_code() as i32),
                     });
+                    *lock(&self.leader_reaped) = mark;
                 }
             } else if let Some(pid) = self.pid.filter(|_| self.own_child) {
                 match try_reap(pid) {
                     Reap::Running => {}
-                    Reap::Exited(e) => *exit = Some(e),
+                    Reap::Exited(e) => {
+                        *exit = Some(e);
+                        *lock(&self.leader_reaped) = mark;
+                    }
                     // Someone else reaped it: gone, code unknown.
                     Reap::NotOurs => *exit = Some(Exit { code: None }),
                 }
@@ -753,6 +773,17 @@ impl Session {
         }
         self.leader_group_kept.store(false, Ordering::Release);
         false
+    }
+
+    /// When the leader started and a monotonic clock reading taken just before this process
+    /// reaped it (same clock): `None` while it runs, or when its exit was seen some other way
+    /// (another process reaped it, an adopted child that is not ours). Until it is reaped the
+    /// leader's pid, and so its session id, cannot be handed out again, so a process with that
+    /// session id that started inside this window is in this terminal's session. `kill` uses
+    /// it to find the jobs an exited shell left behind (see `kill::unix::SessionScan`).
+    pub fn leader_lifetime(&self) -> Option<(u64, u64)> {
+        let _ = self.exited();
+        Some((self.leader_start?, (*lock(&self.leader_reaped))?))
     }
 
     /// The child's process id.

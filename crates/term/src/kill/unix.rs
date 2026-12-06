@@ -42,6 +42,12 @@ pub trait KillTarget {
     fn foreground_pgid(&self) -> Option<i32>;
     /// The leader has not exited. Checking it may reap it.
     fn leader_alive(&self) -> bool;
+    /// When the leader started and, once this process has reaped it, a [`clock_mark`] taken
+    /// just before that reap: `None` while it runs, or when something else reaped it. Its
+    /// session's own members started inside that window; see [`SessionScan`].
+    fn leader_lifetime(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 impl KillTarget for crate::Session {
@@ -59,6 +65,10 @@ impl KillTarget for crate::Session {
 
     fn leader_alive(&self) -> bool {
         self.exited().is_none()
+    }
+
+    fn leader_lifetime(&self) -> Option<(u64, u64)> {
+        crate::Session::leader_lifetime(self)
     }
 }
 
@@ -87,10 +97,25 @@ fn confirmed_groups(t: &impl KillTarget) -> Vec<i32> {
 /// worktree are never touched: a cwd scan could hit the user's other tools (an editor, a
 /// shell in another terminal) and is deliberately not done.
 ///
-/// A session id cannot be reused while the session has members, so the id is trusted only
-/// while that is known: the leader's group is still the session's (`leader_group_owned`:
+/// A session id cannot be reused while the session has members, so the id is trusted as is
+/// only while that is known: the leader's group is still the session's (`leader_group_owned`:
 /// leader not reaped, or its group never seen empty), or the previous scan, one poll ago,
-/// still found members. Once a scan finds none after that, it is never scanned again.
+/// still found members.
+///
+/// Past that (the shell exited, was reaped and its own group is gone, but a job it left in
+/// another group lives on), members are accepted one by one by start time, and only when this
+/// process reaped the leader itself ([`KillTarget::leader_lifetime`]): a member must have
+/// started after the leader and before the mark taken just before its reap. Safety: the id is
+/// the leader's pid. Every process of the terminal's session descends from the leader, so it
+/// started after it, and the kernel hands that pid out again only once the leader was reaped:
+/// any later session with the same id, and all its members, start after the mark. Any older
+/// session that had the id (the pid was free when the leader was born) and still has
+/// processes started them before the leader. So inside the window, a process with the id is
+/// the terminal's. Start times come from a monotonic clock (`mach_absolute_time` /
+/// `CLOCK_BOOTTIME`, as the kernel records them) and both ends are compared strictly, so
+/// wall-clock changes and the clock's granularity cannot let an outsider through; a process
+/// whose start cannot be read is skipped. Only groups with an accepted member are signalled
+/// (a group never spans sessions).
 struct SessionScan {
     sid: Option<i32>,
 }
@@ -104,36 +129,125 @@ impl SessionScan {
 
     /// Process groups with members in the session right now.
     fn groups(&mut self, t: &impl KillTarget) -> Vec<i32> {
-        let Some(sid) = self.sid else {
-            return Vec::new();
-        };
-        let groups = session_groups(sid);
-        if groups.is_empty() && !t.leader_group_owned() {
+        if let Some(sid) = self.sid {
+            let groups = session_groups(sid, None);
+            if !groups.is_empty() || t.leader_group_owned() {
+                return groups;
+            }
             self.sid = None;
         }
-        groups
+        match (t.leader_pid().filter(|&p| p > 1), t.leader_lifetime()) {
+            (Some(sid), Some(window)) => session_groups(sid, Some(window)),
+            _ => Vec::new(),
+        }
     }
 }
 
-/// Process groups (pgid > 1) that have at least one member whose session id is `sid`.
+/// Process groups (pgid > 1) that have at least one member whose session id is `sid` (and,
+/// with `within`, that started strictly inside that window of [`clock_mark`] readings; see
+/// [`SessionScan`]).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn session_groups(sid: i32) -> Vec<i32> {
+fn session_groups(sid: i32, within: Option<(u64, u64)>) -> Vec<i32> {
     let mut groups = Vec::new();
     for pid in all_pids() {
+        if pid <= 1 {
+            continue;
+        }
+        // The start time is read before and after the ids: equal, it is one process
+        // throughout, not a pid reused in between.
+        let start = match within {
+            Some((born, reaped)) => match start_mark(pid) {
+                Some(start) if born < start && start < reaped => Some(start),
+                _ => continue,
+            },
+            None => None,
+        };
         // SAFETY: plain syscalls; they fail (-1) for a pid that is gone.
-        if pid > 1 && unsafe { libc::getsid(pid) } == sid {
-            let g = unsafe { libc::getpgid(pid) };
-            if g > 1 && !groups.contains(&g) {
-                groups.push(g);
-            }
+        let (s, g) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        if s != sid || g <= 1 || start.is_some_and(|start| start_mark(pid) != Some(start)) {
+            continue;
+        }
+        if !groups.contains(&g) {
+            groups.push(g);
         }
     }
     groups
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn session_groups(_sid: i32) -> Vec<i32> {
+fn session_groups(_sid: i32, _within: Option<(u64, u64)>) -> Vec<i32> {
     Vec::new()
+}
+
+/// Now, on the clock process start times are kept in ([`start_mark`]): `mach_absolute_time`
+/// on macOS, `CLOCK_BOOTTIME` in clock ticks on Linux. Both are monotonic. `None` where there
+/// is no such clock (other systems).
+pub(crate) fn clock_mark() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: no arguments; reads a monotonic counter.
+        #[allow(deprecated)]
+        Some(unsafe { libc::mach_absolute_time() })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+            return None;
+        }
+        let hz = clock_ticks()?;
+        // Rounded down, like the kernel's start times: a process started at or after this
+        // instant never gets a smaller tick.
+        let ns = ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
+        Some((ns * hz as u128 / 1_000_000_000) as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// When `pid` started, on the [`clock_mark`] clock; `None` if that cannot be read (gone, not
+/// ours to inspect).
+#[cfg(target_os = "macos")]
+pub(crate) fn start_mark(pid: i32) -> Option<u64> {
+    // SAFETY: all-zero is a valid `rusage_info_v2` (plain integers).
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is a `rusage_info_v2`, which `RUSAGE_INFO_V2` fills.
+    let r = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    (r == 0 && info.ri_proc_start_abstime > 0).then_some(info.ri_proc_start_abstime)
+}
+
+/// When `pid` started, on the [`clock_mark`] clock: field 22 of `/proc/<pid>/stat`, clock
+/// ticks since boot (the task's boot-based start time, the clock `CLOCK_BOOTTIME` reads).
+#[cfg(target_os = "linux")]
+pub(crate) fn start_mark(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) is in parentheses and may hold spaces and parentheses.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn start_mark(_pid: i32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn clock_ticks() -> Option<u64> {
+    // SAFETY: plain sysconf query.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then_some(hz as u64)
 }
 
 #[cfg(target_os = "macos")]
@@ -215,5 +329,63 @@ pub fn terminate(t: &impl KillTarget, grace: Duration) -> bool {
             killed = true;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::{CommandSpec, Session, Size};
+
+    /// The start-time window of [`SessionScan`]: a member of the session is accepted only if
+    /// it started strictly after the leader and before the mark.
+    #[test]
+    fn session_members_are_accepted_only_inside_the_leader_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("bg.pid");
+        let script = format!(
+            "sleep 0.1; set -m; /bin/sleep 300 & echo $! > '{}'; exec /bin/sleep 300",
+            pidfile.display()
+        );
+        let session = Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: Some(dir.path().to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        let leader = session.pid().expect("pid");
+        let start = Instant::now();
+        let bg = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "job never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: plain syscall.
+        let group = unsafe { libc::getpgid(bg) };
+        assert_ne!(group, leader);
+        let born = start_mark(leader).expect("leader start");
+        let job = start_mark(bg).expect("job start");
+        let now = clock_mark().expect("clock");
+        assert!(born < job && job < now);
+
+        assert_eq!(session_groups(leader, Some((born, now))), vec![group]);
+        // Started at or past the window's end: a later session reusing the id.
+        assert!(session_groups(leader, Some((born, job))).is_empty());
+        // Started at or before its beginning: an older session that had the id.
+        assert!(session_groups(leader, Some((job, now))).is_empty());
+        assert!(terminate(&session, Duration::from_millis(300)));
     }
 }
