@@ -52,13 +52,28 @@ pub struct Harness {
 impl Harness {
     /// A temp data root and a fake backend; no window yet.
     pub fn new() -> Harness {
+        Harness::with_cx(TestAppContext::single)
+    }
+
+    /// Like [`Harness::new`] over the real macOS text system (CoreText) with the bundled fonts
+    /// registered, for tests that measure text (the test platform's text system is a no-op).
+    pub fn with_real_text() -> Harness {
+        let h = Harness::with_cx(|| {
+            let text = Arc::new(gpui_apple::AppleTextSystem::new());
+            TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, text)
+        });
+        h.cx.update(|cx| twenty2nd_gpui::fonts::register(cx).expect("fonts register"));
+        h
+    }
+
+    fn with_cx(make: impl FnOnce() -> TestAppContext) -> Harness {
         let serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         twenty2nd_core::test_env::isolate_git();
         let dir = twenty2nd_core::test_env::tempdir();
         let paths = Paths {
             root: dir.path().to_path_buf(),
         };
-        let cx = TestAppContext::single();
+        let cx = make();
         Harness {
             cx,
             window: None,
@@ -207,6 +222,71 @@ impl Harness {
             assert!(driven, "no input registered with ime_probe::register");
             self.run_until_idle();
         }
+    }
+
+    /// Only the marked steps of a composition (no commit, no unmark): the input is left
+    /// composing.
+    pub fn ime_marks(&mut self, marked_steps: &[&str]) {
+        for s in marked_steps {
+            let step = ImeStep::Mark((*s).to_owned());
+            let driven = self
+                .vcx()
+                .update(|window, cx| ime_probe::drive(step, window, cx));
+            assert!(driven, "no input registered with ime_probe::register");
+            self.run_until_idle();
+        }
+    }
+
+    /// The test platform's clipboard text.
+    pub fn clipboard_text(&self) -> Option<String> {
+        self.cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+    }
+
+    /// Move the keyboard focus to `handle` in the window.
+    pub fn focus(&mut self, handle: &gpui::FocusHandle) {
+        let handle = handle.clone();
+        self.vcx().update(|window, cx| window.focus(&handle, cx));
+        self.run_until_idle();
+    }
+
+    /// The window loses / regains its active (key) status.
+    pub fn deactivate_window(&mut self) {
+        self.vcx().deactivate_window();
+        self.run_until_idle();
+    }
+
+    pub fn activate_window(&mut self) {
+        self.vcx().update(|window, _| window.activate_window());
+        self.run_until_idle();
+    }
+
+    /// Run `f` with the window (e.g. to measure text with it).
+    pub fn with_window<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.vcx().update(f)
+    }
+
+    /// Update a mounted view with its window.
+    pub fn update_entity<V: 'static, R>(
+        &mut self,
+        e: &Entity<V>,
+        f: impl FnOnce(&mut V, &mut Window, &mut gpui::Context<V>) -> R,
+    ) -> R {
+        let e = e.clone();
+        let r = self
+            .vcx()
+            .update(|window, cx| e.update(cx, |v, cx| f(v, window, cx)));
+        self.run_until_idle();
+        r
+    }
+
+    /// Read a global (default when unset).
+    pub fn read_global<G: gpui::Global + Default, R>(&mut self, f: impl FnOnce(&G) -> R) -> R {
+        self.cx.update(|cx| f(cx.default_global::<G>()))
     }
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
