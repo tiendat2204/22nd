@@ -132,6 +132,9 @@ pub fn identity_scope(backend: Arc<dyn Backend>) -> ScopeFn {
 /// real ids from a daemon never get this high.
 const PROVISIONAL_BASE: SessionId = 1 << 62;
 
+/// Delete refused because a shell for the worktree is still being started by the daemon.
+const STARTING_NOTE: &str = "a terminal is still starting; press Delete again";
+
 /// True for a placeholder id given to a pane before its shell exists.
 pub fn is_provisional(id: SessionId) -> bool {
     id >= PROVISIONAL_BASE
@@ -141,6 +144,8 @@ pub fn is_provisional(id: SessionId) -> bool {
 struct PendingSpawn {
     placeholder: SessionId,
     epoch: Option<u64>,
+    /// Tag (worktree) the session is spawned with: a delete of it waits for the spawn.
+    tag: String,
     /// The pane was closed before the shell came up: stop the shell when it does.
     cancelled: bool,
     job: SpawnJob,
@@ -1197,7 +1202,7 @@ impl WorkspaceView {
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
         let dir = cwd.clone();
-        let placeholder = self.spawn_session(move |backend| {
+        let placeholder = self.spawn_session(tag.clone(), move |backend| {
             let home = source
                 .installed_home()
                 .ok_or_else(|| anyhow::anyhow!(accounts_panel::UNAVAILABLE))?;
@@ -1433,7 +1438,7 @@ impl WorkspaceView {
         let source = self.accounts.source().clone();
         let cwd = wt.to_owned();
         let tag = tag_of(wt);
-        Some(self.spawn_session(move |backend| {
+        Some(self.spawn_session(tag.clone(), move |backend| {
             let spec = SpawnSpec {
                 command: source.spec(&cwd),
                 tag,
@@ -1459,6 +1464,7 @@ impl WorkspaceView {
     /// request/response with the daemon, so it never runs on the UI thread.
     fn spawn_session(
         &mut self,
+        tag: String,
         start: impl FnOnce(&dyn Backend) -> anyhow::Result<Spawned> + Send + 'static,
     ) -> SessionId {
         let placeholder = self.next_placeholder;
@@ -1470,6 +1476,7 @@ impl WorkspaceView {
         self.pending_spawns.push(PendingSpawn {
             placeholder,
             epoch: self.epoch,
+            tag,
             cancelled: false,
             job,
         });
@@ -3648,6 +3655,18 @@ impl WorkspaceView {
             *note = Some("waiting for the daemon; press Delete again".to_owned());
             return;
         }
+        // A shell already on its way to the daemon would start in a worktree being deleted,
+        // after its sessions were looked up: wait until it exists (it is then stopped with the
+        // others). One still queued here never starts once cancelled below.
+        let tag = tag_of(worktree);
+        if self
+            .pending_spawns
+            .iter()
+            .any(|p| p.tag == tag && matches!(p.job, SpawnJob::Running(_)))
+        {
+            *note = Some(STARTING_NOTE.to_owned());
+            return;
+        }
         // Sessions die first (they may hold files open in the worktree); if one cannot be
         // stopped the delete does not start. The kills (and the session lookup) run off the
         // UI thread; `terminals_stopped` continues.
@@ -3656,7 +3675,7 @@ impl WorkspaceView {
         let (starting, live): (Vec<SessionId>, Vec<SessionId>) =
             ids.into_iter().partition(|id| is_provisional(*id));
         for p in &mut self.pending_spawns {
-            if starting.contains(&p.placeholder) {
+            if starting.contains(&p.placeholder) || p.tag == tag {
                 p.cancelled = true;
             }
         }
@@ -5702,6 +5721,48 @@ mod tests {
             h.backend.calls().contains(&Call::Kill(closing)),
             "worktree deleted before the closing pane's kill finished"
         );
+    }
+
+    /// Daemon audit item 9: a shell whose spawn is already on its way to the daemon when
+    /// Delete is confirmed would start in a worktree being deleted (and outlive it if the app
+    /// quit before it landed). The delete waits: it asks to press Delete again, and once the
+    /// shell exists it is stopped with the others before git deletes.
+    #[test]
+    fn delete_waits_for_a_spawn_in_flight_in_the_worktree() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        *lock(&h.backend.delay) = Duration::from_millis(500);
+        h.view.new_tab();
+        assert!(
+            matches!(
+                h.view.pending_spawns.as_slice(),
+                [PendingSpawn {
+                    job: SpawnJob::Running(_),
+                    ..
+                }]
+            ),
+            "the spawn is in flight"
+        );
+        h.view.delete_verified();
+        let (_, note, idle) = delete_dialog(&h.view).expect("dialog stays open");
+        assert!(
+            idle,
+            "terminals were stopped while a shell was still starting"
+        );
+        assert_eq!(note, Some(STARTING_NOTE));
+        h.until(|v| v.pending_spawns.is_empty());
+        *lock(&h.backend.delay) = Duration::ZERO;
+        let spawned = h.tab().focused_session().expect("the new shell");
+        assert!(!is_provisional(spawned));
+        h.view.delete_verified();
+        h.until(|v| v.dialog.is_none());
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+        assert!(h.backend.calls().contains(&Call::Kill(spawned)));
     }
 
     #[test]

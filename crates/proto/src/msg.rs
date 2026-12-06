@@ -59,6 +59,10 @@ pub fn no_such_session(id: SessionId) -> String {
     format!("no such session: {id}")
 }
 
+/// The `DaemonMsg::Error` message for a spawn refused while a takeover drains the daemon.
+/// Clients compare against it to retry the spawn once the takeover is over.
+pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
+
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSpec {

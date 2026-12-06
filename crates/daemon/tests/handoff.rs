@@ -1520,3 +1520,91 @@ fn takeover_log_open_failure_returns_usable_client() {
         std::fs::create_dir(paths.daemon_log()).unwrap();
     });
 }
+
+/// Daemon audit item 15: a takeover that starts while a kill is still in its SIGHUP grace must
+/// not hand over (and `_exit`) before the kill is over: the old daemon's kill thread would die
+/// with it and a child ignoring SIGHUP would never get its SIGKILL. The kill finishes first,
+/// so the child is gone and the new daemon does not list it.
+#[test]
+fn takeover_during_a_kill_still_kills_the_child() {
+    let mut home = Home::new();
+    let old = home.start();
+    let f = home.pid_file("F");
+    let hup = home.file("HUP");
+    let mut c = Client::connect(&home.paths());
+    let id = c.spawn(
+        sh(&format!(
+            "trap 'echo hup > {}' HUP; echo $$ > {}; while :; do sleep 1; done",
+            shell_quote(&hup),
+            shell_quote(&f)
+        )),
+        SIZE,
+    );
+    let child = wait_pid(&f);
+    c.send(ClientMsg::Kill { session: id });
+    // The kill thread has sent SIGHUP: the session is terminating, its SIGKILL a grace away.
+    wait_until("the kill's SIGHUP", TIMEOUT, || hup.exists());
+    let new = take_over(&mut home, old);
+    drop(c);
+
+    wait_until("the child to be killed", TIMEOUT, || !pid_alive(child));
+    let mut c = Client::connect(&home.paths());
+    assert_eq!(c.pid, home.pid(new));
+    assert!(
+        !c.list().iter().any(|s| s.id == id),
+        "a killed session was handed over"
+    );
+}
+
+/// Daemon audit item 12: a spawn that lands while a takeover drains the daemon (the daemon
+/// refuses it for that moment) is retried by the client until the takeover is over, instead
+/// of failing (an account login started at that moment showed an error).
+#[test]
+fn spawn_during_a_takeover_is_retried() {
+    let mut home = Home::new();
+    home.start();
+    let f = home.pid_file("F");
+    let client = std::sync::Arc::new(DaemonClient::connect(&home.paths()).expect("connect"));
+
+    // A peer that starts a takeover and holds it after Begin: the daemon is draining.
+    let s = UnixStream::connect(home.paths().socket()).expect("connect");
+    write_frame(
+        &mut &s,
+        &ClientMsg::Takeover {
+            handoff_version: HANDOFF_VERSION,
+            build: "test".into(),
+        },
+    )
+    .unwrap();
+    let (payload, fds) =
+        twenty2nd_daemon::fdpass::recv_with_fds(&s, MAX_FRAME, None).expect("read Begin");
+    assert!(matches!(
+        decode_payload::<HandoffMsg>(&payload),
+        Ok(HandoffMsg::Begin { .. })
+    ));
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn({
+        let client = std::sync::Arc::clone(&client);
+        let spec = sh(&format!("echo $$ > {}; exec cat", shell_quote(&f)));
+        move || {
+            let _ = tx.send(client.spawn(spec, SIZE).map_err(|e| format!("{e:#}")));
+        }
+    });
+    // Refused at once while draining, unless retried: still waiting is the expected state.
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        other => panic!("spawn answered while the daemon was draining: {other:?}"),
+    }
+    // The takeover fails; the daemon serves again and the retried spawn goes through.
+    drop(fds);
+    drop(s);
+    let id = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("spawn never returned")
+        .expect("spawn failed after the takeover ended");
+    wait_pid(&f);
+    let ids: Vec<SessionId> = client.sessions().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    kill_sessions(&client);
+}
