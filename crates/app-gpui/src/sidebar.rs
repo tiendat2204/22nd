@@ -23,9 +23,9 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, size, AnyElement, App, Bounds, Div, ElementId, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Point, RenderOnce, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, size, AnyElement, App, Bounds, Div, ElementId, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Point,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_accounts::Tool;
 use twenty2nd_core::geom::{pos2, Rect};
@@ -73,6 +73,8 @@ pub type OnAction = Rc<dyn Fn(SidebarAction, &mut Window, &mut App)>;
 struct Menu {
     at: Point<Pixels>,
     items: Vec<(&'static str, SidebarAction)>,
+    /// What had the keyboard focus before the menu opened; it gets it back on close.
+    restore: Option<FocusHandle>,
 }
 
 /// What the sidebar keeps across frames; the host owns one and passes it to every
@@ -85,6 +87,9 @@ pub struct SidebarState {
     pub width: f32,
     /// The open right-click menu, if any.
     menu: Rc<RefCell<Option<Menu>>>,
+    /// The menu's focus (made on the first render): while the menu is open it holds the
+    /// keyboard, so Esc closes it (the `Popover` context) and never reaches a terminal.
+    focus: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 impl Default for SidebarState {
@@ -93,6 +98,7 @@ impl Default for SidebarState {
             scroll: ScrollHandle::new(),
             width: DEFAULT_WIDTH,
             menu: Rc::default(),
+            focus: Rc::default(),
         }
     }
 }
@@ -298,6 +304,13 @@ struct Ctx<'a> {
     phase: f32,
     on_action: &'a OnAction,
     menu: &'a Rc<RefCell<Option<Menu>>>,
+    /// The menu's focus handle.
+    focus: FocusHandle,
+    /// The window's scale factor (logo rasters).
+    scale: f32,
+    /// The view drawing the sidebar: notified when the menu opens or closes (a
+    /// `window.refresh()` would not redraw a cached host).
+    view: EntityId,
 }
 
 impl Ctx<'_> {
@@ -312,13 +325,24 @@ impl Ctx<'_> {
         items: Vec<(&'static str, SidebarAction)>,
     ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
         let menu = Rc::clone(self.menu);
+        let focus = self.focus.clone();
+        let view = self.view;
         move |ev, window, cx| {
             cx.stop_propagation();
-            *menu.borrow_mut() = Some(Menu {
+            let mut slot = menu.borrow_mut();
+            // Reopening keeps the focus that was there before the first menu.
+            let restore = match slot.take() {
+                Some(open) => open.restore,
+                None => window.focused(cx).filter(|f| *f != focus),
+            };
+            *slot = Some(Menu {
                 at: ev.position,
                 items: items.clone(),
+                restore,
             });
-            window.refresh();
+            drop(slot);
+            window.focus(&focus, cx);
+            cx.notify(view);
         }
     }
 }
@@ -354,6 +378,13 @@ impl RenderOnce for Sidebar {
             phase,
             on_action: &on_action,
             menu: &state.menu,
+            focus: state
+                .focus
+                .borrow_mut()
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone(),
+            view: window.current_view(),
+            scale: window.scale_factor(),
         };
         let c = ctx.c;
         let rows: Vec<AnyElement> = list_layout(0.0, &model)
@@ -962,7 +993,7 @@ fn accounts(ctx: &Ctx, model: &SidebarModel, left: f32) -> Vec<Div> {
                     .debug_selector(move || format!("account:{k}"))
                     .gap(px(ACCT_LOGO_GAP))
                     .overflow_hidden()
-                    .child(logo(mark, ACCT_LOGO, ctx.c.account))
+                    .child(logo(mark, ACCT_LOGO, ctx.c.account, ctx.scale))
                     .when(room > 0.0 && !name.is_empty(), |d| {
                         d.child(text(name, style, ctx.c.account))
                     }),
@@ -979,9 +1010,21 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
     let highlight = hsla(theme.selection);
     let close = {
         let m = Rc::clone(ctx.menu);
-        move |window: &mut Window| {
-            m.borrow_mut().take();
-            window.refresh();
+        let focus = ctx.focus.clone();
+        let view = ctx.view;
+        move |window: &mut Window, cx: &mut App| {
+            let Some(closed) = m.borrow_mut().take() else {
+                return;
+            };
+            // Give the keyboard back only if the menu still has it (an outside click may
+            // have focused something else on its way).
+            if focus.is_focused(window) {
+                match closed.restore {
+                    Some(r) => window.focus(&r, cx),
+                    None => window.blur(cx),
+                }
+            }
+            cx.notify(view);
         }
     };
     let items = menu
@@ -1000,7 +1043,7 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
                 .cursor_pointer()
                 .hover(move |s| s.bg(highlight))
                 .on_click(move |_, window, cx| {
-                    close(window);
+                    close(window, cx);
                     on(action.clone(), window, cx);
                 })
                 .child(text(label, TextStyle::Side, theme.fg))
@@ -1010,13 +1053,14 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
     popover(
         anchor,
         div()
+            .track_focus(&ctx.focus)
             .p(px(4.))
             .min_w(px(180.))
             .flex()
             .flex_col()
             .children(items),
     )
-    .on_dismiss(move |window, _| dismiss(window))
+    .on_dismiss(move |window, cx| dismiss(window, cx))
     .into_any_element()
 }
 

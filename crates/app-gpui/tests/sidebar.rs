@@ -7,7 +7,10 @@ mod support;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{div, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render};
+use gpui::{
+    div, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render,
+};
 use gpui::{Styled as _, Window};
 use support::Harness;
 use twenty2nd_core::geom::{pos2, Rect};
@@ -31,17 +34,35 @@ struct Host {
     model: SidebarModel,
     state: SidebarState,
     log: Log,
+    /// A focusable pane beside the sidebar standing in for a terminal: it logs the keys it
+    /// receives.
+    term: FocusHandle,
+    term_keys: Rc<RefCell<Vec<String>>>,
 }
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let log = Rc::clone(&self.log);
-        div().size_full().flex().child(sidebar::sidebar(
-            &self.model,
-            &self.state,
-            t(),
-            Rc::new(move |action, _, _| log.borrow_mut().push(action)),
-        ))
+        let keys = Rc::clone(&self.term_keys);
+        div()
+            .size_full()
+            .flex()
+            .child(sidebar::sidebar(
+                &self.model,
+                &self.state,
+                t(),
+                Rc::new(move |action, _, _| log.borrow_mut().push(action)),
+            ))
+            .child(
+                div()
+                    .debug_selector(|| "term".into())
+                    .track_focus(&self.term)
+                    .flex_1()
+                    .h_full()
+                    .on_key_down(move |ev, _, _| {
+                        keys.borrow_mut().push(ev.keystroke.key.clone());
+                    }),
+            )
     }
 }
 
@@ -49,10 +70,12 @@ fn mount(h: &mut Harness, model: SidebarModel) -> (Entity<Host>, Log) {
     let log: Log = Rc::default();
     let l = Rc::clone(&log);
     let host = h.mount(move |_, cx| {
-        cx.new(|_| Host {
+        cx.new(|cx| Host {
             model,
             state: SidebarState::default(),
             log: l,
+            term: cx.focus_handle(),
+            term_keys: Rc::default(),
         })
     });
     (host, log)
@@ -498,4 +521,51 @@ fn reading_a_running_mark_is_reported() {
     )]);
     calm.counts.running = 0;
     assert!(!sidebar::holds_running(&calm));
+}
+
+#[test]
+fn esc_closes_row_menu_and_sends_nothing() {
+    let mut h = Harness::new();
+    let (host, log) = mount(&mut h, small());
+    h.activate_window();
+    let term = h.read_entity(&host, |v| v.term.clone());
+    h.focus(&term);
+    // The terminal gets keys while it has the focus.
+    h.keys("a");
+    let keys = |h: &mut Harness| h.read_entity(&host, |v| v.term_keys.borrow().clone());
+    assert_eq!(keys(&mut h), vec!["a"]);
+
+    let (x, y) = centre(h.bounds_of("wt:feat"));
+    h.right_click(x, y);
+    assert!(h.has_element("side-menu:Delete worktree…"));
+    assert!(h.read_entity(&host, |v| v.state.menu_open()));
+    assert!(
+        !h.with_window(|window, _| term.is_focused(window)),
+        "the menu holds the keys"
+    );
+
+    h.keys("escape");
+    assert!(
+        !h.has_element("side-menu:Delete worktree…"),
+        "Esc closes the menu"
+    );
+    assert!(!h.read_entity(&host, |v| v.state.menu_open()));
+    assert_eq!(take(&log), vec![], "Esc chooses nothing");
+    assert_eq!(
+        keys(&mut h),
+        vec!["a"],
+        "the Esc never reached the terminal"
+    );
+    assert!(
+        h.with_window(|window, _| term.is_focused(window)),
+        "focus restored"
+    );
+    // Choosing an entry gives the focus back too.
+    h.right_click(x, y);
+    h.click_on("side-menu:Delete worktree…");
+    assert_eq!(take(&log).len(), 1);
+    assert!(
+        h.with_window(|window, _| term.is_focused(window)),
+        "focus restored after a choice"
+    );
 }
