@@ -103,6 +103,22 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ),
         ("settings disabled button", theme.dim, theme.surface),
         ("settings cursor preview", theme.term_fg, theme.term_bg),
+        (
+            "settings primary button hover",
+            theme.ink_on(theme.accent),
+            theme.primary_hover,
+        ),
+        ("settings icon tile name", theme.dim, theme.card),
+        ("settings icon tile name selected", theme.fg, theme.card),
+        ("settings icon tile caption", theme.faint, theme.card),
+        // G9a: the page plates are neutral (decision 11): a `dim` glyph on `card` with a
+        // `rule` border; the selected page's plate is `accent` with its ink.
+        ("settings page plate glyph", theme.dim, theme.card),
+        (
+            "settings selected plate glyph",
+            theme.ink_on(theme.accent),
+            theme.accent,
+        ),
         // G3: the IME preedit sits on the pane surface when the shell sets one.
         ("terminal preedit on pane", theme.term_fg, theme.pane),
     ];

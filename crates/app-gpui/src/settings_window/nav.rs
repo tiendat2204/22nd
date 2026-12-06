@@ -37,18 +37,27 @@ pub const HEAD_H: f32 = 52.0;
 /// The page content's side padding.
 pub const CONTENT_PAD: f32 = 18.0;
 
-/// A page's plate: its fill, its rule when it needs one, and the icon. The plates keep the
-/// mockup's colours: each identifies its page (decision 11 allows colour that carries
-/// meaning; the Themes and Interface plates share the accent).
-pub fn plate(page: Page, th: &Theme) -> (Rgba, Option<Rgba>, Icon) {
+/// A page's plate glyph.
+pub fn plate_icon(page: Page) -> Icon {
     match page {
-        Page::Accounts => (th.claude, None, Icon::UserRound),
-        Page::General => (th.faint, None, Icon::Settings),
-        Page::Interface => (th.accent, None, Icon::PanelLeft),
-        Page::Themes => (th.accent, None, Icon::Eye),
-        Page::Terminal => (th.term_bg, Some(th.rule), Icon::Terminal),
-        Page::Shortcuts => (th.dim, None, Icon::Command),
-        Page::Notifications => (th.error, None, Icon::BellDot),
+        Page::Accounts => Icon::UserRound,
+        Page::General => Icon::Settings,
+        Page::Interface => Icon::PanelLeft,
+        Page::Themes => Icon::Eye,
+        Page::Terminal => Icon::Terminal,
+        Page::Shortcuts => Icon::Command,
+        Page::Notifications => Icon::BellDot,
+    }
+}
+
+/// A page plate's (fill, border, glyph colour). Colour only where it carries meaning
+/// (decision 11): every plate is neutral, a `dim` glyph on `card` with a `rule` border (it
+/// stays visible on the selected row's `surface`); the selected page's plate is `accent`.
+pub fn plate_colors(selected: bool, th: &Theme) -> (Rgba, Option<Rgba>, Rgba) {
+    if selected {
+        (th.accent, None, th.ink_on(th.accent))
+    } else {
+        (th.card, Some(th.rule), th.dim)
     }
 }
 
@@ -151,7 +160,8 @@ impl SettingsView {
         let mut list = div().mt(px(12.)).flex().flex_col().gap(px(NAV_GAP));
         for (page, hit) in hits {
             let selected = page == current;
-            let (plate_fill, rule, glyph) = plate(page, th);
+            let glyph = plate_icon(page);
+            let (plate_fill, rule, ink) = plate_colors(selected, th);
             let surface = hsla(th.surface);
             let id = format!("nav-{}", slug(page.title()));
             let selector = id.clone();
@@ -179,7 +189,7 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(glyph, 13., hsla(th.ink_on(plate_fill)))),
+                        .child(icon(glyph, 13., hsla(ink))),
                 )
                 .child(
                     div()
@@ -316,5 +326,26 @@ impl SettingsView {
             .child(header)
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twenty2nd_design::theme::{dark, light};
+
+    /// Decision 11: page plates are neutral; only the selected page's plate takes the accent
+    /// (selection is a meaning). No page colours (claude, error) at all.
+    #[test]
+    fn plates_are_neutral_except_the_selected_one() {
+        for th in [dark(), light()] {
+            let (fill, rule, ink) = plate_colors(false, th);
+            assert_eq!((fill, rule, ink), (th.card, Some(th.rule), th.dim));
+            let (fill, _, ink) = plate_colors(true, th);
+            assert_eq!((fill, ink), (th.accent, th.ink_on(th.accent)));
+            for p in Page::ALL {
+                plate_icon(p);
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@ use gpui::{
 use twenty2nd_core::notify::StatusAction;
 use twenty2nd_core::prefs::app_icon::AppIcon;
 use twenty2nd_core::prefs::update_check::{now_unix, UpdateChannel, UpdateState, DOWNLOAD_URL};
-use twenty2nd_core::settings_nav::{data_folder_text, update_card_text};
+use twenty2nd_core::settings_nav::{data_folder_text, reveal, update_card_text};
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::theme::t;
 
@@ -223,7 +223,7 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             chip.keep_awake,
             |on, _, cx| hooks::set_notify(StatusAction::KeepAwake, on, cx),
         ));
-        let reveal: OnClick = Rc::new(move |_, cx| cx.reveal_path(&root));
+        let reveal: OnClick = Rc::new(move |_, _| reveal(&root));
         c.push(info_row(rows, "Data folder", None, &shown, Some(reveal)));
     });
 }

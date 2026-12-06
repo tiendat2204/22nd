@@ -2,16 +2,18 @@
 //! search that jumps between pages, and the left column's daemon row. No drawing: the egui
 //! window and the gpui one both build on it.
 
+use std::ffi::OsString;
 use std::path::Path;
+use std::process::Stdio;
 
 use twenty2nd_design::icons::Icon;
-use twenty2nd_design::theme::{contrast, dim_toward, t};
+use twenty2nd_design::theme::{contrast, dim_toward, t, Theme};
 use twenty2nd_design::Rgba;
 
 use crate::accounts::screen::LABELS as ACCOUNTS_LABELS;
 use crate::commands::{hint, view_hint, Command, Platform, ViewKey};
 use crate::prefs::update_check::{UpdateState, RUNNING};
-use crate::workspace::dialogs::tilde;
+use crate::workspace::snapshot::tilde;
 
 /// The Settings window's size, and the least size it may be made (both frontends).
 pub const WINDOW_SIZE: (f32, f32) = (860.0, 620.0);
@@ -257,9 +259,8 @@ pub fn font_size_options(current: f32) -> Vec<(f32, String)> {
 /// The dimming levels offered, in percent (`Default` and `Off` are added around them).
 pub const DIM_LEVELS: [u8; 7] = [30, 40, 50, 60, 70, 80, 90];
 
-/// The dimming percentages that keep inactive text at 4.5:1 in the current theme (R6).
-pub fn readable_dim_levels() -> Vec<u8> {
-    let th = t();
+/// The dimming percentages that keep inactive text at 4.5:1 in `th` (R6).
+pub fn readable_dim_levels(th: &Theme) -> Vec<u8> {
     DIM_LEVELS
         .into_iter()
         .filter(|&p| {
@@ -271,8 +272,8 @@ pub fn readable_dim_levels() -> Vec<u8> {
 
 /// The dimming dropdown's entries: `Default` (None), the readable levels, `Off` (100). A
 /// stored level that is not offered (another theme, a hand edit) shows as its own entry.
-pub fn dimming_options(current: Option<u8>) -> Vec<(Option<u8>, String)> {
-    let mut levels = readable_dim_levels();
+pub fn dimming_options(current: Option<u8>, th: &Theme) -> Vec<(Option<u8>, String)> {
+    let mut levels = readable_dim_levels(th);
     if let Some(p) = current.filter(|p| *p != 100 && !levels.contains(p)) {
         levels.push(p);
         levels.sort_unstable();
@@ -324,6 +325,42 @@ pub fn data_folder_text(root: &Path, home: Option<&Path>, platform: Platform) ->
     match platform {
         Platform::Mac => tilde(root, home),
         Platform::Windows => root.display().to_string(),
+    }
+}
+
+/// The program and arguments that open `path` in the file manager.
+pub fn reveal_command(path: &Path, p: Platform) -> (String, Vec<OsString>) {
+    let arg = vec![path.as_os_str().to_owned()];
+    match p {
+        Platform::Mac => ("open".to_owned(), arg),
+        // explorer.exe sits in the Windows folder, one above System32.
+        Platform::Windows => (
+            twenty2nd_os::winpath::system32_exe(
+                std::env::var("SystemRoot").ok().as_deref(),
+                "..\\explorer.exe",
+            ),
+            arg,
+        ),
+    }
+}
+
+/// Open `path` in Finder / Explorer. Detached; a failure goes to stderr only.
+pub fn reveal(path: &Path) {
+    let (program, args) = reveal_command(path, Platform::CURRENT);
+    match std::process::Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Reaped off the UI thread.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("22nd: could not open {}: {e}", path.display()),
     }
 }
 
@@ -609,6 +646,111 @@ mod tests {
         assert_eq!(breaks, [Page::General, Page::Themes]);
         assert_eq!(Page::ALL[0].title(), "Accounts");
         assert_eq!(Page::ALL[6].title(), "Notifications");
+    }
+
+    // ----- Moved from egui's settings_window/{shortcuts, interface, general}.rs -----
+
+    #[test]
+    fn labels_are_the_groups_rows() {
+        let rows: Vec<&str> = SHORTCUT_GROUPS
+            .iter()
+            .flat_map(|(_, e)| e.iter().map(|(l, _)| *l))
+            .collect();
+        assert_eq!(rows, SHORTCUTS_LABELS);
+    }
+
+    #[test]
+    fn every_row_has_keys_on_both_platforms() {
+        for p in [Platform::Mac, Platform::Windows] {
+            for (_, entries) in SHORTCUT_GROUPS {
+                for (label, keys) in *entries {
+                    assert!(!shortcut_keys_text(p, *keys).is_empty(), "{p:?} {label}");
+                }
+            }
+        }
+        assert_eq!(
+            shortcut_keys_text(Platform::Mac, ShortcutKeys::NewTab),
+            "⌘T then ↩"
+        );
+        assert_eq!(
+            shortcut_keys_text(Platform::Windows, ShortcutKeys::View(ViewKey::Find)),
+            "Ctrl+Shift+F"
+        );
+    }
+
+    /// A command the launcher lists has the launcher's label here.
+    #[test]
+    fn listed_commands_keep_their_labels() {
+        for &(c, label) in crate::commands::LISTED {
+            let here = SHORTCUT_GROUPS
+                .iter()
+                .flat_map(|(_, e)| e.iter())
+                .find(|(_, k)| {
+                    matches!((k, c), (ShortcutKeys::Command(x), _) if *x == c)
+                        || matches!((k, c), (ShortcutKeys::NewTab, Command::NewTab))
+                });
+            let (l, _) = here.unwrap_or_else(|| panic!("{c:?} is not on the page"));
+            assert_eq!(*l, label, "{c:?}");
+        }
+    }
+
+    /// No level offered may make inactive text fail 4.5:1 in the theme; a stored level
+    /// outside the list still shows.
+    #[test]
+    fn dimming_levels_stay_readable() {
+        use twenty2nd_design::theme::{dark, light};
+        for th in [dark(), light()] {
+            for p in DIM_LEVELS {
+                let text = dim_toward(th.term_fg, th.pane_inactive, f32::from(p) / 100.0);
+                let ok = contrast(text, th.pane_inactive) >= 4.5;
+                if !ok {
+                    assert!(p < 100, "{} {p}", th.name);
+                }
+            }
+            assert!(
+                contrast(
+                    dim_toward(th.term_fg, th.pane_inactive, 1.0),
+                    th.pane_inactive
+                ) >= 4.5
+            );
+            for (v, _) in &dimming_options(None, th) {
+                if let Some(p) = v {
+                    let text = dim_toward(th.term_fg, th.pane_inactive, f32::from(*p) / 100.0);
+                    assert!(contrast(text, th.pane_inactive) >= 4.5, "{} {p}", th.name);
+                }
+            }
+            let stored = dimming_options(Some(30), th);
+            assert!(stored.iter().any(|(v, _)| *v == Some(30)));
+        }
+    }
+
+    /// Review A10: the Mac shows `~/…`; Windows shows the path as is (a `~/` prefix there
+    /// would mix separators and is not a Windows form).
+    #[test]
+    fn data_folder_text_per_platform() {
+        let root = Path::new("/home/me/data/22nd");
+        let home = Some(Path::new("/home/me"));
+        assert_eq!(data_folder_text(root, home, Platform::Mac), "~/data/22nd");
+        assert_eq!(
+            data_folder_text(root, home, Platform::Windows),
+            root.display().to_string()
+        );
+    }
+
+    #[test]
+    fn reveal_command_per_platform() {
+        let p = Path::new("/data/22nd");
+        let (prog, args) = reveal_command(p, Platform::Mac);
+        assert_eq!(prog, "open");
+        assert_eq!(args, [OsString::from("/data/22nd")]);
+        let (prog, args) = reveal_command(p, Platform::Windows);
+        assert!(
+            // `%SystemRoot%` may be `C:\\WINDOWS` (review A7).
+            prog.to_lowercase().ends_with("\\explorer.exe")
+                && prog.to_lowercase().contains("windows"),
+            "{prog}"
+        );
+        assert_eq!(args, [OsString::from("/data/22nd")]);
     }
 
     #[test]

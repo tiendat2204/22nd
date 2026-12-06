@@ -16,6 +16,11 @@ pub type CheckFn = Rc<dyn Fn(UpdateChannel, &mut App)>;
 /// The notify-config writer hook.
 pub type NotifyFn = Rc<dyn Fn(NotifyEdit, &mut App)>;
 
+/// Redraw contract: the hooks are read on each Settings frame, and nothing here watches them.
+/// The shell calls [`settings_window::refresh`](super::refresh) whenever what a reader
+/// returns changes: the update state (a check started or ended) or the daemon row (state,
+/// Reconnecting included, or terminal count). The notify hook's writes redraw by themselves
+/// (`set_notify` refreshes).
 pub struct SettingsHooks {
     /// The left column's daemon row.
     pub daemon_row: Box<dyn Fn(&App) -> DaemonRow>,

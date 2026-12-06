@@ -167,7 +167,7 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
                     dropdowns,
                     &store,
                     "Inactive pane dimming",
-                    dimming_options(s.inactive_dimming),
+                    dimming_options(s.inactive_dimming, twenty2nd_design::theme::t()),
                     &s.inactive_dimming,
                     |st, v| st.inactive_dimming = v,
                     cx,
