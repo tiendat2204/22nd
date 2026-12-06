@@ -184,3 +184,7 @@ Mac are the limit: ~26 GB free; gpui builds share one target directory).
    controller reports it to the owner before continuing.
 10. **Toolchain and packaging.** Default to Command Line Tools + gpui `runtime_shaders`; if S1/S2 show full
     Xcode is required, the owner installs it. Packaging keeps `scripts/bundle.sh` (signing as it does today).
+11. **Colour like Rex (owner, 2026-12-06).** The tab header and sidebar are too colourful today. The gpui
+    frontend uses colour only where it carries meaning: status (working / waiting / done), the selected row
+    and active tab accent, errors. Repo folder plates, tab program plates and Δ counts are neutral
+    (monochrome glyph on a `surface` plate; Δ in `dim`). The chrome spike (S2) records the token choices.
