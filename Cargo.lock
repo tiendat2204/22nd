@@ -3736,6 +3736,7 @@ dependencies = [
  "twenty2nd-proto",
  "twenty2nd-term",
  "twenty2nd-usage",
+ "unicode-normalization",
 ]
 
 [[package]]
