@@ -45,13 +45,17 @@ type Underline = (Point<Pixels>, Pixels, Hsla);
 #[derive(Default)]
 pub struct Prepaint {
     line_height: Pixels,
-    /// Backgrounds, find plates, selection, the current match's outline: in paint order.
+    /// Backgrounds, find plates, selection: in paint order.
     under: Vec<PaintQuad>,
     lines: Vec<Line>,
     /// Underlines no run carries: (origin, width, colour).
     underlines: Vec<Underline>,
     cursor: Vec<PaintQuad>,
+    /// The current match's outline: over the selection and the cursor fill (egui's order).
+    outline: Vec<PaintQuad>,
     cursor_glyph: Option<Line>,
+    /// A focused block's underline, in the terminal background over the fill.
+    cursor_underline: Option<Underline>,
     /// Preedit: its plate, text and underline.
     preedit: Option<(PaintQuad, Line, Underline)>,
     over: Vec<Line>,
@@ -173,7 +177,7 @@ impl Element for TerminalElement {
         for (row, r) in g.rows.iter().enumerate() {
             for &(from, to, current) in &r.matches {
                 if current {
-                    p.under.push(quad(
+                    p.outline.push(quad(
                         cells(from, to, row),
                         px(0.),
                         gpui::transparent_black(),
@@ -238,6 +242,13 @@ impl Element for TerminalElement {
                     color,
                 ),
             });
+            if cur.underline {
+                p.cursor_underline = Some((
+                    point(b.origin.x, b.origin.y + underline_dy),
+                    b.size.width,
+                    hsla(c.term_bg),
+                ));
+            }
             if let Some((text, fg, bold)) = &cur.glyph {
                 let force = (cur.cells == 1).then_some(cw);
                 let shaped = ts.shape_line(
@@ -318,6 +329,12 @@ impl Element for TerminalElement {
         }
         for q in p.cursor.drain(..) {
             window.paint_quad(q);
+        }
+        for q in p.outline.drain(..) {
+            window.paint_quad(q);
+        }
+        if let Some(u) = p.cursor_underline.take() {
+            underline(window, u);
         }
         if let Some(l) = &p.cursor_glyph {
             let _ = l

@@ -209,3 +209,102 @@ fn blink_on_frames_only_while_focused() {
     h.advance(Duration::from_secs(2));
     assert_eq!(renders(&mut h, &view), n, "inactive window: flat");
 }
+
+/// The fake, counting `set_wakeup` calls (the fake itself ignores them).
+struct CountingWakeups {
+    inner: Arc<FakeBackend>,
+    wakeups: std::sync::atomic::AtomicUsize,
+}
+
+impl Backend for CountingWakeups {
+    fn spawn(&self, spec: twenty2nd_proto::SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.inner.spawn(spec, size)
+    }
+    fn sessions(&self) -> anyhow::Result<Vec<twenty2nd_proto::SessionInfo>> {
+        self.inner.sessions()
+    }
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.inner.attach(id)
+    }
+    fn detach(&self, id: SessionId) {
+        self.inner.detach(id)
+    }
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.inner.write(id, bytes)
+    }
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.inner.resize(id, size)
+    }
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.inner.scroll(id, lines)
+    }
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.inner.kill(id)
+    }
+    fn screen(&self, id: SessionId) -> Option<twenty2nd_term::Screen> {
+        self.inner.screen(id)
+    }
+    fn info(&self, id: SessionId) -> Option<twenty2nd_proto::SessionInfo> {
+        self.inner.info(id)
+    }
+    fn connection(&self) -> twenty2nd_client::ConnectionState {
+        self.inner.connection()
+    }
+    fn set_wakeup(&self, f: twenty2nd_client::Wakeup) {
+        self.wakeups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.set_wakeup(f)
+    }
+}
+
+#[test]
+fn view_leaves_the_backend_wakeup_alone() {
+    let mut h = Harness::new();
+    let id = session(&h, true);
+    let counting = Arc::new(CountingWakeups {
+        inner: h.backend(),
+        wakeups: Default::default(),
+    });
+    let backend: Arc<dyn Backend> = counting.clone();
+    let view = h.mount(move |_, cx| cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx)));
+    h.update_entity(&view, |v, cx| v.set_focused(true, cx));
+    assert_eq!(
+        counting.wakeups.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the backend's one wakeup slot is the owner's"
+    );
+    // The owner routes changes to the view's waker, which repaints it.
+    let waker = h.read_entity(&view, |v| v.waker());
+    let n = h.read_entity(&view, |v| v.render_count());
+    waker.wake();
+    h.run_until_idle();
+    assert!(h.read_entity(&view, |v| v.render_count()) > n);
+}
+
+#[test]
+fn blink_frames_land_on_phase_changes() {
+    let mut h = Harness::new();
+    let id = session(&h, true);
+    let view = mount(&mut h, id);
+    let blink = TermLook {
+        blink: true,
+        ..TermLook::default()
+    };
+    h.set_window_active(true);
+    h.update_entity(&view, |v, cx| {
+        v.set_look(blink);
+        v.set_focused(true, cx);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        let n = renders(&mut h, &view);
+        h.advance(Duration::from_millis(499));
+        assert_eq!(renders(&mut h, &view), n, "no frame inside a phase");
+        h.advance(Duration::from_millis(1));
+        assert_eq!(
+            renders(&mut h, &view),
+            n + 1,
+            "one frame at the phase change"
+        );
+    }
+}

@@ -6,7 +6,9 @@ use twenty2nd_core::terminal::colors::TermLook;
 
 use crate::fonts::MONO;
 
-/// Cell size and the baseline below a row's top, in logical pixels.
+/// Cell size and the baseline below a row's top, in logical pixels. `baseline` is
+/// informational: gpui centres glyphs itself from the line height (`ShapedLine::paint`), which
+/// puts the baseline here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellMetrics {
     pub w: f32,

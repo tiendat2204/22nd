@@ -114,8 +114,9 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    /// The view of session `id`, drawn from `backend.screen(id)` each frame. The backend's
-    /// wakeup (any screen or info change) repaints it.
+    /// The view of session `id`, drawn from `backend.screen(id)` each frame. It does not touch
+    /// the backend's wakeup (one slot, the owner's): the owner routes screen and info changes
+    /// to [`waker`](Self::waker), which repaints this view.
     pub fn new(
         backend: Arc<dyn Backend>,
         id: SessionId,
@@ -125,8 +126,6 @@ impl TerminalView {
         let mut state = TerminalState::new(id);
         state.set_platform(platform);
         let waker = waker_for(cx, |_: &mut TerminalView, cx| cx.notify());
-        let wake = waker.clone();
-        backend.set_wakeup(Arc::new(move || wake.wake()));
         TerminalView {
             backend,
             state,
@@ -190,12 +189,14 @@ impl TerminalView {
         self.state.set_pane(surface, level, pad);
     }
 
-    /// Font size, contrast and cursor from the settings.
+    /// Font size, contrast and cursor from the settings. The caller notifies (`cx.notify()`):
+    /// the next frame applies it, and starts or stops the blink timer.
     pub fn set_look(&mut self, look: TermLook) {
         self.state.set_look(look);
     }
 
-    /// The font size (clamped to the settings' range); the grid follows on the next frame.
+    /// The font size (clamped to the settings' range); the grid follows on the next frame,
+    /// which the caller asks for (`cx.notify()`).
     pub fn set_font_size(&mut self, pt: f32) {
         let look = TermLook {
             font_size: pt,
@@ -253,13 +254,25 @@ impl TerminalView {
             return;
         }
         self.state.blink_since = Some(self.clock(cx));
-        let period = Duration::from_millis(Self::period());
+        // Each wait runs to the next phase boundary counted from `blink_since`, so the frames
+        // stay on the phase changes however late a timer fires.
         self.blink = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(period).await;
+            let Ok(Some(wait)) = this.update(cx, |v, cx| v.until_next_phase(cx)) else {
+                break;
+            };
+            cx.background_executor().timer(wait).await;
             if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;
             }
         }));
+    }
+
+    /// Time from now to the blink's next phase change (`None` while not blinking).
+    fn until_next_phase(&self, cx: &App) -> Option<Duration> {
+        let since = self.state.blink_since?;
+        let period = Self::period();
+        let elapsed = ((self.clock(cx) - since).max(0.0) * 1000.0).round() as u64;
+        Some(Duration::from_millis(period - elapsed % period))
     }
 
     /// The cursor's blink phase is the visible one (always, while not blinking).

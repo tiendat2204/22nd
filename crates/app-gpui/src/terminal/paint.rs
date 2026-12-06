@@ -206,6 +206,9 @@ pub struct CursorPaint {
     pub color: Rgba,
     /// A focused block's glyph, redrawn over the fill: (text, colour, bold).
     pub glyph: Option<(String, Rgba, bool)>,
+    /// A focused block over an underlined cell: its underline is redrawn over the fill in the
+    /// terminal background, as core colours it under egui's block cursor.
+    pub underline: bool,
 }
 
 /// The cursor for `screen`, or `None` when it is hidden: the program hid it, an IME
@@ -239,6 +242,7 @@ pub fn plan_cursor(
     };
     let glyph = (shape == CursorShape::Block && !cell.hidden && cell.ch != ' ')
         .then(|| (cluster(cell), theme.term_bg, cell.bold));
+    let underline = shape == CursorShape::Block && cell.underline && !cell.hidden;
     Some(CursorPaint {
         col,
         row,
@@ -246,6 +250,7 @@ pub fn plan_cursor(
         shape,
         color,
         glyph,
+        underline,
     })
 }
 
@@ -472,7 +477,15 @@ mod tests {
         let block = plan_cursor(&s, theme, CursorStyle::Block, true, true).unwrap();
         assert_eq!(block.glyph, Some(("w".to_owned(), theme.term_bg, true)));
         assert_eq!((block.col, block.row, block.cells), (0, 2, 1));
+        assert!(!block.underline);
+        s.cells[20].underline = true;
+        let lined = plan_cursor(&s, theme, CursorStyle::Block, true, true).unwrap();
+        assert!(
+            lined.underline,
+            "a focused block keeps the cell's underline"
+        );
         let hollow = plan_cursor(&s, theme, CursorStyle::Block, false, true).unwrap();
+        assert!(!hollow.underline, "an outline does not cover the underline");
         assert_eq!((hollow.shape, hollow.glyph), (CursorShape::Hollow, None));
         let bar = plan_cursor(&s, theme, CursorStyle::Bar, false, true).unwrap();
         assert_eq!((bar.shape, bar.color), (CursorShape::Bar, theme.faint));

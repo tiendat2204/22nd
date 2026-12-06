@@ -80,11 +80,20 @@ impl Render for Placeholder {
 /// Developer hook until G5a mounts terminals in the shell: with `TWENTY2ND_GPUI_DEMO` set, the
 /// main area shows one terminal on a login shell in the home directory, and the variable's
 /// value (when not empty) is typed into it once, as the hand checks need (there is no keyboard
-/// input before G3).
+/// input before G3). Only with in-process terminals (`--in-process`): a demo session must not
+/// outlive the app in the real daemon. The demo view gets the backend's wakeup (one slot).
 pub const DEMO_ENV: &str = "TWENTY2ND_GPUI_DEMO";
 
-fn demo_terminal(backend: &Arc<dyn Backend>, cx: &mut App) -> Option<Entity<TerminalView>> {
+fn demo_terminal(
+    backend: &Arc<dyn Backend>,
+    in_process: bool,
+    cx: &mut App,
+) -> Option<Entity<TerminalView>> {
     let run = std::env::var(DEMO_ENV).ok()?;
+    if !in_process {
+        eprintln!("22nd-gpui: {DEMO_ENV} needs --in-process; ignored");
+        return None;
+    }
     let home = std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
     let spec = SpawnSpec {
         command: shell_spec(&home, None, None),
@@ -98,19 +107,22 @@ fn demo_terminal(backend: &Arc<dyn Backend>, cx: &mut App) -> Option<Entity<Term
     if !run.is_empty() {
         let _ = backend.write(id, format!("{run}\r").as_bytes());
     }
-    let backend = Arc::clone(backend);
-    Some(cx.new(|cx| {
-        let mut view = TerminalView::new(backend, id, Platform::CURRENT, cx);
+    let owner = Arc::clone(backend);
+    let view = cx.new(|cx| {
+        let mut view = TerminalView::new(owner, id, Platform::CURRENT, cx);
         view.set_focused(true, cx);
         view
-    }))
+    });
+    let waker = view.read(cx).waker();
+    backend.set_wakeup(Arc::new(move || waker.wake()));
+    Some(view)
 }
 
 /// Start the app on `wiring`.
 pub fn start(wiring: Wiring, paths: &Paths, _window: &mut Window, cx: &mut App) -> Running {
     let _ = paths;
     let backend: Arc<dyn Backend> = Arc::clone(&wiring.backend);
-    let terminal = demo_terminal(&backend, cx);
+    let terminal = demo_terminal(&backend, wiring.in_process, cx);
     let view = cx.new(|_| Placeholder {
         banner: wiring.banner.clone(),
         terminal,
