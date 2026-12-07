@@ -26,3 +26,8 @@ pub mod status_line;
 pub mod terminal;
 pub mod title_drag;
 pub mod waker;
+// G10: Glass and the Dock icon.
+pub mod app_icon;
+pub mod glass;
+#[cfg(target_os = "macos")]
+pub mod glass_mac;

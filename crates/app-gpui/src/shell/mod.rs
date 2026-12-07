@@ -9,10 +9,17 @@
 //! [`SharedCore`]: it is borrowed only for a step and never across a view update.
 //!
 //! Mount slots for later tasks: the launcher (G7, `pending_launcher`), the dialog band and
-//! CHANGES (G8, `pending_changes`), the accounts hooks (G9b) and Glass (G10) — see
-//! `Shell::render` and `effects`.
+//! CHANGES (G8, `pending_changes`) and the accounts hooks (G9b) — see `Shell::render` and
+//! `effects`.
+//!
+//! Glass (G10): each render runs `GlassSync` with `glass_wanted() && supported()` and asks
+//! for the next frame until it settles; while see-through, only the sidebar and the title row
+//! are the theme's `bg` at `glass_alpha` (the [`Recorder`]'s `chrome_bg`), the main column,
+//! the panes and the status line stay opaque. The Dock icon follows
+//! `effective(app_icon, scheme)`, set once per change.
 
 pub mod dividers;
+pub mod dnd;
 pub mod effects;
 pub mod empty;
 pub mod groups;
@@ -46,6 +53,7 @@ use twenty2nd_core::models::group_geom::GroupGeom;
 use twenty2nd_core::models::sidebar::{footer_buttons, side_regions, SidebarAction};
 use twenty2nd_core::models::tabs::TabAction;
 use twenty2nd_core::notify::{NotifyGlue, StatusAction};
+use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
 use twenty2nd_core::workspace::commands::lock_settings;
@@ -61,6 +69,7 @@ use twenty2nd_proto::SessionId;
 
 use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
+use crate::glass::{failed, Desktop, Glass, Vibrancy};
 use crate::keymap::{action_for, all_commands};
 use crate::kit::button::Tip;
 use crate::kit::measure::GpuiMeasure;
@@ -151,6 +160,8 @@ pub struct UiState {
     pub menu: Option<GroupId>,
     /// Last frame's groups (drop targeting, G5b).
     pub geoms: Vec<GroupGeom>,
+    /// A tab drag is live this frame (hover-only bars show, G5b).
+    pub tab_drag: bool,
 }
 
 impl UiState {
@@ -179,6 +190,9 @@ pub struct PaneFrame {
 #[derive(Debug, Clone, Default)]
 pub struct ShellFrame {
     pub layout: Option<Layout>,
+    /// The frame's region fills: (`sidebar`, `title-cell`, `title-row`, `main`, `status`),
+    /// rect, colour (translucent only under Glass).
+    pub fills: Vec<(String, Rect, Rgba)>,
     /// Window drag regions.
     pub drag: Vec<Rect>,
     /// Every button: (name, rect, tooltip).
@@ -186,6 +200,8 @@ pub struct ShellFrame {
     pub panes: Vec<PaneFrame>,
     pub dividers: Vec<(String, Rect)>,
     pub empty: Vec<(Rect, String)>,
+    /// The tab drop overlay: its zone and whether it is the insertion mark (G5b).
+    pub drop: Option<(Rect, bool)>,
 }
 
 impl ShellFrame {
@@ -199,9 +215,25 @@ pub struct Recorder {
     pub frame: ShellFrame,
     pub phase: f32,
     pub window_w: f32,
+    /// Under Glass, the regions that stay opaque (the main column, the status line); `None`
+    /// in Classic.
+    pub opaque: Option<[Rect; 2]>,
 }
 
 impl Recorder {
+    /// The fill behind chrome at `rect` (a tab bar, the title strip): the theme's `bg`, or
+    /// nothing under Glass outside the opaque regions, where the title row's tint shows.
+    pub fn chrome_bg(&self, rect: Rect) -> Option<Rgba> {
+        match self.opaque {
+            Some(regions) if !regions.iter().any(|r| r.expand(0.5).contains_rect(rect)) => None,
+            _ => Some(t().bg),
+        }
+    }
+
+    pub fn fill(&mut self, name: &str, rect: Rect, color: Rgba) {
+        self.frame.fills.push((name.to_owned(), rect, color));
+    }
+
     pub fn button(&mut self, name: &str, rect: Rect, tip: Option<&str>) {
         self.frame
             .buttons
@@ -260,6 +292,14 @@ pub struct Shell {
     /// The fire-once command whose chord is being dispatched right now (set by the
     /// keystroke interceptor, taken by `held_chord`).
     typed_chord: Rc<Cell<Option<Command>>>,
+    /// The window's Glass (G10) and the platform pieces it and the Dock icon go through.
+    glass: Glass<dyn Vibrancy<Surface = Window>>,
+    desktop: Desktop,
+    icon: IconSync,
+    /// Glass failed this run and Settings was told (its row hides).
+    glass_failed: bool,
+    /// The tab being dragged and where it would land (G5b).
+    pub(crate) dnd: dnd::DropState,
     _subs: Vec<Subscription>,
 }
 
@@ -360,6 +400,8 @@ impl Shell {
 
         let popover = cx.new(QuotaPopover::new);
         let mut subs = vec![
+            // G5b: a drag never outlives the window's activation.
+            cx.observe_window_activation(window, Shell::drag_window_activation),
             // A setting changed (Settings, the store): saved after the core's debounce.
             cx.observe(&store, |shell: &mut Shell, store, cx| {
                 // The core owns the save from here on.
@@ -416,6 +458,7 @@ impl Shell {
                 typed.set(c.filter(|_| window.window_handle() == main));
             }));
         }
+        let desktop = Desktop::current(cx);
         // The first turn starts the workspace (the snapshot, the start gate).
         cx.spawn_in(window, async move |this, cx| {
             this.update_in(cx, pump::turn).ok();
@@ -442,6 +485,11 @@ impl Shell {
             launcher,
             once_chords: chords,
             typed_chord: typed,
+            glass: Glass::new((desktop.vibrancy)()),
+            desktop,
+            icon: IconSync::default(),
+            glass_failed: false,
+            dnd: dnd::DropState::default(),
             _subs: subs,
         }
     }
@@ -489,6 +537,31 @@ impl Shell {
     /// The session the keyboard goes to (its view has the caller's focus).
     pub fn keyboard_session(&self) -> Option<SessionId> {
         self.keyboard
+    }
+
+    /// The Dock icon for the owner's pick in the current scheme (once per change).
+    pub(crate) fn sync_icon(&mut self) {
+        let want = effective(self.core.with(|c| c.prefs.app_icon), t().dark);
+        let sink = Rc::clone(&self.desktop.icon);
+        self.icon.sync(&(), want, &mut *sink.borrow_mut());
+    }
+
+    /// One frame's Glass step: returns whether the chrome is see-through this frame. Asks for
+    /// the next frame until the change has settled, and tells Settings once when applying
+    /// failed (its Glass row hides).
+    fn sync_glass(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let wanted = self.core.with(|c| c.glass_wanted());
+        let more = self.glass.frame(window, wanted, t());
+        let see_through = self.glass.see_through();
+        self.core.with_mut(|c| c.set_glass(see_through));
+        if more {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        if failed() && !self.glass_failed {
+            self.glass_failed = true;
+            cx.defer(crate::settings_window::refresh);
+        }
+        see_through
     }
 
     /// Output or session changes: the terminal views draw again.
@@ -830,14 +903,21 @@ impl Shell {
 
     /// The title cell: the traffic lights' room, Doto `22nd` and the version when there is
     /// room, the sidebar toggle; the rest drags the window.
-    fn title_cell(&self, layout: &Layout, act: &Act, rec: &mut Recorder) -> AnyElement {
+    fn title_cell(
+        &self,
+        layout: &Layout,
+        act: &Act,
+        chrome: Rgba,
+        rec: &mut Recorder,
+    ) -> AnyElement {
         let theme = t();
         let cell = layout.frame.title_cell;
         let hidden = layout.sidebar_hidden;
         let toggle = toggle_rect(toggle_slot(&layout.frame, self.platform));
         let tip = toggle_tooltip(self.platform, hidden);
         rec.button("sidebar-toggle", toggle, Some(&tip));
-        let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(theme.bg)).into_any_element()];
+        rec.fill("title-cell", cell, chrome);
+        let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(chrome)).into_any_element()];
         // The drag areas around the toggle (never under it).
         for r in [
             Rect::from_min_max(cell.min, pos2(toggle.min.x, cell.max.y)),
@@ -1014,6 +1094,7 @@ impl Render for Shell {
         });
         // The layout pass: the frame cache is written here, the sidebar's reveal taken once.
         let platform = self.platform;
+        self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
         let (layout, side_model, status_model) = self.core.with_mut(|core| {
             core.refresh_prefs();
@@ -1036,20 +1117,40 @@ impl Render for Shell {
         let drawn = self.sync_views(&layout, cx);
         self.drawn = drawn;
         self.sync_focus(&layout, window, cx);
+        let see_through = self.sync_glass(window, cx);
+        self.sync_icon();
+        let chrome = crate::glass::chrome_fill(theme, see_through);
 
         let phase = cx.default_global::<Spinner>().phase(Instant::now());
         let mut rec = Recorder {
             frame: ShellFrame::default(),
             phase,
             window_w: win.width(),
+            opaque: see_through.then_some([layout.frame.main, layout.frame.status]),
         };
         let mut children: Vec<AnyElement> = Vec::new();
-        // The main column on the window background (the gaps show it).
-        children.push(
-            place(layout.column)
-                .bg(hsla(theme.window))
-                .into_any_element(),
-        );
+        // The main column on the window background (the gaps show it). Under Glass the title
+        // row is the translucent chrome and only the main column below it is opaque.
+        if see_through {
+            children.push(
+                place(layout.frame.tabbar)
+                    .bg(hsla(chrome))
+                    .into_any_element(),
+            );
+            children.push(
+                place(layout.frame.main)
+                    .bg(hsla(theme.window))
+                    .into_any_element(),
+            );
+        } else {
+            children.push(
+                place(layout.column)
+                    .bg(hsla(theme.window))
+                    .into_any_element(),
+            );
+        }
+        rec.fill("title-row", layout.frame.tabbar, chrome);
+        rec.fill("main", layout.frame.main, theme.window);
         if let Some(strip) = &layout.strip {
             children.push(tab_bar::strip_element(strip, &act, &mut rec));
         }
@@ -1076,7 +1177,7 @@ impl Render for Shell {
             ));
         }
         if self.platform == Platform::Mac {
-            children.push(self.title_cell(&layout, &act, &mut rec));
+            children.push(self.title_cell(&layout, &act, chrome, &mut rec));
         }
         if !layout.sidebar_hidden {
             let side = layout.frame.sidebar;
@@ -1084,14 +1185,21 @@ impl Render for Shell {
             let a = act.clone();
             let on: crate::sidebar::OnAction =
                 Rc::new(move |action, window, cx| a(Intent::Sidebar(action), window, cx));
+            let fill = if see_through {
+                chrome
+            } else {
+                crate::sidebar::SideColors::of(theme).bg
+            };
+            rec.fill("sidebar", side, fill);
             children.push(
                 place(side)
-                    .child(sidebar(&side_model, &self.sidebar, theme, on))
+                    .child(sidebar(&side_model, &self.sidebar, theme, on).fill(fill))
                     .into_any_element(),
             );
         }
         {
             let status = layout.frame.status;
+            rec.fill("status", status, theme.bg);
             let a = act.clone();
             let on: crate::status_line::OnAction =
                 Rc::new(move |action, window, cx| a(Intent::Status(action), window, cx));
@@ -1110,7 +1218,13 @@ impl Render for Shell {
         if self.core.with_mut(|c| c.launcher_live()) {
             children.push(self.launcher.clone().into_any_element());
         }
-        // G8 mounts the dialog band and CHANGES here (`pending_changes`), G10 Glass.
+        // G8 mounts the dialog band and CHANGES here (`pending_changes`).
+        // G5b: the tab drop overlay, above the panes (a drag released outside the window
+        // ended without a drop: forget it).
+        self.sweep_drag(cx);
+        if let Some(el) = dnd::overlay(&self.dnd, &self.ui.geoms, &mut rec) {
+            children.push(el);
+        }
         if let Some(menu) = self.bar_menu(&layout, &act) {
             children.push(menu);
         }
@@ -1139,7 +1253,8 @@ impl Render for Shell {
             .relative()
             .size_full()
             .track_focus(&self.focus)
-            .bg(hsla(theme.window))
+            // Under Glass nothing paints the whole window: the blur shows through the chrome.
+            .when(!see_through, |d| d.bg(hsla(theme.window)))
             .text_color(hsla(theme.fg))
             .font_family(MONO)
             // The window's root keeps clicks from taking the keyboard off the panes.
@@ -1147,6 +1262,9 @@ impl Render for Shell {
             .on_key_down(cx.listener(Shell::escape_unseen))
             .capture_key_down(cx.listener(Shell::held_chord))
             .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
+            .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))
+            .capture_key_down(cx.listener(Shell::drag_key))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.ui.divider = None),
