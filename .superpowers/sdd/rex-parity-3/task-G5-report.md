@@ -215,3 +215,40 @@ None. I checked each chord before binding it:
 - **Scroll by lines** (Rex's Scroll Line Up/Down) is not added. Rex lists it without a default chord.
 - **⌃Tab under the kitty keyboard protocol.** If 22nd ever speaks it, an app could want a distinct ⌃Tab.
   The twin can then be unbound in `keybindings.json`.
+
+## Fix round 1 (review `task-G5-review.md`)
+
+Commits: `43f37a6` (fixes), then a merge of gpui-port (G2 paste and the batch G ledger) into rx-g5. The merge was
+clean: G2 adds no Command and no flag, so the Features count stays 17 and G5's commands still follow `CopyMode`.
+
+- **Important 1, fixed.** The View menu no longer has our Enter Full Screen item. macOS adds its own
+  Enter/Exit Full Screen (⌃⌘F) to the menu titled "View", and a comment there says so.
+  - `MenuToggleFullScreen` is gone from `actions!`, `chordless_actions`, the `menu_tree_is_pinned` rows and
+    `tests/menu.rs` `chordless_items_run_their_commands`. The module docs list the fire-once commands that are in
+    the menu (Close Pane, Close Tab, Activity).
+  - Kept: the ⌃⌘F chord, the palette row ("Toggle full screen"), `fires_once(ToggleFullScreen)`, the flows test
+    (⌃⌘F in and out) and the launcher held-key test.
+  - Mac hand check 4 and 5 now read: View shows exactly one Enter/Exit Full Screen, from macOS, and its title
+    follows the state. ⌃⌘F enters and leaves full screen. The "static title" and "AppKit duplicate" items under
+    Later are settled by this.
+- **Minor 2, fixed.** `standard_chords::reset_font_size_goes_back_to_the_default` clears `settings_changed_at`
+  before the second ⌘0 at 14 pt and asserts it stays `None`.
+- **Minor 3, fixed.** `scroll_focused` calls the new `FindBar::note_user_input()` (sets `recent_input = 3`, as the
+  wheel's `FindFrame::user_input` does) when the find bar is open. So the four scroll chords no longer look like
+  output, and no search starts again. New test: `standard_chords::scrolling_is_user_input_for_the_find_bar`.
+- **Minor 4, fixed.** `Anchored::all` uses `live_cursor(screen).unwrap_or(0)`. Scrolled back, the cursor's row no
+  longer extends the selection. `all_selects_the_visible_screen` gains that case (cursor on row 5, offset 2: the
+  selection ends on row 2).
+- **Minor 5, later.** Not done in this round: an engine conformance test that sends ±2^30 to `scroll_display`.
+- **Minor 6, owner question.** Select All does not copy, even with `copy_on_select` on. Left as is for the owner.
+
+Run on the Mac, in addition: with the find bar open, press ⌘PgUp several times. The counter must not flicker to
+pending.
+
+### Gate (Windows, worktree after the merge, 972c779)
+
+- `cargo fmt --all --check`: clean, at the root and in `crates/app-gpui`.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test -p twenty2nd-core --no-fail-fast`: 1010 passed, 8 failed. These are the 8 known G30 Windows
+  failures.
+- gpui cross-clippy (`crates/app-gpui`, `--target aarch64-apple-darwin`, `gpui-mac-check`): clean.
