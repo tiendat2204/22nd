@@ -262,6 +262,7 @@ pub fn sidebar(
         theme: theme.clone(),
         on_action,
         fill: None,
+        list: None,
     }
 }
 
@@ -274,12 +275,21 @@ pub struct Sidebar {
     on_action: OnAction,
     /// Its background, when not [`SideColors::bg`] (G10: Glass's translucent chrome).
     fill: Option<Rgba>,
+    /// In place of the column captions and the worktree list (G7: the Activity list); the
+    /// head, the counts and the footer stay.
+    list: Option<AnyElement>,
 }
 
 impl Sidebar {
     /// Fill the sidebar with `fill` (Glass: the theme's `bg` at `glass_alpha`).
     pub fn fill(mut self, fill: Rgba) -> Sidebar {
         self.fill = Some(fill);
+        self
+    }
+
+    /// Show `list` in place of the column captions and the worktree list (G7).
+    pub fn list(mut self, list: AnyElement) -> Sidebar {
+        self.list = Some(list);
         self
     }
 }
@@ -375,6 +385,7 @@ impl RenderOnce for Sidebar {
             theme,
             on_action,
             fill,
+            list,
         } = self;
         if model.reveal_selected {
             let selected = list_layout(0.0, &model)
@@ -407,11 +418,15 @@ impl RenderOnce for Sidebar {
             scale: window.scale_factor(),
         };
         let c = ctx.c;
-        let rows: Vec<AnyElement> = list_layout(0.0, &model)
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (row, _))| list_row(&ctx, &model, ix, row))
-            .collect();
+        // The worktree rows, unless a list (G7) takes their place.
+        let rows: Vec<AnyElement> = match list {
+            Some(_) => Vec::new(),
+            None => list_layout(0.0, &model)
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (row, _))| list_row(&ctx, &model, ix, row))
+                .collect(),
+        };
         let menu = state
             .menu
             .borrow()
@@ -427,20 +442,22 @@ impl RenderOnce for Sidebar {
             .flex_col()
             .bg(hsla(fill.unwrap_or(c.bg)))
             .child(head(&ctx, &model))
-            .child(cols(&ctx))
-            .child(
-                div()
-                    .id("side-list")
-                    .debug_selector(|| "side-list".into())
-                    .flex_1()
-                    .flex_basis(px(0.))
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.scroll)
-                    .children(rows),
-            )
+            .map(|d| match list {
+                Some(list) => d.child(list),
+                None => d.child(cols(&ctx)).child(
+                    div()
+                        .id("side-list")
+                        .debug_selector(|| "side-list".into())
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&state.scroll)
+                        .children(rows),
+                ),
+            })
             .child(counts_block(&ctx, &model))
             .child(footer(&ctx, &model))
             .children(menu)

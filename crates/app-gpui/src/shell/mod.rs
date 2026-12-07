@@ -317,6 +317,10 @@ pub struct Shell {
     glass_failed: bool,
     /// The tab being dragged and where it would land (G5b).
     pub(crate) dnd: dnd::DropState,
+    /// G7: the Activity list's keyboard focus, and whether the mode was on last frame (on
+    /// entry the list takes the keys; on leaving they go back to the focused pane).
+    activity_focus: FocusHandle,
+    activity_was: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -526,6 +530,8 @@ impl Shell {
             icon: IconSync::default(),
             glass_failed: false,
             dnd: dnd::DropState::default(),
+            activity_focus: cx.focus_handle(),
+            activity_was: false,
             _subs: subs,
         }
     }
@@ -750,6 +756,32 @@ impl Shell {
         cx.notify();
     }
 
+    /// G7: an Activity list key or click. Enter and a click focus the row's pane (the mode
+    /// stays, and so do the keys: a click gives them to the list); Esc leaves the mode (the
+    /// next frame gives the keys back to the focused pane).
+    fn activity_act(
+        &mut self,
+        intent: crate::activity_view::ActivityIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::activity_view::ActivityIntent;
+        self.core.with_mut(|core| match intent {
+            ActivityIntent::Move(dir) => core.activity_move(dir),
+            ActivityIntent::Enter => {
+                core.activity_enter();
+            }
+            ActivityIntent::Open(id) => {
+                core.activity_open(id);
+            }
+            ActivityIntent::Leave => core.leave_activity(),
+        });
+        if matches!(intent, ActivityIntent::Open(_)) {
+            window.focus(&self.activity_focus, cx);
+        }
+        cx.notify();
+    }
+
     /// Open a narrow bar's `…` menu (it takes the keyboard, so Esc closes it) or close it
     /// (the keyboard goes back where it was).
     fn set_menu(&mut self, g: Option<GroupId>, window: &mut Window, cx: &mut Context<Self>) {
@@ -901,9 +933,23 @@ impl Shell {
         if layout.sidebar_hidden && self.sidebar.menu_open() {
             self.sidebar.close_menu(window, cx);
         }
-        let keyboard = self.core.with(|core| {
-            core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none()
-        }) && {
+        let (free, activity) = self.core.with(|core| {
+            (
+                core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none(),
+                core.activity_mode() && !layout.sidebar_hidden,
+            )
+        });
+        // G7: entering Activity mode gives the list the keys; leaving it while the list
+        // held them gives them back to the focused pane.
+        if activity && !self.activity_was && free {
+            window.focus(&self.activity_focus, cx);
+        }
+        if !activity && self.activity_was && self.activity_focus.is_focused(window) {
+            self.keyboard = None;
+            window.blur(cx);
+        }
+        self.activity_was = activity;
+        let keyboard = free && !(activity && self.activity_focus.is_focused(window)) && {
             !self.popover.read(cx).is_open()
                 && !self.sidebar.menu_open()
                 && self.ui.menu.is_none()
@@ -1159,7 +1205,13 @@ impl Shell {
             core.take_reveal();
             let (h, m, _) = twenty2nd_core::models::clock::local_time();
             let status = core.status_line_model(&model, now_unix(), (h, m));
-            (layout, model, status, core.activity_mode())
+            // G7: the Activity rows (aged on the run clock) and the highlighted one.
+            let activity = core.activity_mode().then(|| {
+                let rows = core.activity_list(core.clock(now));
+                let highlight = core.activity_highlight_in(&rows);
+                (rows, highlight)
+            });
+            (layout, model, status, activity)
         });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
@@ -1250,8 +1302,19 @@ impl Shell {
             };
             rec.fill("sidebar", side, fill);
             // Rex adopt (G7): ⌘. swaps the worktree list for the Activity list.
-            let body = if activity {
-                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill)
+            let body = if let Some((rows, highlight)) = activity {
+                let this = cx.entity().downgrade();
+                let list = crate::activity_view::ActivityList {
+                    rows,
+                    highlight,
+                    focus: self.activity_focus.clone(),
+                    on: Rc::new(move |intent, window, cx| {
+                        this.update(cx, |s, cx| s.activity_act(intent, window, cx))
+                            .ok();
+                    }),
+                    phase,
+                };
+                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill, list)
             } else {
                 sidebar(&side_model, &self.sidebar, theme, on)
                     .fill(fill)
