@@ -1,5 +1,7 @@
 # app-gpui known gaps
 
+Rex-adopt and Ghostty gaps after X1, and the owner's pending hand checks: `docs/handoff/KNOWN-GAPS.md`.
+
 Accepted gaps of the gpui frontend at the pinned gpui rev
 (`ce8287d2db6a529656c58b26161187b499652caf`). None is patched; each says what a fix would be.
 Started in G3, completed in G12 from the phase-2 ledger and the G1–G10 task reports. The
