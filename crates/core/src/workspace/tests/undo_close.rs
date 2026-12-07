@@ -68,6 +68,36 @@ impl Rig {
     fn message(&self) -> &str {
         self.core.message.as_deref().unwrap_or("")
     }
+
+    /// Give `id` the title `t` (in the view and on the daemon), so its label is `t`.
+    fn name(&mut self, id: SessionId, t: &str) {
+        self.core.infos.get_mut(&id).unwrap().title = Some(t.into());
+        lock(&self.backend.infos).get_mut(&id).unwrap().title = Some(t.into());
+    }
+
+    /// Close `ids`' panes in order, none of their parks answered yet, then ⇧⌘T; tick until
+    /// every park, kill and unpark answered.
+    fn close_then_undo_while_parking(&mut self, ids: &[SessionId]) {
+        for &id in ids {
+            assert!(self.core.focus_session(id));
+            self.core.close_pane();
+        }
+        assert!(self.core.undo.busy(), "the parks are still on their way");
+        self.run(Command::UndoClose);
+        self.until(|c| !c.undo.busy() && c.closing.is_empty());
+        self.settle();
+    }
+
+    fn unparks(&self) -> Vec<SessionId> {
+        self.backend
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Unpark(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[test]
@@ -590,4 +620,215 @@ fn undo_prefers_the_close_still_parking() {
     assert!(back.contains(&b), "the newest close came back: {back:?}");
     assert!(!back.contains(&c));
     assert_eq!(r.core.undo.len(), 1, "the older one stays on the stack");
+}
+
+/// G33: the "⇧⌘T to undo" hint goes when the item it names expires; a newer item's hint and
+/// any other message stay.
+#[test]
+fn undo_hint_goes_when_its_item_expires() {
+    let mut r = rig();
+    let notices = |r: &Rig| {
+        let model = r.core.sidebar_model();
+        r.core.status_model(&model).notices
+    };
+    lock_settings(&r.core.settings).undo_close_secs = 1;
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    // Before the deadline it stays.
+    r.core.expire_undo(Instant::now());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    r.core.expire_undo(Instant::now() + Duration::from_secs(2));
+    assert_eq!(r.core.message, None);
+    assert_eq!(notices(&r), vec![]);
+    // ⇧⌘T still says it is gone.
+    r.run(Command::UndoClose);
+    assert!(r.message().ends_with(" is gone"), "{}", r.message());
+    // An older item expiring leaves the newer item's hint alone.
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    lock_settings(&r.core.settings).undo_close_secs = 30;
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    let hint = r.message().to_owned();
+    assert!(hint.ends_with(" — ⇧⌘T to undo"), "{hint}");
+    r.core.expire_undo(Instant::now() + Duration::from_secs(2));
+    assert_eq!(r.core.undo.len(), 1);
+    assert_eq!(r.message(), hint);
+    // Another message is never cleared by an expiry.
+    r.core.message = Some("attach failed: boom".into());
+    r.core.expire_undo(Instant::now() + Duration::from_secs(60));
+    assert_eq!(r.core.undo.len(), 0);
+    assert_eq!(r.message(), "attach failed: boom");
+}
+
+/// G34: ⇧⌘T while a park is on its way, and that park is refused: the close is gone, and the
+/// older item stays parked (it is not reopened in its place).
+#[test]
+fn undo_while_parking_a_refused_park_is_gone() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let [a, b, c] = r.tab_sessions()[..] else {
+        panic!("a | b | c")
+    };
+    r.name(b, "bee");
+    // c is parked and stacked; b's park is refused, and ⇧⌘T comes before it answers.
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.core.undo.len(), 1);
+    *lock(&r.backend.fail_park) = true;
+    r.core.close_pane();
+    r.run(Command::UndoClose);
+    r.until(|c| !c.undo.busy() && c.closing.is_empty());
+    r.settle();
+    assert!(r.kills().contains(&b), "the refused park was killed");
+    assert!(
+        !r.backend
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Unpark(_))),
+        "the older item was not reopened"
+    );
+    assert_eq!(r.tab_sessions(), vec![a]);
+    assert!(!r.tab_sessions().contains(&c));
+    assert_eq!(r.core.undo.len(), 1, "the older item stays on the stack");
+    assert_eq!(r.message(), "bee is gone");
+    assert_eq!(
+        r.core.info_message.as_deref(),
+        Some(r.message()),
+        "Info, as the other undo notices"
+    );
+}
+
+/// a | b | c with distinct names; returns the sessions.
+fn three_named(r: &mut Rig) -> [SessionId; 3] {
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let [a, b, c] = r.tab_sessions()[..] else {
+        panic!("a | b | c")
+    };
+    r.name(a, "ay");
+    r.name(b, "bee");
+    r.name(c, "sea");
+    [a, b, c]
+}
+
+/// G34 (fix round 1): ⇧⌘T aims at the newest close. c then b close in one tab, both still
+/// parking: c parks and b is refused, so b is gone and c is not reopened in its place.
+#[test]
+fn pending_undo_newest_refused_older_parked_one_tab() {
+    let mut r = rig();
+    let [a, b, c] = three_named(&mut r);
+    lock(&r.backend.refuse_park).insert(b);
+    r.close_then_undo_while_parking(&[c, b]);
+    assert_eq!(r.message(), "bee is gone");
+    assert!(r.unparks().is_empty(), "c was not reopened");
+    assert_eq!(r.tab_sessions(), vec![a]);
+    assert_eq!(r.core.undo.len(), 1, "c stays on the stack");
+    assert!(r.kills().contains(&b));
+    assert!(!r.kills().contains(&c));
+}
+
+/// Both refused: the newest close is named, nothing is reopened.
+#[test]
+fn pending_undo_both_refused_one_tab() {
+    let mut r = rig();
+    let [a, b, c] = three_named(&mut r);
+    lock(&r.backend.refuse_park).extend([b, c]);
+    r.close_then_undo_while_parking(&[c, b]);
+    assert_eq!(r.message(), "bee is gone");
+    assert!(r.unparks().is_empty());
+    assert_eq!(r.tab_sessions(), vec![a]);
+    assert_eq!(r.core.undo.len(), 0);
+    assert!(r.kills().contains(&b) && r.kills().contains(&c));
+}
+
+/// Both park: the newest close (b) comes back, not c (which sits after b in the tab).
+#[test]
+fn pending_undo_both_parked_reopens_the_newest_one_tab() {
+    let mut r = rig();
+    let [a, b, c] = three_named(&mut r);
+    r.close_then_undo_while_parking(&[c, b]);
+    assert_eq!(r.unparks(), vec![b]);
+    // b's place was taken from a | b | c (its sibling c is closed too): wherever it lands,
+    // it is back and c is not.
+    let all = r.all_sessions();
+    assert!(
+        all.contains(&a) && all.contains(&b) && !all.contains(&c),
+        "{all:?}"
+    );
+    assert_eq!(r.core.undo.len(), 1, "c stays on the stack");
+}
+
+/// Two tabs: a pane closed in each, both parking; the newest (d) is refused, so d is gone and
+/// c (the other tab's close) is not reopened.
+#[test]
+fn pending_undo_newest_refused_two_tabs() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    let c = r.tab_sessions()[1];
+    r.command(Command::NewTab);
+    r.command(Command::SplitRight);
+    let d = r.tab_sessions()[1];
+    r.name(c, "sea");
+    r.name(d, "dee");
+    lock(&r.backend.refuse_park).insert(d);
+    r.close_then_undo_while_parking(&[c, d]);
+    assert_eq!(r.message(), "dee is gone");
+    assert!(r.unparks().is_empty(), "c was not reopened");
+    assert_eq!(r.core.undo.len(), 1, "c stays on the stack");
+    assert!(r.kills().contains(&d));
+    // Both park: d comes back.
+    lock(&r.backend.refuse_park).clear();
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    let c = r.tab_sessions()[1];
+    r.command(Command::NewTab);
+    r.command(Command::SplitRight);
+    let d = r.tab_sessions()[1];
+    r.close_then_undo_while_parking(&[c, d]);
+    assert_eq!(r.unparks(), vec![d]);
+    assert_eq!(r.core.undo.len(), 1, "c stays on the stack");
+}
+
+/// G33 (fix round 1): the hint goes when its item goes another way: a new daemon, or the
+/// delete of its worktree (an item of another worktree left on the stack or not).
+#[test]
+fn undo_hint_goes_with_a_new_epoch_or_its_worktree() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    r.backend.restart_daemon();
+    r.backend.set_epoch(Some(2));
+    r.until(|c| c.epoch == Some(2));
+    assert_eq!(r.core.undo.len(), 0);
+    assert!(!r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    // With `rebuild_layout` (gpui) `on_new_epoch` sets no message of its own: the reset alone
+    // must take the hint.
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    r.core.undo_on_new_epoch();
+    assert_eq!(r.core.message, None);
+    // A worktree delete: an older item of /r/app-x stays, the hint for /r/app's goes.
+    let mut r = rig();
+    r.select("/r/app-x");
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    r.select("/r/app");
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.core.undo.len(), 2);
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    r.core.undo_forget_worktree(Path::new("/r/app"));
+    assert_eq!(r.core.undo.len(), 1);
+    assert_eq!(r.core.message, None);
+    // Another message is left alone.
+    r.core.message = Some("attach failed: boom".into());
+    r.core.undo_forget_worktree(Path::new("/r/app-x"));
+    assert_eq!(r.core.undo.len(), 0);
+    r.core.expire_undo(Instant::now());
+    assert_eq!(r.message(), "attach failed: boom");
 }

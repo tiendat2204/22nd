@@ -403,8 +403,13 @@ pub struct UndoState {
     unparking: Vec<Unparking>,
     /// The newest item that expired unopened: ⇧⌘T on an empty stack says it is gone.
     expired: Option<String>,
-    /// ⇧⌘T came while a park was on its way: it runs once the parks have answered.
-    want_undo: bool,
+    /// The newest close asked to park: its session and label.
+    last_asked: Option<(SessionId, String)>,
+    /// ⇧⌘T came while a park was on its way: it aims at the newest close then. Once the parks
+    /// have answered, that close is reopened if its park became an item (`want_parked`); else
+    /// it is gone (an older close is not reopened in its place).
+    want_undo: Option<(SessionId, String)>,
+    want_parked: bool,
 }
 
 impl UndoState {
@@ -464,6 +469,20 @@ impl UndoStack {
         gone
     }
 
+    /// Move the item holding `session` to the top; false when no item holds it.
+    fn raise(&mut self, session: SessionId) -> bool {
+        let Some(i) = self
+            .items
+            .iter()
+            .position(|e| e.closed.sessions().contains(&session))
+        else {
+            return false;
+        };
+        let e = self.items.remove(i);
+        self.items.push(e);
+        true
+    }
+
     /// The label of the newest item past its deadline.
     fn newest_expired(&self, now: Instant) -> Option<String> {
         self.items
@@ -514,6 +533,7 @@ impl WorkspaceCore {
         let job = self.kill_jobs.spawn(move || backend.park(id, ttl));
         let leaf = tab.leaves().into_iter().find(|(_, s)| *s == id);
         let label = (id, session_name(self.infos.get(&id), &self.shell));
+        self.undo.last_asked = Some(label.clone());
         // Another pane of the same tab being parked (a tab close parks each pane): one item.
         let batch = self.undo.parking.iter_mut().find(|p| {
             p.worktree == worktree
@@ -566,9 +586,14 @@ impl WorkspaceCore {
         for p in finished {
             self.finish_park(p);
         }
-        if self.undo.want_undo && self.undo.parking.is_empty() {
-            self.undo.want_undo = false;
-            self.undo_close();
+        if self.undo.parking.is_empty() {
+            if let Some((id, label)) = self.undo.want_undo.take() {
+                if std::mem::take(&mut self.undo.want_parked) && self.undo.stack.raise(id) {
+                    self.undo_close();
+                } else {
+                    self.set_info(format!("{label} is gone"));
+                }
+            }
         }
         if self.undo.unparking.is_empty() {
             return;
@@ -616,6 +641,9 @@ impl WorkspaceCore {
         }
         if parked.is_empty() {
             return;
+        }
+        if let Some((want, _)) = &self.undo.want_undo {
+            self.undo.want_parked |= parked.contains(want);
         }
         let labels = p.labels;
         let shell = self.shell.clone();
@@ -668,6 +696,20 @@ impl WorkspaceCore {
         }
         self.undo.expired = None;
         self.set_info(format!("Closed {last} — ⇧⌘T to undo"));
+    }
+
+    /// Clear the "Closed … — ⇧⌘T to undo" hint if the status line still shows it (any other
+    /// message stays).
+    fn clear_undo_hint(&mut self) {
+        let hint = self.message.as_deref().is_some_and(|m| {
+            self.info_message.as_deref() == Some(m)
+                && m.starts_with("Closed ")
+                && m.ends_with(" — ⇧⌘T to undo")
+        });
+        if hint {
+            self.message = None;
+            self.info_message = None;
+        }
     }
 
     /// An Undo Close notice: the status line shows it as neutral `Notice::Info`.
@@ -784,7 +826,10 @@ impl WorkspaceCore {
         // A close still parking is newer than every stacked item: reopen it (not an older
         // item) once its park has answered (`poll_undo`).
         if !self.undo.parking.is_empty() {
-            self.undo.want_undo = true;
+            if self.undo.want_undo != self.undo.last_asked {
+                self.undo.want_undo = self.undo.last_asked.clone();
+                self.undo.want_parked = false;
+            }
             return fx;
         }
         let popped = self.epoch.and_then(|e| self.undo.stack.pop_entry(now, e));
@@ -818,6 +863,16 @@ impl WorkspaceCore {
         if !self.features.undo_close {
             return;
         }
+        // The hint names the newest item: it goes with it.
+        if self
+            .undo
+            .stack
+            .items
+            .last()
+            .is_some_and(|e| e.closed.worktree() == wt)
+        {
+            self.clear_undo_hint();
+        }
         for id in self.undo.forget_worktree(wt) {
             self.stop_session(id);
         }
@@ -836,6 +891,7 @@ impl WorkspaceCore {
     /// old lineage's parked sessions cannot be reopened, so the stack is cleared here.
     pub(crate) fn undo_on_new_epoch(&mut self) {
         self.undo = UndoState::default();
+        self.clear_undo_hint();
     }
 
     /// Forget closed items past their deadline (called from `tick`); returns when to look
@@ -846,6 +902,17 @@ impl WorkspaceCore {
         }
         if let Some(label) = self.undo.stack.newest_expired(now) {
             self.undo.expired = Some(label);
+        }
+        // The "⇧⌘T to undo" hint names the newest item: it goes with it (an empty stack has
+        // lost it some other way).
+        if self
+            .undo
+            .stack
+            .items
+            .last()
+            .is_none_or(|e| e.deadline <= now)
+        {
+            self.clear_undo_hint();
         }
         let (_, next) = self.undo.stack.expire(now);
         next.map(|at| at.saturating_duration_since(now))
