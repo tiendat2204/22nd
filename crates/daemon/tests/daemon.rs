@@ -546,25 +546,110 @@ fn spawn_list_kill() {
     assert!(c.list().is_empty());
 }
 
-/// A1 scaffold: `Park` / `Unpark` are answered with an `Error` carrying their request id
-/// (the client waits for exactly that), `JumpPrompt` with an unscoped `Error`; the session
-/// is untouched.
+// ---------------------------------------------------------------------------------------
+// P4: prompt jumps
+
+impl Client {
+    /// Every message that arrives before the answer to a `List` sent now (the connection's
+    /// replies are in order, so anything a frame sent earlier caused is among them).
+    fn until_list(&mut self) -> Vec<DaemonMsg> {
+        let req = self.req();
+        self.send(ClientMsg::List { req });
+        let mut seen = Vec::new();
+        self.wait_for("Sessions", |m| match m {
+            DaemonMsg::Sessions { req: r, .. } if *r == req => Some(()),
+            other => {
+                seen.push(other.clone());
+                None
+            }
+        });
+        seen
+    }
+}
+
+/// `JumpPrompt` has no answer: an unknown, parked or mark-less session is ignored (no `Error`,
+/// no screen), and the session is untouched.
 #[test]
-fn jump_answers_unsupported_until_implemented() {
+fn jump_prompt_unknown_session_is_ignored() {
     let d = Daemon::start();
     let mut c = d.client();
     let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    c.wait_screen(id, "first screen", |_| true);
+    c.until_list();
+    for (session, dir) in [(id + 1000, -1), (id + 1000, 1), (id, -1), (id, 1)] {
+        c.send(ClientMsg::JumpPrompt { session, dir });
+    }
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            DaemonMsg::Error { .. } | DaemonMsg::Screen { .. } | DaemonMsg::Removed { .. }
+        )),
+        "a jump that went nowhere must stay silent: {seen:?}"
+    );
+    assert!(c
+        .drain(Duration::from_millis(300))
+        .iter()
+        .all(|m| !matches!(m, DaemonMsg::Error { .. } | DaemonMsg::Screen { .. })));
+    let list = c.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+}
+
+/// `JumpPrompt` scrolls the session to its OSC 133 prompt marks, and every attached client
+/// gets the moved screen (the daemon broadcasts `Dirty`). Needs the term-side marks (P3).
+#[test]
+#[ignore = "needs P3"]
+fn jump_prompt_moves_viewport_end_to_end() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let mut other = d.client();
+    let id = c.spawn(
+        sh("printf '\\033]133;A\\007MARK-ONE\\n'; seq 1 100; \
+            printf '\\033]133;A\\007MARK-TWO\\n'; seq 101 200; exec sleep 1000"),
+        SIZE,
+    );
+    c.attach(id);
+    other.attach(id);
+    let live = |s: &Screen| s.display_offset == 0 && screen_text(s).contains("200");
+    c.wait_screen(id, "all output", live);
+    other.wait_screen(id, "all output", live);
+    let top_is = |mark: &'static str| move |s: &Screen| row_text(s, 0) == mark;
+
     c.send(ClientMsg::JumpPrompt {
         session: id,
         dir: -1,
     });
-    c.wait_for("JumpPrompt refused", |m| match m {
-        DaemonMsg::Error { req: None, .. } => Some(()),
-        _ => None,
+    c.wait_screen(id, "MARK-TWO at the top", top_is("MARK-TWO"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-TWO"));
+    assert!(c.screen(id).unwrap().display_offset > 0);
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
     });
-    let list = c.list();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].id, id);
+    c.wait_screen(id, "MARK-ONE at the top", top_is("MARK-ONE"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-ONE"));
+
+    // Nothing above the first mark: no screen, no error.
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(row_text(c.screen(id).unwrap(), 0), "MARK-ONE");
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: 1,
+    });
+    c.wait_screen(id, "back to MARK-TWO", top_is("MARK-TWO"));
+    c.send(ClientMsg::Kill { session: id });
 }
 
 // ---------------------------------------------------------------------------------------

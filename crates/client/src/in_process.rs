@@ -455,6 +455,20 @@ impl Backend for InProcessBackend {
         self.get(id).map(|e| e.session.screen())
     }
 
+    /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
+    /// Runs on the caller's thread (the session's own lock only, no I/O); a move wakes the app
+    /// like new output, the in-process twin of the daemon's `Dirty`.
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        let Some(e) = self.get(id) else {
+            return false;
+        };
+        let moved = e.session.jump_prompt(dir);
+        if moved {
+            fire(&self.shared.wakeup);
+        }
+        moved
+    }
+
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
         self.get(id).map(|e| e.info(id))
     }
@@ -542,6 +556,48 @@ mod tests {
         let mut s = sleeper();
         s.command.args = vec!["-c".into(), script.into()];
         s
+    }
+
+    /// A jump with nowhere to go (no marks, unknown session) reports no move.
+    #[test]
+    fn in_process_jump_prompt_without_marks_is_false() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert!(!b.jump_prompt(id, -1));
+        assert!(!b.jump_prompt(id, 1));
+        assert!(!b.jump_prompt(999, -1));
+        assert_eq!(b.screen(id).unwrap().display_offset, 0);
+        b.kill(id).unwrap();
+    }
+
+    /// The moving case through the in-process backend: the viewport goes to the prompt above
+    /// and the backend says so. Needs the term-side marks (P3).
+    #[test]
+    #[ignore = "needs P3"]
+    fn in_process_jump_prompt_moves_to_the_prompt_above() {
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]133;A\\007MARK-ONE\\n'; seq 1 100; exec sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let text = |s: &Screen| s.cells.iter().map(|c| c.ch).collect::<String>();
+        let start = Instant::now();
+        while !b.screen(id).is_some_and(|s| text(&s).contains("100")) {
+            assert!(start.elapsed() < Duration::from_secs(5), "output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.jump_prompt(id, -1), "moved to MARK-ONE");
+        let scr = b.screen(id).unwrap();
+        assert!(scr.display_offset > 0);
+        let top: String = scr.cells[..scr.size.cols as usize]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(top.starts_with("MARK-ONE"), "{top:?}");
+        assert!(!b.jump_prompt(id, -1), "no earlier mark");
+        b.kill(id).unwrap();
     }
 
     /// A quiet session reports nothing and has no notices.
