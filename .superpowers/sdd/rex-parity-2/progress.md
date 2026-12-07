@@ -29,3 +29,6 @@ E1 fix round 1 96d130c (title only while record live; real flag-off test) → me
 F1, F2 worktrees were clean → fast-forwarded to 978b175; F2 resumed, F1 resumed (running: E2 review, F2, F1). F6 has an uncommitted proto test (30 lines) — resume after one finishes.
 E2 review Ready (M1 placeholder mute lost, M2 moved pane carries mute → controller: takes dest tab state, M3 late banner after unmute, M4 glyph Mac check, M5 tests) → fix round 1 (merge 48de5d5 of 978b175 + e7ffbeb) gate clean (core 824/8 G30, notify 66) → merged (tree == rx-e2). Order now …ReloadKeybindings, CopyDebugInfo, MuteTab, MarkTabUnread.
 F6 resumed (running: F2, F1, F6).
+F2 done b2e16fd → review Needs fixes (I1 static 3-field TabStatus in app-gpui sidebar.rs breaks after E2 merge silently; M1 mute mark in sidebar row; M2 tab_bar capsule_mark; M3/M4 tests) → fix round 1 sent (incl. merge gpui-port 15d42a7; order …MarkTabUnread, ToggleSidebarTabs).
+F1 done 97d8815 (DaemonMsg::Resume at 15; resume_agents BoolKey) → review dispatched (security focus).
+F6 done 1de6d89 (DaemonMsg::Ports at 15; proc_pidfdinfo hand-declared struct 792B) → review dispatched. Proto order F6 → F1: F1 must move Resume to 16 in its fix round/merge.
