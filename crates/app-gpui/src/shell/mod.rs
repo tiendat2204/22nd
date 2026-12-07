@@ -1554,6 +1554,13 @@ impl Shell {
                         this.update(cx, |s, cx| s.shortcut(c, window, cx)).ok();
                     });
                 }
+                // F7: the fire-once commands' menu items (no chord: never a held key).
+                for (action, c) in crate::menu::chordless_actions() {
+                    let this = cx.entity().downgrade();
+                    d = d.on_boxed_action(&*action, move |_, window, cx| {
+                        this.update(cx, |s, cx| s.shortcut(c, window, cx)).ok();
+                    });
+                }
                 d
             })
             .children(children)

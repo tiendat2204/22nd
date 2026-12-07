@@ -185,10 +185,19 @@ fn cmd() -> Modifiers {
     }
 }
 
-/// Chords the views keep (Find, Find Next / Previous, Copy, Paste, Quit): not rebindable onto.
+/// Chords the views keep (Find, Find Next / Previous, Copy, Paste, Quit) and the gpui menu's
+/// Hide ⌘H, Hide Others ⌥⌘H and Minimize ⌘M (F7): not rebindable onto.
 fn reserved(c: Chord) -> bool {
     let (k, m) = c;
-    view_key_on(Platform::Mac, k, m).is_some() || (k, m) == (Key::V, cmd())
+    let alt_cmd = Modifiers { alt: true, ..cmd() };
+    view_key_on(Platform::Mac, k, m).is_some()
+        || [
+            (Key::V, cmd()),
+            (Key::H, cmd()),
+            (Key::H, alt_cmd),
+            (Key::M, cmd()),
+        ]
+        .contains(&(k, m))
 }
 
 /// Parse `cmd-shift-t` (gpui keystroke syntax; modifiers `cmd`, `ctrl`, `alt`, `shift` in any
@@ -219,7 +228,7 @@ pub fn parse_chord(text: &str) -> Result<Chord, String> {
     }
     if reserved((key, m)) {
         return Err(format!(
-            "\"{text}\" is reserved (find, copy, paste or quit)"
+            "\"{text}\" is reserved (find, copy, paste, quit, hide or minimize)"
         ));
     }
     Ok((key, m))
@@ -645,6 +654,35 @@ mod tests {
             let e = parse_chord(reserved).unwrap_err();
             assert!(e.contains("reserved"), "{reserved}: {e}");
         }
+    }
+
+    /// F7: the menu's Hide ⌘H, Hide Others ⌥⌘H and Minimize ⌘M stay the menu's: a binding on
+    /// one warns like any bad entry and the command keeps its chord.
+    #[test]
+    fn menu_chords_are_reserved() {
+        for menu in ["cmd-h", "cmd-alt-h", "alt-cmd-h", "cmd-m"] {
+            let e = parse_chord(menu).unwrap_err();
+            assert!(e.contains("reserved"), "{menu}: {e}");
+        }
+        // Other modifiers on the same keys stay free.
+        assert!(parse_chord("cmd-shift-h").is_ok());
+        assert!(parse_chord("cmd-alt-m").is_ok());
+        let km = Keymap::from_json(
+            r#"[{ "command": "toggle_sidebar", "keys": "cmd-h" },
+                { "command": "zoom_pane", "keys": "cmd-m" }]"#,
+        );
+        assert_eq!(
+            km.chord(Command::ToggleSidebar),
+            chord_for(Platform::Mac, Command::ToggleSidebar)
+        );
+        assert_eq!(
+            km.chord(Command::ZoomPane),
+            chord_for(Platform::Mac, Command::ZoomPane)
+        );
+        assert_eq!(km.warnings().len(), 2, "{:?}", km.warnings());
+        let line = km.warning().unwrap();
+        assert!(line.contains("\"cmd-h\" is reserved"), "{line}");
+        assert!(line.contains("\"cmd-m\" is reserved"), "{line}");
     }
 
     #[test]

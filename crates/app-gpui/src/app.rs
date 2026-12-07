@@ -156,6 +156,7 @@ fn install(cx: &mut App) {
     // the menu with no focus). Deferred: the dispatching window is still being updated here.
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
     cx.on_action(|_: &About, cx| cx.defer(about));
+    crate::menu::register(cx);
     cx.on_window_closed(|cx, id| {
         crate::glass::window_closed(id);
         let main = cx.try_global::<MainWindow>().map(|m| m.0.window_id());
