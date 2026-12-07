@@ -14,6 +14,7 @@ use alacritty_terminal::term::Term;
 use anyhow::Context;
 
 use crate::osc::{OscScanner, ShellState};
+use crate::program::{ProgramView, TermNotice};
 use crate::screen::{self, Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::session::{
@@ -359,6 +360,36 @@ impl<P: PtyPort> PortSession<P> {
     /// Shell integration state from the OSC 7 / 133 / 9;9 marks seen so far.
     pub fn shell_state(&self) -> ShellState {
         lock(&self.shell).clone()
+    }
+
+    /// The program status folded from the OSC 7501 / 9;4 records (scaffold: `None` until the
+    /// records are kept).
+    pub fn program(&self) -> Option<ProgramView> {
+        None
+    }
+
+    /// Last OSC 7 directory reported by the shell.
+    pub fn cwd(&self) -> Option<String> {
+        self.shell_state().cwd
+    }
+
+    /// Notices (OSC 9 / 777) queued since the last call, oldest first.
+    pub fn take_notices(&self) -> Vec<TermNotice> {
+        Vec::new()
+    }
+
+    /// Bumped whenever [`program`](Self::program) or [`cwd`](Self::cwd) changes.
+    pub fn report_gen(&self) -> u64 {
+        0
+    }
+
+    /// Drop live records (idle, working, blocked), as when the program exits: for a foreground
+    /// program that ended without a prompt mark.
+    pub fn drop_live_records(&self) {}
+
+    /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
+    pub fn jump_prompt(&self, _dir: i8) -> bool {
+        false
     }
 
     /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it

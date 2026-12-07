@@ -122,7 +122,31 @@ fn client_msgs() -> Vec<ClientMsg> {
             line: -3,
             history: u32::MAX,
         },
+        ClientMsg::Park {
+            req: 5,
+            session: 1,
+            ttl_secs: 30,
+        },
+        ClientMsg::Unpark { req: 6, session: 1 },
+        ClientMsg::JumpPrompt {
+            session: 1,
+            dir: -1,
+        },
     ]
+}
+
+fn report() -> SessionReport {
+    SessionReport {
+        program: Some(ProgramView {
+            state: ProgramState::Blocked,
+            kind: Some(BlockKind::Permission),
+            progress: Some(40),
+            app: Some("x".into()),
+            title: None,
+            msg: Some("y".into()),
+        }),
+        cwd: Some("/".into()),
+    }
 }
 
 fn daemon_msgs() -> Vec<DaemonMsg> {
@@ -155,6 +179,23 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
             req: Some(3),
             message: "no such session".into(),
         },
+        DaemonMsg::Report {
+            session: 9,
+            report: report(),
+        },
+        DaemonMsg::Report {
+            session: 9,
+            report: SessionReport::default(),
+        },
+        DaemonMsg::Notice {
+            session: 9,
+            notice: TermNotice {
+                title: Some("Dự án".into()),
+                body: "done".into(),
+            },
+        },
+        DaemonMsg::Parked { req: 5, session: 9 },
+        DaemonMsg::Unparked { req: 6, session: 9 },
     ]
 }
 
@@ -299,7 +340,87 @@ fn build_id_changes_with_mtime() {
 /// never change without bumping `PROTOCOL_VERSION` / `HANDOFF_VERSION`.
 #[test]
 fn wire_layout_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
+    // Appended in 7: ClientMsg variants 14–16, DaemonMsg variants 11–14.
+    assert_eq!(
+        payload(&ClientMsg::Park {
+            req: 2,
+            session: 300,
+            ttl_secs: 300
+        }),
+        vec![14, 2, 0xac, 0x02, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&ClientMsg::Unpark {
+            req: 2,
+            session: 300
+        }),
+        vec![15, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&ClientMsg::JumpPrompt {
+            session: 300,
+            dir: -1
+        }),
+        vec![16, 0xac, 0x02, 0xff]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Report {
+            session: 300,
+            report: report()
+        }),
+        vec![11, 0xac, 0x02, 1, 3, 1, 0, 1, 40, 1, 1, b'x', 0, 1, 1, b'y', 1, 1, b'/']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Report {
+            session: 300,
+            report: SessionReport::default()
+        }),
+        vec![11, 0xac, 0x02, 0, 0]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Notice {
+            session: 300,
+            notice: TermNotice {
+                title: Some("t".into()),
+                body: "b".into()
+            }
+        }),
+        vec![12, 0xac, 0x02, 1, 1, b't', 1, b'b']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Parked {
+            req: 2,
+            session: 300
+        }),
+        vec![13, 2, 0xac, 0x02]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Unparked {
+            req: 2,
+            session: 300
+        }),
+        vec![14, 2, 0xac, 0x02]
+    );
+    // Every state and kind keeps its index.
+    for (i, state) in [
+        ProgramState::Idle,
+        ProgramState::Working,
+        ProgramState::Done,
+        ProgramState::Blocked,
+        ProgramState::Error,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(payload(&state), vec![i as u8]);
+    }
+    for (i, kind) in [BlockKind::Permission, BlockKind::Question, BlockKind::Auth]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(payload(&kind), vec![i as u8]);
+    }
     // 6: `ScreenUpdate::scrolled` appended (last field), `ScrollTo::history` appended.
     assert_eq!(
         payload(&DaemonMsg::Screen {
@@ -512,5 +633,106 @@ fn debug_never_shows_env_values_or_args() {
         assert!(!s.contains("/opt/bin"), "{s}");
         assert!(s.contains("claude"), "{s}");
         assert!(s.contains("ANTHROPIC_API_KEY"), "{s}");
+    }
+}
+
+/// Protocol 7 only appends: every older variant keeps its index, the new ones follow.
+#[test]
+fn new_variants_are_appended() {
+    let index = |bytes: Vec<u8>| bytes[0];
+    assert_eq!(
+        index(payload(&ClientMsg::ScrollTo {
+            session: 1,
+            line: 0,
+            history: 0
+        })),
+        13
+    );
+    assert_eq!(
+        index(payload(&ClientMsg::Park {
+            req: 1,
+            session: 1,
+            ttl_secs: 1
+        })),
+        14
+    );
+    assert_eq!(
+        index(payload(&ClientMsg::Unpark { req: 1, session: 1 })),
+        15
+    );
+    assert_eq!(
+        index(payload(&ClientMsg::JumpPrompt { session: 1, dir: 1 })),
+        16
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Matches {
+            req: 1,
+            session: 1,
+            matches: Vec::new(),
+            history: 0
+        })),
+        10
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Report {
+            session: 1,
+            report: SessionReport::default()
+        })),
+        11
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Notice {
+            session: 1,
+            notice: TermNotice {
+                title: None,
+                body: String::new()
+            }
+        })),
+        12
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Parked { req: 1, session: 1 })),
+        13
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Unparked { req: 1, session: 1 })),
+        14
+    );
+}
+
+/// A protocol-7 client meets an older daemon (or the reverse) only through `Hello` / `Welcome`
+/// / `Error` and the takeover; nothing new crosses a takeover.
+#[test]
+fn protocol_is_7_handoff_is_3() {
+    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(HANDOFF_VERSION, 3);
+}
+
+#[test]
+fn debug_redacts_report_text() {
+    let mut r = report();
+    if let Some(p) = r.program.as_mut() {
+        p.msg = Some("secret".into());
+        p.title = Some("secret".into());
+    }
+    let report = DaemonMsg::Report {
+        session: 3,
+        report: r,
+    };
+    let notice = DaemonMsg::Notice {
+        session: 3,
+        notice: TermNotice {
+            title: Some("secret".into()),
+            body: "secret".into(),
+        },
+    };
+    for s in [
+        format!("{report:?}"),
+        format!("{report:#?}"),
+        format!("{notice:?}"),
+        format!("{notice:#?}"),
+    ] {
+        assert!(!s.contains("secret"), "{s}");
+        assert!(s.contains("6 bytes"), "length missing: {s}");
     }
 }

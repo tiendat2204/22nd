@@ -357,7 +357,7 @@ fn welcome_reports_protocol_and_build() {
             build,
             pid,
         } => {
-            assert_eq!(protocol, 6);
+            assert_eq!(protocol, 7);
             assert!(!build.is_empty());
             assert_eq!(pid, d.pid());
         }
@@ -439,7 +439,7 @@ fn protocol_mismatch_is_rejected() {
         DaemonMsg::Error { req, message } => {
             assert_eq!(req, None);
             assert!(message.contains("protocol mismatch"), "{message}");
-            assert!(message.contains("daemon 6, client 999"), "{message}");
+            assert!(message.contains("daemon 7, client 999"), "{message}");
         }
         other => panic!("expected Error, got {other:?}"),
     }
@@ -544,6 +544,45 @@ fn spawn_list_kill() {
         matches!(m, DaemonMsg::Removed { session } if *session == id).then_some(())
     });
     assert!(c.list().is_empty());
+}
+
+/// A1 scaffold: `Park` / `Unpark` are answered with an `Error` carrying their request id
+/// (the client waits for exactly that), `JumpPrompt` with an unscoped `Error`; the session
+/// is untouched.
+#[test]
+fn park_and_jump_answer_unsupported_until_implemented() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    let req = c.req();
+    c.send(ClientMsg::Park {
+        req,
+        session: id,
+        ttl_secs: 30,
+    });
+    c.wait_for("Park refused", |m| match m {
+        DaemonMsg::Error { req: Some(r), .. } if *r == req => Some(()),
+        DaemonMsg::Parked { .. } => panic!("parked before parking is implemented"),
+        _ => None,
+    });
+    let req = c.req();
+    c.send(ClientMsg::Unpark { req, session: id });
+    c.wait_for("Unpark refused", |m| match m {
+        DaemonMsg::Error { req: Some(r), .. } if *r == req => Some(()),
+        DaemonMsg::Unparked { .. } => panic!("unparked before parking is implemented"),
+        _ => None,
+    });
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    c.wait_for("JumpPrompt refused", |m| match m {
+        DaemonMsg::Error { req: None, .. } => Some(()),
+        _ => None,
+    });
+    let list = c.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
 }
 
 #[test]

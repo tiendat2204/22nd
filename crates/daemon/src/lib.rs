@@ -15,6 +15,10 @@ pub mod kill;
 #[cfg(unix)]
 pub mod lockfile;
 #[cfg(unix)]
+pub mod park;
+#[cfg(unix)]
 pub mod registry;
+#[cfg(unix)]
+pub mod report;
 #[cfg(unix)]
 pub mod server;
