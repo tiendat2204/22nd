@@ -15,9 +15,9 @@
 //!   the commands), and every chord shown has ⌘: on macOS a ⌘ chord is not typed into a
 //!   PTY (`core::terminal::input::is_app_chord`; G1's five text-editing chords are the
 //!   exception, and no menu item uses them), so no chord the terminal needs is taken.
-//! - The fire-once commands (`shell::fires_once`: Close Pane, Close Tab, Activity) dispatch
-//!   their own unbound actions ([`chordless_actions`]), which run the same command but show
-//!   no chord. With the window first this is caution, not need (the held-key interceptor
+//! - The fire-once commands in the menu (`shell::fires_once`: Close Pane, Close Tab, Activity)
+//!   dispatch their own unbound actions ([`chordless_actions`]), which run the same command but
+//!   show no chord. With the window first this is caution, not need (the held-key interceptor
 //!   swallows a held ⌘W's repeats, so the menu never sees them): once a Mac run confirms a
 //!   held ⌘W closes one pane with the menu present, these items can take the command actions
 //!   and show ⌘W, ⇧⌘W and ⌘. as Rex does.
@@ -136,6 +136,9 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             command_item("Bigger Terminal Text", Command::TermFontBigger),
             command_item("Smaller Terminal Text", Command::TermFontSmaller),
+            command_item("Reset Font Size", Command::ResetFontSize),
+            // No full-screen item: macOS adds its own Enter/Exit Full Screen (⌃⌘F) to the menu
+            // titled "View". ⌃⌘F and the palette row run Command::ToggleFullScreen (G5).
         ]),
         // gpui makes the menu named "Window" the app's windows menu (AppKit lists the windows).
         Menu::new("Window").items([
@@ -305,6 +308,7 @@ mod tests {
                     ("-", ""),
                     ("Bigger Terminal Text", "twentytwo::TermFontBigger"),
                     ("Smaller Terminal Text", "twentytwo::TermFontSmaller"),
+                    ("Reset Font Size", "twentytwo::ResetFontSize"),
                 ],
             ),
             (

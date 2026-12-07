@@ -78,6 +78,15 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::ToggleSidebarTabs, "toggle_sidebar_tabs"),
     (Command::ToggleQuickTerminal, "toggle_quick_terminal"),
     (Command::CopyMode, "copy_mode"),
+    (Command::ScrollPageUp, "scroll_page_up"),
+    (Command::ScrollPageDown, "scroll_page_down"),
+    (Command::ScrollToTop, "scroll_to_top"),
+    (Command::ScrollToBottom, "scroll_to_bottom"),
+    (Command::ResetFontSize, "reset_font_size"),
+    (Command::ToggleFullScreen, "toggle_full_screen"),
+    (Command::SelectAllInPane, "select_all_in_pane"),
+    (Command::RenameTab, "rename_tab"),
+    (Command::RenamePane, "rename_pane"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -273,15 +282,25 @@ pub fn mac_hint(c: Chord) -> String {
 }
 
 /// The chords besides the primary one that the default table also accepts for `c` (the
-/// shifted symbols a layout may report instead, and ⌘K for the launcher).
+/// shifted symbols a layout may report instead, ⌘K for the launcher, and G5's ⌃Tab / ⌃⇧Tab
+/// for the next / previous tab, Rex's and every macOS tabbed app's; a terminal cannot tell
+/// ⌃Tab from Tab without a keyboard protocol, so the PTY loses nothing).
 pub fn default_alternatives(c: Command) -> Vec<Chord> {
     let shift = Modifiers {
         shift: true,
         ..cmd()
     };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    let ctrl_shift = Modifiers {
+        shift: true,
+        ..ctrl
+    };
     match c {
-        Command::NextTab => vec![(Key::CloseCurlyBracket, shift)],
-        Command::PrevTab => vec![(Key::OpenCurlyBracket, shift)],
+        Command::NextTab => vec![(Key::CloseCurlyBracket, shift), (Key::Tab, ctrl)],
+        Command::PrevTab => vec![(Key::OpenCurlyBracket, shift), (Key::Tab, ctrl_shift)],
         Command::SplitGroupDown => vec![(Key::Pipe, shift)],
         Command::TermFontBigger => vec![(Key::Plus, cmd()), (Key::Equals, shift)],
         Command::OpenLauncher => vec![(Key::K, cmd())],
@@ -569,6 +588,15 @@ mod tests {
             "toggle_sidebar_tabs",
             "toggle_quick_terminal",
             "copy_mode",
+            "scroll_page_up",
+            "scroll_page_down",
+            "scroll_to_top",
+            "scroll_to_bottom",
+            "reset_font_size",
+            "toggle_full_screen",
+            "select_all_in_pane",
+            "rename_tab",
+            "rename_pane",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);
@@ -719,6 +747,44 @@ mod tests {
         );
         assert_eq!(Keymap::from_json("[]"), Keymap::default());
         assert_eq!(Keymap::merge(&[]), Keymap::default());
+    }
+
+    /// G5 (Rex's Show Next / Previous Tab): ⌃Tab and ⌃⇧Tab are twins of ⌘⇧] and ⌘⇧[ in
+    /// the macOS keymap (a terminal cannot tell ⌃Tab from Tab anyway); a rebind drops them.
+    #[test]
+    fn ctrl_tab_twins_next_and_prev_tab() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ..ctrl
+        };
+        let km = Keymap::default();
+        assert!(km.chords(Command::NextTab).contains(&(Key::Tab, ctrl)));
+        assert!(km
+            .chords(Command::PrevTab)
+            .contains(&(Key::Tab, ctrl_shift)));
+        assert_eq!(km.command_on((Key::Tab, ctrl)), Some(Command::NextTab));
+        assert_eq!(
+            km.command_on((Key::Tab, ctrl_shift)),
+            Some(Command::PrevTab)
+        );
+        assert_eq!(keystroke((Key::Tab, ctrl)), "ctrl-tab");
+        assert_eq!(keystroke((Key::Tab, ctrl_shift)), "ctrl-shift-tab");
+        // The primary chords and hints stay ⌘⇧] / ⌘⇧[.
+        assert_eq!(
+            km.chord(Command::NextTab),
+            chord_for(Platform::Mac, Command::NextTab)
+        );
+        assert_eq!(km.hint(Platform::Mac, Command::PrevTab), "⌘⇧[");
+        let km = Keymap::from_json(r#"[{ "command": "next_tab", "keys": "cmd-alt-n" }]"#);
+        assert_eq!(km.command_on((Key::Tab, ctrl)), None);
+        assert_eq!(
+            km.command_on((Key::Tab, ctrl_shift)),
+            Some(Command::PrevTab)
+        );
     }
 
     #[test]

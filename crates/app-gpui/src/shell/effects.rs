@@ -12,6 +12,7 @@
 //! - `keybindings` → the core's keymap is bound in place of the old one (F4);
 //! - `copy_text` → the clipboard, and an Info notice (Copy Debug Info);
 //! - `quick` → the Quick Terminal's window shows or hides (F5);
+//! - `toggle_fullscreen` → the main window enters or leaves full screen (G5);
 //! - `repaint` → draw again.
 
 use gpui::{Bounds, ClipboardItem, Context, Window};
@@ -80,6 +81,9 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     if let Some(toggle) = fx.quick {
         let core = shell.core.clone();
         shell.quick.apply(toggle, &core, cx);
+    }
+    if fx.toggle_fullscreen {
+        window.toggle_fullscreen();
     }
     // G7's `pending_launcher` is taken above; G8's `pending_changes` is taken by the
     // shell's render (`sync_changes`), which follows `core.changes_gen`.

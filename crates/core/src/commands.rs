@@ -77,6 +77,25 @@ pub enum Command {
     /// Enter or leave copy mode on the focused terminal (F3, Rex's Copy Mode): vim motions
     /// over the screen and scrollback, select, yank (⇧⌘X: Rex's ⇧⌘C is Show Changes here).
     CopyMode,
+    /// G5 (Rex's Scroll Page Up / Down, Scroll to Top / Bottom): scroll the focused terminal
+    /// a screen up / down (⌘PgUp / ⌘PgDn), or to the top / bottom of its scrollback
+    /// (⌘Home / ⌘End).
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    /// Terminal text back to the default size (⌘0; G5, Rex's Reset Font Size).
+    ResetFontSize,
+    /// Enter or leave macOS full screen (⌃⌘F; G5, Rex's Toggle Full Screen).
+    ToggleFullScreen,
+    /// Select the focused terminal's visible screen (G5, Rex's Select All in Pane). Palette
+    /// only, as in Rex: ⌘A stays the text fields'.
+    SelectAllInPane,
+    /// Name the focused tab (G6, Rex's Rename Tab): the palette asks for the text, prefilled
+    /// with the current label; empty clears it. Palette only: no chord.
+    RenameTab,
+    /// Name the focused pane (G6, Rex's Rename Pane), as [`Command::RenameTab`]. Palette only.
+    RenamePane,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -135,6 +154,15 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::ToggleSidebarTabs,
     Command::ToggleQuickTerminal,
     Command::CopyMode,
+    Command::ScrollPageUp,
+    Command::ScrollPageDown,
+    Command::ScrollToTop,
+    Command::ScrollToBottom,
+    Command::ResetFontSize,
+    Command::ToggleFullScreen,
+    Command::SelectAllInPane,
+    Command::RenameTab,
+    Command::RenamePane,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -177,6 +205,15 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::ToggleSidebarTabs, "Show or hide tabs in sidebar"),
     (Command::ToggleQuickTerminal, "Show or hide Quick Terminal"),
     (Command::CopyMode, "Copy mode"),
+    (Command::ScrollPageUp, "Scroll page up"),
+    (Command::ScrollPageDown, "Scroll page down"),
+    (Command::ScrollToTop, "Scroll to top"),
+    (Command::ScrollToBottom, "Scroll to bottom"),
+    (Command::ResetFontSize, "Reset font size"),
+    (Command::ToggleFullScreen, "Toggle full screen"),
+    (Command::SelectAllInPane, "Select all in pane"),
+    (Command::RenameTab, "Rename tab"),
+    (Command::RenamePane, "Rename pane"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -219,13 +256,22 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
             Command::CopyMode => "⇧⌘X",
+            Command::ScrollPageUp => "⌘⇞",
+            Command::ScrollPageDown => "⌘⇟",
+            Command::ScrollToTop => "⌘↖",
+            Command::ScrollToBottom => "⌘↘",
+            Command::ResetFontSize => "⌘0",
+            Command::ToggleFullScreen => "⌃⌘F",
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
-            | Command::ToggleQuickTerminal => "",
+            | Command::ToggleQuickTerminal
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -268,7 +314,16 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::CopyMode => "",
+            | Command::CopyMode
+            | Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom
+            | Command::ResetFontSize
+            | Command::ToggleFullScreen
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
     }
 }
@@ -516,13 +571,22 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
             Command::CopyMode => (Key::X, with(cmd, false, true)),
+            Command::ScrollPageUp => (Key::PageUp, cmd),
+            Command::ScrollPageDown => (Key::PageDown, cmd),
+            Command::ScrollToTop => (Key::Home, cmd),
+            Command::ScrollToBottom => (Key::End, cmd),
+            Command::ResetFontSize => (Key::Num0, cmd),
+            Command::ToggleFullScreen => (Key::F, Modifiers { ctrl: true, ..cmd }),
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
-            | Command::ToggleQuickTerminal => return None,
+            | Command::ToggleQuickTerminal
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -566,7 +630,16 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::CopyMode => return None,
+            | Command::CopyMode
+            | Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom
+            | Command::ResetFontSize
+            | Command::ToggleFullScreen
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
     })
 }
@@ -1353,6 +1426,16 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
             (Command::CopyMode, (Key::X, cmd_shift)),
+            // G5: Rex's scrollback and standard chords.
+            (Command::ScrollPageUp, (Key::PageUp, cmd)),
+            (Command::ScrollPageDown, (Key::PageDown, cmd)),
+            (Command::ScrollToTop, (Key::Home, cmd)),
+            (Command::ScrollToBottom, (Key::End, cmd)),
+            (Command::ResetFontSize, (Key::Num0, cmd)),
+            (
+                Command::ToggleFullScreen,
+                (Key::F, Modifiers { ctrl: true, ..cmd }),
+            ),
         ];
         assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
         for (c, chord) in want {
@@ -1367,6 +1450,10 @@ mod gpui_only_tests {
         }
         assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
         assert_eq!(hint(M, Command::CopyMode), "⇧⌘X");
+        assert_eq!(hint(M, Command::ResetFontSize), "⌘0");
+        assert_eq!(hint(M, Command::ToggleFullScreen), "⌃⌘F");
+        // ⌘0 was free: the tab digits start at ⌘1.
+        assert_eq!(command_for_on(M, Key::Num0, cmd), None);
         // Palette-only: no chord and no hint on either platform.
         for c in PALETTE_ONLY {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
@@ -1379,7 +1466,7 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 8] = [
+    const PALETTE_ONLY: [Command; 11] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
@@ -1388,6 +1475,9 @@ mod gpui_only_tests {
         Command::MarkTabUnread,
         Command::ToggleSidebarTabs,
         Command::ToggleQuickTerminal,
+        Command::SelectAllInPane,
+        Command::RenameTab,
+        Command::RenamePane,
     ];
 
     #[test]

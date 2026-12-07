@@ -6,7 +6,192 @@ task-level detail under `.superpowers/sdd/` (force-added to git for this handoff
 directory there has a `progress.md` ledger, one `task-<ID>-brief.md` per task, and one
 `task-<ID>-report.md` per finished task, including its fix rounds.
 
-## Night of 2026-12-07: Rex parity batch (read first on the Mac)
+## Night of 2026-12-08: Rex parity batch G (read first on the Mac)
+
+Owner, going to sleep: "cứ dựa theo rex mà làm đi"; "research xem rex còn gì áp dụng được nữa không (uiux)"; "research
+xong thì tự phân tích làm nhé". A research round picked G1–G9. The controller built G1–G8 and skipped G9 (right-click
+menus: Rex's docs do not describe them, so it is the owner's call). As the night before, each task was built on
+Windows, reviewed, fixed and merged into `gpui-port` with `--no-ff`. Core tests ran on Windows; no gpui code has run,
+it is only cross-clippy'd for `aarch64-apple-darwin`. F3 (copy mode) and F5 (Quick Terminal) from batch F also landed
+overnight, with their Codex fix rounds: they are in the 2026-12-07 night section below (rows, tests, hand checks).
+
+- Sources: `.superpowers/sdd/rex-parity-3/`: `progress.md` (ledger), `g-batch.md` (controller calls), `research.md`
+  (§3 built differently from Rex, §4 needs the Mac, §5 designs), and a `task-G<n>-report.md` (fix rounds at the end)
+  and `task-G<n>-review.md` per task. Rules: `../rex-parity-2/common.md`.
+- Gaps left: `docs/handoff/KNOWN-GAPS.md`, F3/F5 entries G86–G97 and "Rex parity batch G: gaps left" (G98–G117).
+  Note that task names G1–G8 are not gap ids G01–G08.
+- Windows gate at 620cb18 (controller): fmt and workspace clippy clean; core 1028 passed, 8 failed (the known G30
+  set); gpui cross-clippy clean.
+- Run the 2026-12-07 night list below first: its steps 1–6 (pull, quit old apps, main gate, GPUI gate) already run
+  every batch G test. The steps here add the batch G reruns and hand checks.
+
+### What landed (merge commits, oldest first)
+
+| Task | Merge | What |
+|---|---|---|
+| G1 | 2a737a4 | macOS text-editing keys in a pane: ⌘← types ^A, ⌘→ ^E, ⌘⌫ ^U, ⌥← ESC b, ⌥→ ESC f. A chord bound to a command (default or `keybindings.json`) wins; copy mode owns the keys while on (`Features::text_edit_keys`) |
+| G1b | b014cd5 | Review minors: escaped control bytes in the flows test; docs say G1's ⌘ chords are typed |
+| G4 | c16c138 | Double-click selects a word (paths, URLs, `user@host` whole), triple-click the logical line (soft wraps joined); a drag extends by word or line; copy on select copies on release. Closes G55 once the Mac run passes |
+| G7 | 7549ba3 | The palette lists every theme as "Theme: <name> (dark)" or "(light)", "current" on the one in use; Enter applies it as the Themes page does. `dark` or `light` alone still picks "Colour scheme" |
+| G2 | c61bb9e | ⌘V with Finder files on the clipboard types their escaped paths (E4's escaping and refusals). An image-only clipboard (a screenshot) is saved to `$TMPDIR/22nd-paste/paste-<ms>.<ext>` (dir 0700 and ours, file 0600, 50 MB cap, swept after 24 h at launch) and its path is typed |
+| G5 | 8d42163 | ⌘PgUp / ⌘PgDn scroll a page, ⌘Home / ⌘End to the top and bottom, ⌘0 resets the text size to 14, ⌃⌘F toggles full screen, ⌃Tab / ⌃⇧Tab next and previous tab, palette "Select all in pane" (visible screen). These leave copy mode first. View → Reset Font Size (`Features::standard_chords`) |
+| G6 | 620cb18 | Rename Tab and Rename Pane through a one-line palette prompt. Labels live in `layout.json`, win over the program title, OSC title and session name, clear when empty, cap at 64 characters, and survive restart, rebuild and Undo Close |
+| G3 | TODO(controller): G3 … | Clickable URLs (MVP): fill in after G3 merges |
+| G8 | TODO(controller): G8 … | Autobalance splits: fill in after G8 merges |
+
+- Protocol stays 7 and `HANDOFF_VERSION` stays 4. No new `DaemonMsg`.
+- New settings keys: none from G1, G2, G4–G7. TODO(controller): G3 … (planned `links_open_apps`: Ask, Always or
+  Never, default Ask). TODO(controller): G8 … (planned `autobalance_splits`, default off).
+- New data: optional `label` on tabs and on pane leaves in `layout.json` (G6, not written when unset); the temp dir
+  `$TMPDIR/22nd-paste/` (G2), never under the 22nd home.
+- New chords (Mac): ⌘PgUp, ⌘PgDn, ⌘Home, ⌘End, ⌘0, ⌃⌘F (G5); ⌃Tab and ⌃⇧Tab as twins of Next and Previous tab
+  (G5; the hints stay ⇧⌘] and ⇧⌘[); ⌘←, ⌘→, ⌘⌫, ⌥← and ⌥→ now type bytes (G1). All are rebindable in
+  `keybindings.json`, and a binding on a G1 chord stops it typing.
+- New commands: Scroll page up, Scroll page down, Scroll to top, Scroll to bottom, Reset font size, Toggle full screen
+  (with chords). New palette-only commands: Select all in pane (G5), Rename tab, Rename pane (G6). `PALETTE_ONLY` is
+  now 11. G7's theme rows are settings rows, not commands.
+- `Features` flags added: `text_edit_keys` (G1), `standard_chords` (G5). The count test is at 17, with F3's
+  `copy_mode` and F5's `quick_terminal`.
+
+### Upgrade notes
+
+- G6: an app built before G6 (egui or gpui, `main` or an older gpui-port) ignores the `label` keys and drops them the
+  next time it saves `layout.json` (inference: the layout structs do not deny unknown keys). Once you rename
+  something, run only new builds.
+- G1: ⌘← now sends ^A to every program. In vim normal mode that increments the number under the cursor; with a C-a
+  tmux or screen prefix it starts a prefix sequence. The only way out today is to bind the chord in
+  `keybindings.json` (G98).
+
+### Run on the Mac, in order
+
+1. The 2026-12-07 night list below, steps 1–6.
+2. `cargo test -p twenty2nd-core terminal::paste`. The `cfg(unix)` tests run for real here:
+   `the_dir_is_0700_and_the_file_0600`, `a_symlinked_dir_is_refused`, `the_sweep_never_follows_a_symlink`,
+   `the_sweep_skips_a_dir_that_is_too_open`, `a_world_writable_parent_needs_the_sticky_bit` (G2).
+3. `cargo test -p twenty2nd-core -- labels rename prompt_mode display_title layout_fixture_round_trips_bytes
+   layout_pane_cwd_is_optional` (G6). The two fixture tests fail only on Windows CRLF checkouts (G30); here they
+   prove labels add no key to an unlabeled layout.
+4. **Targeted reruns**, to tie a failure to a task. In `crates/app-gpui`, run each as `scripts/cargo.sh test …`.
+
+   | Task | Commands |
+   |---|---|
+   | G1 | gpui `--test flows text_edit_keys_reach_the_focused_pty`; then `--test terminal_input` and `--test find` (the view's key path changed) |
+   | G2 | gpui `--test terminal_input -- a_finder_copy_pastes_its_escaped_paths_not_the_names a_pasted_refused_name_types_the_rest_and_tells_the_owner a_pasted_image_types_its_temp_path_unless_the_session_ended paste_uses_bracketed_mode mac_bracketed_paste_keeps_crlf_as_m4`; gpui `--test copy_mode copy_mode_keys_never_reach_the_session` |
+   | G4 | gpui `--test terminal_input -- double_click_selects_a_word triple_click_selects_the_line drag_after_a_double_click_extends_by_words a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words drag_`; gpui `--test copy_mode a_double_click_in_copy_mode_leaves_it_and_selects_the_word` |
+   | G5 | gpui `--test flows -- no_keys_reach_ptys_from_new_chords ctrl_tab_steps_tabs_and_types_nothing`; gpui `--test copy_mode select_all_in_pane_leaves_copy_mode_and_cmd_c_copies_the_screen`; gpui `--test menu`; gpui `--lib menu`; gpui `--test launcher held_launcher_and_agent_keys_fire_once` |
+   | G6 | gpui `--test launcher rename_tab_and_pane_through_the_prompt`; gpui `--test flows no_keys_reach_ptys_from_new_chords` |
+   | G7 | gpui `--test launcher enter_on_theme_row_applies_and_repaints`; gpui `--test themes_page` (`SettingAction` lost `Copy`) |
+   | G3 | TODO(controller): G3 … |
+   | G8 | TODO(controller): G8 … |
+
+5. The hand checks below. Then add parity rows for the batch (G117).
+
+### Hand checks
+
+Use a bundled gpui build. G4 and G5's scroll checks: once on Ghostty (the bundle default) and once with
+`TWENTY2ND_ENGINE=alacritty`.
+
+G1, text-editing keys
+- [ ] zsh: type a long line. ⌘← and ⌘→ go to the line start and end, ⌥← and ⌥→ move by word. ⌘⌫ kills the **whole
+      line** (zsh binds ^U to `kill-whole-line`; iTerm does the same; owner call). fish: the same moves, and ⌘⌫ deletes
+      to the line start. bash too, if at hand.
+- [ ] Claude Code and Codex prompts: the moves and ⌘⌫ work on the current line of a multi-line prompt; ⌥⌫ still
+      deletes a word.
+- [ ] ⌥⌘← / ⌥⌘→ still switch the group, and ⇧⌘← does nothing. With `[{"command":"split_right","keys":"cmd-left"}]` in
+      `keybindings.json` and Reload keybindings, ⌘← splits and types nothing.
+- [ ] In copy mode (⇧⌘X), ⌘←, ⌘→, ⌘⌫, ⌥← and ⌥→ type nothing into the shell; ⌥← / ⌥→ move the copy cursor. No test
+      pins this (G99).
+- [ ] In vim, note what ⌘← (^A) and ⌥→ (ESC f) do, and whether ESC b/f or CSI 1;3D/1;3C suits ⌥← / ⌥→ better (G98,
+      G100).
+
+G2, paste files and images
+- [ ] Finder: select a file, ⌘C, then ⌘V in zsh. It types `/Users/…/name.ext ` (escaped, one trailing space). Two
+      files: both, space-separated. In the Claude Code prompt, an image file pastes as an attached image.
+- [ ] Screenshot: ⌃⇧⌘4, drag a region, ⌘V in the Claude prompt. It types `/var/folders/…/T/22nd-paste/paste-<ms>.png `
+      and Claude reads it as an image. `ls -l "$TMPDIR/22nd-paste"` shows `drwx------` and `-rw-------`. Note the file
+      extension (`.png` or `.tiff`, G101). Claude's own ⌃V image paste still works.
+- [ ] A file named `it's a "test" $x.png`: zsh gets `it\'s\ a\ \"test\"\ \$x.png`, and `ls` on the pasted path finds
+      it. In fish 4, paste a file named `x\';open -a Calculator;#`: one inert word, and Calculator does not open.
+- [ ] In copy mode, ⌘V with a file or an image on the clipboard types nothing and writes no file. In an exited pane, a
+      screenshot ⌘V writes no file.
+- [ ] Plain text ⌘V is unchanged. A browser "Copy Image" that also carries a string pastes the string (G102).
+- [ ] `chmod 755 "$TMPDIR/22nd-paste"`, paste a screenshot: the Warning "Could not paste the image: its temp file
+      could not be written." and no file. `chmod 700` and paste again: it works. Optionally, a dir owned by root
+      (`sudo mkdir -m 700 …` and `sudo chown root …`) is refused the same way (G105).
+- [ ] `touch -t <a date 2 days ago> "$TMPDIR/22nd-paste/paste-1.png"`, relaunch: the file is gone.
+
+G4, double- and triple-click
+- [ ] `echo '~/src/a-b_c.rs:12 https://example.com/a?b=1&c=%20#frag'` (quoted, so zsh does not glob or background
+      it). Double-click inside the path: exactly `~/src/a-b_c.rs:12` highlights, and ⌘C, ⌘V pastes it. Double-click
+      the URL: all of it highlights.
+- [ ] Copy on selection on: a double-click copies at once. A single click clears the highlight and leaves the
+      clipboard alone.
+- [ ] Triple-click any row of a soft-wrapped line: all its rows highlight, and the paste is one line. A fourth click
+      keeps the same line.
+- [ ] Double-click and drag right, then left: the highlight grows and shrinks by whole words and keeps the first word.
+      After a triple-click it grows by lines.
+- [ ] `(src/main.rs:12)`: the parentheses are not selected. `echo 中文字 test`: both halves of each character
+      highlight, and the paste is `中文字`. `see /tmp/foo.` takes the trailing `.` (expected, G107).
+- [ ] A plain drag still selects by character; ⌘F works after a double-click; in vim a double-click sends no bytes.
+- [ ] Ghostty only: 79 `x` then `中` in an 80-column pane. A double-click selects across the wrap; alacritty stops at
+      the row end (G106).
+- [ ] While an agent streams output, double-click a word and drag up several lines; release with copy on select on.
+      The paste matches the highlight, with no line repeated or shifted.
+- [ ] The double-click speed follows System Settings.
+
+G5, scrollback and standard chords
+- [ ] `seq 1 3000`: ⌘PgUp goes up one screen, ⌘PgDn back down, ⌘Home to the oldest line kept, ⌘End to the prompt. On
+      a laptop keyboard: ⌘fn↑, ⌘fn↓, ⌘fn←, ⌘fn→. Typing after a scroll jumps back to live.
+- [ ] ⌘= three times, then ⌘0: the text is 14 pt again, Settings → Terminal shows 14, and it stays 14 after a restart.
+- [ ] ⌃Tab and ⌃⇧Tab step through the tabs and wrap. In `cat -v`, ⌃Tab types nothing.
+- [ ] ⌃⌘F enters and leaves full screen; a held ⌃⌘F flips once. View shows exactly one Enter/Exit Full Screen (macOS's
+      own; its title follows the state). Look at the traffic lights, the title-row drag region and the Glass sidebar
+      in full screen.
+- [ ] View shows Reset Font Size with ⌘0, and it works.
+- [ ] Copy mode: ⇧⌘X, `k`, then ⌘PgUp: the COPY mark goes and the view scrolls a page. The same with ⌘Home, ⌘End and
+      ⌘PgDn. ⇧⌘X, then ⌘K "select all in pane": copy mode leaves, the screen's text rows highlight, and ⌘C copies
+      them. ⌘0 or ⌃⌘F in copy mode ends it when the grid resizes (expected).
+- [ ] With the find bar open, ⌘PgUp several times: the counter does not flicker to pending.
+- [ ] Select All with copy on selection on copies nothing until ⌘C (owner question).
+
+G6, Rename Tab / Rename Pane
+- [ ] ⌘K, "rename tab", Enter: the palette becomes a one-line field titled RENAME TAB, with the automatic title as its
+      placeholder. Check that it reads well anchored under the focused group.
+- [ ] Type "auth", Enter: the capsule and the sidebar tab row say "auth". ⌘K `claude` still finds that tab (its row
+      shows "auth").
+- [ ] ⌘K, "rename pane", "server", Enter: the pane header says "server".
+- [ ] Quit and relaunch, and once `pkill 22nd-daemon`: both labels stay.
+- [ ] ⌘K "rename tab", ⌫, Enter: the capsule falls back to the pane or program title.
+- [ ] Paste a 100-character name: the field shows all of it (G111), Enter keeps 64, and the capsule and header
+      ellipsize it without overflowing.
+- [ ] Close the tab, then ⇧⌘T: the labels come back. The notice still names the session ("Reopened zsh", G112).
+
+G7, theme rows
+- [ ] ⌘K `theme`: rows "Theme: … (dark)" show, and the theme in use reads "current" (at most 6 rows show, G114).
+- [ ] `dark theme moss`, Enter: the window repaints in Moss at once (scheme Dark, or Auto on a dark system).
+      `light theme paper`, Enter, then the scheme to Light: Paper shows.
+- [ ] ⌘K `light`, Enter: the colour scheme switches to Light; `dark`, Enter: back to Dark.
+- [ ] Settings → Themes: the rings sit on Moss and Paper.
+- [ ] Import a `.theme` file: "Theme: <its name> (dark)" or "(light)" appears in the palette, and picking it works.
+- [ ] Quit and relaunch: Moss and Paper are still chosen.
+
+G3, clickable URLs
+- [ ] TODO(controller): G3 … hand checks go here after it merges.
+
+G8, autobalance splits
+- [ ] TODO(controller): G8 … hand checks go here after it merges.
+
+### Owner decisions pending (details in KNOWN-GAPS, "For the owner to decide")
+
+- G9: right-click menus on tab capsules and pane headers (skipped; Rex's docs do not describe them).
+- F3: copy mode on ⇧⌘X or Rex's ⇧⌘C.
+- G1: ⌘⌫ sends ^U, which kills the whole line in zsh; and an opt-out for the five chords (G98).
+- G5: should Select All in Pane copy when `copy_on_select` is on?
+- G6: labels in Activity and notification titles (G112). G7: a "Change Theme…" picker (G114).
+- Built differently from Rex, left as is: ⌘B sidebar, ⇧⌘W close tab, ⌥⌘ arrows, ⌘T launcher, resume drops flags
+  such as `--model`.
+
+## Night of 2026-12-07: Rex parity batch (read on the Mac after batch G's notes above)
 
 Owner: "check còn task gì cho macOS để như Rex thì làm luôn; mai chỉ review + test". The Mac day is for running and
 checking only. Each task was built on Windows, reviewed, fixed and merged into `gpui-port` with `--no-ff`. Nothing
@@ -37,14 +222,21 @@ gpui, daemon or macOS-only in it has run: those parts are only cross-clippy'd fo
 | F6 | 0576e5f | Ports chip in the pane header (`DaemonMsg::Ports`, variant 15; clients skip undecodable frames) |
 | F7 | b12de9e | Full macOS menu bar (22nd, File, Edit, View, Window, Help); ⌘H, ⌥⌘H, ⌘M reserved |
 | F1 | f3cf7b6 | Program resume: Claude Code and Codex panes resume their conversation after a daemon restart (`DaemonMsg::Resume`, variant 16) |
-| F3 | TODO(controller) | Copy mode (⇧⌘C): placeholder, fill in after F3 merges |
-| F5 | TODO(controller) | Quick Terminal: placeholder, fill in after F5 merges |
+| F5 | db69eff | Quick Terminal: a global hotkey (`quick_terminal_hotkey`, off until set) shows a top-pinned, non-activating panel on the screen under the mouse, with one kept-alive shell in `$HOME` that is in no tab, sidebar row, Activity, badge or `layout.json` |
+| F5b | 76aaa22 | Codex fix: a failed attach of the quick shell is retried on each settled sessions list (the panel no longer stays on "connecting…") |
+| F5c | cc41218 | Codex fix: a new daemon lineage gets a new quick terminal view (no empty screen with keys refused) |
+| F3 | 4d05990 | Copy mode, **⇧⌘X** (not Rex's ⇧⌘C, which is Show Changes in 22nd): vim motions over screen and scrollback, `v`/`V` select, `y`/Enter/⌘C yank, `/`/`?` hand off to find; a yank it cannot finish copies nothing and warns "Copy cancelled…"; at most 10,000 lines |
+| F3b | 487e8d0 | Codex fixes: keys typed before a scroll lands queue and replay (`g V G y` typed fast yanks everything); an exited pane can be copied |
 
 - Protocol stays 7 and `HANDOFF_VERSION` stays 4. `DaemonMsg` gained `Ports` (15) and `Resume` (16) at the end.
-- New settings keys, not written at their default: `copy_on_select` (off), `resume_agents` (on), `sidebar_tabs` (on).
+- New settings keys, not written at their default: `copy_on_select` (off), `resume_agents` (on), `sidebar_tabs` (on),
+  `quick_terminal_hotkey` (empty = off; `settings.json` only, no Settings row, read at launch).
 - New optional data: `keybindings.json` in the 22nd home (F4) and `pane_resume` in `layout.json` (F1).
+- New chord: ⇧⌘X Copy mode (F3). Rebind with `{"command":"copy_mode","keys":"cmd-shift-c"}` to get Rex's chord;
+  Show Changes then loses ⇧⌘C with a "moved from toggle_changes" warning.
 - New palette-only commands (no chord): Balance splits, Split pane best fit, Reload keybindings, Copy debug info,
-  Mute tab, Mark tab as unread, Show or hide tabs in sidebar.
+  Mute tab, Mark tab as unread, Show or hide tabs in sidebar, Show or hide Quick Terminal (F5). Batch G adds three
+  more (section above).
 
 ### Upgrade notes (before you start anything)
 
@@ -79,7 +271,7 @@ gpui, daemon or macOS-only in it has run: those parts are only cross-clippy'd fo
 
    | Task | Commands |
    |---|---|
-   | shared (E2, E3, E6, F2, F4, F7) | gpui `--lib keymap`; gpui `--test flows no_keys_reach_ptys_from_new_chords` (the guard lists the 7 palette-only commands) |
+   | shared (E2, E3, E6, F2, F4, F7) | gpui `--lib keymap`; gpui `--test flows no_keys_reach_ptys_from_new_chords` (the guard lists the palette-only commands, 11 after batch G, and presses ⇧⌘X and G5's chords) |
    | E1 | `cargo test -p twenty2nd-core -- program_title display_title`; gpui `--test header`, `--test groups` |
    | E2 | gpui `--test tab_status muted_tab_capsule_is_marked_and_keeps_its_status` |
    | E3 | `cargo test -p twenty2nd-core -- panes best_fit balance`; gpui `--test flows palette_only_pane_commands_type_nothing` |
@@ -92,12 +284,13 @@ gpui, daemon or macOS-only in it has run: those parts are only cross-clippy'd fo
    | F4 | gpui `--test launcher -- rebound_close_pane_fires_once_held held_launcher_and_agent_keys_fire_once` |
    | F6 | `cargo test -p twenty2nd-daemon poll_finds_a_child_listener_and_broadcasts_changes_once`; `cargo test -p twenty2nd-daemon --test daemon listening_port_reaches_attached_clients`; `cargo test -p twenty2nd-client -- daemon_client_keeps_ports_of_known_sessions unknown_variant_is_skipped_and_the_connection_stays`; gpui `--test header ports_chip_shows_first_port_and_count` |
    | F7 | gpui `--lib menu`; gpui `--test menu` |
-   | F3 | TODO(controller): F3 tests go here after it merges |
-   | F5 | TODO(controller): F5 tests go here after it merges |
+   | F3 | gpui `--test copy_mode` (all of it: `shift_cmd_x_enters_copy_mode_and_marks_the_header`, `copy_mode_keys_never_reach_the_session`, `a_yank_it_cannot_finish_copies_nothing_and_warns`, `shift_cmd_x_from_the_find_field_gives_the_keys_to_copy_mode`, `an_ended_pane_can_be_copied`, plus the G2, G4 and G5 additions); gpui `--lib -- copy_keys_from_key_presses plan_copy_cursor_is_a_block_at_its_cell`; gpui `--test launcher` (fire-once list). Core `cargo test -p twenty2nd-core copy_mode` (71 + 4) already passed on Windows |
+   | F5 | gpui `--test quick` (6: `the_palette_toggles_a_window_with_the_quick_shell`, `keys_typed_there_reach_the_quick_shell_only`, `a_new_daemon_lineage_gets_a_new_terminal_view`, `focus_loss_hides_it_and_the_next_toggle_shows_it`, `the_hotkey_follows_the_setting`, `the_main_window_never_shows_it`); gpui `--lib keymap`. Core `cargo test -p twenty2nd-core quick` already passed on Windows. The real panel and the Carbon hotkey (`quick_mac.rs`) have no test: hand checks only |
 
 8. `scripts/measure-rss.sh --idle 60 --app gpui`: idle CPU with a client attached should not move (F6 polls ports
    every 2 s).
-9. The hand checks below. Then set the Result of parity rows P54a (F1) and P59 (F2) in `docs/handoff/gpui-parity.md`.
+9. The hand checks below. Then set the Result of parity rows P54a (F1) and P59 (F2) in `docs/handoff/gpui-parity.md`,
+   and add the missing rows (G85, G117).
 
 ### Hand checks
 
@@ -182,7 +375,9 @@ F2, tabs in the sidebar
 F4, rebindable shortcuts
 - [ ] Put `[{"command":"close_pane","keys":"cmd-shift-x"},{"command":"nope","keys":"cmd-y"}]` in `keybindings.json`
       next to `settings.json` in the 22nd home, then ⌘K → "Reload keybindings". ⇧⌘X closes a pane, ⌘W does nothing,
-      the palette's "Close pane" row shows ⇧⌘X, and the status line warns about `unknown command "nope"`.
+      the palette's "Close pane" row shows ⇧⌘X, and the status line warns about `unknown command "nope"`. Since F3
+      took ⇧⌘X for copy mode, the warning should also say `cmd-shift-x moved from copy_mode to close_pane`, and copy
+      mode has no chord until the file is deleted.
 - [ ] Hold ⇧⌘X in a 3-pane tab: exactly one pane closes.
 - [ ] Delete the file and reload: ⌘W is back and the warning is gone.
 
@@ -213,11 +408,58 @@ F7, macOS menu bar
       Sidebar shows ⌥⌘B, and ⌥⌘B toggles the sidebar. A `cmd-h` entry gives a "reserved" warning instead.
 - [ ] AppKit's own items (Dictation, Emoji & Symbols, Enter Full Screen) do not get in the way.
 
-F3, copy mode
-- [ ] TODO(controller): F3 hand checks go here after it merges.
+F3, copy mode. Do these once on Ghostty (the bundle default since GE11) and once with `TWENTY2ND_ENGINE=alacritty`.
+- [ ] Basic: run `seq 1 300` and press ⇧⌘X. The header shows `COPY` and a block sits at the shell's cursor. `k` a few
+      times, then ⌃U: the view scrolls back and the block stays in view. `g` goes to line 1, `G` to the prompt.
+- [ ] Yank: `g`, `w`, `v`, `j` ×3, `e`, `y`. Copy mode ends and the mark goes; ⌘V in another pane pastes exactly the
+      selection. Then ⇧⌘X, `V`, `g`, `G`, `y`: after a short scroll, the paste holds every line from 1 to the prompt.
+      Type `g V G y` again fast, before the view moves: the paste still holds every line (F3b).
+- [ ] Output arriving: run `while true; do date; sleep 0.3; done`, then ⇧⌘X, `k` ×5, `v`, `k` ×2, and wait a few
+      seconds. The block and the selection stay on the same timestamps; `y` pastes those lines.
+- [ ] Trimmed history: quit the app and the daemon, start with `TWENTY2ND_SCROLLBACK_LINES=200`, run
+      `while true; do date; sleep 0.05; done`. ⇧⌘X, `g`: within about 1 s the block sits on the top line and moves down
+      with it. `V G y` while output flows: expect a Warning "Copy cancelled: …", and ⌘V pastes the old clipboard (or,
+      if every line was read in time, the full text). Never a paste with blank lines in it. A rare false "N lines were
+      not available" on Ghostty is known (G86).
+- [ ] Exited pane: in a pane whose shell has exited (exit line shown), ⇧⌘X stays on; `k`, `V`, `j`, `y` copies its
+      last lines (F3b).
+- [ ] Leaving: Esc, `q`, a click in the pane, ⌘[ to another pane, a window resize and `/` (the find bar opens with its
+      field focused) each end copy mode. While it is on, letters, Enter and ⌘V never reach the shell, and a Japanese
+      IME shows no composition.
+- [ ] ⌘F, type a query, ⇧⌘X, `k`: the block moves (the keys left the find field).
+- [ ] Owner: keep ⇧⌘X, or take Rex's ⇧⌘C (KNOWN-GAPS "For the owner to decide").
 
-F5, Quick Terminal
-- [ ] TODO(controller): F5 hand checks go here after it merges.
+F5, Quick Terminal. With 22nd closed, put `"quick_terminal_hotkey": "ctrl-\`"` in `settings.json` in the 22nd home,
+then launch the bundle.
+- [ ] Show and hide: with another app in front, ⌃` drops a panel at the top of the screen under the mouse: full width,
+      about 40 % of the usable height, under the menu bar, no traffic lights. The other app stays active (its menu bar
+      stays), and typing goes to the quick shell (`pwd` shows `$HOME`). ⌃` again hides it.
+- [ ] Focus loss: show it, click another app or the 22nd main window: it hides. The next ⌃` shows it.
+- [ ] It survives a hide: run `sleep 1000`, hide, show: the same shell and scrollback. The main window has no new tab,
+      and the sidebar, Activity and the Dock badge show nothing. `claude` in it neither notifies nor badges.
+- [ ] Size: the bottom prompt line is fully visible and `stty size` matches the panel. On a second display of another
+      width, toggle twice: it opens there, full width, and `stty size` follows. With the mouse on that display's menu
+      bar it still opens there. Try a display placed above or left of the main one too.
+- [ ] It shows over a full-screen app and on another Space.
+- [ ] Exit: type `exit`: the exit line shows and the panel stays. The next ⌃` replaces it in place with a fresh shell.
+      `pkill 22nd-daemon`: the next ⌃` shows a working fresh shell, not an empty screen that refuses keys (F5c), and no
+      stray `22nd:quick` tab appears.
+- [ ] Launch race: leave `top` running in it, quit 22nd, relaunch, press ⌃` at once. "starting…" shows briefly, then
+      the same `top`. `ps -o pid,tty,command -t <the panel's tty>` from another terminal shows only the old shell and
+      `top`: no second shell, and the old one was not killed.
+- [ ] ⌘H, then ⌃`: the panel shows over the frontmost app and takes keys, and that app stays active. Note whether the
+      22nd main window comes back too (G93; the alternative is `setCanHide:NO`). ⌃` again hides; the next press shows
+      it, never a dead press.
+- [ ] Reactivation: with 22nd active, show the panel, ⌘Tab away (it hides), ⌘Tab back: it stays hidden.
+- [ ] Window menu: show, then hide, then Window → Bring All to Front: the panel stays hidden. With the panel shown and
+      key, ⌘M and Window → Zoom do not touch it.
+- [ ] Conflict: let another app register ⌃` first, then launch 22nd. The status line says `Quick Terminal hotkey
+      "ctrl-`": another app already uses this hotkey`, and the press goes to the other app only. Try the reverse order
+      too. With a chord macOS keeps (⌘Space, ⌃↑), note which one wins.
+- [ ] Off: quit, set the value to `""`, relaunch. ⌃` reaches the frontmost app; ⌘K "Show or hide Quick Terminal"
+      still works.
+- [ ] Non-US layout (G92): with AZERTY or another layout, note which physical key fires the hotkey. The ANSI key
+      position is expected.
 
 ### Owner decisions pending (details in KNOWN-GAPS, "For the owner to decide")
 
@@ -226,6 +468,8 @@ F5, Quick Terminal
 - E3: should Balance Splits also even out group splits?
 - E7: `kind.or(last)` for the per-agent notification switch (G58).
 - F4: refuse or warn on ctrl/alt chords that take terminal keys (G73).
+- F3: copy mode on ⇧⌘X, or move Show Changes off ⇧⌘C (an egui change) so copy mode takes Rex's chord.
+- F5: after Mac check "⌘H, then ⌃`", keep `unhideWithoutActivation` or switch to `setCanHide:NO` (G93).
 - Controller calls to revisit if wanted: E1 title only while the record is live; E2 a moved pane takes its new tab's
   mute; every new command palette-only; the batch F defaults in `f-batch.md`.
 
