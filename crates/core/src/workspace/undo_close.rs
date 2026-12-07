@@ -357,6 +357,10 @@ impl WorkspaceCore {
         Effects::default()
     }
 
+    /// A new daemon epoch (called from `on_new_epoch` with `Features::undo_close` on): the
+    /// old lineage's parked sessions cannot be reopened, so R5 clears the stack here.
+    pub(crate) fn undo_on_new_epoch(&mut self) {}
+
     /// Forget closed items past their deadline (called from `tick`); returns when to look
     /// again.
     pub(crate) fn expire_undo(&mut self, _now: Instant) -> Option<Duration> {
