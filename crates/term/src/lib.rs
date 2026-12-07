@@ -1,5 +1,6 @@
 //! Terminal core for 22nd: PTY session and screen snapshot.
 
+mod engine;
 mod input;
 pub mod kill;
 mod osc;
