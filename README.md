@@ -30,6 +30,15 @@ Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/relea
 - **Accounts (⌘,).** Several Claude and Codex logins side by side, selected per new session through shims on `PATH`; `~/.claude` and `~/.codex` are not edited. Shows quota per account (see the note below).
 - **Notifications and keep-awake.** A macOS notification when an agent finishes or waits on you (only while 22nd or that tab is not in front), and the Mac stays awake while an agent runs. Both have switches in the status line.
 
+The macOS build (gpui) also has:
+
+- **Agent status on tabs.** Claude reports Working, Blocked and Done through 22nd's own hooks, which the shim passes to `claude` as `--settings` (`~/.claude` is not edited). Any program can report its state with OSC 7501. A blocked agent's question ("Allow …?") becomes its tab title; an error gets a red mark and progress a small pie. Codex reports Done once you opt in under Accounts. Hook status and Install / Repair are in Accounts.
+- **Activity (⌘.).** Swaps the sidebar list for the tabs that need you: blocked, error, done, then working. Enter or a click opens the pane.
+- **Notifications that open their pane, Dock badge, sounds.** In the app bundle, a click on a notification opens the pane that raised it. Settings → Notifications sets, per state (Working, Blocked, Error, Done), whether it shows on the tab, notifies, counts in the Dock badge and plays a sound (sounds are off by default). Notifications that programs send (OSC 9 / 777) can pass through for agent tabs or all tabs.
+- **Undo Close (⇧⌘T).** A closed pane or tab keeps running for 30 s (Settings → Interface → Undo close) and comes back in its place with the same session.
+- **Layout rebuild.** After the daemon restarts or the Mac reboots, groups, tabs and splits come back with a fresh shell in each pane's last directory. Agents need restarting.
+- **Palette, prompt jumps, back / forward.** The launcher also changes settings ("Toggle status on tabs") and lists the tabs that need you first. ⌘↑ / ⌘↓ jump between shell prompts (zsh only). ⌥⌘[ / ⌥⌘] go back and forward through the panes you focused.
+
 | | |
 |---|---|
 | ![Launcher](docs/screens/launcher.png) | ![Find](docs/screens/find-bar.png) |
