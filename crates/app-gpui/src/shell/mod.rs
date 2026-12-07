@@ -66,6 +66,7 @@ use twenty2nd_core::notify::{NotifyGlue, StatusAction};
 use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
+use twenty2nd_core::terminal::copy_mode::cancel_notice;
 use twenty2nd_core::terminal::input::dropped_skip_notice;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
@@ -349,9 +350,10 @@ pub fn fires_once(c: Command) -> bool {
             | Command::NewClaudeTab
             | Command::NewCodexTab
             // Rex adopt: a held ⇧⌘T would reopen pane after pane, a held ⌘. flicker the
-            // sidebar.
+            // sidebar, a held ⇧⌘X flip copy mode on and off.
             | Command::UndoClose
             | Command::ToggleActivity
+            | Command::CopyMode
     )
 }
 
@@ -741,11 +743,17 @@ impl Shell {
             self.set_menu(None, window, cx);
         }
         if let Some(text) = dropped_skip_notice(skipped) {
-            self.core.with_mut(|c| {
-                c.info_message = None;
-                c.message = Some(text);
-            });
+            self.warn(text, cx);
         }
+        cx.notify();
+    }
+
+    /// Show `text` as a Warning notice.
+    fn warn(&mut self, text: String, cx: &mut Context<Self>) {
+        self.core.with_mut(|c| {
+            c.info_message = None;
+            c.message = Some(text);
+        });
         cx.notify();
     }
 
@@ -1000,10 +1008,14 @@ impl Shell {
                     }
                 }
             }
-            // A pane that left the screen hides its find bar (FindBar::hidden's contract).
+            // A pane that left the screen hides its find bar (FindBar::hidden's contract) and
+            // leaves copy mode (F3).
             for gone in last_drawn.difference(&drawn) {
-                if let Some(f) = core.terminal_mut(*gone).and_then(|s| s.find.as_mut()) {
-                    f.hidden();
+                if let Some(st) = core.terminal_mut(*gone) {
+                    if let Some(f) = st.find.as_mut() {
+                        f.hidden();
+                    }
+                    st.copy = None;
                 }
             }
             Arc::clone(&core.scoped)
@@ -1020,6 +1032,9 @@ impl Shell {
                     TerminalEvent::Dropped { typed, skipped } => {
                         shell.files_dropped(*typed, *skipped, window, cx)
                     }
+                    // The header's COPY mark.
+                    TerminalEvent::CopyMode => cx.notify(),
+                    TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
                 },
             );
             self.view_subs.insert(id, sub);

@@ -8,7 +8,7 @@ use std::ops::Range;
 use twenty2nd_core::prefs::settings::CursorStyle;
 use twenty2nd_core::terminal::colors::{screen_colors_with, ContrastCache, Dim, TermLook};
 use twenty2nd_core::terminal::glyphs::{cluster, row_glyphs_with, Glyph, Marks};
-use twenty2nd_core::terminal::selection::{row_span, Anchored};
+use twenty2nd_core::terminal::selection::{row_span, Point};
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::Rgba;
 use twenty2nd_term::Screen;
@@ -37,14 +37,16 @@ pub struct RowPaint {
 
 /// The rows of `screen` to paint in `theme`. Foregrounds are dimmed by `dim` (an inactive pane;
 /// its `surface` is also what default-background cells sit on) and, with `look`'s "improve
-/// contrast", lifted on that backdrop first. The selected and matched cells' text colours are
+/// contrast", lifted on that backdrop first. `selected` is the selection's part in view
+/// (viewport points in reading order, both inclusive: a mouse selection's
+/// `Anchored::visible`, or copy mode's). The selected and matched cells' text colours are
 /// core's (`row_glyphs_with`); the cursor is planned apart ([`plan_cursor`]) and painted over.
 pub fn plan_rows(
     screen: &Screen,
     theme: &Theme,
     look: &TermLook,
     dim: Option<Dim>,
-    selection: Option<&Anchored>,
+    selected: Option<(Point, Point)>,
     find: Option<&[Span]>,
     contrast: &mut ContrastCache,
 ) -> Vec<RowPaint> {
@@ -52,7 +54,6 @@ pub fn plan_rows(
     let lift = look.improve_contrast.then_some((contrast, backdrop));
     let colors = screen_colors_with(theme, &screen.cells, dim, lift);
     let cols = (screen.size.cols as usize).max(1);
-    let selected = selection.and_then(Anchored::visible);
     let spans = find.unwrap_or(&[]);
     screen
         .cells
@@ -225,14 +226,6 @@ pub fn plan_cursor(
     if !screen.cursor_visible || !visible || screen.size.cols == 0 {
         return None;
     }
-    let (col, row) = screen.cursor;
-    if row >= screen.size.rows {
-        return None;
-    }
-    let col = col.min(screen.size.cols - 1);
-    let cell = screen
-        .cells
-        .get(row as usize * screen.size.cols as usize + col as usize)?;
     let color = if active { theme.term_fg } else { theme.faint };
     let shape = match style {
         CursorStyle::Block if active => CursorShape::Block,
@@ -240,6 +233,32 @@ pub fn plan_cursor(
         CursorStyle::Bar => CursorShape::Bar,
         CursorStyle::Underline => CursorShape::Underline,
     };
+    cursor_at(screen, theme, screen.cursor, shape, color)
+}
+
+/// Copy mode's cursor (F3) at viewport cell `at`: a solid block whatever the cursor settings,
+/// focus or blink (the program's own cursor is not drawn meanwhile).
+pub fn plan_copy_cursor(screen: &Screen, theme: &Theme, at: Point) -> Option<CursorPaint> {
+    if screen.size.cols == 0 {
+        return None;
+    }
+    cursor_at(screen, theme, at, CursorShape::Block, theme.term_fg)
+}
+
+fn cursor_at(
+    screen: &Screen,
+    theme: &Theme,
+    (col, row): Point,
+    shape: CursorShape,
+    color: Rgba,
+) -> Option<CursorPaint> {
+    if row >= screen.size.rows {
+        return None;
+    }
+    let col = col.min(screen.size.cols - 1);
+    let cell = screen
+        .cells
+        .get(row as usize * screen.size.cols as usize + col as usize)?;
     let glyph = (shape == CursorShape::Block && !cell.hidden && cell.ch != ' ')
         .then(|| (cluster(cell), theme.term_bg, cell.bold));
     let underline = shape == CursorShape::Block && cell.underline && !cell.hidden;
@@ -259,6 +278,7 @@ mod tests {
     use super::*;
     use twenty2nd_core::fake_backend::blank_screen;
     use twenty2nd_core::terminal::colors::{cell_colors_in, match_tint, readable_on};
+    use twenty2nd_core::terminal::selection::Anchored;
     use twenty2nd_design::theme::{dark, dim_toward, light};
     use twenty2nd_term::{Rgb, Size};
 
@@ -398,7 +418,7 @@ mod tests {
             theme,
             &TermLook::default(),
             Some(dim),
-            Some(&sel),
+            sel.visible(),
             None,
             &mut cache,
         );
@@ -411,6 +431,23 @@ mod tests {
         // The cursor is never dimmed.
         let c = plan_cursor(&s, theme, CursorStyle::Block, true, true).unwrap();
         assert_eq!((c.color, c.shape), (theme.term_fg, CursorShape::Block));
+    }
+
+    /// F3: copy mode's cursor is a solid block at its cell, also where the program hid its
+    /// own cursor.
+    #[test]
+    fn plan_copy_cursor_is_a_block_at_its_cell() {
+        let mut s = screen(&["ab", "cd"]);
+        s.cursor_visible = false;
+        let theme = dark();
+        let c = plan_copy_cursor(&s, theme, (1, 1)).unwrap();
+        assert_eq!(
+            (c.col, c.row, c.shape, c.color),
+            (1, 1, CursorShape::Block, theme.term_fg)
+        );
+        assert_eq!(c.glyph.as_ref().map(|g| g.0.as_str()), Some("d"));
+        assert!(plan_copy_cursor(&s, theme, (0, 3)).is_none());
+        assert!(plan_cursor(&s, theme, CursorStyle::Block, true, true).is_none());
     }
 
     #[test]
@@ -445,7 +482,7 @@ mod tests {
             theme,
             &TermLook::default(),
             None,
-            Some(&sel),
+            sel.visible(),
             Some(&spans),
             &mut cache,
         );

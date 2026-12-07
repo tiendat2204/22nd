@@ -38,6 +38,8 @@ pub struct Features {
     /// A global hotkey (`Settings::quick_terminal_hotkey`) or the palette shows a shell in
     /// `$HOME` in a window pinned to the top of the screen (F5).
     pub quick_terminal: bool,
+    /// ⇧⌘X enters copy mode on the focused terminal (F3).
+    pub copy_mode: bool,
 }
 
 impl Features {
@@ -57,6 +59,7 @@ impl Features {
         sidebar_tabs: false,
         ports_chip: false,
         quick_terminal: false,
+        copy_mode: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -75,6 +78,7 @@ impl Features {
         sidebar_tabs: true,
         ports_chip: true,
         quick_terminal: true,
+        copy_mode: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -93,6 +97,7 @@ impl Features {
             Command::MuteTab | Command::MarkTabUnread => self.program_status,
             Command::ToggleSidebarTabs => self.sidebar_tabs,
             Command::ToggleQuickTerminal => self.quick_terminal,
+            Command::CopyMode => self.copy_mode,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -120,7 +125,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..14)
+        let singles: Vec<Features> = (0..15)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -138,6 +143,7 @@ mod tests {
                     &mut f.sidebar_tabs,
                     &mut f.ports_chip,
                     &mut f.quick_terminal,
+                    &mut f.copy_mode,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

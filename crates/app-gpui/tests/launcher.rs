@@ -472,6 +472,7 @@ fn held_launcher_and_agent_keys_fire_once() {
         Command::CloseTab,
         Command::UndoClose,
         Command::ToggleActivity,
+        Command::CopyMode,
     ] {
         assert!(twenty2nd_gpui::shell::fires_once(c), "{c:?}");
     }

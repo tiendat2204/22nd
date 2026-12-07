@@ -19,6 +19,17 @@
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
 //!
+//! Copy mode (F3, ⇧⌘X): while `TerminalState::copy` is on, every key press goes to core's
+//! `CopyMode` and none reaches the session (⌘ chords stay the app's; ⌘V pastes nothing; the
+//! element registers no input handler, so no text or composition arrives either). Each frame
+//! feeds it the screen with the rows-scrolled count read on both sides of it; its cursor is
+//! drawn as a block and its selection through the mouse selection's overlay. A press in the
+//! pane, the pane losing the focus, a resize or the session ending leaves it; `/` and `?`
+//! leave it for the find bar. The owner hears `CopyMode` and redraws the pane header's mark.
+//! A yank that could not read every line under its selection copies nothing: the owner hears
+//! `CopyCancelled` and warns. A frame skipped (the count moved while the screen was read)
+//! still gives copy mode the clock, so a yank's wait runs out under any output.
+//!
 //! Files or folders dropped from Finder (E4, Rex's Insert File) type their backslash-escaped
 //! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
 //! pane takes the keys as on a click; the owner hears `Dropped`. Only gpui's `ExternalPaths`
@@ -41,6 +52,9 @@ use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::{vec2, Pos2};
 use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
+use twenty2nd_core::terminal::copy_mode::{
+    Cancelled, CopyFrame, CopyKey, CopyMode, CopyOut, ViewScroll,
+};
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
 use twenty2nd_core::terminal::selection::{Anchored, Point};
@@ -55,9 +69,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::element::TerminalElement;
 use super::ime::{strip_c0, ImeModel};
-use super::input::{key_events, modifiers};
+use super::input::{copy_key, key_events, modifiers};
 use super::metrics::{measure_cell, CellMetrics};
-use super::paint::{plan_cursor, plan_rows, CursorPaint, RowPaint};
+use super::paint::{plan_copy_cursor, plan_cursor, plan_rows, CursorPaint, RowPaint};
 use crate::color::hsla;
 use crate::find_bar::{self, BarLook, FindField, FindInputs};
 use crate::keymap::{Copy, CopySelection, Find, FindNext, FindPrev, Paste, Quit, TERMINAL};
@@ -76,6 +90,8 @@ pub struct FrameInfo {
     pub exit: Option<String>,
     /// The cursor was drawn.
     pub cursor: bool,
+    /// Copy mode's cursor cell, when copy mode is on and its cursor is in view (F3).
+    pub copy_cursor: Option<Point>,
 }
 
 /// The colours a frame paints besides the cells'.
@@ -100,6 +116,11 @@ pub enum TerminalEvent {
     /// Files were dropped on the pane (E4): `typed` when their paths went in (after a
     /// `Pressed`; the owner closes what an outside press closes), `skipped` names refused.
     Dropped { typed: bool, skipped: usize },
+    /// Copy mode began or ended in this pane (F3): the owner redraws the header's mark.
+    CopyMode,
+    /// A copy-mode yank was cancelled (F3): the clipboard is untouched; the owner warns
+    /// (`copy_mode::cancel_notice`).
+    CopyCancelled(Cancelled),
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -191,6 +212,8 @@ pub struct TerminalView {
     find_ui: Option<FindField>,
     find_in: FindInputs,
     find_timer: Option<Task<()>>,
+    /// F3: wakes copy mode while a yank waits for rows to scroll into view.
+    copy_timer: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -257,6 +280,7 @@ impl TerminalView {
             find_ui: None,
             find_in: FindInputs::default(),
             find_timer: None,
+            copy_timer: None,
         }
     }
 
@@ -333,6 +357,7 @@ impl TerminalView {
         if self.focused != focused {
             if !focused {
                 self.end_composition(cx);
+                self.leave_copy_mode(cx);
             }
             self.focused = focused;
             self.sync_blink(cx);
@@ -526,6 +551,12 @@ impl TerminalView {
         let size = grid_size(inner, vec2(cell.w, cell.h));
         self.resize_to(st, size);
 
+        let copying = st.copy.is_some();
+        let counted = if copying {
+            self.backend.scrolled_rows(id)
+        } else {
+            None
+        };
         let Some(screen) = self.backend.screen(id) else {
             self.cursor_cell = None;
             self.frame = FrameInfo {
@@ -540,6 +571,9 @@ impl TerminalView {
         };
         if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
             st.selection = None;
+        }
+        if copying {
+            self.copy_frame(st, &screen, counted, window, cx);
         }
         // The pane's own fill (or the terminal background) is what default-background text sits
         // on; a level of 1.0 leaves the text as it is.
@@ -557,12 +591,17 @@ impl TerminalView {
             )
         });
         let find = spans.as_deref();
+        let copy_cursor = st.copy.as_ref().and_then(CopyMode::cursor_point);
+        let selected = match &st.copy {
+            Some(copy) => copy.selection_points(),
+            None => st.selection.as_ref().and_then(Anchored::visible),
+        };
         let rows = plan_rows(
             &screen,
             theme,
             &st.look,
             dim,
-            st.selection.as_ref(),
+            selected,
             find,
             &mut st.contrast,
         );
@@ -570,7 +609,11 @@ impl TerminalView {
         let active = self.focused && self.window_active;
         let blinking = st.look.blink && active;
         let visible = !composing && (!blinking || self.blink_phase_visible(st.blink_since, cx));
-        let cursor = plan_cursor(&screen, theme, st.look.cursor, active, visible);
+        let cursor = match (&st.copy, copy_cursor) {
+            (Some(_), Some(at)) => plan_copy_cursor(&screen, theme, at),
+            (Some(_), None) => None,
+            (None, _) => plan_cursor(&screen, theme, st.look.cursor, active, visible),
+        };
         self.cursor_cell = Some(screen.cursor);
         let at_cursor = point(
             origin.x + px(cell.w * f32::from(screen.cursor.0)),
@@ -585,6 +628,7 @@ impl TerminalView {
             placeholder: false,
             exit: exit.clone(),
             cursor: cursor.is_some(),
+            copy_cursor,
         };
         let exit_at = point(
             px(f32::from(bounds.origin.x) + pad),
@@ -642,6 +686,9 @@ impl TerminalView {
         );
         if st.find.is_some() && hovered {
             self.find_in.user_input = true;
+        }
+        if let Some(copy) = &mut st.copy {
+            copy.user_scrolled();
         }
         st.scroll_acc += input.wheel_lines;
         let whole = st.scroll_acc.trunc();
@@ -750,6 +797,21 @@ impl TerminalView {
             self.with_state(|_, st| st.held = held);
             return;
         }
+        if self.in_copy_mode() {
+            // F3: copy mode takes every key; ⌘ chords stay the app's.
+            let held = modifiers(&ev.keystroke.modifiers);
+            let key = copy_key(&ev.keystroke);
+            self.with_state(|this, st| {
+                st.held = held;
+                if let (true, Some(key)) = (this.focused, key) {
+                    this.copy_key_with(st, key, cx);
+                }
+            });
+            if !ev.keystroke.modifiers.platform {
+                cx.stop_propagation();
+            }
+            return;
+        }
         self.with_state(|this, st| this.key_down_with(st, ev, cx));
     }
 
@@ -802,6 +864,11 @@ impl TerminalView {
             cx.propagate();
             return;
         }
+        if self.in_copy_mode() {
+            // ⌘C in copy mode yanks, as `y`.
+            self.with_state(|this, st| this.copy_key_with(st, CopyKey::Char('y'), cx));
+            return;
+        }
         self.feed(&[InputEvent::Copy], cx);
     }
 
@@ -812,6 +879,10 @@ impl TerminalView {
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if !self.focused {
             cx.propagate();
+            return;
+        }
+        if self.in_copy_mode() {
+            // Nothing reaches the session in copy mode.
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -848,6 +919,7 @@ impl TerminalView {
     /// composition ends, the selection goes, and an open find bar hands the keys back.
     fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_composition(cx);
+        self.leave_copy_mode(cx);
         window.focus(&self.focus, cx);
         cx.emit(TerminalEvent::Pressed);
         let find_open = self
@@ -961,6 +1033,140 @@ fn copy_selection(st: &TerminalState, cx: &mut App) {
     }
 }
 
+/// F3: copy mode (see the module doc and core's `terminal::copy_mode`).
+impl TerminalView {
+    /// Copy mode is on in this pane.
+    pub fn in_copy_mode(&self) -> bool {
+        self.read_state(|s| s.copy.is_some())
+    }
+
+    /// Enter (`true`) or leave copy mode, as ⇧⌘X does in the workspace (standalone views,
+    /// tests).
+    pub fn set_copy_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        let changed = self
+            .with_state(|_, st| {
+                if on == st.copy.is_some() {
+                    return false;
+                }
+                st.copy = on.then(CopyMode::new);
+                if on {
+                    st.find = None;
+                    st.selection = None;
+                }
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            if !on {
+                self.copy_timer = None;
+            }
+            cx.emit(TerminalEvent::CopyMode);
+            cx.notify();
+        }
+    }
+
+    /// Leave copy mode, if on (a press in the pane, the pane losing the focus, ⌘F).
+    fn leave_copy_mode(&mut self, cx: &mut Context<Self>) {
+        if self.in_copy_mode() {
+            self.set_copy_mode(false, cx);
+        }
+    }
+
+    /// One key of copy mode's.
+    fn copy_key_with(&mut self, st: &mut TerminalState, key: CopyKey, cx: &mut Context<Self>) {
+        let Some(copy) = st.copy.as_mut() else {
+            return;
+        };
+        let out = copy.key(key);
+        self.copy_apply(st, out, cx);
+        cx.notify();
+    }
+
+    /// One frame of copy mode. The count is read before (`before`) and after the screen: one
+    /// that moved meanwhile cannot be paired with it, so that frame is skipped and another
+    /// asked for. The first frame puts the cursor at the terminal cursor.
+    fn copy_frame(
+        &mut self,
+        st: &mut TerminalState,
+        screen: &Screen,
+        before: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Copy mode takes no text: an open composition is dropped, never typed.
+        if self.ime.is_composing() {
+            let _ = self.ime.unmark();
+        }
+        st.preedit.clear();
+        let view = cx.entity_id();
+        if self.backend.scrolled_rows(self.id) != before {
+            // Skipped; the clock still runs (a yank's wait).
+            let now = self.clock(cx);
+            if let Some(copy) = st.copy.as_mut() {
+                let out = copy.tick(now);
+                self.copy_apply(st, out, cx);
+            }
+            window.on_next_frame(move |_, cx| cx.notify(view));
+            return;
+        }
+        let ended = self.backend.info(self.id).is_some_and(|i| i.exit.is_some());
+        let now = self.clock(cx);
+        let Some(copy) = st.copy.as_mut() else {
+            return;
+        };
+        let out = copy.observe(CopyFrame {
+            screen,
+            scrolled: before,
+            ended,
+            now,
+        });
+        // Drawing now: the scroll or the exit shows on another frame.
+        if self.copy_apply(st, out, cx) {
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
+    }
+
+    /// Do what copy mode asks: scroll the viewport, fill the clipboard, open the find bar,
+    /// leave. True when the pane must be drawn again.
+    fn copy_apply(&mut self, st: &mut TerminalState, out: CopyOut, cx: &mut Context<Self>) -> bool {
+        let id = self.id;
+        let mut again = false;
+        if let Some(scroll) = out.scroll {
+            match scroll {
+                ViewScroll::By(lines) => {
+                    let _ = self.backend.scroll(id, lines);
+                }
+                ViewScroll::To { line, history } => {
+                    self.backend.scroll_to(id, line, history);
+                }
+            }
+            again = true;
+        }
+        if let Some(text) = out.yank.filter(|t| !t.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if let Some(why) = out.cancelled {
+            cx.emit(TerminalEvent::CopyCancelled(why));
+        }
+        if let Some(after) = out.repaint_after {
+            self.copy_timer = find_bar::repaint_timer(Some(Duration::from_secs_f64(after)), cx);
+        }
+        if out.exit {
+            st.copy = None;
+            self.copy_timer = None;
+            if out.find {
+                let platform = st.platform;
+                st.find
+                    .get_or_insert_with(|| FindBar::on(platform))
+                    .focus_field();
+            }
+            cx.emit(TerminalEvent::CopyMode);
+            again = true;
+        }
+        again
+    }
+}
+
 /// G7: the find bar (see [`crate::find_bar`]).
 impl TerminalView {
     /// The find bar's field, while the bar is open (tests type into it, the bar draws it).
@@ -981,6 +1187,7 @@ impl TerminalView {
             cx.propagate();
             return;
         }
+        self.leave_copy_mode(cx);
         self.with_state(|_, st| {
             let platform = st.platform;
             st.find
@@ -1101,9 +1308,17 @@ impl TerminalView {
     /// model asks, close the bar on Esc / ×, and draw it.
     fn find_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.has_find() {
+            // Closed elsewhere (⇧⌘X enters copy mode and drops it): a field that had the
+            // keyboard gives it back to the pane, as the bar's own close does.
+            let had_keys = self.find_field_has_keys(window, cx);
             self.find_ui = None;
             self.find_timer = None;
             self.find_in = FindInputs::default();
+            if had_keys && self.focused {
+                window.focus(&self.focus, cx);
+            } else if had_keys {
+                window.blur(cx);
+            }
             return None;
         }
         if self.find_ui.is_none() {
@@ -1219,7 +1434,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focused {
+        if !self.focused || self.in_copy_mode() {
             return;
         }
         let composing = self.ime.is_composing();
@@ -1241,7 +1456,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focused {
+        if !self.focused || self.in_copy_mode() {
             return;
         }
         self.ime.set_marked_text(range, text, selected);

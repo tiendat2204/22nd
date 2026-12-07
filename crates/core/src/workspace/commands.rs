@@ -22,6 +22,7 @@ use crate::prefs::settings::{
 };
 use crate::prefs::update_check::{self, UpdateChecker};
 use crate::settings_nav::Page;
+use crate::terminal::copy_mode::CopyMode;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::groups::{GroupId, Side};
 use crate::workspace::panes::{Dir, Tab};
@@ -250,6 +251,7 @@ impl WorkspaceCore {
             Command::MarkTabUnread => self.mark_tab_unread(),
             Command::ToggleSidebarTabs => fx.merge(self.toggle_sidebar_tabs()),
             Command::ToggleQuickTerminal => fx.quick = self.toggle_quick(),
+            Command::CopyMode => fx.repaint = self.toggle_copy_mode(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -270,6 +272,24 @@ impl WorkspaceCore {
             }
         }
         fx
+    }
+
+    /// Enter copy mode on the focused terminal, or leave it (F3): the find bar and the mouse
+    /// selection go; the view starts the cursor at the terminal cursor on its next frame.
+    /// True when a terminal changed.
+    fn toggle_copy_mode(&mut self) -> bool {
+        let Some(st) = self
+            .focused_session_now()
+            .and_then(|id| self.terminal_mut(id))
+        else {
+            return false;
+        };
+        if st.copy.take().is_none() {
+            st.copy = Some(CopyMode::new());
+            st.find = None;
+            st.selection = None;
+        }
+        true
     }
 
     /// An app shortcut pressed in the window: run it unless the daemon's epoch is unknown

@@ -7,6 +7,7 @@ use twenty2nd_proto::SessionId;
 use twenty2nd_term::Size;
 
 use super::colors::{ContrastCache, TermLook};
+use super::copy_mode::CopyMode;
 use super::find::FindBar;
 use super::selection::{Anchored, Point};
 use crate::commands::Platform;
@@ -86,6 +87,8 @@ pub struct TerminalState {
     pub find: Option<FindBar>,
     /// Finishing a mouse selection copies it (`Settings::copy_on_select`; gpui only).
     pub copy_on_select: bool,
+    /// Copy mode (F3; gpui only), while on: keys move its cursor and never reach the session.
+    pub copy: Option<CopyMode>,
 }
 
 impl TerminalState {
@@ -108,6 +111,7 @@ impl TerminalState {
             blink_since: None,
             find: None,
             copy_on_select: false,
+            copy: None,
         }
     }
 
@@ -221,5 +225,6 @@ mod tests {
         assert_eq!(s.pad, PADDING_X);
         assert!(s.preedit.is_empty());
         assert_eq!(s.blink_since, None);
+        assert!(s.copy.is_none());
     }
 }
