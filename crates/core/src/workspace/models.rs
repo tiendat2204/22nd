@@ -208,6 +208,19 @@ impl WorkspaceCore {
             .is_some_and(|wt| self.header_parts(wt).2)
     }
 
+    /// The message of a blocked program in `session` (full palette only; `state` is its badge).
+    fn blocked_msg(&self, session: SessionId, state: Option<AgentState>) -> Option<String> {
+        use twenty2nd_term::program::ProgramState;
+        if !self.features.full_palette || state != Some(AgentState::Wait) {
+            return None;
+        }
+        let view = self.backend.report(session)?.program?;
+        (view.state == ProgramState::Blocked)
+            .then_some(view.msg)
+            .flatten()
+            .filter(|m| !m.is_empty())
+    }
+
     /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
     pub fn launcher_input(&self) -> launcher::Input {
         let mut order = self.worktree_order();
@@ -231,6 +244,10 @@ impl WorkspaceCore {
                         continue;
                     };
                     let state = self.pane_badge(session);
+                    // The full palette shows what a blocked agent asks, in place of the place.
+                    let detail = self
+                        .blocked_msg(session, state)
+                        .unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
                         target: launcher::Target::Tab {
                             worktree: path.clone(),
@@ -238,7 +255,7 @@ impl WorkspaceCore {
                         },
                         icon: tabs::tab_icon(&info),
                         label: info.name,
-                        detail: place.clone(),
+                        detail,
                         hint: String::new(),
                         state,
                     });

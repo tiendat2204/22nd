@@ -14,14 +14,14 @@ use anyhow::Context;
 use portable_pty::{native_pty_system, Child, PtySize};
 
 use super::{
-    lock, normalize, parse_loop, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
-    Parts, TermEvent, Wakeup, WriterMsg,
+    lock, normalize, parse_loop_with, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
+    OscTracking, Parts, TermEvent, Tracked, Wakeup, WriterMsg,
 };
 use crate::program::{ProgramView, TermNotice};
 use crate::screen::{self, Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::state;
-use crate::ShellState;
+use crate::{OscScanner, ShellState};
 
 /// A session taken out of its threads for handing to another process: the PTY master, the
 /// child's pid and the serialized terminal state. Produced and consumed by
@@ -309,6 +309,10 @@ pub struct Session {
     disarmed: bool,
     /// Why the handed-over terminal state could not be restored (adopted sessions only).
     restore_error: Option<String>,
+    /// Shell marks, program records and notices from the output, kept by the parser thread.
+    /// Not handed over: a frozen session's adopter starts with none (the next prompt or report
+    /// rebuilds them).
+    tracked: Arc<Mutex<Tracked>>,
 }
 
 impl Session {
@@ -584,11 +588,17 @@ impl Session {
             }
         })
         .inspect_err(|_| stop_writer())?;
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
         let parser = spawn_thread("22nd-pty-parser", {
             let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
             let scrolled = Arc::clone(&scrolled);
-            move || parse_loop(chunk_rx, term, wakeup, scrolled)
+            let scan = OscTracking {
+                scanner: OscScanner::new(),
+                tracked: Arc::clone(&tracked),
+                replies: parts.replies.clone(),
+            };
+            move || parse_loop_with(chunk_rx, term, wakeup, scrolled, scan)
         })
         .inspect_err(|_| {
             read_stop.signal();
@@ -624,6 +634,7 @@ impl Session {
             hook: parts.hook,
             disarmed: false,
             restore_error: None,
+            tracked,
         })
     }
 
@@ -748,6 +759,7 @@ impl Session {
             }
         }
         if was_running && exit.is_some() {
+            lock(&self.tracked).on_exit();
             // Right after the leader was reaped (or seen gone) its pid is not reused yet: if
             // its group is already empty, it is never ours again.
             if !self.pid.is_some_and(group_exists) {
@@ -804,36 +816,40 @@ impl Session {
         lock(&self.title).clone()
     }
 
-    /// Shell integration state. Unix sessions do not track it yet (it is read by the Windows
-    /// session), so this is always the default.
+    /// Shell integration state from the OSC 7 / 133 marks in the output (default until the
+    /// shell sends any; an adopted session starts from the default again).
     pub fn shell_state(&self) -> ShellState {
-        ShellState::default()
+        lock(&self.tracked).shell.clone()
     }
 
-    /// The program status folded from the OSC 7501 / 9;4 records (scaffold: `None` until the
-    /// Unix parse loop scans them).
+    /// The program status folded from the OSC 7501 / 9;4 records, as of the last chunk of
+    /// output; `None` when there is nothing to show.
     pub fn program(&self) -> Option<ProgramView> {
-        None
+        lock(&self.tracked).view()
     }
 
     /// Last OSC 7 directory reported by the shell.
     pub fn cwd(&self) -> Option<String> {
-        self.shell_state().cwd
+        lock(&self.tracked).shell.cwd.clone()
     }
 
-    /// Notices (OSC 9 / 777) queued since the last call, oldest first.
+    /// Notices (OSC 9 / 777) queued since the last call, oldest first; at most
+    /// [`MAX_SESSION_NOTICES`](super::MAX_SESSION_NOTICES), the oldest dropped first.
     pub fn take_notices(&self) -> Vec<TermNotice> {
-        Vec::new()
+        lock(&self.tracked).take_notices()
     }
 
-    /// Bumped whenever [`program`](Self::program) or [`cwd`](Self::cwd) changes.
+    /// Bumped whenever [`program`](Self::program) or [`cwd`](Self::cwd) changes (checked once
+    /// per chunk of output, and on exit or [`drop_live_records`](Self::drop_live_records)).
     pub fn report_gen(&self) -> u64 {
-        0
+        lock(&self.tracked).gen()
     }
 
     /// Drop live records (idle, working, blocked), as when the program exits: for a foreground
     /// program that ended without a prompt mark.
-    pub fn drop_live_records(&self) {}
+    pub fn drop_live_records(&self) {
+        lock(&self.tracked).drop_live();
+    }
 
     /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
     pub fn jump_prompt(&self, _dir: i8) -> bool {
@@ -907,9 +923,9 @@ impl Drop for Session {
 /// every sender is gone, on the stop pipe, or once the PTY stops accepting writes.
 fn write_loop(fd: OwnedFd, stop: &StopPipe, input: Receiver<WriterMsg>) {
     for msg in input {
-        let bytes = match msg {
-            WriterMsg::Bytes(b) => b,
-            WriterMsg::Stop => return,
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
+            return;
         };
         let mut off = 0;
         while off < bytes.len() {
@@ -968,6 +984,209 @@ fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::{BlockKind, ProgramState, QUERY_REPLY};
+    use crate::ShellPhase;
+
+    /// Generous: it only matters when the condition never comes.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn sh(script: &str) -> Session {
+        sh_in(script, None)
+    }
+
+    fn sh_in(script: &str, cwd: Option<&std::path::Path>) -> Session {
+        Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: cwd.map(|p| p.to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn")
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn state(s: &Session) -> Option<ProgramState> {
+        s.program().map(|v| v.state)
+    }
+
+    #[test]
+    fn unix_shell_state_tracks_osc7_and_133() {
+        let s = sh(
+            r"printf '\033]7;file://localhost/tmp/a%%20b\007\033]133;A;aid=22nd\007\033]133;B\007'; read -r x; printf '\033]133;C\007\033]133;D;3\007'; read -r x",
+        );
+        wait_until("input phase", || s.shell_state().phase == ShellPhase::Input);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/a b"));
+        assert!(s.shell_state().integrated);
+        s.write(b"\n").unwrap();
+        wait_until("exit status", || s.shell_state().last_exit == Some(3));
+        assert_eq!(s.shell_state().phase, ShellPhase::Unknown);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/a b"));
+    }
+
+    #[test]
+    fn program_report_reaches_view() {
+        let s =
+            sh(r"printf '\033]7501;state=working:progress=40:app=claude:msg=aGk=\007'; read -r x");
+        wait_until("a report", || s.program().is_some());
+        let v = s.program().unwrap();
+        assert_eq!(v.state, ProgramState::Working);
+        assert_eq!(v.progress, Some(40));
+        assert_eq!(v.app.as_deref(), Some("claude"));
+        assert_eq!(v.msg.as_deref(), Some("hi"));
+        assert!(s.report_gen() > 0);
+    }
+
+    /// The child asks the feature query and sends a report whose `msg` decodes to a cursor
+    /// position request: it reads back exactly the feature reply, nothing from the report.
+    #[test]
+    fn only_the_feature_reply_is_written_back() {
+        let dir = tempfile::Builder::new()
+            .prefix("22nd-reply-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        // `min 0 time 50`: a read returns what is there, or nothing after 5 s of quiet, which
+        // ends `dd`.
+        let s = sh_in(
+            r"stty raw -echo min 0 time 50; printf '\033]7501;?\033\\\033]7501;state=working:msg=G1s2bg==\007'; dd bs=1 count=4096 of=R 2>/dev/null; : > done; read -r x",
+            Some(dir.path()),
+        );
+        wait_until("the child to finish reading", || {
+            dir.path().join("done").exists()
+        });
+        let got = std::fs::read(dir.path().join("R")).expect("read R");
+        assert_eq!(got, QUERY_REPLY, "{:?}", String::from_utf8_lossy(&got));
+        assert_eq!(s.program(), None, "a report with a control char is dropped");
+    }
+
+    #[test]
+    fn prompt_start_drops_working_keeps_done() {
+        let s = sh(
+            r"printf '\033]7501;state=working:id=a\007\033]7501;state=done:id=b\007'; read -r x; printf '\033]133;A\007'; read -r x",
+        );
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        s.write(b"\n").unwrap();
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+    }
+
+    #[test]
+    fn exit_drops_blocked() {
+        let s = sh(r"printf '\033]7501;state=blocked:kind=permission\007'; read -r x");
+        wait_until("blocked", || state(&s) == Some(ProgramState::Blocked));
+        assert_eq!(s.program().unwrap().kind, Some(BlockKind::Permission));
+        let gen = s.report_gen();
+        s.write(b"\n").unwrap();
+        wait_until("exit", || s.exited().is_some());
+        wait_until("no records", || s.program().is_none());
+        assert!(s.report_gen() > gen);
+    }
+
+    #[test]
+    fn exit_keeps_done() {
+        let s = sh(
+            r"printf '\033]7501;state=done:id=d\007\033]7501;state=working:id=w\007'; read -r x",
+        );
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        s.write(b"\n").unwrap();
+        wait_until("exit", || s.exited().is_some());
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+    }
+
+    #[test]
+    fn drop_live_records_is_exit_semantics() {
+        let s = sh(
+            r"printf '\033]7501;state=done:id=d\007\033]7501;state=blocked:id=w\007'; read -r x",
+        );
+        wait_until("blocked", || state(&s) == Some(ProgramState::Blocked));
+        s.drop_live_records();
+        assert_eq!(state(&s), Some(ProgramState::Done));
+        assert!(s.exited().is_none());
+    }
+
+    #[test]
+    fn notice_queue_caps_at_8() {
+        let s = sh(
+            r"i=0; while [ $i -lt 10 ]; do printf '\033]9;n%d\007' $i; i=$((i+1)); done; printf '\033]777;notify;T;B\007\033]7;file:///tmp/end\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/end"));
+        let got = s.take_notices();
+        let bodies: Vec<&str> = got.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            ["n3", "n4", "n5", "n6", "n7", "n8", "n9", "B"],
+            "the oldest are dropped"
+        );
+        assert_eq!(got[7].title.as_deref(), Some("T"));
+        assert!(s.take_notices().is_empty());
+    }
+
+    /// Sequences cut across PTY reads still apply in output order: working, then the prompt
+    /// (which ends it), then done.
+    #[test]
+    fn marks_split_across_chunks_apply_in_order() {
+        let s = sh(
+            r"printf '\033]7501;state=work'; sleep 0.3; printf 'ing\007\033]13'; sleep 0.3; printf '3;A\007\033]7501;sta'; sleep 0.3; printf 'te=done:id=b\007\033]7;file:///tmp/split\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/split"));
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+        assert_eq!(s.shell_state().phase, ShellPhase::Prompt);
+    }
+
+    /// Records, notices and shell marks are not handed over: an adopted session starts
+    /// without them.
+    #[test]
+    fn adopted_session_starts_with_empty_records() {
+        let s = sh(
+            r"printf '\033]7501;state=blocked\007\033]9;hi\007\033]7;file:///tmp/f\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/f"));
+        assert_eq!(state(&s), Some(ProgramState::Blocked));
+        let frozen = s.freeze().expect("freeze");
+        let pid = frozen.pid;
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.program(), None);
+        assert_eq!(a.cwd(), None);
+        assert!(a.take_notices().is_empty());
+        assert_eq!(a.report_gen(), 0);
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn report_gen_bumps_only_on_change() {
+        let s = sh(
+            r"read -r x; printf '\033]7501;state=working\007'; read -r x; printf '\033]7501;state=working\007\033]9;hi\007\033]133;B\007X'; read -r x; printf '\033]7;file:///tmp/g\007'; read -r x",
+        );
+        assert_eq!(s.report_gen(), 0, "nothing printed before the first line");
+        s.write(b"\n").unwrap();
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        let g = s.report_gen();
+        assert_eq!(g, 1);
+        s.write(b"\n").unwrap();
+        wait_until("X", || s.screen().cells.iter().any(|c| c.ch == 'X'));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            s.report_gen(),
+            g,
+            "same view, a notice and a 133 mark: no bump"
+        );
+        s.write(b"\n").unwrap();
+        wait_until("cwd", || s.report_gen() == g + 1);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/g"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.report_gen(), g + 1);
+    }
 
     /// A failed `freeze` must neither signal the child nor hang up its PTY.
     #[test]
