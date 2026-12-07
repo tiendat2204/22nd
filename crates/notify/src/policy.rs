@@ -147,6 +147,9 @@ struct Track {
     run_since: Option<Instant>,
     /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
     pending_wait: Option<Instant>,
+    /// The last phase the debounce held back (with its message); fires when the debounce
+    /// ends, unless a later phase or a reported change replaces it first (G10).
+    pending_phase: Option<(Reason, Option<String>)>,
     last_notified: [Option<Instant>; 5],
 }
 
@@ -183,6 +186,11 @@ impl Policy {
     /// Apply the per-state matrix (`config.matrix`); off keeps the rules that predate it.
     pub fn set_matrix(&mut self, on: bool) {
         self.matrix = on;
+        if !on {
+            for t in self.tracks.values_mut() {
+                t.pending_phase = None;
+            }
+        }
     }
 
     /// Withhold (`true`) or allow the detector-derived announcements of `session` (Waiting,
@@ -204,6 +212,13 @@ impl Policy {
     pub fn cancel_wait(&mut self, session: SessionId) {
         if let Some(t) = self.tracks.get_mut(&session) {
             t.pending_wait = None;
+        }
+    }
+
+    /// Drop the session's held phase (its reported phase changed since).
+    pub fn cancel_phase(&mut self, session: SessionId) {
+        if let Some(t) = self.tracks.get_mut(&session) {
+            t.pending_phase = None;
         }
     }
 
@@ -253,6 +268,7 @@ impl Policy {
             state: AgentState::NoAgent,
             run_since: None,
             pending_wait: None,
+            pending_phase: None,
             last_notified: [None; 5],
         });
         if t.worktree != worktree {
@@ -344,6 +360,11 @@ impl Policy {
                     Phase::Error => Reason::Error,
                     Phase::Done => Reason::Done,
                 };
+                // Held by the debounce only (not by focus): kept to fire when it ends.
+                let held = matches!(self.verdict(now, session, reason, ctx), Verdict::Defer)
+                    && !ctx.suppresses(session);
+                let t = self.tracks.get_mut(&session).expect("just touched");
+                t.pending_phase = held.then(|| (reason, msg.clone()));
                 self.fire(now, session, reason, ctx, msg)
             }
             Event::Notice {
@@ -520,13 +541,37 @@ impl Policy {
                 Verdict::Defer => {}
             }
         }
+        let mut held: Vec<(SessionId, Reason)> = self
+            .tracks
+            .iter()
+            .filter_map(|(id, t)| Some((*id, t.pending_phase.as_ref()?.0)))
+            .collect();
+        held.sort_unstable_by_key(|(id, _)| *id);
+        for (id, reason) in held {
+            match self.verdict(now, id, reason, ctx) {
+                Verdict::Fire { .. } => {
+                    let t = self.tracks.get_mut(&id).expect("listed");
+                    let msg = t.pending_phase.take().and_then(|(_, m)| m);
+                    out.extend(self.fire(now, id, reason, ctx, msg));
+                }
+                Verdict::Drop => self.tracks.get_mut(&id).expect("listed").pending_phase = None,
+                // Watched when it came due: a Blocked or Error waits for focus to leave (it
+                // still lasts, or a change would have cancelled it); the user saw the rest.
+                Verdict::Defer => {
+                    if ctx.suppresses(id) && !matches!(reason, Reason::Blocked | Reason::Error) {
+                        self.tracks.get_mut(&id).expect("listed").pending_phase = None;
+                    }
+                }
+            }
+        }
         out
     }
 
     /// When the app should next call [`Self::poll`], if a time-based wake-up is needed.
-    /// Waits held back only by focus have no deadline: poll again on focus change.
+    /// Waits and phases held back only by focus have no deadline: poll again on focus change.
     pub fn next_deadline(&self, ctx: Context) -> Option<Instant> {
-        self.tracks
+        let waits = self
+            .tracks
             .iter()
             .filter(|(id, _)| !ctx.suppresses(**id) && !self.muted.contains(*id))
             .filter_map(|(_, t)| {
@@ -534,8 +579,16 @@ impl Policy {
                 let hold = since + MIN_HOLD;
                 let deb = t.last_notified[Reason::Waiting.group()].map(|l| l + DEBOUNCE);
                 Some(deb.map_or(hold, |d| d.max(hold)))
-            })
-            .min()
+            });
+        let phases = self
+            .tracks
+            .iter()
+            .filter(|(id, _)| !ctx.suppresses(**id))
+            .filter_map(|(_, t)| {
+                let (reason, _) = t.pending_phase.as_ref()?;
+                Some(t.last_notified[reason.group()]? + DEBOUNCE)
+            });
+        waits.chain(phases).min()
     }
 
     pub fn unread_count(&self, worktree: &str) -> usize {
@@ -1179,6 +1232,104 @@ mod tests {
         p.set_muted(1, false);
         assert!(p.poll(t0 + ms(9000), BG).is_empty());
         assert_eq!(p.next_deadline(BG), None);
+    }
+
+    /// G10: a phase the debounce holds back is kept and fires when the debounce ends, as WAIT
+    /// does.
+    #[test]
+    fn debounced_phase_fires_when_the_debounce_ends() {
+        let (mut p, t0) = on();
+        let first = p.observe(t0, ph(1, Phase::Blocked, Some("first")), BG);
+        assert_eq!(first.len(), 1);
+        p.observe(t0 + ms(1000), ph(1, Phase::Working, None), BG);
+        assert!(p
+            .observe(t0 + ms(3000), ph(1, Phase::Blocked, Some("second")), BG)
+            .is_empty());
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(10_000)));
+        assert!(p.poll(t0 + ms(9999), BG).is_empty());
+        let n = p.poll(t0 + ms(10_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(
+            (n[0].reason, n[0].body.as_str()),
+            (Reason::Blocked, "second")
+        );
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(30_000), BG).is_empty());
+        // The matrix turned off drops what is held.
+        p.observe(t0 + ms(31_000), ph(1, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(32_000), ph(1, Phase::Blocked, None), BG)
+            .is_empty());
+        p.set_matrix(false);
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(60_000), BG).is_empty());
+    }
+
+    /// G10: only the last held phase of a session is kept; a phase that does not notify, or
+    /// `cancel_phase` (any reported change), drops it.
+    #[test]
+    fn only_the_last_debounced_phase_is_kept() {
+        let (mut p, t0) = on();
+        assert_eq!(p.observe(t0, ph(1, Phase::Blocked, None), BG).len(), 1);
+        let err = p.observe(t0 + ms(1000), ph(1, Phase::Error, Some("boom")), BG);
+        assert_eq!(err.len(), 1);
+        assert!(p
+            .observe(t0 + ms(2000), ph(1, Phase::Blocked, Some("again")), BG)
+            .is_empty());
+        assert!(p
+            .observe(t0 + ms(3000), ph(1, Phase::Error, Some("worse")), BG)
+            .is_empty());
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(11_000)));
+        // The Blocked was replaced by the Error.
+        assert!(p.poll(t0 + ms(10_000), BG).is_empty());
+        let n = p.poll(t0 + ms(11_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].reason, n[0].body.as_str()), (Reason::Error, "worse"));
+        // A silent phase (Working is off by default) drops the held one.
+        assert_eq!(p.observe(t0, ph(2, Phase::Done, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Done, None), BG)
+            .is_empty());
+        p.observe(t0 + ms(2000), ph(2, Phase::Working, None), BG);
+        // So does cancel_phase.
+        assert_eq!(p.observe(t0, ph(3, Phase::Done, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(3, Phase::Done, None), BG)
+            .is_empty());
+        p.cancel_phase(3);
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(20_000), BG).is_empty());
+    }
+
+    /// G10: a held Blocked or Error that is watched when the debounce ends fires once focus
+    /// leaves (while it lasts); a held Done the user watched is dropped. A phase held back by
+    /// focus alone is not kept here (the core owes Blocked / Error itself).
+    #[test]
+    fn debounced_phase_watched_at_expiry() {
+        let (mut p, t0) = on();
+        let watching = |id| Context {
+            focused_session: Some(id),
+            window_focused: true,
+        };
+        p.observe(t0, ph(1, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(1, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        assert!(p.poll(t0 + ms(10_000), watching(1)).is_empty());
+        assert_eq!(p.next_deadline(watching(1)), None);
+        let n = p.poll(t0 + ms(12_000), BG);
+        assert_eq!((n[0].reason, n[0].body.as_str()), (Reason::Blocked, "b"));
+        p.observe(t0, ph(2, Phase::Done, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Done, None), BG)
+            .is_empty());
+        assert!(p.poll(t0 + ms(10_000), watching(2)).is_empty());
+        assert!(p.poll(t0 + ms(12_000), BG).is_empty());
+        p.observe(t0, ph(3, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(3, Phase::Blocked, None), watching(3))
+            .is_empty());
+        assert!(p.poll(t0 + ms(20_000), BG).is_empty());
     }
 
     #[test]
