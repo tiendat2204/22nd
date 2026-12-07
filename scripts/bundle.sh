@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Assemble (and optionally sign/install) 22nd.app.
-# usage: scripts/bundle.sh [--bin-dir DIR] [--out DIR] [--icon FILE] [--no-sign]
-#                          [--install] [--install-dir DIR]
+# usage: scripts/bundle.sh [--frontend egui|gpui] [--bin-dir DIR] [--out DIR] [--icon FILE]
+#                          [--no-sign] [--install] [--install-dir DIR]
+# --frontend picks the app binary: egui (default) bundles `22nd`, gpui bundles `22nd-gpui`
+# (crates/app-gpui, its own workspace, built through crates/app-gpui/scripts/cargo.sh into
+# ${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}). Same bundle id, daemon, icon, licences
+# and signing either way. --bin-dir DIR takes both binaries from DIR instead of building.
 # The last stdout line is the bundle path; with --install, "installed <path>" precedes it.
 set -euo pipefail
 command -v cargo >/dev/null 2>&1 || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR=""
+FRONTEND="egui"
 OUT="$ROOT/target/bundle"
 ICON="$ROOT/crates/app/assets/icon/22nd.icns"
 SIGN=1
@@ -19,6 +24,7 @@ die() { echo "bundle.sh: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --frontend) FRONTEND="${2:?--frontend needs a value}"; shift 2 ;;
     --bin-dir) BIN_DIR="${2:?--bin-dir needs a value}"; shift 2 ;;
     --out) OUT="${2:?--out needs a value}"; shift 2 ;;
     --icon) ICON="${2:?--icon needs a value}"; shift 2 ;;
@@ -29,12 +35,29 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -z "$BIN_DIR" ]; then
-  (cd "$ROOT" && cargo build --release -p twenty2nd -p twenty2nd-daemon) >&2
-  BIN_DIR="$ROOT/target/release"
+case "$FRONTEND" in
+  egui) APP_BIN="22nd" ;;
+  gpui) APP_BIN="22nd-gpui" ;;
+  *) die "unknown frontend: $FRONTEND (expected egui or gpui)" ;;
+esac
+
+if [ -n "$BIN_DIR" ]; then
+  APP_SRC="$BIN_DIR/$APP_BIN"
+  DAEMON_SRC="$BIN_DIR/22nd-daemon"
+else
+  MAIN_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+  if [ "$FRONTEND" = egui ]; then
+    (cd "$ROOT" && cargo build --release -p twenty2nd -p twenty2nd-daemon) >&2
+    APP_SRC="$MAIN_TARGET/release/22nd"
+  else
+    (cd "$ROOT" && cargo build --release -p twenty2nd-daemon --bin 22nd-daemon) >&2
+    "$ROOT/crates/app-gpui/scripts/cargo.sh" build --release --bin 22nd-gpui >&2
+    APP_SRC="${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}/release/22nd-gpui"
+  fi
+  DAEMON_SRC="$MAIN_TARGET/release/22nd-daemon"
 fi
 
-for f in "$BIN_DIR/22nd" "$BIN_DIR/22nd-daemon"; do
+for f in "$APP_SRC" "$DAEMON_SRC"; do
   [ -f "$f" ] || die "missing binary: $f"
 done
 [ -f "$ICON" ] || die "missing icon: $ICON"
@@ -51,8 +74,8 @@ trap cleanup EXIT
 
 C="$TMP/Contents"
 mkdir -p "$C/MacOS" "$C/Resources/licenses"
-install -m 0755 "$BIN_DIR/22nd" "$C/MacOS/22nd"
-install -m 0755 "$BIN_DIR/22nd-daemon" "$C/MacOS/22nd-daemon"
+install -m 0755 "$APP_SRC" "$C/MacOS/$APP_BIN"
+install -m 0755 "$DAEMON_SRC" "$C/MacOS/22nd-daemon"
 cp "$ICON" "$C/Resources/22nd.icns"
 printf 'APPL????' > "$C/PkgInfo"
 
@@ -68,7 +91,7 @@ fi
 P="$C/Info.plist"
 plutil -create xml1 "$P"
 ins() { plutil -insert "$1" "-$2" "$3" "$P"; }
-ins CFBundleExecutable string 22nd
+ins CFBundleExecutable string "$APP_BIN"
 ins CFBundleIdentifier string "$BUNDLE_ID"
 ins CFBundleName string 22nd
 ins CFBundleDisplayName string 22nd
@@ -112,7 +135,7 @@ if [ "$INSTALL" -eq 1 ]; then
     codesign --verify --strict "$DEST" >/dev/null 2>&1 || die "installed copy failed signature check: $DEST"
   fi
   echo "installed $DEST"
-  if pgrep -x 22nd >/dev/null 2>&1; then
+  if pgrep -x 22nd >/dev/null 2>&1 || pgrep -x 22nd-gpui >/dev/null 2>&1; then
     echo "quit and reopen 22nd to switch to the new build (sessions are kept)"
   fi
 fi

@@ -132,3 +132,40 @@ if "$BUNDLE" --bin-dir "$TMP/nobin" --icon "$ICON" --out "$TMP/o3" --no-sign >/d
 fi
 grep -q "$TMP/nobin/22nd-daemon" "$TMP/err" || fail missing_binary_fails "path not named"
 pass missing_binary_fails
+
+# --- G12: gpui frontend ---
+GBIN="$TMP/gbin"; mkdir -p "$GBIN"
+cp /bin/echo "$GBIN/22nd-gpui"; cp /bin/echo "$GBIN/22nd-daemon"
+GAPP="$("$BUNDLE" --frontend gpui --bin-dir "$GBIN" --icon "$ICON" --out "$TMP/gpui" | tail -n1)" || true
+[ "$GAPP" = "$TMP/gpui/22nd.app" ] || fail gpui_bundle_runs_gpui_binary "last line was '$GAPP'"
+gk() { plutil -extract "$1" raw "$GAPP/Contents/Info.plist"; }
+[ "$(gk CFBundleExecutable)" = 22nd-gpui ] || fail gpui_bundle_runs_gpui_binary "CFBundleExecutable $(gk CFBundleExecutable)"
+[ "$(gk CFBundleIdentifier)" = io.github.tiendat2204.22nd ] || fail gpui_bundle_runs_gpui_binary "bundle id"
+[ "$(gk CFBundleName)" = 22nd ] && [ "$(gk CFBundleIconFile)" = 22nd ] || fail gpui_bundle_runs_gpui_binary "name/icon keys"
+for f in 22nd-gpui 22nd-daemon; do
+  [ -x "$GAPP/Contents/MacOS/$f" ] || fail gpui_bundle_runs_gpui_binary "$f missing or not executable"
+done
+[ ! -e "$GAPP/Contents/MacOS/22nd" ] || fail gpui_bundle_runs_gpui_binary "egui binary bundled too"
+[ -f "$GAPP/Contents/Resources/22nd.icns" ] && [ -s "$GAPP/Contents/Resources/licenses/LICENSE" ] \
+  || fail gpui_bundle_runs_gpui_binary "icon or licences missing"
+codesign --verify --strict "$GAPP" 2>/dev/null || fail gpui_bundle_runs_gpui_binary "codesign bundle"
+codesign --verify --strict "$GAPP/Contents/MacOS/22nd-daemon" 2>/dev/null || fail gpui_bundle_runs_gpui_binary "codesign daemon"
+gb="$(codesign -dv "$GAPP" 2>&1)"; gd="$(codesign -dv "$GAPP/Contents/MacOS/22nd-daemon" 2>&1)"
+echo "$gb" | grep -q 'Identifier=io.github.tiendat2204.22nd$' || fail gpui_bundle_runs_gpui_binary "signed bundle id"
+echo "$gb" | grep -q 'Executable=.*/Contents/MacOS/22nd-gpui$' || fail gpui_bundle_runs_gpui_binary "signed executable"
+echo "$gd" | grep -q 'Identifier=io.github.tiendat2204.22nd.daemon$' || fail gpui_bundle_runs_gpui_binary "signed daemon id"
+pass gpui_bundle_runs_gpui_binary
+
+# the gpui bin dir has no egui `22nd`; asking for egui from it names the missing binary
+if "$BUNDLE" --frontend egui --bin-dir "$GBIN" --icon "$ICON" --out "$TMP/o4" --no-sign >/dev/null 2>"$TMP/err"; then
+  fail frontend_picks_its_binary "egui from a gpui bin dir: exit 0"
+fi
+grep -q "missing binary: $GBIN/22nd$" "$TMP/err" || fail frontend_picks_its_binary "path not named"
+pass frontend_picks_its_binary
+
+if "$BUNDLE" --frontend qt --bin-dir "$GBIN" --icon "$ICON" --out "$TMP/o5" --no-sign >/dev/null 2>"$TMP/err"; then
+  fail unknown_frontend_fails "exit 0"
+fi
+grep -q "unknown frontend: qt" "$TMP/err" || fail unknown_frontend_fails "message: $(cat "$TMP/err")"
+[ ! -e "$TMP/o5" ] || fail unknown_frontend_fails "wrote output"
+pass unknown_frontend_fails
