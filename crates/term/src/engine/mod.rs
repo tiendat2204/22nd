@@ -85,7 +85,6 @@ pub(crate) trait TermEngine: Send {
     /// A hold keeps output written to the engine unparsed (alacritty buffers it in its
     /// parser), so the cursor, history and count are still from before the hold. `false` on
     /// an engine that parses held output at once (Ghostty).
-    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
     fn holds_unparsed(&self) -> bool {
         false
     }

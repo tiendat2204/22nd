@@ -427,11 +427,11 @@ pub(crate) fn parse_loop_with<S: Scan>(
                 let mut done = 0;
                 for (end, event) in events.drain(..) {
                     let end = end.clamp(done, chunk.len());
-                    engine.write(&chunk[done..end]);
+                    write_split(&mut **engine, &mut scan, &chunk[done..end]);
                     done = end;
                     scan.apply(event, &**engine);
                 }
-                engine.write(&chunk[done..]);
+                write_split(&mut **engine, &mut scan, &chunk[done..]);
                 scan.written(&**engine);
                 deadline = engine.sync_deadline();
                 drop(engine);
@@ -465,6 +465,25 @@ pub(crate) fn parse_loop_with<S: Scan>(
             notify();
         }
     }
+}
+
+/// Write `bytes` to `engine`. While it holds output unparsed, they are cut just after the
+/// `CSI ? 2026 l` that ends the hold (the exact bytes alacritty ends it at) and `scan` is told
+/// there, so what it kept back for the hold sees the screen as the hold left it, before any
+/// output that follows in the same read. An end cut across reads is not seen here (the next
+/// event or the end of the read then comes first).
+fn write_split<S: Scan>(engine: &mut dyn TermEngine, scan: &mut S, mut bytes: &[u8]) {
+    const ESU: &[u8] = b"\x1b[?2026l";
+    while engine.holds_unparsed() {
+        let Some(at) = bytes.windows(ESU.len()).position(|w| w == ESU) else {
+            break;
+        };
+        let (held, rest) = bytes.split_at(at + ESU.len());
+        engine.write(held);
+        scan.written(engine);
+        bytes = rest;
+    }
+    engine.write(bytes);
 }
 
 /// Notices a session keeps until they are taken; when full, the oldest is dropped.
@@ -1220,6 +1239,85 @@ mod tests {
                 /// Output up to the bottom row, the cursor after "line 9" on it.
                 fn filled() -> Vec<u8> {
                     [lines(0..9), b"line 9".to_vec()].concat()
+                }
+
+                /// The hold's start, with a newline that scrolls the screen by one; its end.
+                const H: &[u8] = b"\x1b[?2026h\r\n";
+                const L: &[u8] = b"\x1b[?2026l";
+                const B: &[u8] = b"\x1b]133;B\x07";
+                const C: &[u8] = b"\x1b]133;C\x07";
+
+                /// The marks (as [`marks`]) once `reads` after [`filled`] went through the
+                /// loop and the output ended.
+                fn marks_after(reads: &[&[u8]]) -> Vec<(i32, String)> {
+                    let (tx, term, tracked, thread) = start();
+                    tx.send(filled()).unwrap();
+                    for read in reads {
+                        tx.send(read.to_vec()).unwrap();
+                    }
+                    drop(tx);
+                    thread.join().unwrap();
+                    marks(&term, &tracked)
+                }
+
+                fn at(line: i32, text: &str) -> (i32, String) {
+                    (line, text.to_owned())
+                }
+
+                /// Output after the hold's end in the same read (type-ahead echoed and run,
+                /// the command's output) leaves the mark on the prompt, not below it.
+                #[test]
+                fn output_after_the_hold_in_the_same_read_leaves_the_mark_on_the_prompt() {
+                    let after = b"ls\r\nout1\r\nout2\r\n";
+                    let plain = [H, A, b"$ ", L, after].concat();
+                    assert_eq!(marks_after(&[&plain]), [at(1, "$ ls")], "no event after");
+                    let marked = [H, A, b"$ ", B, L, b"ls\r\n", C, b"out1\r\nout2\r\n"].concat();
+                    assert_eq!(marks_after(&[&marked]), [at(1, "$ ls")], "133;C after");
+                    // The next frame held again in the same read, with its own prompt.
+                    let two = [H, A, b"$ ", L, after, H, A, b"$ ", L].concat();
+                    assert_eq!(
+                        marks_after(&[&two]),
+                        [at(0, "$ ls"), at(4, "$")],
+                        "two frames"
+                    );
+                }
+
+                /// Two prompts inside one hold: Ghostty marks both. alacritty has parsed
+                /// neither when the second arrives, so only the last is marked (G31 limit).
+                #[test]
+                fn two_prompts_in_one_hold() {
+                    let both = [H, A, b"$ \r\n", A, b"$ ", L].concat();
+                    let want = if $kind == EngineKind::Alacritty {
+                        vec![at(4, "$")]
+                    } else {
+                        vec![at(3, "$"), at(4, "$")]
+                    };
+                    assert_eq!(marks_after(&[&both]), want);
+                }
+
+                /// The output ends (the session exits) with the hold still open: the hold is
+                /// released and the mark kept.
+                #[test]
+                fn a_hold_open_when_the_output_ends_keeps_the_mark() {
+                    assert_eq!(marks_after(&[&[H, A, b"$ "].concat()]), [at(4, "$")]);
+                }
+
+                /// RIS inside the hold drops the mark kept back for it, as it drops the
+                /// others.
+                #[test]
+                fn a_reset_inside_the_hold_drops_the_kept_mark() {
+                    let ris = [H, A, b"$ \x1bc", L].concat();
+                    assert_eq!(marks_after(&[&ris]), []);
+                }
+
+                /// A hold whose end is cut across reads settles at the next event in the
+                /// read it ended in (here 133;B, at the end of the prompt), not at the end
+                /// of that read.
+                #[test]
+                fn a_hold_ended_across_reads_settles_at_the_next_event() {
+                    let first = [H, A, b"$ \x1b[?20"].concat();
+                    let second = [&b"26l"[..], B, b"ls\r\nout1\r\nout2\r\n"].concat();
+                    assert_eq!(marks_after(&[&first, &second]), [at(1, "$ ls")]);
                 }
 
                 /// The shell redraws its prompt inside a hold, with a newline before the
