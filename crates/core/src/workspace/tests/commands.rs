@@ -825,6 +825,197 @@ mod palette {
         assert!(a.settings_touched, "merge keeps it");
     }
 
+    /// Pick the row whose target is `target` for query `q` (by index, as Enter would).
+    fn pick_row(r: &mut Rig, q: &str, target: &Target) {
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query(q);
+        let rows = r.core.launcher_rows();
+        let idx = rows
+            .iter()
+            .position(|x| &x.entry.target == target)
+            .unwrap_or_else(|| panic!("no row for {target:?} under {q:?}"));
+        assert_eq!(rows[idx].section, Section::Settings);
+        let mut guard = 0;
+        while r.core.launcher.as_ref().unwrap().selected() != idx {
+            r.core.launcher_key(LauncherKey::Down, true);
+            guard += 1;
+            assert!(guard < 400, "never reached the row");
+        }
+        let fx = r.core.launcher_accept();
+        assert!(fx.settings_touched && fx.repaint);
+        assert!(r.core.launcher.is_none());
+    }
+
+    /// G7: "Change Theme…" rows choose a theme for its list, refresh the prefs (the theme
+    /// pair the frontend paints with) and save `settings.json`.
+    #[test]
+    fn picking_a_theme_row_applies_and_persists() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let root = r.core.settings_root.clone().expect("rig root");
+        // A query lists at most `PER_SECTION` rows a section, so each list is typed for.
+        r.run(Command::OpenLauncher);
+        for (q, want) in [
+            ("dark theme", "Dark theme: 22nd Dark"),
+            ("light theme", "Light theme: 22nd Light"),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let current: Vec<&str> = section(&rows, Section::Settings)
+                .iter()
+                .filter(|x| x.entry.detail == "current")
+                .map(|x| x.entry.label.as_str())
+                .collect();
+            assert_eq!(current, [want], "{q}");
+        }
+        r.core.launcher = None;
+        pick_row(
+            &mut r,
+            "dark theme moss",
+            &Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned(),
+            }),
+        );
+        pick_row(
+            &mut r,
+            "light theme paper",
+            &Target::Setting(SettingAction::Theme {
+                dark: false,
+                id: "paper".to_owned(),
+            }),
+        );
+        {
+            let s = lock_settings(&r.core.settings);
+            assert_eq!(
+                (s.dark_theme.as_str(), s.light_theme.as_str()),
+                ("moss", "paper")
+            );
+        }
+        let tint = lock_settings(&r.core.settings).tint_with_theme;
+        let pair = twenty2nd_design::themes::pair("moss", "paper", tint);
+        assert_eq!(r.core.prefs.themes, pair, "the prefs follow at once");
+        assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+        r.core.save_settings_now();
+        let saved = Settings::load(&root);
+        assert_eq!(
+            (saved.dark_theme.as_str(), saved.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        // The rows now mark the new themes.
+        r.run(Command::OpenLauncher);
+        for (q, label) in [
+            ("dark theme moss", "Dark theme: Moss"),
+            ("light theme paper", "Light theme: Paper"),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let row = rows.iter().find(|x| x.entry.label == label).expect(label);
+            assert_eq!(row.entry.detail, "current", "{q}");
+        }
+    }
+
+    /// An imported theme is listed and chosen like a built-in; Copy Debug Info still shows
+    /// only its `imported-<slug>` id (E6 M1), never the file's path.
+    #[test]
+    fn an_imported_theme_row_applies() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let src = crate::test_env::tempdir();
+        let path = src.path().join("Palette G7 Dusk");
+        std::fs::write(
+            &path,
+            "background = #14101a
+",
+        )
+        .unwrap();
+        let root = r.core.settings_root.clone().expect("rig root");
+        let got = crate::prefs::theme_store::ThemeStore::new(&root)
+            .import(&path)
+            .unwrap();
+        assert_eq!(got.id, "imported-palette-g7-dusk");
+        pick_row(
+            &mut r,
+            "dark theme palette g7 dusk",
+            &Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: got.id.clone(),
+            }),
+        );
+        assert_eq!(lock_settings(&r.core.settings).dark_theme, got.id);
+        r.core.save_settings_now();
+        assert_eq!(Settings::load(&root).dark_theme, got.id);
+        let info = r.core.debug_info();
+        assert!(
+            info.contains("dark_theme: imported-palette-g7-dusk"),
+            "{info}"
+        );
+        assert!(!info.contains(&src.path().display().to_string()), "{info}");
+        twenty2nd_design::themes::unregister_imported(&got.id);
+    }
+
+    /// The theme rows do not take the first place from the queries the gpui tests type, and
+    /// a theme's name selects its row.
+    #[test]
+    fn theme_rows_leave_other_settings_first() {
+        use crate::prefs::settings::Scheme;
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        for (q, want) in [
+            (
+                "colour scheme light",
+                SettingAction::Set(EnumValue::Scheme(Scheme::Light)),
+            ),
+            (
+                "cursor style underline",
+                SettingAction::Set(EnumValue::CursorStyle(CursorStyle::Underline)),
+            ),
+            (
+                "toggle tint with theme",
+                SettingAction::Toggle(BoolKey::TintWithTheme),
+            ),
+            // And a theme's own name picks it first.
+            (
+                "dark theme moss",
+                SettingAction::Theme {
+                    dark: true,
+                    id: "moss".to_owned(),
+                },
+            ),
+            (
+                "light theme paper",
+                SettingAction::Theme {
+                    dark: false,
+                    id: "paper".to_owned(),
+                },
+            ),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let at = r.core.launcher.as_ref().unwrap().selected();
+            assert_eq!(rows[at].entry.target, Target::Setting(want), "{q}");
+        }
+    }
+
+    /// egui (`Features::NONE`): no theme rows, nor any other setting row.
+    #[test]
+    fn egui_gets_no_theme_rows() {
+        let mut r = Rig::new();
+        assert_eq!(r.core.features, Features::NONE);
+        r.run(Command::OpenLauncher);
+        for q in ["theme", "dark theme", "light theme moss", "22nd"] {
+            r.core.launcher_set_query(q);
+            assert!(
+                r.core
+                    .launcher_rows()
+                    .iter()
+                    .all(|x| !matches!(x.entry.target, Target::Setting(_))),
+                "{q}"
+            );
+        }
+    }
+
     #[test]
     fn picking_the_update_channel_checks_now() {
         let mut r = Rig::new();

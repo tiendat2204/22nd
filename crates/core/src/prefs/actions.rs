@@ -5,8 +5,12 @@
 //! Every boolean and every choice setting has rows; the ones left out are listed in the
 //! `settings_fields_are_covered` test (versions, theme ids, the last update check, unknown
 //! keys, and the sliders: font size, inactive dimming, quota warning level).
+//!
+//! G7 (Rex's "Change Theme…"): after them, "Dark theme: <name>" and "Light theme: <name>" for
+//! every theme in the registry (built-in and imported), as the Themes page lists them.
 
 use twenty2nd_design::icons::Icon;
+use twenty2nd_design::themes::{builtins, find, imported, ThemeDef};
 
 use crate::launcher::{Entry, Target};
 use crate::prefs::app_icon::AppIcon;
@@ -283,20 +287,63 @@ impl EnumValue {
 }
 
 /// One setting change the palette offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingAction {
     /// Flip a boolean setting.
     Toggle(BoolKey),
     /// Choose one value of a choice setting.
     Set(EnumValue),
+    /// G7: choose the theme `id` for the Dark (`dark`) or the Light list, as a card on the
+    /// Themes page does (`theme_store::choose`).
+    Theme { dark: bool, id: String },
+}
+
+/// A theme row's label: "Dark theme: Moss", "Light theme: Paper".
+fn theme_label(dark: bool, name: &str) -> String {
+    let list = if dark { "Dark" } else { "Light" };
+    format!("{list} theme: {name}")
 }
 
 /// Every setting action as a launcher entry: the toggles ("Toggle status on tabs", empty
 /// detail: the view may show the state as an unsearched hint), then each choice's values
-/// ("Pane header: On hover", detail "current" on the value `s` holds, else empty). The
-/// Interface style values are listed only where Glass is supported, as in the Settings window.
+/// ("Pane header: On hover", detail "current" on the value `s` holds, else empty), then the
+/// theme rows of every registered theme ([`theme_entries`]). The Interface style values are
+/// listed only where Glass is supported, as in the Settings window.
 pub fn setting_entries(s: &Settings) -> Vec<Entry> {
-    setting_entries_for(s, crate::glass::supported())
+    let mut out = setting_entries_for(s, crate::glass::supported());
+    let themes: Vec<ThemeDef> = builtins().iter().copied().chain(imported()).collect();
+    out.extend(theme_entries(s, &themes));
+    out
+}
+
+/// G7: one row per theme of `themes` (the registry: built-ins, then imported themes by name),
+/// the Dark list's first: "Dark theme: <name>" or "Light theme: <name>", by the theme's own
+/// list. Detail "current" on the theme each list uses: the stored id when `themes` holds it in
+/// that list, else the list's default (22nd Dark, 22nd Light), as the theme pair falls back.
+pub fn theme_entries(s: &Settings, themes: &[ThemeDef]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for dark in [true, false] {
+        let list: Vec<&ThemeDef> = themes.iter().filter(|d| d.theme.dark == dark).collect();
+        let stored = if dark { &s.dark_theme } else { &s.light_theme };
+        let default = if dark { "22nd-dark" } else { "22nd-light" };
+        let on = if list.iter().any(|d| d.id == stored.as_str()) {
+            stored.as_str()
+        } else {
+            default
+        };
+        out.extend(list.into_iter().map(|d| Entry {
+            target: Target::Setting(SettingAction::Theme {
+                dark,
+                id: d.id.to_owned(),
+            }),
+            icon: Icon::Settings,
+            label: theme_label(dark, d.theme.name),
+            detail: if d.id == on { "current" } else { "" }.to_owned(),
+            hint: String::new(),
+            state: None,
+        }));
+    }
+    out
 }
 
 /// [`setting_entries`] with Glass support given (`glass`: list the Interface style values).
@@ -326,9 +373,19 @@ pub fn setting_entries_for(s: &Settings, glass: bool) -> Vec<Entry> {
     toggles.chain(values).collect()
 }
 
-/// Apply `a` to `s` (the caller saves and tells the views, as for the Settings window).
+/// Apply `a` to `s` (the caller saves and tells the views, as for the Settings window). A
+/// theme that is not registered, or is in the other list, changes nothing.
 pub fn apply(s: &mut Settings, a: SettingAction) {
     match a {
+        SettingAction::Theme { dark, id } => {
+            if find(&id).is_some_and(|t| t.dark == dark) {
+                if dark {
+                    s.dark_theme = id;
+                } else {
+                    s.light_theme = id;
+                }
+            }
+        }
         SettingAction::Toggle(k) => {
             let slot = k.slot(s);
             *slot = !*slot;
@@ -433,12 +490,14 @@ mod tests {
                 EnumValue::UpdateChannel(_) => "update_channel",
                 EnumValue::UndoCloseSecs(_) => "undo_close_secs",
             },
+            SettingAction::Theme { dark: true, .. } => "dark_theme",
+            SettingAction::Theme { dark: false, .. } => "light_theme",
         }
     }
 
     fn action(e: &Entry) -> SettingAction {
-        match e.target {
-            Target::Setting(a) => a,
+        match &e.target {
+            Target::Setting(a) => a.clone(),
             ref other => panic!("{other:?}"),
         }
     }
@@ -525,8 +584,9 @@ mod tests {
 
     #[test]
     fn settings_fields_are_covered() {
-        // Deliberately not in the palette: versions, theme ids (the Themes page), the last
-        // update check, unknown keys (`extra`, flattened into the top level), and the sliders.
+        // Deliberately not in the palette: versions, theme ids (the Themes page; G7's theme
+        // rows list the registry, not `setting_entries_for`), the last update check, unknown
+        // keys (`extra`, flattened into the top level), and the sliders.
         const LEFT_OUT: &[&str] = &[
             "version",
             "dark_theme",
@@ -619,10 +679,9 @@ mod tests {
             setting_entries_for(&s, false).len() + 2,
             setting_entries_for(&s, true).len()
         );
-        assert_eq!(
-            setting_entries(&s),
-            setting_entries_for(&s, crate::glass::supported())
-        );
+        // `setting_entries` is these, then the theme rows (G7).
+        let fixed = setting_entries_for(&s, crate::glass::supported());
+        assert_eq!(setting_entries(&s)[..fixed.len()], fixed[..]);
     }
 
     #[test]
@@ -644,6 +703,210 @@ mod tests {
             }
             assert!(drawn(v.setting()), "{v:?}: {}", v.setting());
         }
+    }
+
+    /// A theme not in the registry, standing for an imported one.
+    fn fake_imported(id: &'static str, name: &'static str, dark: bool) -> ThemeDef {
+        let mut theme = if dark {
+            twenty2nd_design::theme::dark().clone()
+        } else {
+            twenty2nd_design::theme::light().clone()
+        };
+        theme.name = name;
+        ThemeDef {
+            id,
+            theme: Box::leak(Box::new(theme)),
+        }
+    }
+
+    /// G7: "Dark theme: <name>" for each dark theme and "Light theme: <name>" for each light
+    /// one, built-ins then imported; "current" on the one each list uses.
+    #[test]
+    fn theme_rows_list_every_theme_and_mark_current() {
+        let mut themes: Vec<ThemeDef> = twenty2nd_design::themes::builtins().to_vec();
+        themes.push(fake_imported("imported-g7-night", "G7 Night", true));
+        themes.push(fake_imported("imported-g7-day", "G7 Day", false));
+        let s = Settings {
+            dark_theme: "moss".to_owned(),
+            ..Settings::default()
+        };
+        let rows = theme_entries(&s, &themes);
+        assert_eq!(rows.len(), themes.len(), "one row per theme");
+        for d in &themes {
+            let list = if d.theme.dark { "Dark" } else { "Light" };
+            let label = format!("{list} theme: {}", d.theme.name);
+            let row = rows
+                .iter()
+                .find(|e| e.label == label)
+                .unwrap_or_else(|| panic!("{label}"));
+            assert_eq!(
+                action(row),
+                SettingAction::Theme {
+                    dark: d.theme.dark,
+                    id: d.id.to_owned()
+                }
+            );
+            assert_eq!(row.icon, Icon::Settings);
+        }
+        let current: Vec<&str> = rows
+            .iter()
+            .filter(|e| e.detail == "current")
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(current, ["Dark theme: Moss", "Light theme: 22nd Light"]);
+        // Dark rows first, in the Themes page's order.
+        let first_light = rows
+            .iter()
+            .position(|e| e.label.starts_with("Light"))
+            .unwrap();
+        assert!(rows[..first_light]
+            .iter()
+            .all(|e| e.label.starts_with("Dark")));
+        assert!(rows[first_light..]
+            .iter()
+            .all(|e| e.label.starts_with("Light")));
+        assert_eq!(rows[0].label, "Dark theme: 22nd Dark");
+        // An imported theme in use is marked; a stored id from the other list, or one no
+        // longer there, marks the list's default (as the theme pair reads it).
+        let s = Settings {
+            dark_theme: "paper".to_owned(),
+            light_theme: "imported-g7-day".to_owned(),
+            ..Settings::default()
+        };
+        let current: Vec<String> = theme_entries(&s, &themes)
+            .into_iter()
+            .filter(|e| e.detail == "current")
+            .map(|e| e.label)
+            .collect();
+        assert_eq!(current, ["Dark theme: 22nd Dark", "Light theme: G7 Day"]);
+        let s = Settings {
+            light_theme: "imported-gone".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            theme_entries(&s, &themes)
+                .iter()
+                .find(|e| e.detail == "current" && e.label.starts_with("Light"))
+                .unwrap()
+                .label,
+            "Light theme: 22nd Light"
+        );
+    }
+
+    /// The palette's settings rows end with the theme rows of every registered theme.
+    #[test]
+    fn setting_entries_end_with_the_registry_themes() {
+        let s = Settings::default();
+        let all = setting_entries(&s);
+        let fixed = setting_entries_for(&s, crate::glass::supported());
+        assert_eq!(all[..fixed.len()], fixed[..]);
+        let themes: Vec<&Entry> = all[fixed.len()..].iter().collect();
+        assert!(themes
+            .iter()
+            .all(|e| matches!(action(e), SettingAction::Theme { .. })));
+        for d in twenty2nd_design::themes::builtins() {
+            assert!(
+                themes.iter().any(|e| action(e)
+                    == SettingAction::Theme {
+                        dark: d.theme.dark,
+                        id: d.id.to_owned()
+                    }),
+                "{}",
+                d.id
+            );
+        }
+    }
+
+    #[test]
+    fn apply_theme_sets_its_list_only() {
+        let mut s = Settings::default();
+        apply(
+            &mut s,
+            SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned(),
+            },
+        );
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "22nd-light")
+        );
+        apply(
+            &mut s,
+            SettingAction::Theme {
+                dark: false,
+                id: "paper".to_owned(),
+            },
+        );
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        // Only the theme fields changed.
+        assert_eq!(
+            Settings {
+                dark_theme: "22nd-dark".to_owned(),
+                light_theme: "22nd-light".to_owned(),
+                ..s.clone()
+            },
+            Settings::default()
+        );
+        // A theme of the other list, or one not registered, changes nothing (as the Themes
+        // page's `choose`).
+        let before = s.clone();
+        for (dark, id) in [(true, "paper"), (false, "moss"), (true, "no-such-theme")] {
+            apply(
+                &mut s,
+                SettingAction::Theme {
+                    dark,
+                    id: id.to_owned(),
+                },
+            );
+            assert_eq!(s, before, "{id}");
+        }
+        // The rows follow.
+        let rows = theme_entries(&s, twenty2nd_design::themes::builtins());
+        let detail = |label: &str| {
+            rows.iter()
+                .find(|e| e.label == label)
+                .unwrap()
+                .detail
+                .clone()
+        };
+        assert_eq!(detail("Dark theme: Moss"), "current");
+        assert_eq!(detail("Light theme: Paper"), "current");
+        assert_eq!(detail("Dark theme: 22nd Dark"), "");
+    }
+
+    /// An imported theme (registered by the theme store) is listed and can be chosen.
+    #[test]
+    fn imported_theme_has_rows_and_applies() {
+        use crate::prefs::theme_store::ThemeStore;
+        use crate::test_env::tempdir;
+        let (root, src) = (tempdir(), tempdir());
+        let path = src.path().join("Actions G7 Imported");
+        std::fs::write(&path, "background = #101418\n").unwrap();
+        let got = ThemeStore::new(root.path()).import(&path).unwrap();
+        assert_eq!(got.id, "imported-actions-g7-imported");
+        let rows = setting_entries(&Settings::default());
+        let row = rows
+            .iter()
+            .find(|e| e.label == "Dark theme: Actions G7 Imported")
+            .expect("the imported theme's row");
+        assert_eq!(row.detail, "");
+        let mut s = Settings::default();
+        apply(&mut s, action(row));
+        assert_eq!(s.dark_theme, got.id);
+        let rows = setting_entries(&s);
+        assert_eq!(
+            rows.iter()
+                .find(|e| e.label == "Dark theme: Actions G7 Imported")
+                .unwrap()
+                .detail,
+            "current"
+        );
+        // Imports register process-wide: don't leave this one behind for other tests.
+        twenty2nd_design::themes::unregister_imported(&got.id);
     }
 
     #[test]
