@@ -499,6 +499,42 @@ fn triple_click_selects_the_line() {
     let (x, y) = cell_center(&mut h, &view, 2, 2);
     h.multi_click(x, y, 3);
     assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    // A fourth click (AppKit keeps counting) still selects the line.
+    h.set_clipboard("kept");
+    h.multi_click(x, y, 4);
+    assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a word selection dropped mid-drag (here the program switched to the alternate
+/// screen, which no selection survives) comes back by words from the press cell as the
+/// drag goes on, not as a character selection.
+#[test]
+fn a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let rows = ["alpha beta gamma", "delta epsilon"];
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&rows, 0));
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 7, 0);
+    h.multi_click(x, y, 1);
+    h.press(x, y, 2);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&rows, 0);
+        s.alt_screen = true;
+    });
+    let (tx, ty) = cell_center(&mut h, &view, 8, 1);
+    h.move_pressed(tx, ty);
+    h.release(tx, ty, 2);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some(
+            "beta gamma
+delta epsilon"
+        )
+    );
     assert_eq!(written(&h, id), b"");
 }
 

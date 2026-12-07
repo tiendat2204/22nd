@@ -878,6 +878,37 @@ mod tests {
         assert_eq!(sel.text(), "b1\na2");
     }
 
+    /// gpui's drag reads the backend's newest screen, which may have scrolled since the last
+    /// frame: following it before `drag_to` reads the pointer's cell against the new lines
+    /// (without, the head would land two lines off), and following it again in the next frame
+    /// changes nothing.
+    #[test]
+    fn drag_on_a_newer_screen_after_follow_reads_the_new_lines() {
+        let s0 = live(&["a1", "a2", "a3", "a4", "$ "]);
+        let s1 = live(&["a3", "a4", "o1", "o2", "$ "]);
+        let mut plain = Anchored::start(&s0, (0, 1));
+        let mut word = Anchored::by_unit(&s0, (0, 1), Unit::Word).unwrap();
+        for sel in [&mut plain, &mut word] {
+            assert!(sel.follow(&s1));
+            // The pointer is over "a4", row 1 of the newer screen.
+            sel.drag_to(&s1, (1, 1));
+            assert_eq!(
+                sel.text(),
+                "a2
+a3
+a4"
+            );
+            assert!(sel.follow(&s1));
+            assert_eq!(
+                sel.text(),
+                "a2
+a3
+a4"
+            );
+            assert_eq!(sel.visible(), Some(((0, 0), (1, 1))));
+        }
+    }
+
     #[test]
     fn row_span_covers_middle_rows_fully() {
         assert_eq!(row_span((2, 0), (1, 2), 0, 5), Some(2..5));

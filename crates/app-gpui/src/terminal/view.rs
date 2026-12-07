@@ -202,8 +202,9 @@ pub struct TerminalView {
     blur: Option<Subscription>,
     /// The input method's composition (the preedit core draws is `state.preedit`).
     ime: ImeModel,
-    /// The cell a left press started on, while the button is down.
-    press: Option<Point>,
+    /// The cell a left press started on, while the button is down, and the unit a double- or
+    /// triple-click selects (G4; `None` for a single click).
+    press: Option<(Point, Option<Unit>)>,
     /// The pane, last frame (window coordinates): what "hovered" means for the wheel.
     bounds: Option<Bounds<Pixels>>,
     /// The cursor cell, last frame (where the candidate window goes).
@@ -917,15 +918,16 @@ impl TerminalView {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.take_keys(window, cx);
         let screen = self.backend.screen(self.id);
-        self.press = screen
-            .as_ref()
-            .and_then(|s| self.cell_under(ev.position, s));
         let unit = match ev.click_count {
             2 => Some(Unit::Word),
             n if n >= 3 => Some(Unit::Line),
             _ => None,
         };
-        if let (Some(screen), Some(at), Some(unit)) = (screen, self.press, unit) {
+        let at = screen
+            .as_ref()
+            .and_then(|s| self.cell_under(ev.position, s));
+        self.press = at.map(|at| (at, unit));
+        if let (Some(screen), Some(at), Some(unit)) = (screen, at, unit) {
             self.with_state(|_, st| st.selection = Anchored::by_unit(&screen, at, unit));
         }
         cx.notify();
@@ -988,9 +990,15 @@ impl TerminalView {
     /// the pane, clamped to the grid by `cell_at` (as egui). A drag that never leaves its press
     /// cell selects nothing (egui's click), so a one-cell selection cannot be made by mouse.
     /// A double- or triple-click selection already exists here, and `drag_to` extends it by
-    /// words or lines.
+    /// words or lines; if it was dropped mid-drag, it is rebuilt by the same unit from the
+    /// press cell, never as a character selection.
+    ///
+    /// The screen read here can be newer than the last frame's (the daemon mirror moves
+    /// between frames), so the selection first follows it, as `prepare` does, and is dropped
+    /// when the move cannot be matched; otherwise the pointer's cell would be read against
+    /// the old frame's lines.
     pub fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(press) = self.press else {
+        let Some((press, unit)) = self.press else {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -1002,18 +1010,23 @@ impl TerminalView {
         let Some(at) = self.cell_under(ev.position, &screen) else {
             return;
         };
-        let changed = self.with_state(|_, st| match &mut st.selection {
-            Some(sel) => {
-                sel.drag_to(&screen, at);
-                true
+        let changed = self.with_state(|_, st| {
+            if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
+                st.selection = None;
             }
-            None if at != press => {
-                let mut sel = Anchored::start(&screen, press);
-                sel.drag_to(&screen, at);
-                st.selection = Some(sel);
-                true
+            if st.selection.is_none() {
+                st.selection = match unit {
+                    Some(unit) => Anchored::by_unit(&screen, press, unit),
+                    None => (at != press).then(|| Anchored::start(&screen, press)),
+                };
             }
-            None => false,
+            match &mut st.selection {
+                Some(sel) => {
+                    sel.drag_to(&screen, at);
+                    true
+                }
+                None => false,
+            }
         });
         if changed == Some(true) {
             cx.notify();
