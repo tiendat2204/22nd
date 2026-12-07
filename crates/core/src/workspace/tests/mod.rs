@@ -8,3 +8,4 @@ mod groups;
 mod models;
 mod rig;
 mod sessions;
+mod undo_close;

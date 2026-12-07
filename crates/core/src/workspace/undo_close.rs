@@ -5,12 +5,16 @@
 //! Scaffold (A0): the entry points, no-ops; R1 / R5 fill them (acting only with the flag on).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use twenty2nd_proto::SessionId;
 
-use crate::workspace::commands::Effects;
+use crate::jobs::{JobHandle, JobPoll};
+use crate::models::tabs::session_name;
+use crate::workspace::commands::{lock_settings, Effects};
 use crate::workspace::core::WorkspaceCore;
+use crate::workspace::dialogs::already_gone;
 use crate::workspace::groups::{GroupId, WorktreeTabs};
 use crate::workspace::panes::{Dir, Node, PaneId, Tab};
 
@@ -120,9 +124,14 @@ impl UndoStack {
     /// the way are dropped without releasing their sessions: callers run `expire_undo` first
     /// (which reports them), or accept the daemon's own deadline as the only reaper.
     pub fn pop(&mut self, now: Instant, epoch: u64) -> Option<Closed> {
+        self.pop_entry(now, epoch).map(|(c, _)| c)
+    }
+
+    /// [`Self::pop`] with the item's deadline (to push it back unchanged).
+    pub fn pop_entry(&mut self, now: Instant, epoch: u64) -> Option<(Closed, Instant)> {
         while let Some(e) = self.items.pop() {
             if e.epoch == epoch && e.deadline > now {
-                return Some(e.closed);
+                return Some((e.closed, e.deadline));
             }
         }
         None
@@ -348,24 +357,375 @@ pub fn restore(
     Some(pane)
 }
 
-/// What Undo Close keeps between closes (R1 / R5 fill it).
-#[derive(Debug, Default)]
-pub struct UndoState {}
+/// Parks asked for one tab (a pane closed, or each pane of a closed tab), with the tab as it
+/// was when the first was asked; the panes leave the layout once every park has answered.
+struct Parking {
+    worktree: PathBuf,
+    group: GroupId,
+    tab_index: usize,
+    tab: Tab,
+    epoch: Option<u64>,
+    deadline: Instant,
+    jobs: Vec<(SessionId, JobHandle<anyhow::Result<()>>)>,
+    done: Vec<(SessionId, anyhow::Result<()>)>,
+}
+
+/// An item being reopened: its sessions are unparked off the UI thread.
+struct Unparking {
+    closed: Closed,
+    deadline: Instant,
+    epoch: Option<u64>,
+    job: JobHandle<Vec<(SessionId, anyhow::Result<()>)>>,
+}
+
+/// What Undo Close keeps between closes.
+#[derive(Default)]
+pub struct UndoState {
+    stack: UndoStack,
+    parking: Vec<Parking>,
+    unparking: Vec<Unparking>,
+    /// The newest item that expired unopened: ⇧⌘T on an empty stack says it is gone.
+    expired: Option<String>,
+}
+
+impl UndoState {
+    /// Closed items that can be reopened.
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// A park or unpark is on its way.
+    pub fn busy(&self) -> bool {
+        !self.parking.is_empty() || !self.unparking.is_empty()
+    }
+
+    fn asked(&self, id: SessionId) -> bool {
+        self.parking
+            .iter()
+            .any(|p| p.jobs.iter().any(|(s, _)| *s == id) || p.done.iter().any(|(s, _)| *s == id))
+    }
+}
+
+impl UndoStack {
+    /// The label of the newest item past its deadline.
+    fn newest_expired(&self, now: Instant) -> Option<String> {
+        self.items
+            .iter()
+            .rev()
+            .find(|e| e.deadline <= now)
+            .map(|e| e.closed.label().to_owned())
+    }
+}
+
+/// The tab holding `session`: its worktree, group, index and a copy.
+fn find_tab(
+    layout: &crate::workspace::layout::LayoutFile,
+    session: SessionId,
+) -> Option<(PathBuf, GroupId, usize, Tab)> {
+    layout.worktrees.iter().find_map(|(path, wt)| {
+        wt.groups().into_iter().find_map(|g| {
+            let i = g
+                .tabs
+                .iter()
+                .position(|t| t.leaves().iter().any(|(_, s)| *s == session))?;
+            Some((path.clone(), g.id, i, g.tabs[i].clone()))
+        })
+    })
+}
 
 impl WorkspaceCore {
+    /// Closing `id` with Undo Close on (`kill` checks `Features::undo_close` first): park it
+    /// for `Settings::undo_close_secs` on `kill_jobs` instead of killing it. False when it
+    /// must be killed as today: the setting is 0, the epoch is unknown, the session has
+    /// exited or is not in the layout, or a kill is already on its way.
+    pub(crate) fn try_park(&mut self, id: SessionId) -> bool {
+        let secs = lock_settings(&self.settings).undo_close_secs;
+        if secs == 0 || self.epoch.is_none() || self.closing.iter().any(|c| c.id == id) {
+            return false;
+        }
+        if self.undo.asked(id) {
+            return true;
+        }
+        if self.infos.get(&id).is_some_and(|i| i.exit.is_some()) {
+            return false;
+        }
+        let Some((worktree, group, tab_index, tab)) = find_tab(&self.layout, id) else {
+            return false;
+        };
+        let ttl = Duration::from_secs(secs.into());
+        let backend = Arc::clone(&self.scoped);
+        let job = self.kill_jobs.spawn(move || backend.park(id, ttl));
+        let leaf = tab.leaves().into_iter().find(|(_, s)| *s == id);
+        // Another pane of the same tab being parked (a tab close parks each pane): one item.
+        let batch = self.undo.parking.iter_mut().find(|p| {
+            p.worktree == worktree
+                && p.epoch == self.epoch
+                && p.tab.leaves().iter().any(|l| Some(*l) == leaf)
+        });
+        match batch {
+            Some(p) => p.jobs.push((id, job)),
+            None => self.undo.parking.push(Parking {
+                worktree,
+                group,
+                tab_index,
+                tab,
+                epoch: self.epoch,
+                deadline: Instant::now() + ttl,
+                jobs: vec![(id, job)],
+                done: Vec::new(),
+            }),
+        }
+        self.sessions_gen += 1;
+        self.typing.retain(|t| t.id != id);
+        true
+    }
+
+    /// Finish parks and unparks (from `poll_closing`, with `Features::undo_close` on).
+    pub(crate) fn poll_undo(&mut self) {
+        for p in &mut self.undo.parking {
+            let Parking { jobs, done, .. } = p;
+            jobs.retain_mut(|(id, h)| match h.poll() {
+                JobPoll::Pending => true,
+                JobPoll::Ready(r) => {
+                    done.push((*id, r));
+                    false
+                }
+                JobPoll::Gone => {
+                    done.push((*id, Err(anyhow::anyhow!("the park did not finish"))));
+                    false
+                }
+            });
+        }
+        let (finished, waiting): (Vec<Parking>, Vec<Parking>) =
+            std::mem::take(&mut self.undo.parking)
+                .into_iter()
+                .partition(|p| p.jobs.is_empty());
+        self.undo.parking = waiting;
+        for p in finished {
+            self.finish_park(p);
+        }
+        if self.undo.unparking.is_empty() {
+            return;
+        }
+        // A sessions poll in flight may list a session as it comes back, before it is in
+        // the layout again (it would be adopted as a tab of its own): drop such polls.
+        self.sessions_gen += 1;
+        let mut ready = Vec::new();
+        self.undo.unparking.retain_mut(|u| match u.job.poll() {
+            JobPoll::Pending => true,
+            JobPoll::Ready(r) => {
+                ready.push((u.closed.clone(), u.deadline, u.epoch, r));
+                false
+            }
+            JobPoll::Gone => {
+                let r = u
+                    .closed
+                    .sessions()
+                    .into_iter()
+                    .map(|id| (id, Err(anyhow::anyhow!("the unpark did not finish"))))
+                    .collect();
+                ready.push((u.closed.clone(), u.deadline, u.epoch, r));
+                false
+            }
+        });
+        for (closed, deadline, epoch, results) in ready {
+            if epoch == self.epoch {
+                self.finish_unpark(closed, deadline, results);
+            }
+        }
+    }
+
+    /// Every park of `p` answered: parked panes leave the layout and become one item (the
+    /// whole tab) or one per pane; a refused park falls back to a kill.
+    fn finish_park(&mut self, p: Parking) {
+        let Some(epoch) = p.epoch.filter(|_| p.epoch == self.epoch) else {
+            return;
+        };
+        let mut parked = Vec::new();
+        for (id, r) in p.done {
+            match r {
+                Ok(()) => parked.push(id),
+                Err(_) => self.stop_session(id),
+            }
+        }
+        if parked.is_empty() {
+            return;
+        }
+        let label =
+            |core: &WorkspaceCore, id: SessionId| session_name(core.infos.get(&id), &core.shell);
+        let leaves = p.tab.leaves();
+        let items: Vec<Closed> = if leaves.iter().all(|(_, s)| parked.contains(s)) {
+            let shown = p.tab.focused_session().unwrap_or(leaves[0].1);
+            vec![Closed::Tab {
+                worktree: p.worktree.clone(),
+                group: p.group,
+                tab_index: p.tab_index,
+                label: label(self, shown),
+                tab: p.tab.clone(),
+            }]
+        } else {
+            leaves
+                .iter()
+                .filter(|(_, s)| parked.contains(s))
+                .map(|(pane, s)| Closed::Pane {
+                    session: *s,
+                    worktree: p.worktree.clone(),
+                    group: p.group,
+                    tab_index: p.tab_index,
+                    place: place_of(&p.tab, *pane),
+                    label: label(self, *s),
+                })
+                .collect()
+        };
+        for id in parked {
+            self.forget_pane(id);
+            self.attached.remove(&id);
+            self.terminals.remove(&id);
+            self.infos.remove(&id);
+            self.fresh_spawns.remove(&id);
+        }
+        self.sessions_gen += 1;
+        self.infos_at = None;
+        let mut last = String::new();
+        for c in items {
+            last = c.label().to_owned();
+            for gone in self.undo.stack.push(c, epoch, p.deadline) {
+                self.stop_session(gone);
+            }
+        }
+        self.undo.expired = None;
+        self.message = Some(format!("Closed {last} — ⇧⌘T to undo"));
+    }
+
+    /// The unpark of `closed` answered: put back what came back and focus it.
+    fn finish_unpark(
+        &mut self,
+        closed: Closed,
+        deadline: Instant,
+        results: Vec<(SessionId, anyhow::Result<()>)>,
+    ) {
+        let label = closed.label().to_owned();
+        let mut back = Vec::new();
+        let mut lost = Vec::new();
+        let mut refused = None;
+        for (id, r) in results {
+            match r {
+                Ok(()) => back.push(id),
+                Err(e) => {
+                    if !already_gone(&e, id) {
+                        refused.get_or_insert(e);
+                    }
+                    lost.push(id);
+                }
+            }
+        }
+        if back.is_empty() {
+            match (refused, self.epoch) {
+                // Still parked (the daemon did not answer): it can be tried again.
+                (Some(e), Some(epoch)) => {
+                    for gone in self.undo.stack.push(closed, epoch, deadline) {
+                        self.stop_session(gone);
+                    }
+                    self.message = Some(format!("could not reopen {label}: {e:#}"));
+                }
+                _ => self.message = Some(format!("{label} is gone")),
+            }
+            return;
+        }
+        let worktree = match &closed {
+            Closed::Pane { worktree, .. } | Closed::Tab { worktree, .. } => worktree.clone(),
+        };
+        // Its worktree was deleted meanwhile: nothing to put it back into.
+        if self.snapshot.loaded
+            && self.snapshot.find(&worktree).is_none()
+            && !self.layout.worktrees.contains_key(&worktree)
+        {
+            for id in back {
+                self.stop_session(id);
+            }
+            self.message = Some(format!("{label} is gone"));
+            return;
+        }
+        let mut wt = self.layout.worktrees.remove(&worktree).unwrap_or_default();
+        let layout = &mut self.layout;
+        let pane = restore(&mut wt, &closed, &mut || layout.alloc_pane());
+        self.layout.worktrees.insert(worktree.clone(), wt);
+        // Sessions that did not come back leave the restored tab.
+        for id in lost {
+            self.forget_pane(id);
+        }
+        match pane {
+            Some(pane) => self.focus_tab(&worktree, pane),
+            None => self.select(&worktree),
+        }
+        for &id in &back {
+            self.attach(id);
+        }
+        self.sessions_gen += 1;
+        self.infos_at = None;
+        self.reveal_selected = true;
+        self.mark_changed();
+        if self
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Closed "))
+        {
+            self.message = None;
+        }
+    }
+
     /// ⇧⌘T: reopen the newest closed pane or tab still parked.
     pub fn undo_close(&mut self) -> Effects {
-        Effects::default()
+        let fx = Effects::default();
+        if !self.features.undo_close || self.refuse_while_pending() {
+            return fx;
+        }
+        let now = Instant::now();
+        self.expire_undo(now);
+        let popped = self.epoch.and_then(|e| self.undo.stack.pop_entry(now, e));
+        let Some((closed, deadline)) = popped else {
+            self.message = Some(match self.undo.expired.take() {
+                Some(label) => format!("{label} is gone"),
+                None => "Nothing to undo".to_owned(),
+            });
+            return fx;
+        };
+        let ids = closed.sessions();
+        let backend = Arc::clone(&self.scoped);
+        let job = self
+            .kill_jobs
+            .spawn(move || ids.into_iter().map(|id| (id, backend.unpark(id))).collect());
+        self.undo.unparking.push(Unparking {
+            closed,
+            deadline,
+            epoch: self.epoch,
+            job,
+        });
+        self.sessions_gen += 1;
+        fx
     }
 
     /// A new daemon epoch (called from `on_new_epoch` with `Features::undo_close` on): the
-    /// old lineage's parked sessions cannot be reopened, so R5 clears the stack here.
-    pub(crate) fn undo_on_new_epoch(&mut self) {}
+    /// old lineage's parked sessions cannot be reopened, so the stack is cleared here.
+    pub(crate) fn undo_on_new_epoch(&mut self) {
+        self.undo = UndoState::default();
+    }
 
     /// Forget closed items past their deadline (called from `tick`); returns when to look
-    /// again.
-    pub(crate) fn expire_undo(&mut self, _now: Instant) -> Option<Duration> {
-        None
+    /// again. Their sessions are the daemon's to reap (it holds the same deadline).
+    pub(crate) fn expire_undo(&mut self, now: Instant) -> Option<Duration> {
+        if !self.features.undo_close {
+            return None;
+        }
+        if let Some(label) = self.undo.stack.newest_expired(now) {
+            self.undo.expired = Some(label);
+        }
+        let (_, next) = self.undo.stack.expire(now);
+        next.map(|at| at.saturating_duration_since(now))
     }
 }
 

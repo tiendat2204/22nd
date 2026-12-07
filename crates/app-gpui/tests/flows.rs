@@ -153,12 +153,13 @@ fn tab_sessions(c: &WorkspaceCore) -> Vec<SessionId> {
         .collect()
 }
 
-fn kills(h: &Harness) -> Vec<SessionId> {
+/// Sessions closed: killed, or parked for Undo Close (on in gpui, R5).
+fn stopped(h: &Harness) -> Vec<SessionId> {
     h.backend()
         .calls()
         .into_iter()
         .filter_map(|c| match c {
-            Call::Kill(id) => Some(id),
+            Call::Kill(id) | Call::Park(id, _) => Some(id),
             _ => None,
         })
         .collect()
@@ -215,11 +216,13 @@ fn drag_tab_then_close_confirm_targets_the_moved_tab() {
         )),
         "the close band asks first"
     );
-    assert!(kills(&h).is_empty(), "nothing stopped before the answer");
+    assert!(stopped(&h).is_empty(), "nothing stopped before the answer");
     h.keys("enter");
-    h.wait_core("the close", |c| c.closing.is_empty() && c.dialog.is_none());
+    h.wait_core("the close", |c| {
+        c.closing.is_empty() && !c.undo.busy() && c.dialog.is_none()
+    });
     h.settle();
-    assert_eq!(kills(&h), vec![moved], "only the moved tab's session");
+    assert_eq!(stopped(&h), vec![moved], "only the moved tab's session");
     assert_eq!(h.core(tab_sessions), vec![before[1], before[2]]);
 }
 
