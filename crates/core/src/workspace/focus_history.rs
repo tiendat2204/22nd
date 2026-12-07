@@ -11,7 +11,7 @@
 //! - Hazard: if focus lands somewhere other than `s`, visiting the actual spot records it and
 //!   truncates the forward history. This is accepted behaviour.
 //!
-//! Scaffold (A0): the entry points, no-ops; R3 / R7 fill them (acting only with the flags on).
+//! The entry points on `WorkspaceCore` act only with their flag on.
 
 use std::path::PathBuf;
 
@@ -117,19 +117,102 @@ impl FocusHistory {
     }
 }
 
-/// What the focus history keeps between ticks (R3 / R7 fill it).
+/// Ticks between prunes of dead spots (correctness does not need it; it only bounds memory
+/// held by spots of long-closed panes, and the cap does that too).
+const PRUNE_EVERY: u32 = 64;
+
+/// What the focus history keeps between ticks.
 #[derive(Debug, Default)]
-pub struct FocusTrack {}
+pub struct FocusTrack {
+    pub history: FocusHistory,
+    ticks: u32,
+}
 
 impl WorkspaceCore {
-    /// Record the focused spot (called from `tick`).
-    pub(crate) fn track_focus(&mut self) {}
+    /// The spot that has focus now: the selected worktree's focused group's active tab's
+    /// focused pane.
+    fn focus_spot(&self) -> Option<FocusSpot> {
+        let sel = self.layout.selected.as_ref()?;
+        let pane = self.layout.worktrees.get(sel)?.active_tab()?.focused;
+        Some(FocusSpot {
+            worktree: sel.clone(),
+            pane,
+        })
+    }
 
-    /// Walk the focus history: `-1` back, `1` forward.
-    pub fn navigate(&mut self, _dir: i8) {}
+    /// Whether `s` can still be focused: its worktree has the pane in some tab.
+    fn spot_alive(&self, s: &FocusSpot) -> bool {
+        self.layout
+            .worktrees
+            .get(&s.worktree)
+            .is_some_and(|w| w.locate_pane(s.pane).is_some())
+    }
 
-    /// Scroll the focused terminal to the previous (`-1`) or next (`1`) prompt.
-    pub fn prompt_jump(&mut self, _dir: i8) {}
+    /// Record the focused spot (called from `tick`), and now and then drop dead spots.
+    pub(crate) fn track_focus(&mut self) {
+        if !self.features.focus_history {
+            return;
+        }
+        if let Some(spot) = self.focus_spot() {
+            self.focus_track.history.visit(spot);
+        }
+        self.focus_track.ticks += 1;
+        if self.focus_track.ticks >= PRUNE_EVERY {
+            self.focus_track.ticks = 0;
+            self.prune_focus_history();
+        }
+    }
+
+    /// Drop spots whose pane or worktree is gone (the current spot stays).
+    pub fn prune_focus_history(&mut self) {
+        let mut history = std::mem::take(&mut self.focus_track.history);
+        history.prune(&|s| self.spot_alive(s));
+        self.focus_track.history = history;
+    }
+
+    /// Walk the focus history: `-1` back, `1` forward. Focuses the spot at once (switching
+    /// worktree and tab when needed) and visits where focus actually landed, so the next
+    /// `track_focus` does not truncate the forward history.
+    pub fn navigate(&mut self, dir: i8) {
+        if !self.features.focus_history || dir == 0 {
+            return;
+        }
+        let mut history = std::mem::take(&mut self.focus_track.history);
+        let alive = |s: &FocusSpot| self.spot_alive(s);
+        let target = if dir < 0 {
+            history.back(&alive)
+        } else {
+            history.forward(&alive)
+        };
+        self.focus_track.history = history;
+        let Some(spot) = target else {
+            return;
+        };
+        self.select(&spot.worktree);
+        if let Some(wt) = self.layout.worktrees.get_mut(&spot.worktree) {
+            if let Some((group, tab)) = wt.locate_pane(spot.pane) {
+                if let Some(g) = wt.group_mut(group) {
+                    g.active = tab;
+                }
+                self.focus_pane(group, spot.pane);
+            }
+        }
+        self.mark_changed();
+        if let Some(actual) = self.focus_spot() {
+            self.focus_track.history.visit(actual);
+        }
+    }
+
+    /// Scroll the focused terminal to the previous (`-1`) or next (`1`) prompt. Send-only:
+    /// the new screen arrives as usual. Nothing while CHANGES covers the terminals.
+    pub fn prompt_jump(&mut self, dir: i8) {
+        if !self.features.prompt_jumps || dir == 0 {
+            return;
+        }
+        if let Some(id) = self.focused_session_now() {
+            self.scoped.jump_prompt(id, dir.signum());
+        }
+    }
 }
 
 #[cfg(test)]
