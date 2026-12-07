@@ -1,4 +1,4 @@
-//! The frame's layout pass, before anything is drawn: the window frame (`frame_layout_with`),
+//! The frame's layout pass, before anything is drawn: the window frame (`frame_layout_room`),
 //! the title row or strip, the selected worktree's tab groups (each a bar beside its body, at
 //! the tab bar position; none while the bars are hidden), their panes and the dividers. It
 //! reads the core and writes its [`FrameCache`] (the groups area, each bar's rects whole,
@@ -18,7 +18,9 @@ use std::collections::HashMap;
 
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::{pos2, Rect};
-use twenty2nd_core::models::frame::{frame_layout_with, title_strip_height, FrameLayout};
+use twenty2nd_core::models::frame::{
+    frame_layout_room, title_strip_height, FrameLayout, PLACED_LIGHTS_ROOM,
+};
 use twenty2nd_core::models::group_geom::{bar_and_body, divider_hit, pane_area, GroupGeom};
 use twenty2nd_core::models::measure::Measure;
 use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TitleButtons};
@@ -131,7 +133,14 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     let prefs = core.prefs;
     let hidden = core.sidebar_hidden();
     let strip_h = title_strip_height(prefs.tab_bar_behaviour, hidden);
-    let frame = frame_layout_with(input.window, input.platform, hidden, strip_h);
+    // The window places the traffic lights itself (`PLACED_LIGHTS_ORIGIN`): their room.
+    let frame = frame_layout_room(
+        input.window,
+        input.platform,
+        hidden,
+        strip_h,
+        PLACED_LIGHTS_ROOM,
+    );
     core.frame_mut().frame = frame;
     core.frame_mut().panes_area = frame.main;
     let title_row = core.bars_in_title_row();

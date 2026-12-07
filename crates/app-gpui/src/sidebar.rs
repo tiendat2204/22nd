@@ -1,9 +1,9 @@
-//! The repo → worktree sidebar over core's sidebar model (`core::models::sidebar`): the WORKTREES
-//! head, the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
+//! The repo → worktree sidebar over core's sidebar model (`core::models::sidebar`): the calm
+//! head (UX1: a small `Worktrees` label over a line of counts and root), the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
 //! add-repo row), the Running / Waiting / Done counts and the footer (⚙ with its badge, ?, the
 //! active account per provider). Clicks are reported as [`SidebarAction`]s.
 //!
-//! The regions are core's [`side_regions`] (fixed heights in a column, the list taking the rest)
+//! The regions are core's `side_regions_with` with `CALM_HEAD_H` (fixed heights in a column, the list taking the rest)
 //! and the rows are [`list_layout`]'s, in order and height. Inside a worktree row the Δ and mark
 //! cells are [`worktree_cells`]; text is cut with core's [`fit_width`] through [`GpuiMeasure`].
 //!
@@ -31,23 +31,24 @@ use twenty2nd_accounts::Tool;
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{fit_left_by, fit_width, fit_width_by, Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
-    branch_max_x, counts_line, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells,
-    ListRow, RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
-    COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, RADIUS,
-    ROW_INSET_X, ROW_PAD_L, SQUARE,
+    branch_max_x, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells, ListRow,
+    RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
+    COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, ROW_INSET_X,
+    ROW_PAD_L, SQUARE,
 };
-use twenty2nd_core::models::sidebar::{COLS_H, HEAD_H};
+use twenty2nd_core::models::sidebar::{CALM_HEAD_H, COLS_H};
 use twenty2nd_design::fonts::cap_text;
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::logos::Logo;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::Theme;
-use twenty2nd_design::tokens::{FONT_CAP_SIZE, LAYOUT_SIDEBAR_WIDTH};
+use twenty2nd_design::tokens::LAYOUT_SIDEBAR_WIDTH;
 use twenty2nd_design::Rgba;
 
 use crate::color::hsla;
 use crate::kit::measure::{font_for, GpuiMeasure};
 use crate::kit::popover::popover;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::Spinner;
 use crate::kit::{icon, icon_button, logo::logo, status_mark};
 use crate::palette::Palette;
@@ -56,10 +57,13 @@ use crate::palette::Palette;
 pub const DEFAULT_WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
 /// The head's refresh button and the repo row's `+` (egui's 22 pt row buttons).
 const ROW_BUTTON: f32 = 22.0;
-/// Where the head's meta line is centred, from the head's bottom.
-const META_FROM_BOTTOM: f32 = 18.0;
-/// The WORKTREES title's top inset.
-const TITLE_TOP: f32 = 14.0;
+/// The head's label and its size (Rex's small grey group labels), the meta line's size, and
+/// the two lines' centres from the head's top.
+const HEAD_LABEL: &str = "Worktrees";
+const HEAD_LABEL_SIZE: f32 = 12.0;
+const HEAD_META_SIZE: f32 = 11.0;
+const HEAD_TITLE_Y: f32 = 17.0;
+const HEAD_META_Y: f32 = 36.0;
 /// The gear badge dot's diameter.
 const BADGE: f32 = 6.0;
 /// The unread dot's side.
@@ -423,28 +427,56 @@ impl RenderOnce for Sidebar {
     }
 }
 
+/// The head's counts in plain words (`3 repos · 1 tree`).
+pub fn calm_counts(repos: usize, trees: usize) -> String {
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{} · {}", plural(repos, "repo"), plural(trees, "tree"))
+}
+
+/// The head's meta line in `room` (measured by `w`): `counts · root`, the root cut from the
+/// left; the root keeps at least `…/` and its last path component, the counts give way first.
+pub fn head_meta(counts: &str, root: Option<&str>, room: f32, w: impl Fn(&str) -> f32) -> String {
+    let Some(root) = root else {
+        return fit_width_by(counts, room, &w);
+    };
+    let whole = format!("{counts} · {root}");
+    if w(&whole) <= room {
+        return whole;
+    }
+    let last = root
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(root);
+    let tail = if last.len() < root.len() {
+        format!("…/{last}")
+    } else {
+        last.to_owned()
+    };
+    let lead = format!("{counts} · ");
+    let rest = room - w(&lead);
+    if rest >= w(&tail) {
+        format!("{lead}{}", fit_left_by(root, rest, &w))
+    } else {
+        // No room for the counts beside the root's last component: the root alone.
+        fit_left_by(&tail, room, &w)
+    }
+}
+
+/// The head, at Rex's scale (UX1): a small `Worktrees` label with the refresh button, and under
+/// it one small `faint` line of the counts and the root (the full root in its tooltip). egui
+/// keeps the Doto WORKTREES over a CAPS meta line.
 fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     let c = ctx.c;
     let totals = model.totals();
-    let counts = counts_line(totals.repos, totals.trees);
-    // The meta line keeps the token caption size whatever the text size (egui's `head_font`):
-    // Large text would otherwise cut the root to a few letters.
-    let style = TextStyle::Mono(FONT_CAP_SIZE);
-    let w = |s: &str| ctx.m.width(&cap_text(s), style);
-    let meta = match &model.root_label {
-        Some(root) => {
-            let room = ctx.width - 2.0 * PAD - (ROW_BUTTON + 4.0);
-            let with_root = format!("{counts} · {root}");
-            if w(&with_root) <= room {
-                with_root
-            } else {
-                let rest = room - w(&format!("{counts} · "));
-                format!("{counts} · {}", fit_left_by(root, rest.max(0.0), w))
-            }
-        }
-        None => counts,
-    };
-    let meta_y = HEAD_H - META_FROM_BOTTOM;
+    let counts = calm_counts(totals.repos, totals.trees);
+    let title_style = TextStyle::Strong(HEAD_LABEL_SIZE);
+    let meta_style = TextStyle::Mono(HEAD_META_SIZE);
+    let room = (ctx.width - 2.0 * PAD).max(0.0);
+    let meta = head_meta(&counts, model.root_label.as_deref(), room, |s: &str| {
+        ctx.m.width(s, meta_style)
+    });
+    let full: Option<SharedString> = model.root_label.clone().map(Into::into);
     let refresh = icon_button(
         "side-refresh",
         Icon::RefreshCw,
@@ -455,28 +487,36 @@ fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     .absolute()
     .size(px(ROW_BUTTON))
     .left(px(ctx.width - PAD - ROW_BUTTON))
-    .top(px(meta_y - ROW_BUTTON / 2.0));
-    let meta_text = caption(&meta, FONT_CAP_SIZE, c.caption).debug_selector(|| "side-meta".into());
-    let meta_h = (FONT_CAP_SIZE + 4.0).round();
+    .top(px(HEAD_TITLE_Y - ROW_BUTTON / 2.0));
+    let line = |y: f32, h: f32| {
+        div()
+            .absolute()
+            .left(px(PAD))
+            .top(px(y - h / 2.0))
+            .h(px(h))
+            .flex()
+            .items_center()
+    };
+    let meta_el = text(meta, meta_style, c.lang)
+        .id("side-meta")
+        .debug_selector(|| "side-meta".into())
+        .when_some(full, |d, root| {
+            d.tooltip(move |_, cx| {
+                use gpui::AppContext as _;
+                cx.new(|_| crate::kit::button::Tip(root.clone())).into()
+            })
+        });
     div()
         .debug_selector(|| "side-head".into())
         .relative()
         .flex_none()
-        .h(px(HEAD_H))
+        .h(px(CALM_HEAD_H))
         .child(
-            text("WORKTREES", TextStyle::SideHead, c.title)
-                .debug_selector(|| "side-title".into())
-                .absolute()
-                .left(px(PAD))
-                .top(px(TITLE_TOP)),
+            line(HEAD_TITLE_Y, ROW_BUTTON).child(
+                text(HEAD_LABEL, title_style, c.caption).debug_selector(|| "side-title".into()),
+            ),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(PAD))
-                .top(px(meta_y - meta_h / 2.0))
-                .child(meta_text),
-        )
+        .child(line(HEAD_META_Y, HEAD_META_SIZE + 4.0).child(meta_el))
         .child(refresh)
 }
 
@@ -589,7 +629,7 @@ fn repo_row(ctx: &Ctx, repo: &RepoRow, ix: usize) -> impl IntoElement {
                 div()
                     .debug_selector(move || format!("repo-plate:{n2}"))
                     .size(px(SQUARE))
-                    .rounded(px(RADIUS))
+                    .rounded(px(RADIUS_SM))
                     .bg(hsla(c.plate))
                     .flex()
                     .items_center()
@@ -738,7 +778,7 @@ fn worktree_row(
                     .top(px((row.height() - MARK_W) / 2.0))
                     .left_0()
                     .size(px(MARK_W))
-                    .rounded(px(RADIUS))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -774,7 +814,7 @@ fn worktree_row(
                 .top(px(fill.min.y))
                 .w(px(fill.width()))
                 .h(px(fill.height()))
-                .rounded(px(RADIUS))
+                .rounded_full()
                 .when(wt.selected, |d| d.bg(hsla(c.row_fill_selected)))
                 .when(!wt.selected, |d| {
                     d.group_hover(group.clone(), move |s| s.bg(hover_fill))
@@ -843,7 +883,7 @@ fn add_repo_row(ctx: &Ctx) -> impl IntoElement {
                 .bottom(px(2.))
                 .w(px((ctx.width - 40.0 - ROW_INSET_X).max(0.0)))
                 .px(px(PAD - ROW_INSET_X))
-                .rounded(px(RADIUS))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .gap(px(GAP))
@@ -932,7 +972,7 @@ fn footer(ctx: &Ctx, model: &SidebarModel) -> Div {
                 .left(px(gear.width() - 7.0 - BADGE / 2.0))
                 .top(px(7.0 - BADGE / 2.0))
                 .size(px(BADGE))
-                .rounded(px(BADGE / 2.0))
+                .rounded_full()
                 .bg(hsla(c.badge)),
         )
     });
@@ -1035,7 +1075,7 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
                 .debug_selector(move || format!("side-menu:{label}"))
                 .px(px(10.))
                 .py(px(5.))
-                .rounded(px(RADIUS))
+                .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .hover(move |s| s.bg(highlight))
                 .on_click(move |_, window, cx| {
@@ -1050,7 +1090,7 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
         anchor,
         div()
             .track_focus(&ctx.focus)
-            .p(px(4.))
+            .p(px(crate::kit::popover::PAD))
             .min_w(px(180.))
             .flex()
             .flex_col()
@@ -1066,6 +1106,7 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     let mut out = vec![
         ("sidebar title", c.title, c.bg),
         ("sidebar caption", c.caption, c.bg),
+        ("sidebar head meta", c.lang, c.bg),
         ("sidebar repo name", c.repo_name, c.bg),
         ("sidebar repo language", c.lang, c.bg),
         ("sidebar row text", c.row_text, c.bg),

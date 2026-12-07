@@ -38,6 +38,7 @@ use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::keymap::FIND;
 use crate::kit::icon_button;
+use crate::kit::radius::RADIUS_MD;
 use crate::kit::text_field::{FieldEvent, TextField};
 use crate::terminal::view::TerminalView;
 
@@ -227,6 +228,7 @@ pub fn find_bar(
         .items_center()
         .gap(px(GAP))
         .bg(hsla(theme.card))
+        .rounded_l(px(RADIUS_MD))
         .border_t_1()
         .border_b_1()
         .border_l_1()

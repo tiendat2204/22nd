@@ -10,9 +10,8 @@ use twenty2nd_design::theme::t;
 
 use super::{dropdown, owned, set, PageCx};
 use crate::color::hsla;
-use crate::settings_window::rows::{
-    block, card, dropdown_row, info_row, section, toggle_row, BUTTON_RADIUS,
-};
+use crate::kit::radius::RADIUS_SM;
+use crate::settings_window::rows::{block, card, dropdown_row, info_row, section, toggle_row};
 use crate::settings_window::SettingsView;
 
 /// The preview's cursor thickness (the terminal's own is 2 pt).
@@ -33,7 +32,7 @@ fn preview(style: CursorStyle) -> gpui::AnyElement {
     };
     div()
         .h(px(PREVIEW_H))
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(RADIUS_SM))
         .bg(hsla(theme.term_bg))
         .px(px(14.))
         .flex()

@@ -28,7 +28,8 @@ fn main_window_options() {
     let title = o.titlebar.expect("titlebar");
     assert_eq!(title.title.as_deref(), Some("22nd"));
     assert!(title.appears_transparent);
-    assert_eq!(title.traffic_light_position, Some(point(px(14.), px(16.))));
+    let (x, y) = twenty2nd_core::models::frame::PLACED_LIGHTS_ORIGIN;
+    assert_eq!(title.traffic_light_position, Some(point(px(x), px(y))));
     assert!(o.app_owns_titlebar_drag);
     assert!(h.has_main_window());
     assert!(h.read(|root, _| root.is_running()));

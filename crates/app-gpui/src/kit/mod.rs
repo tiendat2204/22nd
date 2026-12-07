@@ -13,6 +13,7 @@ pub mod icon;
 pub mod logo;
 pub mod measure;
 pub mod popover;
+pub mod radius;
 pub mod segmented;
 pub mod spinner;
 pub mod status_mark;

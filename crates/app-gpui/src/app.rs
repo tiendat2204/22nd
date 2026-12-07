@@ -18,6 +18,7 @@ use crate::keymap::Quit;
 use crate::menu::About;
 use crate::settings_store::SettingsStore;
 use crate::stage::{Begin, Root};
+use twenty2nd_core::models::frame::PLACED_LIGHTS_ORIGIN;
 use twenty2nd_core::prefs::app_icon::{startup_variant, Variant};
 use twenty2nd_core::prefs::settings::{scheme_override, Settings};
 use twenty2nd_core::prefs::theme_store::ThemeStore;
@@ -126,7 +127,11 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(TITLE.into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(16.))),
+            // Centred on the title row with the sidebar toggle (UX1).
+            traffic_light_position: Some(point(
+                px(PLACED_LIGHTS_ORIGIN.0),
+                px(PLACED_LIGHTS_ORIGIN.1),
+            )),
         }),
         app_owns_titlebar_drag: true,
         ..Default::default()

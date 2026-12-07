@@ -1,5 +1,6 @@
 //! The terminal-native window frame's layout (`ui-2-terminal-native`, `context-a`): a title
-//! cell over the sidebar (native traffic lights, Doto `22nd`, version), the tab bar beside
+//! cell over the sidebar (native traffic lights and the sidebar toggle; egui also draws Doto
+//! `22nd` and the version there, gpui does not since UX1), the tab bar beside
 //! it, the sidebar, the main column and the status line across the bottom; plus the sidebar
 //! toggle's slot. Geometry only: frontends draw the chrome.
 
@@ -23,7 +24,31 @@ pub fn traffic_lights_width(p: Platform) -> f32 {
 
 /// Width of the Mac title cell while the sidebar is hidden: the traffic lights and the
 /// sidebar toggle.
-pub const HIDDEN_TITLE_WIDTH: f32 = TRAFFIC_LIGHTS_WIDTH + 36.0;
+pub const HIDDEN_TITLE_WIDTH: f32 = hidden_title_width(TRAFFIC_LIGHTS_WIDTH);
+
+/// The hidden-sidebar title cell for a traffic-lights room of `lights`.
+pub const fn hidden_title_width(lights: f32) -> f32 {
+    lights + 36.0
+}
+
+/// A traffic light's side (macOS standard window buttons).
+pub const TRAFFIC_LIGHT_SIZE: f32 = 14.0;
+/// Where a frontend that places the traffic lights itself puts the close button (gpui's
+/// `traffic_light_position`): 14 pt in, and vertically centred on the title row, so the
+/// lights share their centre with the sidebar toggle (UX1, as Rex).
+pub const PLACED_LIGHTS_ORIGIN: (f32, f32) =
+    (14.0, (LAYOUT_TITLE_HEIGHT - TRAFFIC_LIGHT_SIZE) / 2.0);
+/// The room such placed lights take: on macOS 26 three 14 pt buttons about 23.5 pt apart end
+/// near x 75, and the toggle's glyph keeps about 12 pt clear of them (UX1).
+pub const PLACED_LIGHTS_ROOM: f32 = 76.0;
+/// The three placed lights' span on macOS 26 (three 14 pt buttons, ~9.5 pt apart).
+pub const PLACED_LIGHTS_SPAN: f32 = 61.0;
+
+/// The area the placed traffic lights cover, in window points.
+pub fn placed_lights_rect() -> Rect {
+    let (x, y) = PLACED_LIGHTS_ORIGIN;
+    Rect::from_min_size(pos2(x, y), vec2(PLACED_LIGHTS_SPAN, TRAFFIC_LIGHT_SIZE))
+}
 
 /// The sidebar toggle's side (a square plate) and its hover plate's corner radius.
 pub const TOGGLE_SIZE: f32 = 28.0;
@@ -82,6 +107,19 @@ pub fn frame_layout_with(
     sidebar_hidden: bool,
     strip_h: f32,
 ) -> FrameLayout {
+    frame_layout_room(window, p, sidebar_hidden, strip_h, TRAFFIC_LIGHTS_WIDTH)
+}
+
+/// [`frame_layout_with`] with `lights` of room for the traffic lights (the hidden-sidebar
+/// Mac title cell is [`hidden_title_width`] of it): [`TRAFFIC_LIGHTS_WIDTH`] for AppKit's own
+/// placement, [`PLACED_LIGHTS_ROOM`] where the frontend places them.
+pub fn frame_layout_room(
+    window: Rect,
+    p: Platform,
+    sidebar_hidden: bool,
+    strip_h: f32,
+    lights: f32,
+) -> FrameLayout {
     let side_w = if sidebar_hidden {
         0.0
     } else {
@@ -96,7 +134,7 @@ pub fn frame_layout_with(
     // Where the title cell ends and the tab bar starts.
     let cell_x = match p {
         Platform::Mac if sidebar_hidden => {
-            window.min.x + HIDDEN_TITLE_WIDTH.min(window.width()).max(0.0)
+            window.min.x + hidden_title_width(lights).min(window.width()).max(0.0)
         }
         _ => split_x,
     };
@@ -158,10 +196,15 @@ pub fn bar_toggle_slot(bar: Rect) -> Rect {
 /// Where the toggle sits on `platform`: after the traffic lights in the Mac title cell, at the
 /// left end of the tab bar on Windows.
 pub fn toggle_slot(layout: &FrameLayout, p: Platform) -> Rect {
+    toggle_slot_room(layout, p, TRAFFIC_LIGHTS_WIDTH)
+}
+
+/// [`toggle_slot`] after `lights` of traffic-lights room (see [`frame_layout_room`]).
+pub fn toggle_slot_room(layout: &FrameLayout, p: Platform, lights: f32) -> Rect {
     match p {
         Platform::Mac => {
             let c = layout.title_cell;
-            Rect::from_min_max(pos2(c.min.x + TRAFFIC_LIGHTS_WIDTH, c.min.y), c.max)
+            Rect::from_min_max(pos2(c.min.x + lights, c.min.y), c.max)
         }
         Platform::Windows => bar_toggle_slot(layout.tabbar),
     }
@@ -247,6 +290,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn placed_lights_share_the_toggles_centre_and_clear_it() {
+        let (x, y) = PLACED_LIGHTS_ORIGIN;
+        let window = window(1440.0, 900.0);
+        for hidden in [false, true] {
+            let l = frame_layout_room(window, Platform::Mac, hidden, 36.0, PLACED_LIGHTS_ROOM);
+            let toggle = toggle_rect(toggle_slot_room(&l, Platform::Mac, PLACED_LIGHTS_ROOM));
+            assert_eq!(y + TRAFFIC_LIGHT_SIZE / 2.0, toggle.center().y, "{hidden}");
+            // The toggle's plate never meets the lights (macOS 26 spacing).
+            let lights = placed_lights_rect();
+            assert_eq!(lights.min.x, x);
+            assert!(toggle.min.x >= lights.max.x + 4.0, "{toggle:?}");
+            assert!(!toggle.intersects(lights), "{toggle:?}");
+            assert!(l.title_cell.contains_rect(toggle), "{hidden}: {toggle:?}");
+        }
+        // AppKit's own placement keeps egui's room.
+        assert_eq!(
+            frame_layout_with(window, Platform::Mac, true, 36.0)
+                .title_cell
+                .width(),
+            HIDDEN_TITLE_WIDTH
+        );
     }
 
     #[test]

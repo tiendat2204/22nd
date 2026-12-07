@@ -28,6 +28,7 @@ use super::super::SettingsView;
 use super::PageCx;
 use crate::color::hsla;
 use crate::fonts::MONO;
+use crate::kit::radius::{around, RADIUS_MD, RADIUS_XS};
 use crate::settings_store::SettingsStore;
 
 /// After the title of the section whose list is in use.
@@ -38,12 +39,15 @@ pub const IMPORT_SUB: &str = "Goes to Light or Dark by its background colour";
 /// A card's preview and radius; the chosen card's outline radius and width.
 const PREVIEW_W: f32 = 112.0;
 const PREVIEW_H: f32 = 72.0;
-const PREVIEW_RADIUS: f32 = 8.0;
-const OUTLINE_RADIUS: f32 = 10.0;
+const PREVIEW_RADIUS: f32 = RADIUS_MD;
 const OUTLINE_W: f32 = 2.0;
+/// The ring's gap (1) and border between the preview's edge and the outline's.
+pub const OUTLINE_PAD: f32 = 1.0 + OUTLINE_W;
+/// Concentric around the preview.
+pub const OUTLINE_RADIUS: f32 = around(PREVIEW_RADIUS, OUTLINE_PAD);
 /// Inside the preview: padding, the `~/` pill's radius, the accent pill, the palette dots.
 const PREVIEW_PAD: f32 = 10.0;
-const PILL_RADIUS: f32 = 4.0;
+const PILL_RADIUS: f32 = RADIUS_XS;
 const ACCENT_PILL: (f32, f32) = (12.0, 6.0);
 const DOT: f32 = 7.0;
 const DOT_GAP: f32 = 2.0;
@@ -240,7 +244,7 @@ fn theme_card(
                     div()
                         .w(px(ACCENT_PILL.0))
                         .h(px(ACCENT_PILL.1))
-                        .rounded(px(ACCENT_PILL.1 / 2.0))
+                        .rounded_full()
                         .bg(hsla(th.accent)),
                 ),
         )
@@ -248,7 +252,7 @@ fn theme_card(
             div().flex().gap(px(DOT_GAP)).children(
                 th.ansi[..8]
                     .iter()
-                    .map(|c| div().size(px(DOT)).rounded(px(DOT / 2.0)).bg(hsla(*c))),
+                    .map(|c| div().size(px(DOT)).rounded_full().bg(hsla(*c))),
             ),
         );
     // The outline sits outside the preview, as egui's `expand(OUTLINE_W + 1)`.

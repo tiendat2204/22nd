@@ -16,7 +16,6 @@ use twenty2nd_core::geom::Rect;
 use twenty2nd_core::models::group_geom::gap_strips;
 use twenty2nd_core::prefs::settings::Outline;
 use twenty2nd_design::theme::t;
-use twenty2nd_design::tokens::LAYOUT_PANE_RADIUS;
 use twenty2nd_design::Rgba;
 use twenty2nd_proto::SessionId;
 
@@ -27,6 +26,7 @@ use super::header::header_element;
 use super::{place, Act, Intent, PaneFrame, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
+use crate::kit::radius::RADIUS_MD;
 use crate::terminal::view::TerminalView;
 
 /// The focus outline's colour for the setting (`None`: Off).
@@ -48,7 +48,7 @@ fn outline(rect: Rect, color: Rgba) -> AnyElement {
                 move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _| {
                     window.paint_quad(PaintQuad {
                         bounds,
-                        corner_radii: Corners::all(px(LAYOUT_PANE_RADIUS)),
+                        corner_radii: Corners::all(px(RADIUS_MD)),
                         background: gpui::transparent_black().into(),
                         border_widths: Edges::all(px(1.5)),
                         border_color: c,
@@ -100,7 +100,7 @@ pub fn group_body(
             place(p.rect)
                 .id(gpui::SharedString::from(pane_name.clone()))
                 .debug_selector(|| pane_name.clone())
-                .rounded(px(LAYOUT_PANE_RADIUS))
+                .rounded(px(RADIUS_MD))
                 .bg(hsla(p.fill))
                 .on_hover(move |hovered, window, cx| {
                     act_hover(Intent::HoverPane(pane, *hovered), window, cx)
@@ -125,7 +125,7 @@ pub fn group_body(
         } else if let Some(view) = views.get(&p.session) {
             out.push(
                 place(p.body)
-                    .rounded_b(px(LAYOUT_PANE_RADIUS))
+                    .rounded_b(px(RADIUS_MD))
                     .overflow_hidden()
                     .child(view.clone())
                     .into_any_element(),

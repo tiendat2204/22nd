@@ -16,9 +16,8 @@ use twenty2nd_core::models::tabs::{display_title, Program};
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::models::{
     header_fit, pane_header_right, reserved_status, HeaderButton, HeaderFit, HEADER_BTN,
-    HEADER_BTN_GAP, HEADER_BTN_LEAD, HEADER_BTN_RADIUS, HEADER_ICON, HEADER_ICON_GAP,
-    HEADER_ICON_GLYPH, HEADER_MARK, HEADER_MARK_GAP, HEADER_RIGHT_INSET, HEADER_STATUS_GAP,
-    HEADER_STATUS_SIZE, HEADER_TITLE_SIZE,
+    HEADER_BTN_GAP, HEADER_BTN_LEAD, HEADER_ICON, HEADER_ICON_GAP, HEADER_ICON_GLYPH, HEADER_MARK,
+    HEADER_MARK_GAP, HEADER_RIGHT_INSET, HEADER_STATUS_GAP, HEADER_STATUS_SIZE, HEADER_TITLE_SIZE,
 };
 use twenty2nd_core::workspace::panes::PaneId;
 use twenty2nd_core::workspace::WorkspaceCore;
@@ -34,6 +33,7 @@ use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::measure::font_for;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::{icon, status_mark};
 
 /// One header button as placed.
@@ -246,7 +246,7 @@ pub fn header_element(
             place(b.rect)
                 .id(SharedString::from(name.clone()))
                 .debug_selector(|| name.clone())
-                .rounded(px(f32::from(HEADER_BTN_RADIUS)))
+                .rounded(px(RADIUS_SM))
                 .flex()
                 .items_center()
                 .justify_center()

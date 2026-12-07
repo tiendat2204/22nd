@@ -77,6 +77,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         // search field on `surface`, the page on `bg`, rows on `card`, buttons on their fill.
         ("settings column text", theme.fg, theme.window),
         ("settings page without a hit", theme.faint, theme.window),
+        // UX1: the version line at the foot of General.
+        ("general version", theme.faint, theme.bg),
         ("settings no results (column)", theme.faint, theme.window),
         ("settings daemon running", theme.running, theme.window),
         ("settings daemon in-app", theme.dim, theme.window),
@@ -128,6 +130,10 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("status usage low", theme.running, theme.bg),
         ("status usage high", theme.error, theme.bg),
         ("status chip awake", theme.running, theme.bg),
+        // UX1: the calm agent counts (a coloured glyph, a neutral number) on `bg`.
+        ("status count", theme.dim, theme.bg),
+        ("status count zero", theme.faint, theme.bg),
+        ("status count glyph waiting", theme.waiting, theme.bg),
         (
             "badge on running",
             theme.ink_on(theme.running),

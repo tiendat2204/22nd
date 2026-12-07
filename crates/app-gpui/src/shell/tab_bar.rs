@@ -24,8 +24,8 @@ use twenty2nd_core::models::controls::{
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{
     natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabDrag,
-    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CAP_RADIUS, CELL_PAD, DOT_D, DOT_INSET,
-    ICON_RADIUS, MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
+    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CELL_PAD, DOT_D, DOT_INSET, MIN_TAB_W,
+    OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
 };
 use twenty2nd_core::prefs::settings::{TabIcons, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
@@ -40,6 +40,7 @@ use super::dnd::DraggedTab;
 use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::{icon, logo::logo, status_mark};
 use crate::palette::Palette;
 use crate::title_drag::drag_area;
@@ -463,7 +464,7 @@ pub fn tool_button(
                 .id(SharedString::from(name.clone()))
                 .debug_selector(|| name.clone())
                 .size_full()
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -520,7 +521,7 @@ fn plate_button(
                 .id(SharedString::from(name.clone()))
                 .debug_selector(|| name.clone())
                 .size(px(side))
-                .rounded(px(4.))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -568,7 +569,7 @@ fn capsule(
         .id(SharedString::from(name.clone()))
         .debug_selector(|| name.clone())
         .group(group_name.clone())
-        .rounded(px(f32::from(CAP_RADIUS)))
+        .rounded_full()
         .bg(hsla(c.fill))
         .text_color(hsla(c.text))
         .when(c.raised, |d| d.shadow_sm())
@@ -612,7 +613,7 @@ fn capsule(
     let icon_r = local(l.icon);
     cap = cap.child(
         place(icon_r)
-            .rounded(px(f32::from(ICON_RADIUS)))
+            .rounded_full()
             .bg(hsla(c.plate))
             .flex()
             .items_center()

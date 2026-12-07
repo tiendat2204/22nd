@@ -73,6 +73,7 @@ pub fn status_mark(kind: MarkKind, theme: &Theme, phase: f32) -> impl IntoElemen
 
 fn dot(window: &mut Window, c: Point<Pixels>, r: f32, color: Hsla) {
     let b = Bounds::centered_at(c, size(px(2.0 * r), px(2.0 * r)));
+    // radius: pill (a dot of radius `r`).
     window.paint_quad(fill(b, color).corner_radii(px(r)));
 }
 

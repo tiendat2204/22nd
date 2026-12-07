@@ -17,6 +17,7 @@ use gpui::{
 use twenty2nd_design::theme::t;
 
 use crate::color::hsla;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 
 actions!(popover, [Dismiss]);
 
@@ -24,8 +25,11 @@ actions!(popover, [Dismiss]);
 pub const CONTEXT: &str = "Popover";
 /// Gap between the anchor and the panel.
 pub const GAP: f32 = 4.0;
-/// The panel's corner radius.
-pub const RADIUS: f32 = 10.0;
+/// The panel's border.
+pub const BORDER: f32 = 1.0;
+/// The padding menu content keeps inside the panel's border: with the border it makes the rows
+/// (`RADIUS_SM`) concentric with the panel (`RADIUS_MD`).
+pub const PAD: f32 = RADIUS_MD - RADIUS_SM - BORDER;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
@@ -80,7 +84,7 @@ impl RenderOnce for Popover {
                     f(window, cx);
                 }
             })
-            .rounded(px(RADIUS))
+            .rounded(px(RADIUS_MD))
             .bg(hsla(theme.card))
             .border_1()
             .border_color(hsla(theme.rule))

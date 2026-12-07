@@ -18,7 +18,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_accounts::Tool;
-use twenty2nd_core::accounts::quota::{level_color, BAR_RADIUS};
+use twenty2nd_core::accounts::quota::level_color;
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::status::{
     self, choose_usage_detail, keep_by_priority, prio, segments, text_width, usage_items,
@@ -515,12 +515,11 @@ fn separator(theme: &Theme, width: f32) -> Div {
 /// A usage bar `w` × `h`: a `surface` track and the level colour's fill, at least a dot wide
 /// so a low percent still shows; `None` is an empty (grey) track.
 pub fn bar(w: f32, h: f32, pct: Option<u8>, theme: &Theme) -> Div {
-    let radius = px(f32::from(BAR_RADIUS));
     let track = div()
         .flex_none()
         .w(px(w))
         .h(px(h))
-        .rounded(radius)
+        .rounded_full()
         .bg(hsla(theme.surface));
     match pct {
         Some(p) if p > 0 => {
@@ -529,7 +528,7 @@ pub fn bar(w: f32, h: f32, pct: Option<u8>, theme: &Theme) -> Div {
                 div()
                     .w(px(fill))
                     .h_full()
-                    .rounded(radius)
+                    .rounded_full()
                     .bg(hsla(level_color(p))),
             )
         }

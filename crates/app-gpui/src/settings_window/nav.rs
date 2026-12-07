@@ -20,6 +20,7 @@ use super::rows::{normalize, slug, Rows};
 use super::{platform, DaemonRow, Page, SettingsView, NO_RESULTS};
 use crate::color::hsla;
 use crate::kit::icon;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 
 /// The left column's width.
 pub const LEFT_W: f32 = 220.0;
@@ -30,6 +31,8 @@ pub const LEFT_PAD_TOP: f32 = 12.0;
 pub const SEARCH_H: f32 = 30.0;
 pub const NAV_ROW_H: f32 = 30.0;
 pub const PLATE: f32 = 22.0;
+/// The plate's inset in its row, the same on every side (concentric with the row's corners).
+pub const PLATE_INSET: f32 = (NAV_ROW_H - PLATE) / 2.0;
 /// Space between page rows, and at a group break.
 pub const NAV_GAP: f32 = 2.0;
 pub const GROUP_GAP: f32 = 10.0;
@@ -95,7 +98,7 @@ impl SettingsView {
                     .debug_selector(|| "settings-search".into())
                     .h(px(SEARCH_H))
                     .flex_none()
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(hsla(th.surface))
                     .flex()
                     .items_center()
@@ -171,8 +174,8 @@ impl SettingsView {
                 .debug_selector(move || selector)
                 .h(px(NAV_ROW_H))
                 .flex_none()
-                .rounded(px(7.))
-                .px(px(8.))
+                .rounded(px(RADIUS_MD))
+                .px(px(PLATE_INSET))
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -184,7 +187,7 @@ impl SettingsView {
                     div()
                         .size(px(PLATE))
                         .flex_none()
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_SM))
                         .bg(hsla(plate_fill))
                         .when_some(rule, |d, r| d.border_1().border_color(hsla(r)))
                         .flex()
@@ -251,7 +254,7 @@ impl SettingsView {
                     .w(px(60.))
                     .h(px(26.))
                     .flex_none()
-                    .rounded(px(16.))
+                    .rounded_full()
                     .bg(hsla(th.surface))
                     .flex()
                     .child(

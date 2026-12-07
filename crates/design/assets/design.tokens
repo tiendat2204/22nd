@@ -124,3 +124,12 @@ layout.status_pad = 12            # ui-2 .status > span padding
 
 # Cursor
 cursor.blink_ms = 500             # plan decision
+
+# Corner radii (UX1, after Rex): the one scale the gpui app draws every rounded corner from.
+# Fully round ends (capsules, toggles, dots, bars) use the frontend's pill, not a token. Where
+# corners nest, the outer radius is the inner one plus the padding between them (concentric).
+# egui keeps its own radii (layout.pane_radius and the core constants) and does not read these.
+radius.xs = 4                     # plates, badges, tags, swatch pills
+radius.sm = 6                     # buttons, icon buttons, text fields, menu and list rows, squares
+radius.md = 10                    # pane cards, popovers and menus, Settings cards, launcher, find bar
+radius.lg = 14                    # large tiles (App icon) and the outlines around medium cards

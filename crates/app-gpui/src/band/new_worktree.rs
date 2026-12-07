@@ -16,6 +16,7 @@ use twenty2nd_design::theme::Theme;
 use super::{field_row, BandFields, BandIntent, Body, Foot, Kind, Line, OnBand};
 use crate::color::hsla;
 use crate::kit::icon;
+use crate::kit::radius::RADIUS_SM;
 
 /// The branch list's height limit.
 const LIST_MAX_H: f32 = 132.0;
@@ -115,7 +116,7 @@ pub fn fields(content: Div, b: &Body, fields: &BandFields, on: &OnBand, theme: &
                 .debug_selector(move || name.to_owned())
                 .h(px(24.))
                 .px(px(10.))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .flex()
                 .items_center()
                 .gap(px(6.))

@@ -25,6 +25,9 @@ pub trait Measure {
     fn width(&self, text: &str, style: TextStyle) -> f32;
 }
 
+/// Rounding slack when fitting text to a room (far below a pixel).
+pub const FIT_SLACK: f32 = 0.01;
+
 /// Shorten `s` to at most `max` chars with a trailing ellipsis.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -46,6 +49,9 @@ pub fn fit_width(m: &dyn Measure, s: &str, style: TextStyle, max_w: f32) -> Stri
 /// Whole when it fits; else the longest proper prefix plus `…` that fits (a binary search, the
 /// width growing with the prefix); `…` alone when only it fits; empty when not even `…` does.
 pub fn fit_width_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    // A room computed as `right − left` from window positions can come out a few ulps under the
+    // width it was sized from (23.4 → 23.399994): such a text still fits (UX1, `z…` tabs).
+    let max_w = max_w + FIT_SLACK;
     if width(s) <= max_w {
         return s.to_owned();
     }
@@ -79,6 +85,7 @@ pub fn fit_left(m: &dyn Measure, s: &str, style: TextStyle, max_w: f32) -> Strin
 /// [`fit_left`] with the width given by `width`, for a frontend measuring in a font that is not
 /// one of the [`TextStyle`]s.
 pub fn fit_left_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    let max_w = max_w + FIT_SLACK;
     if width(s) <= max_w {
         return s.to_owned();
     }
@@ -96,6 +103,22 @@ pub fn fit_left_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_rounded_under_its_text_still_fits() {
+        let w = |t: &str| t.chars().count() as f32 * 7.8;
+        let room = 364.4_f32 - 341.0;
+        assert!(room < w("zsh"), "the float case this guards: {room}");
+        assert_eq!(fit_width_by("zsh", room, w), "zsh");
+        assert_eq!(fit_width_by("zshx", room, w), "zs…");
+        // Exactly at the edge of the slack, and just past it.
+        let exact = w("zsh") - FIT_SLACK;
+        assert_eq!(fit_width_by("zsh", exact, w), "zsh");
+        assert_eq!(fit_left_by("zsh", exact, w), "zsh");
+        let past = w("zsh") - 2.0 * FIT_SLACK;
+        assert_eq!(fit_width_by("zsh", past, w), "z…");
+        assert_ne!(fit_left_by("zsh", past, w), "zsh");
+    }
 
     #[test]
     fn ellipsize_keeps_short_and_cuts_long() {
@@ -150,8 +173,10 @@ mod tests {
         );
     }
 
-    /// The linear search egui's sidebar used: longest proper prefix plus `…` that fits.
+    /// The linear search egui's sidebar used: longest proper prefix plus `…` that fits, with
+    /// the same rounding slack as [`fit_width_by`].
     fn linear(s: &str, max_w: f32, w: &dyn Fn(&str) -> f32) -> String {
+        let max_w = max_w + FIT_SLACK;
         if w(s) <= max_w {
             return s.to_owned();
         }

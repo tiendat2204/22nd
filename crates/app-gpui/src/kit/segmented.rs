@@ -10,13 +10,16 @@ use twenty2nd_design::theme::t;
 
 use crate::color::hsla;
 use crate::fonts::MONO;
+use crate::kit::radius::{around, RADIUS_SM};
 
 /// The control's height.
 pub const HEIGHT: f32 = 26.0;
-/// The track's corner radius (`SEG_RADIUS`).
-pub const RADIUS: f32 = 8.0;
-/// A segment's corner radius (`SEG_INNER_RADIUS`).
-pub const INNER_RADIUS: f32 = 6.0;
+/// The track's padding around the segments.
+pub const PAD: f32 = 2.0;
+/// The track's corner radius: concentric around a segment's.
+pub const RADIUS: f32 = around(INNER_RADIUS, PAD);
+/// A segment's corner radius.
+pub const INNER_RADIUS: f32 = RADIUS_SM;
 /// The labels' size (`CONTROL_SIZE`).
 pub const TEXT_SIZE: f32 = 12.5;
 
@@ -36,7 +39,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
         .flex()
         .flex_none()
         .h(px(HEIGHT))
-        .p(px(2.))
+        .p(px(PAD))
         .rounded(px(RADIUS))
         .bg(hsla(theme.surface))
         .font_family(MONO)

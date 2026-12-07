@@ -40,6 +40,7 @@ use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::icon;
 use crate::kit::measure::GpuiMeasure;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 use crate::kit::text_field::{self, FieldEvent, NavKey, TextField};
 use crate::shared_core::SharedCore;
 
@@ -289,6 +290,21 @@ fn row_bg(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Di
     }
 }
 
+/// A submenu row's background: rounded inside the panel, so no edge bar (the `selection` fill
+/// marks the active row).
+fn sub_row_bg(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let theme = t();
+    let surface = hsla(theme.surface);
+    if active {
+        d.bg(hsla(theme.selection))
+    } else {
+        d.hover(move |s| s.bg(surface))
+    }
+}
+
+/// The submenu's padding around its rows (the popover's): rows concentric with the panel.
+pub const SUB_PAD: f32 = crate::kit::popover::PAD;
+
 fn body_size() -> f32 {
     chrome_size(FONT_BODY_SIZE, ui_text_size())
 }
@@ -418,6 +434,7 @@ impl Render for LauncherView {
             .flex()
             .flex_col()
             .bg(hsla(theme.card))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(rule)
             .occlude()
@@ -474,7 +491,8 @@ impl Render for LauncherView {
                 } else {
                     (self.popup.min.x - 2.0 - SUB_WIDTH).max(screen.min.x + 4.0)
                 };
-                let sub_h = HEAD_H + ROW_H * choices.len() as f32;
+                // Rows sit `SUB_PAD` inside the rounded panel (concentric with it).
+                let sub_h = HEAD_H + ROW_H * choices.len() as f32 + 2.0 * SUB_PAD;
                 let sy = (row_y - 1.0)
                     .min(screen.max.y - sub_h - 4.0)
                     .max(screen.min.y + 4.0);
@@ -493,11 +511,13 @@ impl Render for LauncherView {
                     .flex()
                     .flex_col()
                     .bg(hsla(theme.card))
+                    .rounded(px(RADIUS_MD))
                     .border_1()
                     .border_color(rule)
+                    .p(px(SUB_PAD))
                     .occlude()
                     .font_family(MONO)
-                    .child(caption(title, SUB_WIDTH));
+                    .child(caption(title, SUB_WIDTH - 2.0 * SUB_PAD));
                 for (i, choice) in choices.iter().enumerate() {
                     let name = format!("launcher-sub-{i}");
                     let d = div()
@@ -505,7 +525,8 @@ impl Render for LauncherView {
                         .debug_selector(move || name.clone())
                         .relative()
                         .h(px(ROW_H))
-                        .px(px(PAD))
+                        .px(px(PAD - SUB_PAD))
+                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -536,7 +557,7 @@ impl Render for LauncherView {
                                 .text_color(hsla(choice.detail_color))
                                 .child(choice.detail.clone()),
                         );
-                    sub = sub.child(row_bg(d, sub_sel == i));
+                    sub = sub.child(sub_row_bg(d, sub_sel == i));
                 }
                 out = out.child(sub);
             }

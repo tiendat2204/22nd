@@ -49,7 +49,9 @@ use twenty2nd_core::daemon::wiring::{self, Wiring};
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::clock::now_unix;
 use twenty2nd_core::models::diff::DiffState;
-use twenty2nd_core::models::frame::{title_x, toggle_rect, toggle_slot, toggle_tooltip};
+use twenty2nd_core::models::frame::{
+    toggle_rect, toggle_slot_room, toggle_tooltip, PLACED_LIGHTS_ROOM,
+};
 use twenty2nd_core::models::group_geom::GroupGeom;
 use twenty2nd_core::models::sidebar::{footer_buttons, side_regions, SidebarAction};
 use twenty2nd_core::models::tabs::TabAction;
@@ -70,12 +72,13 @@ use twenty2nd_proto::SessionId;
 
 use crate::color::hsla;
 use crate::diff_view::{DiffEvent, DiffView};
-use crate::fonts::{DOTO, MONO};
+use crate::fonts::MONO;
 use crate::glass::{failed, Desktop, Glass, Vibrancy};
 use crate::keymap::{action_for, all_commands};
 use crate::kit::button::Tip;
 use crate::kit::measure::GpuiMeasure;
 use crate::kit::popover::popover;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::Spinner;
 use crate::launcher::{LauncherEvent, LauncherView};
 use crate::popover::quota::{PopoverEvent, QuotaPopover};
@@ -204,6 +207,8 @@ pub struct ShellFrame {
     pub empty: Vec<(Rect, String)>,
     /// The tab drop overlay: its zone and whether it is the insertion mark (G5b).
     pub drop: Option<(Rect, bool)>,
+    /// Every text the title cell draws (UX1: none; the version is in Settings → General).
+    pub title: Vec<String>,
 }
 
 impl ShellFrame {
@@ -899,8 +904,9 @@ impl Shell {
         self.keyboard = focused;
     }
 
-    /// The title cell: the traffic lights' room, Doto `22nd` and the version when there is
-    /// room, the sidebar toggle; the rest drags the window.
+    /// The title cell, as Rex's (UX1): the traffic lights' room and the sidebar toggle centred
+    /// on their row; no wordmark, no version (Settings → General shows it). The rest drags
+    /// the window.
     fn title_cell(
         &self,
         layout: &Layout,
@@ -911,7 +917,11 @@ impl Shell {
         let theme = t();
         let cell = layout.frame.title_cell;
         let hidden = layout.sidebar_hidden;
-        let toggle = toggle_rect(toggle_slot(&layout.frame, self.platform));
+        let toggle = toggle_rect(toggle_slot_room(
+            &layout.frame,
+            self.platform,
+            PLACED_LIGHTS_ROOM,
+        ));
         let tip = toggle_tooltip(self.platform, hidden);
         rec.button("sidebar-toggle", toggle, Some(&tip));
         rec.fill("title-cell", cell, chrome);
@@ -925,37 +935,6 @@ impl Shell {
                 rec.drag(r);
                 out.push(drag_area(place(r)).into_any_element());
             }
-        }
-        let x = title_x(cell);
-        let words = x + 64.0 <= cell.max.x - twenty2nd_design::tokens::LAYOUT_SIDE_PAD;
-        if words {
-            out.push(
-                place(Rect::from_min_max(pos2(x, cell.min.y), cell.max))
-                    .flex()
-                    .items_center()
-                    .font_family(DOTO)
-                    .font_weight(gpui::FontWeight::BLACK)
-                    .text_size(px(20.))
-                    .text_color(hsla(theme.fg))
-                    .child("22nd")
-                    .into_any_element(),
-            );
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(cell.min.x))
-                    .top(px(cell.min.y))
-                    .w(px(cell.width() - twenty2nd_design::tokens::LAYOUT_SIDE_PAD))
-                    .h(px(cell.height()))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .font_family(MONO)
-                    .text_size(px(twenty2nd_design::tokens::FONT_CAP_SIZE))
-                    .text_color(hsla(theme.dim))
-                    .child(format!("V{}", env!("CARGO_PKG_VERSION")))
-                    .into_any_element(),
-            );
         }
         // Rules right and bottom.
         out.push(
@@ -981,7 +960,7 @@ impl Shell {
             place(toggle)
                 .id("sidebar-toggle")
                 .debug_selector(|| "sidebar-toggle".to_owned())
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1012,7 +991,7 @@ impl Shell {
             .track_focus(&self.menu_focus)
             .flex()
             .flex_col()
-            .p(px(4.))
+            .p(px(crate::kit::popover::PAD))
             .min_w(px(220.));
         for tool in &bar.tools {
             let a = act.clone();
@@ -1025,7 +1004,7 @@ impl Shell {
                     .debug_selector(|| name.clone())
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_SM))
                     .font_family(MONO)
                     .text_size(px(12.5))
                     .text_color(hsla(theme.fg))

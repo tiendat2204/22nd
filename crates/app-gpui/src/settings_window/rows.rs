@@ -22,6 +22,7 @@ use twenty2nd_design::theme::t;
 
 use crate::color::hsla;
 use crate::kit::dropdown::{Dropdown, Selected};
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 use crate::kit::{segmented, toggle};
 
 pub use twenty2nd_core::settings_nav::{matches, normalize};
@@ -34,9 +35,9 @@ pub const PAD_Y: f32 = 10.0;
 /// Between the text column and the control.
 pub const GAP: f32 = 12.0;
 /// Card corner radius (the rounded language: card 10).
-pub const CARD_RADIUS: f32 = 10.0;
+pub const CARD_RADIUS: f32 = RADIUS_MD;
 /// Buttons: 7.
-pub const BUTTON_RADIUS: f32 = 7.0;
+pub const BUTTON_RADIUS: f32 = RADIUS_SM;
 /// Space above a section title, and between it and its card.
 pub const SECTION_TOP: f32 = 14.0;
 pub const SECTION_BELOW: f32 = 8.0;

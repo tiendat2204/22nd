@@ -16,14 +16,14 @@ use support::Harness;
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
-    list_layout, side_regions, worktree_cells, ListRow, RepoRow, SidebarAction, SidebarModel,
-    StatusCounts, WorktreeRow, COUNTS_H,
+    list_layout, side_regions_with, worktree_cells, ListRow, RepoRow, SidebarAction, SidebarModel,
+    StatusCounts, WorktreeRow, CALM_HEAD_H, COUNTS_H,
 };
 use twenty2nd_design::fonts::{set_ui_text_size, UiTextSize};
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::t;
 use twenty2nd_gpui::kit::measure::GpuiMeasure;
-use twenty2nd_gpui::sidebar::{self, SidebarState};
+use twenty2nd_gpui::sidebar::{self, calm_counts, head_meta, SidebarState};
 
 type Log = Rc<RefCell<Vec<SidebarAction>>>;
 
@@ -344,7 +344,10 @@ fn layout_follows_side_regions_and_list_layout() {
     let (_, _) = mount(&mut h, m.clone());
     let side = rect_of(h.bounds_of("sidebar"));
     assert_eq!(side.width(), sidebar::DEFAULT_WIDTH);
-    let g = side_regions(Rect::from_min_max(pos2(0.0, 0.0), pos2(side.width(), H)));
+    let g = side_regions_with(
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(side.width(), H)),
+        CALM_HEAD_H,
+    );
     for (name, want) in [
         ("side-head", g.head),
         ("side-cols", g.cols),
@@ -568,4 +571,47 @@ fn esc_closes_row_menu_and_sends_nothing() {
         h.with_window(|window, _| term.is_focused(window)),
         "focus restored after a choice"
     );
+}
+
+/// UX1 C: a calm head at Rex's scale: a small `Worktrees` label over one small line of the
+/// counts and the root, not the 26 pt Doto title over a CAPS line.
+#[test]
+fn head_is_calm() {
+    let mut h = Harness::new();
+    let (_, _) = mount(&mut h, small());
+    let head = rect_of(h.bounds_of("side-head"));
+    assert!((head.height() - CALM_HEAD_H).abs() < 0.51, "{head:?}");
+    let title = rect_of(h.bounds_of("side-title"));
+    assert!(title.height() <= 18.0, "{title:?}");
+    let meta = rect_of(h.bounds_of("side-meta"));
+    assert!(
+        meta.min.y >= title.max.y,
+        "the meta line sits under the label"
+    );
+    assert!(head.contains_rect(meta) && head.contains_rect(title));
+    assert_eq!(calm_counts(3, 1), "3 repos · 1 tree");
+}
+
+/// Fix round 1: at the default width the root keeps at least its last path component (Plex
+/// Mono 11 advances 6.6 pt).
+#[test]
+fn head_meta_keeps_the_roots_last_component() {
+    let w = |s: &str| s.chars().count() as f32 * 6.6;
+    let room = sidebar::DEFAULT_WIDTH - 2.0 * twenty2nd_core::models::sidebar::PAD;
+    let counts = calm_counts(3, 3);
+    let long = "~/Library/Mobile Documents/com~apple~CloudDocs/work/clients/2026/repos";
+    let m = head_meta(&counts, Some(long), room, w);
+    assert!(w(&m) <= room + 0.01, "{m}");
+    assert!(m.starts_with(&counts) && m.ends_with("/repos"), "{m}");
+    let short = "~/code";
+    assert_eq!(
+        head_meta(&counts, Some(short), room, w),
+        format!("{counts} · ~/code")
+    );
+    // A last component too long to sit beside the counts: the root's tail alone.
+    let huge = "~/work/a-very-long-directory-name-that-fills-the-line-alone";
+    let m = head_meta(&counts, Some(huge), room, w);
+    assert!(w(&m) <= room + 0.01, "{m}");
+    assert!(m.ends_with("fills-the-line-alone"), "{m}");
+    assert_eq!(head_meta(&counts, None, room, w), counts);
 }

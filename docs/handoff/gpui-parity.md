@@ -27,10 +27,26 @@ parallel; P46's measurement is its result.
   `surface` plate. Accepted difference, kept in the row.
 - **P31:** the notify chip menu stays open after a click (kit switches); egui's checkbox menu
   closes. Accepted difference pending the owner's look (H-P31).
-- **P34:** CHANGES colours follow the controller's decision-11 ruling (neutral plates, coloured
-  A / D letters and +N / −N counts), not egui's coloured plates.
+- **P34:** CHANGES colours follow egui (owner ruling UX1, replacing the decision-11 neutral
+  plates): plates filled A `running` / M `waiting` / D `error` / R `fg` / ? `dim` with the
+  theme's ink, per-file +N `running` / −N `error`, header summary `dim`.
 - **P38:** no Tab between the Accounts bands' buttons (egui has it); "footer" is read as the
   Options card's last row.
+- **UX1 title cell:** gpui's title cell drops the Doto `22nd` and the version (Rex); the
+  version moved to the foot of Settings → General. The traffic lights are placed centred on
+  the title row (`PLACED_LIGHTS_ORIGIN`, was y 16) with a wider room (`PLACED_LIGHTS_ROOM`
+  76, egui keeps 62). egui still draws the wordmark and version. The eye / ⌘ / `+` stay in
+  the title-row tab bar (P23), not moved to the sidebar column's edge as in Rex.
+- **UX1 C, owner-visible deviations from egui (Rex-likeness):**
+  - Sidebar head: 50 pt (`CALM_HEAD_H`): a small grey `Worktrees` label (Plex SemiBold 12,
+    `dim`) with refresh at the right, over one 11 pt `faint` line `3 repos · 3 trees · …/root`
+    (at least the root's last component; the full root in its tooltip);
+    egui keeps the 26 pt Doto WORKTREES over the CAPS `03 REPOS · 03 TREES` line (78 pt head).
+  - Status line agent counts: no filled green / amber blocks; the state glyph in its colour
+    (Activity green, BellDot amber, CircleCheck green, idle faint) and the number neutral
+    (`dim`, `faint` at 0) in the plain count type. egui keeps the filled CAPS badges.
+- **UX1 radii:** every rounded corner in gpui comes from `radius.*` (`tests/radii.rs`,
+  `kit::radius` nests); see KNOWN-GAPS "Corner radii" for where gpui now differs from egui.
 - **P20, P23, P28:** a few parts of these rows have no gpui test (the tab capsule's status mark
   and hover ×, the eye's changes dot, the empty-state card). They are marked **T + H** here
   and added to the owner's hand checks.
@@ -39,7 +55,7 @@ parallel; P46's measurement is its result.
 
 | # | Behaviour | Task | Check | Tests (pass) | Result |
 |---|---|---|---|---|---|
-| P1 | Main window 1280×800, min 800×500, title "22nd", transparent title bar, traffic lights in the title row, empty title space drags, double-click zooms | G1 | T + H | `main_window_options`, `drag_region_excludes_buttons_in_every_position`, `hidden_sidebar_keeps_traffic_lights_room` | T pass; H owner (H-P1) |
+| P1 | Main window 1280×800, min 800×500, title "22nd", transparent title bar, traffic lights in the title row, empty title space drags, double-click zooms | G1 | T + H | `main_window_options`, `drag_region_excludes_buttons_in_every_position`, `hidden_sidebar_keeps_traffic_lights_room`, `title_cell_has_only_the_lights_and_the_toggle`, `general_page_shows_the_version` (UX1) | T pass; H owner (H-P1) |
 | P2 | Daemon unreachable: error band with Retry and "Run without daemon (terminals close when the app quits)", never a silent fallback; `--in-process` | G1 | T | `gate_retry_hands_over_wiring`, `gate_in_process_is_explicit` | pass |
 | P3 | Quit: ⌘Q asks only when terminals are in-process; ⌘Q closes even with a dialog open | G1, G8 | T | `quit_in_process_asks_and_daemon_never_asks`, `cmd_q_closes_even_with_dialog_open`, `cmd_keys_are_not_typed_and_cmd_q_quits`, `cmd_q_in_settings_asks_the_main_window_to_close` | pass |
 | P4 | One frontend at a time (instance lock) | G1 | T | `lock_refuses_second_holder` (core), `legacy_running_matches_exact_name` (core), `only_the_default_root_is_default` (core), `busy_message_names_the_other_app` (core), `legacy_egui_process_blocks_start`, `a_held_lock_blocks_start_and_names_the_holder`, `a_legacy_process_does_not_block_another_data_root` | pass |
@@ -58,7 +74,7 @@ parallel; P46's measurement is its result.
 | P17 | Exit message with code; missing screen placeholder | G2 | T | `exit_message_shown_on_exit`, `missing_screen_draws_placeholder`, `removed_sessions_drop_their_views` | pass |
 | P18 | Find ⌘F: focus, Enter / ⌘G next, ⇧ previous, wrap, Esc closes, case, visible-only marker, "…" counter, 0.15 s debounce, highlights follow output, typing stays out of the PTY, IME in the field, clicking an unfocused pane's field focuses that pane | G7 | T | all 15 of `tests/find.rs`: `cmd_f_opens_and_focuses_the_field`, `typing_and_keys_in_the_bar_never_reach_the_pty`, `ime_composition_works_in_the_field`, `next_and_prev_wrap_around`, `matching_case_narrows_the_results`, `escape_closes_and_the_terminal_types_again`, `search_is_debounced_and_not_repeated_while_idle`, `counter_shows_an_ellipsis_until_the_reply_arrives`, `a_visible_only_backend_is_marked`, `a_pane_that_loses_the_keyboard_lets_go_of_the_field_and_gets_it_back`, `text_committed_as_the_find_bar_closes_stays_out_of_the_shell`, `clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane`, `up_and_down_in_the_field_go_to_its_start_and_end`, `a_bar_on_a_tab_switched_away_and_back_gets_its_field_back`, `clicking_a_button_on_an_unfocused_panes_bar_focuses_that_pane` | pass |
 | P19 | Launcher ⌘T / ⌘K / `+`: anchored under the focused group, Esc / outside click / dialog closes it, filtering, Enter spawns in the focused group, Claude / Codex account submenu, only installed tools, picking focuses, held keys fire once, no repaint loop | G7 | T | all 13 of `tests/launcher.rs`: `cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it`, `cmd_t_hangs_under_the_focused_groups_plus`, `an_outside_click_and_a_dialog_close_it`, `typing_filters_tabs_worktrees_and_commands_across_worktrees`, `enter_on_terminal_spawns_one_shell_in_the_focused_group`, `enter_in_the_same_frame_as_typing_acts_on_the_new_rows`, `only_installed_tools_are_offered`, `picking_a_tab_or_worktree_focuses_it`, `typing_never_reaches_the_pty_and_ime_works`, `a_composition_open_in_a_pane_ends_where_it_was_typed_when_the_launcher_opens`, `held_launcher_and_agent_keys_fire_once`, `no_repaint_loop_while_open`, `claude_account_submenu_spawns_with_that_account_and_records_it` | pass (held-key mechanism relies on gpui internals: KNOWN-GAPS) |
-| P20 | Tab capsule: program glyph on a neutral plate, ellipsised title, status mark (`status_on_tabs`), close × on hover; tmux-style labels and session names | G5a | T + H | `program_plate_is_neutral_and_glyph_follows_tab_icons`, `many_tabs_shrink_to_min_without_overlap`, `labels_are_tmux_style` (core) | T pass; status mark and hover × have no gpui test: H owner (H-P20) |
+| P20 | Tab capsule: program glyph on a neutral plate, ellipsised title, status mark (`status_on_tabs`), close × on hover; tmux-style labels and session names | G5a | T + H | `program_plate_is_neutral_and_glyph_follows_tab_icons`, `many_tabs_shrink_to_min_without_overlap`, `short_titles_in_a_wide_bar_are_whole` (UX1 bug B), `labels_are_tmux_style` (core) | T pass; status mark and hover × have no gpui test: H owner (H-P20) |
 | P21 | Many tabs shrink to 150 then scroll; narrow bars fold their buttons into a menu but never lose them | G5a | T | `many_tabs_shrink_to_min_without_overlap`, `bar_buttons_degrade_to_a_menu_but_never_vanish`, `bar_menu_takes_the_keyboard_and_esc_closes_it` | pass |
 | P22 | Tab bar Above / Below / Left / Right; Always / OnHover / Hidden (12 px drag strip) | G5a | T | `hidden_bars_keep_a_12px_drag_strip`, `left_and_right_stack_capsules_vertically`, `hover_only_bar_stays_shown_while_a_tab_is_dragged`, `interface_changes_apply_live_and_persist` | pass |
 | P23 | Title-row buttons: eye with changes dot, ⌘ launcher, close group, `+`; drag region excludes buttons in every position | G5a | T + H | `drag_region_excludes_buttons_in_every_position`, `toggle_button_hides_and_shows_sidebar`, `cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it` | T pass; the eye's changes dot has no gpui test: H owner (H-P23) |
@@ -72,7 +88,7 @@ parallel; P46's measurement is its result.
 | P31 | Status line: priority dropping, focused-pane facts (incl. ahead / behind), clock / uptime / diff, usage per provider (setting), notices (daemon upgrade banner), notify chip menu (keep-awake, notifications, Claude, Codex) | G6 | T + H | `narrow_drops_lowest_priority_first`, `notice_outranks_everything`, `status_line_has_one_usage_part_per_provider`, `quota_hidden_from_status_bar_when_off`, `chip_menu_toggles_keep_awake_and_notifications`, `chip_menu_closes_when_the_chip_is_dropped`, `diff_click_shows_changes`, `wide_keeps_everything_and_the_tabs`, `plan_drops_in_priority_order`, `usage_gives_up_reset_texts_before_the_group`, `sync_badges_follow_the_upstream` (core) | T pass; look owner (H-P31: chip menu stays open, hairlines, hatch) |
 | P32 | Quota popover: every window of the active account, dash when unknown, grey dash when off, picker switches account, first Esc folds the picker and the second closes, outside click closes, refresh, long list scrolls, keys stay out of the terminal | G6 | T | `popover_shows_every_window_of_the_active_account`, `popover_shows_a_dash_for_unknown_quota`, `popover_shows_a_grey_dash_when_quota_is_off`, `popover_picker_switches_the_account`, `first_esc_folds_the_picker_second_closes_the_popover`, `outside_click_closes_popover`, `popover_buttons_emit_and_close`, `popover_keeps_keys_from_the_terminal_and_idles`, `a_long_picker_scrolls_inside_a_capped_popover`, `popover_redraws_a_cached_host_without_observe`, `closed_panel_has_no_sections` | pass |
 | P33 | Dialog band: add repo ⌘O, new worktree ⌘N (selected with a shell), delete worktree (rechecks, refuses on losses, waits for closes and spawns), close confirm (keeps its target, asks again when agents appeared); the band blocks shortcuts and typing; Esc closes; Cancel focused | G8 | T | all 14 of `tests/band.rs` (`dialog_blocks_shortcuts_and_typing`, `cmd_q_closes_even_with_dialog_open`, `delete_band_focuses_cancel`, `created_worktree_is_selected_with_a_shell`, `close_band_keeps_its_target_when_tabs_shift`, `close_band_asks_again_when_more_agents_appeared`, `close_button_confirms_running_agent`, `a_group_with_an_agent_asks_before_its_tab_closes`, `add_repo_band_accepts_tilde_path`, `tab_walks_the_new_worktree_fields`, `esc_closing_a_band_gives_the_terminal_back`, `tab_to_delete_then_enter_deletes`, `esc_is_ignored_while_a_delete_stops_terminals`, `a_band_over_changes_gives_the_keyboard_back_to_changes`), `the_label_counts_the_terminals`, `rows_filter_by_any_case_and_mark_the_pick`, `a_valid_name_is_ready_unless_busy`, `a_blank_path_or_a_running_add_is_not_ready`, `destructive_band_is_red_and_primary_is_fg`, `the_ring_walks_both_ways_and_wraps`, `a_close_band_for_other_panes_is_another_dialog`, `write_field_fills_only_its_own_dialog` | pass |
-| P34 | CHANGES ⌘⇧C / eye / Δ: statuses and counts, selecting loads the diff, binary and truncated notices, j / k scroll, r reload, Esc closes, follows the selected worktree, git never on the UI thread | G8 | T | all 11 of `tests/diff.rs` (`list_shows_statuses_paths_and_counts`, `selecting_a_file_loads_its_diff`, `binary_file_gets_a_notice`, `truncated_diff_has_a_notice_and_stays_virtual`, `escape_and_back_close_the_view`, `empty_worktree_says_no_changes`, `j_and_k_scroll_the_diff_and_r_reloads`, `a_settled_view_asks_for_no_repaint`, `changes_view_follows_the_selected_worktree`, `close_shortcuts_only_dismiss_changes_never_the_hidden_pane`, `held_cmd_w_with_changes_open_only_dismisses_changes`), `long_paths_keep_their_name`, `statuses_have_their_letters_and_counts_are_text`, `diff_click_shows_changes` | pass (decision-11 colour ruling: KNOWN-GAPS) |
+| P34 | CHANGES ⌘⇧C / eye / Δ: statuses and counts, selecting loads the diff, binary and truncated notices, j / k scroll, r reload, Esc closes, follows the selected worktree, git never on the UI thread | G8 | T | all 11 of `tests/diff.rs` (`list_shows_statuses_paths_and_counts`, `selecting_a_file_loads_its_diff`, `binary_file_gets_a_notice`, `truncated_diff_has_a_notice_and_stays_virtual`, `escape_and_back_close_the_view`, `empty_worktree_says_no_changes`, `j_and_k_scroll_the_diff_and_r_reloads`, `a_settled_view_asks_for_no_repaint`, `changes_view_follows_the_selected_worktree`, `close_shortcuts_only_dismiss_changes_never_the_hidden_pane`, `held_cmd_w_with_changes_open_only_dismisses_changes`), `long_paths_keep_their_name`, `statuses_have_their_letters_and_counts_are_text`, `diff_click_shows_changes` | pass (colours as egui, UX1: `colours_follow_egui`) |
 | P35 | Settings window ⌘, : one window 860×620 (min 640×420), focus on reopen, ⌘W closes Settings only, ⌘Q goes through main's guard, closing main closes Settings, typing stays in Settings | G9a | T | `window_options_are_860_by_620_at_least_640_by_420`, `open_twice_keeps_one_window_and_focuses_it`, `cmd_w_in_settings_closes_settings_only`, `cmd_q_in_settings_asks_the_main_window_to_close`, `closing_main_closes_settings`, `typing_in_settings_never_reaches_main` | pass |
 | P36 | Settings nav: 7 pages, back / forward, search filters rows and jumps to the first hit, "No results", faint pages without hits, Esc clears search then closes, Esc on a dropdown keeps the window | G9a | T | `back_and_forward_follow_history`, `search_filters_rows_and_jumps_to_first_hit`, `search_outline_opens_interface`, `search_without_hits_keeps_page`, `search_with_no_drawn_hit_says_no_results_in_the_page`, `every_drawn_label_is_searchable`, `esc_closes_search_then_window`, `esc_on_an_open_dropdown_keeps_settings_open`, `plates_are_neutral_except_the_selected_one` | pass |
 | P37 | Pages Interface, Terminal, Shortcuts, Notifications, General apply live and persist; daemon row text | G9a | T | `interface_changes_apply_live_and_persist`, `unreadable_settings_are_never_saved_over`, `toggle_and_segmented_change_their_value`, `dropdown_picks_from_its_list`, `general_auto_check_and_reopen_rows_write_settings`, `keep_awake_row_writes_notify_json`, `general_icon_tile_selects_variant`, `daemon_row_text`, `a_setting_changed_at_the_gate_is_saved_when_the_shell_starts`, `quitting_from_the_gate_saves_a_changed_setting` | pass |
@@ -108,6 +124,10 @@ build reuses the shared gpui target instead of a cold rebuild into `~/.cache`.
    with the daemon it quits at once.
 3. The sidebar toggle after the traffic lights (and ⌘B) hides the sidebar; the title cell keeps
    the traffic lights' room.
+4. (UX1, as Rex) The title cell shows only the traffic lights and the sidebar toggle: no
+   `22nd` wordmark, no version. The toggle sits on the lights' vertical centre with a clear
+   gap after the green light (macOS 26 spacing), sidebar shown and hidden. Settings → General
+   ends with `22nd v… (gpui)`.
 
 ### H-P8 — terminal render (G2)
 1. `ls -la --color` (or `ls -G`): colours match egui. Shrink and grow the window: text reflows,
@@ -188,7 +208,22 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
    window-anchored.
 3. The quota popover: logo crispness at 1x / 2x, picker row badges; the status line at narrow
    widths drops parts in priority order.
-4. CHANGES colours (G8 ruling): neutral plates, A green / D red letters, +N / −N coloured.
+4. CHANGES colours (UX1, as egui): coloured A / M / D / R / ? plates with dark ink, per-file
+   +N green / −N red (zero too), the header's `n files +N −N` dim. Compare side by side with egui.
+
+### H-UX1-C — calmer sidebar head and status counts (UX1)
+1. The sidebar head: `Worktrees` small and grey with refresh at the right, under it one small
+   line of counts and the root (its last folder at least; hover it for the full path); no Doto
+   title. Large text: nothing spills out of the head.
+2. The status line's running / waiting / done counts are a coloured glyph and a grey number,
+   no filled blocks. Start an agent: its glyph stays coloured, the number turns from faint to
+   dim.
+
+### H-UX1-R — corner radii (UX1)
+1. Look over the window next to Rex: panes, popovers, dropdown menus, Settings cards, the
+   launcher and the find bar share one medium radius (10); buttons, icon buttons, fields and
+   menu rows one small radius (6); badges 4 (CHANGES status plates square, as egui); capsules, the selected / hovered
+   sidebar row, toggles and bars are pills. Rows inside a menu look concentric with it.
 
 ### H-P40 — Glass (G10)
 1. Over a white desktop and over a black one: Settings → Interface → Interface style, switch
