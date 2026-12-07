@@ -989,6 +989,8 @@ impl Shell {
         }
         if !activity {
             self.list_wants_keys = false;
+            // The next entry scrolls to its highlight afresh.
+            self.activity_scrolled = None;
             if self.activity_was && self.activity_focus.is_focused(window) {
                 self.keyboard = None;
                 window.blur(cx);
@@ -1272,7 +1274,7 @@ impl Shell {
                 let activity = core.activity_mode().then(|| {
                     let rows = core.activity_list(core.clock(now));
                     let highlight = core.activity_highlight_in(&rows);
-                    (rows, highlight)
+                    (rows, highlight, core.focused_session_now())
                 });
                 (layout, model, status, activity, (blocked, still))
             });
@@ -1365,7 +1367,7 @@ impl Shell {
             };
             rec.fill("sidebar", side, fill);
             // Rex adopt (G7): ⌘. swaps the worktree list for the Activity list.
-            let body = if let Some((rows, highlight)) = activity {
+            let body = if let Some((rows, highlight, watched)) = activity {
                 // A highlight that moved is scrolled into view (once, so a wheel scroll stays).
                 if highlight != self.activity_scrolled {
                     if let Some(ix) = highlight {
@@ -1383,6 +1385,8 @@ impl Shell {
                             .ok();
                     }),
                     phase,
+                    watched,
+                    still: side_still,
                     scroll: self.activity_scroll.clone(),
                 };
                 crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill, list)
