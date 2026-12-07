@@ -67,6 +67,8 @@ impl Features {
             Command::ToggleActivity => self.activity,
             Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
             Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            // Palette only: it can only be picked from the full palette.
+            Command::CopyDebugInfo => self.full_palette,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }

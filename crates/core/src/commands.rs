@@ -54,6 +54,9 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Copy a plain-text debug report (versions, daemon, features, settings; no paths) to the
+    /// clipboard (Rex `client.debug.copy`). Palette only: no chord.
+    CopyDebugInfo,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -103,6 +106,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::CopyDebugInfo,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -136,6 +140,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::CopyDebugInfo, "Copy debug info"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
@@ -174,6 +179,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
+            Command::CopyDebugInfo => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -207,7 +213,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => "",
+            | Command::NavigateForward
+            | Command::CopyDebugInfo => "",
         },
     }
 }
@@ -454,6 +461,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
+            Command::CopyDebugInfo => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -488,7 +496,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => return None,
+            | Command::NavigateForward
+            | Command::CopyDebugInfo => return None,
         },
     })
 }
@@ -1275,7 +1284,16 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        assert_eq!(want.len(), GPUI_ONLY.len());
+        // Palette only: no chord on either platform, no hint.
+        let palette_only = [Command::CopyDebugInfo];
+        assert_eq!(want.len() + palette_only.len(), GPUI_ONLY.len());
+        for c in palette_only {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            assert_eq!(chord_for(M, c), None, "{c:?}");
+            assert_eq!(chord_for(W, c), None, "{c:?}");
+            assert_eq!(hint(M, c), "", "{c:?}");
+            assert_eq!(hint(W, c), "", "{c:?}");
+        }
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");

@@ -67,6 +67,8 @@ pub struct Effects {
     /// The operation changed the shared settings (a palette setting pick): the frontend tells
     /// whatever watches them (gpui's `SettingsStore` observers: the Settings window, the theme).
     pub settings_touched: bool,
+    /// Put this text on the clipboard and say so (Copy Debug Info).
+    pub copy_text: Option<String>,
 }
 
 impl Effects {
@@ -85,6 +87,9 @@ impl Effects {
         self.toggle_popover |= other.toggle_popover;
         self.focus_window |= other.focus_window;
         self.settings_touched |= other.settings_touched;
+        if other.copy_text.is_some() {
+            self.copy_text = other.copy_text;
+        }
     }
 }
 
@@ -134,7 +139,8 @@ impl WorkspaceCore {
                 | Command::ToggleSidebar
                 | Command::ToggleActivity
                 | Command::PrevPrompt
-                | Command::NextPrompt => {}
+                | Command::NextPrompt
+                | Command::CopyDebugInfo => {}
                 _ => self.close_changes(),
             }
         }
@@ -208,6 +214,7 @@ impl WorkspaceCore {
             Command::NextPrompt => self.prompt_jump(1),
             Command::NavigateBack => self.navigate(-1),
             Command::NavigateForward => self.navigate(1),
+            Command::CopyDebugInfo => fx.copy_text = Some(self.debug_info()),
             Command::NewWorktree => {
                 let repo = self
                     .layout

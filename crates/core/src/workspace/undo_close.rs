@@ -712,8 +712,9 @@ impl WorkspaceCore {
         }
     }
 
-    /// An Undo Close notice: the status line shows it as neutral `Notice::Info`.
-    fn set_info(&mut self, text: String) {
+    /// A neutral notice (Undo Close's, Copy Debug Info's): the status line shows it as
+    /// `Notice::Info`.
+    pub fn set_info(&mut self, text: String) {
         self.info_message = Some(text.clone());
         self.message = Some(text);
     }

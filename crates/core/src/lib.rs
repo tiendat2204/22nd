@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod commands;
 pub mod daemon;
+pub mod diagnostics;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake_backend;
 pub mod features;

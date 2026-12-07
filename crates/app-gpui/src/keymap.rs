@@ -71,6 +71,7 @@ actions!(
         NextPrompt,
         NavigateBack,
         NavigateForward,
+        CopyDebugInfo,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -154,6 +155,7 @@ command_table! {
     NextPrompt => Command::NextPrompt,
     NavigateBack => Command::NavigateBack,
     NavigateForward => Command::NavigateForward,
+    CopyDebugInfo => Command::CopyDebugInfo,
 }
 
 /// The view key `a` stands for, if any.

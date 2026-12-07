@@ -848,7 +848,10 @@ fn no_keys_reach_ptys_from_new_chords() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
-        let chord = chord_for(Platform::Mac, *c).expect("a Mac chord");
+        // Palette-only commands (Copy Debug Info) have no chord.
+        let Some(chord) = chord_for(Platform::Mac, *c) else {
+            continue;
+        };
         let ks = twenty2nd_gpui::keymap::keystroke(chord);
         h.keys(&ks);
         match c {
@@ -885,4 +888,24 @@ fn no_keys_reach_ptys_from_new_chords() {
     h.type_text("x");
     wait_written(&mut h, mark, now, b"x");
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
+}
+
+/// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info
+/// notice; no PTY sees a byte.
+#[test]
+fn copy_debug_info_fills_the_clipboard() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.set_clipboard("before");
+    let mark = h.backend().calls().len();
+    h.command(Command::CopyDebugInfo);
+    let text = h.clipboard_text().expect("clipboard text");
+    assert!(text.starts_with("22nd debug info"), "{text}");
+    assert!(text.contains("protocol: "), "{text}");
+    assert!(!text.contains("/r/app"), "{text}");
+    h.core(|c| {
+        assert_eq!(c.message.as_deref(), Some("Debug info copied"));
+        assert_eq!(c.info_message.as_deref(), Some("Debug info copied"));
+    });
+    assert_eq!(writes_since(&h, mark), vec![]);
 }
