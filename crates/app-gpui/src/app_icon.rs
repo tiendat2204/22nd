@@ -1,7 +1,7 @@
 //! The app icon: the owner's pick (`settings.app_icon`) resolved against the scheme
 //! (`core::prefs::app_icon::effective`, Auto: Night dark, Paper light) and set as the Dock
 //! icon once per change. The PNGs are core's (`prefs::app_icon::png`), shared with egui; the
-//! bundle's Finder icon stays the default.
+//! bundle's Finder icon stays the default. The Dock badge (Rex adopt, G2) is [`set_badge`].
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -76,6 +76,18 @@ impl IconSink for NoIcon {
     type Ctx = ();
     fn set(&mut self, _: &(), _: Variant) {}
 }
+
+/// Rex adopt (G2): the Dock badge's state between pump turns (G2: the last count set and its
+/// `BadgeSink`).
+#[derive(Default)]
+pub struct Badge {}
+
+/// Set the Dock badge to `count` (`""` for 0). Scaffold (A2): sets nothing until G2.
+pub fn set_badge(_count: u32) {}
+
+/// The pump's hook: read the count out of the core, then [`set_badge`] when it changed.
+/// Scaffold (A2): does nothing until G2.
+pub fn sync_badge(_badge: &mut Badge, _core: &crate::shell::SharedCore) {}
 
 thread_local! {
     /// The Settings tiles' 256 px previews, made once (gpui keys its image cache by the bytes'

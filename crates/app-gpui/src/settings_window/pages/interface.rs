@@ -175,4 +175,8 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             },
         ));
     });
+    rex_rows(p, cx);
 }
+
+/// Rex adopt (G4): the "Undo close" dropdown. Scaffold (A2): no rows yet.
+fn rex_rows(_p: &mut PageCx, _cx: &mut Context<SettingsView>) {}

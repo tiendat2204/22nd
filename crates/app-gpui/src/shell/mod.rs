@@ -12,6 +12,11 @@
 //! CHANGES (G8, `pending_changes`) and the accounts hooks (G9b) — see `Shell::render` and
 //! `effects`.
 //!
+//! Rex adopt (A2): the shell turns on `Features::GPUI` in its core; the sidebar is
+//! [`crate::activity_view`] while `core.activity_mode()` (G7); the title cell has
+//! [`crate::title_tools`]' slot (G8); each pump turn routes notification clicks, plays queued
+//! sounds and syncs the Dock badge (G3, G2; see [`pump`]).
+//!
 //! Glass (G10): each render runs `GlassSync` with `glass_wanted() && supported()` and asks
 //! for the next frame until it settles; while see-through, only the sidebar and the title row
 //! are the theme's `bg` at `glass_alpha` (the [`Recorder`]'s `chrome_bg`), the main column,
@@ -46,6 +51,7 @@ use twenty2nd_core::accounts::panel::{login_path_probe, AccountsPanel};
 use twenty2nd_core::accounts::quota;
 use twenty2nd_core::commands::{Command, Platform};
 use twenty2nd_core::daemon::wiring::{self, Wiring};
+use twenty2nd_core::features::Features;
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::clock::now_unix;
 use twenty2nd_core::models::diff::DiffState;
@@ -375,6 +381,8 @@ impl Shell {
             reopen,
             waker.clone(),
         );
+        // Rex adopt: every behaviour the egui app leaves off is on here.
+        core.set_features(Features::GPUI);
         core.set_settings(settings, paths.root.clone());
         // A change made before the shell started (Settings at the daemon gate) is saved by the
         // core now.
@@ -976,6 +984,8 @@ impl Shell {
             .bg(hsla(theme.rule))
             .into_any_element(),
         );
+        // Rex adopt (G8): the eye / ⌘ / + plates at the cell's right edge.
+        out.extend(crate::title_tools::render(layout, act, rec));
         let act = act.clone();
         let surface = hsla(theme.surface);
         let tip_text: SharedString = tip.into();
@@ -1125,7 +1135,7 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model) = self.core.with_mut(|core| {
+        let (layout, side_model, status_model, activity) = self.core.with_mut(|core| {
             core.refresh_prefs();
             set_ui_text_size(core.prefs.ui_text_size);
             let now = Instant::now();
@@ -1141,7 +1151,7 @@ impl Shell {
             core.take_reveal();
             let (h, m, _) = twenty2nd_core::models::clock::local_time();
             let status = core.status_line_model(&model, now_unix(), (h, m));
-            (layout, model, status)
+            (layout, model, status, core.activity_mode())
         });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
@@ -1231,11 +1241,15 @@ impl Shell {
                 crate::sidebar::SideColors::of(theme).bg
             };
             rec.fill("sidebar", side, fill);
-            children.push(
-                place(side)
-                    .child(sidebar(&side_model, &self.sidebar, theme, on).fill(fill))
-                    .into_any_element(),
-            );
+            // Rex adopt (G7): ⌘. swaps the worktree list for the Activity list.
+            let body = if activity {
+                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill)
+            } else {
+                sidebar(&side_model, &self.sidebar, theme, on)
+                    .fill(fill)
+                    .into_any_element()
+            };
+            children.push(place(side).child(body).into_any_element());
         }
         {
             let status = layout.frame.status;

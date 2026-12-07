@@ -509,3 +509,12 @@ fn leaving_the_accounts_page_cancels_its_band_at_once() {
         "cancelled without a timer"
     );
 }
+
+/// Rex adopt (A2): the gpui shell turns on every Rex-adopt behaviour in its core.
+#[test]
+fn shell_sets_gpui_features() {
+    use twenty2nd_core::features::Features;
+    let mut h = Harness::new();
+    h.open_rig();
+    assert_eq!(h.core(|c| c.features), Features::GPUI);
+}

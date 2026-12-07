@@ -30,4 +30,9 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             hooks::set_notify(StatusAction::Codex, on, cx)
         }));
     });
+    rex_rows(p, cx);
 }
+
+/// Rex adopt (G4): "Program activity" (the state × channel grid) and "Terminal
+/// notifications" after the Agents card. Scaffold (A2): no rows yet.
+fn rex_rows(_p: &mut PageCx, _cx: &mut Context<SettingsView>) {}
