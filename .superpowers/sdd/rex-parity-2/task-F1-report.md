@@ -191,3 +191,140 @@ and green after a fix:
 **Verify on the Mac (unverified here):**
 - that `codex resume <thread-id>` accepts the notify payload's `thread-id`;
 - that the foreground-group clearing does not fire while Claude runs tools.
+
+## Fix round 1
+
+Commit `6df4c7c` on `rx-f1`, in answer to `task-F1-review.md`. Not merged with gpui-port: per
+the controller, `Resume` moves to index 16 once F6's `Ports` (15) is in.
+
+### I1: the line waits for the shell's prompt in the recorded directory
+
+The resume line no longer goes through the generic typing path, which typed on the first
+output or after 3 s.
+
+- `poll_spawns` hands it to `WorkspaceCore::resume_typing` (`resume.rs` `queue_resume`).
+- `poll_resume_typing` types it only once the session's own report says the shell is at its
+  prompt in exactly the recorded directory: `Backend::report(id).cwd`, the shell's OSC 7,
+  which 22nd's integration sends from `precmd` right before each prompt.
+- Until then it waits. Output alone (tmux attaching, an rc `[Y/n]` prompt) and a prompt in
+  another directory type nothing.
+- At `RESUME_WAIT` (10 s, since up to 32 shells start at once after a reboot), the line is
+  dropped and nothing is typed. The pane stays a plain shell, and the record was already used
+  up at plan time, so it is never retried.
+- A pane closed meanwhile drops its line. A new epoch clears the queue.
+- The launch account is recorded (`agent_accounts.expect`) only when the line is actually
+  typed.
+
+**Which shells report OSC 7.** Only zsh started through 22nd's `ZDOTDIR` wrapper with shell
+marks on (`crates/accounts/src/zsh.rs`, `_twenty2nd_marks_precmd`), which is the macOS default
+shell. 22nd has no integration for bash or fish on macOS, so those report OSC 7 only if the
+user's own config does.
+
+Because the record already requires a known OSC 7 directory, a pane whose shell never reports
+one never gets a record and never resumes. Cases where the line is not typed by the deadline,
+so the pane does not resume:
+- zsh where the user's own integration stands 22nd's marks down;
+- the p10k instant prompt's first prompt, while its output is captured.
+
+This is documented in the `resume.rs` module doc.
+
+### I2: alias-proof command
+
+`alias_proof` types a bare `claude`/`codex` as `command claude`/`command codex`, so an alias or
+function of that name cannot add `--dangerously-skip-permissions`. The bare form occurs when
+the accounts selection is not loaded yet. `command` exists in bash, zsh and fish; tcsh lacks
+it, so there the line just fails once and leaves a shell. The shim form already starts with
+`/usr/bin/env` and an absolute shim path.
+
+Tests:
+- `typed_line_is_alias_proof_and_names_the_account`;
+- the epoch test now expects `command claude --resume <id>`.
+
+### I3: the account survives an app relaunch
+
+`record_resume` keeps the saved account when the same agent and id come back with an unknown
+launch (an agent adopted at app start). A different conversation drops it. Test:
+`resume_record_keeps_its_account_across_an_unknown_launch`.
+
+### Minors
+
+- **Takeover wipe (fixed).** `ResumeSlot` starts unknown. Until a hook has spoken for the
+  session (a set or a clear), or the session exits, the daemon sends no `DaemonMsg::Resume` at
+  all (`Registry::resume_msg`). A new daemon after a takeover therefore no longer tells clients
+  "no conversation", and the app keeps its saved records.
+  - The first hook report after the takeover, even a clear, makes the slot known and is sent.
+  - Tests: `slot_says_nothing_until_a_hook_speaks` (agent); `resume_msg` assertions in
+    `hook_sid_sets_and_clears_the_conversation` (daemon, Mac).
+- **Pty-printed sid (test added).** `pty_scanned_sid_never_sets_the_conversation` (daemon, Mac):
+  `printf` an OSC 7501 report with `sid=` in a hooked session. The program status is applied,
+  but `resume` stays `None` and no `Resume` is said.
+- **Spawn-time fallback (test added).** `rebuild_does_not_resume_when_the_shell_falls_back_at_spawn`:
+  the fake backend refuses the recorded directory, the shell starts in the worktree root, and
+  nothing is queued.
+- **Account in the typed line (test added).** `account_command` was factored out of
+  `agent_command` (same text) and is pinned in `typed_line_is_alias_proof_and_names_the_account`:
+  `/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' '<shim>' --resume <id>`, and the Codex form.
+- **Prompt gate tests.**
+  - `rebuild_resumes_a_recorded_agent_once_in_its_directory`: output alone and a prompt in
+    another directory type nothing; a prompt in the recorded directory types exactly once.
+  - `resume_is_dropped_when_the_prompt_never_shows_in_its_directory`: at the deadline the line
+    is dropped, and a later prompt types nothing.
+
+### Later (added to the Design section's list)
+
+- **Nested agents (review minor 2).** A `claude -p` / `codex exec` started from Claude's Bash
+  tool inherits the hook token and can take over the record while it runs. Fix: a nesting
+  marker exported by the shim, so the hook omits `sid` (and treats its clear as a child's).
+- **Crash window (review minor 3).** The line can now be typed only after the shell's first
+  prompt, but that may still come before the post-rebuild `layout.json` save. A crash in that
+  window, about 1 s plus the shell's start time, can bring a second attempt. Fix: queue resume
+  lines only after that save is written.
+
+### Gate (fix round 1)
+
+- `cargo fmt --all -- --check`: OK at the root and in `crates/app-gpui`.
+- `cargo clippy --workspace --all-targets -- -D warnings` (host): OK.
+- Daemon macOS cross-clippy: OK.
+- gpui macOS cross-clippy: OK.
+- Tests:
+  - agent: 24/24;
+  - proto: 24 + 15;
+  - client: 4 + 3;
+  - core: 823 passed, 8 failed. The 8 are exactly the known G30 Windows set (unchanged).
+
+### Run on the Mac (additions)
+
+**Tests:**
+- `cargo test -p twenty2nd-daemon pty_scanned_sid_never_sets_the_conversation hook_sid_sets_and_clears_the_conversation`
+
+**Hand checks:**
+1. Add `[ -z "$TMUX" ] && exec tmux new -A -s main` to `~/.zshrc`, record a Claude pane, then
+   `pkill 22nd-daemon`. Expected: nothing is typed into tmux, and after 10 s the pane is a
+   plain (tmux) shell.
+2. Without that line, the same flow resumes as before.
+
+## Merge with F6
+
+`git merge gpui-port` (0576e5f, F6 ports chip, and F2/E2 before it) into rx-f1, no rebase: merge commit `fa06f5d`.
+
+- **Proto.** `DaemonMsg::Resume` now comes after `Ports` and is `DaemonMsg` variant 16. Its pins are `[16, 0xac, 0x02, 1, 1, 36, <36 id bytes>]` (Some, Codex) and `[16, 0xac, 0x02, 0]` (None). The index check now also asserts `Resume` is 16. The `PROTOCOL_VERSION` 7 doc names both `Ports` and `Resume`. The golden bytes of every older variant, `Ports` included, are unchanged. Protocol stays 7.
+- **Client.** F6's `read_loop` (`read_payload` that skips a frame it cannot decode) is kept as it is. `Resume` still reaches `Shared::dispatch` through it, and the dispatch arm sets `ReportCache::set_resume`. `ReportCache` holds `ports` and `resume` side by side; forget, retain and clear empty both.
+- **Unions.** These now hold `ports` and `resume` side by side:
+  - `Backend`
+  - `ScopedLink` and `DaemonLink`
+  - `FakeBackend` and its failing wrapper
+  - daemon `Registry` (`ports`/`poll_ports` and `resume`/`resume_msg`)
+
+  `sidebar_tabs` (F2) and `resume_agents` are now side by side in:
+  - `Settings` (field, `Default`, load); `default_true`/`is_true` existed once after the merge, with F2's doc line kept
+  - `diagnostics.rs`
+  - the `BoolKey` coverage test
+
+  `tests/program.rs` keeps F1's two resume tests (the last one closed) and then E2's `mod mute_unread`.
+- **Features.** I added no feature flag, so the count is unchanged.
+- **Gate** (CARGO_BUILD_JOBS=4, serial):
+  - `cargo fmt --all -- --check` (root and `crates/app-gpui`): clean.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+  - `cargo test -p twenty2nd-core --no-fail-fast`: 850 passed. The 8 failures are the known Windows G30 set and nothing else.
+  - Tests for `twenty2nd-agent` (29), `twenty2nd-proto` (24 + 16, `wire_layout_is_pinned` included) and `twenty2nd-client`: all pass.
+  - Cross-clippy `--target aarch64-apple-darwin -- -D warnings` for `twenty2nd-daemon`, `twenty2nd-client` and `crates/app-gpui`: clean.

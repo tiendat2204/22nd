@@ -214,3 +214,68 @@ In `crates/app-gpui`:
   chord on both items. Adding them to F4's reserved list is a core change for later.
 - **More items could go in the menus:** Undo Close, Add Repo, New Worktree, splits, CHANGES,
   Zoom Pane and the palette. They would only need `command_item(...)` lines.
+
+## Fix round 1 (review `task-F7-review.md`)
+
+**Commits:**
+- `26b60db` gpui menu: F7 fix round 1 (M1–M4)
+- `7801660` merges gpui-port (498dbde) into rx-f7. It was a merge, not a rebase, and it had no
+  conflicts.
+
+**M4: ⌘H, ⌥⌘H and ⌘M are now reserved in core** (`crates/core/src/keybindings.rs` `reserved()`).
+- A `keybindings.json` entry on one of these chords takes the same Warning path as any other bad
+  entry. The entry is skipped and the command keeps its chord.
+- The error text is now "is reserved (find, copy, paste, quit, hide or minimize)".
+- New test `keybindings::tests::menu_chords_are_reserved`:
+  - `cmd-h`, `cmd-alt-h`, `alt-cmd-h` and `cmd-m` are refused;
+  - `cmd-shift-h` and `cmd-alt-m` stay free;
+  - binding `toggle_sidebar` → `cmd-h` and `zoom_pane` → `cmd-m` gives 2 warnings, and both
+    commands keep their defaults.
+- Red → green: before the change it failed at `parse_chord("cmd-h").unwrap_err()`; it passes now.
+- Protocol, settings and egui are unchanged: the egui app never reads the file.
+
+**M2: `a_rebind_moves_the_menu_chord` now proves the menu is set again.**
+- It clears the menu bar with `cx.set_menus(Vec::new())` and asserts it is empty.
+- It then reloads the rebinding, and asserts the installed tree equals `menus()` again and that
+  the shown chords are ⌥⌘B and ⌥⌘N.
+- If `menu::install` is dropped from `keymap::apply`, the test goes red.
+- To support this, `tests/menu.rs` gained the `installed()` and `want_tree()` helpers.
+
+**M3: `edit_items_do_what_their_keys_do` now runs Edit → Copy and Edit → Paste in the ⌘T
+launcher field.**
+- It types "abc", runs Edit → Select All, then Edit → Copy. The clipboard is "abc" and the query
+  is unchanged.
+- It then sets the clipboard to "xyz", runs Edit → Select All, then Edit → Paste. The query is
+  "xyz".
+- If the two closures in `text_field.rs` were swapped, the test would go red.
+- Edit → Copy in a terminal with a drag selection is still not exercised (see the hand check).
+
+**M1: no code change.** The top comment in `menu.rs` now gives the real order: the key window's
+`performKeyEquivalent:` runs the whole gpui dispatch first, and the menu sees a chord only when
+gpui returned NO. The comment calls the chordless fire-once items caution, not need.
+
+**Gate after the merge:**
+- `cargo fmt --all -- --check`, at the root and in `crates/app-gpui`: clean.
+- Workspace clippy with `-D warnings`: clean.
+- `cargo test -p twenty2nd-core`: 837 passed, 8 failed. The 8 are the same known G30 Windows
+  failures.
+- gpui cross-clippy (`aarch64-apple-darwin`, `-D warnings`): clean.
+
+**Run on the Mac (in addition to the list above):**
+- `cargo test --test menu`
+- `cargo test --lib menu`
+- `cargo test --test launcher rebound_close_pane_fires_once_held`
+
+**Mac hand check (in addition to the list above):**
+- **Hold ⌘W in a 3-pane tab, with the menu bar present.** If exactly one pane closes, the window
+  handled the chord before the menu. In that case:
+  1. Switch Close Pane, Close Tab and Activity back to their command actions. In `menu.rs`,
+     `command_item` should use `action_for(c)`. Remove `chordless_actions` and the shell loop that
+     handles them.
+  2. Update `menu_tree_is_pinned`, `fire_once_commands_go_through_menu_only_actions` and
+     `no_menu_chord_reaches_a_pty` (its fire-once assertion, and the count, which becomes 15).
+  3. The menu then shows ⌘W, ⇧⌘W and ⌘. as Rex does.
+
+  If more than one pane closes, keep the code as it is.
+- **Edit → Copy in a terminal:** with a drag selection, Edit → Copy puts the same text on the
+  clipboard as ⌘C does.

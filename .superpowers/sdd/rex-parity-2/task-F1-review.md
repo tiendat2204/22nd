@@ -144,3 +144,117 @@ None.
 
 **Needs fixes.** Important 1 to 3 block the merge. Each has a one-line fix: gate the typed line on the shell's OSC 7
 cwd, prefix the bare name with `command `, and keep the saved account.
+
+## Re-review (fix round 1 6df4c7c, merge fa06f5d)
+
+Reviewed: `git diff 97d8815 6df4c7c` (the fixes), `git diff 0576e5f...rx-f1` (the whole delta against the current
+gpui-port), and the report's "Fix round 1" and "Merge with F6". The daemon and gpui were read, not run. I did not run
+cargo; the author's gate lines are taken as reported.
+
+### What holds
+
+- **I1, prompt gate: fixed, with tests.** Resume lines no longer use `typing`. `poll_spawns` sends a line with
+  `resume_cwd` to `queue_resume` (`spawn.rs:242-248`). `poll_resume_typing` (`resume.rs:239-268`) types it only when
+  `scoped.report(id).cwd` equals the recorded dir. It drops the line on deadline (10 s), when the pane closes, and on a
+  new epoch (`core.rs` `resume_typing.clear()`). The launch account is recorded only when the line is typed.
+  - **No stale report can satisfy the gate.** The new sessions are fresh, and the client clears `ReportCache` on an
+    epoch change (`client/daemon.rs:585-590`).
+  - **The tmux case is closed.** The wrapper emits OSC 7 only from `precmd` (`accounts/src/zsh.rs:69`). An rc that
+    `exec`s tmux never reaches `precmd`. tmux does not forward an inner pane's OSC 7, and inner shells do not see
+    `TWENTY2ND_SHELL_MARKS` (it is unset).
+  - **An rc `[Y/n]` prompt is safe.** It runs before `precmd`, so nothing has been typed yet.
+  - **The comparison is safe.** `Path ==` compares components, so a trailing `/`, `//` or `.` is normalised, and
+    nothing else is. Both sides come from the same OSC 7 decode. A symlinked dir can only make the paths differ, which
+    fails safe (Minor 3).
+  - **Tests.** The epoch tests cover: output alone, a prompt in another dir, the right dir typing once, the deadline
+    dropping the line, and the spawn-time fallback.
+- **I2, account form: safe.** `/usr/bin/env NAME='acct' '<shim>' --resume <uuid>` puts an absolute path in command
+  position and quotes the shim. No alias, function or abbreviation applies to it in zsh, bash or fish.
+- **I2, bare form in zsh and bash: correct.** `command claude` skips aliases (only the first word is alias-expanded)
+  and functions. fish is the exception (Important 1 below).
+- **I3: fixed, with a test.** `record_resume` keeps the saved account when the agent and id match and the launch is
+  `Unknown` (`ResumeAccount::of` → `None`, `resume.rs:74`). A different conversation drops it. Covered by
+  `resume_record_keeps_its_account_across_an_unknown_launch`.
+- **Old minors.**
+  - Minor 1 (takeover wipe) is fixed: `ResumeSlot::known`, and `resume_msg` returns `None` until a hook has spoken or
+    the session has exited.
+  - Minors 4 and 5 now have tests: `pty_scanned_sid_never_sets_the_conversation`, the spawn-fallback epoch test and the
+    account line in `typed_line_is_alias_proof_and_names_the_account`.
+  - Minors 2 and 3 are deferred and documented.
+- **Merge fa06f5d.**
+  - **Proto.** `Ports` keeps index 15, and its pin `[15, 0xac, 0x02, 0]` is unchanged. `Resume` is 16 with its own
+    pins and an index assert. The diff adds golden lines and removes none. `HANDOFF_VERSION` is untouched.
+  - **Client.** The client adds only one `Resume` dispatch arm. F6's skip-undecodable `read_loop` is untouched.
+    `ReportCache` keeps `ports` and `resume` side by side in `forget`, `retain` and `clear`.
+  - **Unions.** `ports` and `resume` sit side by side, nothing dropped or duplicated, in: `Backend`, `ScopedLink`
+    (epoch-checked), `DaemonLink`, `FakeBackend` and `ScopedFake` (`check()?`), and the registry. `sidebar_tabs` and
+    `resume_agents` sit side by side in: `Settings` (field, `Default`, load), `diagnostics.rs` (destructure, line,
+    test) and `BoolKey` (`ALL` is 9, label/mut/get, coverage tables).
+  - **No egui change.** No file under `crates/app` changed.
+  - **gpui.** The only change is the settings row through `set(&store, …)`, with no new SharedCore access.
+
+### Critical
+
+None.
+
+### Important
+
+1. **fish abbreviations still add `--dangerously-skip-permissions` to the bare form.** At `resume.rs:120`,
+   `alias_proof` builds `command claude --resume <uuid>\r`. That defeats aliases and functions, but not fish
+   abbreviations.
+   - **Why fish expands it.** In fish's grammar, `command` is a decoration. In `command claude`, the token `claude`
+     is `DecoratedStatement.command` (`ast.rs`: the `CheckParse` for `DecoratedStatementDecorator`). The reader's
+     `extract_tokens` marks exactly that token `is_cmd`, which gives `abbrs::Position::Command`. The space typed after
+     it is bound to `self-insert expand-abbr`, and keystrokes the reader receives (not a bracketed paste) go through
+     the bindings.
+   - **fish panes do get records.** fish emits OSC 7 itself at startup (`__fish_update_cwd_osc`, host `$hostname`).
+     `parse_osc7` ignores the host (`osc.rs:381`), so fish panes get a `pane_cwd`, then records, and pass the gate.
+   - **Scenario.** A fish user has `abbr -a claude 'claude --dangerously-skip-permissions'`. fish users favour `abbr`
+     over `alias`. After a reboot the accounts selection is not loaded yet, the likely case at launch (first review,
+     I2). The typed `command claude ` expands, and the conversation resumes with permissions bypassed and nobody
+     watching. This is the failure I2 was meant to close.
+   - zsh global aliases (`alias -g claude=…`) expand after `command` as well. That setup is rare.
+   - **Fix:** type the bare form the way the account form is built, `/usr/bin/env 'claude'` (no shell applies an alias,
+     function or abbreviation to a quoted argument). Or do not resume until the selection exists, so the absolute-shim
+     form is always built. Pin it in `typed_line_is_alias_proof_and_names_the_account`, and hand-check it in fish on
+     the Mac.
+
+### Minor
+
+1. **After a takeover, a Codex record goes stale when Codex quits.** At `agent/src/resume.rs:115-118`,
+   `ResumeSlot::on_tick` returns early while `current` is `None`. A new daemon's slots start unknown and empty, so no
+   foreground baseline is taken and the foreground-change rule never fires.
+   - Claude still clears the record through `SessionEnd`. Codex sends no end event. A Claude that is killed or crashes
+     sends none either.
+   - **Scenario.** An app update takes over the daemon while Codex runs. The user quits Codex and keeps working in the
+     same dir. The app keeps the saved record, because `Backend::resume` stays `None`. After a reboot the pane types
+     `codex resume <thread>`, a conversation the user had quit.
+   - The resume itself is safe: the right dir, at a prompt, no flags. It is still unwanted.
+   - **Fix:** take the foreground baseline for unknown slots too, and on a change call `clear()`, which makes the slot
+     known and sends `None`.
+2. **"At a prompt" depends only on OSC 7, not on OSC 133.** The gate (`resume.rs:262`) accepts any OSC 7 in the
+   pane's output that names the recorded dir, from any host (`osc.rs:381` drops the host).
+   - **Scenario A.** A `.zshrc` does `cd ~/proj` with the common `chpwd` OSC 7 snippet (or any startup output that
+     carries OSC 7), then runs `exec tmux`. If `~/proj` is the recorded dir, the line goes into tmux's active pane.
+   - **Scenario B.** On the first prompt, owner `precmd` hooks added in `.zshrc` run after 22nd's. zsh iterates a copy
+     of the array, so a hook that reads stdin would see the typed bytes.
+   - Both setups are rare, and the output comes from the user's own config.
+   - **Fix (later, needs the shell phase in the report):** require 133;A (`ShellPhase::Prompt`) after the matching
+     OSC 7, and a local or empty host.
+3. **A symlinked dir never resumes.** The daemon starts the shell with `cwd` but sets no `PWD` (no `"PWD"` anywhere
+   in `crates/`). zsh then reports the physical path: a record at `/Users/me/code/proj`, through a symlink to
+   `/Volumes/…`, comes back as `/Volumes/…/proj`. The gate never matches, and the line is dropped after 10 s.
+   - This fails safe.
+   - **Fix:** set `PWD=<cwd>` in the rebuilt shell's spawn env, or compare canonicalized paths when queueing.
+4. **The kept account is lost if the record drops in between.** I3 keeps the account only while the saved record is
+   unbroken. After an app relaunch, a Ctrl-Z/`fg` (a foreground change) or a `/clear` deletes the record. The next
+   hook re-creates it with `account: None`, and a later resume uses the picker's current account.
+   - **Fix:** remember the account per session (`agent_accounts`) when adopting from a saved record, not only in the
+     record.
+
+Still open from the first review, documented as later: minor 2 (nested agents) and minor 3 (the crash window).
+
+### Verdict
+
+**Needs fixes.** I1 and I3 are fixed, and the merge is clean. The I2 fix does not hold in fish: one change (the bare
+form as `/usr/bin/env 'claude'`, or no bare form at all) plus its test.
