@@ -373,14 +373,20 @@ fn owners_precmd_and_theme_prompt_survive() {
         text.contains("OWNERPRECMD") && text.contains("OWNERPREEXEC"),
         "{text:?}"
     );
-    assert!(text.contains("THEME> \u{1b}]133;B\u{7}"), "{text:?}");
-    assert!(text.contains("\u{1b}]133;A\u{7}THEME> "), "{text:?}");
+    assert!(
+        text.contains("THEME> \u{1b}]133;B;aid=22nd\u{7}"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("\u{1b}]133;A;aid=22nd\u{7}THEME> "),
+        "{text:?}"
+    );
     assert!(text.contains("]133;D;0"), "{text:?}");
 }
 
 #[test]
 #[cfg(target_os = "macos")]
-fn hook_theme_gets_a_and_b_on_the_first_prompt() {
+fn hook_theme_gets_a_and_b_on_later_prompts() {
     if !have_zsh() {
         return;
     }
@@ -392,11 +398,15 @@ fn hook_theme_gets_a_and_b_on_the_first_prompt() {
     let out = run_interactive(&env, true, &["true"]);
     let text = String::from_utf8_lossy(&out);
     assert!(
-        text.contains("\u{1b}]133;A\u{7}HOOK> \u{1b}]133;B\u{7}"),
+        text.contains("\u{1b}]133;A;aid=22nd\u{7}HOOK> \u{1b}]133;B;aid=22nd\u{7}"),
         "{text:?}"
     );
-    let a = text.matches("]133;A").count();
-    assert_eq!(a, text.matches("]133;B").count(), "{text:?}");
+    // the theme hook runs after ours on the first prompt only: that prompt has no A/B, the one
+    // after "true" does
+    let first_c = text.find("]133;C").unwrap();
+    assert!(!text[..first_c].contains("]133;A"), "{text:?}");
+    assert_eq!(text.matches("]133;A;aid=22nd").count(), 1, "{text:?}");
+    assert_eq!(text.matches("]133;B;aid=22nd").count(), 1, "{text:?}");
 }
 
 #[test]
@@ -464,4 +474,58 @@ fn marks_variable_is_not_left_in_the_environment() {
     env.home_file(".zshrc", "");
     let out = run_interactive(&env, true, &["print -r -- M=${+TWENTY2ND_SHELL_MARKS}="]);
     assert!(String::from_utf8_lossy(&out).contains("M=0="));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn venv_style_ps1_prefix_keeps_the_marks_and_restores_cleanly() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "PS1='base> '\n");
+    let out = run_interactive(
+        &env,
+        true,
+        &[
+            "_old=$PS1; PS1=\"(venv) $PS1\"",
+            "true",
+            "false",
+            "PS1=$_old",
+            "true",
+        ],
+    );
+    let text = String::from_utf8_lossy(&out);
+    let a = "\u{1b}]133;A;aid=22nd\u{7}";
+    let b = "\u{1b}]133;B;aid=22nd\u{7}";
+    // venv text sits inside our wrapper, once per prompt; no mark ever doubled
+    assert!(text.contains(&format!("{a}(venv) base> {b}")), "{text:?}");
+    assert!(!text.contains(&format!("{a}{a}")) && !text.contains(&format!("{b}{b}")));
+    assert!(!text.contains(&format!("(venv) {a}")), "{text:?}");
+    // still on: D and OSC 7 continue, with the exit codes
+    assert!(text.contains("]133;D;1"), "{text:?}");
+    assert!(text.matches("]133;D;0").count() >= 2, "{text:?}");
+    assert!(text.matches("]7;file://").count() >= 5, "{text:?}");
+    // restored PS1 is clean again
+    assert!(text.contains(&format!("{a}base> {b}")), "{text:?}");
+    assert_eq!(
+        text.matches("]133;A").count(),
+        text.matches("]133;B").count()
+    );
+    let marks = marks_of(&out);
+    assert!(marks.contains(&twenty2nd_term::ShellMark::CommandFinished(Some(1))));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn allexport_in_zshenv_does_not_export_our_variables() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshenv", "setopt allexport\n");
+    env.home_file(".zshrc", "");
+    let out = run_interactive(&env, true, &["env | grep -c _twenty2nd_"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("]133;C\u{7}0\r\n"), "{text:?}");
 }

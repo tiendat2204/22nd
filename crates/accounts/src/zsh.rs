@@ -41,19 +41,18 @@ if [[ -n ${TWENTY2ND_SHIM_DIR-} ]]; then
 fi
 if [[ ${TWENTY2ND_SHELL_MARKS-} == 1 ]]; then
   unset TWENTY2ND_SHELL_MARKS   # read once; children (and nested shells) do not see it
-  typeset -g _twenty2nd_off= _twenty2nd_ran= _twenty2nd_last=
-  typeset -g _twenty2nd_a=$'%{\e]133;A\a%}' _twenty2nd_b=$'%{\e]133;B\a%}'
+  typeset -g _twenty2nd_ae=; [[ -o allexport ]] && _twenty2nd_ae=1
+  builtin setopt noallexport   # the owner's allexport must not export our variables
+  typeset -g +x _twenty2nd_off= _twenty2nd_ran=
+  typeset -g +x _twenty2nd_a=$'%{\e]133;A;aid=22nd\a%}' _twenty2nd_b=$'%{\e]133;B;aid=22nd\a%}'   # `aid=22nd` tells our marks from the owner's
   _twenty2nd_marks_precmd() {
     builtin local st=$?
-    builtin setopt localoptions extendedglob noshwordsplit
+    builtin setopt localoptions extendedglob noshwordsplit noallexport
     builtin local LC_ALL=C
-    # PS1 exactly as we left it: take our A prefix and B suffix off. Anything else was (re)built
-    # by the owner's setup since: look at it as it is (it may carry the owner's own marks).
-    if [[ -n $_twenty2nd_last && $PS1 == "$_twenty2nd_last" ]]; then
-      PS1=${PS1#"$_twenty2nd_a"}
-      PS1=${PS1%"$_twenty2nd_b"}
-    fi
-    _twenty2nd_last=
+    # our marks carry `aid=22nd`: take them out wherever they are (a venv or conda prompt may
+    # have been put in front of or behind them), then judge what is left
+    PS1=${PS1//"$_twenty2nd_a"/}
+    PS1=${PS1//"$_twenty2nd_b"/}
     # the owner already emits 133 (prompt marks in PS1, or a known integration hook): stand down
     if [[ $PS1 == *$'\e]133;'* || -n ${(M)precmd_functions:#(__vsc_*|_ghostty_*|iterm2_*|__wezterm_*|_kitty_*|_ksi_*)} ]]; then
       _twenty2nd_off=1
@@ -70,13 +69,13 @@ if [[ ${TWENTY2ND_SHELL_MARKS-} == 1 ]]; then
     out+=$'\e]7;file://localhost'${PWD//(#m)[^A-Za-z0-9_.~\/-]/%${(l:2::0:)$(( [##16] #MATCH ))}}$'\a'
     if [[ -o promptpercent ]]; then
       PS1=$_twenty2nd_a$PS1$_twenty2nd_b   # A and B always travel with the prompt
-      _twenty2nd_last=$PS1
     else
-      out+=$'\e]133;A\a'
+      out+=$'\e]133;A;aid=22nd\a'
     fi
     builtin print -rn -- $out
   }
   _twenty2nd_marks_preexec() {
+    builtin setopt localoptions noallexport
     _twenty2nd_ran=1
     [[ -t 1 ]] && builtin print -rn -- $'\e]133;C\a'
     preexec_functions=(${preexec_functions:#_twenty2nd_marks_preexec} _twenty2nd_marks_preexec)
@@ -84,6 +83,8 @@ if [[ ${TWENTY2ND_SHELL_MARKS-} == 1 ]]; then
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd _twenty2nd_marks_precmd
   add-zsh-hook preexec _twenty2nd_marks_preexec
+  [[ -n $_twenty2nd_ae ]] && builtin setopt allexport
+  unset _twenty2nd_ae
 fi
 "#
     .to_owned()
