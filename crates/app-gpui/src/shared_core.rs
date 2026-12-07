@@ -3,10 +3,12 @@
 //!
 //! **The rule (G7 / G8 and everyone after):** the core is reached only through
 //! [`SharedCore::with`] / [`SharedCore::with_mut`], for one step, and nothing inside those
-//! closures may update a gpui entity that reads the core (a terminal view, the shell) or call
-//! back into gpui: a terminal view's methods borrow the core themselves, so doing so would
-//! borrow it twice. Take what you need out, end the closure, then update the views. A broken
-//! rule panics at once with this message and the caller's location, never later.
+//! closures may synchronously reach the core again: no `view.update` / `entity.update` and no
+//! `entity.read` of the shell or a terminal view (a terminal view's methods borrow the core
+//! themselves, so that would borrow it twice). Deferred `cx` calls are fine inside: `notify`,
+//! `defer`, `emit`, `spawn`, `window.defer`, clipboard writes, channel sends. Take what you
+//! need out, end the closure, then update the views. A broken rule panics at once with this
+//! message and the caller's location, never later.
 
 use std::cell::RefCell;
 use std::rc::Rc;
