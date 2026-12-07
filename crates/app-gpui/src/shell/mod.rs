@@ -65,6 +65,7 @@ use twenty2nd_core::notify::{NotifyGlue, StatusAction};
 use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
+use twenty2nd_core::terminal::input::dropped_skip_notice;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -691,6 +692,33 @@ impl Shell {
         }
     }
 
+    /// E4: files were dropped on a pane. When their paths went in (`typed`, after the pane's
+    /// `Pressed`), close what an outside press would: a drop has no mouse-down, so the
+    /// launcher's, the ⚙ popover's and the menus' `on_mouse_down_out` never ran, and they
+    /// would keep the keys from the pane that now has the focus. Refused names leave a
+    /// warning in the status line.
+    fn files_dropped(
+        &mut self,
+        typed: bool,
+        skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed {
+            self.launcher.update(cx, |l, cx| l.close(cx));
+            self.popover.update(cx, |p, _| p.close());
+            self.sidebar.close_menu(window, cx);
+            self.set_menu(None, window, cx);
+        }
+        if let Some(text) = dropped_skip_notice(skipped) {
+            self.core.with_mut(|c| {
+                c.info_message = None;
+                c.message = Some(text);
+            });
+        }
+        cx.notify();
+    }
+
     /// Carry out `intent`.
     pub fn act(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         // The shell's own view state first (no core).
@@ -903,7 +931,12 @@ impl Shell {
     }
 
     /// Make sure every drawn session has its state and view, with the pane's look.
-    fn sync_views(&mut self, layout: &Layout, cx: &mut Context<Self>) -> HashSet<SessionId> {
+    fn sync_views(
+        &mut self,
+        layout: &Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HashSet<SessionId> {
         let mut drawn = HashSet::new();
         let mut make = Vec::new();
         let platform = self.platform;
@@ -948,9 +981,16 @@ impl Shell {
             let core = self.core.clone();
             let backend = Arc::clone(&backend);
             let view = cx.new(|cx| TerminalView::in_core(core, backend, id, cx));
-            let sub = cx.subscribe(&view, move |shell: &mut Shell, _, ev, cx| match ev {
-                TerminalEvent::Pressed => shell.pane_pressed(id, cx),
-            });
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |shell: &mut Shell, _, ev, window, cx| match ev {
+                    TerminalEvent::Pressed => shell.pane_pressed(id, cx),
+                    TerminalEvent::Dropped { typed, skipped } => {
+                        shell.files_dropped(*typed, *skipped, window, cx)
+                    }
+                },
+            );
             self.view_subs.insert(id, sub);
             self.views.insert(id, view);
         }
@@ -1299,7 +1339,7 @@ impl Shell {
         let drawn = if changes_open {
             HashSet::new()
         } else {
-            self.sync_views(&layout, cx)
+            self.sync_views(&layout, window, cx)
         };
         self.drawn = drawn;
         self.sync_focus(&layout, window, cx);

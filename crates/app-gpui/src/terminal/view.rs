@@ -19,10 +19,10 @@
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
 //!
-//! Files or folders dropped from Finder (E4, Rex's Insert File) type their quoted paths
-//! (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that pane
-//! takes the keys as on a click. Only gpui's `ExternalPaths` drops land here: a tab drag is a
-//! `DraggedTab`, which the shell's root takes.
+//! Files or folders dropped from Finder (E4, Rex's Insert File) type their backslash-escaped
+//! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
+//! pane takes the keys as on a click; the owner hears `Dropped`. Only gpui's `ExternalPaths`
+//! drops land here: a tab drag is a `DraggedTab`, which the shell's root takes.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,6 +97,9 @@ pub struct SceneColors {
 pub enum TerminalEvent {
     /// A mouse press in the pane (it took the keyboard focus; the owner focuses the pane).
     Pressed,
+    /// Files were dropped on the pane (E4): `typed` when their paths went in (after a
+    /// `Pressed`; the owner closes what an outside press closes), `skipped` names refused.
+    Dropped { typed: bool, skipped: usize },
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -864,23 +867,31 @@ impl TerminalView {
         }
     }
 
-    /// Files or folders dropped from Finder: the pane takes the keys and their quoted paths go
-    /// in as one paste (bracketed paste applies), as Terminal.app and Rex's Insert File. The
-    /// pane may not be focused yet (the shell focuses it on `Pressed`), so this skips the
-    /// focus check `feed` makes.
+    /// Files or folders dropped from Finder: the pane takes the keys and their escaped paths
+    /// go in as one paste (bracketed paste applies), as Terminal.app and Rex's Insert File.
+    /// The pane may not be focused yet (the shell focuses it on `Pressed`), so this skips the
+    /// focus check `feed` makes. `Dropped` then tells the owner, which closes the launcher,
+    /// popover and menus (a drop has no mouse-down, so their outside-press handlers never
+    /// run) and shows a notice for refused names.
     fn on_drop_paths(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = dropped_paths_text(paths.paths());
-        if text.is_empty() {
-            return;
+        let dropped = dropped_paths_text(paths.paths());
+        let typed = !dropped.text.is_empty();
+        if typed {
+            self.take_keys(window, cx);
+            let paste = [InputEvent::Paste(dropped.text)];
+            self.with_state(|this, st| this.send_with(st, &paste, cx));
         }
-        self.take_keys(window, cx);
-        let paste = [InputEvent::Paste(text)];
-        self.with_state(|this, st| this.send_with(st, &paste, cx));
+        if typed || dropped.skipped > 0 {
+            cx.emit(TerminalEvent::Dropped {
+                typed,
+                skipped: dropped.skipped,
+            });
+        }
         cx.notify();
     }
 

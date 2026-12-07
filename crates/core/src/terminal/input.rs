@@ -200,31 +200,72 @@ pub fn translate(
     input
 }
 
+/// What dropping files or folders on a pane types ([`dropped_paths_text`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DroppedPaths {
+    /// The escaped paths, space-joined, with one trailing space; empty when none was typed.
+    pub text: String,
+    /// Paths left out: a control character in the name, a name that is not UTF-8, or empty.
+    pub skipped: usize,
+}
+
+impl DroppedPaths {
+    /// The status-line warning for the skipped paths, if any.
+    pub fn notice(&self) -> Option<String> {
+        dropped_skip_notice(self.skipped)
+    }
+}
+
+/// The status-line warning for `skipped` refused dropped paths, if any.
+pub fn dropped_skip_notice(skipped: usize) -> Option<String> {
+    match skipped {
+        0 => None,
+        1 => Some(
+            "Skipped 1 dropped file: its name has a control character or is not UTF-8.".to_owned(),
+        ),
+        n => Some(format!(
+            "Skipped {n} dropped files: their names have control characters or are not UTF-8."
+        )),
+    }
+}
+
 /// What dropping `paths` (Finder files or folders) on a pane types: each path as one shell word,
 /// space-joined, with one trailing space so the next word can follow (Terminal.app, iTerm2,
-/// Rex's Insert File). It goes out as a paste, so bracketed paste applies.
+/// Ghostty, Rex's Insert File). It goes out as a paste, so bracketed paste applies.
 ///
-/// A path of only `A-Z a-z 0-9 @ % + : , . / _ -` is typed bare, as Terminal.app types a plain
-/// path (and Python's `shlex.quote`, less `=`, which zsh expands at a word's start); anything
-/// else is POSIX single-quoted, `'` as `'\''`. Single quotes keep spaces, `$`, `\`, `!`,
-/// unicode and even a newline literal in sh, bash and zsh (fish reads them too, but folds a
-/// `\\` in a name to `\`).
-pub fn dropped_paths_text(paths: &[PathBuf]) -> String {
-    let mut out = String::new();
+/// Escaping is Terminal.app's, iTerm2's and Ghostty's: each ASCII character outside
+/// `A-Z a-z 0-9 @ % + : , . / _ -` gets a backslash (`/a b` types `/a\ b`); non-ASCII stays
+/// bare. A backslash outside quotes means the same in sh, bash, zsh, fish and tcsh (where
+/// `\!` also stops history expansion), so no name can end a quote or start a command. Single
+/// quotes are not used: inside them fish reads `\'` as a quote and `\\` as one backslash, so
+/// a crafted name could close them.
+///
+/// A name with a control character (C0 such as a newline or ESC, DEL, C1) is skipped rather
+/// than typed some other way (`\<LF>` is a line continuation, and the paste filter would drop
+/// the rest, naming a different file); so is a name that is not UTF-8 (a lossy one would
+/// name another file) and an empty one. `skipped` counts them for a notice.
+///
+/// Paths are expected absolute, as `ExternalPaths` gives them: a leading `-` or `~` can then
+/// only follow a `/` (and `~` is escaped anyway). A relative `-x` would be typed bare.
+pub fn dropped_paths_text(paths: &[PathBuf]) -> DroppedPaths {
+    let mut out = DroppedPaths::default();
     for path in paths {
-        let path = path.to_string_lossy();
-        let safe = !path.is_empty()
-            && path
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "@%+:,./_-".contains(c));
-        if safe {
-            out.push_str(&path);
-        } else {
-            out.push('\'');
-            out.push_str(&path.replace('\'', r"'\''"));
-            out.push('\'');
+        let Some(name) = path.to_str().filter(|n| !n.is_empty()) else {
+            out.skipped += 1;
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            out.skipped += 1;
+            continue;
         }
-        out.push(' ');
+        for c in name.chars() {
+            let safe = !c.is_ascii() || c.is_ascii_alphanumeric() || "@%+:,./_-".contains(c);
+            if !safe {
+                out.text.push('\\');
+            }
+            out.text.push(c);
+        }
+        out.text.push(' ');
     }
     out
 }
@@ -742,9 +783,15 @@ mod tests {
         );
     }
 
-    fn dropped(paths: &[&str]) -> String {
+    fn dropped_all(paths: &[&str]) -> DroppedPaths {
         let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
         dropped_paths_text(&paths)
+    }
+
+    fn dropped(paths: &[&str]) -> String {
+        let out = dropped_all(paths);
+        assert_eq!(out.skipped, 0, "{paths:?}");
+        out.text
     }
 
     #[test]
@@ -758,65 +805,128 @@ mod tests {
     }
 
     #[test]
-    fn a_path_with_spaces_is_single_quoted() {
+    fn spaces_quotes_and_backslashes_are_backslash_escaped() {
         assert_eq!(
             dropped(&["/Users/me/Screen Shot 2026.png"]),
-            "'/Users/me/Screen Shot 2026.png' "
+            r"/Users/me/Screen\ Shot\ 2026.png "
+        );
+        assert_eq!(dropped(&["/tmp/it's.png"]), r"/tmp/it\'s.png ");
+        assert_eq!(dropped(&["/tmp/a\"b"]), r#"/tmp/a\"b "#);
+        assert_eq!(dropped(&[r"/tmp/a\b"]), r"/tmp/a\\b ");
+        assert_eq!(dropped(&[r"/tmp/a\\b"]), r"/tmp/a\\\\b ");
+        assert_eq!(dropped(&[r"/tmp/ends\"]), r"/tmp/ends\\ ");
+    }
+
+    #[test]
+    fn the_fish_quote_breakout_is_one_inert_word() {
+        // Single-quoted, fish read `\'` as a quote and ran `open` (review C1). Escaped, every
+        // shell reads one word: backslash, quote, semicolon, space and hash all literal.
+        assert_eq!(
+            dropped(&[r"/tmp/x\';open -a Calculator;#"]),
+            r"/tmp/x\\\'\;open\ -a\ Calculator\;\# "
         );
     }
 
     #[test]
-    fn a_single_quote_is_closed_escaped_and_reopened() {
-        assert_eq!(dropped(&["/tmp/it's.png"]), r"'/tmp/it'\''s.png' ");
-        assert_eq!(dropped(&["/tmp/'"]), r"'/tmp/'\''' ");
-    }
-
-    #[test]
-    fn shell_metacharacters_are_quoted() {
-        for name in [
-            "/tmp/$HOME",
-            "/tmp/a\"b",
-            r"/tmp/a\b",
-            "/tmp/a*b",
-            "/tmp/a;b",
-            "/tmp/a&b",
-            "/tmp/(a)",
-            "/tmp/`a`",
-            "/tmp/a!b",
-            "/tmp/~a",
-            "/tmp/a#b",
-            "/tmp/a=b",
-            "/tmp/a|b",
-        ] {
-            assert_eq!(dropped(&[name]), format!("'{name}' "), "{name}");
+    fn every_shell_metacharacter_is_escaped() {
+        // `!` too: csh / tcsh expand history even inside single quotes, never after `\`.
+        for c in "$\"\\*;&()`!~#=|<>?[]{}^' \t"
+            .chars()
+            .filter(|c| *c != '\t')
+        {
+            let name = format!("/tmp/a{c}b");
+            assert_eq!(dropped(&[&name]), format!("/tmp/a\\{c}b "), "{name}");
         }
     }
 
     #[test]
-    fn unicode_names_are_quoted_and_kept_whole() {
-        // Vietnamese (precomposed and decomposed, as APFS may hand back) and an emoji.
-        assert_eq!(dropped(&["/tmp/ảnh chụp.png"]), "'/tmp/ảnh chụp.png' ");
-        assert_eq!(dropped(&["/tmp/a\u{300}nh.png"]), "'/tmp/a\u{300}nh.png' ");
-        assert_eq!(dropped(&["/tmp/🐱.png"]), "'/tmp/🐱.png' ");
+    fn unicode_names_stay_bare_and_whole() {
+        // Vietnamese (precomposed and decomposed, as APFS may hand back) and an emoji; the
+        // space is still escaped.
+        assert_eq!(dropped(&["/tmp/ảnh chụp.png"]), r"/tmp/ảnh\ chụp.png ");
+        assert_eq!(dropped(&["/tmp/a\u{300}nh.png"]), "/tmp/a\u{300}nh.png ");
+        assert_eq!(dropped(&["/tmp/🐱.png"]), "/tmp/🐱.png ");
     }
 
     #[test]
-    fn a_newline_in_a_name_stays_inside_the_quotes() {
-        assert_eq!(dropped(&["/tmp/two\nlines.png"]), "'/tmp/two\nlines.png' ");
+    fn a_leading_dash_or_tilde_only_follows_a_slash() {
+        // Finder's paths are absolute: `-` or `~` never starts the word, and `~` is escaped.
+        assert_eq!(dropped(&["/-rf"]), "/-rf ");
+        assert_eq!(dropped(&["/~a/b"]), r"/\~a/b ");
+        // The documented limit: a relative `-x` would be typed bare (escaping cannot help).
+        assert_eq!(dropped(&["-x"]), "-x ");
+    }
+
+    #[test]
+    fn names_with_control_characters_are_skipped_not_altered() {
+        // A newline (`\<LF>` is a line continuation), a tab, ESC, DEL and a C1 control.
+        for name in [
+            "/tmp/two\nlines.png",
+            "/tmp/a\rb",
+            "/tmp/a\tb",
+            "/tmp/report\u{1}.pdf",
+            "/tmp/a\u{7f}b",
+            "/tmp/a\u{9b}b",
+        ] {
+            let out = dropped_all(&[name, "/tmp/ok.png"]);
+            assert_eq!(out.text, "/tmp/ok.png ", "{name:?}");
+            assert_eq!(out.skipped, 1, "{name:?}");
+        }
+        assert_eq!(
+            dropped_all(&["/tmp/\n", "/tmp/\u{1b}"]).notice().as_deref(),
+            Some("Skipped 2 dropped files: their names have control characters or are not UTF-8.")
+        );
+        assert_eq!(dropped_all(&["/tmp/ok"]).notice(), None);
+    }
+
+    #[test]
+    fn a_name_ending_the_bracketed_paste_is_skipped() {
+        // Review M2: the name never reaches the paste.
+        let out = dropped_all(&["/tmp/a\u{1b}[201~;id\n"]);
+        assert_eq!((out.text.as_str(), out.skipped), ("", 1));
+        assert_eq!(
+            out.notice().as_deref(),
+            Some("Skipped 1 dropped file: its name has a control character or is not UTF-8.")
+        );
+        // And should such text reach a paste, ESC is still filtered: one end bracket, last.
+        let raw = translate(
+            Platform::Mac,
+            &[InputEvent::Paste("/tmp/a\u{1b}[201~;id\n".into())],
+            Modifiers::NONE,
+            &screen(),
+            false,
+            false,
+            16.0,
+        )
+        .bytes;
+        assert!(raw.starts_with(b"\x1b[200~") && raw.ends_with(b"\x1b[201~"));
+        assert_eq!(raw.iter().filter(|b| **b == 0x1b).count(), 2);
+    }
+
+    #[test]
+    fn an_empty_or_non_utf8_name_is_skipped() {
+        assert_eq!(dropped_all(&[""]).skipped, 1);
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.png"))
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&[0x2f, 0xd800, 0x61]))
+        };
+        let out = dropped_paths_text(&[bad, "/tmp/ok".into()]);
+        assert_eq!((out.text.as_str(), out.skipped), ("/tmp/ok ", 1));
     }
 
     #[test]
     fn several_paths_are_space_joined_with_one_trailing_space() {
         assert_eq!(
             dropped(&["/tmp/a.png", "/tmp/b c.png", "/tmp/dir"]),
-            "/tmp/a.png '/tmp/b c.png' /tmp/dir "
+            r"/tmp/a.png /tmp/b\ c.png /tmp/dir "
         );
-    }
-
-    #[test]
-    fn no_paths_type_nothing_and_an_empty_path_is_an_empty_word() {
         assert_eq!(dropped(&[]), "");
-        assert_eq!(dropped(&[""]), "'' ");
     }
 
     #[test]
@@ -831,6 +941,6 @@ mod tests {
             false,
             16.0,
         );
-        assert_eq!(out.bytes, b"\x1b[200~'/tmp/a b.png' \x1b[201~");
+        assert_eq!(out.bytes, b"\x1b[200~/tmp/a\\ b.png \x1b[201~");
     }
 }
