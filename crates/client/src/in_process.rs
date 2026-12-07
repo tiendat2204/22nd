@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
-use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{
+    AgentStatus, SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Screen, SearchOpts, Session, ShellState, Size};
 
 use crate::backend::{Backend, ConnectionState, NoSuchSession, SearchPoll, SearchResult, Wakeup};
@@ -189,6 +191,20 @@ fn tick_loop(shared: Weak<Shared>) {
     }
 }
 
+/// In-process sessions get no hook token (hooks report to the daemon's socket), and must not
+/// inherit one: an app started from inside a 22nd session has its token and socket in its
+/// environment, and an agent here would report as that other session.
+fn strip_hook_env(cmd: &mut twenty2nd_term::CommandSpec) {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    cmd.env
+        .retain(|(k, _)| k != HOOK_SOCKET_ENV && k != HOOK_TOKEN_ENV);
+    for name in [HOOK_SOCKET_ENV, HOOK_TOKEN_ENV] {
+        if !cmd.env_remove.iter().any(|k| k == name) {
+            cmd.env_remove.push(name.to_owned());
+        }
+    }
+}
+
 /// Sessions live in this process; every call is answered locally. A ticker thread (only while
 /// there are live sessions) wakes the UI on agent status changes that come without output.
 pub struct InProcessBackend {
@@ -239,7 +255,8 @@ impl InProcessBackend {
 }
 
 impl Backend for InProcessBackend {
-    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+    fn spawn(&self, mut spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        strip_hook_env(&mut spec.command);
         let session = Session::spawn(spec.command, size)?;
         let probe: Probe = Arc::new(Mutex::new((self.shared.probe_factory)()));
         session.set_wakeup(Box::new({
@@ -348,6 +365,8 @@ impl Backend for InProcessBackend {
             anyhow::bail!("session {id} has exited; only a running session can be parked");
         }
         inner.sessions.remove(&id);
+        // As the daemon: notices not taken yet are dropped, never brought back by an unpark.
+        drop(e.session.take_notices());
         let seq = inner.park_seq;
         inner.park_seq += 1;
         let ttl = ttl.min(Duration::from_secs(
@@ -375,6 +394,8 @@ impl Backend for InProcessBackend {
         let mut inner = self.inner();
         match inner.parked.remove(&id) {
             Some((e, deadline, _)) if deadline > Instant::now() => {
+                // Notices raised while parked are dropped (the daemon contract).
+                drop(e.session.take_notices());
                 inner.sessions.insert(id, e);
                 drop(inner);
                 fire(&self.shared.wakeup);
@@ -450,6 +471,30 @@ impl Backend for InProcessBackend {
         Some(self.get(id)?.session.shell_state())
     }
 
+    /// Straight from the session's records (no hooks: they need the daemon's socket). Output
+    /// already wakes the UI, and records change only with output.
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        let e = self.get(id)?;
+        let report = SessionReport {
+            program: e.session.program(),
+            cwd: e.session.cwd(),
+        };
+        (report != SessionReport::default()).then_some(report)
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        let entries: Vec<(SessionId, Arc<Entry>)> = self
+            .inner()
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        entries
+            .into_iter()
+            .flat_map(|(id, e)| e.session.take_notices().into_iter().map(move |n| (id, n)))
+            .collect()
+    }
+
     fn connection(&self) -> ConnectionState {
         ConnectionState::Connected
     }
@@ -491,6 +536,122 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    fn sh(script: &str) -> SpawnSpec {
+        let mut s = sleeper();
+        s.command.args = vec!["-c".into(), script.into()];
+        s
+    }
+
+    /// A quiet session reports nothing and has no notices.
+    #[test]
+    fn in_process_quiet_session_reports_nothing() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert_eq!(b.report(id), None);
+        assert!(b.take_notices().is_empty());
+        assert_eq!(b.report(999), None);
+        b.kill(id).unwrap();
+    }
+
+    /// Reports and notices come from the session's own records. Needs the Unix session wiring
+    /// (S6): until then sessions keep no records.
+    #[test]
+    fn in_process_serves_reports() {
+        use twenty2nd_proto::ProgramState;
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]7501;state=working:app=x\\033\\\\'; \
+                    printf '\\033]9;hello\\007'; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let start = Instant::now();
+        let mut notices = Vec::new();
+        while b.report(id).and_then(|r| r.program).is_none() || notices.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no report");
+            notices.extend(b.take_notices());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let p = b.report(id).unwrap().program.unwrap();
+        assert_eq!(p.state, ProgramState::Working);
+        assert_eq!(p.app.as_deref(), Some("x"));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, id);
+        assert_eq!(notices[0].1.body, "hello");
+        assert!(b.take_notices().is_empty(), "taken once");
+        b.kill(id).unwrap();
+    }
+
+    /// A parent session's hook token and socket (inherited or passed in the spec) never reach
+    /// an in-process session.
+    #[test]
+    fn in_process_sessions_get_no_hook_token() {
+        let mut spec =
+            sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET] T=[$TWENTY2ND_HOOK_TOKEN]\"; sleep 30");
+        spec.command
+            .env
+            .push(("TWENTY2ND_HOOK_TOKEN".into(), "ab".repeat(16)));
+        spec.command.env.push((
+            "TWENTY2ND_AGENT_HOOKS".into(),
+            "/x/claude-settings.json".into(),
+        ));
+        // The inherited case: strip_hook_env must also list both for removal.
+        let mut probe = spec.command.clone();
+        strip_hook_env(&mut probe);
+        assert!(probe.env_remove.iter().any(|k| k == "TWENTY2ND_HOOK_TOKEN"));
+        assert!(probe
+            .env_remove
+            .iter()
+            .any(|k| k == "TWENTY2ND_HOOK_SOCKET"));
+        let b = InProcessBackend::new();
+        let id = b.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+        let start = Instant::now();
+        loop {
+            let text: String = b
+                .screen(id)
+                .map(|s| s.cells.iter().map(|c| c.ch).collect())
+                .unwrap_or_default();
+            if text.contains("S=[") {
+                assert!(text.contains("S=[] T=[]"), "{}", text.trim());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.kill(id).unwrap();
+    }
+
+    /// As the daemon: notices not taken before a park, or raised while parked, are dropped,
+    /// not delivered after the unpark.
+    #[test]
+    fn park_and_unpark_drop_pending_notices() {
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]9;before\\007'; echo ready; sleep 1; \\
+                    printf '\\033]9;while parked\\007'; echo later; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let text = |b: &InProcessBackend| -> String {
+            b.screen(id)
+                .map(|s| s.cells.iter().map(|c| c.ch).collect())
+                .unwrap_or_default()
+        };
+        let start = Instant::now();
+        while !text(&b).contains("ready") {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.park(id, Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        b.unpark(id).unwrap();
+        assert!(text(&b).contains("later"), "output while parked happened");
+        assert!(b.take_notices().is_empty(), "pending notices dropped");
+        b.kill(id).unwrap();
     }
 
     fn group_exists(pgid: i32) -> bool {

@@ -71,7 +71,15 @@ enum First {
 /// Read the first frame. For `Hello`, answer `Welcome` and `Epoch`. A `HookReport` too large
 /// to decode is a `Decode` error, so the connection closes without reaching `hook`.
 fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, FrameError> {
-    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    // macOS refuses (EINVAL) once the peer has closed its socket, which a hook does right
+    // after writing its one frame. The peer is gone, so nothing more can arrive: read what is
+    // buffered without blocking. Any other error ends the connection.
+    if let Err(e) = stream.set_read_timeout(Some(HELLO_TIMEOUT)) {
+        if e.raw_os_error() != Some(libc::EINVAL) {
+            return Err(e.into());
+        }
+        stream.set_nonblocking(true)?;
+    }
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
     match first {
         ClientMsg::Hello { protocol, .. } if protocol == protocol_version() => {}
@@ -145,19 +153,42 @@ impl Shared {
 }
 
 /// Serve one connection until the peer goes away. A takeover connection is passed to
-/// `takeover` with the peer's handoff version.
+/// `takeover` with the peer's handoff version. Stamps the connection now; the accept loop
+/// uses [`serve_stamped`] with the stamp taken at accept.
 pub fn serve(
+    stream: UnixStream,
+    registry: Arc<Registry>,
+    build: &str,
+    epoch: u64,
+    takeover: &dyn Fn(UnixStream, u32),
+) {
+    serve_stamped(
+        stream,
+        registry,
+        build,
+        epoch,
+        hook::accept_stamp(),
+        takeover,
+    )
+}
+
+/// [`serve`] for a connection accepted with `stamp` ([`hook::accept_stamp`]): hook reports
+/// are applied in accept order.
+pub fn serve_stamped(
     mut stream: UnixStream,
     registry: Arc<Registry>,
     build: &str,
     epoch: u64,
+    stamp: u64,
     takeover: &dyn Fn(UnixStream, u32),
 ) {
     match handshake(&mut stream, build, epoch) {
         Ok(First::Client) => {}
         Ok(First::Takeover(version)) => return takeover(stream, version),
         // No reply, no subscription: dropping `stream` closes the connection.
-        Ok(First::Hook(token, report)) => return hook::on_hook_report(&registry, token, report),
+        Ok(First::Hook(token, report)) => {
+            return hook::on_hook_report(&registry, token, report, stamp)
+        }
         Ok(First::Rejected) | Err(_) => return,
     }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -221,10 +252,19 @@ fn handle(
             Ok(session) => DaemonMsg::Spawned { req, session },
             Err(e) => error(Some(req), e),
         }),
-        ClientMsg::List { req } => Some(DaemonMsg::Sessions {
-            req,
-            sessions: registry.list(),
-        }),
+        ClientMsg::List { req } => {
+            let sessions = registry.list();
+            let ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+            if !shared.send(&DaemonMsg::Sessions { req, sessions }) {
+                return false;
+            }
+            // Each listed session's report, through the writer (so a newer one it sends is
+            // never overtaken by this one), after `Sessions` (so the client knows the ids).
+            for id in ids {
+                let _ = tx.send(RegistryEvent::Report(id));
+            }
+            None
+        }
         ClientMsg::Attach { session } => {
             if registry.contains(session) {
                 let mut out = lock(&shared.out);
@@ -233,6 +273,8 @@ fn handle(
                 out.attached.insert(session, gen);
                 drop(out);
                 let _ = tx.send(RegistryEvent::Dirty(session));
+                // The latest report too, after the screen request (see `report`).
+                let _ = tx.send(RegistryEvent::Report(session));
                 None
             } else {
                 Some(DaemonMsg::Error {
@@ -509,6 +551,22 @@ fn write_loop(
                     w.forget(id);
                     notices.push(DaemonMsg::Removed { session: id });
                 }
+                RegistryEvent::Report(id) => {
+                    queue.take_report(id);
+                    if let Some(report) = registry.report(id) {
+                        notices.push(DaemonMsg::Report {
+                            session: id,
+                            report,
+                        });
+                    }
+                }
+                RegistryEvent::Notice(id, notice) => {
+                    queue.take_notice();
+                    notices.push(DaemonMsg::Notice {
+                        session: id,
+                        notice,
+                    });
+                }
                 RegistryEvent::Frames(frames) => notices.extend(frames),
             }
         }
@@ -571,6 +629,19 @@ mod tests {
         );
         assert!(!took_over);
         assert_eq!(registry.subscriber_count(), 0, "a hook never subscribes");
+    }
+
+    /// A hook writes its frame and closes at once; on macOS setting the read timeout then
+    /// fails (EINVAL), which must not lose the report.
+    #[test]
+    fn hook_report_from_a_peer_already_gone_is_still_read() {
+        let registry = Registry::new(1, null_probe_factory());
+        let (daemon_end, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&hook_frame("state=working")).unwrap();
+        drop(peer);
+        let before = RECEIVED.with(Cell::get);
+        serve(daemon_end, Arc::clone(&registry), "b", 1, &|_, _| {});
+        assert_eq!(RECEIVED.with(Cell::get) - before, 1);
     }
 
     #[test]
