@@ -29,7 +29,7 @@ use gpui::{
 };
 use twenty2nd_accounts::Tool;
 use twenty2nd_core::geom::{pos2, Rect};
-use twenty2nd_core::models::measure::{fit_width, fit_width_by, Measure, TextStyle};
+use twenty2nd_core::models::measure::{fit_left_by, fit_width, fit_width_by, Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
     branch_max_x, counts_line, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells,
     ListRow, RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
@@ -223,22 +223,6 @@ fn row_rect(width: f32) -> Rect {
 pub fn branch_text(m: &dyn Measure, label: &str, row_w: f32) -> String {
     let room = branch_max_x(row_rect(row_w)) - label_x();
     fit_width(m, label, TextStyle::Side, room.max(0.0))
-}
-
-/// `text` cut from the left (`…tail`) until it is at most `max_w` wide.
-fn fit_left(text: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
-    if width(text) <= max_w {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    (1..chars.len())
-        .map(|start| {
-            std::iter::once('…')
-                .chain(chars[start..].iter().copied())
-                .collect()
-        })
-        .find(|s: &String| width(s) <= max_w)
-        .unwrap_or_default()
 }
 
 /// The sidebar for `model`, `state.width` wide and as tall as its parent.
@@ -443,7 +427,7 @@ fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
                 with_root
             } else {
                 let rest = room - w(&format!("{counts} · "));
-                format!("{counts} · {}", fit_left(root, rest.max(0.0), w))
+                format!("{counts} · {}", fit_left_by(root, rest.max(0.0), w))
             }
         }
         None => counts,
@@ -1110,14 +1094,6 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
 mod tests {
     use super::*;
     use twenty2nd_design::theme::{dark, light};
-
-    #[test]
-    fn fit_left_keeps_the_tail() {
-        let w = |s: &str| s.chars().count() as f32;
-        assert_eq!(fit_left("~/code", 10.0, w), "~/code");
-        assert_eq!(fit_left("~/code/work", 6.0, w), "…/work");
-        assert_eq!(fit_left("abc", 0.0, w), "");
-    }
 
     #[test]
     fn colours_are_neutral_except_status() {

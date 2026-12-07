@@ -59,6 +59,29 @@ pub fn fit_width_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String 
     ellipsize(s, lo)
 }
 
+/// `s` cut from the left (`…tail`) so it is at most `max_w` wide in `style` (whole when it fits;
+/// empty when not even `…` plus the last char does).
+pub fn fit_left(m: &dyn Measure, s: &str, style: TextStyle, max_w: f32) -> String {
+    fit_left_by(s, max_w, |t| m.width(t, style))
+}
+
+/// [`fit_left`] with the width given by `width`, for a frontend measuring in a font that is not
+/// one of the [`TextStyle`]s.
+pub fn fit_left_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(s) <= max_w {
+        return s.to_owned();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    (1..chars.len())
+        .map(|start| {
+            std::iter::once('…')
+                .chain(chars[start..].iter().copied())
+                .collect()
+        })
+        .find(|t: &String| width(t) <= max_w)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +110,32 @@ mod tests {
         assert_eq!(
             fit_width(&Fixed, "abcdefg", TextStyle::Status, 49.0),
             "abcdefg"
+        );
+    }
+
+    #[test]
+    fn fit_left_keeps_the_tail() {
+        let w = |s: &str| s.chars().count() as f32;
+        assert_eq!(fit_left_by("~/code", 10.0, w), "~/code");
+        assert_eq!(fit_left_by("~/code/work", 6.0, w), "…/work");
+        assert_eq!(fit_left_by("abc", 0.0, w), "");
+    }
+
+    #[test]
+    fn fit_left_with_fixed_advance_and_wide_chars() {
+        assert_eq!(
+            fit_left(&Fixed, "abcdefghij", TextStyle::Status, 49.0),
+            "…efghij"
+        );
+        assert_eq!(
+            fit_left(&Fixed, "abcdefg", TextStyle::Status, 49.0),
+            "abcdefg"
+        );
+        // Multi-byte chars are cut on char boundaries.
+        assert_eq!(fit_left(&Fixed, "đường/dẫn", TextStyle::Body, 28.0), "…dẫn");
+        assert_eq!(
+            fit_left(&Fixed, "日本語のパス", TextStyle::Body, 21.0),
+            "…パス"
         );
     }
 }
