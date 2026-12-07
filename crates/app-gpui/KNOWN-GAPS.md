@@ -108,6 +108,14 @@ would be the same kind of vendored `gpui_macos` patch calling
   title-row tab bar (P23). Moving them is a layout change across tab bars and core, left for
   a follow-up.
 
+### Sidebar head and status counts (UX1 C)
+
+- The sidebar head is one calm 34 pt row (`core::models::sidebar::CALM_HEAD_H`, regions from
+  `side_regions_with`): `Worktrees` and `n repos · n trees · root` in plain words, where egui
+  draws the Doto WORKTREES and the CAPS meta line in a 78 pt head.
+- The status line's agent counts are a coloured glyph and a neutral number without a block
+  (`badge::look_of`); egui fills them green / amber. Every other badge keeps egui's table.
+
 ### Terminal (G2, G3)
 
 - **Unfocused cursor is hollow** (`faint` outline, P9); egui draws a flat `surface` plate.

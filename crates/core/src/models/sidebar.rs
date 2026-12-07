@@ -271,8 +271,16 @@ fn band(area: Rect, top: f32, bottom: f32) -> Rect {
 /// Split the sidebar `area` into its regions. When the counts and footer do not fit, the
 /// list gets zero height (never a negative rect).
 pub fn side_regions(area: Rect) -> SideRegions {
+    side_regions_with(area, HEAD_H)
+}
+
+/// The calm one-row head (gpui, UX1 after Rex): a small `Worktrees` label and the counts.
+pub const CALM_HEAD_H: f32 = 34.0;
+
+/// [`side_regions`] with a head `head_h` tall.
+pub fn side_regions_with(area: Rect, head_h: f32) -> SideRegions {
     let band = |top: f32, bottom: f32| band(area, top, bottom.max(top));
-    let head_bottom = (area.min.y + HEAD_H).min(area.max.y);
+    let head_bottom = (area.min.y + head_h).min(area.max.y);
     let cols_bottom = (head_bottom + COLS_H).min(area.max.y);
     let foot_top = (area.max.y - FOOT_H).max(cols_bottom);
     let counts_top = (foot_top - COUNTS_H).max(cols_bottom);

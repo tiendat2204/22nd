@@ -6,11 +6,14 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{div, pattern_slash, px, Div, FontWeight, ParentElement as _, Styled as _};
 use twenty2nd_core::models::measure::{Measure, TextStyle};
-use twenty2nd_design::status::{badge_look_in, badge_text, BadgeFill, BadgeFont, BadgeKind};
+use twenty2nd_design::status::{
+    badge_look_in, badge_text, AgentState, BadgeFill, BadgeFont, BadgeKind, BadgeLook,
+};
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::tokens::{
-    BADGE_DOT, BADGE_GAP, BADGE_HEIGHT, BADGE_ICON, BADGE_PAD, HATCH_PITCH,
+    BADGE_DOT, BADGE_GAP, BADGE_HEIGHT, BADGE_ICON, BADGE_NUM_SIZE, BADGE_PAD, HATCH_PITCH,
 };
+use twenty2nd_design::Rgba;
 
 use crate::color::hsla;
 use crate::kit::icon;
@@ -26,10 +29,40 @@ pub fn label_style(font: &BadgeFont) -> TextStyle {
     }
 }
 
+/// `kind`'s look and its glyph's colour. egui's table (`badge_look_in`) for every badge but the
+/// status line's agent counts, which are calm here (UX1, as Rex): no block, the state's colour
+/// on the glyph only, the number `dim` (`faint` at 0) in the count type. The glyph of every
+/// other badge takes the label's ink.
+pub fn look_of(theme: &Theme, kind: &BadgeKind) -> (BadgeLook, Rgba) {
+    let look = badge_look_in(theme, kind);
+    match *kind {
+        BadgeKind::AgentCount(state, n) => {
+            let glyph = match state {
+                AgentState::Run | AgentState::Done => theme.running,
+                AgentState::Wait => theme.waiting,
+                AgentState::Idle | AgentState::Unknown => theme.faint,
+            };
+            let calm = BadgeLook {
+                fill: BadgeFill::None,
+                text: if n == 0 { theme.faint } else { theme.dim },
+                font: BadgeFont {
+                    strong: false,
+                    size: BADGE_NUM_SIZE,
+                    tracking: 0.0,
+                    caps: false,
+                },
+                ..look
+            };
+            (calm, glyph)
+        }
+        _ => (look, look.text),
+    }
+}
+
 /// The width [`badge`] takes for `kind` (egui's `badge_width`): padding, glyph, square and the
 /// label with its letter spacing (which also follows the last letter, as in CSS), rounded.
 pub fn badge_width(m: &dyn Measure, theme: &Theme, kind: &BadgeKind) -> f32 {
-    let look = badge_look_in(theme, kind);
+    let (look, _) = look_of(theme, kind);
     let text = badge_text(kind);
     let letters = text.chars().count() as f32;
     let mut w = BADGE_PAD * 2.0 + m.width(&text, label_style(&look.font)) + look.font.tracking;
@@ -48,7 +81,7 @@ pub fn badge_width(m: &dyn Measure, theme: &Theme, kind: &BadgeKind) -> f32 {
 
 /// One badge for `kind` in `theme`, `width` wide (from [`badge_width`]).
 pub fn badge(kind: &BadgeKind, theme: &Theme, width: f32) -> Div {
-    let look = badge_look_in(theme, kind);
+    let (look, glyph_ink) = look_of(theme, kind);
     let text = badge_text(kind);
     let ink = hsla(look.text);
     let (font, size) = font_for(label_style(&look.font));
@@ -100,17 +133,18 @@ pub fn badge(kind: &BadgeKind, theme: &Theme, width: f32) -> Div {
                 );
         }
     }
-    el.when_some(look.icon, |d, glyph| d.child(icon(glyph, BADGE_ICON, ink)))
-        .when_some(look.dot, |d, dot| {
-            d.child(div().flex_none().size(px(BADGE_DOT)).bg(hsla(dot)))
-        })
-        .child(label.relative())
+    el.when_some(look.icon, |d, glyph| {
+        d.child(icon(glyph, BADGE_ICON, hsla(glyph_ink)))
+    })
+    .when_some(look.dot, |d, dot| {
+        d.child(div().flex_none().size(px(BADGE_DOT)).bg(hsla(dot)))
+    })
+    .child(label.relative())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twenty2nd_design::status::AgentState;
     use twenty2nd_design::theme::dark;
 
     /// Every letter is 7 pt wide.
@@ -118,6 +152,32 @@ mod tests {
     impl Measure for Fixed {
         fn width(&self, text: &str, _: TextStyle) -> f32 {
             7.0 * text.chars().count() as f32
+        }
+    }
+
+    /// UX1 C: the status line's agent counts are calm: no block, the state's colour only on
+    /// its glyph, the number neutral (`dim`, `faint` at 0).
+    #[test]
+    fn agent_counts_are_a_coloured_glyph_and_a_neutral_number() {
+        for t in [dark(), twenty2nd_design::theme::light()] {
+            for (state, hue) in [
+                (AgentState::Run, t.running),
+                (AgentState::Wait, t.waiting),
+                (AgentState::Done, t.running),
+                (AgentState::Idle, t.faint),
+            ] {
+                for n in [0, 2] {
+                    let (look, glyph) = look_of(t, &BadgeKind::AgentCount(state, n));
+                    assert_eq!(look.fill, BadgeFill::None, "{state:?}");
+                    assert_eq!(glyph, hue, "{state:?}");
+                    assert_eq!(look.text, if n == 0 { t.faint } else { t.dim });
+                    assert!(!look.font.caps && look.font.tracking == 0.0);
+                }
+            }
+            // Every other badge keeps egui's look, its glyph in the label's ink.
+            let (look, glyph) = look_of(t, &BadgeKind::Agent(AgentState::Run));
+            assert_eq!(look, badge_look_in(t, &BadgeKind::Agent(AgentState::Run)));
+            assert_eq!(glyph, look.text);
         }
     }
 

@@ -37,6 +37,13 @@ parallel; P46's measurement is its result.
   the title row (`PLACED_LIGHTS_ORIGIN`, was y 16) with a wider room (`PLACED_LIGHTS_ROOM`
   76, egui keeps 62). egui still draws the wordmark and version. The eye / ⌘ / `+` stay in
   the title-row tab bar (P23), not moved to the sidebar column's edge as in Rex.
+- **UX1 C, owner-visible deviations from egui (Rex-likeness):**
+  - Sidebar head: one 34 pt row (`CALM_HEAD_H`) with a small grey `Worktrees` label (Plex
+    SemiBold 12, `dim`) and `3 repos · 3 trees · …root` in `faint`, refresh at the right;
+    egui keeps the 26 pt Doto WORKTREES over the CAPS `03 REPOS · 03 TREES` line (78 pt head).
+  - Status line agent counts: no filled green / amber blocks; the state glyph in its colour
+    (Activity green, BellDot amber, CircleCheck green, idle faint) and the number neutral
+    (`dim`, `faint` at 0) in the plain count type. egui keeps the filled CAPS badges.
 - **UX1 radii:** every rounded corner in gpui comes from `radius.*` (`tests/radii.rs`,
   `kit::radius` nests); see KNOWN-GAPS "Corner radii" for where gpui now differs from egui.
 - **P20, P23, P28:** a few parts of these rows have no gpui test (the tab capsule's status mark
@@ -202,6 +209,13 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
    widths drops parts in priority order.
 4. CHANGES colours (UX1, as egui): coloured A / M / D / R / ? plates with dark ink, per-file
    +N green / −N red (zero too), the header's `n files +N −N` dim. Compare side by side with egui.
+
+### H-UX1-C — calmer sidebar head and status counts (UX1)
+1. The sidebar head is one short row: `Worktrees` small and grey, the counts and root after it,
+   refresh at the right; no Doto title. Large text: nothing spills out of the row.
+2. The status line's running / waiting / done counts are a coloured glyph and a grey number,
+   no filled blocks. Start an agent: its glyph stays coloured, the number turns from faint to
+   dim.
 
 ### H-UX1-R — corner radii (UX1)
 1. Look over the window next to Rex: panes, popovers, dropdown menus, Settings cards, the

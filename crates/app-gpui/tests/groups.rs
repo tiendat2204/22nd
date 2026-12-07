@@ -10,8 +10,8 @@ use twenty2nd_core::commands::Command;
 use twenty2nd_core::fake_backend::{lock, Call};
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::frame::{
-    hidden_title_width, placed_lights_rect, HIDDEN_STRIP_H, PLACED_LIGHTS_ORIGIN, PLACED_LIGHTS_ROOM,
-    TRAFFIC_LIGHT_SIZE,
+    hidden_title_width, placed_lights_rect, HIDDEN_STRIP_H, PLACED_LIGHTS_ORIGIN,
+    PLACED_LIGHTS_ROOM, TRAFFIC_LIGHT_SIZE,
 };
 use twenty2nd_core::models::tabs::{BarFocus, ToolsMode, MIN_TAB_W};
 use twenty2nd_core::prefs::settings::{TabBarPosition, TabIcons, Visibility};
@@ -343,7 +343,10 @@ fn title_cell_has_only_the_lights_and_the_toggle() {
         assert_eq!(toggle.center().y, lights_y, "{hidden}");
         assert!(toggle.min.x >= PLACED_LIGHTS_ROOM, "{hidden}: {toggle:?}");
         // UX1 bug A: the toggle never covers the traffic lights.
-        assert!(!toggle.intersects(placed_lights_rect()), "{hidden}: {toggle:?}");
+        assert!(
+            !toggle.intersects(placed_lights_rect()),
+            "{hidden}: {toggle:?}"
+        );
     }
 }
 

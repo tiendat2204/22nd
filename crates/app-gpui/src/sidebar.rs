@@ -1,9 +1,9 @@
-//! The repo → worktree sidebar over core's sidebar model (`core::models::sidebar`): the WORKTREES
-//! head, the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
+//! The repo → worktree sidebar over core's sidebar model (`core::models::sidebar`): the calm
+//! one-row head (UX1: a small `Worktrees` label and the counts), the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
 //! add-repo row), the Running / Waiting / Done counts and the footer (⚙ with its badge, ?, the
 //! active account per provider). Clicks are reported as [`SidebarAction`]s.
 //!
-//! The regions are core's [`side_regions`] (fixed heights in a column, the list taking the rest)
+//! The regions are core's `side_regions_with` with `CALM_HEAD_H` (fixed heights in a column, the list taking the rest)
 //! and the rows are [`list_layout`]'s, in order and height. Inside a worktree row the Δ and mark
 //! cells are [`worktree_cells`]; text is cut with core's [`fit_width`] through [`GpuiMeasure`].
 //!
@@ -31,18 +31,18 @@ use twenty2nd_accounts::Tool;
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{fit_left_by, fit_width, fit_width_by, Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
-    branch_max_x, counts_line, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells,
-    ListRow, RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
+    branch_max_x, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells, ListRow,
+    RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
     COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, ROW_INSET_X,
     ROW_PAD_L, SQUARE,
 };
-use twenty2nd_core::models::sidebar::{COLS_H, HEAD_H};
+use twenty2nd_core::models::sidebar::{CALM_HEAD_H, COLS_H};
 use twenty2nd_design::fonts::cap_text;
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::logos::Logo;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::Theme;
-use twenty2nd_design::tokens::{FONT_CAP_SIZE, LAYOUT_SIDEBAR_WIDTH};
+use twenty2nd_design::tokens::LAYOUT_SIDEBAR_WIDTH;
 use twenty2nd_design::Rgba;
 
 use crate::color::hsla;
@@ -57,10 +57,10 @@ use crate::palette::Palette;
 pub const DEFAULT_WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
 /// The head's refresh button and the repo row's `+` (egui's 22 pt row buttons).
 const ROW_BUTTON: f32 = 22.0;
-/// Where the head's meta line is centred, from the head's bottom.
-const META_FROM_BOTTOM: f32 = 18.0;
-/// The WORKTREES title's top inset.
-const TITLE_TOP: f32 = 14.0;
+/// The head's label, its size (Rex's small grey group labels) and the gap after it.
+const HEAD_LABEL: &str = "Worktrees";
+const HEAD_LABEL_SIZE: f32 = 12.0;
+const HEAD_GAP: f32 = 8.0;
 /// The gear badge dot's diameter.
 const BADGE: f32 = 6.0;
 /// The unread dot's side.
@@ -424,17 +424,26 @@ impl RenderOnce for Sidebar {
     }
 }
 
+/// The head's counts in plain words (`3 repos · 1 tree`).
+pub fn calm_counts(repos: usize, trees: usize) -> String {
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{} · {}", plural(repos, "repo"), plural(trees, "tree"))
+}
+
+/// The head, at Rex's scale (UX1): one `CALM_HEAD_H` row with a small `Worktrees` label, the
+/// counts and the root after it in `faint`, and the refresh button at the right. egui keeps
+/// the Doto WORKTREES over a CAPS meta line.
 fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     let c = ctx.c;
     let totals = model.totals();
-    let counts = counts_line(totals.repos, totals.trees);
-    // The meta line keeps the token caption size whatever the text size (egui's `head_font`):
-    // Large text would otherwise cut the root to a few letters.
-    let style = TextStyle::Mono(FONT_CAP_SIZE);
-    let w = |s: &str| ctx.m.width(&cap_text(s), style);
+    let counts = calm_counts(totals.repos, totals.trees);
+    let title_style = TextStyle::Strong(HEAD_LABEL_SIZE);
+    let meta_style = TextStyle::Mono(HEAD_LABEL_SIZE);
+    let w = |s: &str| ctx.m.width(s, meta_style);
+    let title_w = ctx.m.width(HEAD_LABEL, title_style);
+    let room = (ctx.width - 2.0 * PAD - (ROW_BUTTON + 4.0) - title_w - HEAD_GAP).max(0.0);
     let meta = match &model.root_label {
         Some(root) => {
-            let room = ctx.width - 2.0 * PAD - (ROW_BUTTON + 4.0);
             let with_root = format!("{counts} · {root}");
             if w(&with_root) <= room {
                 with_root
@@ -445,7 +454,7 @@ fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
         }
         None => counts,
     };
-    let meta_y = HEAD_H - META_FROM_BOTTOM;
+    let meta = fit_width_by(&meta, room, w);
     let refresh = icon_button(
         "side-refresh",
         Icon::RefreshCw,
@@ -456,27 +465,19 @@ fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     .absolute()
     .size(px(ROW_BUTTON))
     .left(px(ctx.width - PAD - ROW_BUTTON))
-    .top(px(meta_y - ROW_BUTTON / 2.0));
-    let meta_text = caption(&meta, FONT_CAP_SIZE, c.caption).debug_selector(|| "side-meta".into());
-    let meta_h = (FONT_CAP_SIZE + 4.0).round();
+    .top(px((CALM_HEAD_H - ROW_BUTTON) / 2.0));
     div()
         .debug_selector(|| "side-head".into())
         .relative()
         .flex_none()
-        .h(px(HEAD_H))
+        .h(px(CALM_HEAD_H))
         .child(
-            text("WORKTREES", TextStyle::SideHead, c.title)
-                .debug_selector(|| "side-title".into())
-                .absolute()
-                .left(px(PAD))
-                .top(px(TITLE_TOP)),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(PAD))
-                .top(px(meta_y - meta_h / 2.0))
-                .child(meta_text),
+            column(PAD, (ctx.width - 2.0 * PAD - ROW_BUTTON - 4.0).max(0.0))
+                .gap(px(HEAD_GAP))
+                .child(
+                    text(HEAD_LABEL, title_style, c.caption).debug_selector(|| "side-title".into()),
+                )
+                .child(text(meta, meta_style, c.lang).debug_selector(|| "side-meta".into())),
         )
         .child(refresh)
 }
@@ -1067,6 +1068,7 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     let mut out = vec![
         ("sidebar title", c.title, c.bg),
         ("sidebar caption", c.caption, c.bg),
+        ("sidebar head meta", c.lang, c.bg),
         ("sidebar repo name", c.repo_name, c.bg),
         ("sidebar repo language", c.lang, c.bg),
         ("sidebar row text", c.row_text, c.bg),

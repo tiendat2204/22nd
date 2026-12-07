@@ -128,6 +128,10 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("status usage low", theme.running, theme.bg),
         ("status usage high", theme.error, theme.bg),
         ("status chip awake", theme.running, theme.bg),
+        // UX1: the calm agent counts (a coloured glyph, a neutral number) on `bg`.
+        ("status count", theme.dim, theme.bg),
+        ("status count zero", theme.faint, theme.bg),
+        ("status count glyph waiting", theme.waiting, theme.bg),
         (
             "badge on running",
             theme.ink_on(theme.running),
