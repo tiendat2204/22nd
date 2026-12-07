@@ -18,6 +18,17 @@ pub const NOTICE_PER_SESSION: Duration = Duration::from_secs(10);
 pub const NOTICE_GLOBAL: Duration = Duration::from_secs(60);
 pub const NOTICE_GLOBAL_MAX: usize = 6;
 
+const MAX_TITLE: usize = 128;
+const MAX_BODY: usize = 256;
+
+/// Defence in depth: upstream sanitizes, this bounds what a Notification can carry.
+fn cap(s: String, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s,
+    }
+}
+
 /// A program phase as reported by a hook or a status report (matrix mode only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -72,6 +83,7 @@ pub enum Reason {
     Blocked,
     Error,
     Notice,
+    Working,
 }
 
 impl Reason {
@@ -81,6 +93,7 @@ impl Reason {
             Reason::Waiting | Reason::Bell | Reason::Blocked => Some(Phase::Blocked),
             Reason::Error => Some(Phase::Error),
             Reason::Done => Some(Phase::Done),
+            Reason::Working => Some(Phase::Working),
             Reason::Notice => None,
         }
     }
@@ -94,6 +107,7 @@ impl Reason {
             Reason::Done => 1,
             Reason::Error => 2,
             Reason::Notice => 3,
+            Reason::Working => 4,
         }
     }
 }
@@ -129,7 +143,7 @@ struct Track {
     run_since: Option<Instant>,
     /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
     pending_wait: Option<Instant>,
-    last_notified: [Option<Instant>; 4],
+    last_notified: [Option<Instant>; 5],
 }
 
 enum Verdict {
@@ -172,8 +186,16 @@ impl Policy {
     }
 
     /// Whether a notification for this phase also plays a sound. Never with the matrix off.
+    /// Call it only for notifications `observe` / `poll` returned, so debounce, focus and
+    /// rate limits have already applied.
     pub fn wants_sound(&self, phase: Phase) -> bool {
         self.matrix && self.config.notifications_enabled && self.channels(phase).sound
+    }
+
+    /// The sound decision for a delivered notification. A Notice has no phase of its own and
+    /// follows the Blocked row.
+    pub fn wants_sound_for(&self, n: &Notification) -> bool {
+        self.wants_sound(n.reason.phase().unwrap_or(Phase::Blocked))
     }
 
     /// Whether a notification for this phase counts as unread (the Dock badge).
@@ -199,7 +221,7 @@ impl Policy {
             state: AgentState::NoAgent,
             run_since: None,
             pending_wait: None,
-            last_notified: [None; 4],
+            last_notified: [None; 5],
         });
         if t.worktree != worktree {
             // Stale unread entry under the old worktree.
@@ -281,8 +303,8 @@ impl Policy {
                 }
                 self.touch(session, worktree, label, kind);
                 let reason = match phase {
-                    // Working only drives the tab mark; it never notifies.
-                    Phase::Working => return vec![],
+                    // Off by default (`matrix.working.notify`); gated like every other row.
+                    Phase::Working => Reason::Working,
                     Phase::Blocked => Reason::Blocked,
                     Phase::Error => Reason::Error,
                     Phase::Done => Reason::Done,
@@ -322,7 +344,9 @@ impl Policy {
         {
             return vec![];
         }
-        self.touch(session, worktree.clone(), label.clone(), kind);
+        // A notice from an untyped pane does not erase what the session is known to be.
+        let known = kind.or(self.tracks.get(&session).and_then(|t| t.kind));
+        self.touch(session, worktree.clone(), label.clone(), known);
         while self
             .notice_global
             .front()
@@ -339,15 +363,18 @@ impl Policy {
         }
         t.last_notified[group] = Some(now);
         self.notice_global.push_back(now);
-        self.unread
-            .entry(worktree.clone())
-            .or_default()
-            .insert(session);
+        // Matrix on: a notice counts as unread like a Blocked one; off: as it always did.
+        if !self.matrix || self.badge_counts(Phase::Blocked) {
+            self.unread
+                .entry(worktree.clone())
+                .or_default()
+                .insert(session);
+        }
         vec![Notification {
             session,
             worktree,
-            title: label,
-            body: text,
+            title: cap(label, MAX_TITLE),
+            body: cap(text, MAX_BODY),
             reason: Reason::Notice,
         }]
     }
@@ -408,14 +435,17 @@ impl Policy {
             Reason::Done => "finished",
             Reason::Error => "hit an error",
             Reason::Notice => "notice",
+            Reason::Working => "is working",
         };
-        let body = msg
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| t.label.clone());
+        let body = cap(
+            msg.filter(|m| !m.is_empty())
+                .unwrap_or_else(|| t.label.clone()),
+            MAX_BODY,
+        );
         vec![Notification {
             session: id,
             worktree: t.worktree.clone(),
-            title: format!("{name} {what}"),
+            title: cap(format!("{name} {what}"), MAX_TITLE),
             body,
             reason,
         }]
@@ -855,12 +885,19 @@ mod tests {
     }
 
     #[test]
-    fn working_never_notifies_by_default() {
+    fn working_silent_by_default_notifies_when_enabled() {
         let (mut p, t0) = on();
         assert!(p.observe(t0, ph(1, Phase::Working, None), BG).is_empty());
-        p.config.matrix.working.notify = true; // no Working reason exists: still silent
-        assert!(p.observe(t0, ph(1, Phase::Working, None), BG).is_empty());
         assert!(!p.has_unread("/w"));
+        p.config.matrix.working.notify = true;
+        let n = p.observe(t0, ph(1, Phase::Working, None), BG);
+        assert_eq!(n[0].reason, Reason::Working);
+        assert_eq!(n[0].title, "Claude is working");
+        assert!(p
+            .observe(t0 + ms(2000), ph(1, Phase::Working, None), BG)
+            .is_empty());
+        p.config.matrix.working.sound = true;
+        assert!(p.wants_sound_for(&n[0]));
     }
 
     #[test]
@@ -949,13 +986,114 @@ mod tests {
             let s = i % 3 + 1;
             got += p.observe(later + ms(i * 10), notice(s, None), BG).len();
         }
-        assert!((1..=6).contains(&got));
-        // Global cap: 7 sessions, one notice each, within 60 s.
+        assert_eq!(got, 3);
+        // Global cap: 8 sessions, one notice each, within 60 s.
         let (mut q, t0) = pol();
         q.config.osc_notify = OscNotify::All;
         let sent: usize = (1..=8u64)
             .map(|s| q.observe(t0 + ms(s), notice(s, None), BG).len())
             .sum();
         assert_eq!(sent, NOTICE_GLOBAL_MAX);
+    }
+
+    #[test]
+    fn state_derived_waiting_and_bell_follow_blocked_row() {
+        let (mut p, t0) = on();
+        p.config.matrix.blocked.notify = false;
+        p.observe(t0, st(1, Running), BG);
+        p.observe(t0 + ms(5000), st(1, Waiting), BG);
+        assert!(p.poll(t0 + ms(9000), BG).is_empty());
+        assert!(p
+            .observe(t0 + ms(9000), bell(1, "/w", Some(AgentKind::Claude)), BG)
+            .is_empty());
+        assert!(!p.has_unread("/w"));
+    }
+
+    #[test]
+    fn notice_obeys_enabled_and_kind_switches() {
+        let (mut p, t0) = pol();
+        p.config.notifications_enabled = false;
+        assert!(p
+            .observe(t0, notice(1, Some(AgentKind::Claude)), BG)
+            .is_empty());
+        p.config.notifications_enabled = true;
+        p.config.notify_claude = false;
+        assert!(p
+            .observe(t0, notice(1, Some(AgentKind::Claude)), BG)
+            .is_empty());
+        assert_eq!(
+            p.observe(t0, notice(2, Some(AgentKind::Codex)), BG).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn focused_notice_does_not_consume_budget() {
+        let (mut p, t0) = pol();
+        let focused = Context {
+            focused_session: Some(1),
+            window_focused: true,
+        };
+        let k = Some(AgentKind::Claude);
+        assert!(p.observe(t0, notice(1, k), focused).is_empty());
+        assert_eq!(p.observe(t0 + ms(1), notice(1, k), BG).len(), 1);
+    }
+
+    #[test]
+    fn notice_session_window_expires_at_ten_seconds() {
+        let (mut p, t0) = pol();
+        let k = Some(AgentKind::Claude);
+        assert_eq!(p.observe(t0, notice(1, k), BG).len(), 1);
+        assert!(p.observe(t0 + ms(9999), notice(1, k), BG).is_empty());
+        assert_eq!(p.observe(t0 + ms(10_000), notice(1, k), BG).len(), 1);
+    }
+
+    #[test]
+    fn phase_without_kind_is_dropped() {
+        let (mut p, t0) = on();
+        let e = Event::Phase {
+            session: 1,
+            worktree: "/w".into(),
+            label: "x".into(),
+            kind: None,
+            phase: Phase::Error,
+            msg: None,
+        };
+        assert!(p.observe(t0, e, BG).is_empty());
+    }
+
+    #[test]
+    fn notice_works_with_matrix_off_and_follows_blocked_row_when_on() {
+        let (mut p, t0) = pol();
+        let k = Some(AgentKind::Claude);
+        let n = p.observe(t0, notice(1, k), BG);
+        assert_eq!(n.len(), 1);
+        assert!(p.has_unread("/w") && !p.wants_sound_for(&n[0]));
+        p.set_matrix(true);
+        p.config.matrix.blocked.badge = false;
+        p.config.matrix.blocked.sound = true;
+        let n = p.observe(t0 + ms(20_000), notice(2, k), BG);
+        assert!(p.wants_sound_for(&n[0]));
+        assert_eq!(p.unread_count("/w"), 1); // only session 1 from before
+    }
+
+    #[test]
+    fn untyped_notice_keeps_tracked_kind_and_text_is_capped() {
+        let (mut p, t0) = pol();
+        p.config.osc_notify = OscNotify::All;
+        p.observe(t0, st(1, Running), BG);
+        p.observe(t0, notice(1, None), BG);
+        let n = p.observe(t0 + ms(3000), st(1, NoAgent), BG);
+        assert_eq!(n[0].title, "Claude finished");
+        let long = Event::Notice {
+            session: 2,
+            worktree: "/w".into(),
+            label: "l".repeat(500),
+            kind: None,
+            text: "é".repeat(500),
+        };
+        let n = p.observe(t0, long, BG);
+        assert_eq!(n[0].title.chars().count(), 128);
+        assert_eq!(n[0].body.chars().count(), 256);
     }
 }
