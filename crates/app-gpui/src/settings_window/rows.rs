@@ -172,6 +172,8 @@ pub fn card(rows: &mut Rows, body: impl FnOnce(&mut Rows, &mut Card)) {
     let mut wrap = div().flex().flex_col();
     match title {
         Some(s) => {
+            // G9b: the mark has a selector (`section-mark-{slug}`) for the tests.
+            let mark_selector = format!("section-mark-{}", slug(&s.title));
             wrap = wrap.child(
                 div()
                     .pt(px(SECTION_TOP))
@@ -192,6 +194,7 @@ pub fn card(rows: &mut Rows, body: impl FnOnce(&mut Rows, &mut Card)) {
                             )
                             .children(s.mark.map(|m| {
                                 div()
+                                    .debug_selector(move || mark_selector)
                                     .text_size(px(LABEL_SIZE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(hsla(theme.accent_text))

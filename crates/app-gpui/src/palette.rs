@@ -211,6 +211,52 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
             theme.selection,
         ),
     ]);
+    // G9b: the Settings Accounts page (blocks and bars on `card`), its band (on `card`, its
+    // buttons on their fills) and the Themes page.
+    pairs.extend([
+        ("accounts name", theme.fg, theme.card),
+        ("accounts detail", theme.faint, theme.card),
+        ("accounts signed out", theme.waiting, theme.card),
+        ("accounts in use", theme.dim, theme.card),
+        ("accounts bar label", theme.dim, theme.card),
+        ("accounts usage low", theme.running, theme.card),
+        ("accounts usage mid", theme.waiting, theme.card),
+        ("accounts usage high", theme.error, theme.card),
+        ("accounts dash and reset", theme.faint, theme.card),
+        ("accounts diverged", theme.waiting, theme.card),
+        (
+            "accounts button",
+            theme.ink_on(theme.surface),
+            theme.surface,
+        ),
+        (
+            "accounts button hover",
+            theme.ink_on(theme.surface),
+            theme.secondary_hover,
+        ),
+        ("band text", theme.fg, theme.card),
+        ("band line dim", theme.dim, theme.card),
+        ("band warning", theme.error, theme.card),
+        ("band refusal", theme.waiting, theme.card),
+        ("band hint", theme.faint, theme.card),
+        ("band caption", theme.dim, theme.card),
+        ("band field", theme.fg, theme.bg),
+        (
+            "band destructive button",
+            theme.ink_on(COLOR_DESTRUCTIVE),
+            COLOR_DESTRUCTIVE,
+        ),
+        ("band add button", theme.ink_on(theme.accent), theme.accent),
+        ("themes in use mark", theme.accent_text, theme.bg),
+        ("themes card name", theme.dim, theme.card),
+        ("themes card name chosen", theme.fg, theme.card),
+        ("themes import done", theme.dim, theme.card),
+        ("themes import unsaved", theme.waiting, theme.card),
+        ("themes import error", theme.error, theme.card),
+    ]);
+    // G8: the dialog band (on `card`, its plates on their fills) and CHANGES (on `bg`).
+    pairs.extend(crate::band::contrast_pairs(theme));
+    pairs.extend(crate::diff_view::contrast_pairs(theme));
     // G10: the sidebar's and title row's text over the Glass backdrop (the tint at
     // `glass_alpha` over each measured material).
     pairs.extend(crate::glass::contrast_pairs(theme));

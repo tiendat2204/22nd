@@ -58,7 +58,8 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     if fx.focus_window {
         window.activate_window();
     }
-    // G8 (band, CHANGES) consumes its pending flag here.
+    // G7's `pending_launcher` is taken above; G8's `pending_changes` is taken by the
+    // shell's render (`sync_changes`), which follows `core.changes_gen`.
     cx.notify();
 }
 

@@ -893,3 +893,36 @@ impl Harness {
         self.run_until_idle();
     }
 }
+
+/// G9b: file prompts and file drops (the Themes page's import).
+impl Harness {
+    /// Answer the pending "Open" prompt with `paths` (`None`: cancelled); the prompt's options,
+    /// or `None` when nothing asked.
+    pub fn answer_path_prompt(
+        &mut self,
+        paths: Option<Vec<std::path::PathBuf>>,
+    ) -> Option<gpui::PathPromptOptions> {
+        if !self.cx.did_prompt_for_paths() {
+            return None;
+        }
+        let mut seen = None;
+        self.cx.simulate_path_prompt_response(|o| {
+            seen = Some(o.clone());
+            paths
+        });
+        self.run_until_idle();
+        seen
+    }
+
+    /// Files dragged from the desktop and dropped at (x, y) in the current window.
+    pub fn drop_files(&mut self, x: f32, y: f32, paths: Vec<std::path::PathBuf>) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_event(gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths(paths.into()),
+        });
+        vcx.simulate_event(gpui::FileDropEvent::Submit { position });
+        self.run_until_idle();
+    }
+}

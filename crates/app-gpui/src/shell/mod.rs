@@ -48,6 +48,7 @@ use twenty2nd_core::commands::{Command, Platform};
 use twenty2nd_core::daemon::wiring::{self, Wiring};
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::clock::now_unix;
+use twenty2nd_core::models::diff::DiffState;
 use twenty2nd_core::models::frame::{title_x, toggle_rect, toggle_slot, toggle_tooltip};
 use twenty2nd_core::models::group_geom::GroupGeom;
 use twenty2nd_core::models::sidebar::{footer_buttons, side_regions, SidebarAction};
@@ -68,6 +69,7 @@ use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::SessionId;
 
 use crate::color::hsla;
+use crate::diff_view::{DiffEvent, DiffView};
 use crate::fonts::{DOTO, MONO};
 use crate::glass::{failed, Desktop, Glass, Vibrancy};
 use crate::keymap::{action_for, all_commands};
@@ -292,6 +294,10 @@ pub struct Shell {
     /// The fire-once command whose chord is being dispatched right now (set by the
     /// keystroke interceptor, taken by `held_chord`).
     typed_chord: Rc<Cell<Option<Command>>>,
+    /// G8: the dialog band's fields, and the CHANGES view (it follows `core.changes_gen`).
+    band: crate::band::BandFields,
+    changes: Option<(Entity<DiffView>, Subscription)>,
+    changes_seen: u64,
     /// The window's Glass (G10) and the platform pieces it and the Dock icon go through.
     glass: Glass<dyn Vibrancy<Surface = Window>>,
     desktop: Desktop,
@@ -491,6 +497,9 @@ impl Shell {
             launcher,
             once_chords: chords,
             typed_chord: typed,
+            band: crate::band::BandFields::new(cx),
+            changes: None,
+            changes_seen: 0,
             glass: Glass::new((desktop.vibrancy)()),
             desktop,
             icon: IconSync::default(),
@@ -776,26 +785,6 @@ impl Shell {
         &self.launcher
     }
 
-    /// TODO(G8): until the dialog band is drawn, an open dialog is invisible yet holds every
-    /// shortcut (it looks like a hang). Esc cancels a dialog that is not busy. The band takes
-    /// Esc itself and replaces this. (The launcher takes its own Esc, G7.)
-    fn escape_unseen(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
-            return;
-        }
-        let closed = self.core.with_mut(|core| {
-            if core.dialog.as_ref().is_some_and(|d| !d.busy()) {
-                core.apply_dialog_outcome(twenty2nd_core::workspace::DialogOutcome::Cancel);
-                return true;
-            }
-            false
-        });
-        if closed {
-            cx.stop_propagation();
-            cx.notify();
-        }
-    }
-
     fn divider_moved(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.ui.divider.clone() else {
             return;
@@ -871,7 +860,10 @@ impl Shell {
         let keyboard = self.core.with(|core| {
             core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none()
         }) && {
-            !self.popover.read(cx).is_open() && !self.sidebar.menu_open() && self.ui.menu.is_none()
+            !self.popover.read(cx).is_open()
+                && !self.sidebar.menu_open()
+                && self.ui.menu.is_none()
+                && self.changes.is_none()
         };
         let focused = layout
             .groups
@@ -1076,7 +1068,25 @@ fn install_hooks(core: &SharedCore, cx: &mut App) {
         notify: Rc::new(move |edit, _| c5.with_mut(|c| c.notify.update_config(edit))),
         // Settings changed page or closed: a pump turn runs `settings_shown` at once.
         shown_changed: Rc::new(move |_| c6.with(|c| c.waker.wake())),
+        accounts: accounts_hook(core),
     });
+}
+
+/// G9b: the Settings Accounts page runs its steps on the core's panel, borrowed for the step
+/// only; an action wakes the pump, whose turn polls the panel (a login opens its tab there and
+/// brings this window forward).
+fn accounts_hook(core: &SharedCore) -> crate::settings_window::hooks::AccountsFn {
+    let core = core.clone();
+    // `f` only touches the panel (the page copies out what it draws): nothing gpui runs inside.
+    Rc::new(move |f, wake, _| {
+        let waker = core.with_mut(|c| {
+            f(&mut c.accounts);
+            c.waker.clone()
+        });
+        if wake {
+            waker.wake();
+        }
+    })
 }
 
 impl Focusable for Shell {
@@ -1120,12 +1130,19 @@ impl Render for Shell {
             let status = core.status_line_model(&model, now_unix(), (h, m));
             (layout, model, status)
         });
-        let drawn = self.sync_views(&layout, cx);
+        // G8: CHANGES replaces the groups while open (their panes are not drawn).
+        let changes_open = self.sync_changes(cx);
+        let drawn = if changes_open {
+            HashSet::new()
+        } else {
+            self.sync_views(&layout, cx)
+        };
         self.drawn = drawn;
         self.sync_focus(&layout, window, cx);
         let see_through = self.sync_glass(window, cx);
         self.sync_icon();
         let chrome = crate::glass::chrome_fill(theme, see_through);
+        self.sync_band(window, cx);
 
         let phase = cx.default_global::<Spinner>().phase(Instant::now());
         let mut rec = Recorder {
@@ -1157,11 +1174,11 @@ impl Render for Shell {
         }
         rec.fill("title-row", layout.frame.tabbar, chrome);
         rec.fill("main", layout.frame.main, theme.window);
-        if let Some(strip) = &layout.strip {
+        if let Some(strip) = layout.strip.as_ref().filter(|_| !changes_open) {
             children.push(tab_bar::strip_element(strip, &act, &mut rec));
         }
         let outline = self.core.with(|c| c.prefs.active_outline);
-        for g in &layout.groups {
+        for g in layout.groups.iter().filter(|_| !changes_open) {
             if let Some(bar) = &g.bar {
                 children.push(tab_bar::bar_element(bar, &act, window, &mut rec));
             }
@@ -1174,13 +1191,17 @@ impl Render for Shell {
                 &mut rec,
             ));
         }
-        for (i, d) in layout.dividers.iter().enumerate() {
+        for (i, d) in layout.dividers.iter().filter(|_| !changes_open).enumerate() {
             children.push(dividers::divider(
                 d,
                 format!("group-divider-{i}"),
                 &act,
                 &mut rec,
             ));
+        }
+        // G8: CHANGES over the main column (the tab bars' row and the panes).
+        if let Some(el) = self.changes_element(&layout) {
+            children.push(el);
         }
         if self.platform == Platform::Mac {
             children.push(self.title_cell(&layout, &act, chrome, &mut rec));
@@ -1220,11 +1241,11 @@ impl Render for Shell {
                     .into_any_element(),
             );
         }
-        // G7: the launcher, while live (a dialog or an accounts band closes it).
+        // G7: the launcher, while live (a dialog or an accounts band closes it). (G8: CHANGES
+        // is placed above, the band below.)
         if self.core.with_mut(|c| c.launcher_live()) {
             children.push(self.launcher.clone().into_any_element());
         }
-        // G8 mounts the dialog band and CHANGES here (`pending_changes`).
         // G5b: the tab drop overlay, above the panes (a drag released outside the window
         // ended without a drop: forget it).
         self.sweep_drag(cx);
@@ -1233,6 +1254,10 @@ impl Render for Shell {
         }
         if let Some(menu) = self.bar_menu(&layout, &act) {
             children.push(menu);
+        }
+        // G8: the dialog band over everything but the popovers.
+        if let Some(el) = self.band_element(win, window, cx) {
+            children.push(el);
         }
         {
             let update = match self.core.with(|c| c.updates.state()) {
@@ -1265,7 +1290,6 @@ impl Render for Shell {
             .font_family(MONO)
             // The window's root keeps clicks from taking the keyboard off the panes.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_key_down(cx.listener(Shell::escape_unseen))
             .capture_key_down(cx.listener(Shell::held_chord))
             .on_mouse_move(cx.listener(Shell::divider_moved))
             .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
@@ -1290,5 +1314,218 @@ impl Render for Shell {
                 d
             })
             .children(children)
+    }
+}
+
+/// G8: the dialog band and the CHANGES view.
+impl Shell {
+    /// The CHANGES view, while open.
+    pub fn changes_view(&self) -> Option<&Entity<DiffView>> {
+        self.changes.as_ref().map(|(v, _)| v)
+    }
+
+    /// The dialog band's fields and focus targets.
+    pub fn band(&self) -> &crate::band::BandFields {
+        &self.band
+    }
+
+    /// Follow `core.changes` (a new view per open or move, none once closed); true while
+    /// open. While the selection has moved away from what CHANGES shows, a pump turn starts
+    /// the core's debounce (`changes_follow`).
+    fn sync_changes(&mut self, cx: &mut Context<Self>) -> bool {
+        let (gen, target, follow) = self.core.with(|core| {
+            let follow = core
+                .changes
+                .as_ref()
+                .is_some_and(|c| core.layout.selected.as_deref() != Some(c.worktree.as_path()));
+            (core.changes_gen, core.changes.clone(), follow)
+        });
+        if self.pending_changes || gen != self.changes_seen {
+            self.pending_changes = false;
+            self.changes_seen = gen;
+            self.changes = target.map(|c| {
+                let state = DiffState::open(c.jobs, c.worktree, c.label);
+                let view = cx.new(|cx| DiffView::new(state, cx));
+                let sub =
+                    cx.subscribe(&view, |shell: &mut Shell, _, ev: &DiffEvent, cx| match ev {
+                        DiffEvent::Close => shell.close_changes_view(cx),
+                    });
+                (view, sub)
+            });
+        }
+        if follow {
+            self.core.with(|c| c.waker.wake());
+        }
+        self.changes.is_some()
+    }
+
+    /// Esc or ← BACK on CHANGES.
+    fn close_changes_view(&mut self, cx: &mut Context<Self>) {
+        self.core.with_mut(|c| c.close_changes());
+        self.pending_changes = true;
+        cx.notify();
+    }
+
+    /// The CHANGES view placed over the main column.
+    fn changes_element(&self, layout: &Layout) -> Option<AnyElement> {
+        let (view, _) = self.changes.as_ref()?;
+        let f = &layout.frame;
+        let rect = Rect::from_min_max(f.tabbar.min, f.main.max);
+        Some(place(rect).child(view.clone()).into_any_element())
+    }
+
+    /// The band's fields follow the dialog (made once, the keyboard given to it); the ⚙
+    /// popover closes under a band; CHANGES takes the keyboard when nothing over it has it.
+    fn sync_band(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (kind, others) = self.core.with(|core| {
+            (
+                core.dialog().map(crate::band::identity),
+                core.accounts_band_here() || core.launcher.is_some(),
+            )
+        });
+        if kind.is_some() && self.popover.read(cx).is_open() {
+            self.popover.update(cx, |p, _| p.close());
+        }
+        let open = kind.is_some();
+        crate::band::sync(&mut self.band, kind, window, cx);
+        if let Some((view, _)) = &self.changes {
+            let free = !open
+                && !others
+                && !self.popover.read(cx).is_open()
+                && !self.sidebar.menu_open()
+                && self.ui.menu.is_none();
+            let handle = view.read(cx).focus_handle(cx);
+            if free && !handle.is_focused(window) {
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    /// The band, while a dialog is open.
+    fn band_element(
+        &self,
+        win: Rect,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let this = cx.entity().downgrade();
+        let on: crate::band::OnBand = Rc::new(move |intent, window, cx| {
+            this.update(cx, |s, cx| s.band_act(intent, window, cx)).ok();
+        });
+        // `band` only builds elements: it reaches no entity.
+        self.core.with(|core| {
+            let d = core.dialog()?;
+            let area = core.frame().panes_area;
+            Some(crate::band::band(d, &self.band, area, win, on, window))
+        })
+    }
+
+    /// A band button, key or toggle: its outcome goes to `core.apply_dialog_outcome`.
+    pub fn band_act(
+        &mut self,
+        intent: crate::band::BandIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::band::{self as band, BandIntent, Field};
+        use twenty2nd_core::workspace::dialogs_flow::Dialog;
+        let on_cancel = self.band.cancel.is_focused(window);
+        let mut pick = None;
+        let mut focus = None;
+        let mut focus_field = None;
+        let mut walk = None;
+        self.core.with_mut(|core| {
+            let outcome = match intent {
+                BandIntent::Outcome(o) => Some(o),
+                BandIntent::Escape => core.dialog().and_then(band::escape_outcome),
+                BandIntent::Enter => core
+                    .dialog()
+                    .and_then(|d| band::enter_outcome(d, on_cancel, t())),
+                BandIntent::Existing(mode) => {
+                    if let Some(Dialog::NewWorktree { existing, .. }) = core.dialog_mut() {
+                        *existing = mode;
+                    }
+                    focus_field = Some(if mode { Field::Filter } else { Field::Name });
+                    None
+                }
+                BandIntent::Branch(b) => {
+                    if let Some(Dialog::NewWorktree { name, .. }) = core.dialog_mut() {
+                        name.clone_from(&b);
+                    }
+                    pick = Some(b);
+                    None
+                }
+                BandIntent::FocusNext => {
+                    walk = Some(false);
+                    None
+                }
+                BandIntent::FocusPrev => {
+                    walk = Some(true);
+                    None
+                }
+            };
+            if let Some(o) = outcome {
+                core.apply_dialog_outcome(o);
+            }
+        });
+        if let Some(f) = focus_field.and_then(|f| self.band.field(f)) {
+            focus = Some(f.read(cx).focus_handle());
+        }
+        if let Some(back) = walk {
+            self.band_walk(back, window, cx);
+        }
+        if let (Some(b), Some(name)) = (pick, self.band.name.clone()) {
+            name.update(cx, |f, cx| f.set_text(&b, cx));
+        }
+        if let Some(h) = focus {
+            window.focus(&h, cx);
+        }
+        cx.notify();
+    }
+
+    /// Tab / Shift-Tab: the keyboard moves to the next (`back`: previous) stop of the band's
+    /// focus ring (its fields, Cancel, the action).
+    fn band_walk(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ring) = self.core.with(|c| c.dialog().map(crate::band::ring)) else {
+            return;
+        };
+        let current = self.band.focused(&ring, window, cx);
+        let next = crate::band::walk(&ring, current, back);
+        if let Some(h) = self.band.handle(next, cx) {
+            window.focus(&h, cx);
+        }
+        cx.notify();
+    }
+
+    /// A band field's event: its text goes into the dialog; Enter and Esc act as the band's.
+    pub fn band_field(
+        &mut self,
+        f: crate::band::Field,
+        ev: &crate::kit::text_field::FieldEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::kit::text_field::{FieldEvent, NavKey};
+        if *ev == FieldEvent::Nav(NavKey::Tab) {
+            self.band_walk(false, window, cx);
+            return;
+        }
+        self.core.with_mut(|core| {
+            let outcome = match ev {
+                FieldEvent::Changed(text) => {
+                    if let Some(d) = core.dialog_mut() {
+                        crate::band::write_field(d, f, text);
+                    }
+                    None
+                }
+                _ => core
+                    .dialog()
+                    .and_then(|d| crate::band::field_outcome(d, ev, t())),
+            };
+            if let Some(o) = outcome {
+                core.apply_dialog_outcome(o);
+            }
+        });
+        cx.notify();
     }
 }

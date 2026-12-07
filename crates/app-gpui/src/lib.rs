@@ -4,7 +4,9 @@
 
 pub mod app;
 pub mod badge;
+pub mod band;
 pub mod color;
+pub mod diff_view;
 pub mod find_bar;
 pub mod fonts;
 pub mod gate_view;

@@ -44,6 +44,8 @@ struct Seen {
     launcher: bool,
     changes_gen: u64,
     terminals: Vec<SessionId>,
+    /// G8: what the dialog band shows (a preview or a job landing redraws it).
+    band: Option<crate::band::Body>,
 }
 
 impl Seen {
@@ -75,6 +77,9 @@ impl Seen {
             launcher: core.launcher.is_some(),
             changes_gen: core.changes_gen,
             terminals,
+            band: core
+                .dialog()
+                .map(|d| crate::band::body(d, twenty2nd_design::theme::t())),
         }
     }
 }
@@ -141,11 +146,19 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         shell.pump.settings_seen = Some(settings_now);
         cx.defer(crate::settings_window::refresh);
     }
+    // G9b: the Accounts page draws the panel, which this turn polled (jobs, quota reports).
+    if settings_page == Some(twenty2nd_core::settings_nav::Page::Accounts) {
+        cx.defer(crate::settings_window::refresh);
+    }
     let effects = tick.effects.clone();
     let mut notify = changed || removed || !tick.messages.is_empty();
     if effects != Default::default() {
         super::effects::apply(shell, effects, window, cx);
         notify = true;
+    }
+    // G8: the CHANGES view takes what its git jobs finished (it redraws only on a change).
+    if let Some(view) = shell.changes_view().cloned() {
+        view.update(cx, |v, cx| v.poll(cx));
     }
     // Only the core's deadline: a Running mark's spinner asks its own frames (kit::spinner),
     // so the pump does not tick the core at 50 ms while one shows (a deviation from the

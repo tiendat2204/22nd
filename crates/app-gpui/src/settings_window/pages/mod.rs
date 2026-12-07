@@ -1,18 +1,22 @@
 //! The Settings pages. Each draws its rows with [`super::rows`] into a [`PageCx`] and writes
 //! through `SettingsStore::update` (the saver writes `settings.json` after the debounce) or a
-//! [`super::SettingsHooks`] hook. Accounts and Themes are placeholders until G9b.
+//! [`super::SettingsHooks`] hook. Accounts and Themes (G9b) keep their own state between
+//! frames ([`accounts::AccountsPage`], [`themes::ThemesPage`]).
 
+pub mod accounts;
 pub mod general;
 pub mod interface;
 pub mod notifications;
 pub mod shortcuts;
 pub mod terminal;
+pub mod themes;
 
 use std::path::Path;
 
 use gpui::{App, Context, Entity, SharedString, Window};
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::prefs::settings::Settings;
+use twenty2nd_design::theme::Theme;
 
 use super::rows::{Apply, Dropdowns, Rows};
 use super::{Page, SettingsView};
@@ -29,6 +33,12 @@ pub struct PageCx<'a> {
     pub platform: Platform,
     /// The data folder (General shows it).
     pub data_root: &'a Path,
+    /// G9b: the Accounts and Themes pages' own state, the window (logo rasters, focus) and
+    /// the theme the window resolved.
+    pub accounts: &'a mut accounts::AccountsPage,
+    pub themes: &'a mut themes::ThemesPage,
+    pub window: &'a mut Window,
+    pub theme: &'static Theme,
 }
 
 /// A control callback that writes one setting with `f`.
@@ -81,7 +91,7 @@ pub fn show(page: Page, p: &mut PageCx, cx: &mut Context<SettingsView>) {
         Page::Terminal => terminal::show(p, cx),
         Page::Shortcuts => shortcuts::show(p, cx),
         Page::Notifications => notifications::show(p, cx),
-        // G9b fills these in (the Accounts screen and the Themes page).
-        Page::Accounts | Page::Themes => {}
+        Page::Accounts => accounts::show(p, cx),
+        Page::Themes => themes::show(p, cx),
     }
 }
