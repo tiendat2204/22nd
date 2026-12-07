@@ -6,7 +6,230 @@ task-level detail under `.superpowers/sdd/` (force-added to git for this handoff
 directory there has a `progress.md` ledger, one `task-<ID>-brief.md` per task, and one
 `task-<ID>-report.md` per finished task, including its fix rounds.
 
-## Windows session, 2026-12-07 evening: read this first on the Mac
+## Night of 2026-12-07: Rex parity batch (read first on the Mac)
+
+Owner: "check còn task gì cho macOS để như Rex thì làm luôn; mai chỉ review + test". The Mac day is for running and
+checking only. Each task was built on Windows, reviewed, fixed and merged into `gpui-port` with `--no-ff`. Nothing
+gpui, daemon or macOS-only in it has run: those parts are only cross-clippy'd for `aarch64-apple-darwin`.
+
+- Sources: `.superpowers/sdd/rex-parity-2/`: `progress.md` (ledger), `f-batch.md` and `common.md` (designs and
+  rules), and a `task-<ID>-report.md` and `task-<ID>-review.md` per task.
+- Gaps left: `docs/handoff/KNOWN-GAPS.md`, "Rex parity batch (E1–E7, F1–F7): gaps left" (G44–G85).
+- Windows gate at f3cf7b6 (controller): fmt and workspace clippy clean; core 851 passed, 8 failed (the known G30
+  set); proto, agent and client pass; macOS cross-clippy clean for app-gpui, daemon, client and agent.
+- This list comes on top of the older one below ("Windows session, 2026-12-07 evening"), which is still owed. Build
+  the libghostty prefix first if it is missing, and run each shared gate once.
+
+### What landed (merge commits, oldest first)
+
+| Task | Merge | What |
+|---|---|---|
+| E3 | 229f30a | Balance Splits and Split Pane Best Fit (palette-only) |
+| F4 | 1db53ea | Rebindable shortcuts: `keybindings.json` in the 22nd home, "Reload keybindings", effective chords in the palette and menu |
+| E7 | 05b371c | Login tab env (G17), ZWJ emoji kept in titles (G01), debounced phases fire later (G10), the switch of the last-known agent (G43), G38 comment |
+| E7b | fccf7dc | Fix round 2: held phases settle before the poll and keep their agent kind |
+| E5 | 13c85d6 | Copy on selection (off by default) |
+| E4 | 7946017 | Files dropped on a pane type backslash-escaped paths; control-char names refused; the drop closes the launcher |
+| E6 | 152490a | Copy Debug Info: a path-free report on the clipboard |
+| E1 | 978b175 | A program's OSC 7501 title names the tab and the pane header while its record is live |
+| E2 | 0d6e59a | Mute Tab and Mark Tab Unread (palette-only) |
+| F2 | e73cfe6 | Tabs listed under the selected worktree in the sidebar (`sidebar_tabs`, on by default) |
+| F6 | 0576e5f | Ports chip in the pane header (`DaemonMsg::Ports`, variant 15; clients skip undecodable frames) |
+| F7 | b12de9e | Full macOS menu bar (22nd, File, Edit, View, Window, Help); ⌘H, ⌥⌘H, ⌘M reserved |
+| F1 | f3cf7b6 | Program resume: Claude Code and Codex panes resume their conversation after a daemon restart (`DaemonMsg::Resume`, variant 16) |
+| F3 | TODO(controller) | Copy mode (⇧⌘C): placeholder, fill in after F3 merges |
+| F5 | TODO(controller) | Quick Terminal: placeholder, fill in after F5 merges |
+
+- Protocol stays 7 and `HANDOFF_VERSION` stays 4. `DaemonMsg` gained `Ports` (15) and `Resume` (16) at the end.
+- New settings keys, not written at their default: `copy_on_select` (off), `resume_agents` (on), `sidebar_tabs` (on).
+- New optional data: `keybindings.json` in the 22nd home (F4) and `pane_resume` in `layout.json` (F1).
+- New palette-only commands (no chord): Balance splits, Split pane best fit, Reload keybindings, Copy debug info,
+  Mute tab, Mark tab as unread, Show or hide tabs in sidebar.
+
+### Upgrade notes (before you start anything)
+
+- **F6: quit every 22nd app built before F6 before you start the new build.** This covers egui, a `main` build and an
+  older gpui-port build. An old app cannot decode `DaemonMsg::Ports`, so it reconnects every 200 ms, re-attaching
+  and redrawing, until it is quit. Builds from F6 on skip unknown variants (G77).
+- E2: mute lives in memory, so a daemon restart or a rebuild brings every tab back unmuted (G47).
+- F1: resume needs agent hooks on, and a pane whose shell reported its directory (OSC 7). The zsh wrapper does this;
+  bash does not (G67).
+
+### Run on the Mac, in order
+
+1. `git fetch && git checkout gpui-port && git pull`, then quit every running 22nd app (upgrade notes).
+2. `cargo test -p twenty2nd-agent ports`. This checks F6's hand-declared `proc_pidfdinfo` struct (792 bytes)
+   against the real kernel, including `own_listener_is_found_and_a_connection_is_not`. If it fails, fix it first: the
+   daemon's port poll reads the same struct.
+3. `cargo test -p twenty2nd-daemon`. Covers F1 (a `Resume` frame after every `Report`, hook `sid`, a pty-printed
+   `sid` ignored, the unknown-slot ticker) and F6 (the port poll, `listening_port_reaches_attached_clients`).
+4. `cargo test -p twenty2nd-client`. Covers F6 (`unknown_variant_is_skipped_and_the_connection_stays`,
+   `daemon_client_keeps_ports_of_known_sessions`).
+5. **Main gate** (the list under Gates). `cargo test --workspace` covers the batch's core, proto, agent, notify, term
+   and egui tests. The 8 G30 core tests should pass on the Mac.
+6. **GPUI gate, full suite**, from the repo root:
+   - `crates/app-gpui/scripts/cargo.sh fmt --all -- --check`
+   - `crates/app-gpui/scripts/cargo.sh clippy --all-targets -- -D warnings`
+   - `crates/app-gpui/scripts/cargo.sh test`
+
+   Tab rows are on by default (F2) and the keymap now also binds ⌘H, ⌥⌘H and ⌘M (F7), so an older shell test can
+   move. Outside the known flakes under Gates, treat a failure as the batch's.
+7. **Targeted reruns**, to tie a failure to a task. In `crates/app-gpui`, run each as `scripts/cargo.sh test …`.
+   Filters after `--` (libtest takes several).
+
+   | Task | Commands |
+   |---|---|
+   | shared (E2, E3, E6, F2, F4, F7) | gpui `--lib keymap`; gpui `--test flows no_keys_reach_ptys_from_new_chords` (the guard lists the 7 palette-only commands) |
+   | E1 | `cargo test -p twenty2nd-core -- program_title display_title`; gpui `--test header`, `--test groups` |
+   | E2 | gpui `--test tab_status muted_tab_capsule_is_marked_and_keeps_its_status` |
+   | E3 | `cargo test -p twenty2nd-core -- panes best_fit balance`; gpui `--test flows palette_only_pane_commands_type_nothing` |
+   | E4 | gpui `--test terminal_input -- dropped_files a_drop_beside files_dropped`; gpui `--test dnd -- files_dropped_on_a_body a_tab_dropped_on_a_body a_drop_closes_the_launcher a_refused_name` |
+   | E5 | gpui `--test terminal_input drag_copies`; gpui `--test settings_window copy_on_selection_toggle_writes_settings` (if the click misses because the page scrolls, add `set_query(&mut h, &v, "copy on")` before it: E5 review M4) |
+   | E6 | gpui `--test flows copy_debug_info_fills_the_clipboard` |
+   | E7 | `cargo test -p twenty2nd-core accounts`; `cargo test -p twenty2nd login_flow_spawns_shell_and_types_command`; `cargo test -p twenty2nd-notify`; `cargo test -p twenty2nd-term` |
+   | F1 | `cargo test -p twenty2nd-daemon -- hook_sid_sets_and_clears_the_conversation pty_scanned_sid_never_sets_the_conversation`; `cargo test -p twenty2nd-agent unknown_slot_says_none_once_the_foreground_changes`; gpui `--test settings_window resume_agents_toggle_writes_settings` |
+   | F2 | gpui `--test sidebar` (3 new: `tab_rows_sit_under_the_selected_worktree`, `tab_row_click_focuses_the_tab`, `long_tab_titles_stop_before_the_mark`); gpui `--test tab_status sidebar_tab_rows_share_the_capsules_status` |
+   | F4 | gpui `--test launcher -- rebound_close_pane_fires_once_held held_launcher_and_agent_keys_fire_once` |
+   | F6 | `cargo test -p twenty2nd-daemon poll_finds_a_child_listener_and_broadcasts_changes_once`; `cargo test -p twenty2nd-daemon --test daemon listening_port_reaches_attached_clients`; `cargo test -p twenty2nd-client -- daemon_client_keeps_ports_of_known_sessions unknown_variant_is_skipped_and_the_connection_stays`; gpui `--test header ports_chip_shows_first_port_and_count` |
+   | F7 | gpui `--lib menu`; gpui `--test menu` |
+   | F3 | TODO(controller): F3 tests go here after it merges |
+   | F5 | TODO(controller): F5 tests go here after it merges |
+
+8. `scripts/measure-rss.sh --idle 60 --app gpui`: idle CPU with a client attached should not move (F6 polls ports
+   every 2 s).
+9. The hand checks below. Then set the Result of parity rows P54a (F1) and P59 (F2) in `docs/handoff/gpui-parity.md`.
+
+### Hand checks
+
+Use a bundled gpui build with agent hooks on unless a check says otherwise.
+
+E1, agent-named tabs
+- [ ] In a pane, `printf '\e]7501;state=working:title=%s\e\\' "$(printf 'Fix login bug' | base64)"`: the tab capsule
+      and the pane header read "Fix login bug". Press Enter at the prompt: both go back to the shell or OSC title.
+      If the printf form is off, check it against the `parses_spec_examples` test.
+- [ ] Send the same with `state=done`: the Done mark shows, and the label falls back to the shell or OSC title.
+
+E2, Mute Tab / Mark Tab Unread
+- [ ] ⌘K → "Mute tab": a small struck bell shows before the capsule's title and **reads as "muted", not "waiting"**
+      (if not, G46 has the `bell-off` fallback). The status mark stays. ⌘K now offers "Unmute tab". A Blocked agent in
+      that tab gives no banner, no sound and no Dock badge.
+- [ ] ⌘K → "Mark tab as unread" on a tab whose Done you have seen: the Done mark comes back and stays until you leave
+      the tab and return.
+
+E3, Balance Splits / Split Best Fit
+- [ ] Split a few panes and drag the dividers off-centre. ⌘K → "Balance splits": the panes even out, keeping their
+      order and focus.
+- [ ] ⌘K → "Split pane best fit": a wide pane splits side by side and a tall one stacked, in the same folder as ⌘D.
+
+E4, file drops
+- [ ] Drop a `Screen Shot … .png` from Finder on an unfocused Claude Code pane in a split. It types
+      `…/Screen\ Shot\ ….png ` (one trailing space), Claude shows the image, and that pane takes the keys.
+- [ ] Drag a tab onto a pane's body: nothing is typed.
+- [ ] With ⌘T's launcher open in the other group, drop a file on a pane: the launcher closes and the paths go into the
+      drop pane.
+- [ ] Injection names. In zsh: `touch $'/tmp/x\\\';open -a Calculator;#' '/tmp/a!b'`.
+  - fish 4: type `ls `, drop the `x\';open…` file. Highlighting shows one argument; Enter lists the file and
+    Calculator does not open. (This also confirms how fish reads `\!` and `` \` ``.)
+  - zsh: the same, with the same result.
+  - `/bin/tcsh`: `ls ` and drop `/tmp/a!b`: it lists the file, with no "Event not found".
+
+E5, copy on selection
+- [ ] Settings → Terminal → Selection → turn on "Copy on selection". Drag over text, then ⌘V in another pane: the text
+      pastes, and the selection is still shown.
+- [ ] Click once in the pane, then ⌘V: it pastes the same text (the click copied nothing).
+- [ ] Start a drag and release it outside the pane: the clamped text is copied once (untested, G54).
+- [ ] Turn the setting off: a drag no longer copies. If Rex is at hand, check it also writes the general clipboard.
+
+E6, Copy Debug Info
+- [ ] ⌘K, type "debug", pick "Copy debug info". The status line shows "Debug info copied" as dim Info, not a warning.
+      Paste into an editor: versions, `daemon: running, connected`, `copy_on_select:`, no `/Users/…` path, and no repo
+      or worktree name.
+
+E7, login env and ZWJ
+- [ ] Accounts → Log in. In the login tab, `env | grep TWENTY2ND_` shows `TWENTY2ND_SHELL_MARKS=1` and
+      `TWENTY2ND_AGENT_HOOKS`, and prompt jumps work there (G17).
+- [ ] In a background pane, `printf '\e]7501;state=done:title=%s\a' "$(printf '👩‍💻 x' | base64)"`: the tab title
+      shows one 👩‍💻 glyph (G01). The OS banner may still split it (G61).
+
+F1, program resume
+- [ ] Basic. Start Claude in a pane after `cd`-ing into a subdirectory, and send one prompt. Do the same with Codex
+      (Codex hook opted in). Run `pkill 22nd-daemon`. Each pane comes back in that directory, the status line says
+      "(resuming N agents)", and the pane types `/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='…' '…/claude' --resume <uuid>`
+      (or `/usr/bin/env 'claude' --resume <uuid>` before the accounts load) and continues the conversation. Quitting
+      the agent leaves a shell there. A second `pkill` with no new prompt gives a plain shell (one attempt).
+- [ ] Codex: `codex resume <thread-id>` accepts the id from the notify payload (unverified on Windows).
+- [ ] Run `pkill 22nd-daemon` while Claude runs a Bash tool: it still resumes, so a tool run does not drop the record.
+- [ ] tmux: add `[ -z "$TMUX" ] && exec tmux new -A -s main` to `~/.zshrc`, record a Claude pane, `pkill 22nd-daemon`.
+      Nothing is typed into tmux, and after 10 s the pane is a plain tmux shell. Remove the line and it resumes again.
+- [ ] fish abbreviation: in a fish pane, `abbr -a claude 'claude --dangerously-skip-permissions'`, with no account
+      selection loaded. Record a conversation, `pkill 22nd-daemon`. The line reads `/usr/bin/env 'claude' --resume <uuid>`
+      with no `--dangerously-skip-permissions`, and Claude's permission prompts still appear.
+- [ ] Takeover: start Codex and send a prompt; update or replace the daemon so it takes over; quit Codex; `pkill
+      22nd-daemon`. The pane comes back as a plain shell, and no `codex resume` is typed.
+- [ ] Settings → Interface → "Resume agents" off, then `pkill 22nd-daemon`: nothing resumes.
+
+F2, tabs in the sidebar
+- [ ] Look: select a worktree with two or three tabs, one running Claude. The tabs show under its row with the same
+      title and mark as the capsules. The glyph sits under the branch text, the rows keep the row grid, and the active
+      tab has the selected fill.
+- [ ] The spinner and the pie update; the watched tab's row stays still like its capsule.
+- [ ] Clicking a tab row focuses that tab, also from another worktree's selection and with CHANGES open.
+- [ ] A long title is cut before the mark, with the full title in a tooltip; a blocked tab's row shows its message
+      as the tooltip.
+- [ ] Mute Tab shows the struck bell on both the capsule and the sidebar row.
+- [ ] ⌘K → "Show or hide tabs in sidebar" toggles the rows, and the choice survives a restart.
+
+F4, rebindable shortcuts
+- [ ] Put `[{"command":"close_pane","keys":"cmd-shift-x"},{"command":"nope","keys":"cmd-y"}]` in `keybindings.json`
+      next to `settings.json` in the 22nd home, then ⌘K → "Reload keybindings". ⇧⌘X closes a pane, ⌘W does nothing,
+      the palette's "Close pane" row shows ⇧⌘X, and the status line warns about `unknown command "nope"`.
+- [ ] Hold ⇧⌘X in a 3-pane tab: exactly one pane closes.
+- [ ] Delete the file and reload: ⌘W is back and the warning is gone.
+
+F6, ports chip
+- [ ] In a gpui pane, `python3 -m http.server 8000`. Within 2 s the header shows `:8000`. Clicking it opens
+      `http://localhost:8000` in the browser and does not focus the pane. Ctrl-C the server: the chip goes.
+- [ ] Two servers in one pane (`python3 -m http.server 8001 &` as well): the chip reads `:8000 +1` and its tooltip
+      lists both.
+- [ ] With an old (pre-F6) app quit, nothing reconnect-loops (G77).
+
+F7, macOS menu bar
+- [ ] **Held ⌘W first:** hold ⌘W in a 3-pane tab with the menu bar present. Exactly one pane must close. Then, in a
+      scratch build with Close Pane on `action_for(ClosePane)`, hold ⌘W again: if exactly one closes, switch Close
+      Pane, Close Tab and Activity to their command actions so they show ⌘W, ⇧⌘W and ⌘. (G83; steps in
+      `task-F7-report.md` fix round 1).
+- [ ] Every item works: About shows the prompt; Settings… opens Settings; Hide, Hide Others and Show All work from the
+      menu and from ⌘H and ⌥⌘H; Quit asks first while agents run; New Terminal Tab opens a shell; Close Pane and Close
+      Tab close one each; Find… opens the find bar; the sidebar and Activity toggle; the text gets bigger and smaller;
+      Minimize (menu and ⌘M), Zoom and Bring All to Front (main and Settings windows) work; Help opens the README; the
+      Window menu lists the windows.
+- [ ] Chords shown: Settings ⌘,, Hide ⌘H, Hide Others ⌥⌘H, Quit ⌘Q, Copy ⌘C, Paste ⌘V, Select All ⌘A, Find ⌘F,
+      Sidebar ⌘B, Bigger ⌘=, Smaller ⌘-, Minimize ⌘M. Close Pane, Close Tab and Activity show none (until the check
+      above says otherwise).
+- [ ] Copy and paste in a terminal: ⌘C copies a selection; ⌘V pastes into the PTY once, not twice; Edit → Copy (with a
+      drag selection, the same text as ⌘C) and Edit → Paste with the mouse do the same.
+- [ ] In the ⌘K field, ⌘A, ⌘C, ⌘V and Edit → Select All work. In the Add Repo folder picker, ⌘V pastes a path.
+- [ ] Rebind: `[{"command":"toggle_sidebar","keys":"cmd-alt-b"}]` and Reload keybindings. View → Show or Hide
+      Sidebar shows ⌥⌘B, and ⌥⌘B toggles the sidebar. A `cmd-h` entry gives a "reserved" warning instead.
+- [ ] AppKit's own items (Dictation, Emoji & Symbols, Enter Full Screen) do not get in the way.
+
+F3, copy mode
+- [ ] TODO(controller): F3 hand checks go here after it merges.
+
+F5, Quick Terminal
+- [ ] TODO(controller): F5 hand checks go here after it merges.
+
+### Owner decisions pending (details in KNOWN-GAPS, "For the owner to decide")
+
+- E3: bind ⌘↩ to Split Pane Best Fit (Rex's chord)?
+- E3: should Best Fit fall back to the other direction when the longer side cannot split?
+- E3: should Balance Splits also even out group splits?
+- E7: `kind.or(last)` for the per-agent notification switch (G58).
+- F4: refuse or warn on ctrl/alt chords that take terminal keys (G73).
+- Controller calls to revisit if wanted: E1 title only while the record is live; E2 a moved pane takes its new tab's
+  mute; every new command palette-only; the batch F defaults in `f-batch.md`.
+
+## Windows session, 2026-12-07 evening: read this next on the Mac
 
 The owner chose to have macOS work written on a Windows machine and tested on the Mac the next day.
 Everything below is merged into `gpui-port` (tip after this note), reviewed task by task, pushed to `origin/gpui-port` with the owner's OK (2026-12-07). On the Mac: `git fetch && git checkout gpui-port && git pull`.

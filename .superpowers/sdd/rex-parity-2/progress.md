@@ -42,3 +42,8 @@ F7 done 17084bd → review dispatched. F3 dispatched (rx-f3 off 0576e5f).
 F7 review Ready (key: window handles ⌘ chords before NSMenu in pinned gpui; M1 menu could show ⌘W/⇧⌘W/⌘. → Mac hand check; M2/M3 tests; M4 reserve ⌘H/⌥⌘H/⌘M) → fix round 1 26b60db + merge 7801660 → merged (tree == rx-f7).
 F1 merge fa06f5d (Resume 16) → re-review Needs fixes (I: fish abbr expands after `command` → `/usr/bin/env 'claude'`; minors: takeover baseline, OSC 133 tie, symlink, account lost) → fix round 2 sent.
 F5 dispatched (rx-f5 off gpui-port after F7).
+F1 fix round 2 58e5448 (`/usr/bin/env 'claude'`; takeover baseline for unknown slots) → merged (clean with F7). Controller gate: fmt, clippy, core 851/8 G30, proto/agent/client ok, gpui + daemon/client/agent mac cross-clippy clean.
+Docs agent dispatched: KNOWN-GAPS + handoff Mac run list for batch E + F1/F2/F4/F6/F7 (F3/F5 appended after they merge).
+Docs f2536c9 (KNOWN-GAPS G44–G85, handoff "Night of 2026-12-07" Mac run list; F3/F5 TODO(controller) placeholders).
+F3 done 6f39585 (copy mode; chord ⇧⌘X since ⇧⌘C = Show Changes — owner may rebind via keybindings.json; Features::copy_mode, flag count 14) → review dispatched.
+Disk: D: was 2.8 GB free → deleted build caches of merged tasks in 22nd-targets (br*, d1, e1–e7, f1, f2, f4, f7, ge5–ge10, x1*, review-*) → 58 GB free. Kept controller, main, f6, ge11, ghostty-prefix, gpui-mac-check, mac-check.

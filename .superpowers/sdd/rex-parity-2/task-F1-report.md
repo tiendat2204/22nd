@@ -328,3 +328,78 @@ launch (an agent adopted at app start). A different conversation drops it. Test:
   - `cargo test -p twenty2nd-core --no-fail-fast`: 850 passed. The 8 failures are the known Windows G30 set and nothing else.
   - Tests for `twenty2nd-agent` (29), `twenty2nd-proto` (24 + 16, `wire_layout_is_pinned` included) and `twenty2nd-client`: all pass.
   - Cross-clippy `--target aarch64-apple-darwin -- -D warnings` for `twenty2nd-daemon`, `twenty2nd-client` and `crates/app-gpui`: clean.
+
+## Fix round 2
+
+Commit `58e5448` on rx-f1 (after merge `fa06f5d`).
+
+### Important 1: fish abbreviations
+
+`alias_proof` (`core/src/workspace/resume.rs`) no longer types `command claude`. It now types a bare tool name as `/usr/bin/env 'claude'` / `/usr/bin/env 'codex'`, the same shape as the account form:
+- `env`, an absolute path, sits in command position, so no alias, function or abbreviation applies to it;
+- the program name is a quoted argument, which no shell expands.
+
+`command <name>` was not enough for two reasons:
+- In fish, `command` is a decoration, so `claude` stays in command position and the typed space expands `abbr -a claude 'claude --dangerously-skip-permissions'`.
+- A zsh `alias -g` also expands there.
+
+`typed_line_is_alias_proof_and_names_the_account` pins the following, with a doc comment saying why:
+- both bare forms;
+- that neither starts with `command`;
+- the full Claude and Codex lines.
+
+The epoch test `rebuild_resumes_a_recorded_agent_once_in_its_directory` now expects `/usr/bin/env 'claude' --resume <id>\r`. The P54a row in `gpui-parity.md` is updated to match.
+
+### Minor 1: stale record after a takeover (fixed)
+
+`ResumeSlot::on_tick` (`agent/src/resume.rs`) now also follows an *unknown* slot, which is a slot a takeover inherited with nothing said yet:
+- It takes the first foreground process group it sees as the baseline.
+- When that group changes, it calls `clear()`, which makes the slot known and says `None`. The app then drops the record it saved.
+- A hook that speaks first turns the slot into an ordinary record, and its group is read again.
+- A new helper, `ResumeSlot::watching()` (a record is held, or nothing has been said yet), is the daemon ticker's condition (`daemon/src/report.rs`). It replaces `current().is_some()`.
+
+A fresh, non-takeover session behaves the same way. Its first foreground change (the shell starting a program) says `None`, which removes nothing, because a rebuilt pane's record was already consumed.
+
+Test: `unknown_slot_says_none_once_the_foreground_changes` (agent). It covers:
+- the baseline, then a change, then `Some(None)`;
+- no readable group at first;
+- a hook speaking first.
+
+The existing slot tests are unchanged and pass.
+
+### Later (added to the Design section's list)
+
+- **Re-review minor 2: OSC 133 tie.** "At a prompt" means only an OSC 7 naming the recorded dir, from any host.
+  - A `.zshrc` that `cd`s and emits OSC 7 itself (the common `chpwd` snippet) before `exec tmux` could get the line typed into tmux.
+  - An owner `precmd` hook that runs after 22nd's and reads stdin would see the line.
+  - Fix: require 133;A (`ShellPhase::Prompt`) after the matching OSC 7, and a local or empty host. This needs the shell phase in the session report.
+- **Re-review minor 3: symlinked dirs.** The daemon sets no `PWD`, so zsh reports the physical path. A record made through a symlink therefore never matches, and the line is dropped after 10 s. This fails safe.
+  - Fix: set `PWD=<cwd>` in the rebuilt shell's spawn env, or compare canonicalized paths when queueing.
+- **Re-review minor 4: the kept account can be lost.** I3 keeps the account only while the saved record is unbroken. If the record drops in between (an app relaunch, then a Ctrl-Z/`fg` or a `/clear`), the next hook recreates it with `account: None`. A later resume then uses the picker's current account.
+  - Fix: when adopting from a saved record, remember the account per session (`agent_accounts`), not only in the record.
+
+### Gate (fix round 2)
+
+All runs used `CARGO_BUILD_JOBS=4`, one at a time.
+
+- `cargo fmt --all -- --check`, at the root and in `crates/app-gpui`: OK.
+- `cargo clippy --workspace --all-targets -- -D warnings`: OK.
+- Tests:
+  - core (`--no-fail-fast`): 850 passed, 8 failed. The 8 are exactly the known G30 Windows set.
+  - agent: 30/30.
+  - proto: 24 + 16.
+  - client: 5 + 3.
+- macOS cross-clippy (`aarch64-apple-darwin`, `-D warnings`): `twenty2nd-daemon` OK, `crates/app-gpui` OK.
+
+### Run on the Mac (additions)
+
+**Tests:**
+- `cargo test -p twenty2nd-agent unknown_slot_says_none_once_the_foreground_changes`
+- `cargo test -p twenty2nd-daemon`. The ticker now reads the foreground group of unknown slots too. Check that `pty_scanned_sid_never_sets_the_conversation` still says nothing; its `exec cat` keeps one group.
+
+**Hand checks:**
+1. **fish.** Set `abbr -a claude 'claude --dangerously-skip-permissions'` in a fish pane (with no account selection loaded, so the bare form is used). Record a Claude conversation there, then run `pkill 22nd-daemon`.
+   - Expected: the resumed line reads `/usr/bin/env 'claude' --resume <uuid>` and shows no `--dangerously-skip-permissions`.
+   - Also check that Claude's permission prompts still appear.
+2. **Takeover.** Start Codex in a pane and send a prompt. Update or replace the daemon so it takes over. Quit Codex, then `pkill 22nd-daemon`.
+   - Expected: the pane comes back as a plain shell; no `codex resume` is typed.

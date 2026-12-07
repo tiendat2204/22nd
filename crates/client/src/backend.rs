@@ -118,6 +118,12 @@ pub trait Backend: Send + Sync {
     fn ports(&self, _id: SessionId) -> Vec<u16> {
         Vec::new()
     }
+    /// The agent conversation the session runs (F1 program resume, from its agent hooks):
+    /// `None` while the backend has not said (nothing received yet, or not tracked),
+    /// `Some(None)` when it said there is none.
+    fn resume(&self, _id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        None
+    }
     /// Terminal notifications (OSC 9 / 777) received since the last call, oldest first.
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
         Vec::new()

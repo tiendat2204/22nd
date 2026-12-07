@@ -246,6 +246,11 @@ pub struct Settings {
     /// worktree lists its tabs under its row. On by default and not written while on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_tabs: bool,
+    /// Program resume (F1, gpui only; Rex's default, on): after a daemon restart or a reboot,
+    /// a rebuilt pane that ran Claude Code or Codex resumes that conversation. On by default
+    /// and not written while on, so files saved before it existed round-trip unchanged.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub resume_agents: bool,
     /// Quick Terminal (gpui only, with `Features::quick_terminal`; Rex's Quick Terminal, F5):
     /// the global hotkey that shows and hides it, in gpui keystroke syntax ("ctrl-" and the
     /// backtick key is the suggested ⌃`).
@@ -295,6 +300,7 @@ impl Default for Settings {
             codex_hook: false,
             copy_on_select: false,
             sidebar_tabs: true,
+            resume_agents: true,
             quick_terminal_hotkey: String::new(),
             unreadable: false,
             extra: Map::new(),
@@ -438,6 +444,7 @@ impl Settings {
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
             copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
             sidebar_tabs: take_as(&mut m, "sidebar_tabs").unwrap_or(d.sidebar_tabs),
+            resume_agents: take_as(&mut m, "resume_agents").unwrap_or(d.resume_agents),
             quick_terminal_hotkey: take_as(&mut m, "quick_terminal_hotkey")
                 .unwrap_or(d.quick_terminal_hotkey),
             unreadable: false,
@@ -965,6 +972,38 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("codex_hook"), "{text}");
+    }
+
+    #[test]
+    fn resume_agents_defaults_on_and_is_not_written_on() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(Settings::default().resume_agents);
+        assert!(
+            load(r#"{"version":1}"#).resume_agents,
+            "older files load it on"
+        );
+        assert!(!load(r#"{"resume_agents":false}"#).resume_agents);
+        assert!(
+            load(r#"{"resume_agents":"no"}"#).resume_agents,
+            "a wrong type keeps the default"
+        );
+        // Off is written and read back; on is not written at all.
+        let dir = tempdir();
+        let off = Settings {
+            resume_agents: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"resume_agents\": false"), "{text}");
+        assert_eq!(Settings::load(dir.path()), off);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("resume_agents"), "{text}");
     }
 
     #[test]

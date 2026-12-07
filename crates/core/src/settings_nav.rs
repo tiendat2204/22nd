@@ -479,8 +479,10 @@ pub const NOTIFICATIONS_EXTRA_LABELS: &[&str] = &[
     ACTIVITY_CHANNELS[3],
     TERMINAL_NOTIFICATIONS,
 ];
-/// G4: the Interface page's gpui-only row.
-pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE];
+/// F1: rebuilt panes resume their Claude Code / Codex conversation (Interface page).
+pub const RESUME_AGENTS: &str = "Resume agents";
+/// G4: the Interface page's gpui-only rows (and F1's).
+pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE, RESUME_AGENTS];
 /// Copy a finished mouse selection (Terminal page, Rex's Terminal > Selection).
 pub const COPY_ON_SELECTION: &str = "Copy on selection";
 /// The Terminal page's gpui-only row.
@@ -994,7 +996,8 @@ mod tests {
                 TERMINAL_NOTIFICATIONS,
             ]
         );
-        assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE]);
+        assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE, RESUME_AGENTS]);
+        assert_eq!(RESUME_AGENTS, "Resume agents");
         assert_eq!(extra_labels(Page::Terminal), [COPY_ON_SELECTION]);
         assert_eq!(COPY_ON_SELECTION, "Copy on selection");
         assert_eq!(PROGRAM_ACTIVITY, "Program activity");
@@ -1018,6 +1021,7 @@ mod tests {
             ("blocked", Page::Notifications),
             ("undo", Page::Interface),
             ("copy on sel", Page::Terminal),
+            ("resume ag", Page::Interface),
         ] {
             let mut nav = Nav::with_extra_labels();
             nav.set_query(q);
@@ -1044,6 +1048,7 @@ mod tests {
             "program activity",
             "terminal notif",
             "copy on sel",
+            "resume ag",
         ] {
             let mut nav = Nav::default();
             nav.set_query(q);

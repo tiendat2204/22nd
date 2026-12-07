@@ -59,6 +59,8 @@ pub struct FakeBackend {
     pub reports: Mutex<BTreeMap<SessionId, SessionReport>>,
     /// What `ports` answers per session (`set_ports`).
     pub ports: Mutex<BTreeMap<SessionId, Vec<u16>>>,
+    /// What `resume` answers per session (F1).
+    pub resumes: Mutex<BTreeMap<SessionId, Option<twenty2nd_proto::ResumeRef>>>,
     /// Notices `take_notices` hands out next (`push_notice`).
     pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
     /// When set, `park` and `unpark` fail (after recording the call).
@@ -69,6 +71,8 @@ pub struct FakeBackend {
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
+    /// A spawn whose cwd is one of these fails (a directory that cannot be entered).
+    pub fail_spawn_in: Mutex<Vec<std::path::PathBuf>>,
 }
 
 impl FakeBackend {
@@ -168,6 +172,11 @@ pub fn blank_screen(size: Size) -> Screen {
 impl Backend for FakeBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         self.stall();
+        if let Some(cwd) = &spec.command.cwd {
+            if lock(&self.fail_spawn_in).contains(cwd) {
+                anyhow::bail!("cannot enter {}", cwd.display());
+            }
+        }
         let id = {
             let mut next = lock(&self.next);
             *next += 1;
@@ -265,6 +274,10 @@ impl Backend for FakeBackend {
 
     fn ports(&self, id: SessionId) -> Vec<u16> {
         lock(&self.ports).get(&id).cloned().unwrap_or_default()
+    }
+
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        lock(&self.resumes).get(&id).cloned()
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
@@ -390,6 +403,11 @@ impl Backend for ScopedFake {
             return Vec::new();
         }
         self.inner.ports(id)
+    }
+
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        self.check().ok()?;
+        self.inner.resume(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {

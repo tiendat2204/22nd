@@ -10,6 +10,8 @@ the X1 brief, the X1a–X1h task reports and the session handoff
 
 - `file:line` references point at the code at gpui-port 6632a84. Each one also names its function,
   so you can still find it when lines move.
+- The Rex parity batch (E1–E7, F1–F7, 2026-12-07 night) added G44–G85. Its references point at gpui-port f3cf7b6
+  and its sources are in `.superpowers/sdd/rex-parity-2/`.
 - The gaps of the gpui frontend itself (accessibility, IME, gpui limits) are in
   `crates/app-gpui/KNOWN-GAPS.md`.
 - The task reports cited here (`task-<ID>-report.md`) are in `.superpowers/sdd/2026-12-07-rex-adopt/`.
@@ -51,7 +53,8 @@ status line) and X1g are checked on the Mac.
 
 ### Terminal and OSC
 
-- **G01: emoji ZWJ sequences split in titles and messages.** `sanitize` strips U+200D (ZERO WIDTH
+- **G01 (fixed in E7 05b371c for titles; banners still split, G61): emoji ZWJ sequences split in titles and
+  messages.** `sanitize` strips U+200D (ZERO WIDTH
   JOINER) along with other invisible characters (`is_invisible`, `crates/term/src/program.rs:509`). This
   is by design: it keeps hidden text out of tab titles and notifications. As a result, a family emoji
   shows as its separate people. Fix: keep U+200D when it sits between two emoji.
@@ -112,7 +115,8 @@ status line) and X1g are checked on the Mac.
 
 ### Notifications
 
-- **G10: a deferred phase notification is dropped, not retried.** A phase change (Blocked, Error,
+- **G10 (fixed in E7 05b371c and E7b fccf7dc; left: G56, G57): a deferred phase notification is dropped, not
+  retried.** A phase change (Blocked, Error,
   Done) inside the 10 s debounce gets `Verdict::Defer` (`crates/notify/src/policy.rs:445`), and the
   `Event::Phase` path returns nothing for it (`policy.rs:328-347`; called from `tick_phases`,
   `crates/core/src/notify.rs:559`). Only a Blocked or Error that focus held back is announced later.
@@ -128,7 +132,7 @@ status line) and X1g are checked on the Mac.
 
 ### Rebuild and handoff
 
-- **G20: no program resume.** After a daemon restart or a reboot, the layout and shells come back
+- **G20 (MVP in F1 f3cf7b6: Claude Code and Codex resume; left: G62–G68): no program resume.** After a daemon restart or a reboot, the layout and shells come back
   (R6), but agents and other programs do not: the status line says "agents need restarting". Prompt
   marks are not handed over on a takeover (task-P3-report). They come back with the next prompts.
   Fix: per-agent resume (for example `claude --resume`), which is out of scope.
@@ -139,21 +143,21 @@ status line) and X1g are checked on the Mac.
 
 ### Shells
 
-- **G17: login tabs get no shell marks and no hooks.** `login_in_new_tab` builds its spawn spec
+- **G17 (fixed in E7 05b371c): login tabs get no shell marks and no hooks.** `login_in_new_tab` builds its spawn spec
   without `feature_env` or `codex_hook_env` (`crates/core/src/workspace/spawn.rs:78-98`). While an
   account logs in, that tab shows no prompt marks and no agent status. Fix: add both env sets, as
   `spawn_shell_typing` does (`spawn.rs:123-129`).
 - **G18: only zsh emits shell marks.** OSC 133 comes from the zsh integration (`crates/accounts/src/zsh.rs`,
   Unix-only). bash and fish get no prompt marks, so prompt jumps and the prompt-mark rules do nothing
   there. On Windows no shell gets marks. Fix: bash (`PROMPT_COMMAND` / `PS0`) and fish
-  (`fish_prompt` events) integrations.
+  (`fish_prompt` events) integrations. F1's resume needs OSC 7 from the shell as well: see G67.
 
 ### Minors left by the X1 reviews
 
 - **A bare `OSC 9;4;2` gives `Error(None)`** (`parse_progress94`, `crates/term/src/osc.rs:251`). ConEmu
   keeps the previous percentage for the error state. Today nothing reads the percentage of an Error,
   so nothing shows. Fix if a consumer ever does: `Error(Some(last_pr))`, as X1b did for Paused.
-- **No test that "could not reopen …" stays a Warning** (`crates/core/src/workspace/undo_close.rs:710`).
+- **(Fixed in E7 b56958a.) No test that "could not reopen …" stays a Warning** (`crates/core/src/workspace/undo_close.rs:710`).
   The X1c test checks a non-undo message ("attach failed") but not this undo-path failure. Fix: one
   assertion in `undo_notices_are_info_and_other_messages_stay_warnings`
   (`crates/core/src/workspace/tests/undo_close.rs:217`).
@@ -191,7 +195,7 @@ on Windows; the gpui and Ghostty halves are written and cross-checked, and run o
 
 ### Minors left by the branch review and GE11
 
-- **G38: back/forward repeats `focus_session`** (`TODO(N2)`, `crates/core/src/workspace/focus_history.rs:191`).
+- **G38 (closed in E7 3cd62e2: the TODO is now a comment saying why): back/forward repeats `focus_session`** (`TODO(N2)`, `crates/core/src/workspace/focus_history.rs:191`).
   Not a drop-in: `navigate` has a pane id (not a session id), does not close CHANGES, handles placeholder
   sessions and a worktree whose pane is gone. Fix: delete the TODO, or decide whether back/forward should
   close CHANGES and then share the code with a test.
@@ -214,10 +218,213 @@ on Windows; the gpui and Ghostty halves are written and cross-checked, and run o
   (`crates/app-gpui/src/shell/mod.rs`) does not mention CHANGES. `FailingExport`-style engine wrappers must
   forward `shown_rows_scrolled` (it has a default).
 
-- **G43: the per-agent switch is checked against the pane's current kind** (`crates/notify/src/policy.rs`,
+- **G43 (fixed in E7 05b371c; the stricter rule chosen is owner call G58): the per-agent switch is checked against
+  the pane's current kind** (`crates/notify/src/policy.rs`,
   `notice`). With `osc_notify = all`, a Claude pane not recognised at that moment gets past
   `notify_claude = false`. Fix (trade-off in `owner-decisions/task-D1-review.md`): also check the kind the
   session was last known as.
+
+### Rex parity batch (E1–E7, F1–F7): gaps left
+
+Built on Windows on 2026-12-07, merged into `gpui-port` (E1–E7, F1, F2, F4, F6, F7), not yet run on the Mac. Sources
+are in `.superpowers/sdd/rex-parity-2/` (`task-<ID>-report.md`, `task-<ID>-review.md`, `progress.md`); "E4 review N1"
+means `rex-parity-2/task-E4-review.md`, finding N1. The ordered Mac run list and every hand check for the batch are in
+`docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch".
+
+Closed by the batch: G01 (titles only, see G61), G10, G17, G38, G43 and the X1 "could not reopen" test minor (E7
+05b371c, E7b fccf7dc); G20 for Claude Code and Codex (F1 f3cf7b6). Their entries above are marked.
+
+E1, agent-named tabs
+- **G44: a live child's title can name the tab after the root is gone.** `Records::view`
+  (`crates/term/src/program.rs`) read by `program_title` (`crates/core/src/workspace/program.rs`).
+  Scenario: an orchestrator's root is dropped by ⌃C and a prompt; a working or blocked child with its own title then
+  names the tab and the header. Fix: use only the root's title, which needs the root title on the wire (a proto
+  change). Source: E1 review M2.
+- **G45: ⌘K, Activity and phase banners show the session name, not the program title.** `launcher_input`
+  (`crates/core/src/workspace/models.rs`), `crates/core/src/models/activity.rs`, `name_of`
+  (`crates/core/src/workspace/program.rs`). Scenario: two Claude tabs titled "Fix login bug" and "Refactor tabs" both
+  read "claude" in ⌘K and Activity, and typing "login" finds neither. Fix: show `pane_title` there, behind
+  `full_palette`. Source: E1 review M4.
+
+E2, Mute Tab / Mark Tab Unread
+- **G46: the mute mark may read as "waiting".** `mute_mark` (`crates/app-gpui/src/shell/tab_bar.rs`). Scenario:
+  the struck `BellDot` at 9 pt is the WAIT and Notifications glyph; if the 1 px strike does not cross the bell, a muted
+  tab looks like it wants you. Fix: add Lucide `bell-off` to the icon subset and draw it without the strike (four
+  steps in `task-E2-report.md`, "Run on the Mac (addition)"). Source: E2 review M4; decided by the Mac hand check.
+- **G47: mute does not survive a daemon restart.** `ProgramTrack::muted` (`crates/core/src/workspace/program.rs`),
+  cleared in `on_new_epoch`. Scenario: after a reboot or `pkill 22nd-daemon` the rebuilt tabs come back unmuted, and
+  so does a whole tab reopened with ⇧⌘T. Fix: if wanted, keep the muted tabs in `layout.json`. Source:
+  `task-E2-report.md` ("Epoch: I chose clearing").
+
+E3, Balance Splits / Split Best Fit (its owner questions are under "For the owner to decide")
+- **G48: Balance can set a ratio below the 0.1 drag clamp.** `Tab::balance` (`crates/core/src/workspace/panes.rs`).
+  Scenario: a run of 11 or more panes in one direction gets an outer ratio of 1/11, and the first drag of that
+  divider jumps to 0.1. Fix: none planned (clamping breaks the equal shares); documented on `balance`. Source: E3
+  review M1.
+
+E4, file drops type escaped paths
+- **G49: fish's internal marker code points pass through.** `dropped_paths_text`
+  (`crates/core/src/terminal/input.rs`). Scenario: a name holding U+FDD1 (fish's `ANY_CHAR` marker) might glob inside
+  its own word, so `rm <drop>` could match siblings; it cannot start a command. Fix: refuse U+FDD0–U+FDEF, U+FFFE and
+  U+FFFF as control characters are refused, with a test. Source: E4 review N1.
+- **G50: bidi format characters pass through.** Same function. Scenario: U+202E in a name makes the typed path
+  look like another path; parsing is unchanged. Fix: optionally refuse U+202A–U+202E and U+2066–U+2069 with G49.
+  Source: E4 review N2.
+- **G51: shells in a legacy multibyte locale.** Same function. Scenario: under SJIS, GBK or Big5 a lead byte can
+  swallow the `\` placed after it; 22nd starts shells with a UTF-8 `LANG`, so only an rc override is affected. Fix:
+  none planned. Source: E4 review N3.
+- **G52: untested drop paths.** `crates/app-gpui/tests/dnd.rs`, `tests/terminal_input.rs`. Scenario: a drop that
+  should close the ⚙ popover or a menu, or land on a scrolled-back pane, a pane with its find bar open, or a pane
+  with an IME composition, has no test; only the launcher close is tested. Fix: tests like
+  `a_drop_closes_the_launcher_as_an_outside_press`. Source: E4 review N4 and round-1 M4.
+
+E5, copy on selection
+- **G53: no test drives the setting into a real pane.** `sync_views` (`crates/app-gpui/src/shell/mod.rs`,
+  `state.copy_on_select = prefs.copy_on_select`). Scenario: a refactor drops that line; the toggles still write
+  `settings.json`, every test stays green, and drags in the app stop copying. Fix: a `flows.rs` test that toggles
+  `BoolKey::CopyOnSelect` from the palette, drags and checks the clipboard. Source: E5 review M1.
+- **G54: releasing the drag outside the pane is untested.** `on_mouse_up_out` (`crates/app-gpui/src/terminal/view.rs`).
+  Scenario: the report says a release outside copies once; nothing checks it. Fix: copy
+  `drag_outside_the_pane_selects_to_the_clamped_edge` with copy on and assert the clipboard. Source: E5 review M2.
+- **G55: no double-click word or triple-click line select.** `crates/app-gpui/src/terminal/view.rs` (gpui and egui
+  have neither). Scenario: a Rex user double-clicks a path and expects it on the clipboard. Fix: when word and line
+  select land, create the selection on press and set `press`, so the same mouse-up path copies it. Source: E5 review
+  M3 (Rex parity).
+
+E6, Copy Debug Info
+- Nothing open.
+
+E7 and E7b, cheap gap fixes
+- **G56: a released "needs input" can repeat a banner.** `Policy::poll` (`crates/notify/src/policy.rs`),
+  `same_event` (`crates/core/src/notify.rs`). Scenario: a detector WAIT posts and the report's Blocked lands within
+  10 s, so the held Blocked posts again at the debounce end; or an OSC 9 posted between the hold and the release is
+  more than 5 s from the release. Fix: drop a held group-0 phase when a WAIT or Bell of the session fires, and pass the
+  hold time to `same_event`. Source: E7 review M1.
+- **G57: a released phase shows the message from when it was held.** `pending_phase` in `policy.rs`, `tick_phases`
+  in `crates/core/src/notify.rs`. Scenario: a second permission prompt replaces the first with no Working between, and
+  the banner names the first tool. Fix: refresh the stored `msg` when the fact's `msg` changes, or read it at release.
+  Source: E7 review M2.
+- **G58: an earlier, switched-off agent mutes a later one (owner call).** `notice` (`policy.rs`). Scenario: a pane ran
+  Claude with `notify_claude` off, then runs Codex with `notify_codex` on; Codex's OSC 9 notices are dropped until the
+  pane closes, and a plain shell after an agent stays under that agent's switch. Fix: gate on `off(kind.or(last))` so a
+  recognised agent's own switch wins. Source: E7 review M4.
+- **G59: variation selectors are an invisible channel in titles.** `is_invisible` (`crates/term/src/program.rs`).
+  Scenario: a run of VS17–VS256 (U+E0100–U+E01EF) after an emoji is invisible and can carry hidden bytes ("emoji
+  smuggling"); pre-existing, not widened by E7. Fix: strip U+FE00–U+FE0E and U+E0100–U+E01EF, and keep U+FE0F only after
+  a pictograph or keycap base. Source: E7 review M6.
+- **G60: subdivision flags split.** Same file. Scenario: 🏴󠁧󠁢󠁳󠁣󠁴󠁿 uses tag characters U+E0020–U+E007F, which are
+  stripped, so it shows as a black flag. Fix: none now; could go with G61. Source: E7 review M7.
+- **G61: macOS banners still split ZWJ emoji.** `sanitize` / `is_format_char` (`crates/notify/src/notifier.rs`).
+  Scenario: 👩‍💻 in a 7501 `msg` shows as 👩💻 in the OS notification, though tab titles keep it. Fix: give the
+  notifier E7's `joins_emoji` rule. Source: `task-E7-report.md` ("Not done").
+
+F1, program resume
+- **G62: "at a prompt" means only an OSC 7 naming the dir.** `poll_resume_typing`
+  (`crates/core/src/workspace/resume.rs`). Scenario: a `.zshrc` that `cd`s with a `chpwd` OSC 7 snippet and then runs
+  `exec tmux` can get the resume line typed into tmux; an owner `precmd` hook that reads stdin would see the line.
+  Fix: also require OSC 133;A (`ShellPhase::Prompt`) after the matching OSC 7 and a local or empty host; needs the
+  shell phase in the session report. Source: F1 re-review minor 2.
+- **G63: a directory reached through a symlink never resumes.** `resume.rs`; the daemon sets no `PWD` on spawn.
+  Scenario: a record at `~/code/proj` (a symlink to `/Volumes/…`) comes back as the physical path, never matches, and
+  the line is dropped after 10 s (safe). Fix: set `PWD=<cwd>` in the rebuilt shell's env, or compare canonical paths.
+  Source: F1 re-review minor 3.
+- **G64: the kept account is lost after the record drops.** `record_resume` (`resume.rs`). Scenario: after an app
+  relaunch, a Ctrl-Z/`fg` or `/clear` deletes the record, the next hook recreates it with no account, and the resume
+  uses the picker's current account (wrong config dir for a multi-account user). Fix: remember the account per session
+  in `agent_accounts` when adopting from a saved record. Source: F1 re-review minor 4.
+- **G65: a nested agent takes over the record.** `crates/agent/src/hook.rs` and the shim. Scenario: Claude runs
+  `codex exec …` (or `claude -p`) through its Bash tool; the inner agent inherits the hook token, and a restart while it
+  runs resumes `codex resume <inner thread>` instead of the user's Claude. Fix: the shim exports a nesting marker,
+  and the hook then omits `sid` and treats its clear as a child's. Source: F1 review minor 2.
+- **G66: a crash right after a rebuild can resume twice.** `apply_rebuild` (`crates/core/src/workspace/rebuild.rs`)
+  and the `layout.json` save. Scenario: the app crashes in the ~1 s between typing the line and saving the consumed
+  records; the next launch plans again and runs a second `--resume` beside the first. Fix: queue resume lines only after
+  the post-rebuild save is written. Source: F1 review minor 3.
+- **G67: only zsh through 22nd's wrapper reports OSC 7 from 22nd's integration.** `crates/accounts/src/zsh.rs`
+  (`_twenty2nd_marks_precmd`); see the `resume.rs` module doc. Scenario: bash panes report no OSC 7 unless the user's
+  config sends it, so they never get a record (fish 4 sends its own); zsh whose own integration stands 22nd's marks
+  down, and the p10k instant prompt's first prompt, can miss the 10 s gate. Fix: bash and fish integrations (G18).
+  Source: `task-F1-report.md` fix round 1, "Which shells report OSC 7".
+- **G68: later.** OSC 7577 (the generic resume protocol); resume rules for other programs; carrying allowlisted
+  flags of the original launch (needs argv); recording at `SessionStart` (today the first prompt records it). Source:
+  `task-F1-report.md` "Left for later", `f-batch.md` F1.
+
+F2, tabs in the sidebar
+- **G69: `sidebar_tabs` has no Settings window row.** `crates/app-gpui/src/settings_window/pages/interface.rs`;
+  `LEFT_OUT` in `settings_fields_are_covered` (`crates/core/src/prefs/actions.rs`). Scenario: the only switch is ⌘K
+  "Show or hide tabs in sidebar". Fix: an Interface-page row, then make it a `BoolKey` and drop it from `LEFT_OUT`.
+  Source: `task-F2-report.md` "Left for later", `progress.md`.
+- **G70: later.** Tab rows for worktrees that are not selected (Rex's full tree); close on hover, right-click menu,
+  drag to reorder, unread dots per tab; keyboard navigation in the rows; with several groups only the focused group's
+  active tab is highlighted. Source: `task-F2-report.md` "Left for later".
+
+F4, rebindable shortcuts
+- **G71: the rebind that keeps the other bindings has no direct test.** `keymap::apply`
+  (`crates/app-gpui/src/keymap.rs`). Scenario: a change drops or reorders the non-command bindings (terminal ⌘C after
+  `CopySelection`, launcher ⌃J/⌃K, kit, band) and every test stays green. Fix: snapshot `(action, keystroke, context)`
+  of non-command bindings before and after the reload in `rebound_close_pane_fires_once_held`; note in
+  `crates/app-gpui/KNOWN-GAPS.md` that `apply` relies on later bindings winning and `bindings()` keeping insertion
+  order. Source: F4 review M4.
+- **G72: `once_chords` does more work per key than needed.** `crates/app-gpui/src/shell/mod.rs`. Scenario: each key
+  walks ~120 bindings and clones every fire-once keystroke (microseconds; fine at key repeat). Fix: match the typed
+  keystroke first, or cache by `Keymap::version()`. Source: F4 review M5.
+- **G73: a user chord can take a key the terminal needs (owner call).** `parse_chord` / `reserved`
+  (`crates/core/src/keybindings.rs`). Scenario: binding a command to `ctrl-c`, `ctrl-d`, `ctrl-z` or `alt-b` wins over
+  the terminal, so ^C stops reaching the shell. Fix: refuse ctrl-only and alt-only letter chords, or warn "the shell no
+  longer sees it". Source: F4 review M6.
+- **G74: file handling minors.** `warning` and `from_json` (`keybindings.rs`). Scenarios: user strings go into the
+  status line verbatim and unbounded; a UTF-8 BOM makes the whole file invalid; a broken file on Reload drops every
+  custom binding; a shifted-symbol user chord (`cmd-shift-]`) leaves the loser's twin (`cmd-shift-}`) bound. Fix: cap
+  each item (~40 chars, "… and N more"), strip a leading BOM, optionally keep the last good keymap. Source: F4 review
+  M7.
+- **G75: review notes.** The `PALETTE_ONLY` doc comment (`crates/core/src/commands.rs`) omits Reload Keybindings; a
+  promoted twin can show as "⇧⌘}"; `no_warning_carries_a_path` would misfire on a chord such as `cmd-/`. Fix: one-line
+  doc fix; the rest acceptable. Source: F4 re-review N1–N3.
+- **G76: later.** Watching the file; key sequences and modes; rebinding the view keys (⌘F, ⌘G, ⌘C, ⌘V, ⌘Q stay
+  reserved); a "Change Shortcut…" UI; layout twins for user chords. These still show the fixed default hints: pane
+  header tooltips, sidebar and title tooltips, Settings → Shortcuts, the quick-open Claude/Codex rows, the Undo Close
+  notice. Source: `task-F4-report.md` "Left for later".
+
+F6, ports chip
+- **G77: apps built before F6 must be quit before an F6+ daemon runs (upgrade note).** `read_loop`
+  (`crates/client/src/daemon.rs`) of older builds. Scenario: an older app (egui, a `main` build, an older gpui-port
+  build) cannot decode `DaemonMsg::Ports` and reconnects every 200 ms, listing, attaching and redrawing, until it is
+  quit; the daemon cannot tell builds apart because the protocol stays 7. Fix: none for old builds; builds from F6 on
+  skip undecodable frames. Source: F6 review I1, `task-F6-report.md` "KNOWN-GAPS".
+- **G78: servers outside the shell's session get no chip.** Session membership (`getsid`) in
+  `crates/agent/src/ports.rs`. Scenario: `setsid`/`daemon(3)` servers, anything inside tmux or screen, `brew
+  services`/launchd jobs, `docker run -p`, and servers under `sudo` (EPERM) show nothing; `nohup`, `npm run dev`, vite
+  and `python3 -m http.server` are found. Fix: none planned. Source: F6 review minor 1.
+- **G79: a server bound to one non-loopback address gets a chip that does not open.** `ports.rs`. Scenario: `vite
+  --host 192.168.1.5` shows `:5173`, but `http://localhost:5173` is refused. Fix: skip listeners whose `insi_laddr` is
+  neither unspecified nor loopback, or open the bound address. Source: F6 review minor 4.
+- **G80: no port lookup on Linux.** `ports.rs` is macOS-only. Scenario: the daemon reports no ports on Linux. Fix:
+  `/proc/net/tcp` plus fd inodes. Source: `task-F6-report.md` "Left for later".
+- **G81: every live session is polled while any client is connected.** The ticker (`crates/daemon/src/server.rs`).
+  Scenario: with only the egui app attached (which shows no chip) the daemon still polls every 2 s (~1 ms a poll,
+  capped at 2000 socket lookups). Fix: poll only the sessions a gpui client mirrors. Source: `task-F6-report.md`.
+- **G82: later.** A menu to pick among several ports (today the chip opens the lowest and the tooltip lists the
+  rest); filtering ports agents open, such as an OAuth callback. Source: `task-F6-report.md` "Left for later".
+
+F7, macOS menu bar
+- **G83: Close Pane, Close Tab and Activity show no chord.** `chordless_actions` (`crates/app-gpui/src/menu.rs`).
+  Scenario: File shows Close Pane and Close Tab without ⌘W / ⇧⌘W and View → Activity without ⌘., unlike Rex. Fix: if
+  the held-⌘W Mac check closes exactly one pane, switch the three items to their command actions (steps in
+  `task-F7-report.md` fix round 1). Source: F7 review M1.
+- **G84: later.** The Services submenu (`MenuItem::os_submenu`); Bring All to Front is approximated (gpui has no
+  `arrangeInFront:`); no zoom reset (no command), no New Window (single window), no Cut/Undo/Redo; more command items
+  (Undo Close, Add Repo, New Worktree, splits, CHANGES, Zoom Pane, the palette). Source: `task-F7-report.md` "Left for
+  later".
+
+Docs
+- **G85: parity rows missing.** `docs/handoff/gpui-parity.md`. Scenario: no rows for E3, E4, E5 or F6, and the
+  row-count line was not updated after F2's P59. Fix: add the rows with the tests the reports list, then set Result
+  after the Mac run. Source: E3 review M4, E5 review M6, `task-E4-report.md`, `task-F6-report.md`,
+  `task-F2-report.md`.
+
+Still being built
+- **F3 (copy mode): TODO(controller): gaps go here after F3 merges.**
+- **F5 (Quick Terminal): TODO(controller): gaps go here after F5 merges.**
 
 ## Left for the Mac
 
@@ -250,6 +457,8 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
   evening" and "Run on the Mac"); each task report names its tests.
 - **Branch-review fixes** (BR1, BR2a–c, `.superpowers/sdd/branch-review/`): the Ghostty hold and prompt-mark
   tests and the four BR2b gpui tests run on the Mac.
+- **Rex parity batch** (E1–E7, F1–F7): none of its gpui, daemon or `twenty2nd-agent ports` code has run. The ordered
+  test list is in `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch".
 
 ## Windows (later, owner: macOS first)
 
@@ -278,6 +487,8 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
 ## Owner hand checks
 
 Most need a bundled gpui build on macOS. The task reports have the exact steps.
+The Rex parity batch's hand checks (E1–E7, F1–F7) are a checklist in `docs/handoff/2026-12-07-session-handoff.md`,
+"Night of 2026-12-07: Rex parity batch", and are not repeated here.
 
 Shell and terminal
 - [ ] Real p10k and oh-my-zsh with instant prompt: the prompt looks normal, no stray text, and cwd and
@@ -393,3 +604,17 @@ Analysis and reviews: `.superpowers/sdd/owner-decisions/`.
 - The handoff lists other decisions taken while the owner was away (Undo Close keeps a parked agent
   running, Activity hands the keys to the session, and others). See "Decisions taken while the owner
   was away" in `docs/handoff/2026-12-07-session-handoff.md`.
+- Rex parity batch (`.superpowers/sdd/rex-parity-2/`):
+  - **E3: ⌘↩ for Split Pane Best Fit** (Rex's chord). It is free in 22nd (Zoom is ⇧⌘↩), but the batch made every new
+    command palette-only. Binding it is one `chord_for` Mac arm plus moving it out of `PALETTE_ONLY`
+    (`task-E3-report.md`, "Owner choice").
+  - **E3: no fallback direction for Best Fit.** When the longer side is too small to split, it says "pane too small
+    to split" even if the other direction fits. Ghostty and Rex do not fall back either (E3 review M2).
+  - **E3: Balance Splits leaves group splits alone.** It evens the active tab's pane splits only, not the
+    `GroupNode` ratios (E3 review M3).
+  - **E7: `kind.or(last)` for the per-agent switch** (G58).
+  - **F4: refuse or warn on ctrl/alt chords that take terminal keys** (G73).
+  - Controller calls the owner may revisit: a program title names the tab only while its record is live, so Done
+    and Error fall back (E1 M1); a pane moved into a tab takes that tab's mute (E2 M2); every new command is
+    palette-only with no chord (`progress.md`); the batch F designs (`resume_agents` and `sidebar_tabs` default on,
+    keybindings reload by command rather than a watcher, ports read with `proc_pidinfo`) are in `f-batch.md`.

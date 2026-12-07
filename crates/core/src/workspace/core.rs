@@ -180,6 +180,8 @@ pub struct WorkspaceCore {
     pub next_placeholder: SessionId,
     /// Login commands waiting for their shell's prompt.
     pub typing: Vec<PendingTyping>,
+    /// Resume lines (F1) waiting for their shell's prompt in the recorded directory.
+    pub resume_typing: Vec<crate::workspace::resume::PendingResume>,
     /// Kills run here, one after another, so a slow or refused kill never stalls a frame,
     /// a spawn or the sessions poll.
     pub kill_jobs: Jobs,
@@ -323,6 +325,7 @@ impl WorkspaceCore {
             fresh_spawns: BTreeSet::new(),
             next_placeholder: SessionId::MAX,
             typing: Vec::new(),
+            resume_typing: Vec::new(),
             kill_jobs: Jobs::new(waker.clone()),
             closing: Vec::new(),
             type_wait: TYPE_WAIT,
@@ -581,6 +584,7 @@ impl WorkspaceCore {
         self.pending_spawns.clear();
         self.fresh_spawns.clear();
         self.typing.clear();
+        self.resume_typing.clear();
         // Kills under the old epoch: whatever they report is about another lineage.
         self.closing.clear();
         // Another lineage reuses ids: no launch record may carry over to a new session.
@@ -806,7 +810,7 @@ impl WorkspaceCore {
         let retry = self.check_epoch();
         self.poll_spawns();
         self.poll_closing();
-        let typing = self.poll_typing();
+        let typing = soonest(self.poll_typing(), self.poll_resume_typing());
         self.poll_jobs();
         soonest(retry, typing)
     }

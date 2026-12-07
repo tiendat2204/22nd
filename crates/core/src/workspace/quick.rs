@@ -116,6 +116,7 @@ impl WorkspaceCore {
                 id,
                 type_when_ready: None,
                 launch: None,
+                resume_cwd: None,
             })
         });
         self.quick.placeholder = Some(placeholder);

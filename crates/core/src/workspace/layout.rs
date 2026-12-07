@@ -9,6 +9,7 @@ use twenty2nd_proto::SessionInfo;
 
 pub use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::panes::{PaneId, Tab};
+use crate::workspace::resume::PaneResume;
 
 /// 1: one tab list per worktree (`{"active", "tabs"}`). 2: a group tree per worktree
 /// (`{"groups", "focused"}`, see `groups`); version-1 entries load as one group.
@@ -38,6 +39,16 @@ pub struct LayoutFile {
         deserialize_with = "lenient_pane_cwd"
     )]
     pub pane_cwd: BTreeMap<u64, PathBuf>,
+    /// Pane id → the agent conversation it ran (F1 program resume, gpui only, with
+    /// `Settings::resume_agents`): what a rebuilt layout resumes, once. Absent in older files
+    /// and never written empty, like `pane_cwd`. An entry that does not parse (a bad id,
+    /// account or agent) is dropped alone (`lenient_pane_resume`). Pruned to live leaf ids.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "lenient_pane_resume"
+    )]
+    pub pane_resume: BTreeMap<u64, PaneResume>,
     /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
     #[serde(skip)]
     pub keep_newer_file: bool,
@@ -54,6 +65,22 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// `pane_resume` as saved, keeping each entry that parses (pane id and record, whose id is
+/// checked to be a canonical uuid); anything else loads as empty.
+fn lenient_pane_resume<'de, D>(d: D) -> Result<BTreeMap<u64, PaneResume>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    let serde_json::Value::Object(map) = value else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(map
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.parse().ok()?, serde_json::from_value(v).ok()?)))
+        .collect())
+}
+
 impl Default for LayoutFile {
     fn default() -> Self {
         LayoutFile {
@@ -65,6 +92,7 @@ impl Default for LayoutFile {
             epoch: None,
             sidebar_hidden: false,
             pane_cwd: BTreeMap::new(),
+            pane_resume: BTreeMap::new(),
             keep_newer_file: false,
         }
     }
@@ -318,6 +346,64 @@ mod tests {
             assert!(l.pane_cwd.is_empty(), "{bad}");
             assert_eq!(l.worktrees, sample().worktrees, "{bad}");
             assert_eq!(l.epoch, Some(0xfeed), "{bad}");
+        }
+    }
+
+    /// F1: `pane_resume` is optional (older files load, an empty map is not written), round
+    /// trips, and an entry with a bad id, agent or account is dropped alone.
+    #[test]
+    fn layout_pane_resume_round_trips_and_drops_bad_entries() {
+        use crate::workspace::resume::{PaneResume, ResumeAccount};
+        use twenty2nd_accounts::AccountId;
+        use twenty2nd_proto::{AgentKind, ResumeId};
+        const ID: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        let fixture = include_bytes!("../../tests/fixtures/layout-v2.json");
+        assert!(!std::str::from_utf8(fixture)
+            .unwrap()
+            .contains("pane_resume"));
+        std::fs::write(&path, fixture).unwrap();
+        let l = load(&path);
+        assert!(l.pane_resume.is_empty());
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("pane_resume"), "not written empty");
+
+        let mut l = sample();
+        let rec = PaneResume {
+            agent: AgentKind::Codex,
+            id: ResumeId::parse(ID).unwrap(),
+            cwd: "/a/src".into(),
+            account: Some(ResumeAccount::Account(AccountId::parse("work").unwrap())),
+        };
+        l.pane_resume.insert(1, rec.clone());
+        save(&path, &l).unwrap();
+        assert_eq!(load(&path).pane_resume, l.pane_resume);
+
+        let mut v = serde_json::to_value(&l).unwrap();
+        let good = v["pane_resume"]["1"].clone();
+        let mut bad_id = good.clone();
+        bad_id["id"] = serde_json::json!("$(reboot)");
+        let mut bad_agent = good.clone();
+        bad_agent["agent"] = serde_json::json!("Vim");
+        let mut bad_account = good.clone();
+        bad_account["account"] = serde_json::json!({"account": "x'y"});
+        v["pane_resume"] = serde_json::json!({
+            "1": good, "2": bad_id, "3": bad_agent, "4": bad_account, "five": good,
+        });
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let back = load(&path);
+        assert_eq!(
+            back.pane_resume.into_iter().collect::<Vec<_>>(),
+            vec![(1, rec)]
+        );
+        for bad in [serde_json::json!(5), serde_json::json!([1])] {
+            v["pane_resume"] = bad;
+            std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+            let l = load(&path);
+            assert!(l.pane_resume.is_empty());
+            assert_eq!(l.worktrees, sample().worktrees);
         }
     }
 
