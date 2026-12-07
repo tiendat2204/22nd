@@ -71,6 +71,9 @@ pub enum Command {
     /// Show or hide the selected worktree's tabs in the sidebar (F2, Rex B2; the
     /// `sidebar_tabs` setting). Palette only: no chord.
     ToggleSidebarTabs,
+    /// Enter or leave copy mode on the focused terminal (F3, Rex's Copy Mode): vim motions
+    /// over the screen and scrollback, select, yank (⇧⌘X: Rex's ⇧⌘C is Show Changes here).
+    CopyMode,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -127,6 +130,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::MuteTab,
     Command::MarkTabUnread,
     Command::ToggleSidebarTabs,
+    Command::CopyMode,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -167,6 +171,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::MuteTab, "Mute tab"),
     (Command::MarkTabUnread, "Mark tab as unread"),
     (Command::ToggleSidebarTabs, "Show or hide tabs in sidebar"),
+    (Command::CopyMode, "Copy mode"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -208,6 +213,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
+            Command::CopyMode => "⇧⌘X",
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
@@ -254,7 +260,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread
-            | Command::ToggleSidebarTabs => "",
+            | Command::ToggleSidebarTabs
+            | Command::CopyMode => "",
         },
     }
 }
@@ -501,6 +508,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
+            Command::CopyMode => (Key::X, with(cmd, false, true)),
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
@@ -548,7 +556,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread
-            | Command::ToggleSidebarTabs => return None,
+            | Command::ToggleSidebarTabs
+            | Command::CopyMode => return None,
         },
     })
 }
@@ -1334,6 +1343,7 @@ mod gpui_only_tests {
             (Command::NextPrompt, (Key::ArrowDown, cmd)),
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
+            (Command::CopyMode, (Key::X, cmd_shift)),
         ];
         assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
         for (c, chord) in want {
@@ -1347,6 +1357,7 @@ mod gpui_only_tests {
             assert_eq!(view_key_on(M, chord.0, chord.1), None, "{c:?}");
         }
         assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
+        assert_eq!(hint(M, Command::CopyMode), "⇧⌘X");
         // Palette-only: no chord and no hint on either platform.
         for c in PALETTE_ONLY {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");

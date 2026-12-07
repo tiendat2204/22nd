@@ -342,9 +342,10 @@ pub fn fires_once(c: Command) -> bool {
             | Command::NewClaudeTab
             | Command::NewCodexTab
             // Rex adopt: a held ⇧⌘T would reopen pane after pane, a held ⌘. flicker the
-            // sidebar.
+            // sidebar, a held ⇧⌘X flip copy mode on and off.
             | Command::UndoClose
             | Command::ToggleActivity
+            | Command::CopyMode
     )
 }
 
@@ -972,10 +973,14 @@ impl Shell {
                     }
                 }
             }
-            // A pane that left the screen hides its find bar (FindBar::hidden's contract).
+            // A pane that left the screen hides its find bar (FindBar::hidden's contract) and
+            // leaves copy mode (F3).
             for gone in last_drawn.difference(&drawn) {
-                if let Some(f) = core.terminal_mut(*gone).and_then(|s| s.find.as_mut()) {
-                    f.hidden();
+                if let Some(st) = core.terminal_mut(*gone) {
+                    if let Some(f) = st.find.as_mut() {
+                        f.hidden();
+                    }
+                    st.copy = None;
                 }
             }
             Arc::clone(&core.scoped)
@@ -992,6 +997,8 @@ impl Shell {
                     TerminalEvent::Dropped { typed, skipped } => {
                         shell.files_dropped(*typed, *skipped, window, cx)
                     }
+                    // The header's COPY mark.
+                    TerminalEvent::CopyMode => cx.notify(),
                 },
             );
             self.view_subs.insert(id, sub);

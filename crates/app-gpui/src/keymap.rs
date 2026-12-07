@@ -10,7 +10,7 @@
 //! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
 //! (egui's path) never returns them, so their chords come from `chord_for` alone. The
 //! palette-only ones (Balance Splits, Split Best Fit, Reload Keybindings) have an action and
-//! no default binding (`keybindings.json` may bind them).
+//! no default binding (`keybindings.json` may bind them). Copy Mode (F3) is bound to ⇧⌘X.
 //!
 //! F4: the command bindings come from core's [`Keymap`] (`keybindings.json` over the macOS
 //! table). [`install`] binds the defaults; [`apply`] swaps in another table, and
@@ -88,6 +88,8 @@ actions!(
         MuteTab,
         MarkTabUnread,
         ToggleSidebarTabs,
+        // F3: copy mode on the focused terminal (⇧⌘X).
+        CopyMode,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -178,6 +180,7 @@ command_table! {
     MuteTab => Command::MuteTab,
     MarkTabUnread => Command::MarkTabUnread,
     ToggleSidebarTabs => Command::ToggleSidebarTabs,
+    CopyMode => Command::CopyMode,
 }
 
 /// The view key `a` stands for, if any.

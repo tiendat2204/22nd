@@ -8,8 +8,9 @@
 //! The clipboard: ⌘C / ⌘V are the `Copy` / `Paste` actions in the `Terminal` context, which the
 //! view turns into `InputEvent::Copy` / `InputEvent::Paste(text)` (`clipboard_action`).
 
-use gpui::{App, KeyBinding, KeyDownEvent};
+use gpui::{App, KeyBinding, KeyDownEvent, Keystroke};
 use twenty2nd_core::input::{InputEvent, Key, Modifiers};
+use twenty2nd_core::terminal::copy_mode::CopyKey;
 
 use crate::keymap::{Copy, Paste, TERMINAL};
 
@@ -93,6 +94,55 @@ pub fn key_events(ev: &KeyDownEvent) -> Vec<InputEvent> {
         .collect()
 }
 
+/// The copy-mode key a key press stands for (F3): the typed character with Shift applied
+/// (`G`, `$`, `?`), Control with a letter, Esc, Enter and the arrows. `None` for ⌘ chords (the
+/// app's) and keys copy mode has no use for; the view swallows those too, so none reaches the
+/// session.
+pub fn copy_key(ks: &Keystroke) -> Option<CopyKey> {
+    let m = &ks.modifiers;
+    if m.platform || m.function {
+        return None;
+    }
+    let named = match ks.key.as_str() {
+        "escape" => Some(CopyKey::Escape),
+        "enter" => Some(CopyKey::Enter),
+        "left" => Some(CopyKey::Left),
+        "right" => Some(CopyKey::Right),
+        "up" => Some(CopyKey::Up),
+        "down" => Some(CopyKey::Down),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let single = |s: &str| {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    };
+    if m.control {
+        let c = single(&ks.key)?;
+        return c
+            .is_ascii_alphabetic()
+            .then(|| CopyKey::Ctrl(c.to_ascii_lowercase()));
+    }
+    let c = match ks.key_char.as_deref() {
+        Some(text) => single(text)?,
+        // No typed text reported: the key, Shift applied to a letter.
+        None => {
+            let c = single(&ks.key)?;
+            if m.shift {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        }
+    };
+    (!c.is_control()).then_some(CopyKey::Char(c))
+}
+
 /// ⌘C / ⌘V in a terminal: the clipboard actions. Bound after `keymap::bindings`, so they take
 /// precedence over `CopySelection` on the same chord (the view handles both alike).
 pub fn bind_keys(cx: &mut App) {
@@ -167,6 +217,30 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(m, Modifiers::CTRL | Modifiers::ALT);
+    }
+
+    #[test]
+    fn copy_keys_from_key_presses() {
+        let k =
+            |s: &str| copy_key(&Keystroke::parse_with_os(s, gpui::OperatingSystem::Mac).unwrap());
+        assert_eq!(k("j"), Some(CopyKey::Char('j')));
+        assert_eq!(k("shift-g"), Some(CopyKey::Char('G')));
+        assert_eq!(k("G"), Some(CopyKey::Char('G')));
+        assert_eq!(k("$"), Some(CopyKey::Char('$')));
+        assert_eq!(k("shift-4->$"), Some(CopyKey::Char('$')));
+        assert_eq!(k("shift-/->?"), Some(CopyKey::Char('?')));
+        assert_eq!(k("ctrl-u"), Some(CopyKey::Ctrl('u')));
+        assert_eq!(k("ctrl-d"), Some(CopyKey::Ctrl('d')));
+        assert_eq!(k("escape"), Some(CopyKey::Escape));
+        assert_eq!(k("enter"), Some(CopyKey::Enter));
+        assert_eq!(k("up"), Some(CopyKey::Up));
+        assert_eq!(k("left"), Some(CopyKey::Left));
+        // The app's chords and keys without a character are not copy keys.
+        assert_eq!(k("cmd-c"), None);
+        assert_eq!(k("cmd-shift-x"), None);
+        assert_eq!(k("ctrl-["), None);
+        assert_eq!(k("f5"), None);
+        assert_eq!(k("tab"), None);
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct Features {
     /// The pane header shows the session's listening TCP ports as a chip that opens
     /// `http://localhost:<port>` (the daemon reports them; in process there are none).
     pub ports_chip: bool,
+    /// ⇧⌘X enters copy mode on the focused terminal (F3).
+    pub copy_mode: bool,
 }
 
 impl Features {
@@ -53,6 +55,7 @@ impl Features {
         keybindings: false,
         sidebar_tabs: false,
         ports_chip: false,
+        copy_mode: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -70,6 +73,7 @@ impl Features {
         keybindings: true,
         sidebar_tabs: true,
         ports_chip: true,
+        copy_mode: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -87,6 +91,7 @@ impl Features {
             Command::CopyDebugInfo => self.full_palette,
             Command::MuteTab | Command::MarkTabUnread => self.program_status,
             Command::ToggleSidebarTabs => self.sidebar_tabs,
+            Command::CopyMode => self.copy_mode,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -114,7 +119,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..13)
+        let singles: Vec<Features> = (0..14)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -131,6 +136,7 @@ mod tests {
                     &mut f.keybindings,
                     &mut f.sidebar_tabs,
                     &mut f.ports_chip,
+                    &mut f.copy_mode,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

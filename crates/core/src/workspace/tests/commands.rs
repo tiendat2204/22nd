@@ -1077,3 +1077,65 @@ mod keybindings {
         assert!(r.core.run_shortcut(Command::ReloadKeybindings).keybindings);
     }
 }
+
+/// F3: Copy Mode (⇧⌘X) on the focused terminal's state; the view does the rest.
+mod copy_mode {
+    use super::*;
+    use crate::commands::Platform;
+    use crate::features::Features;
+    use crate::terminal::find::FindBar;
+
+    fn gpui() -> Rig {
+        let mut r = Rig::new();
+        r.settle();
+        r.core.set_features(Features::GPUI);
+        r
+    }
+
+    #[test]
+    fn copy_mode_toggles_on_the_focused_terminal() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT).find = Some(FindBar::new());
+        let calls = r.backend.calls();
+        let fx = r.run(Command::CopyMode);
+        assert!(fx.repaint);
+        let st = r.core.terminal(id).unwrap();
+        assert!(st.copy.is_some());
+        assert!(st.find.is_none(), "the find bar closes");
+        let fx = r.run(Command::CopyMode);
+        assert!(fx.repaint);
+        assert!(r.core.terminal(id).unwrap().copy.is_none(), "again: leaves");
+        assert_eq!(r.backend.calls(), calls, "no backend call");
+    }
+
+    #[test]
+    fn copy_mode_needs_a_drawn_terminal() {
+        let mut r = gpui();
+        assert_eq!(r.run(Command::CopyMode), Effects::default());
+        let id = r.core.focused_pane_session().unwrap();
+        assert!(r.core.terminal(id).is_none());
+    }
+
+    #[test]
+    fn copy_mode_reveals_the_panes_behind_changes() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT);
+        r.run(Command::ToggleChanges);
+        assert!(r.core.changes.is_some());
+        r.run(Command::CopyMode);
+        assert!(r.core.changes.is_none());
+        assert!(r.core.terminal(id).unwrap().copy.is_some());
+    }
+
+    #[test]
+    fn copy_mode_waits_for_the_epoch() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT);
+        r.core.epoch_pending = true;
+        assert_eq!(r.core.run_shortcut(Command::CopyMode), Effects::default());
+        assert!(r.core.terminal(id).unwrap().copy.is_none());
+    }
+}

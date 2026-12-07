@@ -308,15 +308,18 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // The platform input handler (text, IME) while this pane has the keyboard.
+        // The platform input handler (text, IME) while this pane has the keyboard; none in
+        // copy mode (F3), so no typed text or composition arrives then.
         let focus = gpui::Focusable::focus_handle(self.view.read(cx), cx);
-        window.handle_input(
-            &focus,
-            TermInputHandler {
-                view: self.view.clone(),
-            },
-            cx,
-        );
+        if !self.view.read(cx).in_copy_mode() {
+            window.handle_input(
+                &focus,
+                TermInputHandler {
+                    view: self.view.clone(),
+                },
+                cx,
+            );
+        }
         if focus.is_focused(window) {
             crate::ime_probe::register(&self.view, cx);
         }

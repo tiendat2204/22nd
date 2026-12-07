@@ -894,9 +894,9 @@ fn palette_only_pane_commands_type_nothing() {
     assert_eq!(writes_since(&h, mark), vec![(new, b"x".to_vec())]);
 }
 
-/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘]) pressed with a terminal holding the keyboard:
-/// each is a command, never PTY bytes. The prompt jumps ask the daemon; the terminal still
-/// types afterwards.
+/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘], ⇧⌘X) pressed with a terminal holding the
+/// keyboard: each is a command, never PTY bytes. The prompt jumps ask the daemon; copy mode
+/// (F3) takes the keys until Esc; the terminal still types afterwards.
 #[test]
 fn no_keys_reach_ptys_from_new_chords() {
     let mut h = Harness::new();
@@ -937,6 +937,17 @@ fn no_keys_reach_ptys_from_new_chords() {
                 // Esc leaves the mode (and gives the keyboard back to the pane).
                 h.keys("escape");
                 assert!(!h.core(|c| c.activity_mode()));
+            }
+            Command::CopyMode => {
+                let id = focused_session(&mut h);
+                let copying =
+                    |h: &mut Harness| h.core(|c| c.terminal(id).is_some_and(|t| t.copy.is_some()));
+                assert!(copying(&mut h), "{ks}");
+                // Its keys type nothing; Esc leaves it.
+                h.keys("j k v y");
+                h.keys(&ks);
+                h.keys("escape");
+                assert!(!copying(&mut h), "{ks}");
             }
             _ => {}
         }
