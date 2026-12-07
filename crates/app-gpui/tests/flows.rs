@@ -986,7 +986,7 @@ fn text_edit_keys_reach_the_focused_pty() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
     h.keys("cmd-left cmd-right cmd-backspace alt-left alt-right alt-backspace");
-    wait_written(&mut h, mark, pane, b"bf");
+    wait_written(&mut h, mark, pane, b"\x01\x05\x15\x1bb\x1bf\x1b\x7f");
     h.settle();
     assert!(
         writes_since(&h, mark).iter().all(|(s, _)| *s == pane),
@@ -1008,7 +1008,7 @@ fn text_edit_keys_reach_the_focused_pty() {
     assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_right only");
     let now = focused_session(&mut h);
     h.keys("cmd-right");
-    wait_written(&mut h, mark, now, b"");
+    wait_written(&mut h, mark, now, b"\x05");
 }
 
 /// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info

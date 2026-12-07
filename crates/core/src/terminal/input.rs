@@ -60,7 +60,8 @@ pub fn clipboard_action(
     }
 }
 
-/// A chord the app owns, never typed into the terminal. Mac: anything with Cmd. Windows: the
+/// A chord the app owns, never typed into the terminal. Mac: anything with Cmd (G1's
+/// text-editing chords are typed before this check, by `translate_with`). Windows: the
 /// view keys (find, copy, quit); app commands were already taken by `take_commands`, and every
 /// other Ctrl / Ctrl+Shift chord reaches the shell (Ctrl+Shift+E is ^E, as in Windows Terminal).
 pub fn is_app_chord(p: Platform, key: Key, m: Modifiers) -> bool {
