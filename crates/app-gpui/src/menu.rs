@@ -5,15 +5,21 @@
 //! live key bindings when the menu is set ([`shown_keystroke`] mirrors how), so they follow
 //! `keybindings.json` (F4); [`crate::keymap::apply`] sets the menu again after a rebind.
 //!
-//! An NSMenu key equivalent can catch a chord before gpui's key dispatch. So:
+//! Dispatch order (gpui rev ce8287d): the key window goes first. Its view answers
+//! `performKeyEquivalent:` with the whole gpui dispatch (interceptors, bindings, key
+//! listeners) and returns YES when gpui handled the key; AppKit offers the chord to the menu
+//! only after the window returned NO. The menu then dispatches the item's action to the same
+//! focused element, and only while that action is available there. So:
 //! - An item with a chord dispatches the very action the keymap binds that chord to (Copy,
 //!   Paste and Find are the terminal's own actions; Settings, the sidebar and the text size are
 //!   the commands), and every chord shown has ⌘: on macOS a ⌘ chord is never typed into a
 //!   PTY (`core::terminal::input::is_app_chord`), so no chord the terminal needs is taken.
-//! - The fire-once commands (`shell::fires_once`: Close Pane, Close Tab, Activity) rely on the
-//!   held-key interceptor, which only sees keys that reach gpui. Their items dispatch their
-//!   own unbound actions ([`chordless_actions`]), which run the same command but show no
-//!   chord, so a held ⌘W can never repeat through the menu.
+//! - The fire-once commands (`shell::fires_once`: Close Pane, Close Tab, Activity) dispatch
+//!   their own unbound actions ([`chordless_actions`]), which run the same command but show
+//!   no chord. With the window first this is caution, not need (the held-key interceptor
+//!   swallows a held ⌘W's repeats, so the menu never sees them): once a Mac run confirms a
+//!   held ⌘W closes one pane with the menu present, these items can take the command actions
+//!   and show ⌘W, ⇧⌘W and ⌘. as Rex does.
 //!
 //! The Quit item dispatches the `Quit` action, which goes through the main window's
 //! `QuitGuard` (never `-[NSApp terminate:]`, which would skip the confirmation for in-process

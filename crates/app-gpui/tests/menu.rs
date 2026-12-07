@@ -90,6 +90,10 @@ fn parsed(s: &'static str) -> Option<(gpui::Modifiers, String)> {
     Some(chord(&Keystroke::parse(s).unwrap()))
 }
 
+fn launcher_query(h: &mut Harness) -> String {
+    h.core(|c| c.launcher.as_ref().expect("open").query().to_owned())
+}
+
 fn writes_since(h: &Harness, mark: usize, id: SessionId) -> Vec<u8> {
     h.backend().calls()[mark..]
         .iter()
@@ -110,29 +114,41 @@ fn wait_some_written(h: &mut Harness, mark: usize, id: SessionId) -> Vec<u8> {
     writes_since(h, mark, id)
 }
 
+type Tree = Vec<(String, Vec<String>)>;
+
+fn names(items: &[OwnedMenuItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| match i {
+            OwnedMenuItem::Action { name, action, .. } => format!("{name}={}", action.name()),
+            _ => "-".to_owned(),
+        })
+        .collect()
+}
+
+/// The menu bar the platform holds now (titles and actions).
+fn installed(h: &mut Harness) -> Tree {
+    h.app(|cx| cx.get_menus())
+        .unwrap_or_default()
+        .iter()
+        .map(|m| (m.name.to_string(), names(&m.items)))
+        .collect()
+}
+
+/// The tree `menu::menus` builds.
+fn want_tree() -> Tree {
+    menus()
+        .into_iter()
+        .map(|m| (m.name.to_string(), names(&m.owned().items)))
+        .collect()
+}
+
 /// The app sets the menu tree of `menu::menus` (`menu::tests::menu_tree_is_pinned` pins it).
 #[test]
 fn startup_sets_the_menu_bar() {
     let mut h = rig();
-    let installed = h.app(|cx| cx.get_menus()).expect("menus set");
-    let names = |items: &[OwnedMenuItem]| -> Vec<String> {
-        items
-            .iter()
-            .map(|i| match i {
-                OwnedMenuItem::Action { name, action, .. } => format!("{name}={}", action.name()),
-                _ => "-".to_owned(),
-            })
-            .collect()
-    };
-    let got: Vec<(String, Vec<String>)> = installed
-        .iter()
-        .map(|m| (m.name.to_string(), names(&m.items)))
-        .collect();
-    let want: Vec<(String, Vec<String>)> = menus()
-        .into_iter()
-        .map(|m| (m.name.to_string(), names(&m.owned().items)))
-        .collect();
-    assert_eq!(got, want);
+    let got = installed(&mut h);
+    assert_eq!(got, want_tree());
     assert_eq!(
         got.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
         ["22nd", "File", "Edit", "View", "Window", "Help"]
@@ -236,13 +252,25 @@ fn edit_items_do_what_their_keys_do() {
         !available(&mut h, &SelectAll),
         "no Select All in a terminal"
     );
-    h.command(Command::OpenLauncher);
+    h.keys("cmd-t");
     assert!(available(&mut h, &SelectAll), "the launcher's field");
     assert!(available(&mut h, &Copy), "the field takes the menu's Copy");
     assert!(
         available(&mut h, &Paste),
         "the field takes the menu's Paste"
     );
+    // Run them: Select All + Copy puts the query on the clipboard, Paste replaces it.
+    h.type_text("abc");
+    assert_eq!(launcher_query(&mut h), "abc");
+    click(&mut h, &SelectAll);
+    click(&mut h, &Copy);
+    assert_eq!(h.clipboard_text().as_deref(), Some("abc"), "Edit → Copy");
+    assert_eq!(launcher_query(&mut h), "abc", "Copy leaves the query");
+    h.set_clipboard("xyz");
+    click(&mut h, &SelectAll);
+    click(&mut h, &Paste);
+    assert_eq!(launcher_query(&mut h), "xyz", "Edit → Paste");
+    assert_eq!(h.clipboard_text().as_deref(), Some("xyz"));
 }
 
 /// File → Close Pane and View → Activity run their commands once, through their menu-only
@@ -278,11 +306,15 @@ fn a_rebind_moves_the_menu_chord() {
             { "command": "new_tab", "keys": "cmd-alt-n" }]"#,
     )
     .unwrap();
+    // Clear the menu bar: only setting it again after the rebind brings it back (gpui reads
+    // key equivalents when the menu is set, so the Mac then shows ⌥⌘B).
+    h.app(|cx| cx.set_menus(Vec::<gpui::Menu>::new()));
+    assert_eq!(installed(&mut h), Tree::new());
     h.command(Command::ReloadKeybindings);
     h.settle();
+    assert_eq!(installed(&mut h), want_tree(), "the menu was set again");
     assert_eq!(shown_chord(&mut h, sidebar.as_ref()), parsed("cmd-alt-b"));
     assert_eq!(shown_chord(&mut h, new_tab.as_ref()), parsed("cmd-alt-n"));
-    assert!(h.app(|cx| cx.get_menus()).is_some_and(|m| m.len() == 6));
 }
 
 /// Help → 22nd README opens the repository's README.
