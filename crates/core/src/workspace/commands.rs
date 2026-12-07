@@ -128,7 +128,9 @@ impl WorkspaceCore {
                 | Command::TermFontBigger
                 | Command::TermFontSmaller
                 | Command::ToggleSidebar
-                | Command::ToggleActivity => {}
+                | Command::ToggleActivity
+                | Command::PrevPrompt
+                | Command::NextPrompt => {}
                 _ => self.close_changes(),
             }
         }
