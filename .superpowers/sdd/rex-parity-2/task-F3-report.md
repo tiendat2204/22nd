@@ -463,3 +463,79 @@ Commit `4bc389b` on `rx-f3`. This round supersedes round 1's `count - cap` rule 
   rule (offset < `cap`). The cursor may sit invisibly above the view for up to 1 s.
 - Slim rows for the yank cache; a "Copying…" sign during a long collect; `w`/`b`/`e` into
   unseen rows.
+
+## Fix round 3 (Codex)
+
+Branch `rx-f3b` (worktree `D:/bai tap/22nd-rx-f3b`) off gpui-port `0dbfa26`, which includes
+the F3 merge. Commit `0fbe421`.
+
+### The bug
+
+A selection key that arrived while `g` (or `k` or ⌃U above the rows seen) still waited for its
+target frame acted on the old view. `key` replaced the provisional line with the topmost row
+seen. So `g V G y` typed before `g`'s frame anchored at the old view's top, and the yank
+succeeded with a shorter text, silently. The mutation run reproduces it: the yank gave
+`s0..s3` instead of `h0..h99, s0..s3`.
+
+### Fix
+
+- **Pending.** A key that leaves the cursor above the rows seen (`cursor < seen_top`) marks the
+  move pending. It does so only with a count, and only when the view is not already at the
+  history's top.
+- **Queue.** Keys after a pending move queue in order: motions, `v`/`V`, `y`/Enter, `/`, `?`.
+  The queue holds up to `MAX_QUEUED = 32` keys, and later keys are dropped. Esc, `q` and ⌃C
+  still leave at once and drop the queue silently.
+- **Settled.** A frame settles the move when the cursor's line has been seen, or when the view
+  is at the history's top. That means one of:
+  - the alternate screen;
+  - `offset >= count` (scrolled back over every row ever counted, so no history was trimmed);
+  - a trimmed top found by the 1 s rule after the view answered (moved up since the key).
+
+  A top "found" while the view never moved may be a slow answer, so it does not settle.
+- **Replay.** A settled move replays the queue in order through `act`. Replay stops at a key
+  that scrolls, which resumes on the next frame; at one that is provisional again, which waits
+  again; and at a yank or exit. Keys typed during a replay join the queue's end.
+- **Give up.** If the view does not move for `COLLECT_TIMEOUT` after the key, the queue is
+  dropped. If it held a yank, copy mode exits with `Cancelled::Interrupted` ("Copy cancelled").
+  A `y` or Enter past the bound cancels the same way. Never a shorter text.
+- **At the top already.** Nothing waits when the view is already at the top: no history,
+  `offset >= count`, or the alternate screen. `g V j y` there yanks on the key.
+- **No count.** Without a count (the gpui fake backend), nothing waits: lines move with the
+  screen anyway. So the gpui tests are unchanged.
+
+### Tests (core `copy_mode.rs`, 69)
+
+- New:
+  - `g_v_shift_g_y_typed_before_gs_frame_yanks_everything`: the Codex scenario, 100 lines.
+    After the held answer lands, the yank holds all 104 lines.
+  - `typed_ahead_over_a_slow_daemon_still_yanks_everything`: every answer is late. Full text.
+  - `typed_ahead_over_a_trimmed_history_waits_for_its_top_then_yanks_everything`: the history
+    is capped and trimmed, `g V G y` typed ahead, and full text after the 1 s top.
+  - `a_move_whose_frame_never_comes_drops_the_queue_and_a_yank_warns`: the answer is lost.
+    After 1 s copy mode exits with `Interrupted` and no yank. Without a yank queued, the keys
+    are dropped and copy mode stays.
+  - `escape_leaves_at_once_while_keys_wait`.
+  - `the_queue_holds_a_bounded_number_of_keys`: `g` plus 40 `j` ends at line 32. A `y` past the
+    bound cancels with `Interrupted`.
+  - `at_the_history_top_nothing_waits`.
+- Changed: `keys_faster_than_frames_never_lose_the_cursor`. The second `k` typed before the
+  first's frame now replays (h8, then h7) instead of being lost.
+- Mutations:
+  - Turning queueing off fails 5 tests, including the Codex one (short text).
+  - Trusting a found top without movement fails the cancel test.
+
+### Gate (Windows; `CARGO_BUILD_JOBS=4`)
+
+- **fmt:** root and `crates/app-gpui` clean.
+- **Workspace clippy** `-D warnings`: clean.
+- **Core tests** `--no-fail-fast`: 944 passed, 8 failed (the known G30 Windows failures).
+- **gpui cross-clippy** `aarch64-apple-darwin --all-targets -D warnings`: clean (no gpui
+  change).
+
+### Left for later
+
+- `g` (or `k` at the top) on a trimmed history whose view is already at the top, with that top
+  not yet found: the view cannot move, so after 1 s the queued keys are dropped (a queued yank
+  warns). Retyping works, since the top is found by then.
+- Keys past the bound (other than a yank) are dropped silently. This is harmless for held
+  motion keys.
