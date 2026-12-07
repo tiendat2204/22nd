@@ -196,6 +196,10 @@ impl Policy {
         }
     }
 
+    pub fn is_muted(&self, session: SessionId) -> bool {
+        self.muted.contains(&session)
+    }
+
     /// Drop the session's held WAIT (a reported phase change now speaks for it).
     pub fn cancel_wait(&mut self, session: SessionId) {
         if let Some(t) = self.tracks.get_mut(&session) {

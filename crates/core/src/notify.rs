@@ -94,6 +94,11 @@ pub struct PhaseFact {
     pub msg: Option<String>,
 }
 
+/// The reported phase already ended the turn the detector's WAIT is about.
+fn covers_turn(p: Option<Phase>) -> bool {
+    matches!(p, Some(Phase::Done | Phase::Blocked | Phase::Error))
+}
+
 /// A session whose program reports (N2).
 #[derive(Debug, Clone, Copy)]
 struct Reporting {
@@ -453,8 +458,13 @@ impl NotifyGlue {
         self.program = f.program_status;
         self.policy.set_matrix(f.program_status);
         if !f.program_status {
-            for id in self.phases.keys() {
-                self.policy.set_muted(*id, false);
+            let ids: Vec<SessionId> = self.phases.keys().copied().collect();
+            for id in ids {
+                // What was held while muted belonged to the reports, now gone.
+                if self.policy.is_muted(id) {
+                    self.policy.cancel_wait(id);
+                }
+                self.policy.set_muted(id, false);
             }
             self.phases.clear();
             self.run_start.clear();
@@ -476,6 +486,23 @@ impl NotifyGlue {
                     .get(&id)
                     .is_none_or(|s| r.changed + RUN_GRACE >= *s)
         })
+    }
+
+    /// The last reported phase of `id` (`None`: Idle, or not reporting).
+    fn reported(&self, id: SessionId) -> Option<Phase> {
+        self.phases.get(&id).and_then(|r| r.phase)
+    }
+
+    /// Mute or hand back `id`. A WAIT held while muted is dropped on hand-back when the last
+    /// reported phase (`last`) already covered the turn (Done, Blocked, Error): the report
+    /// announced it, and releasing the WAIT then (on /clear, an epoch change, hours later)
+    /// would be a late duplicate. After Working or Idle it is kept: the report never said
+    /// the turn ended.
+    fn set_mute(&mut self, id: SessionId, muted: bool, last: Option<Phase>) {
+        if !muted && self.policy.is_muted(id) && covers_turn(last) {
+            self.policy.cancel_wait(id);
+        }
+        self.policy.set_muted(id, muted);
     }
 
     /// Program phases (`WorkspaceCore::phase_facts`, called from `notify_tick` only with
@@ -532,19 +559,21 @@ impl NotifyGlue {
                 }
                 Some(_) => false,
             };
+            let reporter = self.phases[&f.id].live;
             if changed {
                 self.owed.remove(&f.id);
+                if reporter {
+                    // Any reported change (Idle included) speaks for the turn the detector's
+                    // held WAIT is about.
+                    self.policy.cancel_wait(f.id);
+                }
             }
-            let reporter = self.phases[&f.id].live;
             let (Some(phase), true) = (f.phase, reporter) else {
                 continue;
             };
             let retry = !changed && ctx_changed && self.owed.contains(&f.id) && !watched(f.id);
             if !changed && !retry {
                 continue;
-            }
-            if changed {
-                self.policy.cancel_wait(f.id);
             }
             let got = self.policy.observe(
                 now,
@@ -572,13 +601,14 @@ impl NotifyGlue {
             .filter(|id| !live.contains(id))
             .collect();
         for id in gone {
+            let last = self.reported(id);
             self.phases.remove(&id);
-            self.policy.set_muted(id, false);
+            self.set_mute(id, false, last);
         }
         self.owed.retain(|id| live.contains(id));
         for f in facts {
             let m = self.muted(f.id);
-            self.policy.set_muted(f.id, m);
+            self.set_mute(f.id, m, f.phase);
         }
         self.deliver(now, out);
         self.policy.next_deadline(ctx)
@@ -655,7 +685,8 @@ impl NotifyGlue {
                     self.run_start.insert(s.id, now);
                 }
                 let m = self.muted(s.id);
-                self.policy.set_muted(s.id, m);
+                let last = self.reported(s.id);
+                self.set_mute(s.id, m, last);
             }
             out.extend(self.policy.observe(
                 now,
@@ -668,6 +699,16 @@ impl NotifyGlue {
                 },
                 ctx,
             ));
+            // A WAIT edge while muted after the report already ended the turn (Done,
+            // Blocked, Error) is the same event seen late: not held for a hand-back.
+            if self.program
+                && s.status.state == AgentState::Waiting
+                && prev.is_none_or(|p| p.state != AgentState::Waiting)
+                && self.policy.is_muted(s.id)
+                && covers_turn(self.reported(s.id))
+            {
+                self.policy.cancel_wait(s.id);
+            }
             if prev.is_some_and(|p| !p.attention) && s.status.attention {
                 out.extend(self.policy.observe(
                     now,
@@ -1613,6 +1654,9 @@ mod tests {
         for ms in [7_000, 20_000, 40_000] {
             step(&mut r, ms, AgentState::Waiting, &done);
         }
+        // Handed back much later (the report goes): the WAIT the Done covered stays quiet.
+        step(&mut r, 41_000, AgentState::Waiting, &[]);
+        step(&mut r, 42_000, AgentState::Waiting, &[]);
         assert_eq!(wait_sent(&r.notifier, 1), 1);
         assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Done);
     }
@@ -1670,5 +1714,62 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(sent(&r).is_empty());
         assert!(!r.glue.has_unread("/r/x"));
+    }
+
+    // --- Fix round 2: held WAITs the report already covered ---
+
+    fn reasons(r: &Rig) -> Vec<twenty2nd_notify::Reason> {
+        sent(r).iter().map(|n| n.reason).collect()
+    }
+
+    #[test]
+    fn wait_after_reported_done_never_fires_late() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        let done = [fact(7, Some(Phase::Done), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 30, t0, AgentState::Running, &done);
+        both(&mut r, 31, t0, AgentState::Waiting, &done);
+        both(&mut r, 40, t0, AgentState::Waiting, &done);
+        // An hour later the report is cleared (/clear, a new epoch): nothing more.
+        let due = both(&mut r, 3600, t0, AgentState::Waiting, &[]);
+        assert_eq!(due, None);
+        both(&mut r, 3601, t0, AgentState::Waiting, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(reasons(&r), [twenty2nd_notify::Reason::Done]);
+    }
+
+    #[test]
+    fn reported_idle_drops_the_held_wait() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        let idle = [fact(7, None, None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        both(&mut r, 6, t0, AgentState::Waiting, &idle);
+        both(&mut r, 3600, t0, AgentState::Waiting, &[]);
+        both(&mut r, 3601, t0, AgentState::Waiting, &[]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+    }
+
+    #[test]
+    fn features_off_drops_the_held_waits() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        r.glue.set_features(&Features::NONE);
+        let at = t0 + Duration::from_secs(10);
+        assert_eq!(
+            r.glue
+                .tick(at, &facts(AgentState::Waiting, false), None, None, false),
+            None
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
     }
 }
