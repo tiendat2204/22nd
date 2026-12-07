@@ -656,9 +656,9 @@ mod tests {
         e.write(&lines(0..30));
         let (bytes, trimmed) = e.export_within(Some("t"), None).unwrap();
         assert!(!trimmed);
-        let (term, title) = state::import_v1(&bytes, test_sink()).unwrap();
+        let (term, title, history) = state::import_v1(&bytes, test_sink()).unwrap();
         assert_eq!(title.as_deref(), Some("t"));
-        let history = term.grid().history_size() as u64;
+        assert_eq!(history, term.grid().history_size() as u64);
         assert_eq!(history, 21);
         let mut e = AlacrittyEngine::from_term(term, history);
         assert_eq!(e.rows_scrolled(), 21);
