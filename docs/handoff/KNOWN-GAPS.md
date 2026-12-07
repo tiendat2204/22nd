@@ -158,6 +158,35 @@ status line) and X1g are checked on the Mac.
   assertion in `undo_notices_are_info_and_other_messages_stay_warnings`
   (`crates/core/src/workspace/tests/undo_close.rs:217`).
 
+### Minors left by the branch review (gpui-port vs main)
+
+From `.superpowers/sdd/branch-review/review-{term,core,gpui}.md`. Lines are at `rx-br1` (task BR1, which
+fixed term M1 and M3 and dropped the daemon review's unused `_22_on=1` from the shim).
+
+- **G31 (term M2, extends G26): a prompt mark inside a `?2026` hold lands on the wrong row on alacritty.**
+  `apply` (`crates/term/src/session/mod.rs:669-677`) reads the cursor at the mark, but alacritty has not
+  parsed the held bytes yet (a newline before `133;A` puts the mark a row above the prompt). Ghostty is exact since BR1 (live count and cursor). Fix: queue `PromptStart`
+  while `sync_deadline().is_some()` and record it from the cursor when the hold ends.
+- **G32 (term M4, already on main): an alacritty adopt on the alternate screen starts the count at 0.**
+  `import_alacritty` (`crates/term/src/state.rs:552`) seeds from the active (alternate) grid's history.
+  Nothing breaks (marks start empty), but Ghostty seeds from the primary. Fix: return the primary
+  history size from `import_v1` and seed with it.
+- **G33 (core 1): the "⇧⌘T to undo" hint outlives its undo window.** `set_info` at
+  `crates/core/src/workspace/undo_close.rs:670`; `expire_undo` (`undo_close.rs:843-853`) never clears it.
+  Fix: when the newest item expires and the message is still that hint, clear it or say "… is gone".
+- **G34 (core 2): ⇧⌘T pressed while a park is pending reopens an older item if that park is refused.**
+  `poll_undo` (`undo_close.rs:569-572`) runs `undo_close()` even when `finish_park` parked nothing
+  (`undo_close.rs:614-619`). Fix: keep `want_undo` only for parks that became items; else say "… is gone".
+- **G35 (gpui 1): the Dock badge lags a notify-matrix change by up to 10 s.** The `notify` hook
+  (`crates/app-gpui/src/shell/mod.rs:1199`) does not wake the pump, and `sync_badge` runs only in a turn
+  (`shell/pump.rs:174`). Fix: `c.waker.wake()` after `update_config` in the hook.
+- **G36 (gpui 2): ⌘. does nothing in Activity mode while CHANGES, the ⚙ popover or a menu holds the keys.**
+  `shortcut` (`shell/mod.rs:850-857`) only sets `list_wants_keys`, and `sync_focus` (`shell/mod.rs:1002`)
+  hands it over only when `unclaimed`. Fix: take that path only when `unclaimed`; else run the shortcut.
+- **G37 (gpui 3): Activity rows show the spinner, never the progress pie.** `status_mark` / `still_mark`
+  get `None` for progress (`crates/app-gpui/src/activity_view.rs:308-310`). Fix: carry the attention's
+  progress in `ActivityRow` and pass it on, as `tab_status` does.
+
 ## Left for the Mac
 
 These need `crates/app-gpui`, the `ghostty` feature or the Unix-only daemon, which do not build or run on
