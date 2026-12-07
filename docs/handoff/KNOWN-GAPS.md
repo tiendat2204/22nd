@@ -158,34 +158,61 @@ status line) and X1g are checked on the Mac.
   assertion in `undo_notices_are_info_and_other_messages_stay_warnings`
   (`crates/core/src/workspace/tests/undo_close.rs:217`).
 
-### Minors left by the branch review (gpui-port vs main)
+### Branch review (gpui-port vs main): fixed
 
-From `.superpowers/sdd/branch-review/review-{term,core,gpui}.md`. Lines are at `rx-br1` (task BR1, which
-fixed term M1 and M3 and dropped the daemon review's unused `_22_on=1` from the shim).
+From `.superpowers/sdd/branch-review/` (review-{term,core,gpui,daemon}.md, task-BR1/BR2a–c reports and reviews).
+All four area reviews said "Ready to merge"; these minors were fixed anyway. Core and term (alacritty) fixes ran
+on Windows; the gpui and Ghostty halves are written and cross-checked, and run on the Mac.
 
-- **G31 (term M2, extends G26): a prompt mark inside a `?2026` hold lands on the wrong row on alacritty.**
-  `apply` (`crates/term/src/session/mod.rs:669-677`) reads the cursor at the mark, but alacritty has not
-  parsed the held bytes yet (a newline before `133;A` puts the mark a row above the prompt). Ghostty is exact since BR1 (live count and cursor). Fix: queue `PromptStart`
-  while `sync_deadline().is_some()` and record it from the cursor when the hold ends.
-- **G32 (term M4, already on main): an alacritty adopt on the alternate screen starts the count at 0.**
-  `import_alacritty` (`crates/term/src/state.rs:552`) seeds from the active (alternate) grid's history.
-  Nothing breaks (marks start empty), but Ghostty seeds from the primary. Fix: return the primary
-  history size from `import_v1` and seed with it.
-- **G33 (core 1): the "⇧⌘T to undo" hint outlives its undo window.** `set_info` at
-  `crates/core/src/workspace/undo_close.rs:670`; `expire_undo` (`undo_close.rs:843-853`) never clears it.
-  Fix: when the newest item expires and the message is still that hint, clear it or say "… is gone".
-- **G34 (core 2): ⇧⌘T pressed while a park is pending reopens an older item if that park is refused.**
-  `poll_undo` (`undo_close.rs:569-572`) runs `undo_close()` even when `finish_park` parked nothing
-  (`undo_close.rs:614-619`). Fix: keep `want_undo` only for parks that became items; else say "… is gone".
-- **G35 (gpui 1): the Dock badge lags a notify-matrix change by up to 10 s.** The `notify` hook
-  (`crates/app-gpui/src/shell/mod.rs:1199`) does not wake the pump, and `sync_badge` runs only in a turn
-  (`shell/pump.rs:174`). Fix: `c.waker.wake()` after `update_config` in the hook.
-- **G36 (gpui 2): ⌘. does nothing in Activity mode while CHANGES, the ⚙ popover or a menu holds the keys.**
-  `shortcut` (`shell/mod.rs:850-857`) only sets `list_wants_keys`, and `sync_focus` (`shell/mod.rs:1002`)
-  hands it over only when `unclaimed`. Fix: take that path only when `unclaimed`; else run the shortcut.
-- **G37 (gpui 3): Activity rows show the spinner, never the progress pie.** `status_mark` / `still_mark`
-  get `None` for progress (`crates/app-gpui/src/activity_view.rs:308-310`). Fix: carry the attention's
-  progress in `ActivityRow` and pass it on, as `tab_status` does.
+- **Term M1** (BR1, 5b0246a): on Ghostty, `rows_scrolled()` stays live during a `?2026` hold;
+  `shown_rows_scrolled()` pairs with the kept held screen (`ScreenUpdate`, the find bar).
+- **Term M3** (BR1, 5a17cca): chunked search survives a taller resize between chunks (signed count deltas,
+  `rows_between` in `crates/term/src/search.rs`).
+- **G31** (BR2c, 52f9a63 + 15f6578): a prompt mark inside a `?2026` hold lands on the prompt's row on
+  alacritty. The mark waits while the engine `holds_unparsed()` and is recorded where the hold ends: the write
+  is split just after `ESC[?2026l`. Ghostty records at once (exact since BR1). The mark is the cursor where
+  the hold ends, so anything drawn after the prompt inside the same hold moves it. Limits left, alacritty only:
+  two prompts in one hold mark only the last; a multi-line prompt is marked on its last line; a prompt followed
+  by `?1049h` in the same hold is dropped; when the end marker is cut across two reads (or the 2 MiB buffer
+  fills) the mark settles at the next event, so output after the real end moves it, and if the next read
+  opens a new hold with a prompt the first mark is lost (`prompt_start`, `crates/term/src/session/mod.rs`).
+- **G32** (BR2c, 7536c9b): an alacritty adopt on the alternate screen seeds the count from the primary
+  history (`import_v1` returns it).
+- **G33** (BR2a, 1aa4260 + 4078bc7): the "⇧⌘T to undo" hint goes when its item does: on expiry, on a daemon
+  restart and on deleting that worktree. Other messages are never cleared.
+- **G34** (BR2a): ⇧⌘T pressed while parks are pending is aimed at the newest close; if that park is refused
+  it says "{label} is gone" and older closes stay.
+- **G35** (BR2b, c3e945c): the notify hook wakes the pump, so the Dock badge follows a matrix change at once.
+- **G36** (BR2b): ⌘. leaves Activity mode while CHANGES, the ⚙ popover or a menu holds the keys
+  (`Shell::keys_unclaimed`).
+- **G37** (BR2b): Activity rows show the progress pie (`ActivityItem.progress`, same rule as `tab_status`).
+- Daemon review: the shim's unused `_22_on=1` is gone (BR1). The stale "Scaffold (A0)" doc line in
+  `undo_close.rs` is gone (BR1).
+
+### Minors left by the branch review and GE11
+
+- **G38: back/forward repeats `focus_session`** (`TODO(N2)`, `crates/core/src/workspace/focus_history.rs:191`).
+  Not a drop-in: `navigate` has a pane id (not a session id), does not close CHANGES, handles placeholder
+  sessions and a worktree whose pane is gone. Fix: delete the TODO, or decide whether back/forward should
+  close CHANGES and then share the code with a test.
+- **G39: two panes of one tab closed within one park round trip reopen in separate tabs** (pre-existing,
+  f222130a). Each pane's place is taken from the tab before either close, so a reopened pane's neighbour
+  is the other closed pane. Fix: re-anchor the second item's place when the first one parks.
+- **G40: undo-close edge cases after BR2a** (`crates/core/src/workspace/undo_close.rs`): in a tab close
+  whose last pane's park is refused, the first ⇧⌘T says "… is gone" and a second one reopens the other
+  pane; a park slower than the undo window expires first; the logic relies on parks answering in order
+  (one in-order worker today). A dead line at `tests/undo_close.rs:782`.
+- **G41: GE11 script and CI minors.**
+  - In CI, the bundle test runs only if every Ghostty step before it passed (it moved into the `ghostty` job).
+  - The README's fallback recipe uses `pkill -x 22nd-daemon`, which stops every 22nd daemon (dev and test too).
+  - Without the prefix, the dev scripts stop with an error that does not mention the
+    `TWENTY2ND_ENGINE=alacritty` opt-out; the `idle.sh` and `shots.sh` headers don't either.
+  - `launchd_env_shell_is_utf8_login` (`bundle_upgrade.rs`) still starts only bundle A, so the shipped
+    Ghostty daemon is never started under launchd's minimal environment from a real bundle.
+- **G42: test coverage minors.** G36 is tested only with CHANGES holding the keys (not the ⚙ popover);
+  G37's view test does not cover the watched row (`still_mark`); the `sync_focus` doc
+  (`crates/app-gpui/src/shell/mod.rs`) does not mention CHANGES. `FailingExport`-style engine wrappers must
+  forward `shown_rows_scrolled` (it has a default).
 
 ## Left for the Mac
 

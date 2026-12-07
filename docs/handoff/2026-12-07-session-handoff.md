@@ -12,6 +12,35 @@ The owner chose to have macOS work written on a Windows machine and tested on th
 Everything below is merged into `gpui-port` (tip after this note), reviewed task by task, pushed to `origin/gpui-port` with the owner's OK (2026-12-07). On the Mac: `git fetch && git checkout gpui-port && git pull`.
 Nothing gpui or ghostty has run yet: it is written and cross-checked only.
 
+**Later the same evening: GE11, whole-branch review, merge to main** (owner: "làm đi")
+- **GE11 merged without the planned A/B** (owner override). A macOS daemon built with `--features ghostty` (the bundle
+  and every dev/RSS script, through `scripts/ghostty/daemon-build.sh`) runs new sessions on libghostty-vt;
+  `TWENTY2ND_ENGINE=alacritty` is the fallback (build and run). Windows, in-process sessions and default builds stay
+  on alacritty. `bundle.sh` needs the prefix and ships `Resources/licenses/LICENSE-libghostty-vt.txt`. CI: the bundle
+  test moved into the `ghostty` job; gate line 3 now runs `TWENTY2ND_ENGINE=alacritty` (line 2 already runs Ghostty).
+  README has the Finder-app fallback recipe. Report and review: `.superpowers/sdd/2026-12-07-ghostty-engine/task-GE11-*`.
+- **Whole-branch review** of `main...gpui-port` in four areas (term/ghostty, core, app-gpui, daemon/proto/egui/CI): all
+  "Ready to merge", no Critical/Important. Protocol append-only and handoff 4↔3 both ways were traced against
+  main/v0.1.0. The minors were fixed in BR1 (term M1 live count during a hold, M3 signed search shift), BR2a (G33/G34
+  undo close), BR2b (G35–G37 gpui), BR2c (G31/G32 prompt marks, adopt count); what is left is G38–G42 in
+  KNOWN-GAPS. Reports: `.superpowers/sdd/branch-review/`.
+- `gpui-port` was then merged into `main` (local; push of `main` only with the owner's OK).
+
+**Added to the Mac run** (on top of the list below; each report's "Run on the Mac" names every test)
+- GE11: `default_engine_is_ghostty_when_built_with_it`; `scripts/tests/bundle-test.sh` and
+  `scripts/tests/bundle-upgrade.sh` with the prefix (A = alacritty bundle, B = Ghostty bundle); `run.sh` both modes;
+  `measure-rss.sh` prints `engine:` — compare Ghostty with `TWENTY2ND_ENGINE=alacritty`.
+- Ghostty gate line 2 now runs everything on Ghostty by default; line 3 is the alacritty fallback.
+- BR1/BR2c: the Ghostty hold tests (`shown_count_holds_still_during_a_synchronized_update`,
+  `search::tests::ghostty::*`, `session::tests::ghostty::*` from `prompt_hold_conformance!`).
+- BR2b: `--test flows dock_badge_follows_a_matrix_change_at_once`, `--test activity
+  cmd_period_leaves_the_mode_while_changes_holds_the_keys` and `running_row_with_progress_draws_the_pie`.
+- libghostty behaviours still unconfirmed (GE6 reviewer): pins don't follow IL/DL; a trimmed pin has no value;
+  scrollback 0 erases the top row in place; setting the scrollback limit to 0 after init really disables it. A
+  failure shows up in the count tests or as a `scroll_epoch()` change.
+- Hand checks for the flip: vim, htop, `claude`, CJK and emoji, `ls --color` in the bundle; take over the daemon
+  from the previous release; RSS per terminal.
+
 **What was checked on Windows**
 - Host: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
 - `cargo test --workspace` has 12 failures. All 12 are Windows-only and fail the same way at base 95ced4c (see G30 in
