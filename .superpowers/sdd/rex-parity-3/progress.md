@@ -19,3 +19,5 @@ G6 merged after G5: controller resolved append conflicts in rx-g6 (G5 then G6, P
 Docs 3ad6eaa (handoff F3/F5 filled, batch G section, KNOWN-GAPS G86-G117; G3/G8 TODO(controller)) → merged. Usage limit hit: G3 (rx-g3) and G8 (rx-g8) agents stopped mid-implementation; resume from their worktrees.
 G8 resumed → done 46a2878 (+ merge 07fa3fe; Features flag autobalance_splits → 18; user_sized on splits; manual Balance clears) → review dispatched.
 G3 resumed → done ffa2d55 (+ merge 88bd98d; links.rs, links_open_apps Ask/Always/Never, Dialog::OpenLink band, egui 3 unreachable arms) → review dispatched.
+G3 review Ready (minors) → fix round 1 e97f48c (hover input-modality independent + shell forwards modifiers, opens underlined link, decoded file path + runs-code warning, ⌘ double-click, cheap pointer moves, linear trim; 7/8 later) → merged.
+G8 review Needs fixes (I1 nested dragged divider moves) → fix round 1 9872252 (row-wise balance, pinned dividers, autobalance_from on close, M3 poll) → re-review.
