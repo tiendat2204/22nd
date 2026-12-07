@@ -3802,6 +3802,7 @@ mod tests {
             &account("work"),
             cwd,
             &tag_of(cwd),
+            Vec::new(),
         )
         .unwrap();
         let spec = lock(&backend.specs)[0].clone();
@@ -3826,6 +3827,7 @@ mod tests {
             &account("side"),
             cwd,
             &tag_of(cwd),
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(

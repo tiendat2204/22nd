@@ -522,14 +522,51 @@ fn is_refused(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
+/// Pictographic blocks emoji come from (a superset of Extended_Pictographic in the BMP, plus
+/// the whole SMP symbol plane, skin tones included).
+fn is_pictograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+            | '\u{2194}'..='\u{21AA}'
+            | '\u{231A}'..='\u{23FF}'
+            | '\u{24C2}'
+            | '\u{25AA}'..='\u{25FE}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2934}' | '\u{2935}'
+            | '\u{2B05}'..='\u{2B55}'
+            | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}'
+            | '\u{1F000}'..='\u{1FFFD}'
+    )
+}
+
+/// A ZERO WIDTH JOINER at `i` that sits between two emoji (the first maybe followed by VS16),
+/// as in 👩‍💻: kept so the sequence shows as one glyph (G01).
+fn joins_emoji(chars: &[char], i: usize) -> bool {
+    if chars[i] != '\u{200D}' || !chars.get(i + 1).is_some_and(|&c| is_pictograph(c)) {
+        return false;
+    }
+    let before = &chars[..i];
+    let before = before.strip_suffix(&['\u{FE0F}']).unwrap_or(before);
+    before.last().is_some_and(|&c| is_pictograph(c))
+}
+
 /// Text from a report or notice, made safe to show: `None` when it holds a control character
-/// (C0, C1, DEL) or a line / paragraph separator (U+2028 / U+2029); otherwise the text with bidi overrides and invisible format characters
-/// removed.
+/// (C0, C1, DEL) or a line / paragraph separator (U+2028 / U+2029); otherwise the text with bidi
+/// overrides and invisible format characters removed, but for a ZWJ between two emoji.
 pub fn sanitize(text: &str) -> Option<String> {
     if text.chars().any(is_refused) {
         return None;
     }
-    Some(text.chars().filter(|&c| !is_invisible(c)).collect())
+    let chars: Vec<char> = text.chars().collect();
+    Some(
+        chars
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| !is_invisible(c) || joins_emoji(&chars, i))
+            .map(|(_, &c)| c)
+            .collect(),
+    )
 }
 
 /// Prints `N bytes` (or `None`) instead of the text.
@@ -831,6 +868,43 @@ mod tests {
             set(&format!("state=done:msg={}", b64("\u{200b}"))).msg,
             None
         );
+    }
+
+    /// G01: a ZWJ between two emoji is kept, so ZWJ sequences show as one glyph; every other ZWJ
+    /// and every other format character still goes.
+    #[test]
+    fn keeps_zwj_only_between_emoji() {
+        for kept in [
+            "👩\u{200D}💻",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+            "👩🏽\u{200D}💻",                   // skin tone before the joiner
+            "❤\u{FE0F}\u{200D}🔥",            // emoji presentation before the joiner
+            "🏳\u{FE0F}\u{200D}⚧\u{FE0F}",     // BMP emoji after it
+            "build 🐻\u{200D}❄\u{FE0F} done", // inside text
+        ] {
+            assert_eq!(sanitize(kept).as_deref(), Some(kept), "{kept:?}");
+            assert_eq!(
+                set(&format!("state=done:title={}", b64(kept)))
+                    .title
+                    .as_deref(),
+                Some(kept),
+                "{kept:?}"
+            );
+        }
+        for (text, want) in [
+            ("a\u{200D}b", "ab"),
+            ("👩\u{200D}b", "👩b"),
+            ("a\u{200D}💻", "a💻"),
+            ("\u{200D}💻", "💻"),
+            ("👩\u{200D}", "👩"),
+            ("👩\u{200D}\u{200D}💻", "👩💻"),
+            ("👩\u{200B}\u{200D}💻", "👩💻"),
+            ("👩\u{200D}\u{200B}💻", "👩💻"),
+            ("👩\u{200C}💻", "👩💻"),
+            ("👩\u{202E}💻", "👩💻"),
+        ] {
+            assert_eq!(sanitize(text).as_deref(), Some(want), "{text:?}");
+        }
     }
 
     #[test]

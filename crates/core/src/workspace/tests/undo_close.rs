@@ -273,6 +273,15 @@ fn undo_notices_are_info_and_other_messages_stay_warnings() {
     let gone = r.message().to_owned();
     assert!(gone.ends_with(" is gone"), "{gone}");
     assert_eq!(notices(&r), vec![Notice::Info(gone)]);
+    // An undo the daemon refused ("could not reopen …") is a failure: a Warning.
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    let real = Arc::clone(&r.core.scoped);
+    r.core.scoped = Arc::new(UnparkTimesOut(real));
+    r.undo();
+    let refused = r.message().to_owned();
+    assert!(refused.starts_with("could not reopen "), "{refused}");
+    assert_eq!(notices(&r), vec![Notice::Warning(refused)]);
 }
 
 #[test]
