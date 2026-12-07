@@ -1,0 +1,271 @@
+# Task F3: copy mode (branch `rx-f3`, worktree `D:/bai tap/22nd-rx-f3`, base gpui-port 0576e5f)
+
+## Design
+
+**Owner call needed: the chord is ⇧⌘X, not ⇧⌘C.** ⇧⌘C is taken. It is `ToggleChanges` (Show
+Changes) in core's macOS table, which egui shares, and `gpui_only_commands_have_mac_chords`
+asserts that no egui command has a gpui-only command's chord. Moving Show Changes would change
+egui, so I did not. ⇧⌘X is free in the gpui keymap, in egui, among the view keys and in F7's menu
+(F7 writes no chords of its own). It also matches WezTerm's copy-mode key, Ctrl+Shift+X. F4 makes
+the chord rebindable: `{"command":"copy_mode","keys":"cmd-shift-c"}` in `keybindings.json` gives
+Rex's chord. Show Changes then loses ⇧⌘C, with F4's "moved from toggle_changes" warning.
+
+**Core, `crates/core/src/terminal/copy_mode.rs` (engine-neutral).** `CopyMode` sees a session
+only through what both engines already give a frontend:
+
+- the viewport `Screen`;
+- `Backend::scrolled_rows`, the BR1 count;
+- `Backend::scroll` / `scroll_to`, as `ViewScroll::{By, To}`.
+
+It has no new engine, backend or protocol API, so it uses no alacritty `vi_mode` and works the
+same on Ghostty.
+
+- **Coordinates.** The cursor and the selection sit on absolute lines. With the count at `c`
+  (unwrapped from `u32` by the wrapping delta) and the screen scrolled back `d`, viewport row `r`
+  is line `c + r - d`. A line keeps its number while output pushes rows into history (BR1:
+  `L - (c' - c)`), so the cursor and the selection stay on their text. Without a count (a
+  backend that has none), `c` stays 0 and the cursor moves with the screen.
+- **API.**
+  - `observe(CopyFrame { screen, scrolled, ended, now }) -> CopyOut` once per drawn frame, and
+    `key(CopyKey) -> CopyOut` for each key.
+  - `CopyOut` carries `exit`, `yank`, `find`, `scroll` and `repaint_after`.
+  - Read-only: `cursor`, `cursor_point`, `selection_points`, `selecting`.
+  - `user_scrolled()` is called when the wheel moves the viewport.
+- **Entering.** The first frame puts a block cursor at the terminal cursor. If the screen is
+  scrolled back and the cursor is below the view, the cursor starts on the bottom row of the
+  view.
+- **Motions.**
+  - `h l` move within the row. They skip a wide character's second cell and may enter the
+    trailing blanks, as on a grid.
+  - `j k` keep the wanted column; after `$` they go to each line's end.
+  - `w b e` follow vim small words (letters/digits/_, punctuation, blanks). An empty line stops
+    `w` and `b`; `e` skips it. A soft wrap does not split a word; a hard line end does.
+  - `0`, and `$` to the last character (on a soft-wrapped row, its last column).
+  - `g` goes to the top of the scrollback, `G` to the last row of the live screen.
+  - `H M L` go to the top, middle and bottom rows of the view.
+  - `Ctrl-u` / `Ctrl-d` move the cursor half a screen and scroll the view by as much.
+  - The arrow keys work like `h j k l`.
+- **Selection.** `v` / `V` start a character / line selection. Pressing the same key again
+  ends it; pressing the other key switches mode and keeps the anchor.
+- **Yank.** `y` or Enter yanks and leaves. With no selection, nothing is copied. The text comes
+  from core's `lines_text`: soft-wrapped rows join, concealed cells are dropped, wide characters
+  appear once, trailing blanks are trimmed. There is no trailing newline after a line yank, so a
+  paste does not run a command.
+- **Leaving and find.** `Esc`, `q` and `Ctrl-c` leave. `/` and `?` leave and open the find bar
+  with its field focused. Every other key is swallowed.
+- **Leaving on its own.** A resize, a switch between the primary and alternate screens, or the
+  session's end leaves copy mode.
+- **The top of the scrollback is unknown to the app.** No backend call returns the history size
+  without a protocol change. So any move above the topmost row seen so far (`k` at the top, `g`,
+  `Ctrl-u`) is provisional:
+  - It asks the view to scroll there. Both engines' `scroll_to` clamps to the history.
+  - The cursor is drawn on, and the next key starts from, the topmost row actually seen. The
+    cursor never rests on a line that does not exist.
+  - If keys arrive faster than the daemon's frames, the cursor moves a little less. It never
+    moves wrong.
+- **Keeping the cursor in view.** When the cursor leaves the view, through a key or through
+  output pushing it off the top, the mode asks for `scroll_to` once per target. That centres
+  the line, as find does. After the wheel, the view is not pulled back: the next key brings the
+  cursor to the nearest row in view.
+- **Rows never shown.** A yank whose selection covers rows that were never on screen (`g V G y`)
+  scrolls through them, about a screen per frame, then yanks. If no new row arrives within
+  `COLLECT_TIMEOUT` (1 s), it gives up and the missing rows read as empty lines. While it waits,
+  keys do nothing except the ones that leave.
+- **Memory.** The only rows kept are those in view, under the selection, and around the cursor.
+  Trailing blanks are dropped from rows that do not soft-wrap.
+
+**Command.** `Command::CopyMode` is appended last (after `ToggleSidebarTabs`) to:
+
+- the enum, `GPUI_ONLY`, `PALETTE` ("Copy mode") and `IDS` (`copy_mode`) with its golden list;
+- `hint` (Mac `⇧⌘X`, Windows ""), and `chord_for` (Mac `(X, ⌘⇧)`, Windows `None`);
+- the new flag `Features::copy_mode` (NONE false, GPUI true). The flag-count test is now 14.
+
+In core, `run(CopyMode)` toggles `TerminalState::copy` (a new field, `None` by default) on the
+focused, drawn terminal. Entering closes the find bar and drops the mouse selection. It sets
+`fx.repaint`. Like any pane command, it reveals the panes behind CHANGES. It waits for the
+epoch. egui never sets the flag, so `Features::NONE` does nothing
+(`gpui_commands_do_nothing_without_features` covers this).
+
+**gpui.**
+
+- **Commands and keymap.** The `CopyMode` action and its `command_table!` row are in
+  `keymap.rs`. `shell::fires_once` includes CopyMode, so a held ⇧⌘X toggles once.
+- **Key routing (`terminal/view.rs`).**
+  - While copy mode is on, `on_key_down` maps each press with `input::copy_key`: the typed
+    character with Shift applied, `ctrl-<letter>`, Esc, Enter and the arrows. It feeds the result
+    to core and stops propagation, except for ⌘ chords, which stay the app's.
+  - ⌘C yanks, like `y`. ⌘V pastes nothing.
+  - The element registers no input handler in copy mode, so no text or composition arrives.
+  - `replace_text_in_range` and `replace_and_mark_text_in_range` also refuse while in copy mode.
+  - An open composition is dropped, not typed.
+  - Result: no key ever reaches the PTY.
+- **Frames.** `prepare` reads `scrolled_rows` before and after `screen()`. If the count moved
+  meanwhile, that frame is skipped and another is asked for (`window.on_next_frame`), so a screen
+  is never paired with the wrong count. The scroll requests go to `backend.scroll` /
+  `scroll_to`. A yank goes through `cx.write_to_clipboard`; that is the same call
+  `copy_selection` makes. Core builds the text itself, from its own rows instead of `Anchored`.
+- **Drawing.**
+  - `paint::plan_rows` now takes the selection's visible points `Option<(Point, Point)>`: the
+    mouse selection's `Anchored::visible`, or copy mode's. The selection overlay is unchanged.
+  - The new `paint::plan_copy_cursor` draws a solid block at copy mode's cell. The program's own
+    cursor is not drawn meanwhile.
+  - `FrameInfo::copy_cursor` reports the cell to tests.
+- **Leaving.** These leave copy mode:
+  - a mouse press in the pane (`take_keys`, which also covers dropped files);
+  - the pane losing the focus (`set_focused(false)`);
+  - ⌘F;
+  - the pane leaving the screen (`sync_views`);
+  - a resize or the session ending (core).
+
+  The view emits `TerminalEvent::CopyMode`, and the shell redraws.
+- **Header (`shell/header.rs`).** A `COPY` mark (`HeaderPlan::copy`, selector `hdr-<pane>-copy`)
+  sits left of the status text and the ports chip. It is shown only while the title keeps its
+  minimum width (`ports_chip_fits`).
+
+Protocol: still 7. Settings: no new key. egui: no code path changed.
+
+## Commits
+
+- `6f39585` copy mode: ⇧⌘X vim-style cursor, select and yank over screen and scrollback in the
+  gpui pane (F3)
+
+## Tests (red → green)
+
+- **Red.** I wrote the 45 core tests first, over a stub API whose methods return defaults:
+  `cargo test -p twenty2nd-core --lib copy_mode` gave 0 passed, 45 failed. After the
+  implementation, all 45 passed on the first run.
+- **Core `terminal::copy_mode::tests` (45).** They run over a fake terminal (`Term`: every line
+  ever shown, a viewport offset, the rows-scrolled count from a settable base, engine-like
+  `scroll_to` clamping) and a `Rig` that draws as an in-process backend does, or holds scrolls
+  back like a daemon.
+  - Entering: `enters_at_the_terminal_cursor`, `entering_scrolled_back_starts_on_the_viewport`,
+    `entering_on_a_wide_character_takes_its_first_cell`.
+  - `h j k l`: `h_and_l_move_one_character_within_the_row`, `j_and_k_keep_the_column`,
+    `j_onto_a_wide_character_takes_its_first_cell`, `j_stops_at_the_bottom_of_the_screen`,
+    `k_scrolls_into_the_history`, `k_stops_at_the_top_of_the_history`,
+    `j_below_the_viewport_scrolls_down`.
+  - Words:
+    `w_moves_to_the_next_word_and_stops_on_empty_lines`,
+    `e_moves_to_the_end_of_a_word_and_skips_empty_lines`,
+    `b_moves_to_the_start_of_a_word_and_stops_on_empty_lines`,
+    `a_soft_wrap_does_not_split_a_word`, `words_treat_a_wide_character_as_one_cell`.
+  - `0 $ g G H M L Ctrl-u Ctrl-d`: `zero_and_dollar`,
+    `g_and_shift_g_go_to_the_top_and_the_bottom`, `h_m_l_go_to_the_viewport_rows`,
+    `ctrl_u_and_ctrl_d_move_and_scroll_half_a_screen`.
+  - Selection and yank: `v_selects_characters_and_y_yanks_them`,
+    `a_selection_made_backwards_reads_in_order`, `a_selection_across_lines`,
+    `shift_v_selects_whole_lines`, `v_and_shift_v_toggle_and_switch`,
+    `the_yank_keeps_wide_characters_and_drops_concealed_ones`,
+    `a_selection_ending_on_a_wide_character_covers_both_cells`,
+    `the_yank_joins_soft_wrapped_rows`,
+    `the_yank_reads_rows_never_shown_by_scrolling_to_them`,
+    `the_yank_gives_up_on_rows_it_cannot_reach`,
+    `escape_while_waiting_for_rows_copies_nothing`.
+  - Leaving: `escape_q_and_ctrl_c_leave`, `slash_and_question_mark_hand_over_to_find`,
+    `other_keys_do_nothing`, `a_resize_leaves`, `switching_screens_leaves`,
+    `the_session_ending_leaves`, `keys_before_the_first_frame_only_leave`.
+  - Output and scrolling, for the BR1 contract: `output_keeps_the_cursor_on_its_line` (live, then
+    pushed off the top and scrolled back to, then scrolled back and stable),
+    `output_keeps_the_selection_on_its_text`,
+    `output_between_a_key_and_its_frame_moves_nothing` (the daemon case),
+    `keys_faster_than_frames_never_lose_the_cursor`, `the_rows_scrolled_count_may_wrap` (base
+    `u32::MAX - 1`), `without_a_count_the_viewport_still_follows`,
+    `the_wheel_leaves_the_cursor_until_a_key`, `a_selection_partly_out_of_view_is_clipped`.
+- **Core `workspace::tests::commands::copy_mode` (4).** `copy_mode_toggles_on_the_focused_terminal`,
+  `copy_mode_needs_a_drawn_terminal`, `copy_mode_reveals_the_panes_behind_changes`,
+  `copy_mode_waits_for_the_epoch`.
+- **Core tests updated.**
+  - `commands::tests::gpui_only_commands_have_mac_chords`: CopyMode has `(X, ⌘⇧)`, hint `⇧⌘X`,
+    and no egui command or view key shares it.
+  - `features::tests::gpui_only_commands_each_have_a_flag` (14 flags).
+  - `keybindings::tests::ids_are_pinned` (+`copy_mode`).
+  - `state::tests::terminal_state_defaults_match_view`.
+- **gpui, written and cross-clippy'd, run on the Mac.**
+  - New `tests/copy_mode.rs` (12 tests):
+    - `copy_mode_starts_at_the_terminal_cursor_and_moves`
+    - `copy_mode_keys_never_reach_the_session` (every motion, unknown keys, text, IME, ⌘V)
+    - `y_yanks_the_selection_to_the_clipboard_and_leaves` (also V/Enter and ⌘C)
+    - `y_without_a_selection_copies_nothing`
+    - `the_selection_is_drawn_with_the_selection_overlay`
+    - `escape_and_q_leave`
+    - `a_click_in_the_pane_leaves`
+    - `losing_the_focus_leaves`
+    - `the_session_ending_leaves`
+    - `slash_and_question_mark_open_the_find_bar`
+    - `moving_above_the_screen_scrolls_the_viewport`
+    - `shift_cmd_x_enters_copy_mode_and_marks_the_header` (the workspace: header mark, held ⇧⌘X
+      toggles once, palette, no PTY write)
+  - Lib tests: `terminal::input::tests::copy_keys_from_key_presses` and
+    `terminal::paint::tests::plan_copy_cursor_is_a_block_at_its_cell`.
+  - `tests/flows.rs::no_keys_reach_ptys_from_new_chords`: CopyMode has a chord, so the test
+    presses ⇧⌘X. It asserts copy mode is on, types `j k v y`, presses ⇧⌘X again and Esc, and
+    asserts no bytes reached any PTY. The test's final typing check still applies.
+  - `tests/launcher.rs` fire-once list (+CopyMode).
+
+## Gate (Windows; `CARGO_BUILD_JOBS=4`, `CARGO_INCREMENTAL=0`)
+
+The host target dir is `22nd-targets/f6`, reused because the disk has 3 GB free.
+
+- `cargo fmt --all -- --check`: root clean; `crates/app-gpui` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings`: `Finished`, no warnings.
+- `cargo test -p twenty2nd-core --no-fail-fast`: 885 passed, 8 failed. The 8 are the known G30
+  Windows failures: `a_tool_on_the_login_path_counts_as_installed_without_its_config_dir`,
+  `daemon_exe_is_sibling`, `shell_spec_adds_shim_env`, `lock_refuses_second_holder`,
+  `settings_fixture_round_trips_bytes`, `layout_fixture_round_trips_bytes`,
+  `layout_pane_cwd_is_optional`, `plan_covers_every_leaf_in_order`.
+- `cargo test -p twenty2nd-term`: 210 passed, 1 ignored (+1 and +6 in the other test binaries),
+  0 failed. The term crate is untouched.
+- gpui cross-clippy, in `crates/app-gpui`:
+  `CARGO_TARGET_DIR="D:/bai tap/22nd-targets/gpui-mac-check" cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings`.
+  Result: `Finished`, clean.
+- The Ghostty cross-clippy was not needed: `crates/term` is untouched.
+
+## Run on the Mac
+
+- In `crates/app-gpui`:
+  - `cargo test --test copy_mode`
+  - `cargo test --lib copy_keys_from_key_presses plan_copy_cursor_is_a_block_at_its_cell`
+  - `cargo test --test flows no_keys_reach_ptys_from_new_chords`
+  - `cargo test --test launcher` (fire-once list)
+  - the full `cargo test`, and the GPUI gate from the handoff
+- Core and term need nothing more on the Mac. Their tests ran here.
+
+## Mac hand check
+
+Do this once on the default engine (alacritty), then again with the Ghostty build (`--features
+ghostty` or the Ghostty setting).
+
+1. In a pane, run `seq 1 300`. Then:
+   - press ⇧⌘X. The header shows `COPY` and a block sits at the shell's cursor;
+   - press `k` a few times, then `Ctrl-u`. The view scrolls back and the block stays in view;
+   - press `g`. You are at line 1;
+   - press `G`. You are at the prompt.
+2. Press `g`, `w`, `v`, then `j` ×3 and `e`, then `y`. Copy mode ends and the mark goes. ⌘V in
+   another pane, or in TextEdit, pastes exactly the selected text.
+3. Press ⇧⌘X, then `V`, `g`, `G`, `y` (the whole scrollback). After a short scroll through it,
+   the paste holds every line from 1 to the prompt.
+4. With output arriving: run `while true; do date; sleep 0.3; done` in the pane. Press ⇧⌘X, `k`
+   ×5 and `v`, `k` ×2, then wait a few seconds. The block and the selection stay on the same
+   timestamps while new lines arrive; the view scrolls back to them once they would leave the
+   top. `y`, then paste: the same lines.
+5. Leaving:
+   - Each of these ends copy mode: Esc, `q`, a click in the pane, ⌘[ to another pane, a window
+     resize, `/` (the find bar opens with the cursor in its field).
+   - While copy mode is on, typing letters, Enter and ⌘V never reaches the shell.
+   - With a Japanese IME active, typing in copy mode shows no composition.
+6. Ask the owner: ⇧⌘X as the default chord, or move Show Changes off ⇧⌘C (an egui change) so copy
+   mode takes Rex's ⇧⌘C.
+
+## Left for later
+
+- Counts (`5j`), `gg` as two keys (`g` alone goes to the top), `f` / `t` / `%`, `W B E` big
+  words, `{ }`, `zz`, block (rectangular) selection, `o` to swap the selection's ends.
+- `/` and `?` hand off to the find bar but do not search backward, and `n` / `N` do not move copy
+  mode's cursor to the matches.
+- Leaving the screen's edge with `j`/`k` centres the cursor's line (core's `scroll_to` rule)
+  instead of scrolling one row.
+- The yank of a large selection over the daemon takes a frame per screen of rows it never saw.
+  Rows trimmed out of the scrollback meanwhile read as empty lines.
+- A scrollback clear (`CSI 3J`) during copy mode is not detected. The cursor may then sit on a
+  line that no longer exists until the next key snaps it into view.
+- Hints: the menu bar (F7) has no Copy Mode item. The pane header's mark has no tooltip.
