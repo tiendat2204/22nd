@@ -7,11 +7,12 @@
 //! (and `path_helper`) have reordered it.
 //!
 //! v2: with `TWENTY2ND_SHELL_MARKS=1` (set by core's `feature_env` when the shell-marks
-//! feature is on) the same startup also installs prompt marks: `precmd` emits OSC 133 `D;<status>`
-//! (only after a command ran), OSC 7 (`file://localhost<percent-encoded $PWD>`) and 133 `A`; a
-//! `%{..133;B..%}` suffix is re-applied to `PS1` on every `precmd`; `preexec` emits 133 `C`.
-//! Both hooks re-assert their position last. The marks stay off (no double emit) when the
-//! owner's own setup already emits OSC 133. Without the variable the script is the v1 one.
+//! feature is on; the wrapper reads and unsets it) the same startup also installs prompt marks:
+//! `precmd` emits OSC 133 `D;<status>` (only after a command ran) and OSC 7
+//! (`file://localhost<percent-encoded $PWD>`), and wraps `PS1` in `%{..133;A..%}` / `%{..133;B..%}`
+//! afresh on every `precmd`; `preexec` emits 133 `C`. Both hooks re-assert their position last.
+//! On every prompt the owner's `PS1` and hooks are checked, and the marks stand down (no double
+//! emit) once something else emits OSC 133. Without the variable the script is the v1 one.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -39,42 +40,48 @@ if [[ -n ${TWENTY2ND_SHIM_DIR-} ]]; then
   autoload -Uz add-zsh-hook && add-zsh-hook precmd _twenty2nd_path
 fi
 if [[ ${TWENTY2ND_SHELL_MARKS-} == 1 ]]; then
-  _twenty2nd_b=$'%{\e]133;B\a%}'
-  _twenty2nd_marks_first() {   # first hook: keeps the status of the command that just ran
-    _twenty2nd_status=$?
-    precmd_functions=(_twenty2nd_marks_first ${precmd_functions:#_twenty2nd_marks_first})
-  }
+  unset TWENTY2ND_SHELL_MARKS   # read once; children (and nested shells) do not see it
+  typeset -g _twenty2nd_off= _twenty2nd_ran= _twenty2nd_last=
+  typeset -g _twenty2nd_a=$'%{\e]133;A\a%}' _twenty2nd_b=$'%{\e]133;B\a%}'
   _twenty2nd_marks_precmd() {
-    setopt localoptions extendedglob noshwordsplit
-    local LC_ALL=C
-    if [[ -z ${_twenty2nd_off-} && -z ${_twenty2nd_seen-} ]]; then
-      _twenty2nd_seen=1   # first prompt, before our suffix exists: does the owner emit 133?
-      if [[ $PS1 == *'133;'* || -n ${(M)precmd_functions:#(__vsc_*|_ghostty_*|iterm2_*|__wezterm_*|_kitty_*)} ]]; then
-        _twenty2nd_off=1
-      fi
+    builtin local st=$?
+    builtin setopt localoptions extendedglob noshwordsplit
+    builtin local LC_ALL=C
+    # PS1 exactly as we left it: take our A prefix and B suffix off. Anything else was (re)built
+    # by the owner's setup since: look at it as it is (it may carry the owner's own marks).
+    if [[ -n $_twenty2nd_last && $PS1 == "$_twenty2nd_last" ]]; then
+      PS1=${PS1#"$_twenty2nd_a"}
+      PS1=${PS1%"$_twenty2nd_b"}
     fi
-    if [[ -n ${_twenty2nd_off-} ]]; then
-      precmd_functions=(${precmd_functions:#_twenty2nd_marks_(first|precmd)})
+    _twenty2nd_last=
+    # the owner already emits 133 (prompt marks in PS1, or a known integration hook): stand down
+    if [[ $PS1 == *$'\e]133;'* || -n ${(M)precmd_functions:#(__vsc_*|_ghostty_*|iterm2_*|__wezterm_*|_kitty_*|_ksi_*)} ]]; then
+      _twenty2nd_off=1
+      precmd_functions=(${precmd_functions:#_twenty2nd_marks_precmd})
       preexec_functions=(${preexec_functions:#_twenty2nd_marks_preexec})
       return
     fi
-    PS1=${PS1%"$_twenty2nd_b"}   # drop our suffix; the owner's setup may have rebuilt PS1
-    local out=
-    if [[ -n ${_twenty2nd_ran-} ]]; then out=$'\e]133;D;'$_twenty2nd_status$'\a'; fi
+    precmd_functions=(${precmd_functions:#_twenty2nd_marks_precmd} _twenty2nd_marks_precmd)   # stay last
+    # output may still be captured (p10k instant prompt): leave the prompt unmarked this time
+    [[ -t 1 ]] || return
+    builtin local out=
+    if [[ -n $_twenty2nd_ran ]]; then out=$'\e]133;D;'$st$'\a'; fi
     _twenty2nd_ran=
     out+=$'\e]7;file://localhost'${PWD//(#m)[^A-Za-z0-9_.~\/-]/%${(l:2::0:)$(( [##16] #MATCH ))}}$'\a'
-    out+=$'\e]133;A\a'
-    print -rn -- $out
-    PS1=$PS1$_twenty2nd_b
-    precmd_functions=(${precmd_functions:#_twenty2nd_marks_precmd} _twenty2nd_marks_precmd)   # stay last
+    if [[ -o promptpercent ]]; then
+      PS1=$_twenty2nd_a$PS1$_twenty2nd_b   # A and B always travel with the prompt
+      _twenty2nd_last=$PS1
+    else
+      out+=$'\e]133;A\a'
+    fi
+    builtin print -rn -- $out
   }
   _twenty2nd_marks_preexec() {
     _twenty2nd_ran=1
-    print -rn -- $'\e]133;C\a'
+    [[ -t 1 ]] && builtin print -rn -- $'\e]133;C\a'
     preexec_functions=(${preexec_functions:#_twenty2nd_marks_preexec} _twenty2nd_marks_preexec)
   }
   autoload -Uz add-zsh-hook
-  add-zsh-hook precmd _twenty2nd_marks_first
   add-zsh-hook precmd _twenty2nd_marks_precmd
   add-zsh-hook preexec _twenty2nd_marks_preexec
 fi

@@ -165,6 +165,15 @@ fn install_zsh_writes_wrapper_once() {
     );
 }
 
+extern "C" {
+    #[link_name = "kill"]
+    fn kill_raw(pid: i32, sig: i32) -> i32;
+}
+
+unsafe fn libc_kill(pid: i32) {
+    let _ = kill_raw(pid, 9);
+}
+
 fn have_zsh() -> bool {
     let ok = std::path::Path::new("/bin/zsh").exists();
     if !ok {
@@ -176,6 +185,11 @@ fn have_zsh() -> bool {
 /// Raw bytes of an interactive zsh (under `script` for a PTY) fed `lines`, with the wrapper's
 /// ZDOTDIR and `HOME=env.home`; the marks variable is set when `marks`.
 fn run_interactive(env: &Env, marks: bool, lines: &[&str]) -> Vec<u8> {
+    run_interactive_with(env, marks, &[], lines)
+}
+
+/// [`run_interactive`] plus extra environment variables. Killed after a 20 s deadline.
+fn run_interactive_with(env: &Env, marks: bool, extra: &[(&str, &str)], lines: &[&str]) -> Vec<u8> {
     use std::io::{Read, Write};
     let mut cmd = std::process::Command::new("/usr/bin/script");
     cmd.args(["-q", "/dev/null", "/bin/zsh", "-i"])
@@ -193,7 +207,14 @@ fn run_interactive(env: &Env, marks: bool, lines: &[&str]) -> Vec<u8> {
     if marks {
         cmd.env("TWENTY2ND_SHELL_MARKS", "1");
     }
+    cmd.envs(extra.iter().copied());
     let mut child = cmd.spawn().unwrap();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        // SAFETY: plain kill(2) on our own child; a recycled pid is not a concern in 20 s.
+        unsafe { libc_kill(pid as i32) };
+    });
     let mut out = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -219,6 +240,7 @@ fn marks_of(bytes: &[u8]) -> Vec<twenty2nd_term::ShellMark> {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn zshenv_v1_behaviour_without_env() {
     if !have_zsh() {
         return;
@@ -244,6 +266,7 @@ fn zshenv_v1_behaviour_without_env() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn zshenv_emits_marks_with_env() {
     if !have_zsh() {
         return;
@@ -283,17 +306,21 @@ fn zshenv_emits_marks_with_env() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn osc7_percent_encodes_spaces() {
     if !have_zsh() {
         return;
     }
     let env = setup();
     env.home_file(".zshrc", "");
-    let dir = env.home.join("my dir é%");
+    let dir = env.home.join("my dir é–%");
     fs::create_dir_all(&dir).unwrap();
-    let out = run_interactive(&env, true, &["cd 'my dir é%'"]);
+    let out = run_interactive_with(&env, true, &[("LANG", "en_US.UTF-8")], &["cd 'my dir é–%'"]);
     let text = String::from_utf8_lossy(&out);
-    assert!(text.contains("my%20dir%20%C3%A9%25\u{7}"), "{text:?}");
+    assert!(
+        text.contains("my%20dir%20%C3%A9%E2%80%93%25\u{7}"),
+        "{text:?}"
+    );
     assert!(text.contains("\u{1b}]7;file://localhost/"), "{text:?}");
     let cwds: Vec<_> = marks_of(&out)
         .into_iter()
@@ -310,6 +337,7 @@ fn osc7_percent_encodes_spaces() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn owners_own_133_emitter_is_not_doubled() {
     if !have_zsh() {
         return;
@@ -329,6 +357,7 @@ fn owners_own_133_emitter_is_not_doubled() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn owners_precmd_and_theme_prompt_survive() {
     if !have_zsh() {
         return;
@@ -345,5 +374,94 @@ fn owners_precmd_and_theme_prompt_survive() {
         "{text:?}"
     );
     assert!(text.contains("THEME> \u{1b}]133;B\u{7}"), "{text:?}");
+    assert!(text.contains("\u{1b}]133;A\u{7}THEME> "), "{text:?}");
     assert!(text.contains("]133;D;0"), "{text:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn hook_theme_gets_a_and_b_on_the_first_prompt() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(
+        ".zshrc",
+        "autoload -Uz add-zsh-hook\n_theme() { PS1='HOOK> ' }\nadd-zsh-hook precmd _theme\n",
+    );
+    let out = run_interactive(&env, true, &["true"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("\u{1b}]133;A\u{7}HOOK> \u{1b}]133;B\u{7}"),
+        "{text:?}"
+    );
+    let a = text.matches("]133;A").count();
+    assert_eq!(a, text.matches("]133;B").count(), "{text:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_133_emitter_set_in_a_hook_is_detected() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(
+        ".zshrc",
+        "autoload -Uz add-zsh-hook\n_theme() { PS1=$'%{\\e]133;A\\a%}HK> %{\\e]133;B\\a%}' }\nadd-zsh-hook precmd _theme\n",
+    );
+    let out = run_interactive(&env, true, &["true", "true"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("]133;D"), "{text:?}");
+    // the hook is added after ours, so ours ran once before it was seen: that prompt only
+    assert!(text.matches("]7;file://").count() <= 1, "{text:?}");
+    assert!(text.matches("]133;C").count() <= 1, "{text:?}");
+    assert_eq!(
+        text.matches("]133;A").count(),
+        text.matches("]133;B").count()
+    );
+    assert!(text.matches("]133;A").count() >= 3, "{text:?}");
+    // our wrapper left nothing around the owner's own marks
+    assert!(!text.contains("\u{7}\u{1b}]133;A\u{7}HK"), "{text:?}");
+    assert!(!text.contains("]133;B\u{7}\u{1b}]133;B"), "{text:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn colour_codes_with_133_are_not_an_emitter() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "PS1=$'%{\\e[38;5;133;1m%}> %{\\e[0m%}'\n");
+    let out = run_interactive(&env, true, &["true"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("]133;D;0"), "{text:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn warncreateglobal_users_see_no_warnings() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "setopt warncreateglobal\n");
+    let out = run_interactive(&env, true, &["true", "true"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("scalar parameter"), "{text:?}");
+    assert!(!text.contains("_twenty2nd"), "{text:?}");
+    assert!(text.contains("]133;D;0"), "{text:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn marks_variable_is_not_left_in_the_environment() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "");
+    let out = run_interactive(&env, true, &["print -r -- M=${+TWENTY2ND_SHELL_MARKS}="]);
+    assert!(String::from_utf8_lossy(&out).contains("M=0="));
 }
