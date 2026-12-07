@@ -928,7 +928,11 @@ fn copy_debug_info_copies_a_report_without_paths() {
         full_palette: true,
         ..Features::NONE
     });
-    r.core.home = Some(r.dir.path().join("home"));
+    let home = r.dir.path().join("home");
+    r.core.home = Some(home.clone());
+    // A theme id under the home dir: shown as `custom`, never as the path.
+    lock_settings(&r.core.settings).dark_theme =
+        home.join("themes").join("x").display().to_string();
     r.run(Command::ToggleChanges);
     let gen = r.core.changes_gen;
     let fx = r.run(Command::CopyDebugInfo);
@@ -947,6 +951,7 @@ fn copy_debug_info_copies_a_report_without_paths() {
         "epoch: 1".to_owned(),
         "repos: 1, worktrees: 2".to_owned(),
         "full_palette: true".to_owned(),
+        "dark_theme: custom".to_owned(),
     ] {
         assert!(text.contains(&want), "{want:?} missing from:\n{text}");
     }
@@ -956,6 +961,14 @@ fn copy_debug_info_copies_a_report_without_paths() {
     }
     assert_eq!(r.core.changes_gen, gen, "CHANGES untouched");
     assert!(r.core.changes.is_some());
+    // It names no session, so it works while the daemon's epoch is unknown (reconnecting).
+    r.core.epoch_pending = true;
+    let text = r
+        .core
+        .run_shortcut(Command::CopyDebugInfo)
+        .copy_text
+        .expect("the report while reconnecting");
+    assert!(text.contains("daemon: reconnecting"), "{text}");
 }
 
 /// F4: `keybindings.json` in the settings root, read with `Features::keybindings` only.

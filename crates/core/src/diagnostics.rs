@@ -4,8 +4,9 @@
 //!
 //! Privacy: the report names no path, worktree, repo, branch, account, email or token. It counts
 //! repos, worktrees and sessions; a lost connection's reason (it can hold a socket path) is left
-//! out; unknown `settings.json` keys are counted, never shown; and as a last guard every
-//! occurrence of the home dir is replaced with `~`.
+//! out; unknown `settings.json` keys are counted, never shown; a theme id shows only when it is
+//! a built-in or `imported-<slug>` id (else `custom`); and as a last guard the home dir, as a
+//! whole path, is replaced with `~`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -83,53 +84,78 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "repos: {}, worktrees: {}", f.repos, f.worktrees);
     let _ = writeln!(s, "features: {:?}", f.features);
 
-    let st = f.settings;
+    // Every field by name, no `..`: a new setting breaks the build here until it is listed
+    // (or left out on purpose, as `_`).
+    let Settings {
+        version,
+        scheme,
+        ui_text_size,
+        tab_bar_position,
+        tab_bar_behaviour,
+        status_on_tabs,
+        coloured_tab_icons,
+        pane_style,
+        pane_header,
+        active_outline,
+        inactive_dimming,
+        reopen_on_launch,
+        font_size,
+        improve_contrast,
+        cursor_style,
+        cursor_blink,
+        show_quota_in_status_bar,
+        quota_warning_level,
+        dark_theme,
+        light_theme,
+        tint_with_theme,
+        update_channel,
+        auto_update_check,
+        // Its tag and time say nothing a bug report needs.
+        last_update_check: _,
+        app_icon,
+        interface_style,
+        undo_close_secs,
+        codex_hook,
+        copy_on_select,
+        unreadable,
+        extra,
+    } = f.settings;
     let _ = writeln!(s, "settings:");
-    let _ = writeln!(s, "  version: {}", st.version);
-    let _ = writeln!(s, "  scheme: {:?}", st.scheme);
-    let _ = writeln!(s, "  ui_text_size: {:?}", st.ui_text_size);
-    let _ = writeln!(s, "  interface_style: {:?}", st.interface_style);
-    let _ = writeln!(s, "  dark_theme: {}", st.dark_theme);
-    let _ = writeln!(s, "  light_theme: {}", st.light_theme);
-    let _ = writeln!(s, "  tint_with_theme: {}", on(st.tint_with_theme));
+    let _ = writeln!(s, "  version: {version}");
+    let _ = writeln!(s, "  scheme: {scheme:?}");
+    let _ = writeln!(s, "  ui_text_size: {ui_text_size:?}");
+    let _ = writeln!(s, "  interface_style: {interface_style:?}");
+    let _ = writeln!(s, "  dark_theme: {}", theme_id(dark_theme));
+    let _ = writeln!(s, "  light_theme: {}", theme_id(light_theme));
+    let _ = writeln!(s, "  tint_with_theme: {}", on(*tint_with_theme));
+    let _ = writeln!(s, "  tab_bar: {tab_bar_position:?}, {tab_bar_behaviour:?}");
+    let _ = writeln!(s, "  status_on_tabs: {}", on(*status_on_tabs));
+    let _ = writeln!(s, "  coloured_tab_icons: {coloured_tab_icons:?}");
+    let _ = writeln!(s, "  pane_style: {pane_style:?}");
+    let _ = writeln!(s, "  pane_header: {pane_header:?}");
+    let _ = writeln!(s, "  active_outline: {active_outline:?}");
+    let _ = writeln!(s, "  inactive_dimming: {inactive_dimming:?}");
+    let _ = writeln!(s, "  font_size: {font_size}");
+    let _ = writeln!(s, "  improve_contrast: {}", on(*improve_contrast));
+    let _ = writeln!(s, "  cursor: {cursor_style:?}, blink {}", on(*cursor_blink));
+    let _ = writeln!(s, "  copy_on_select: {}", on(*copy_on_select));
+    let _ = writeln!(s, "  reopen_on_launch: {}", on(*reopen_on_launch));
     let _ = writeln!(
         s,
-        "  tab_bar: {:?}, {:?}",
-        st.tab_bar_position, st.tab_bar_behaviour
-    );
-    let _ = writeln!(s, "  status_on_tabs: {}", on(st.status_on_tabs));
-    let _ = writeln!(s, "  coloured_tab_icons: {:?}", st.coloured_tab_icons);
-    let _ = writeln!(s, "  pane_style: {:?}", st.pane_style);
-    let _ = writeln!(s, "  pane_header: {:?}", st.pane_header);
-    let _ = writeln!(s, "  active_outline: {:?}", st.active_outline);
-    let _ = writeln!(s, "  inactive_dimming: {:?}", st.inactive_dimming);
-    let _ = writeln!(s, "  font_size: {}", st.font_size);
-    let _ = writeln!(s, "  improve_contrast: {}", on(st.improve_contrast));
-    let _ = writeln!(
-        s,
-        "  cursor: {:?}, blink {}",
-        st.cursor_style,
-        on(st.cursor_blink)
-    );
-    let _ = writeln!(s, "  reopen_on_launch: {}", on(st.reopen_on_launch));
-    let _ = writeln!(
-        s,
-        "  quota: status bar {}, warn at {}%",
-        on(st.show_quota_in_status_bar),
-        st.quota_warning_level
+        "  quota: status bar {}, warn at {quota_warning_level}%",
+        on(*show_quota_in_status_bar)
     );
     let _ = writeln!(
         s,
-        "  updates: {:?}, auto check {}",
-        st.update_channel,
-        on(st.auto_update_check)
+        "  updates: {update_channel:?}, auto check {}",
+        on(*auto_update_check)
     );
-    let _ = writeln!(s, "  app_icon: {:?}", st.app_icon);
-    let _ = writeln!(s, "  undo_close_secs: {}", st.undo_close_secs);
-    let _ = writeln!(s, "  codex_hook: {}", on(st.codex_hook));
-    let _ = writeln!(s, "  unreadable: {}", st.unreadable);
+    let _ = writeln!(s, "  app_icon: {app_icon:?}");
+    let _ = writeln!(s, "  undo_close_secs: {undo_close_secs}");
+    let _ = writeln!(s, "  codex_hook: {}", on(*codex_hook));
+    let _ = writeln!(s, "  unreadable: {unreadable}");
     // Their values could be anything (a newer build's, or the owner's): counted only.
-    let _ = writeln!(s, "  unknown keys: {}", st.extra.len());
+    let _ = writeln!(s, "  unknown keys: {}", extra.len());
 
     let n = f.notify;
     let _ = writeln!(s, "notify:");
@@ -172,8 +198,29 @@ fn channels(c: Channels) -> String {
     }
 }
 
-/// `text` with every occurrence of `home` replaced by `~` (a root or blank home is left alone:
-/// replacing it would garble the text, not hide anything).
+/// A theme id as the report shows it: a built-in id, or `imported-<slug>` (lower-case ASCII
+/// letters, digits and `-`, as `theme_store` makes them); anything else (a hand-edited path,
+/// a line break) is `custom`.
+fn theme_id(id: &str) -> &str {
+    let builtin = twenty2nd_design::themes::builtins()
+        .iter()
+        .any(|d| d.id == id);
+    let imported = id.strip_prefix("imported-").is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    if builtin || imported {
+        id
+    } else {
+        "custom"
+    }
+}
+
+/// `text` with `home` replaced by `~` wherever it is a whole path: followed by `/`, `\`, a line
+/// end or the end of the text (so `/Users/al` leaves `/Users/alice` alone). A root or blank
+/// home is left alone: replacing it would garble the text, not hide anything.
 fn redact_home(text: String, home: Option<&Path>) -> String {
     let Some(h) = home.and_then(Path::to_str) else {
         return text;
@@ -182,7 +229,17 @@ fn redact_home(text: String, home: Option<&Path>) -> String {
     if h.len() < 2 {
         return text;
     }
-    text.replace(h, "~")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(h) {
+        let after = &rest[at + h.len()..];
+        let whole = after.is_empty() || after.starts_with(['/', '\\', '\n']);
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "~" } else { h });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 impl WorkspaceCore {
@@ -300,8 +357,45 @@ mod tests {
             assert!(!text.contains(bad), "{bad:?} leaked into:\n{text}");
         }
         assert!(text.contains("daemon: running, lost"), "{text}");
-        assert!(text.contains("dark_theme: ~/themes/mine"), "{text}");
+        assert!(text.contains("dark_theme: custom"), "{text}");
         assert!(text.contains("unknown keys: 3"), "{text}");
+    }
+
+    /// Only a built-in id or an `imported-<slug>` id is shown; any other text (a path, a
+    /// line break, upper case) is `custom`.
+    #[test]
+    fn theme_ids_are_builtin_imported_or_custom() {
+        let builtin = twenty2nd_design::themes::builtins()[0].id;
+        assert_eq!(theme_id(builtin), builtin);
+        assert_eq!(theme_id("imported-dracula-2"), "imported-dracula-2");
+        for other in [
+            "",
+            "imported-",
+            "imported-Dracula",
+            "imported-x/y",
+            "/Volumes/Work/jdoe/themes/x",
+            "22nd-dark\nfake: line",
+            "mine",
+        ] {
+            assert_eq!(theme_id(other), "custom", "{other:?}");
+        }
+        let settings = Settings {
+            light_theme: "imported-paper-2".into(),
+            dark_theme: "x\nos: fake".into(),
+            ..Settings::default()
+        };
+        let notify = NotifyConfig::default();
+        let home = PathBuf::from(HOME);
+        let text = report(&facts(
+            &settings,
+            &notify,
+            &ConnectionState::Connected,
+            &home,
+        ));
+        assert!(text.contains("light_theme: imported-paper-2"), "{text}");
+        assert!(text.contains("dark_theme: custom"), "{text}");
+        assert!(!text.contains("os: fake"), "{text}");
+        assert!(text.contains("copy_on_select: off"), "{text}");
     }
 
     #[test]
@@ -312,6 +406,23 @@ mod tests {
         assert_eq!(
             redact_home("x /h/me/y".into(), Some(Path::new("/h/me/"))),
             "x ~/y"
+        );
+    }
+
+    /// The home is replaced only as a whole path segment: followed by a separator, a line end
+    /// or the end of the text.
+    #[test]
+    fn redaction_respects_segment_boundaries() {
+        let home = Some(Path::new("/Users/al"));
+        assert_eq!(
+            redact_home("/Users/alice/x /Users/al/y".into(), home),
+            "/Users/alice/x ~/y"
+        );
+        assert_eq!(redact_home("a: /Users/al".into(), home), "a: ~");
+        assert_eq!(redact_home("a: /Users/al\nb".into(), home), "a: ~\nb");
+        assert_eq!(
+            redact_home(r"C:\Users\al\x".into(), Some(Path::new(r"C:\Users\al"))),
+            r"~\x"
         );
     }
 }

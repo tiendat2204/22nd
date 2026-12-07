@@ -262,13 +262,15 @@ impl WorkspaceCore {
     /// (only Settings and the font size name no session) or the launcher is open (it keeps
     /// the keys: ⌘T / ⌘K close it, the rest do nothing).
     pub fn run_shortcut(&mut self, command: Command) -> Effects {
-        // Settings and the font size name no session: they work while reconnecting.
+        // Settings, the font size and the debug report name no session: they work while
+        // reconnecting.
         let sessionless = matches!(
             command,
             Command::OpenSettings
                 | Command::TermFontBigger
                 | Command::TermFontSmaller
                 | Command::ReloadKeybindings
+                | Command::CopyDebugInfo
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();
