@@ -22,6 +22,7 @@ use twenty2nd_core::daemon::wiring::{Args, DaemonFailure, FailureKind, Wiring};
 pub use twenty2nd_core::fake_backend::FakeBackend;
 use twenty2nd_gpui::app::{self, Boot, MainWindow, Quitting, Refused};
 use twenty2nd_gpui::ime_probe::{self, ImeStep};
+use twenty2nd_gpui::shell::ShellServices;
 use twenty2nd_gpui::stage::{Begin, Root};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{SessionId, SessionInfo};
@@ -139,7 +140,14 @@ impl Harness {
             default_root: self.default_root,
             begin: Box::new(move |_, _| begin),
         };
-        self.cx.update(|cx| app::start(boot, cx));
+        // Nothing leaves the process: no accounts (they would read `$HOME`), no update
+        // source, inert notifications (a test may set its own services first).
+        self.cx.update(|cx| {
+            if !cx.has_global::<ShellServices>() {
+                cx.set_global(ShellServices::offline());
+            }
+            app::start(boot, cx)
+        });
         self.cx.run_until_parked();
         let main = self
             .cx
@@ -436,6 +444,15 @@ impl Harness {
         self.run_until_idle();
     }
 
+    /// [`Self::advance`] by `d` past the real clock: the fake clock first catches up with
+    /// the real time that went by (the core stamps changes with `Instant::now()`, the shell's
+    /// pump runs on the executor's clock), so what the core made due `d` from now is due.
+    pub fn advance_synced(&mut self, d: Duration) {
+        let fake = self.cx.executor().now();
+        let lag = std::time::Instant::now().saturating_duration_since(fake);
+        self.advance(d + lag);
+    }
+
     /// Frames the root view rendered.
     pub fn render_count(&self) -> u64 {
         let root = self.root.expect("open() first");
@@ -583,5 +600,227 @@ impl Harness {
     /// The window the platform has as active (key).
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
         self.cx.read(|cx| cx.active_window())
+    }
+}
+
+/// G5a: the workspace shell over a memory workspace and the fake daemon.
+impl Harness {
+    /// The rig's workspace: repo `app` at `/r/app` (main) and `/r/app-x` (branch `x`).
+    pub fn memory_ws() -> Arc<twenty2nd_client::MemoryWorkspace> {
+        use twenty2nd_client::{Repo, RepoKind, Worktree};
+        let wt = |path: &str, branch: &str, is_main: bool| Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "0".into(),
+            is_main,
+            locked: false,
+            prunable: false,
+        };
+        Arc::new(MemoryWorkspace::new(vec![(
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+        )]))
+    }
+
+    /// A wiring on the fake daemon over `ws`: the epoch is the fake's (epoch 1 unless the test
+    /// set one), commands scoped to it.
+    pub fn wiring_on(&self, ws: Arc<dyn Workspace>) -> Wiring {
+        use twenty2nd_core::fake_backend::ScopedFake;
+        if lock(&self.backend.epoch).is_none() {
+            self.backend.set_epoch(Some(1));
+        }
+        let backend: Arc<dyn Backend> = self.backend.clone();
+        let epoch_of = Arc::clone(&self.backend);
+        let scope_of = Arc::clone(&self.backend);
+        Wiring {
+            backend,
+            ws,
+            epoch: Arc::new(move || *lock(&epoch_of.epoch)),
+            scope: Arc::new(move |epoch| {
+                Arc::new(ScopedFake {
+                    inner: Arc::clone(&scope_of),
+                    epoch,
+                }) as Arc<dyn Backend>
+            }),
+            banner: None,
+            in_process: false,
+        }
+    }
+
+    /// The whole app over `ws`, made the key window, waiting (real time) for the core to
+    /// start and select its first worktree.
+    pub fn open_workspace(&mut self, ws: Arc<dyn Workspace>) {
+        let wiring = self.wiring_on(ws);
+        self.open_with(Begin::Ready(wiring));
+        self.set_window_active(true);
+        self.wait_core("the workspace starts", |c| c.started);
+    }
+
+    /// [`Self::open_workspace`] on [`Self::memory_ws`], with its first shell in.
+    pub fn open_rig(&mut self) {
+        self.open_workspace(Self::memory_ws());
+        self.wait_core("the first shell", |c| {
+            c.pending_spawns.is_empty() && !c.infos.is_empty()
+        });
+        self.settle();
+    }
+
+    pub fn shell(&mut self) -> Entity<twenty2nd_gpui::shell::Shell> {
+        self.read(|root, _| root.shell()).expect("the shell runs")
+    }
+
+    /// Read the core.
+    pub fn core<R>(&mut self, f: impl FnOnce(&twenty2nd_core::workspace::WorkspaceCore) -> R) -> R {
+        let shell = self.shell();
+        self.cx.read(|cx| f(&shell.read(cx).core()))
+    }
+
+    /// Change the core, then let the shell draw.
+    pub fn core_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut twenty2nd_core::workspace::WorkspaceCore) -> R,
+    ) -> R {
+        let shell = self.shell();
+        let r = self.cx.update(|cx| {
+            let r = f(&mut shell.read(cx).core_mut());
+            shell.update(cx, |_, cx| cx.notify());
+            r
+        });
+        self.run_until_idle();
+        r
+    }
+
+    /// What the shell's last frame drew.
+    pub fn frame(&mut self) -> twenty2nd_gpui::shell::ShellFrame {
+        let shell = self.shell();
+        self.cx.read(|cx| shell.read(cx).last_frame().clone())
+    }
+
+    /// Let the core's jobs land (real time) and the pump run (both clocks), up to 15 s.
+    pub fn wait_core(
+        &mut self,
+        what: &str,
+        f: impl Fn(&twenty2nd_core::workspace::WorkspaceCore) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            self.advance_synced(Duration::from_millis(5));
+            if self.core(&f) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Let in-flight jobs finish and the pump settle (≈ 300 ms real time).
+    pub fn settle(&mut self) {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(10));
+            self.advance_synced(Duration::from_millis(1));
+        }
+    }
+
+    /// The selected worktree's group ids, focused group, and each group's active tab's panes.
+    pub fn groups(&mut self) -> Vec<(twenty2nd_core::workspace::groups::GroupId, usize)> {
+        self.core(|c| {
+            let wt = c
+                .layout
+                .selected
+                .as_ref()
+                .and_then(|s| c.layout.worktrees.get(s));
+            wt.map(|w| w.groups().iter().map(|g| (g.id, g.tabs.len())).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Bounds of a button the last frame recorded, by name.
+    pub fn button(&mut self, name: &str) -> twenty2nd_core::geom::Rect {
+        self.frame()
+            .button(name)
+            .unwrap_or_else(|| panic!("no button {name:?}"))
+            .1
+    }
+
+    /// Click the centre of a core rect.
+    pub fn click_rect(&mut self, r: twenty2nd_core::geom::Rect) {
+        let c = r.center();
+        self.click(c.x, c.y);
+    }
+}
+
+/// A `&'static str` for a debug selector made at run time (tests only).
+pub fn sel(s: impl Into<String>) -> &'static str {
+    Box::leak(s.into().into_boxed_str())
+}
+
+/// G5a: commands and drawing.
+impl Harness {
+    /// Dispatch `command`'s action to the focused element (as its key chord would).
+    pub fn command(&mut self, command: twenty2nd_core::commands::Command) {
+        let action = twenty2nd_gpui::keymap::action_for(command);
+        self.vcx()
+            .update(|window, cx| window.dispatch_action(action, cx));
+        self.run_until_idle();
+    }
+
+    /// From now on the app draws nothing (a hidden, occluded or minimised window): only
+    /// wakes and timers run.
+    pub fn stop_drawing(&mut self) {
+        self.cx.skip_drawing();
+    }
+
+    /// Frames the shell rendered.
+    pub fn shell_renders(&mut self) -> u64 {
+        let shell = self.shell();
+        self.cx.read(|cx| shell.read(cx).render_count())
+    }
+}
+
+/// G5a: settings and geometry.
+impl Harness {
+    /// Change the settings (as the Settings window does), then draw.
+    pub fn set_settings(&mut self, f: impl FnOnce(&mut twenty2nd_core::prefs::settings::Settings)) {
+        self.app(|cx| {
+            let store = twenty2nd_gpui::settings_store::SettingsStore::global(cx);
+            store.update(cx, |s, cx| s.update(cx, f));
+        });
+        self.run_until_idle();
+    }
+
+    /// The last frame's layout.
+    pub fn layout(&mut self) -> twenty2nd_gpui::shell::groups::Layout {
+        self.frame().layout.expect("a frame was drawn")
+    }
+
+    /// Drag with the left button from one core point to another.
+    pub fn drag_pos(&mut self, from: twenty2nd_core::geom::Pos2, to: twenty2nd_core::geom::Pos2) {
+        self.drag((from.x, from.y), (to.x, to.y));
+    }
+}
+
+/// G5a fix round 1.
+impl Harness {
+    /// Quit the app now (its quit handlers run, as on ⌘Q). The test keeps the Harness for
+    /// reading files; nothing else should be driven afterwards.
+    pub fn shutdown(&mut self) {
+        self.window = None;
+        self.cx.quit();
+    }
+
+    /// Open the whole app behind the daemon gate; a retry hands over `wiring`.
+    pub fn open_gate_then(&mut self, wiring: Wiring) {
+        let slot = Arc::new(Mutex::new(Some(wiring)));
+        let retry: ConnectFn = Arc::new(move |_, _| {
+            lock(&slot).take().ok_or_else(|| DaemonFailure {
+                kind: FailureKind::Unreachable,
+                message: "one retry only".into(),
+            })
+        });
+        self.open_gate(FailureKind::Unreachable, retry);
     }
 }

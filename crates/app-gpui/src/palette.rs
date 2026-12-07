@@ -158,6 +158,34 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     ];
     // G4: the sidebar.
     pairs.extend(crate::sidebar::contrast_pairs(theme));
+    // G5a: the workspace shell (title cell, tab capsules, pane headers, empty state).
+    pairs.extend([
+        ("title cell name", theme.fg, theme.bg),
+        ("title cell version", theme.dim, theme.bg),
+        ("tab title active", theme.fg, theme.card),
+        ("tab title", theme.dim, theme.surface),
+        ("tab title hovered", theme.fg, theme.surface),
+        ("bar menu entry", theme.fg, theme.card),
+        ("pane header title focused", theme.fg, theme.pane),
+        ("pane header title", theme.dim, theme.pane_inactive),
+        ("pane header running", theme.running, theme.pane),
+        (
+            "pane header running unfocused",
+            theme.running,
+            theme.pane_inactive,
+        ),
+        ("pane header waiting", theme.waiting, theme.pane),
+        (
+            "pane header waiting unfocused",
+            theme.waiting,
+            theme.pane_inactive,
+        ),
+        ("pane starting", theme.dim, theme.pane),
+        ("pane starting unfocused", theme.dim, theme.pane_inactive),
+        ("empty state prompt", theme.running, theme.pane),
+        ("empty state path", theme.dim, theme.pane),
+        ("empty state hint", theme.dim, theme.pane),
+    ]);
     pairs
 }
 

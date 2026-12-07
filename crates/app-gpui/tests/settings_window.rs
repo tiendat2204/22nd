@@ -18,10 +18,10 @@ use twenty2nd_core::prefs::settings::{
 };
 use twenty2nd_core::prefs::update_check::UpdateChannel;
 use twenty2nd_core::settings_nav::{FONT_SIZES, SHORTCUTS_LABELS};
+use twenty2nd_core::workspace::commands::SETTINGS_SAVE_DEBOUNCE as SAVE_DEBOUNCE;
 use twenty2nd_gpui::keymap::OpenLauncher;
 use twenty2nd_gpui::settings_store::SettingsStore;
 use twenty2nd_gpui::settings_window::pages::interface::glass_supported;
-use twenty2nd_gpui::settings_window::save::SAVE_DEBOUNCE;
 use twenty2nd_gpui::settings_window::{
     self as sw, DaemonRow, DaemonState, Page, SettingsHooks, SettingsView,
 };
@@ -442,7 +442,7 @@ fn interface_changes_apply_live_and_persist() {
     assert_eq!(settings(&mut h).tab_bar_behaviour, Visibility::OnHover);
     let file = h.paths().root.join("settings.json");
     assert!(!file.exists(), "saved only after the debounce");
-    h.advance(SAVE_DEBOUNCE + Duration::from_millis(50));
+    h.advance_synced(SAVE_DEBOUNCE + Duration::from_millis(50));
     let saved = Settings::load(&h.paths().root);
     assert_eq!(saved.scheme, Scheme::Light);
     assert_eq!(saved.tab_bar_position, TabBarPosition::Left);
@@ -466,7 +466,7 @@ fn unreadable_settings_are_never_saved_over() {
     });
     open_on(&mut h, Some(Page::Interface));
     h.click_on("colour-scheme-seg-2");
-    h.advance(SAVE_DEBOUNCE * 4);
+    h.advance_synced(SAVE_DEBOUNCE * 4);
     assert!(!h.paths().root.join("settings.json").exists());
 }
 
@@ -578,7 +578,7 @@ fn keep_awake_row_writes_notify_json() {
     };
     assert!(!saved.keep_awake);
     assert!(saved.notifications_enabled && saved.notify_claude && saved.notify_codex);
-    h.advance(SAVE_DEBOUNCE * 2);
+    h.advance_synced(SAVE_DEBOUNCE * 2);
     assert!(
         !root.join("settings.json").exists(),
         "settings.json untouched"

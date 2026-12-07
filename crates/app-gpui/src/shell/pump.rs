@@ -1,0 +1,177 @@
+//! The pump: what keeps `WorkspaceCore` going whether or not a frame is drawn (Review
+//! Focus 2). gpui draws nothing while the window is hidden, occluded or minimised, so the
+//! core is ticked from wakes (a job finished: the core's waker) and from one timer, never
+//! from `render`. Each turn:
+//! 1. `tick(now, window_active)` (sessions, epoch, accounts, start gate, notifications,
+//!    saves), then what the core leaves to the frontend outside drawing: the dialog's jobs
+//!    (`poll_dialog` → `apply_dialog_outcome`), CHANGES following the selection
+//!    (`changes_follow`), the selected worktree's diff stat (`want_diff`) and the Settings
+//!    window's state (`settings_shown`);
+//! 2. the views of sessions the core dropped go, and the tick's effects are applied;
+//! 3. the window is asked to draw only when what it shows changed (a fingerprint of the
+//!    models it draws), so an idle workspace renders nothing;
+//! 4. one pending timer at the tick's `repaint_after`; never a periodic one. (A Running
+//!    mark's spinner asks its own frames; the brief's spinner deadline is left out on
+//!    review, so the core is not ticked every 50 ms while one shows.)
+//!
+//! Time is the executor's clock: the real one in the app, the fake one in tests.
+
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Task, Window};
+use twenty2nd_core::models::clock::{local_time, now_unix};
+use twenty2nd_core::models::sidebar::SidebarModel;
+use twenty2nd_core::models::status::StatusModel;
+use twenty2nd_core::prefs::update_check::UpdateState;
+use twenty2nd_core::settings_nav::DaemonRow;
+use twenty2nd_core::workspace::layout::LayoutFile;
+use twenty2nd_core::workspace::pane_status::PaneStatus;
+use twenty2nd_core::workspace::WorkspaceCore;
+use twenty2nd_proto::{SessionId, SessionInfo};
+
+use super::Shell;
+
+/// What the window shows, as of a tick: when it changes the window draws again.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    layout: LayoutFile,
+    infos: Vec<SessionInfo>,
+    statuses: Vec<(SessionId, PaneStatus)>,
+    sidebar: SidebarModel,
+    status: StatusModel,
+    epoch_pending: bool,
+    dialog: bool,
+    launcher: bool,
+    changes_gen: u64,
+    terminals: Vec<SessionId>,
+}
+
+impl Seen {
+    fn of(core: &WorkspaceCore, window_active: bool) -> Seen {
+        let mut sidebar = core.sidebar_model();
+        // The reveal is taken by the frame that draws it: not a change on its own.
+        sidebar.reveal_selected = false;
+        // The clock moves only while someone can see it (as egui's minute repaint).
+        let (h, m) = if window_active {
+            let (h, m, _) = local_time();
+            (h, m)
+        } else {
+            (0, 0)
+        };
+        let status =
+            core.status_line_model(&sidebar, if window_active { now_unix() } else { 0 }, (h, m));
+        let mut statuses: Vec<_> = core.pane_statuses.iter().map(|(k, v)| (*k, *v)).collect();
+        statuses.sort_by_key(|(k, _)| *k);
+        let mut terminals: Vec<_> = core.terminal_ids().collect();
+        terminals.sort_unstable();
+        Seen {
+            layout: core.layout.clone(),
+            infos: core.infos.values().cloned().collect(),
+            statuses,
+            sidebar,
+            status,
+            epoch_pending: core.epoch_pending,
+            dialog: core.dialog.is_some(),
+            launcher: core.launcher.is_some(),
+            changes_gen: core.changes_gen,
+            terminals,
+        }
+    }
+}
+
+/// The pump's state (one per shell).
+#[derive(Default)]
+pub struct Pump {
+    /// The one pending timer and when it fires.
+    timer: Option<(Instant, Task<()>)>,
+    seen: Option<Seen>,
+    /// What the Settings window's hooks read, last turn (it redraws when they change).
+    settings_seen: Option<(UpdateState, DaemonRow)>,
+    /// Turns run so far (tests).
+    pub turns: u64,
+}
+
+/// A wake (a core job finished).
+pub fn on_wake(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    turn(shell, window, cx);
+}
+
+/// The timer fired.
+pub fn on_timer(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    shell.pump.timer = None;
+    turn(shell, window, cx);
+}
+
+/// One turn of the pump.
+pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    shell.pump.turns += 1;
+    let now = cx.background_executor().now();
+    let active = window.is_window_active();
+    let settings_page = crate::settings_window::shown_page(cx);
+    let (tick, removed, seen, settings_now) = shell.core.with_mut(|core| {
+        core.refresh_prefs();
+        // Settings is its own window here, never a sheet over this one.
+        core.settings_shown(false, settings_page);
+        let mut tick = core.tick(now, active);
+        let mut removed = std::mem::take(&mut tick.removed);
+        if let Some(outcome) = core.poll_dialog() {
+            // A dialog's outcome can drop terminals too (a deleted worktree's).
+            let before: Vec<SessionId> = core.terminal_ids().collect();
+            core.apply_dialog_outcome(outcome);
+            removed.extend(before.into_iter().filter(|id| core.terminal(*id).is_none()));
+        }
+        if core.changes.is_some() {
+            if let Some(d) = core.changes_follow(now) {
+                tick.repaint_after = Some(tick.repaint_after.map_or(d, |r| r.min(d)));
+            }
+        }
+        if let Some(sel) = core.layout.selected.clone() {
+            core.want_diff(&sel, active);
+        }
+        let settings_now = (core.updates.state(), core.daemon_row());
+        (tick, removed, Seen::of(core, active), settings_now)
+    });
+    // Views of sessions whose state the core dropped (this tick, or a dialog's outcome).
+    let removed = shell.drop_views(&removed);
+    let changed = shell.pump.seen.as_ref() != Some(&seen);
+    shell.pump.seen = Some(seen);
+    if shell.pump.settings_seen.as_ref() != Some(&settings_now) {
+        shell.pump.settings_seen = Some(settings_now);
+        cx.defer(crate::settings_window::refresh);
+    }
+    let effects = tick.effects.clone();
+    let mut notify = changed || removed || !tick.messages.is_empty();
+    if effects != Default::default() {
+        super::effects::apply(shell, effects, window, cx);
+        notify = true;
+    }
+    // Only the core's deadline: a Running mark's spinner asks its own frames (kit::spinner),
+    // so the pump does not tick the core at 50 ms while one shows (a deviation from the
+    // brief, which named the spinner's `wants_frame` too).
+    schedule(shell, tick.repaint_after, now, window, cx);
+    if notify {
+        cx.notify();
+    }
+}
+
+/// Keep one pending timer, at `after` from `now` (an earlier one already pending stays).
+fn schedule(
+    shell: &mut Shell,
+    after: Option<Duration>,
+    now: Instant,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) {
+    let Some(after) = after else {
+        return;
+    };
+    let at = now + after;
+    if shell.pump.timer.as_ref().is_some_and(|(due, _)| *due <= at) {
+        return;
+    }
+    let task = cx.spawn_in(window, async move |this, cx| {
+        cx.background_executor().timer(after).await;
+        this.update_in(cx, on_timer).ok();
+    });
+    shell.pump.timer = Some((at, task));
+}

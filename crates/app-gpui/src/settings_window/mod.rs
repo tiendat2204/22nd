@@ -10,7 +10,6 @@ pub mod hooks;
 pub mod nav;
 pub mod pages;
 pub mod rows;
-pub mod save;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -72,7 +71,8 @@ struct Host {
 
 impl Global for Host {}
 
-/// The keys, the global `OpenSettings` action, closing with the main window, and saving.
+/// The keys, the global `OpenSettings` action and closing with the main window. Saving is
+/// the workspace core's (`settings_changed`, its debounce), which the shell drives.
 pub fn install(data_root: &Path, cx: &mut App) {
     bind_keys(cx);
     cx.set_global(Host {
@@ -102,7 +102,6 @@ pub fn install(data_root: &Path, cx: &mut App) {
         }
     })
     .detach();
-    save::install(data_root.to_owned(), cx);
 }
 
 /// The window's options: `WINDOW_SIZE` centred, at least `MIN_SIZE`, transparent title bar with
@@ -198,7 +197,14 @@ fn forget(cx: &mut App) {
         let host = cx.global_mut::<Host>();
         host.handle = None;
         host.nav.borrow_mut().set_query("");
+        hooks::shown_changed(cx);
     }
+}
+
+/// The page the open window shows (`None`: closed).
+pub fn shown_page(cx: &App) -> Option<Page> {
+    handle(cx)?;
+    Some(cx.try_global::<Host>()?.nav.borrow().page())
 }
 
 /// Draw the open window again (a hook's state changed: an update check ended).
@@ -231,6 +237,8 @@ pub struct SettingsView {
     data_root: PathBuf,
     system_dark: bool,
     drawn: Drawn,
+    /// The page the last frame showed (a change tells the shell: `hooks::shown_changed`).
+    shown: Option<Page>,
     _subs: Vec<Subscription>,
 }
 
@@ -273,6 +281,7 @@ impl SettingsView {
             data_root,
             system_dark: appearance_is_dark(window.appearance()),
             drawn: Drawn::default(),
+            shown: None,
             _subs: subs,
         }
     }
@@ -390,6 +399,11 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.nav.borrow().page();
+        if self.shown != Some(page) {
+            self.shown = Some(page);
+            cx.defer(hooks::shown_changed);
+        }
         let theme = self.theme(cx);
         set_current(theme);
         let daemon = hooks::daemon_row(cx);

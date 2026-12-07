@@ -459,3 +459,40 @@ fn agent_badge_per_state() {
     assert_eq!(agent_badge(PaneStatus::Idle), Some(AgentState::Idle));
     assert_eq!(agent_badge(PaneStatus::None), None);
 }
+
+#[test]
+fn the_sidebar_reveal_is_taken_once() {
+    let mut r = Rig::new();
+    r.run(Command::NextWorktree);
+    assert!(r.core.sidebar_model().reveal_selected);
+    assert!(
+        r.core.take_reveal(),
+        "the frame that draws the model scrolls"
+    );
+    assert!(!r.core.take_reveal(), "and only that one");
+    assert!(!r.core.sidebar_model().reveal_selected);
+}
+
+#[test]
+fn settings_shown_owns_the_sheet_and_cancels_a_band_off_the_accounts_page() {
+    use crate::settings_nav::Page;
+    use twenty2nd_accounts::Tool;
+    let mut r = Rig::new();
+    r.core.settings_shown(true, Some(Page::Accounts));
+    assert!(r.core.settings_sheet);
+    r.core.accounts.view_mut().start_add(Tool::Claude);
+    assert!(
+        r.core.accounts_band_here(),
+        "a sheet's band takes this window's keys"
+    );
+    r.core.settings_shown(true, Some(Page::Accounts));
+    assert!(r.core.accounts.has_dialog(), "the band stays on its page");
+    r.core.settings_shown(false, Some(Page::Accounts));
+    assert!(!r.core.settings_sheet && !r.core.accounts_band_here());
+    assert!(r.core.accounts.has_dialog());
+    r.core.settings_shown(false, Some(Page::General));
+    assert!(!r.core.accounts.has_dialog(), "leaving the page cancels it");
+    r.core.accounts.view_mut().start_add(Tool::Codex);
+    r.core.settings_shown(false, None);
+    assert!(!r.core.accounts.has_dialog(), "closing Settings cancels it");
+}

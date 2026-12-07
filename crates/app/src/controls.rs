@@ -4,58 +4,15 @@
 
 use eframe::egui::{self, Align, Layout, Rect, Response, Ui, UiBuilder};
 
-use twenty2nd_ui::icons::Icon;
-use twenty2nd_ui::plate::{PlateButton, Variant};
+use twenty2nd_ui::plate::PlateButton;
 
-/// What a button does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    // primary: the one step forward
-    CreateWorktree,
-    AddRepo,
-    AddAccount,
-    // secondary
-    Cancel,
-    // destructive: loses data or kills work
-    DeleteWorktree,
-    RemoveAccount,
-    StopAgentTerminal,
-    // ghost: inline row actions and hints
-    AddRepoRow,
-    // icon-only
-    NewTab,
-    CloseTab,
-    /// A narrow bar's `…`: the bar's buttons in a menu.
-    GroupMenu,
-    NewWorktreeRow,
-    RefreshIcon,
-    // icon-only·danger: close with a running agent, row-hover delete
-    CloseTabWithAgent,
-    DeleteWorktreeRow,
-}
-
-/// Variant, icon and label of `action`'s plate.
-pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
-    use Action as A;
-    use Variant as V;
-    match action {
-        A::CreateWorktree => (V::Primary, Icon::GitBranchPlus, "create"),
-        A::AddRepo => (V::Primary, Icon::FolderPlus, "add repo"),
-        A::AddAccount => (V::Primary, Icon::UserPlus, "add account"),
-        A::Cancel => (V::Secondary, Icon::X, "cancel"),
-        A::DeleteWorktree => (V::Destructive, Icon::Trash2, "delete"),
-        A::RemoveAccount => (V::Destructive, Icon::UserX, "remove"),
-        A::StopAgentTerminal => (V::Destructive, Icon::CircleStop, "stop"),
-        A::AddRepoRow => (V::Ghost, Icon::FolderPlus, "add repo"),
-        A::NewTab => (V::IconOnly, Icon::Plus, "new tab"),
-        A::CloseTab => (V::IconOnly, Icon::X, "close tab"),
-        A::GroupMenu => (V::IconOnly, Icon::Ellipsis, "group actions"),
-        A::NewWorktreeRow => (V::IconOnly, Icon::GitBranchPlus, "new worktree"),
-        A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
-        A::CloseTabWithAgent => (V::IconOnlyDanger, Icon::X, "close tab"),
-        A::DeleteWorktreeRow => (V::IconOnlyDanger, Icon::Trash2, "delete worktree"),
-    }
-}
+/// The tab bar's icon buttons and tooltips (core's table).
+pub use twenty2nd_core::models::controls::{
+    bar_tools, new_tab_tool, Tool, CLOSE_TAB_TIP, GROUP_MENU_TIP, NEW_TAB_TIP,
+};
+/// What a button does, and its plate's variant, icon and label (the table lives in core, so
+/// both frontends draw the same buttons).
+pub use twenty2nd_core::models::controls::{spec, Action};
 
 /// The plate for `action`, with `label` instead of the default one when given.
 pub fn plate(action: Action, label: Option<&str>) -> PlateButton<'_> {
@@ -89,59 +46,4 @@ pub fn in_rect<R>(
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
     child.set_clip_rect(clip);
     add(&mut child)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The README's FUNCTION → VARIANT / ICON table.
-    #[test]
-    fn variants_follow_the_readme_table() {
-        use Action as A;
-        use Variant as V;
-        let cases = [
-            (A::CreateWorktree, V::Primary, Icon::GitBranchPlus),
-            (A::AddRepo, V::Primary, Icon::FolderPlus),
-            (A::AddAccount, V::Primary, Icon::UserPlus),
-            (A::Cancel, V::Secondary, Icon::X),
-            (A::DeleteWorktree, V::Destructive, Icon::Trash2),
-            (A::RemoveAccount, V::Destructive, Icon::UserX),
-            (A::StopAgentTerminal, V::Destructive, Icon::CircleStop),
-            (A::AddRepoRow, V::Ghost, Icon::FolderPlus),
-            (A::NewTab, V::IconOnly, Icon::Plus),
-            (A::CloseTab, V::IconOnly, Icon::X),
-            (A::CloseTabWithAgent, V::IconOnlyDanger, Icon::X),
-            (A::DeleteWorktreeRow, V::IconOnlyDanger, Icon::Trash2),
-        ];
-        for (action, variant, icon) in cases {
-            let (v, i, _) = spec(action);
-            assert_eq!((v, i), (variant, icon), "{action:?}");
-        }
-    }
-
-    /// Red only where work or data is lost.
-    #[test]
-    fn only_losing_actions_are_red() {
-        use Action as A;
-        let red = [
-            A::DeleteWorktree,
-            A::RemoveAccount,
-            A::StopAgentTerminal,
-            A::CloseTabWithAgent,
-            A::DeleteWorktreeRow,
-        ];
-        for a in red {
-            assert!(matches!(
-                spec(a).0,
-                Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
-            ));
-        }
-        for a in [A::Cancel, A::AddRepo, A::NewTab] {
-            assert!(!matches!(
-                spec(a).0,
-                Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
-            ));
-        }
-    }
 }

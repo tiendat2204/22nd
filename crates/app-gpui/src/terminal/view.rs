@@ -1,6 +1,8 @@
 //! The terminal pane entity: draws one session of a `Backend` through [`TerminalElement`]. It
-//! owns no session logic: until G5a it keeps the session's [`TerminalState`]; G5a moves that
-//! into `WorkspaceCore` and the view reads and writes it there.
+//! owns no session logic. In the workspace its [`TerminalState`] lives in `WorkspaceCore`
+//! (`core.terminal(id)`, made by the shell with `terminal_or_insert`): the view reads and writes
+//! it there, so the core's epoch and close logic (which drop states) and the shell (which drops
+//! the views of dropped states) agree. Standalone (tests) the view keeps its own state.
 //!
 //! Per frame (the element's prepaint calls [`TerminalView::prepare`]): measure the cell once per
 //! font size, fit the grid to the pane and resize the session only when the grid changes
@@ -114,9 +116,40 @@ pub struct GridScene {
     pub colors: SceneColors,
 }
 
+pub use crate::shared_core::SharedCore;
+
+/// Where a view's [`TerminalState`] lives.
+enum Home {
+    /// Its own (standalone views); `None` only while a method has it out.
+    Own(Option<Box<TerminalState>>),
+    /// `core.terminal(id)`; gone once the core drops the session.
+    Core(SharedCore),
+}
+
+/// A read of the view's state: its own, or the core's (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub enum StateRef<'a> {
+    Own(&'a TerminalState),
+    Core(std::cell::Ref<'a, TerminalState>),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl std::ops::Deref for StateRef<'_> {
+    type Target = TerminalState;
+    fn deref(&self) -> &TerminalState {
+        match self {
+            StateRef::Own(s) => s,
+            StateRef::Core(r) => r,
+        }
+    }
+}
+
 pub struct TerminalView {
     backend: Arc<dyn Backend>,
-    state: TerminalState,
+    id: SessionId,
+    home: Home,
+    /// What [`Self::state`] shows once the core has dropped the session (its view goes next).
+    gone: TerminalState,
     focus: FocusHandle,
     /// The caller's pane focus.
     focused: bool,
@@ -130,8 +163,6 @@ pub struct TerminalView {
     clock_zero: Instant,
     /// Repaints at each blink phase change, while blinking.
     blink: Option<Task<()>>,
-    /// The find bar, while open (G7 mounts its field; the view draws its matches).
-    find: Option<FindBar>,
     renders: u64,
     frame: FrameInfo,
     waker: Waker,
@@ -161,10 +192,31 @@ impl TerminalView {
     ) -> Self {
         let mut state = TerminalState::new(id);
         state.set_platform(platform);
+        Self::with_home(backend, id, Home::Own(Some(Box::new(state))), cx)
+    }
+
+    /// The view of session `id` whose state is `core.terminal(id)` (the shell makes it first).
+    pub fn in_core(
+        core: SharedCore,
+        backend: Arc<dyn Backend>,
+        id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_home(backend, id, Home::Core(core), cx)
+    }
+
+    fn with_home(
+        backend: Arc<dyn Backend>,
+        id: SessionId,
+        home: Home,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let waker = waker_for(cx, |_: &mut TerminalView, cx| cx.notify());
         TerminalView {
             backend,
-            state,
+            id,
+            home,
+            gone: TerminalState::new(id),
             focus: cx.focus_handle(),
             focused: false,
             window_active: true,
@@ -172,7 +224,6 @@ impl TerminalView {
             origin: gpui::Point::default(),
             clock_zero: cx.background_executor().now(),
             blink: None,
-            find: None,
             renders: 0,
             frame: FrameInfo::default(),
             waker,
@@ -190,12 +241,51 @@ impl TerminalView {
         &self.ime
     }
 
-    pub fn state(&self) -> &TerminalState {
-        &self.state
+    /// The session this view draws.
+    pub fn session(&self) -> SessionId {
+        self.id
     }
 
-    pub fn state_mut(&mut self) -> &mut TerminalState {
-        &mut self.state
+    /// The session's state held for reading (tests; the view itself reads through
+    /// [`Self::read_state`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn state(&self) -> StateRef<'_> {
+        match &self.home {
+            Home::Own(Some(s)) => StateRef::Own(s),
+            Home::Own(None) => StateRef::Own(&self.gone),
+            Home::Core(core) => std::cell::Ref::filter_map(core.peek(), |c| c.terminal(self.id))
+                .map_or(StateRef::Own(&self.gone), StateRef::Core),
+        }
+    }
+
+    /// Read the session's state for one step (the stale `gone` one once the core dropped it).
+    pub fn read_state<R>(&self, f: impl FnOnce(&TerminalState) -> R) -> R {
+        match &self.home {
+            Home::Own(Some(s)) => f(s),
+            Home::Own(None) => f(&self.gone),
+            Home::Core(core) => core.with(|c| f(c.terminal(self.id).unwrap_or(&self.gone))),
+        }
+    }
+
+    /// Run `f` with the view and its state (`None` once the core dropped the session). Never
+    /// nested: the helpers it calls take the state as a parameter.
+    fn with_state<R>(&mut self, f: impl FnOnce(&mut Self, &mut TerminalState) -> R) -> Option<R> {
+        match &mut self.home {
+            Home::Own(slot) => {
+                let mut st = slot.take()?;
+                let r = f(self, &mut st);
+                if let Home::Own(slot) = &mut self.home {
+                    *slot = Some(st);
+                }
+                Some(r)
+            }
+            Home::Core(core) => {
+                // The SharedCore rule: `f` never reaches the core or another view.
+                let core = core.clone();
+                let id = self.id;
+                core.with_mut(|c| c.terminal_mut(id).map(|st| f(self, st)))
+            }
+        }
     }
 
     /// The waker that repaints this view (the parser wakeup goes here).
@@ -203,18 +293,15 @@ impl TerminalView {
         self.waker.clone()
     }
 
-    /// The find bar, while open.
-    pub fn find(&self) -> Option<&FindBar> {
-        self.find.as_ref()
-    }
-
-    pub fn find_mut(&mut self) -> Option<&mut FindBar> {
-        self.find.as_mut()
-    }
-
-    /// Open (`Some`) or close (`None`) the find bar; its matches are highlighted.
+    /// Open (`Some`) or close (`None`) the find bar (`state.find`); its matches are
+    /// highlighted.
     pub fn set_find(&mut self, find: Option<FindBar>) {
-        self.find = find;
+        self.with_state(|_, st| st.find = find);
+    }
+
+    /// The find bar is open.
+    pub fn has_find(&self) -> bool {
+        self.read_state(|s| s.find.is_some())
     }
 
     /// The caller focused or unfocused this pane.
@@ -235,23 +322,25 @@ impl TerminalView {
 
     /// See [`TerminalState::set_pane`].
     pub fn set_pane(&mut self, surface: Rgba, level: f32, pad: f32) {
-        self.state.set_pane(surface, level, pad);
+        self.with_state(|_, st| st.set_pane(surface, level, pad));
     }
 
     /// Font size, contrast and cursor from the settings. The caller notifies (`cx.notify()`):
     /// the next frame applies it, and starts or stops the blink timer.
     pub fn set_look(&mut self, look: TermLook) {
-        self.state.set_look(look);
+        self.with_state(|_, st| st.set_look(look));
     }
 
     /// The font size (clamped to the settings' range); the grid follows on the next frame,
     /// which the caller asks for (`cx.notify()`).
     pub fn set_font_size(&mut self, pt: f32) {
-        let look = TermLook {
-            font_size: pt,
-            ..self.state.look
-        };
-        self.state.set_look(look);
+        self.with_state(|_, st| {
+            let look = TermLook {
+                font_size: pt,
+                ..st.look
+            };
+            st.set_look(look);
+        });
     }
 
     /// The cell last measured.
@@ -275,7 +364,12 @@ impl TerminalView {
     }
 
     fn blink_on(&self) -> bool {
-        self.state.look.blink && self.focused && self.window_active
+        self.blink_allowed(self.read_state(|s| s.look.blink))
+    }
+
+    /// The cursor blinks: the setting, the caller's focus and a key window.
+    fn blink_allowed(&self, blink: bool) -> bool {
+        blink && self.focused && self.window_active
     }
 
     fn clock(&self, cx: &App) -> f64 {
@@ -291,7 +385,9 @@ impl TerminalView {
     fn sync_blink(&mut self, cx: &mut Context<Self>) {
         if !self.blink_on() {
             self.blink = None;
-            self.state.blink_since = None;
+            if self.read_state(|s| s.blink_since.is_some()) {
+                self.with_state(|_, st| st.blink_since = None);
+            }
         } else if self.blink.is_none() {
             self.restart_blink(cx);
         }
@@ -299,10 +395,14 @@ impl TerminalView {
 
     /// Start the blink cycle over in its visible phase (typing does this).
     pub fn restart_blink(&mut self, cx: &mut Context<Self>) {
-        if !self.blink_on() {
+        self.with_state(|this, st| this.restart_blink_with(st, cx));
+    }
+
+    fn restart_blink_with(&mut self, st: &mut TerminalState, cx: &mut Context<Self>) {
+        if !self.blink_allowed(st.look.blink) {
             return;
         }
-        self.state.blink_since = Some(self.clock(cx));
+        st.blink_since = Some(self.clock(cx));
         // Each wait runs to the next phase boundary counted from `blink_since`, so the frames
         // stay on the phase changes however late a timer fires.
         self.blink = Some(cx.spawn(async move |this, cx| loop {
@@ -318,16 +418,17 @@ impl TerminalView {
 
     /// Time from now to the blink's next phase change (`None` while not blinking).
     fn until_next_phase(&self, cx: &App) -> Option<Duration> {
-        let since = self.state.blink_since?;
+        let since = self.read_state(|s| s.blink_since)?;
         let period = Self::period();
         let elapsed = ((self.clock(cx) - since).max(0.0) * 1000.0).round() as u64;
         Some(Duration::from_millis(period - elapsed % period))
     }
 
-    /// The cursor's blink phase is the visible one (always, while not blinking).
-    fn blink_phase_visible(&self, cx: &App) -> bool {
-        match self.state.blink_since {
-            Some(since) if self.blink_on() => {
+    /// The cursor's blink phase is the visible one (always, while not blinking). The caller
+    /// checks that the cursor blinks.
+    fn blink_phase_visible(&self, since: Option<f64>, cx: &App) -> bool {
+        match since {
+            Some(since) => {
                 let elapsed = Duration::from_secs_f64((self.clock(cx) - since).max(0.0));
                 blink_visible(elapsed, Self::period())
             }
@@ -342,18 +443,40 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Scene {
+        let font_size = self.read_state(|s| s.look.font_size);
+        let fallback = Scene::Placeholder {
+            text: PLACEHOLDER,
+            font_size,
+            colors: Self::colors(None),
+        };
+        self.with_state(|this, st| this.prepare_with(st, bounds, window, cx))
+            .unwrap_or(fallback)
+    }
+
+    fn colors(surface: Option<Rgba>) -> SceneColors {
         let theme = t();
-        let colors = SceneColors {
+        SceneColors {
             selection: theme.selection,
             current_match: theme.waiting,
             match_tint: match_tint(theme),
             term_fg: theme.term_fg,
             term_bg: theme.term_bg,
-            preedit_bg: self.state.surface.unwrap_or(theme.term_bg),
+            preedit_bg: surface.unwrap_or(theme.term_bg),
             dim: theme.dim,
             faint: theme.faint,
-        };
-        let font_size = self.state.look.font_size;
+        }
+    }
+
+    fn prepare_with(
+        &mut self,
+        st: &mut TerminalState,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Scene {
+        let theme = t();
+        let colors = Self::colors(st.surface);
+        let font_size = st.look.font_size;
         let cell = match self.metrics {
             Some((size, m)) if size == font_size => m,
             _ => {
@@ -362,7 +485,7 @@ impl TerminalView {
                 m
             }
         };
-        let pad = self.state.pad;
+        let pad = st.pad;
         self.bounds = Some(bounds);
         let scale = window.scale_factor();
         let snap = |v: f32| (v * scale).round() / scale;
@@ -375,9 +498,9 @@ impl TerminalView {
             f32::from(bounds.size.width) - 2.0 * pad,
             f32::from(bounds.size.height) - 2.0 * pad,
         );
-        let id = self.state.id;
+        let id = self.id;
         let size = grid_size(inner, vec2(cell.w, cell.h));
-        self.resize_to(size);
+        self.resize_to(st, size);
 
         let Some(screen) = self.backend.screen(id) else {
             self.cursor_cell = None;
@@ -391,21 +514,16 @@ impl TerminalView {
                 colors,
             };
         };
-        if self
-            .state
-            .selection
-            .as_mut()
-            .is_some_and(|s| !s.follow(&screen))
-        {
-            self.state.selection = None;
+        if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
+            st.selection = None;
         }
         // The pane's own fill (or the terminal background) is what default-background text sits
         // on; a level of 1.0 leaves the text as it is.
-        let dim = (self.state.surface.is_some() || self.state.text_level < 1.0).then(|| Dim {
-            level: self.state.text_level,
-            surface: self.state.surface.unwrap_or(theme.term_bg),
+        let dim = (st.surface.is_some() || st.text_level < 1.0).then(|| Dim {
+            level: st.text_level,
+            surface: st.surface.unwrap_or(theme.term_bg),
         });
-        let spans = self.find.as_ref().map(|f| {
+        let spans = st.find.as_ref().map(|f| {
             spans(
                 f.matches(),
                 f.current(),
@@ -418,16 +536,17 @@ impl TerminalView {
         let rows = plan_rows(
             &screen,
             theme,
-            &self.state.look,
+            &st.look,
             dim,
-            self.state.selection.as_ref(),
+            st.selection.as_ref(),
             find,
-            &mut self.state.contrast,
+            &mut st.contrast,
         );
-        let composing = !self.state.preedit.is_empty();
+        let composing = !st.preedit.is_empty();
         let active = self.focused && self.window_active;
-        let visible = !composing && self.blink_phase_visible(cx);
-        let cursor = plan_cursor(&screen, theme, self.state.look.cursor, active, visible);
+        let blinking = st.look.blink && active;
+        let visible = !composing && (!blinking || self.blink_phase_visible(st.blink_since, cx));
+        let cursor = plan_cursor(&screen, theme, st.look.cursor, active, visible);
         self.cursor_cell = Some(screen.cursor);
         let at_cursor = point(
             origin.x + px(cell.w * f32::from(screen.cursor.0)),
@@ -453,7 +572,7 @@ impl TerminalView {
             font_size,
             rows,
             cursor,
-            preedit: composing.then(|| (self.state.preedit.clone(), at_cursor)),
+            preedit: composing.then(|| (st.preedit.clone(), at_cursor)),
             exit: exit.map(|e| (e, exit_at)),
             colors,
         }))
@@ -461,21 +580,25 @@ impl TerminalView {
 
     /// Tell the session the grid size, only when it changed (a pixel-level resize that keeps
     /// the grid sends nothing). A resize ends the selection.
-    fn resize_to(&mut self, size: Size) {
-        if self.state.last_size == Some(size) {
+    fn resize_to(&mut self, st: &mut TerminalState, size: Size) {
+        if st.last_size == Some(size) {
             return;
         }
-        if let Err(e) = self.backend.resize(self.state.id, size) {
+        if let Err(e) = self.backend.resize(self.id, size) {
             eprintln!("22nd: terminal resize failed: {e:#}");
         }
-        self.state.last_size = Some(size);
-        self.state.selection = None;
+        st.last_size = Some(size);
+        st.selection = None;
     }
 
     /// The wheel scrolls the scrollback (core's translation; fractions carry over). Any
     /// hovered pane scrolls, focused or not.
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let id = self.state.id;
+        self.with_state(|this, st| this.scroll_with(st, ev, cx));
+    }
+
+    fn scroll_with(&mut self, st: &mut TerminalState, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let id = self.id;
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
@@ -485,19 +608,19 @@ impl TerminalView {
             ScrollDelta::Lines(l) => (WheelUnit::Line, l.y),
         };
         let input = translate(
-            self.state.platform,
+            st.platform,
             &[InputEvent::MouseWheel { unit, delta_y }],
-            self.state.held,
+            st.held,
             &screen,
-            self.state.selection.is_some(),
+            st.selection.is_some(),
             hovered,
             cell.h,
         );
-        self.state.scroll_acc += input.wheel_lines;
-        let whole = self.state.scroll_acc.trunc();
+        st.scroll_acc += input.wheel_lines;
+        let whole = st.scroll_acc.trunc();
         if whole != 0.0 {
             let _ = self.backend.scroll(id, whole as i32);
-            self.state.scroll_acc -= whole;
+            st.scroll_acc -= whole;
             cx.notify();
         }
         if hovered {
@@ -509,19 +632,23 @@ impl TerminalView {
     /// while the caller has this pane focused. Bytes go to the session (ending a selection,
     /// restarting the blink, and jumping back to the live output when scrolled back).
     fn feed(&mut self, events: &[InputEvent], cx: &mut Context<Self>) {
+        self.with_state(|this, st| this.feed_with(st, events, cx));
+    }
+
+    fn feed_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
         if !self.focused || events.is_empty() {
             return;
         }
-        let id = self.state.id;
+        let id = self.id;
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
         let input = translate(
-            self.state.platform,
+            st.platform,
             events,
-            self.state.held,
+            st.held,
             &screen,
-            self.state.selection.is_some(),
+            st.selection.is_some(),
             false,
             cell.h,
         );
@@ -529,23 +656,23 @@ impl TerminalView {
             cx.defer(|cx| cx.dispatch_action(&Quit));
         }
         if let Some(preedit) = input.preedit {
-            self.state.preedit = preedit;
+            st.preedit = preedit;
         }
         if input.copy {
-            if let Some(sel) = &self.state.selection {
+            if let Some(sel) = &st.selection {
                 let text = sel.text();
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
             // Windows Terminal dismisses the selection on copy (egui does the same there).
-            if self.state.platform == Platform::Windows {
-                self.state.selection = None;
+            if st.platform == Platform::Windows {
+                st.selection = None;
             }
         }
         if !input.bytes.is_empty() {
-            self.state.selection = None;
-            self.restart_blink(cx);
+            st.selection = None;
+            self.restart_blink_with(st, cx);
             if screen.display_offset > 0 {
                 let _ = self.backend.scroll(id, -(screen.display_offset as i32));
             }
@@ -570,9 +697,11 @@ impl TerminalView {
     /// pane losing focus, a mouse press, a paste).
     pub fn end_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(commit) = self.take_composition() {
-            self.feed(&[commit], cx);
-            // Unfocused, `feed` drops it: the preedit must still go.
-            self.state.preedit.clear();
+            self.with_state(|this, st| {
+                this.feed_with(st, &[commit], cx);
+                // Unfocused, `feed` drops it: the preedit must still go.
+                st.preedit.clear();
+            });
             cx.notify();
         }
     }
@@ -582,33 +711,37 @@ impl TerminalView {
     /// text keys, ⌘ chords the menus may want) propagates, and its text, if any, comes from
     /// the input handler.
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.held = modifiers(&ev.keystroke.modifiers);
+        self.with_state(|this, st| this.key_down_with(st, ev, cx));
+    }
+
+    fn key_down_with(&mut self, st: &mut TerminalState, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        st.held = modifiers(&ev.keystroke.modifiers);
         if !self.focused {
             return;
         }
         let events = key_events(ev);
-        let Some(screen) = self.backend.screen(self.state.id) else {
+        let Some(screen) = self.backend.screen(self.id) else {
             return;
         };
         let probe = translate(
-            self.state.platform,
+            st.platform,
             &events,
-            self.state.held,
+            st.held,
             &screen,
-            self.state.selection.is_some(),
+            st.selection.is_some(),
             false,
             0.0,
         );
         if probe.bytes.is_empty() {
             // ⌘Q without a handler on the way (the Quit binding normally takes it first).
             if probe.quit {
-                self.feed(&events, cx);
+                self.feed_with(st, &events, cx);
             }
             return;
         }
         let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
         batch.extend(events);
-        self.feed(&batch, cx);
+        self.feed_with(st, &batch, cx);
         cx.stop_propagation();
     }
 
@@ -618,7 +751,8 @@ impl TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.state.held = modifiers(&ev.modifiers);
+        let held = modifiers(&ev.modifiers);
+        self.with_state(|_, st| st.held = held);
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -663,10 +797,10 @@ impl TerminalView {
         self.end_composition(cx);
         window.focus(&self.focus, cx);
         cx.emit(TerminalEvent::Pressed);
-        self.state.selection = None;
+        self.with_state(|_, st| st.selection = None);
         self.press = self
             .backend
-            .screen(self.state.id)
+            .screen(self.id)
             .and_then(|s| self.cell_under(ev.position, &s));
         cx.notify();
     }
@@ -687,22 +821,28 @@ impl TerminalView {
         if ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let Some(screen) = self.backend.screen(self.state.id) else {
+        let Some(screen) = self.backend.screen(self.id) else {
             return;
         };
         let Some(at) = self.cell_under(ev.position, &screen) else {
             return;
         };
-        match &mut self.state.selection {
-            Some(sel) => sel.drag_to(&screen, at),
+        let changed = self.with_state(|_, st| match &mut st.selection {
+            Some(sel) => {
+                sel.drag_to(&screen, at);
+                true
+            }
             None if at != press => {
                 let mut sel = Anchored::start(&screen, press);
                 sel.drag_to(&screen, at);
-                self.state.selection = Some(sel);
+                st.selection = Some(sel);
+                true
             }
-            None => return,
+            None => false,
+        });
+        if changed == Some(true) {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -855,7 +995,7 @@ impl Render for TerminalView {
         }
         self.sync_blink(cx);
         let mut pane = gpui::div()
-            .id(("terminal", self.state.id))
+            .id(("terminal", self.id))
             .track_focus(&self.focus)
             .key_context(TERMINAL)
             .size_full()
@@ -869,7 +1009,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
         // The caller paints the pane's surface when it set one; else the terminal background.
-        if self.state.surface.is_none() {
+        if self.read_state(|s| s.surface.is_none()) {
             pane = pane.bg(hsla(t().term_bg));
         }
         pane.child(TerminalElement::new(cx.entity()))
