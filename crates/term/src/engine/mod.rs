@@ -1,0 +1,143 @@
+//! The terminal emulator behind a session, as one trait over two backends: alacritty_terminal
+//! (every platform, always built) and libghostty-vt (macOS, cargo feature `ghostty`).
+//!
+//! Everything sessions, search and state export ask of an emulator goes through
+//! [`TermEngine`]. The OSC side scanner (`osc.rs`, `program.rs`) stays outside: it reads the
+//! same bytes on either engine.
+
+// Not wired into sessions yet (GE4).
+#![allow(dead_code)]
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::screen::{Screen, Size};
+use crate::session::EventProxy;
+
+pub(crate) mod alacritty;
+#[cfg(test)]
+pub(crate) mod conformance;
+
+/// Which emulator runs a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineKind {
+    Alacritty,
+    Ghostty,
+}
+
+impl EngineKind {
+    /// The tag a state export names its layout with.
+    pub fn tag(self) -> &'static str {
+        match self {
+            // Must equal `state::ALACRITTY` (pinned to Cargo.lock by a state test).
+            EngineKind::Alacritty => "alacritty_terminal 0.26.0",
+            EngineKind::Ghostty => "libghostty-vt 1.0.2 snapshot v1",
+        }
+    }
+
+    /// Whether this build can run the engine.
+    pub fn available(self) -> bool {
+        match self {
+            EngineKind::Alacritty => true,
+            EngineKind::Ghostty => cfg!(all(feature = "ghostty", target_os = "macos")),
+        }
+    }
+}
+
+/// One cell's characters for search.
+pub(crate) struct Raw {
+    pub c: char,
+    /// Live-relative row (negative: history).
+    pub line: i32,
+    pub col: u16,
+    /// Columns the owning cell spans (2 for a wide character).
+    pub width: u16,
+    /// First char of its cell (later ones are zero-width marks).
+    pub first: bool,
+}
+
+/// A terminal emulator: parses a session's output and answers for its screen and history.
+///
+/// Lines are live-relative: 0 is the top row of the live screen, negative lines are history.
+/// Always used behind the session's `Mutex`.
+pub(crate) trait TermEngine: Send {
+    fn kind(&self) -> EngineKind;
+    /// Parse `bytes`; keeps [`rows_scrolled`](Self::rows_scrolled) current.
+    fn write(&mut self, bytes: &[u8]);
+    /// While a synchronized update (DEC 2026) holds output back: when the hold must end.
+    fn sync_deadline(&self) -> Option<Instant>;
+    /// The hold's deadline passed: show what it held (nothing when no hold is active).
+    fn end_sync(&mut self);
+    /// `size` is already normalized (`session::normalize`).
+    fn resize(&mut self, size: Size);
+    fn size(&self) -> Size;
+    fn snapshot(&self) -> Screen;
+    /// Live-relative row of the cursor.
+    fn cursor_line(&self) -> i32;
+    fn history_size(&self) -> usize;
+    fn display_offset(&self) -> usize;
+    /// Scroll the viewport; positive moves up into history.
+    fn scroll_display(&mut self, delta: i32);
+    /// Scroll so `line` is visible; when it was not, put it in the middle row.
+    fn scroll_to(&mut self, line: i32);
+    /// Rows ever pushed into the primary screen's history, also once it is full (rows pushed
+    /// while the alternate screen is active are not counted): a line seen at `L` when the
+    /// count was `c` is at `L - (c' - c)` when it is `c'`, while it is still in history.
+    fn rows_scrolled(&self) -> u64;
+    /// Row `line` continues on the next row (soft wrap); false out of range.
+    fn wraps(&self, line: i32) -> bool;
+    /// Append row `line`'s cells to `out`, wide-character spacers skipped; nothing out of
+    /// range.
+    fn row(&self, line: i32, out: &mut Vec<Raw>);
+    /// The engine's own state bytes (not the envelope), trimmed to fit `budget`; also says
+    /// whether anything was dropped.
+    fn export_within(
+        &mut self,
+        title: Option<&str>,
+        budget: Option<usize>,
+    ) -> anyhow::Result<(Vec<u8>, bool)>;
+    /// The whole state, if it encodes to at most `cap` bytes.
+    fn export_whole(&mut self, title: Option<&str>, cap: usize) -> anyhow::Result<Option<Vec<u8>>>;
+}
+
+/// A new, empty engine of `kind`.
+pub(crate) fn new_engine(
+    kind: EngineKind,
+    size: Size,
+    sink: EventProxy,
+) -> anyhow::Result<Box<dyn TermEngine>> {
+    match kind {
+        EngineKind::Alacritty => Ok(Box::new(alacritty::AlacrittyEngine::new(size, sink))),
+        EngineKind::Ghostty => anyhow::bail!("this build has no {} engine", kind.tag()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::conformance::test_sink;
+
+    #[test]
+    fn tags_and_availability() {
+        assert_eq!(EngineKind::Alacritty.tag(), "alacritty_terminal 0.26.0");
+        assert_eq!(EngineKind::Ghostty.tag(), "libghostty-vt 1.0.2 snapshot v1");
+        assert!(EngineKind::Alacritty.available());
+        assert_eq!(
+            EngineKind::Ghostty.available(),
+            cfg!(all(feature = "ghostty", target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn new_engine_makes_the_kind_asked_for() {
+        let size = Size { cols: 20, rows: 5 };
+        let e = new_engine(EngineKind::Alacritty, size, test_sink()).unwrap();
+        assert_eq!((e.kind(), e.size()), (EngineKind::Alacritty, size));
+        let ghostty = new_engine(EngineKind::Ghostty, size, test_sink());
+        if !EngineKind::Ghostty.available() {
+            let err = ghostty.err().expect("no ghostty in this build").to_string();
+            assert!(err.contains("libghostty-vt 1.0.2"), "{err}");
+        }
+    }
+}
