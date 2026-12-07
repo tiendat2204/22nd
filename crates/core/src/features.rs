@@ -43,6 +43,9 @@ pub struct Features {
     /// The terminal types macOS's text-editing keys (G1, Rex's Send Key defaults): ⌘← ^A,
     /// ⌘→ ^E, ⌘⌫ ^U, ⌥← ESC b, ⌥→ ESC f, unless a command holds the chord.
     pub text_edit_keys: bool,
+    /// G5: keyboard scrollback (⌘PgUp / ⌘PgDn / ⌘Home / ⌘End), Reset Font Size (⌘0), Toggle
+    /// Full Screen (⌃⌘F) and Select All in Pane.
+    pub standard_chords: bool,
 }
 
 impl Features {
@@ -64,6 +67,7 @@ impl Features {
         quick_terminal: false,
         copy_mode: false,
         text_edit_keys: false,
+        standard_chords: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -84,6 +88,7 @@ impl Features {
         quick_terminal: true,
         copy_mode: true,
         text_edit_keys: true,
+        standard_chords: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -103,6 +108,13 @@ impl Features {
             Command::ToggleSidebarTabs => self.sidebar_tabs,
             Command::ToggleQuickTerminal => self.quick_terminal,
             Command::CopyMode => self.copy_mode,
+            Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom
+            | Command::ResetFontSize
+            | Command::ToggleFullScreen
+            | Command::SelectAllInPane => self.standard_chords,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -130,7 +142,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..16)
+        let singles: Vec<Features> = (0..17)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -150,6 +162,7 @@ mod tests {
                     &mut f.quick_terminal,
                     &mut f.copy_mode,
                     &mut f.text_edit_keys,
+                    &mut f.standard_chords,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

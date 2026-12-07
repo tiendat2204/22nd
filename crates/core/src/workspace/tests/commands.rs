@@ -1168,3 +1168,185 @@ mod copy_mode {
         assert!(r.core.terminal(id).unwrap().copy.is_none());
     }
 }
+
+/// G5: keyboard scrollback, Reset Font Size, Full Screen and Select All in Pane.
+mod standard_chords {
+    use super::*;
+    use crate::commands::Platform;
+    use crate::features::Features;
+    use crate::terminal::copy_mode::CopyMode;
+    use crate::workspace::commands::SCROLL_ALL;
+    use twenty2nd_term::Size;
+
+    fn gpui() -> Rig {
+        let mut r = Rig::new();
+        r.settle();
+        r.core.set_features(Features::GPUI);
+        r
+    }
+
+    /// The focused session, drawn on a grid of `rows` rows.
+    fn drawn(r: &mut Rig, rows: u16) -> u64 {
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT).last_size = Some(Size { cols: 20, rows });
+        id
+    }
+
+    fn screen_size(r: &Rig, id: u64) -> Size {
+        use twenty2nd_client::Backend;
+        r.backend.screen(id).expect("a screen").size
+    }
+
+    fn scrolls_since(r: &Rig, mark: usize) -> Vec<Call> {
+        r.backend.calls()[mark..]
+            .iter()
+            .filter(|c| matches!(c, Call::Scroll(..) | Call::Write(..)))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn page_keys_scroll_the_focused_pane_by_a_screen() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 30);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollPageUp);
+        r.run(Command::ScrollPageDown);
+        assert_eq!(
+            scrolls_since(&r, mark),
+            vec![Call::Scroll(id, 30), Call::Scroll(id, -30)]
+        );
+    }
+
+    #[test]
+    fn top_and_bottom_scroll_all_the_way() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 30);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollToTop);
+        r.run(Command::ScrollToBottom);
+        assert_eq!(
+            scrolls_since(&r, mark),
+            vec![Call::Scroll(id, SCROLL_ALL), Call::Scroll(id, -SCROLL_ALL)]
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_drawn_grid_uses_the_session_screen() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        let rows = i32::from(screen_size(&r, id).rows);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollPageUp);
+        assert_eq!(scrolls_since(&r, mark), vec![Call::Scroll(id, rows)]);
+    }
+
+    /// Copy mode (F3) owns the plain keys; these ⌘ chords leave it first, then scroll.
+    #[test]
+    fn scrolling_leaves_copy_mode() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        for c in [
+            Command::ScrollPageUp,
+            Command::ScrollPageDown,
+            Command::ScrollToTop,
+            Command::ScrollToBottom,
+        ] {
+            r.core.terminal_mut(id).unwrap().copy = Some(CopyMode::new());
+            let mark = r.backend.calls().len();
+            let fx = r.run(c);
+            assert!(fx.repaint, "{c:?}");
+            assert!(r.core.terminal(id).unwrap().copy.is_none(), "{c:?}");
+            assert_eq!(scrolls_since(&r, mark).len(), 1, "{c:?} still scrolls");
+        }
+    }
+
+    #[test]
+    fn scrolling_waits_for_the_epoch() {
+        let mut r = gpui();
+        drawn(&mut r, 10);
+        r.core.epoch_pending = true;
+        let mark = r.backend.calls().len();
+        assert_eq!(
+            r.core.run_shortcut(Command::ScrollPageUp),
+            Effects::default()
+        );
+        assert_eq!(scrolls_since(&r, mark), vec![]);
+    }
+
+    #[test]
+    fn reset_font_size_goes_back_to_the_default() {
+        let mut r = gpui();
+        let font = |r: &Rig| lock_settings(&r.core.settings).font_size;
+        r.run(Command::TermFontBigger);
+        r.run(Command::TermFontBigger);
+        assert_eq!(font(&r), 16.0);
+        r.core.settings_changed_at = None;
+        let fx = r.run(Command::ResetFontSize);
+        assert_eq!(fx.font_step, Some(-2.0));
+        assert_eq!(font(&r), Settings::default().font_size);
+        assert!(r.core.settings_changed_at.is_some(), "the change is saved");
+        assert_eq!(
+            r.run(Command::ResetFontSize).font_step,
+            None,
+            "already at the default"
+        );
+        // Like the font steps, it names no session.
+        r.run(Command::TermFontSmaller);
+        r.core.epoch_pending = true;
+        assert!(r
+            .core
+            .run_shortcut(Command::ResetFontSize)
+            .font_step
+            .is_some());
+    }
+
+    #[test]
+    fn toggle_full_screen_asks_the_frontend() {
+        let mut r = gpui();
+        let calls = r.backend.calls();
+        let fx = r.run(Command::ToggleFullScreen);
+        assert_eq!(
+            fx,
+            Effects {
+                toggle_fullscreen: true,
+                ..Effects::default()
+            }
+        );
+        assert_eq!(r.backend.calls(), calls, "no backend call");
+        // It names no session, and CHANGES stays open under it.
+        r.run(Command::ToggleChanges);
+        r.core.epoch_pending = true;
+        assert!(
+            r.core
+                .run_shortcut(Command::ToggleFullScreen)
+                .toggle_fullscreen
+        );
+        assert!(r.core.changes.is_some());
+    }
+
+    #[test]
+    fn select_all_in_pane_selects_the_visible_screen() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        r.backend.show_text(id, "hello");
+        r.core.terminal_mut(id).unwrap().copy = Some(CopyMode::new());
+        let calls = r.backend.calls();
+        let fx = r.run(Command::SelectAllInPane);
+        assert!(fx.repaint);
+        let st = r.core.terminal(id).unwrap();
+        assert!(st.copy.is_none(), "copy mode leaves");
+        let sel = st.selection.as_ref().expect("a selection");
+        let cols = screen_size(&r, id).cols;
+        // The text row (the cursor's too); the blank rows under it are left out.
+        assert_eq!(sel.visible(), Some(((0, 0), (cols - 1, 0))));
+        assert_eq!(sel.text(), "hello");
+        assert_eq!(r.backend.calls(), calls, "nothing typed or scrolled");
+    }
+
+    #[test]
+    fn select_all_needs_a_drawn_terminal() {
+        let mut r = gpui();
+        assert_eq!(r.run(Command::SelectAllInPane), Effects::default());
+    }
+}

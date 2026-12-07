@@ -23,6 +23,7 @@ use crate::prefs::settings::{
 use crate::prefs::update_check::{self, UpdateChecker};
 use crate::settings_nav::Page;
 use crate::terminal::copy_mode::CopyMode;
+use crate::terminal::selection::Anchored;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::groups::{GroupId, Side};
 use crate::workspace::panes::{Dir, Tab};
@@ -39,9 +40,21 @@ pub const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const LAUNCHER_INSET: f32 = 12.0;
 /// After a failed `settings.json` save, the next try (one wake, not a repaint loop).
 pub const SETTINGS_SAVE_RETRY: Duration = Duration::from_secs(5);
+/// Lines Scroll to Top / Bottom ask for (G5): more than any scrollback holds, so both engines
+/// clamp it to the end; small enough that alacritty's `display_offset + delta` stays an i32.
+pub const SCROLL_ALL: i32 = 1 << 30;
+// An offset of up to 2^30 - 1 lines plus it still fits.
+const _: () = assert!(SCROLL_ALL as i64 + (1 << 30) - 1 <= i32::MAX as i64);
 
 pub fn lock_settings(settings: &SharedSettings) -> MutexGuard<'_, Settings> {
     settings.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How far G5's scroll commands move the viewport (up is positive, as `Backend::scroll`).
+#[derive(Debug, Clone, Copy)]
+enum Scroll {
+    Lines(i32),
+    Pages(i32),
 }
 
 /// What an operation asks of the frontend, beyond the state it changed in the core.
@@ -75,6 +88,8 @@ pub struct Effects {
     pub copy_text: Option<String>,
     /// F5: show or hide the Quick Terminal's window.
     pub quick: Option<QuickToggle>,
+    /// G5: enter or leave full screen with the main window.
+    pub toggle_fullscreen: bool,
 }
 
 impl Effects {
@@ -100,6 +115,7 @@ impl Effects {
         if other.quick.is_some() {
             self.quick = other.quick;
         }
+        self.toggle_fullscreen |= other.toggle_fullscreen;
     }
 }
 
@@ -155,7 +171,9 @@ impl WorkspaceCore {
                 | Command::MuteTab
                 | Command::MarkTabUnread
                 | Command::ToggleSidebarTabs
-                | Command::ToggleQuickTerminal => {}
+                | Command::ToggleQuickTerminal
+                | Command::ResetFontSize
+                | Command::ToggleFullScreen => {}
                 _ => self.close_changes(),
             }
         }
@@ -252,6 +270,24 @@ impl WorkspaceCore {
             Command::ToggleSidebarTabs => fx.merge(self.toggle_sidebar_tabs()),
             Command::ToggleQuickTerminal => fx.quick = self.toggle_quick(),
             Command::CopyMode => fx.repaint = self.toggle_copy_mode(),
+            Command::ScrollPageUp => fx.repaint = self.scroll_focused(Scroll::Pages(1)),
+            Command::ScrollPageDown => fx.repaint = self.scroll_focused(Scroll::Pages(-1)),
+            Command::ScrollToTop => fx.repaint = self.scroll_focused(Scroll::Lines(SCROLL_ALL)),
+            Command::ScrollToBottom => {
+                fx.repaint = self.scroll_focused(Scroll::Lines(-SCROLL_ALL));
+            }
+            Command::ResetFontSize => {
+                let mut settings = lock_settings(&self.settings);
+                let old = settings.font_size;
+                if settings.reset_font_size() {
+                    let step = settings.font_size - old;
+                    drop(settings);
+                    self.settings_changed();
+                    fx.font_step = Some(step);
+                }
+            }
+            Command::ToggleFullScreen => fx.toggle_fullscreen = true,
+            Command::SelectAllInPane => fx.repaint = self.select_all_in_pane(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -292,6 +328,47 @@ impl WorkspaceCore {
         true
     }
 
+    /// G5: scroll the focused terminal's viewport; copy mode (F3), which keeps its own
+    /// cursor in view, leaves first. True when a terminal was asked to move.
+    fn scroll_focused(&mut self, by: Scroll) -> bool {
+        let Some(id) = self.focused_session_now() else {
+            return false;
+        };
+        let st = self.terminal_mut(id);
+        let drawn_rows = st.as_ref().and_then(|t| t.last_size).map(|s| s.rows);
+        if let Some(st) = st {
+            st.copy = None;
+        }
+        let lines = match by {
+            Scroll::Lines(n) => n,
+            Scroll::Pages(n) => {
+                let Some(rows) = drawn_rows.or_else(|| self.scoped.screen(id).map(|s| s.size.rows))
+                else {
+                    return false;
+                };
+                n * i32::from(rows.max(1))
+            }
+        };
+        let _ = self.scoped.scroll(id, lines);
+        true
+    }
+
+    /// G5: select the focused terminal's visible screen as a mouse selection (Rex's Select All
+    /// in Pane; scrollback is left out: the selection model follows what it has seen). Copy
+    /// mode and the selection exclude each other, so copy mode leaves. True when selected.
+    fn select_all_in_pane(&mut self) -> bool {
+        let Some(id) = self.focused_session_now() else {
+            return false;
+        };
+        let screen = self.scoped.screen(id);
+        let (Some(st), Some(screen)) = (self.terminal_mut(id), screen) else {
+            return false;
+        };
+        st.copy = None;
+        st.selection = Some(Anchored::all(&screen));
+        true
+    }
+
     /// An app shortcut pressed in the window: run it unless the daemon's epoch is unknown
     /// (only Settings and the font size name no session) or the launcher is open (it keeps
     /// the keys: ⌘T / ⌘K close it, the rest do nothing).
@@ -306,6 +383,8 @@ impl WorkspaceCore {
                 | Command::ReloadKeybindings
                 | Command::CopyDebugInfo
                 | Command::ToggleSidebarTabs
+                | Command::ResetFontSize
+                | Command::ToggleFullScreen
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();

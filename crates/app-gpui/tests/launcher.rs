@@ -473,6 +473,7 @@ fn held_launcher_and_agent_keys_fire_once() {
         Command::UndoClose,
         Command::ToggleActivity,
         Command::CopyMode,
+        Command::ToggleFullScreen,
     ] {
         assert!(twenty2nd_gpui::shell::fires_once(c), "{c:?}");
     }

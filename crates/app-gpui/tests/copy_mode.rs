@@ -401,3 +401,26 @@ fn shift_cmd_x_from_the_find_field_gives_the_keys_to_copy_mode() {
     assert!(!core_copying(&mut h, id));
     assert!(!typed_since(&h, mark));
 }
+
+/// G5: Select All in Pane (palette) leaves copy mode and selects the screen's text rows; ⌘C
+/// copies them; nothing reaches the PTY.
+#[test]
+fn select_all_in_pane_leaves_copy_mode_and_cmd_c_copies_the_screen() {
+    let (mut h, id) = workspace(&["first line", "second line"], (0, 1));
+    h.keys("cmd-shift-x");
+    assert!(core_copying(&mut h, id));
+    let mark = h.backend().calls().len();
+    h.command(Command::SelectAllInPane);
+    assert!(!core_copying(&mut h, id), "copy mode leaves");
+    h.settle();
+    assert!(
+        h.core(|c| c.terminal(id).is_some_and(|t| t.selection.is_some())),
+        "the selection survives the next frames"
+    );
+    h.keys("cmd-c");
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some("first line\nsecond line")
+    );
+    assert!(!typed_since(&h, mark), "nothing reached a PTY");
+}

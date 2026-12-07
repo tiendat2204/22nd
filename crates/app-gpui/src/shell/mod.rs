@@ -354,6 +354,8 @@ pub fn fires_once(c: Command) -> bool {
             | Command::UndoClose
             | Command::ToggleActivity
             | Command::CopyMode
+            // G5: a held ⌃⌘F would flip full screen in and out.
+            | Command::ToggleFullScreen
     )
 }
 

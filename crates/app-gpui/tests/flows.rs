@@ -24,6 +24,7 @@ use twenty2nd_core::notify::fakes::{self, SharedNotifier};
 use twenty2nd_core::notify::NotifyGlue;
 use twenty2nd_core::prefs::actions::{BoolKey, SettingAction};
 use twenty2nd_core::prefs::update_check::NoSource;
+use twenty2nd_core::workspace::commands::SCROLL_ALL;
 use twenty2nd_core::workspace::dialogs_flow::Dialog;
 use twenty2nd_core::workspace::pane_status::PaneStatus;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -895,9 +896,11 @@ fn palette_only_pane_commands_type_nothing() {
     assert_eq!(writes_since(&h, mark), vec![(new, b"x".to_vec())]);
 }
 
-/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘], ⇧⌘X) pressed with a terminal holding the
-/// keyboard: each is a command, never PTY bytes. The prompt jumps ask the daemon; copy mode
-/// (F3) takes the keys until Esc; the terminal still types afterwards.
+/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘], ⇧⌘X, and G5's ⌘PgUp, ⌘PgDn, ⌘Home, ⌘End,
+/// ⌘0, ⌃⌘F) pressed with a terminal holding the keyboard: each is a command, never PTY
+/// bytes. The prompt jumps ask the daemon; copy mode (F3) takes the keys until Esc; the
+/// scroll chords scroll the focused pane; ⌘0 resets the text size; ⌃⌘F enters and leaves
+/// full screen; the terminal still types afterwards.
 #[test]
 fn no_keys_reach_ptys_from_new_chords() {
     let mut h = Harness::new();
@@ -921,12 +924,18 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::MarkTabUnread
                         | Command::ToggleSidebarTabs
                         | Command::ToggleQuickTerminal
+                        | Command::SelectAllInPane
                 ),
                 "{c:?} lost its Mac chord"
             );
             continue;
         };
         let ks = twenty2nd_gpui::keymap::keystroke(chord);
+        if *c == Command::ResetFontSize {
+            h.command(Command::TermFontBigger);
+            assert_eq!(h.core(|c| c.prefs.font_size), 15.0);
+        }
+        let before = h.backend().calls().len();
         h.keys(&ks);
         match c {
             Command::UndoClose => assert_eq!(
@@ -951,6 +960,36 @@ fn no_keys_reach_ptys_from_new_chords() {
                 h.keys("escape");
                 assert!(!copying(&mut h), "{ks}");
             }
+            Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom => {
+                let id = focused_session(&mut h);
+                let rows = h
+                    .core(|c| c.terminal(id).and_then(|t| t.last_size))
+                    .map(|s| i32::from(s.rows))
+                    .expect("a drawn pane");
+                let want = match c {
+                    Command::ScrollPageUp => rows,
+                    Command::ScrollPageDown => -rows,
+                    Command::ScrollToTop => SCROLL_ALL,
+                    _ => -SCROLL_ALL,
+                };
+                let scrolls: Vec<(SessionId, i32)> = h.backend().calls()[before..]
+                    .iter()
+                    .filter_map(|c| match c {
+                        Call::Scroll(id, n) => Some((*id, *n)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(scrolls, vec![(id, want)], "{ks}");
+            }
+            Command::ResetFontSize => assert_eq!(h.core(|c| c.prefs.font_size), 14.0, "{ks}"),
+            Command::ToggleFullScreen => {
+                assert!(h.with_window(|w, _| w.is_fullscreen()), "{ks}");
+                h.keys(&ks);
+                assert!(!h.with_window(|w, _| w.is_fullscreen()), "{ks} again");
+            }
             _ => {}
         }
         assert_eq!(writes_since(&h, mark), vec![], "{ks} typed nothing");
@@ -973,6 +1012,35 @@ fn no_keys_reach_ptys_from_new_chords() {
     h.type_text("x");
     wait_written(&mut h, mark, now, b"x");
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
+}
+
+/// G5: ⌃Tab and ⌃⇧Tab step through the tabs as ⌘⇧] and ⌘⇧[ do, and never type a Tab.
+#[test]
+fn ctrl_tab_steps_tabs_and_types_nothing() {
+    let mut h = Harness::new();
+    h.open_rig();
+    wait_sessions(&mut h, 1);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 3);
+    let active = |h: &mut Harness| {
+        h.core(|c| {
+            let sel = c.layout.selected.clone().unwrap();
+            let wt = &c.layout.worktrees[&sel];
+            wt.group(wt.focused).map(|g| g.active).unwrap()
+        })
+    };
+    assert_eq!(active(&mut h), 2, "the newest tab");
+    let mark = h.backend().calls().len();
+    h.keys("ctrl-tab");
+    assert_eq!(active(&mut h), 0, "⌃Tab wraps to the first tab");
+    h.keys("ctrl-shift-tab");
+    assert_eq!(active(&mut h), 2, "⌃⇧Tab back to the last");
+    h.keys("ctrl-shift-tab");
+    assert_eq!(active(&mut h), 1);
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no Tab reached a PTY");
 }
 
 /// G1: ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ type macOS's text-editing bytes (^A ^E ^U ESC b ESC f) into the

@@ -325,6 +325,24 @@ impl Anchored {
         a
     }
 
+    /// Select the visible `screen` (G5 Select All in Pane) down to its last row with text or
+    /// the cursor (the blank rows under a prompt would copy as empty lines), followed from
+    /// then on as a drag selection is.
+    pub fn all(screen: &Screen) -> Anchored {
+        let cols = screen.size.cols.max(1) as usize;
+        let last_text = screen
+            .cells
+            .chunks(cols)
+            .rposition(|row| row.iter().any(|c| c.ch != ' ' || !c.zerowidth.is_empty()))
+            .unwrap_or(0) as u16;
+        let last = last_text
+            .max(screen.cursor.1)
+            .min(screen.size.rows.saturating_sub(1));
+        let mut a = Anchored::start(screen, (0, 0));
+        a.drag_to(screen, (screen.size.cols.saturating_sub(1), last));
+        a
+    }
+
     /// Select the `unit` (word or line) at viewport cell `at` of `screen`; dragging then
     /// extends it by whole units. `None` when `at` is outside the grid.
     pub fn by_unit(screen: &Screen, at: Point, unit: Unit) -> Option<Anchored> {
@@ -553,6 +571,41 @@ mod tests {
         let mut s = screen(10, &["ab", "cd"]);
         s.cells[10].hidden = true;
         assert_eq!(selection_text(&s, (0, 0), (9, 1)), "ab\nd");
+    }
+
+    /// G5 Select All in Pane: the whole visible screen, followed like a drag selection.
+    #[test]
+    fn all_selects_the_visible_screen() {
+        let s = screen(6, &["one", "two", "three"]);
+        let a = Anchored::all(&s);
+        assert_eq!(a.visible(), Some(((0, 0), (5, 2))));
+        assert_eq!(
+            a.text(),
+            "one
+two
+three"
+        );
+        assert_eq!(a.ordered(), ((0, 0), (5, 2)));
+        // The blank rows below the text are left out, but not the cursor's row or a gap.
+        let mut s = screen(6, &["one", "", "two", "", "", ""]);
+        assert_eq!(
+            Anchored::all(&s).text(),
+            "one
+
+two"
+        );
+        s.cursor = (0, 3);
+        assert_eq!(Anchored::all(&s).visible(), Some(((0, 0), (5, 3))));
+        assert_eq!(
+            Anchored::all(&s).text(),
+            "one
+
+two
+"
+        );
+        // A blank screen: its first row (the cursor's).
+        let s = screen(6, &["", ""]);
+        assert_eq!(Anchored::all(&s).visible(), Some(((0, 0), (5, 0))));
     }
 
     #[test]
