@@ -74,3 +74,54 @@ Commit `4090881` (`docs: KNOWN-GAPS, X1a-X1d started not finished (X1e round 1)`
 - Intro: it now says the file covers the Windows part of X1, that X1 is not finished, and where to look.
 - Every other section is unchanged.
 - Gate: `git diff --cached --check` clean.
+
+## Fix round 2
+
+Commit `0c37166` (`docs: KNOWN-GAPS, triage IDs on hand checks (X1e round 2)`), a new commit with nothing amended.
+- Hand checks now cite their triage IDs: G23 (glass, traffic lights), G24 (held ⌘T, drag, Telex), G25 (permission
+  prompt, sounds, unbundled osascript), G27 (worktree trash), G28 (minisign key).
+- Intro line 5 now says "for `gpui-port`, on `rx-x1e` at base 95ced4c".
+- Gate: `git diff --cached --check` clean.
+
+## Fix round 3
+
+Commits on `rx-x1e`, new commits only (nothing amended):
+- `ed6224d`: `git merge --no-ff gpui-port` (tip 6632a84), with no conflicts. It brings in X1a–X1d, X1g, X1h and
+  GE5. I checked that all ten named commits are ancestors.
+- `8964128` (`docs: KNOWN-GAPS, X1a-X1d and G15 fixed; Mac and Windows leftovers (X1e round 3)`).
+
+Changes to `docs/handoff/KNOWN-GAPS.md`:
+- **Intro:** X1a–X1d are merged, the gpui and Ghostty parts still owe a Mac run, refs point at gpui-port 6632a84,
+  and the IDs now run G01–G30.
+- **Section 2 is now "Fixed in X1".** Each line gives the rule that shipped, taken from the merged code and the
+  X1a/b/c/d reports:
+  - X1b: `last_pr`; a bare 9;4;4 gives `Paused(last)`; 9;4;0 and RIS clear it.
+  - X1a: `dropped_root` mark; `view()` hides child Errors that are not newer than it; records are kept.
+  - X1c: `Notice::Info` through `set_info` and the `info_message` tag.
+  - X1d: test only.
+
+  The section notes that the core and term tests ran on Windows and the gpui side is checked on the Mac. G15
+  moved here (X1g), marked not verified until the Mac run.
+- **New "Minors left by the X1 reviews":** a bare 9;4;2 gives `Error(None)` (ConEmu keeps the percentage), and
+  no test checks that "could not reopen" stays a Warning.
+- **"Left for the Mac" rewritten:**
+  - X1g's GPUI gate and its 9 new or changed tests, by name;
+  - the X1c visual check;
+  - a main gate on macOS, because the daemon's hook records also go through X1a's `on_exit`;
+  - P47–P58 "Mac run" results;
+  - RSS budgets and screenshots;
+  - GE5 (merged, not verified), GE6 and GE7 (in progress), GE8–GE11.
+- **New "Windows (later, owner: macOS first)":** the 11 G30 tests with their causes, and the CRLF note
+  (`core.autocrlf=true`, no `.gitattributes`; suggested fix `eol=lf`).
+- **Dock badge hand check:** adds X1g's relaunch replay check.
+
+Refs: every cited file that the merge did not change has an empty `git diff 95ced4c HEAD`, so those refs still
+hold. I re-read the refs in the changed files (`program.rs`, `osc.rs`, `app_icon.rs`, `shell/mod.rs`, core
+`status.rs`/`core.rs`/`models.rs`/`undo_close.rs`/tests) at HEAD. G01 moved from `program.rs:490` to `:509`.
+
+Gate: `git diff --cached --check` clean.
+
+For the controller:
+- `docs/handoff/gpui-parity.md` P53 still says "warning colour until X1c: KNOWN-GAPS G14". That is stale now, but
+  it is outside this task's files, so I did not change it.
+- The merge brought gpui-port's committed copy of this report into `rx-x1e`. rx-x1e does not change it.

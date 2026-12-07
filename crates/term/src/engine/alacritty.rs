@@ -405,8 +405,8 @@ pub(crate) fn advance_counted<T: EventListener>(
 /// Splits bytes before and after each alternate-screen switch (`CSI ? 47 / 1047 / 1049 h|l`),
 /// so rows scrolled on the primary screen in the same read as a switch are counted (a piece
 /// that switches screens counts nothing). A switch cut across reads is not seen: its piece
-/// then counts nothing, as before.
-struct AltSwitchSplit<'a>(&'a [u8]);
+/// then counts nothing, as before. The Ghostty engine cuts its pieces the same way.
+pub(crate) struct AltSwitchSplit<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Iterator for AltSwitchSplit<'a> {
     type Item = &'a [u8];

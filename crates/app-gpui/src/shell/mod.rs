@@ -511,6 +511,8 @@ impl Shell {
         // G3: the platform's notification clicks go to the bridge; sounds to the speaker.
         crate::notify_mac::listen(&pump.clicks, cx);
         pump.sounds = crate::sound::Player::for_app(cx);
+        // Rex adopt (G2, X1g): the Dock badge's sink, before the first turn shows a count.
+        pump.badge.attach(Box::new(Rc::clone(&desktop.badge)));
         Shell {
             core,
             views: HashMap::new(),

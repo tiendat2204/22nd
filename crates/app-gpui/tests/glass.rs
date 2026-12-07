@@ -78,6 +78,7 @@ fn desktop(h: &mut Harness) -> (Rc<RefCell<Log>>, Rc<RefCell<Icons>>) {
         cx.set_global(Desktop {
             vibrancy: Rc::new(move || Box::new(FakeVibrancy(Rc::clone(&l)))),
             icon: i,
+            ..Desktop::inert()
         })
     });
     (log, icons)

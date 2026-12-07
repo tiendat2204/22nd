@@ -2,18 +2,44 @@
 //! Harness. Each flow crosses the seams the single-view tests do not: the launcher, the find
 //! bar, the Settings window and the terminals sharing the keyboard; a tab drag feeding the
 //! close band; Telex in every input; and the whole app idling after all of it.
+//!
+//! Rex adopt (X1g): a program report reaching the tab, the Dock badge and one notification;
+//! Undo Close round trip; the layout rebuilt after a daemon restart; the palette, Activity
+//! and back; the new chords never typed into a PTY; idling with a Working record and a pie.
 
 mod support;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use support::Harness;
-use twenty2nd_core::commands::Command;
+use twenty2nd_core::commands::{chord_for, Command, Platform, GPUI_ONLY};
 use twenty2nd_core::fake_backend::{lock, Call};
+use twenty2nd_core::launcher::Target;
+use twenty2nd_core::notify::fakes::{self, SharedNotifier};
+use twenty2nd_core::notify::NotifyGlue;
+use twenty2nd_core::prefs::actions::{BoolKey, SettingAction};
+use twenty2nd_core::prefs::update_check::NoSource;
 use twenty2nd_core::workspace::dialogs_flow::Dialog;
+use twenty2nd_core::workspace::pane_status::PaneStatus;
+use twenty2nd_core::workspace::panes::PaneId;
+use twenty2nd_core::workspace::spawn::is_provisional;
 use twenty2nd_core::workspace::WorkspaceCore;
+use twenty2nd_design::status::MarkKind;
+use twenty2nd_gpui::app_icon::BadgeSink;
+use twenty2nd_gpui::glass::Desktop;
+use twenty2nd_gpui::settings_store::SettingsStore;
 use twenty2nd_gpui::settings_window::{self as sw, SettingsView};
-use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
+use twenty2nd_gpui::shell::tab_bar::TabCell;
+use twenty2nd_gpui::shell::ShellServices;
+use twenty2nd_notify::{FakeNotifier, NotifyConfig, NullPower, Reason};
+use twenty2nd_proto::{
+    AgentKind, AgentState, AgentStatus, ProgramState, ProgramView, SessionId, SessionReport,
+};
 
 fn wait_sessions(h: &mut Harness, n: usize) {
     h.wait_core("the shells", |c| {
@@ -267,13 +293,41 @@ fn telex_in_launcher_find_and_terminal() {
     assert!(!launcher_open(&mut h), "the terminal's word opened nothing");
 }
 
-/// After the launcher, the find bar and Settings were opened and closed, three shells idle
-/// (the window inactive, so the minute clock stays out): nothing renders over 10 s of Harness
-/// time (root, shell or any terminal).
+/// After the launcher, the find bar and Settings were opened and closed, the shells idle
+/// (the window inactive, so the minute clock stays out) with a Working record on the watched
+/// pane (a still mark) and a progress pie on the other tab (X1g): nothing renders over 10 s of
+/// Harness time (root, shell or any terminal).
 #[test]
 fn idle_renders_stay_flat() {
     let mut h = Harness::new();
-    three_shells(&mut h);
+    let ids = three_shells(&mut h);
+    // A second tab, in front: its shell works; the first tab's first pane shows 40 %.
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 4);
+    let watched = focused_session(&mut h);
+    assert!(!ids.contains(&watched));
+    h.backend()
+        .set_report(watched, report(ProgramState::Working, None, None, None));
+    h.backend()
+        .set_report(ids[0], report(ProgramState::Working, None, Some(40), None));
+    h.core_mut(|c| c.waker.wake());
+    h.wait_core("the reports land", |c| {
+        c.attention(watched)
+            .is_some_and(|a| a.status == PaneStatus::Running)
+            && c.attention(ids[0]).is_some_and(|a| a.progress == Some(40))
+    });
+    h.settle();
+    let tabs = cells(&mut h);
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].mark, Some(MarkKind::Running));
+    assert_eq!(
+        tabs[0].progress,
+        Some(40),
+        "the first tab's mark is the pie"
+    );
+    assert_eq!(tabs[1].mark, Some(MarkKind::Running));
+    assert_eq!(tabs[1].progress, None);
+    assert!(tabs[1].still, "the watched tab's mark stands still");
     let main = h.main_handle().unwrap();
     h.keys("cmd-t");
     h.keys("escape");
@@ -364,4 +418,440 @@ fn close_pane_then_cmd_shift_t_brings_it_back() {
     assert_eq!(h.core(panes), before);
     assert_eq!(stopped(&h), vec![before[1]], "parked once, never killed");
     assert!(!h.backend().calls().contains(&Call::Kill(before[1])));
+}
+
+// Rex adopt (X1g).
+
+/// A program report as the daemon sends it.
+fn report(
+    state: ProgramState,
+    msg: Option<&str>,
+    progress: Option<u8>,
+    app: Option<&str>,
+) -> SessionReport {
+    SessionReport {
+        program: Some(ProgramView {
+            state,
+            kind: None,
+            progress,
+            app: app.map(str::to_owned),
+            title: None,
+            msg: msg.map(str::to_owned),
+        }),
+        cwd: None,
+    }
+}
+
+/// The selected worktree's first group's tab capsules, as last drawn.
+fn cells(h: &mut Harness) -> Vec<TabCell> {
+    h.layout().groups[0].bar.clone().expect("a bar").tabs
+}
+
+fn selected(h: &mut Harness) -> Option<PathBuf> {
+    h.core(|c| c.layout.selected.clone())
+}
+
+/// Wait for the selected worktree to be `path` with its shells started.
+fn wait_selected(h: &mut Harness, path: &str) {
+    h.wait_core("the worktree is selected", |c| {
+        c.layout.selected.as_deref() == Some(Path::new(path)) && c.pending_spawns.is_empty()
+    });
+    h.settle();
+}
+
+/// Every Dock badge count the shell set.
+#[derive(Default)]
+struct Badges(Vec<u32>);
+
+impl BadgeSink for Badges {
+    fn set(&mut self, count: u32) {
+        self.0.push(count);
+    }
+}
+
+/// A blocked report in a background worktree, with the window in the background: its tab
+/// shows the message as its title, the Dock badge reads 1 and exactly one notification goes
+/// out (the fake notifier and a recording badge sink stand in for the system's).
+#[test]
+fn blocked_report_reaches_tab_badge_and_notification() {
+    let mut h = Harness::new();
+    let notifier = Arc::new(FakeNotifier::default());
+    let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
+        NotifyConfig::default(),
+        None,
+        Box::new(SharedNotifier(Arc::clone(&notifier))),
+        Box::new(NullPower),
+    ))));
+    let badges: Rc<RefCell<Badges>> = Rc::default();
+    let sink = Rc::clone(&badges);
+    h.app(move |cx| {
+        cx.set_global(ShellServices {
+            accounts: false,
+            updates: Arc::new(NoSource),
+            notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+        });
+        cx.set_global(Desktop {
+            badge: sink,
+            ..Desktop::inert()
+        });
+    });
+    // `/r/app`: two tabs, the second in front; the first tab's shell runs an agent.
+    h.open_rig();
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    let tabs = h.core(tab_sessions);
+    assert_eq!(tabs.len(), 2);
+    let id = tabs[0];
+    h.backend().set_report(
+        id,
+        report(ProgramState::Working, None, None, Some("claude")),
+    );
+    h.settle();
+    // The user moves to `/r/app-x` and the window goes to the background.
+    h.command(Command::NextWorktree);
+    wait_selected(&mut h, "/r/app-x");
+    h.set_window_active(false);
+    h.settle();
+    let msg = "Allow Bash?";
+    h.backend().set_report(
+        id,
+        report(ProgramState::Blocked, Some(msg), None, Some("claude")),
+    );
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        h.advance_synced(Duration::from_millis(500));
+    }
+    assert_eq!(fakes::wait_sent(&notifier, 1), 1, "one notification");
+    {
+        let sent = notifier.sent.lock().unwrap();
+        assert_eq!(sent[0].session, id);
+        assert_eq!(sent[0].reason, Reason::Blocked, "the program's own state");
+        assert_eq!(sent[0].body, msg);
+    }
+    assert_eq!(h.core(twenty2nd_gpui::app_icon::badge_count), 1);
+    assert_eq!(badges.borrow().0, [1], "the Dock badge was set to 1, once");
+    // Back in `/r/app`: the blocked tab's title is the message.
+    h.command(Command::PrevWorktree);
+    wait_selected(&mut h, "/r/app");
+    let c = cells(&mut h);
+    assert_eq!(c[0].mark, Some(MarkKind::Waiting));
+    assert!(c[0].blocked, "the title is the message");
+    assert_eq!(c[0].full, msg);
+    assert!(!c[1].blocked);
+    // Nothing more went out, and the badge stayed.
+    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    assert_eq!(badges.borrow().0, [1]);
+}
+
+/// The active tab's panes, in reading order.
+fn tab_leaves(c: &WorkspaceCore) -> Vec<(PaneId, SessionId)> {
+    let sel = c.layout.selected.as_ref().unwrap();
+    c.layout.worktrees[sel].active_tab().unwrap().leaves()
+}
+
+/// Writes to `id`'s PTY since call `mark`, joined.
+fn written_to(h: &Harness, mark: usize, id: SessionId) -> Vec<u8> {
+    writes_since(h, mark)
+        .into_iter()
+        .filter(|(s, _)| *s == id)
+        .flat_map(|(_, b)| b)
+        .collect()
+}
+
+/// Wait (real time, ≤ 15 s) until `id`'s PTY has `want` since `mark`.
+fn wait_written(h: &mut Harness, mark: usize, id: SessionId, want: &[u8]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while written_to(h, mark, id) != want && std::time::Instant::now() < deadline {
+        h.advance_synced(Duration::from_millis(5));
+    }
+    assert_eq!(written_to(h, mark, id), want, "typed into session {id}");
+}
+
+/// ⌘W on the focused pane parks it; ⇧⌘T brings back the same pane (its id and place) with
+/// the same session, focused, and typing reaches that session: nothing was killed or spawned.
+#[test]
+fn undo_close_round_trip_keeps_session() {
+    let mut h = Harness::new();
+    three_shells(&mut h);
+    let closed = focused_session(&mut h);
+    let before = h.core(tab_leaves);
+    assert_eq!(before.len(), 3);
+    let mark = h.backend().calls().len();
+
+    h.keys("cmd-w");
+    h.wait_core("parked", |c| !c.undo.busy() && c.undo.len() == 1);
+    h.settle();
+    let left: Vec<(PaneId, SessionId)> = before
+        .iter()
+        .copied()
+        .filter(|(_, s)| *s != closed)
+        .collect();
+    assert_eq!(h.core(tab_leaves), left, "the pane went");
+
+    h.keys("cmd-shift-t");
+    h.wait_core("reopened", |c| !c.undo.busy() && c.undo.is_empty());
+    h.settle();
+    assert_eq!(
+        h.core(tab_leaves),
+        before,
+        "the same pane, in its place, with its session"
+    );
+    assert_eq!(
+        focused_session(&mut h),
+        closed,
+        "the restored pane is focused"
+    );
+    let calls = h.backend().calls()[mark..].to_vec();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Park(id, _) if *id == closed))
+            .count(),
+        1,
+        "parked once"
+    );
+    assert!(calls.contains(&Call::Unpark(closed)));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Kill(_) | Call::Spawn(_) | Call::Write(..))),
+        "nothing killed, spawned or typed: {calls:?}"
+    );
+
+    // It is the same terminal: the keyboard is on it.
+    let mark = h.backend().calls().len();
+    h.type_text("x");
+    wait_written(&mut h, mark, closed, b"x");
+    assert_eq!(writes_since(&h, mark), vec![(closed, b"x".to_vec())]);
+}
+
+/// The rig's two worktrees as real directories under `root` (a rebuild starts shells only in
+/// directories that exist).
+fn real_ws(root: &Path) -> (Arc<twenty2nd_client::MemoryWorkspace>, PathBuf) {
+    use twenty2nd_client::{MemoryWorkspace, Repo, RepoKind, Worktree};
+    let (app, app_x) = (root.join("app"), root.join("app-x"));
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&app_x).unwrap();
+    let wt = |path: &Path, branch: &str, is_main: bool| Worktree {
+        path: path.to_path_buf(),
+        branch: Some(branch.into()),
+        head: "0".into(),
+        is_main,
+        locked: false,
+        prunable: false,
+    };
+    let ws = Arc::new(MemoryWorkspace::new(vec![(
+        Repo {
+            name: "app".into(),
+            root: app.clone(),
+            kind: RepoKind::Git,
+        },
+        vec![wt(&app, "main", true), wt(&app_x, "x", false)],
+    )]));
+    (ws, app)
+}
+
+/// Every pane's session in the layout, by pane.
+fn sessions_by_pane(c: &WorkspaceCore) -> BTreeMap<PaneId, SessionId> {
+    c.layout
+        .worktrees
+        .values()
+        .flat_map(|w| w.tabs().flat_map(|t| t.leaves()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// R6: the daemon restarts (a new epoch). The layout stays as it was (a tab split right then
+/// down, a second tab, the same focus); each pane gets a fresh shell of the new daemon, and
+/// nothing is killed or typed.
+#[test]
+fn rebuild_after_epoch_change_keeps_splits() {
+    let mut h = Harness::new();
+    let tree = twenty2nd_core::test_env::tempdir();
+    let (ws, app) = real_ws(tree.path());
+    h.open_workspace(ws);
+    h.wait_core("the first shell", |c| {
+        c.pending_spawns.is_empty() && !c.infos.is_empty()
+    });
+    h.settle();
+    assert_eq!(selected(&mut h).as_deref(), Some(app.as_path()));
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    h.command(Command::SplitDown);
+    wait_sessions(&mut h, 3);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 4);
+    h.command(Command::SelectTab(0));
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 3, "the split tab in front");
+    let layout = h.core(|c| c.layout.worktrees.clone());
+    let old = h.core(sessions_by_pane);
+    assert_eq!(old.len(), 4);
+
+    let backend = h.backend();
+    backend.restart_daemon();
+    *lock(&backend.next) = 100;
+    let mark = backend.calls().len();
+    backend.set_epoch(Some(2));
+    h.wait_core("the rebuilt shells", |c| {
+        c.epoch == Some(2)
+            && !c.epoch_pending
+            && c.pending_spawns.is_empty()
+            && sessions_by_pane(c)
+                .values()
+                .all(|s| !is_provisional(*s) && *s > 100)
+    });
+    h.settle();
+
+    // Same worktrees, tabs, splits, ratios and focus: only the sessions changed.
+    let now = h.core(sessions_by_pane);
+    assert_eq!(
+        now.keys().collect::<Vec<_>>(),
+        old.keys().collect::<Vec<_>>(),
+        "the same panes"
+    );
+    let mut expected = layout;
+    for w in expected.values_mut() {
+        for tab in w.tabs_mut() {
+            for (pane, _) in tab.leaves() {
+                assert!(tab.set_session(pane, now[&pane]));
+            }
+        }
+    }
+    assert_eq!(h.core(|c| c.layout.worktrees.clone()), expected);
+    assert_eq!(h.frame().panes.len(), 3, "the split tab is drawn whole");
+    let calls = backend.calls()[mark..].to_vec();
+    assert_eq!(
+        calls.iter().filter(|c| matches!(c, Call::Spawn(_))).count(),
+        4,
+        "one fresh shell per pane"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
+        "{calls:?}"
+    );
+    assert_eq!(
+        h.core(|c| c.message.clone()).as_deref(),
+        Some("The daemon restarted: rebuilt 4 terminals (agents need restarting)")
+    );
+}
+
+/// The launcher's highlighted row's target.
+fn selected_target(h: &mut Harness) -> Target {
+    let rows = h.core(|c| c.launcher_rows());
+    let sel = h.core(|c| c.launcher.as_ref().expect("launcher open").selected());
+    rows[sel].entry.target.clone()
+}
+
+/// The settings as the Settings window's store holds them.
+fn settings(h: &mut Harness) -> twenty2nd_core::prefs::settings::Settings {
+    h.app(|cx| {
+        let shared = SettingsStore::global(cx).read(cx).shared();
+        let s = shared.lock().unwrap().clone();
+        s
+    })
+}
+
+/// The palette flips a setting (⌘T "toggle status on tabs" Enter); ⌘. lists the blocked pane
+/// of the other worktree and Enter goes there; ⌥⌘[ comes back to where the user was. No key
+/// reaches a PTY on the way.
+#[test]
+fn palette_toggle_setting_then_activity_then_back() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let a = focused_session(&mut h);
+    h.command(Command::NextWorktree);
+    wait_selected(&mut h, "/r/app-x");
+    let b = focused_session(&mut h);
+    assert_ne!(a, b);
+    h.backend().set_report(
+        a,
+        report(ProgramState::Blocked, Some("Allow Bash?"), None, None),
+    );
+    h.core_mut(|c| c.waker.wake());
+    h.wait_core("a is blocked", |c| {
+        c.pane_statuses.get(&a) == Some(&PaneStatus::Waiting)
+    });
+    h.settle();
+    let mark = h.backend().calls().len();
+
+    // ⌘T, the setting's row, Enter: it flips and the launcher closes.
+    let before = settings(&mut h).status_on_tabs;
+    h.keys("cmd-t");
+    assert!(launcher_open(&mut h));
+    h.type_text("toggle status on tabs");
+    assert_eq!(
+        selected_target(&mut h),
+        Target::Setting(SettingAction::Toggle(BoolKey::StatusOnTabs))
+    );
+    h.keys("enter");
+    assert!(!launcher_open(&mut h), "a pick closes it");
+    assert_eq!(settings(&mut h).status_on_tabs, !before);
+
+    // ⌘.: the blocked pane is the top row; Enter focuses it in its worktree.
+    h.keys("cmd-.");
+    assert!(h.core(|c| c.activity_mode()));
+    assert_eq!(h.core(|c| c.activity_highlight()), Some(a));
+    h.keys("enter");
+    assert_eq!(selected(&mut h).as_deref(), Some(Path::new("/r/app")));
+    assert_eq!(focused_session(&mut h), a);
+    // A pump turn: the focus history records where focus is now (it follows once per tick).
+    h.core_mut(|c| c.waker.wake());
+    h.settle();
+
+    // ⌥⌘[ goes back to `/r/app-x`'s pane.
+    h.keys("cmd-alt-[");
+    assert_eq!(selected(&mut h).as_deref(), Some(Path::new("/r/app-x")));
+    assert_eq!(focused_session(&mut h), b);
+    assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
+}
+
+/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘]) pressed with a terminal holding the keyboard:
+/// each is a command, never PTY bytes. The prompt jumps ask the daemon; the terminal still
+/// types afterwards.
+#[test]
+fn no_keys_reach_ptys_from_new_chords() {
+    let mut h = Harness::new();
+    three_shells(&mut h);
+    let pane = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    for c in GPUI_ONLY {
+        let chord = chord_for(Platform::Mac, *c).expect("a Mac chord");
+        let ks = twenty2nd_gpui::keymap::keystroke(chord);
+        h.keys(&ks);
+        match c {
+            Command::UndoClose => assert_eq!(
+                h.core(|c| c.message.clone()).as_deref(),
+                Some("Nothing to undo"),
+                "{ks}"
+            ),
+            Command::ToggleActivity => {
+                assert!(h.core(|c| c.activity_mode()), "{ks}");
+                // Esc leaves the mode (and gives the keyboard back to the pane).
+                h.keys("escape");
+                assert!(!h.core(|c| c.activity_mode()));
+            }
+            _ => {}
+        }
+        assert_eq!(writes_since(&h, mark), vec![], "{ks} typed nothing");
+    }
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no bytes in any PTY");
+    assert_eq!(h.frame().panes.len(), 3, "no pane closed or opened");
+    let jumps: Vec<(SessionId, i8)> = h.backend().calls()[mark..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::JumpPrompt(id, dir) => Some((*id, *dir)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jumps, vec![(pane, -1), (pane, 1)], "⌘↑ / ⌘↓ ask the daemon");
+    // Back / forward may have moved the focus between the panes; the terminal that has it
+    // types, and only it.
+    let now = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    h.type_text("x");
+    wait_written(&mut h, mark, now, b"x");
+    assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
 }

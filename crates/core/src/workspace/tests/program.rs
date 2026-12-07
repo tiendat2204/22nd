@@ -400,6 +400,44 @@ fn done_first_seen_at_attach_or_new_epoch_counts_as_seen() {
     assert_eq!(r.core.phase_counts()[2], 0);
 }
 
+/// `tick`'s program steps alone, on run clock `t` (window unfocused): the reports read, then
+/// the pane statuses. No epoch check and no sessions poll in between.
+fn program_step(r: &mut Rig, t: f64) {
+    r.core.poll_program(Instant::now(), false);
+    r.core.update_pane_statuses(None, t);
+}
+
+/// G04: the epoch reset itself. A full tick into a new epoch drops `infos` first, so a step
+/// with no views goes by and hides a missing reset (the test above). Here the new epoch's
+/// sessions come back under the old ids with no step between: nothing the old epoch's
+/// program records said (a seen view, a status start) may show on the new sessions.
+#[test]
+fn new_epoch_with_reused_ids_and_no_gap_forgets_old_records() {
+    let (mut r, a, b) = two_panes();
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    program_step(&mut r, 1.0);
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    program_step(&mut r, 2.0);
+    // Epoch 1: `a` a latched Done (it ran while we looked), `b` running since 1.0.
+    assert_eq!(status(&r, a), PaneStatus::Done);
+    assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(1.0));
+    // Epoch 2, scoped at once, its sessions listed under the same ids, `a` reporting Done.
+    r.backend.set_epoch(Some(2));
+    r.core.set_epoch(Some(2));
+    assert!(r.core.infos.contains_key(&a) && r.core.infos.contains_key(&b));
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    program_step(&mut r, 5.0);
+    // The new `a`'s Done is the first view of it: seen, not a latched Done of the old one.
+    assert_eq!(status(&r, a), PaneStatus::Idle);
+    assert_eq!(r.core.phase_counts(), [0, 0, 0, 1]);
+    // The new `b` started running in epoch 2, not when the old `b` did.
+    assert_eq!(status(&r, b), PaneStatus::Running);
+    assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(5.0));
+}
+
 // N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
 
 mod notices {

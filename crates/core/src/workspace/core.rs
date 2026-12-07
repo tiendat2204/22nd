@@ -121,6 +121,10 @@ pub struct WorkspaceCore {
     pub attached: BTreeSet<SessionId>,
     /// Last error worth showing, in the status line.
     pub message: Option<String>,
+    /// The `message` text when it is neutral information (an Undo Close notice, set by
+    /// `set_info`), shown as `Notice::Info`. Any other text in `message` is a warning, so a
+    /// writer that replaces `message` needs no change.
+    pub info_message: Option<String>,
     pub shell: String,
     pub home: Option<PathBuf>,
     /// The first worktree selection after the snapshot loads also opens its shell.
@@ -284,6 +288,7 @@ impl WorkspaceCore {
             terminals: HashMap::new(),
             attached: BTreeSet::new(),
             message: None,
+            info_message: None,
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
             started: false,

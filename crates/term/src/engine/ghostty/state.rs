@@ -420,10 +420,12 @@ pub(crate) fn import(
         // SAFETY: the decoder hands the terminal over; only the engine frees it.
         |t| unsafe { GhosttyEngine::wrap(t, sink) },
         |e| {
-            e.configure()?;
+            e.configure(false)?;
             // The terminal may be on the alternate screen: check our limits reached the
             // primary one, whose history the decoder restores next (see `primary_limits`).
-            let want = (Some(crate::scrollback_lines()), None);
+            // As `configure` sets them: no lines asked for means 0 bytes too.
+            let lines = crate::scrollback_lines();
+            let want = (Some(lines), (lines == 0).then_some(0));
             // SAFETY: the engine is ours alone until `restore` returns it.
             let got = unsafe { primary_limits(e.raw()) }?;
             ensure!(
@@ -442,13 +444,17 @@ pub(crate) fn import(
             size.rows
         );
     }
-    e.restored = if e.alt_screen() {
+    let alt = e.alt_screen();
+    let restored = if alt {
         // SCROLLBACK_ROWS reads the active screen: take the primary's from the snapshot.
         history.unwrap_or(0)
     } else {
-        // SAFETY: SCROLLBACK_ROWS outputs a `size_t`.
-        unsafe { e.get(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, 0usize) as u64 }
+        e.history_size() as u64
     };
+    super::history::seed(&mut e, restored);
+    e.on_alt = alt;
+    // The restored screen is the released one until the program starts a hold.
+    e.remember_released();
     Ok((e, p.title.map(str::to_owned)))
 }
 
@@ -635,6 +641,43 @@ mod tests {
         let before = g.rows_scrolled();
         g.write(&lines(30..35));
         assert_eq!(g.rows_scrolled(), before + 5);
+    }
+
+    /// Fix round 2: the count of an imported terminal is GE6's own counter, seeded at the
+    /// restored history, so a taller resize (rows pulled back out of history) subtracts from
+    /// it exactly as on alacritty, which an offset added on top of a counter starting at 0
+    /// could not (it saturates at 0 and overcounts). Both engines go through a handover.
+    #[test]
+    fn imported_count_follows_resizes_as_alacritty() {
+        use crate::engine::alacritty::AlacrittyEngine;
+        let size = Size { cols: 20, rows: 10 };
+        let mut a = AlacrittyEngine::new(size, test_sink());
+        let mut g = make(size.cols, size.rows);
+        a.write(&lines(0..30));
+        g.write(&lines(0..30));
+        let (a_state, _) = envelope::export_within(&mut a, None, None).expect("alacritty");
+        let (g_state, _) = envelope::export_within(&mut g, None, None).expect("ghostty");
+        let (mut a, _) = envelope::import(&a_state, test_sink()).expect("alacritty import");
+        let (mut g, _) = envelope::import(&g_state, test_sink()).expect("ghostty import");
+        assert_eq!(g.kind(), EngineKind::Ghostty);
+        assert_eq!(g.rows_scrolled(), a.rows_scrolled());
+        assert_eq!(a.rows_scrolled(), 21);
+        let mut steps = vec![];
+        for rows in [15u16, 24, 6, 12] {
+            a.resize(Size { cols: 20, rows });
+            g.resize(Size { cols: 20, rows });
+            steps.push((rows, a.rows_scrolled(), g.rows_scrolled()));
+        }
+        a.write(&lines(30..40));
+        g.write(&lines(30..40));
+        steps.push((0, a.rows_scrolled(), g.rows_scrolled()));
+        assert!(
+            steps.iter().all(|&(_, a, g)| a == g),
+            "(rows, alacritty, ghostty): {steps:?}"
+        );
+        // The taller resize pulled rows back: the count went down.
+        assert!(steps[0].1 < 21, "{steps:?}");
+        assert_eq!(text(&g.snapshot(), 0), text(&a.snapshot(), 0));
     }
 
     /// `n` lines `{i:05}` + 240 letters, each in its own RGB colour, on a 250-column engine.
