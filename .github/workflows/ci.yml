@@ -40,8 +40,9 @@ jobs:
       - if: steps.vt-cache.outputs.cache-hit != 'true'
         run: bash scripts/ghostty/build-libghostty-vt.sh
       - run: bash scripts/tests/ghostty-build-test.sh
-      - run: cargo clippy -p twenty2nd-ghostty-vt-sys --features link --all-targets -- -D warnings
-      - run: cargo test -p twenty2nd-ghostty-vt-sys --features link
+      # Ghostty Gate lines 1-2 (plan): the sys crate, term and daemon with the ghostty engine.
+      - run: cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets -- -D warnings
+      - run: cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast
   gpui:
     runs-on: macos-latest
     env:

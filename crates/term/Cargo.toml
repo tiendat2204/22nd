@@ -21,13 +21,17 @@ base64 = "0.22"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# libghostty-vt FFI (only with the `ghostty` feature; links the prefix from scripts/ghostty).
+twenty2nd-ghostty-vt-sys = { path = "../ghostty-vt-sys", optional = true }
+
 [dev-dependencies]
 serde_json = "1.0"
 tempfile = "3.27"
 
 [features]
 # libghostty-vt engine (macOS only; needs the prefix from scripts/ghostty). Never default.
-ghostty = []
+ghostty = ["dep:twenty2nd-ghostty-vt-sys", "twenty2nd-ghostty-vt-sys/link"]
 
 [lints]
 workspace = true
