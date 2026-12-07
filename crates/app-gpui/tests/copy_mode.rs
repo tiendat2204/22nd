@@ -1,7 +1,8 @@
 //! F3: copy mode in the gpui terminal view (core's `terminal::copy_mode` drives it; its
 //! motions are tested there). Here: keys never reach the session, the yank fills the
 //! clipboard, the ways out (Esc, a click, the focus moving, the session ending, `/`), the
-//! viewport scroll it asks for, and ⇧⌘X with the header's `COPY` mark in the workspace.
+//! viewport scroll it asks for, and ⇧⌘X with the header's `COPY` mark in the workspace; a
+//! yank that cannot read its lines warns and copies nothing; ⇧⌘X from the find field.
 
 mod support;
 
@@ -275,4 +276,84 @@ fn shift_cmd_x_enters_copy_mode_and_marks_the_header() {
         .iter()
         .any(|c| matches!(c, Call::Write(..)));
     assert!(!typed, "nothing reached a PTY");
+}
+
+/// The workspace with its first pane focused, that pane's session showing `rows`.
+fn workspace(rows: &[&str], cursor: (u16, u16)) -> (Harness, SessionId) {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.wait_core("the shell", |c| {
+        c.pending_spawns.is_empty() && !c.infos.is_empty()
+    });
+    h.settle();
+    let id = h.core(|c| c.focused_session_now()).expect("a focused pane");
+    lock(&h.backend().screens).insert(id, text_screen(rows, cursor));
+    h.settle();
+    (h, id)
+}
+
+fn core_copying(h: &mut Harness, id: SessionId) -> bool {
+    h.core(|c| c.terminal(id).is_some_and(|t| t.copy.is_some()))
+}
+
+/// A PTY write in the calls after `mark`.
+fn typed_since(h: &Harness, mark: usize) -> bool {
+    h.backend().calls()[mark..]
+        .iter()
+        .any(|c| matches!(c, Call::Write(..)))
+}
+
+/// A yank over lines it cannot read (the fake backend never scrolls) gives up after its wait:
+/// the clipboard keeps what it had, copy mode ends, and a Warning says how many lines.
+#[test]
+fn a_yank_it_cannot_finish_copies_nothing_and_warns() {
+    let (mut h, id) = workspace(&["live"], (0, 0));
+    let mark = h.backend().calls().len();
+    h.set_clipboard("kept");
+    h.keys("cmd-shift-x");
+    h.settle();
+    h.keys("v");
+    // The viewport now shows the 24 rows 40 above the screen: the 16 between never show.
+    let mut back = text_screen(&["old"], (0, 0));
+    back.display_offset = 40;
+    lock(&h.backend().screens).insert(id, back);
+    h.keys("g");
+    h.keys("y");
+    assert!(core_copying(&mut h, id), "waiting for the rows");
+    h.advance(std::time::Duration::from_millis(1200));
+    assert!(!core_copying(&mut h, id));
+    assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
+    assert_eq!(
+        h.core(|c| c.message.clone()).as_deref(),
+        Some(twenty2nd_core::terminal::copy_mode::incomplete_notice(16).as_str())
+    );
+    assert_eq!(h.core(|c| c.info_message.clone()), None, "a warning");
+    assert!(!typed_since(&h, mark));
+}
+
+/// ⇧⌘X while the find field has the keyboard: the pane takes it back, so copy mode's keys
+/// arrive.
+#[test]
+fn shift_cmd_x_from_the_find_field_gives_the_keys_to_copy_mode() {
+    let (mut h, id) = workspace(&["hello world", "second"], (3, 1));
+    let mark = h.backend().calls().len();
+    h.keys("cmd-f");
+    h.type_text("sec");
+    h.settle();
+    h.keys("cmd-shift-x");
+    h.settle();
+    assert!(core_copying(&mut h, id));
+    let cursor = |h: &mut Harness| {
+        h.core(|c| {
+            c.terminal(id)
+                .and_then(|t| t.copy.as_ref())
+                .and_then(|m| m.cursor_point())
+        })
+    };
+    assert_eq!(cursor(&mut h), Some((3, 1)));
+    h.keys("k");
+    assert_eq!(cursor(&mut h), Some((3, 0)), "k reached copy mode");
+    h.keys("escape");
+    assert!(!core_copying(&mut h, id));
+    assert!(!typed_since(&h, mark));
 }

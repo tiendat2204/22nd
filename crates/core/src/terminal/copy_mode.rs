@@ -16,9 +16,16 @@
 //!
 //! The scrollback's top is not known up front: a move above the rows seen so far is
 //! provisional. It asks the viewport to scroll there; the next key starts from the topmost row
-//! actually seen, so the cursor never rests on a line that does not exist. A yank whose
-//! selection covers rows never shown (`g` then `G`) scrolls through them first, and gives up
-//! after [`COLLECT_TIMEOUT`] without a new row (they read as empty lines).
+//! actually seen, so the cursor never rests on a line that does not exist. History full at its
+//! limit drops its oldest lines as output comes: a scroll that leaves its line above the view
+//! for [`COLLECT_TIMEOUT`] marks the view's top as the history's top, and from then on the
+//! top follows the count (the history's size is the view's offset there).
+//!
+//! A yank whose selection covers rows never shown (`g` then `G`) scrolls through them first.
+//! Its wait starts with the first frame after the key and restarts whenever the first unread
+//! line is read; [`COLLECT_TIMEOUT`] without that, or an unread line dropped from the history,
+//! cancels it: nothing is yanked, and [`CopyOut::missing`] counts the lines it could not read,
+//! for the frontend to warn. A partial clipboard is worse than none.
 
 use std::collections::BTreeMap;
 
@@ -71,6 +78,19 @@ pub struct CopyOut {
     pub scroll: Option<ViewScroll>,
     /// Draw another frame after this many seconds even if nothing changes.
     pub repaint_after: Option<f64>,
+    /// A yank was cancelled: this many lines under the selection could not be read (scrolled
+    /// out of the history, or never shown in time). Nothing is yanked then; the frontend
+    /// warns ([`incomplete_notice`]).
+    pub missing: usize,
+}
+
+/// The warning for a yank cancelled with `missing` lines unread.
+pub fn incomplete_notice(missing: usize) -> String {
+    if missing == 1 {
+        "Copy cancelled: 1 line was not available".to_owned()
+    } else {
+        format!("Copy cancelled: {missing} lines were not available")
+    }
 }
 
 /// One frame of the session, as the frontend draws it.
@@ -154,8 +174,19 @@ impl View {
 /// A yank waiting for rows.
 #[derive(Debug, Clone, Copy)]
 struct Collect {
-    deadline: f64,
-    have: usize,
+    /// The first line under the selection not read yet.
+    first: i64,
+    /// Give up at this time without reading `first` (`None`: set by the next frame, whose
+    /// clock is the frontend's; a key carries none).
+    deadline: Option<f64>,
+}
+
+/// A line copy mode asked the viewport to show.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    line: i64,
+    /// When a frame first showed it still above the view (`None`: not yet).
+    since: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,11 +210,12 @@ pub struct CopyMode {
     /// The topmost line any frame showed: lines above it may not exist.
     seen_top: i64,
     /// The line last asked to be scrolled into view (asked once).
-    asked: Option<i64>,
+    asked: Option<Asked>,
+    /// The history's size, once its top was found trimmed: the top is then `count - cap`.
+    cap: Option<i64>,
     /// The user moved the viewport (the wheel): it is not pulled back to the cursor.
     user_view: bool,
     collect: Option<Collect>,
-    now: f64,
 }
 
 fn blank_cell(c: &Cell) -> bool {
@@ -202,7 +234,6 @@ impl CopyMode {
     /// leaves copy mode.
     pub fn observe(&mut self, f: CopyFrame) -> CopyOut {
         let s = f.screen;
-        self.now = f.now;
         let mut out = CopyOut::default();
         if f.ended {
             out.exit = true;
@@ -244,20 +275,61 @@ impl CopyMode {
                 }
             }
         };
+        let moved_up = self.view.is_some_and(|prev| view.top() < prev.top());
         self.view = Some(view);
         self.seen_top = self.seen_top.min(view.top());
+        if let Some(cap) = &mut self.cap {
+            *cap = (*cap).max(view.offset);
+            self.seen_top = self.seen_top.max(view.count - *cap);
+        }
+        self.find_trimmed_top(view, moved_up, f.now);
         self.remember(s, view);
-        if let Some(c) = self.collect {
-            return self.collect_step(c, view);
+        if self.collect.is_some() {
+            return self.collect_step(view, Some(f.now));
         }
         let line = self.shown_line(view);
         if view.shows(line) {
             self.asked = None;
-        } else if !self.user_view && self.asked != Some(line) {
-            self.asked = Some(line);
-            out.scroll = Some(view.scroll_to(line));
+        } else if !self.user_view {
+            out.scroll = self.ask(view, line);
+        }
+        if self.asked.is_some_and(|a| a.line < view.top()) {
+            // Come back to see whether the history ends here.
+            out.repaint_after = Some(COLLECT_RETRY);
         }
         out
+    }
+
+    /// A line asked for still above the view, with no frame moving the view up for
+    /// [`COLLECT_TIMEOUT`]: the history starts at the view's top (its oldest lines were
+    /// dropped at its limit). The view's offset is then the history's size.
+    fn find_trimmed_top(&mut self, v: View, moved_up: bool, now: f64) {
+        let Some(a) = &mut self.asked else {
+            return;
+        };
+        if a.line >= v.top() {
+            a.since = None;
+            return;
+        }
+        match a.since {
+            Some(since) if !moved_up => {
+                if now - since >= COLLECT_TIMEOUT {
+                    self.seen_top = v.top();
+                    self.cap = Some(v.offset);
+                    self.asked = None;
+                }
+            }
+            _ => a.since = Some(now),
+        }
+    }
+
+    /// Ask the viewport to show `line`, once.
+    fn ask(&mut self, v: View, line: i64) -> Option<ViewScroll> {
+        if self.asked.is_some_and(|a| a.line == line) {
+            return None;
+        }
+        self.asked = Some(Asked { line, since: None });
+        Some(v.scroll_to(line))
     }
 
     /// One key. Keys before the first frame only leave.
@@ -346,8 +418,8 @@ impl CopyMode {
         }
         self.cursor.0 = self.snap(self.cursor);
         if out.scroll.is_none() && !view.shows(self.cursor.1) {
-            self.asked = Some(self.cursor.1);
-            out.scroll = Some(view.scroll_to(self.cursor.1));
+            self.asked = None;
+            out.scroll = self.ask(view, self.cursor.1);
         }
         out
     }
@@ -356,6 +428,8 @@ impl CopyMode {
     /// cursor into it.
     pub fn user_scrolled(&mut self) {
         self.user_view = true;
+        // A line asked for earlier is not the history's end for being left above the view.
+        self.asked = None;
     }
 
     /// The cursor as `(col, absolute line)`, as shown (a provisional line above the rows seen
@@ -459,75 +533,78 @@ impl CopyMode {
         })
     }
 
-    /// `y` / Enter: the selection's text and leave, once every row under it was seen; else
-    /// scroll to fetch them first. Nothing selected: leave without copying.
+    /// `y` / Enter: the selection's text and leave, once every row under it was read; else
+    /// scroll to read them first. Nothing selected: leave without copying.
     fn yank(&mut self, v: View) -> CopyOut {
-        let mut out = CopyOut::default();
-        let Some((start, end)) = self.span() else {
-            out.exit = true;
-            return out;
+        let Some((start, _)) = self.span() else {
+            return CopyOut {
+                exit: true,
+                ..CopyOut::default()
+            };
         };
-        let have = (start.1..=end.1)
-            .filter(|l| self.rows.contains_key(l))
-            .count();
-        let c = Collect {
-            deadline: self.now + COLLECT_TIMEOUT,
-            have,
-        };
-        if have as i64 == end.1 - start.1 + 1 {
-            out.yank = Some(self.text(start, end));
-            out.exit = true;
-            return out;
-        }
-        self.collect = Some(c);
-        self.collect_step(c, v)
+        self.collect = Some(Collect {
+            first: start.1,
+            deadline: None,
+        });
+        // No clock here: the wait starts with the next frame.
+        self.collect_step(v, None)
     }
 
-    /// A frame while a yank waits for rows.
-    fn collect_step(&mut self, mut c: Collect, v: View) -> CopyOut {
+    /// A yank waiting for rows, at a key (`now: None`) or a frame.
+    fn collect_step(&mut self, v: View, now: Option<f64>) -> CopyOut {
         let mut out = CopyOut::default();
-        let Some((start, end)) = self.span() else {
+        let (Some(mut c), Some((start, end))) = (self.collect, self.span()) else {
             self.collect = None;
             out.exit = true;
             return out;
         };
-        let missing: Vec<i64> = (start.1..=end.1)
-            .filter(|l| !self.rows.contains_key(l))
-            .take(1)
-            .collect();
-        let have = (start.1..=end.1)
-            .filter(|l| self.rows.contains_key(l))
-            .count();
-        if have > c.have {
+        let mut unread = (start.1..=end.1).filter(|l| !self.rows.contains_key(l));
+        let Some(first) = unread.next() else {
+            self.collect = None;
+            out.yank = Some(self.text(start, end));
+            out.exit = true;
+            return out;
+        };
+        let missing = 1 + unread.count();
+        if first != c.first {
             c = Collect {
-                deadline: self.now + COLLECT_TIMEOUT,
-                have,
+                first,
+                deadline: None,
             };
         }
-        match missing.first() {
-            Some(&line) if self.now < c.deadline => {
-                self.collect = Some(c);
-                // Centre the row half a screen below the missing one when that is out of
-                // view: the missing one then shows on the top row, a whole screen of new rows.
-                let ahead = line + v.rows() / 2;
-                let target = if !v.shows(ahead) && ahead <= v.bottom() {
-                    ahead
-                } else {
-                    line
-                };
-                if self.asked != Some(target) {
-                    self.asked = Some(target);
-                    out.scroll = Some(v.scroll_to(target));
-                }
-                out.repaint_after = Some(COLLECT_RETRY);
-            }
-            _ => {
-                self.collect = None;
-                out.yank = Some(self.text(start, end));
-                out.exit = true;
+        if let Some(now) = now {
+            match c.deadline {
+                None => c.deadline = Some(now + COLLECT_TIMEOUT),
+                Some(at) if now >= at => return self.cancel(missing),
+                Some(_) => {}
             }
         }
+        if first < self.seen_top {
+            // Dropped from the history: it will never show.
+            return self.cancel(missing);
+        }
+        self.collect = Some(c);
+        // Centre the row half a screen below the unread one when that is out of view: the
+        // unread one then shows on the top row, a whole screen of new rows.
+        let ahead = first + v.rows() / 2;
+        let target = if !v.shows(ahead) && ahead <= v.bottom() {
+            ahead
+        } else {
+            first
+        };
+        out.scroll = self.ask(v, target);
+        out.repaint_after = Some(COLLECT_RETRY);
         out
+    }
+
+    /// Leave without yanking: `missing` lines under the selection could not be read.
+    fn cancel(&mut self, missing: usize) -> CopyOut {
+        self.collect = None;
+        CopyOut {
+            exit: true,
+            missing,
+            ..CopyOut::default()
+        }
     }
 
     fn text(&self, start: Pos, end: Pos) -> String {
@@ -776,6 +853,9 @@ mod tests {
         alt: bool,
         /// `false`: scroll requests do nothing.
         obeys: bool,
+        /// The most lines history keeps: past it, output drops the oldest (`base` counts on,
+        /// as the engines' count does).
+        cap: Option<usize>,
     }
 
     impl Term {
@@ -793,6 +873,7 @@ mod tests {
                 base: 0,
                 alt: false,
                 obeys: true,
+                cap: None,
             }
         }
 
@@ -849,6 +930,11 @@ mod tests {
             if self.offset > 0 {
                 self.offset += 1;
             }
+            if self.cap.is_some_and(|cap| self.pushed() > cap) {
+                self.lines.remove(0);
+                self.base = self.base.wrapping_add(1);
+                self.offset = self.offset.min(self.pushed());
+            }
         }
 
         fn wrap(&mut self, i: usize) {
@@ -900,6 +986,8 @@ mod tests {
         yanked: Option<String>,
         exited: bool,
         find: bool,
+        /// The lines a cancelled yank could not read.
+        missing: usize,
         /// Scroll requests not delivered yet (a daemon: they land with a later frame).
         queued: Vec<ViewScroll>,
         hold: bool,
@@ -920,6 +1008,7 @@ mod tests {
                 yanked: None,
                 exited: false,
                 find: false,
+                missing: 0,
                 queued: Vec::new(),
                 hold: false,
                 last: CopyOut::default(),
@@ -935,6 +1024,7 @@ mod tests {
                 self.yanked = out.yank;
             }
             self.find |= out.find;
+            self.missing += out.missing;
             match out.scroll {
                 Some(s) if self.hold => {
                     self.queued.push(s);
@@ -1006,6 +1096,28 @@ mod tests {
         /// The text of the cursor's line.
         fn line_text(&self) -> String {
             self.t.text(self.at().1)
+        }
+
+        /// The cursor's absolute line (also once history dropped it).
+        fn line(&self) -> i64 {
+            self.m.cursor().1
+        }
+
+        /// The daemon answers the queued scrolls and one frame is drawn; later scrolls queue
+        /// again.
+        fn answer(&mut self) {
+            for s in std::mem::take(&mut self.queued) {
+                self.t.apply(s);
+            }
+            let out = self.observe();
+            self.take(out);
+        }
+
+        /// One frame drawn `dt` seconds on, without answering the queued scrolls.
+        fn later(&mut self, dt: f64) {
+            self.now += dt;
+            let out = self.observe();
+            self.take(out);
         }
     }
 
@@ -1458,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn the_yank_gives_up_on_rows_it_cannot_reach() {
+    fn the_yank_gives_up_on_rows_it_cannot_reach_and_copies_nothing() {
         let mut t = Term::with_history(10, 4, 12, &["s0", "s1", "s2", "s3"]);
         t.cursor = (0, 3);
         let mut r = Rig::new(t);
@@ -1471,13 +1583,181 @@ mod tests {
         let at = r.at();
         r.key(Char('k'));
         assert_eq!(r.at(), at);
-        r.now += COLLECT_TIMEOUT + 0.01;
-        r.frame();
+        r.later(COLLECT_TIMEOUT - 0.1);
+        assert!(!r.exited, "the wait began with the first frame after y");
+        r.later(0.11);
         assert!(r.exited);
-        let mut want: Vec<String> = (0..4).map(|i| format!("h{i}")).collect();
-        want.extend((4..12).map(|_| String::new()));
+        assert_eq!(r.yanked, None, "no partial text on the clipboard");
+        assert_eq!(r.missing, 8, "h4..h11 were never read");
+    }
+
+    #[test]
+    fn an_idle_pause_before_y_does_not_use_up_the_wait() {
+        let mut t = Term::with_history(10, 4, 30, &["s0", "s1", "s2", "s3"]);
+        t.cursor = (0, 3);
+        let mut r = Rig::new(t);
+        r.keys("gVG");
+        // The pane sat idle (no frames) for a while before `y`.
+        r.now += 5.0;
+        r.hold = true;
+        r.key(Char('y'));
+        assert!(!r.exited);
+        // The frame `y` asks for comes before the daemon's answer.
+        r.later(0.016);
+        assert!(
+            !r.exited,
+            "the wait starts now, not at the last frame before y"
+        );
+        assert_eq!(r.yanked, None);
+        r.now += 0.05;
+        r.deliver();
+        let mut want: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
         want.extend(["s0", "s1", "s2", "s3"].map(String::from));
-        assert_eq!(r.yanked, Some(want.join("\n")), "missing rows read empty");
+        assert_eq!(r.yanked, Some(want.join("\n")));
+        assert_eq!(r.missing, 0);
+    }
+
+    #[test]
+    fn a_slow_daemon_still_gives_the_whole_text() {
+        let mut t = Term::with_history(10, 4, 30, &["s0", "s1", "s2", "s3"]);
+        t.cursor = (0, 3);
+        let mut r = Rig::new(t);
+        r.keys("gVG");
+        r.hold = true;
+        r.key(Char('y'));
+        // Each answer takes 0.9 s, with a stale frame between: in all, far past one wait.
+        for _ in 0..40 {
+            if r.exited {
+                break;
+            }
+            r.later(0.45);
+            assert!(!r.exited, "a stale frame never ends the wait");
+            r.now += 0.45;
+            r.answer();
+        }
+        assert!(r.exited);
+        assert!(r.now > 3.0 * COLLECT_TIMEOUT, "the yank outlived one wait");
+        let mut want: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
+        want.extend(["s0", "s1", "s2", "s3"].map(String::from));
+        assert_eq!(r.yanked, Some(want.join("\n")));
+    }
+
+    // --- history trimmed at its cap ---
+
+    /// `history` lines over a 10x4 screen, history capped there, the cursor on the screen's
+    /// first row.
+    fn capped(history: usize) -> Rig {
+        let mut t = Term::with_history(10, 4, history, &["s0", "s1", "s2", "s3"]);
+        t.cursor = (0, 0);
+        t.cap = Some(history);
+        Rig::new(t)
+    }
+
+    #[test]
+    fn the_cursor_follows_the_top_of_trimmed_history() {
+        let mut r = capped(10);
+        r.key(Char('g'));
+        assert_eq!(r.line(), 0);
+        assert_eq!(r.point(), Some((0, 0)));
+        // Output drops h0..h2: the viewport, at the top already, moves down past the cursor.
+        for i in 0..3 {
+            r.t.output(&format!("o{i}"));
+        }
+        r.frame();
+        assert_eq!(r.t.offset, 10);
+        assert!(
+            r.last.repaint_after.is_some(),
+            "a frame comes back to look again"
+        );
+        r.later(COLLECT_TIMEOUT + 0.01);
+        assert_eq!(r.line(), 3, "on the topmost line left");
+        assert_eq!(r.point(), Some((0, 0)), "and drawn");
+        // The history's size is known now: more output moves the cursor at once.
+        r.t.output("o3");
+        r.t.output("o4");
+        r.frame();
+        assert_eq!(r.line(), 5);
+        assert_eq!(r.point(), Some((0, 0)));
+        // Motions start from there.
+        r.key(Char('j'));
+        assert_eq!(r.line(), 6);
+        assert_eq!(r.line_text(), "h6");
+        assert_eq!(r.point(), Some((0, 1)));
+        r.key(Char('k'));
+        r.key(Char('k'));
+        assert_eq!(r.line(), 5, "never above the history");
+    }
+
+    #[test]
+    fn a_selection_from_trimmed_lines_yanks_what_it_still_holds() {
+        // The rows under the selection were all seen: dropped from history or not, their text
+        // is the selection's.
+        let mut r = capped(4);
+        r.keys("gVjjj");
+        r.t.output("o0");
+        r.t.output("o1");
+        r.t.output("o2");
+        r.frame();
+        assert_eq!(r.point(), Some((0, 0)), "h3 is the top line left");
+        r.key(Char('y'));
+        assert!(r.exited);
+        assert_eq!(r.yanked.as_deref(), Some("h0\nh1\nh2\nh3"));
+    }
+
+    #[test]
+    fn a_yank_over_lines_trimmed_before_they_were_read_copies_nothing() {
+        let mut r = capped(30);
+        r.keys("gV");
+        // h4, h5 drop out before anything showed them.
+        for i in 0..6 {
+            r.t.output(&format!("o{i}"));
+        }
+        r.frame();
+        r.key(Char('G'));
+        r.key(Char('y'));
+        // Output keeps coming while the yank waits: new rows show, but the gap never fills.
+        let mut frames = 0;
+        while !r.exited && frames < 100 {
+            r.t.output("more");
+            r.later(0.05);
+            frames += 1;
+            assert_eq!(r.yanked, None);
+        }
+        assert!(r.exited, "the wait ends while output still flows");
+        assert!(
+            frames as f64 * 0.05 <= 2.0 * COLLECT_TIMEOUT + 0.1,
+            "within a wait or two ({frames} frames)"
+        );
+        assert_eq!(r.yanked, None, "no partial text on the clipboard");
+        assert!(r.missing >= 2, "h4 and h5 at least: {}", r.missing);
+    }
+
+    #[test]
+    fn once_the_top_is_known_trimmed_a_yank_over_it_stops_at_once() {
+        let mut r = capped(30);
+        r.keys("gV");
+        for i in 0..6 {
+            r.t.output(&format!("o{i}"));
+        }
+        r.frame();
+        r.later(COLLECT_TIMEOUT + 0.01);
+        r.key(Char('G'));
+        r.key(Char('y'));
+        assert!(r.exited);
+        assert_eq!(r.yanked, None);
+        assert!(r.missing >= 2);
+    }
+
+    #[test]
+    fn the_notice_counts_the_lines() {
+        assert_eq!(
+            incomplete_notice(1),
+            "Copy cancelled: 1 line was not available"
+        );
+        assert_eq!(
+            incomplete_notice(12),
+            "Copy cancelled: 12 lines were not available"
+        );
     }
 
     #[test]

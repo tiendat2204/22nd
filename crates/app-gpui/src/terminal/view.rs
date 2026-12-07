@@ -26,6 +26,8 @@
 //! drawn as a block and its selection through the mouse selection's overlay. A press in the
 //! pane, the pane losing the focus, a resize or the session ending leaves it; `/` and `?`
 //! leave it for the find bar. The owner hears `CopyMode` and redraws the pane header's mark.
+//! A yank that could not read every line under its selection copies nothing: the owner hears
+//! `CopyIncomplete` and warns.
 //!
 //! Files or folders dropped from Finder (E4, Rex's Insert File) type their backslash-escaped
 //! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
@@ -113,6 +115,9 @@ pub enum TerminalEvent {
     Dropped { typed: bool, skipped: usize },
     /// Copy mode began or ended in this pane (F3): the owner redraws the header's mark.
     CopyMode,
+    /// A copy-mode yank was cancelled with `missing` lines unread (F3): the clipboard is
+    /// untouched; the owner warns (`copy_mode::incomplete_notice`).
+    CopyIncomplete { missing: usize },
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -1131,6 +1136,11 @@ impl TerminalView {
         if let Some(text) = out.yank.filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+        if out.missing > 0 {
+            cx.emit(TerminalEvent::CopyIncomplete {
+                missing: out.missing,
+            });
+        }
         if let Some(after) = out.repaint_after {
             self.copy_timer = find_bar::repaint_timer(Some(Duration::from_secs_f64(after)), cx);
         }
@@ -1291,9 +1301,17 @@ impl TerminalView {
     /// model asks, close the bar on Esc / ×, and draw it.
     fn find_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.has_find() {
+            // Closed elsewhere (⇧⌘X enters copy mode and drops it): a field that had the
+            // keyboard gives it back to the pane, as the bar's own close does.
+            let had_keys = self.find_field_has_keys(window, cx);
             self.find_ui = None;
             self.find_timer = None;
             self.find_in = FindInputs::default();
+            if had_keys && self.focused {
+                window.focus(&self.focus, cx);
+            } else if had_keys {
+                window.blur(cx);
+            }
             return None;
         }
         if self.find_ui.is_none() {
