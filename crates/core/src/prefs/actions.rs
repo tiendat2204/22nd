@@ -16,7 +16,7 @@ use crate::prefs::settings::{
 };
 use crate::prefs::update_check::UpdateChannel;
 use crate::settings_nav as nav;
-use crate::workspace::commands::Effects;
+use crate::workspace::commands::{lock_settings, Effects};
 use crate::workspace::core::WorkspaceCore;
 
 /// The Accounts page's quota toggle (`accounts::screen::LABELS`; a test keeps them equal).
@@ -344,10 +344,29 @@ pub fn apply(s: &mut Settings, a: SettingAction) {
 }
 
 impl WorkspaceCore {
-    /// Apply a picked setting action (P2 fills it: [`apply`], then save and tell the views).
+    /// Apply a picked setting action with the side effects the Settings window has: the value
+    /// changes, a save is scheduled, and the update channel checks for updates at once. The
+    /// Dock icon and Glass follow the refreshed prefs on the next frame, as they do for Settings.
     pub fn apply_setting(&mut self, a: SettingAction) -> Effects {
-        let _ = a;
-        Effects::default()
+        let channel = match a {
+            SettingAction::Set(EnumValue::UpdateChannel(c)) => Some(c),
+            _ => None,
+        };
+        apply(&mut lock_settings(&self.settings), a);
+        self.refresh_prefs();
+        self.settings_changed();
+        if let Some(channel) = channel {
+            let waker = self.waker.clone();
+            self.updates
+                .check(channel, crate::models::clock::now_unix(), move || {
+                    waker.wake()
+                });
+        }
+        self.waker.wake();
+        Effects {
+            repaint: true,
+            ..Effects::default()
+        }
     }
 }
 

@@ -642,6 +642,175 @@ fn feature_env_is_empty_without_features() {
     }
 }
 
+/// P2: the launcher as a full palette (`Features::full_palette`).
+mod palette {
+    use super::*;
+    use crate::features::Features;
+    use crate::launcher::{self, Section};
+    use crate::prefs::actions::{BoolKey, EnumValue, SettingAction};
+    use crate::prefs::settings::CursorStyle;
+    use twenty2nd_proto::AgentState as ProtoState;
+    use twenty2nd_term::program::{ProgramState, ProgramView, SessionReport};
+
+    fn full(r: &mut Rig) {
+        r.core.set_features(Features::GPUI);
+    }
+
+    fn section(rows: &[launcher::Row], s: Section) -> Vec<&launcher::Row> {
+        rows.iter().filter(|r| r.section == s).collect()
+    }
+
+    #[test]
+    fn palette_lists_settings_and_gpui_commands_when_on() {
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("undo close");
+        let rows = r.core.launcher_rows();
+        assert!(section(&rows, Section::Commands)
+            .iter()
+            .any(|x| x.entry.target == Target::Command(Command::UndoClose)));
+        assert!(!section(&rows, Section::Settings).is_empty());
+        r.core.launcher_set_query("pane header");
+        assert_eq!(section(&r.core.launcher_rows(), Section::Settings).len(), 3);
+    }
+
+    #[test]
+    fn palette_off_equals_today() {
+        let mut r = Rig::new();
+        assert_eq!(r.core.features, Features::NONE);
+        r.run(Command::OpenLauncher);
+        for q in [
+            "",
+            "undo close",
+            "pane header",
+            "split",
+            "blink",
+            "settings",
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let today = launcher::rows(q, &r.core.launcher_input());
+            assert_eq!(rows.len(), today.len(), "{q}");
+            for (a, b) in rows.iter().zip(&today) {
+                assert_eq!((a.section, &a.entry.target), (b.section, &b.entry.target));
+            }
+            assert!(section(&rows, Section::Settings).is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn picking_a_setting_applies_and_saves() {
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        // Accept by index: ranking, keys and accept all see the same (SETTINGS-bearing) list.
+        r.core.launcher_set_query("cursor underline");
+        let rows = r.core.launcher_rows();
+        let idx = rows
+            .iter()
+            .position(|x| {
+                x.entry.target
+                    == Target::Setting(SettingAction::Set(EnumValue::CursorStyle(
+                        CursorStyle::Underline,
+                    )))
+            })
+            .expect("a SETTINGS row for it");
+        assert_eq!(rows[idx].section, Section::Settings);
+        let mut guard = 0;
+        while r.core.launcher.as_ref().unwrap().selected() != idx {
+            r.core.launcher_key(LauncherKey::Down, true);
+            guard += 1;
+            assert!(guard < 200, "never reached the row");
+        }
+        r.core.launcher_accept();
+        assert!(r.core.launcher.is_none());
+        assert_eq!(
+            lock_settings(&r.core.settings).cursor_style,
+            CursorStyle::Underline
+        );
+        assert_eq!(r.core.prefs.cursor_style, CursorStyle::Underline);
+        assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+        r.core.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+        r.core.maybe_save_settings(Instant::now());
+        assert!(r.core.settings_changed_at.is_none());
+    }
+
+    #[test]
+    fn picking_a_toggle_flips_it() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let before = lock_settings(&r.core.settings).cursor_blink;
+        let fx = r
+            .core
+            .apply_setting(SettingAction::Toggle(BoolKey::CursorBlink));
+        assert!(fx.repaint);
+        assert_eq!(lock_settings(&r.core.settings).cursor_blink, !before);
+    }
+
+    #[test]
+    fn picking_the_update_channel_checks_now() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let source = with_source(&mut r, "v999.0.0");
+        r.core
+            .apply_setting(SettingAction::Set(EnumValue::UpdateChannel(
+                UpdateChannel::Preview,
+            )));
+        settle(&r.core.updates);
+        assert_eq!(source.urls().len(), 1);
+        assert!(source.urls()[0].contains(endpoint(UpdateChannel::Preview)));
+    }
+
+    #[test]
+    fn blocked_tab_row_shows_msg() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let id = r.core.focused_pane_session().unwrap();
+        r.agent(id, ProtoState::Running);
+        r.backend.set_report(
+            id,
+            SessionReport {
+                program: Some(ProgramView {
+                    state: ProgramState::Blocked,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    msg: Some("Allow rm -rf?".into()),
+                }),
+                cwd: None,
+            },
+        );
+        let mut status = r.core.infos[&id].status;
+        status.attention = true;
+        r.core.infos.get_mut(&id).unwrap().status = status;
+        crate::fake_backend::lock(&r.backend.infos)
+            .get_mut(&id)
+            .unwrap()
+            .status = status;
+        r.tick();
+        let tab = r
+            .core
+            .launcher_input()
+            .tabs
+            .into_iter()
+            .find(|e| e.state.is_some())
+            .expect("the waiting tab");
+        assert_eq!(tab.detail, "Allow rm -rf?");
+        // Off: the place stays.
+        r.core.set_features(Features::NONE);
+        let tab = r
+            .core
+            .launcher_input()
+            .tabs
+            .into_iter()
+            .find(|e| e.state.is_some())
+            .unwrap();
+        assert_ne!(tab.detail, "Allow rm -rf?");
+    }
+}
+
 /// Codex hooks are the owner's opt-in: `TWENTY2ND_CODEX_HOOK=1` reaches a new shell only with
 /// `agent_hooks` on and `Settings::codex_hook` set, never with one of the two alone.
 #[test]

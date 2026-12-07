@@ -322,10 +322,24 @@ impl WorkspaceCore {
         }
     }
 
+    /// What the launcher lists: today's rows, or with `Features::full_palette` every command,
+    /// the settings and tabs needing the owner first. The one place the rows are configured,
+    /// so ranking, keys and accept all index the same list.
+    fn rows_options(&self) -> launcher::RowsOptions {
+        if !self.features.full_palette {
+            return launcher::RowsOptions::default();
+        }
+        launcher::RowsOptions {
+            commands: crate::commands::PALETTE,
+            settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
+            status_first: true,
+        }
+    }
+
     /// The open launcher's rows for its query (none while closed).
     pub fn launcher_rows(&self) -> Vec<launcher::Row> {
         match &self.launcher {
-            Some(l) => launcher::rows(l.query(), &self.launcher_input()),
+            Some(l) => launcher::rows_with(l.query(), &self.launcher_input(), &self.rows_options()),
             None => Vec::new(),
         }
     }
@@ -334,9 +348,10 @@ impl WorkspaceCore {
     /// once, so a key or Enter that follows acts on the new rows.
     pub fn launcher_set_query(&mut self, q: &str) {
         let input = self.launcher_input();
+        let options = self.rows_options();
         if let Some(l) = &mut self.launcher {
             l.set_query(q);
-            let rows = launcher::rows(l.query(), &input);
+            let rows = launcher::rows_with(l.query(), &input, &options);
             l.rank(&rows);
         }
     }
@@ -345,10 +360,11 @@ impl WorkspaceCore {
     /// [`Launcher::key`] requires). Escape closes it.
     pub fn launcher_key(&mut self, key: launcher::LauncherKey, caret_at_end: bool) -> Effects {
         let input = self.launcher_input();
+        let options = self.rows_options();
         let Some(l) = &mut self.launcher else {
             return Effects::default();
         };
-        let rows = launcher::rows(l.query(), &input);
+        let rows = launcher::rows_with(l.query(), &input, &options);
         l.rank(&rows);
         let out = l.key(key, caret_at_end, &rows, &input);
         self.launcher_outcome(out)
@@ -358,10 +374,11 @@ impl WorkspaceCore {
     /// the query first, as [`Launcher::accept`] requires).
     pub fn launcher_accept(&mut self) -> Effects {
         let input = self.launcher_input();
+        let options = self.rows_options();
         let Some(l) = &mut self.launcher else {
             return Effects::default();
         };
-        let rows = launcher::rows(l.query(), &input);
+        let rows = launcher::rows_with(l.query(), &input, &options);
         l.rank(&rows);
         let out = l.accept(&rows, &input).map(launcher::Outcome::Pick);
         self.launcher_outcome(out)
