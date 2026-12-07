@@ -17,6 +17,7 @@ use std::sync::Arc;
 use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
 
 use crate::workspace::core::{WorkspaceCore, SPAWN_SIZE};
+use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::panes::PaneId;
 use crate::workspace::snapshot::tag_of;
@@ -167,6 +168,9 @@ pub struct RebuildState {
     /// The saved layout (old ids and all) waiting for the snapshot, the epoch and the account
     /// shims (`run_due_rebuild`); the view shows today's reconciled layout meanwhile.
     due: Option<LayoutFile>,
+    /// `due` was set by a daemon restart (not at launch): if nothing is left to rebuild when
+    /// the gate opens, today's restart fallback runs (message and a fresh tab).
+    due_restart: bool,
     /// Placeholders of rebuilt shells still starting.
     pending: BTreeSet<SessionId>,
     /// Rebuilt shells that failed to start (both tries), counted on the job threads.
@@ -214,7 +218,13 @@ impl WorkspaceCore {
         }
         self.rebuild.pending.clear();
         if self.rebuild_gate_open() {
+            // A launch rebuild still waiting (the epoch went away meanwhile) is planned from
+            // its saved tree, not from the interim layout whose shells would be discarded.
+            let interim = self.restore_due();
             let Some(plan) = self.plan_rebuild() else {
+                if let Some(interim) = interim {
+                    self.layout.worktrees = interim;
+                }
                 return false;
             };
             self.start_rebuild(&plan, &[]);
@@ -224,6 +234,7 @@ impl WorkspaceCore {
                     return false;
                 }
                 self.rebuild.due = Some(self.layout.clone());
+                self.rebuild.due_restart = true;
             }
             layout::reconcile(&mut self.layout, &[]);
             self.message = Some("The daemon restarted: rebuilding terminals".to_owned());
@@ -244,7 +255,19 @@ impl WorkspaceCore {
             && self.plan_rebuild().is_some()
         {
             self.rebuild.due = Some(self.layout.clone());
+            self.rebuild.due_restart = false;
         }
+    }
+
+    /// Put a waiting saved layout back in place of the interim one (whose worktrees are
+    /// returned). Its adopted tabs come back through the caller's reconcile; every saved leaf
+    /// is planned, so no old id survives.
+    fn restore_due(&mut self) -> Option<std::collections::BTreeMap<PathBuf, WorktreeTabs>> {
+        let saved = self.rebuild.due.take()?;
+        let interim = std::mem::replace(&mut self.layout.worktrees, saved.worktrees);
+        self.layout.pane_cwd = saved.pane_cwd;
+        self.layout.next_pane = self.layout.next_pane.max(saved.next_pane);
+        Some(interim)
     }
 
     /// From `maybe_start`, every tick (`Features::rebuild_layout` only): once the gate opens,
@@ -266,14 +289,12 @@ impl WorkspaceCore {
         if self.rebuild.due.is_none() || !self.rebuild_gate_open() {
             return;
         }
-        let Some(saved) = self.rebuild.due.take() else {
+        // The saved tree replaces the interim one. A tab the user opened in the interim
+        // (before the shims settled) is replaced too: its pane goes, and its shell is stopped
+        // when it comes up (`poll_spawns` finds no pane for it).
+        let Some(interim) = self.restore_due() else {
             return;
         };
-        // The saved tree replaces the interim one (its adopted tabs come back through the
-        // reconcile below); every saved leaf is planned, so no old id survives.
-        let interim = std::mem::replace(&mut self.layout.worktrees, saved.worktrees);
-        self.layout.pane_cwd = saved.pane_cwd;
-        self.layout.next_pane = self.layout.next_pane.max(saved.next_pane);
         match self.plan_rebuild() {
             Some(plan) => {
                 let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
@@ -282,6 +303,17 @@ impl WorkspaceCore {
             None => {
                 self.layout.worktrees = interim;
                 self.mark_changed();
+                // Nothing left to rebuild (the dirs went meanwhile): after a restart, today's
+                // fallback; at launch, today's start (the first selection) follows anyway.
+                if std::mem::take(&mut self.rebuild.due_restart) {
+                    self.message =
+                        Some("the daemon restarted: earlier terminals are gone".to_owned());
+                    if let Some(sel) = self.layout.selected.clone() {
+                        if self.snapshot.find(&sel).is_some() {
+                            self.new_tab();
+                        }
+                    }
+                }
             }
         }
     }
