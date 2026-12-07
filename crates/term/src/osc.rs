@@ -136,8 +136,9 @@ impl OscScanner {
                     self.buf.clear();
                     St::Osc
                 }
-                // RIS. Only from ground: inside an OSC, `ESC c` aborts the payload instead.
-                (St::Esc, b'c') => {
+                // RIS. As in vte, an `ESC` inside an OSC ends it, so `ESC c` there (the payload
+                // dropped, normal or overflowed) is RIS too.
+                (St::Esc | St::OscEsc | St::OverflowEsc, b'c') => {
                     self.buf.clear();
                     emit(end, ScanEvent::Reset);
                     St::Ground
@@ -815,16 +816,25 @@ mod tests {
         // Split across chunks; ESC ESC c is still RIS.
         assert_eq!(events(&[b"x\x1b", b"c"]), vec![ScanEvent::Reset]);
         assert_eq!(events(&[b"\x1b\x1bc"]), vec![ScanEvent::Reset]);
-        // A `c` in a payload, or `ESC c` aborting an OSC (normal or overflowed), is not RIS.
+        // A `c` in a payload is not RIS.
         assert_eq!(events(&[b"\x1b]9;c\x07"]), vec![note(None, "c")]);
+        // `ESC c` aborting an OSC (normal or overflowed) is RIS, as in vte; the payload is
+        // dropped and the scanner is back in ground.
         assert_eq!(
             events(&[b"\x1b]133;A\x1bc\x1b]133;B\x07"]),
-            vec![ScanEvent::Shell(ShellMark::CommandStart)]
+            vec![ScanEvent::Reset, ScanEvent::Shell(ShellMark::CommandStart)]
+        );
+        assert_eq!(
+            events(&[b"\x1b]9;4;1;40\x1b", b"c"]),
+            vec![ScanEvent::Reset]
         );
         let mut d = b"\x1b]9;".to_vec();
         d.extend(std::iter::repeat_n(b'a', 5000));
-        d.extend_from_slice(b"\x1bc");
-        assert_eq!(events(&[&d]), vec![]);
+        d.extend_from_slice(b"\x1bc\x1b]133;A\x07");
+        assert_eq!(
+            events(&[&d]),
+            vec![ScanEvent::Reset, ScanEvent::Shell(ShellMark::PromptStart)]
+        );
         assert_eq!(events(&[b"c\x1b[c"]), vec![]);
         // The scanner is in ground afterwards: the next OSC is seen.
         assert_eq!(
@@ -835,6 +845,20 @@ mod tests {
         assert_eq!(
             scan(&[b"\x1bc\x1b]133;A\x07"]),
             vec![ShellMark::PromptStart]
+        );
+    }
+
+    /// Gap: ConEmu / Ghostty keep the previous progress for `9;4;4` without a pr, but
+    /// `Progress94::Paused(u8)` cannot say "keep", and `Records::apply_progress94` (S1) only
+    /// sees the event. Until the type allows it, a bare pause is `Paused(0)`.
+    #[test]
+    fn osc9_4_pause_without_pr_is_paused_0() {
+        assert_eq!(
+            events(&[b"\x1b]9;4;1;40\x07\x1b]9;4;4\x07"]),
+            vec![
+                ScanEvent::Progress(Progress94::Set(40)),
+                ScanEvent::Progress(Progress94::Paused(0))
+            ]
         );
     }
 
