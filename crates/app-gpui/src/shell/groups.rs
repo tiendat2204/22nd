@@ -149,14 +149,17 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     core.frame_mut().panes_area = frame.main;
     let title_row = core.bars_in_title_row();
     let changes_dot = core.changes_dot();
-    let focus = core
+    // The selected worktree (none while an epoch is pending): its focused group gets the
+    // title cell's `+` and the bars' focus.
+    let wt = core
         .layout
         .selected
         .as_ref()
         .and_then(|s| core.layout.worktrees.get(s))
         .filter(|_| !core.epoch_pending)
-        .map_or(GroupId(1), |w| w.focused);
-    let title_tools = title_tools::plan(&frame, input.platform, hidden, changes_dot, focus);
+        .cloned();
+    let focused_group = wt.as_ref().map_or(GroupId(1), |w| w.focused);
+    let title_tools = title_tools::plan(&frame, input.platform, hidden, changes_dot, focused_group);
     // The title cell's tools replace the bars' (and the strip's) eye and ⌘.
     let title_buttons = title_tools
         .is_none()
@@ -176,16 +179,9 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     let column = bar_row.union(frame.main);
     core.frame_mut().groups_area = column;
 
-    let wt = core
-        .layout
-        .selected
-        .as_ref()
-        .and_then(|s| core.layout.worktrees.get(s))
-        .filter(|_| !core.epoch_pending)
-        .cloned();
-    let (rects, focused_group, n) = match &wt {
-        Some(wt) => (wt.rects(column), wt.focused, wt.group_count()),
-        None => (vec![(GroupId(1), column)], GroupId(1), 1),
+    let (rects, n) = match &wt {
+        Some(wt) => (wt.rects(column), wt.group_count()),
+        None => (vec![(GroupId(1), column)], 1),
     };
     let hidden_bars = prefs.tab_bar_behaviour == Visibility::Hidden;
     let vertical = matches!(

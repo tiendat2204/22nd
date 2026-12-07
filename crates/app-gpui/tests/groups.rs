@@ -844,15 +844,16 @@ fn drag_region_excludes_title_tools() {
 fn plus_opens_new_tab_in_focused_group() {
     let mut h = Harness::new();
     two_groups(&mut h);
-    h.command(Command::FocusPrevGroup);
-    let first = group_ids(&mut h)[0];
-    assert_eq!(focused_group(&mut h), first);
+    // The second group (focused after the split), not the fallback `GroupId(1)`.
+    let second = group_ids(&mut h)[1];
+    assert_eq!(focused_group(&mut h), second);
+    assert_ne!(second, GroupId(1));
     let plus = h.button(TITLE_TOOLS[2]);
     h.click_rect(plus);
     assert!(h.core(|c| c.launcher.is_some()), "the launcher opened");
     assert_eq!(
         h.core(|c| c.launcher_group),
-        Some(first),
+        Some(second),
         "in the focused group"
     );
     // The ⌘ opens the launcher too (window-wide).
