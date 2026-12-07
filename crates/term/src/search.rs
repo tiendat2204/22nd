@@ -447,6 +447,75 @@ pub(crate) fn scroll_term_to<T: EventListener>(term: &mut Term<T>, line: i32) {
     term.scroll_display(Scroll::Delta(want - cur));
 }
 
+/// The primary screen's viewport in absolute rows: row `n` is the `n`th row the screen ever
+/// had, counted with the rows-scrolled count (see [`advance_counted`]), so output does not
+/// move it. Keeps what callers need of the engine as plain numbers.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    /// Rows ever scrolled into history: the absolute row of the live screen's top line.
+    pub(crate) scrolled: u64,
+    /// Rows of history kept above the live screen.
+    pub(crate) history: u64,
+    /// Rows the view is scrolled back by (0 = following the live output).
+    pub(crate) offset: u64,
+    /// The cursor's absolute row.
+    pub(crate) cursor: u64,
+}
+
+#[cfg(unix)]
+impl Viewport {
+    /// The oldest absolute row still in the scrollback.
+    pub(crate) fn oldest(&self) -> u64 {
+        self.scrolled.saturating_sub(self.history)
+    }
+
+    /// The absolute row at the top of the view.
+    pub(crate) fn top(&self) -> u64 {
+        self.scrolled.saturating_sub(self.offset)
+    }
+
+    /// The scroll offset that puts absolute `row` at the top of the view, as far as the
+    /// history allows (rows on the live screen give 0).
+    pub(crate) fn offset_for(&self, row: u64) -> u64 {
+        self.scrolled.saturating_sub(row).min(self.history)
+    }
+
+    /// The absolute `row` relative to the live screen (negative = history).
+    #[cfg(test)]
+    pub(crate) fn line_of(&self, row: u64) -> i32 {
+        (row as i64 - self.scrolled as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// `term`'s [`Viewport`] with the rows-scrolled count `scrolled`; `None` on the alternate
+/// screen (its rows are not counted, and it has no history).
+#[cfg(unix)]
+pub(crate) fn viewport<T>(term: &Term<T>, scrolled: &AtomicU64) -> Option<Viewport> {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let grid = term.grid();
+    let scrolled = scrolled.load(Ordering::Acquire);
+    Some(Viewport {
+        scrolled,
+        history: grid.history_size() as u64,
+        offset: grid.display_offset() as u64,
+        cursor: scrolled + grid.cursor.point.line.0.max(0) as u64,
+    })
+}
+
+/// Scroll the view back by `offset` rows (0 = the live screen; clamped to the history).
+#[cfg(unix)]
+pub(crate) fn scroll_to_offset<T: EventListener>(term: &mut Term<T>, offset: u64) {
+    let grid = term.grid();
+    let want = offset.min(grid.history_size() as u64) as i64;
+    let cur = grid.display_offset() as i64;
+    if want != cur {
+        term.scroll_display(Scroll::Delta((want - cur) as i32));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

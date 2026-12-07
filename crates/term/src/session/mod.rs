@@ -487,6 +487,72 @@ pub(crate) fn parse_loop_with<S: Scan>(
 #[cfg(unix)]
 pub(crate) const MAX_SESSION_NOTICES: usize = 8;
 
+/// Prompt marks a session keeps; when full, the oldest is dropped.
+#[cfg(unix)]
+pub(crate) const MAX_PROMPTS: usize = 1000;
+
+/// Where the shell's prompts started (OSC 133;A), as absolute rows (see
+/// [`search::Viewport`]), ascending. Plain row numbers: nothing here refers to the engine's
+/// grid, so marks survive output scrolling the screen and need no engine support.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub(crate) struct PromptMarks {
+    rows: VecDeque<u64>,
+}
+
+#[cfg(unix)]
+impl PromptMarks {
+    /// A prompt started at absolute `row`; rows before `oldest` have left the scrollback.
+    /// Marks at or below `row` are dropped: the prompt was drawn again over them (a redrawn
+    /// prompt, or a screen cleared without scrolling).
+    pub(crate) fn record(&mut self, row: u64, oldest: u64) {
+        while self.rows.back().is_some_and(|&r| r >= row) {
+            self.rows.pop_back();
+        }
+        self.rows.push_back(row);
+        if self.rows.len() > MAX_PROMPTS {
+            self.rows.pop_front();
+        }
+        self.trim(oldest);
+    }
+
+    /// Drop the marks on rows before `oldest` (no longer in the scrollback).
+    pub(crate) fn trim(&mut self, oldest: u64) {
+        while self.rows.front().is_some_and(|&r| r < oldest) {
+            self.rows.pop_front();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> impl Iterator<Item = u64> + '_ {
+        self.rows.iter().copied()
+    }
+
+    /// The scroll offset that puts the previous (`dir < 0`) or next (`dir > 0`) mark above or
+    /// below the view's top at the top; `None` when there is no such mark or the view would
+    /// not move. Marks on the live screen cannot be scrolled to the top: going back from the
+    /// live screen skips them (the latest prompt above it is the first that moves the view),
+    /// going forward onto one returns to the live screen.
+    pub(crate) fn jump(&self, view: &search::Viewport, dir: i8) -> Option<u64> {
+        let top = view.top();
+        let row = match dir.signum() {
+            -1 => self
+                .rows
+                .iter()
+                .rev()
+                .find(|&&r| r < top && r >= view.oldest()),
+            1 => self.rows.iter().find(|&&r| r > top),
+            _ => None,
+        }?;
+        let offset = view.offset_for(*row);
+        (offset != view.offset).then_some(offset)
+    }
+}
+
 /// What a session derives from the OSC sequences in its output: shell integration (OSC 7 /
 /// 133), program records (OSC 7501 / 9;4) and notices (OSC 9 / 777). Everything here comes
 /// from untrusted output: it is bounded (records by [`MAX_RECORDS`](crate::program::MAX_RECORDS),
@@ -509,6 +575,8 @@ pub(crate) struct Tracked {
     dirty: bool,
     /// The child exited: live records reported after that (output still in flight) end too.
     exited: bool,
+    /// Where prompts started, recorded by the parse loop (it knows the cursor's row).
+    pub(crate) marks: PromptMarks,
 }
 
 #[cfg(unix)]
@@ -542,6 +610,7 @@ impl Tracked {
             }
             ScanEvent::Reset => {
                 self.records.reset();
+                self.marks.clear();
                 self.dirty = true;
             }
         }
@@ -613,8 +682,18 @@ impl Scan for OscTracking {
         self.scanner.feed_events(chunk, out);
     }
 
-    fn apply(&mut self, event: ScanEvent, _: &Term<EventProxy>, _: &AtomicU64) {
-        if let Some(reply) = lock(&self.tracked).apply(event) {
+    fn apply(&mut self, event: ScanEvent, term: &Term<EventProxy>, scrolled: &AtomicU64) {
+        let mut tracked = lock(&self.tracked);
+        if event == ScanEvent::Shell(ShellMark::PromptStart) {
+            // The `Term` has parsed up to the mark: the cursor is where the prompt starts. Not
+            // on the alternate screen, whose rows are not counted.
+            if let Some(view) = search::viewport(term, scrolled) {
+                tracked.marks.record(view.cursor, view.oldest());
+            }
+        }
+        let reply = tracked.apply(event);
+        drop(tracked);
+        if let Some(reply) = reply {
             // After the replies the `Term` queued for the bytes before the query, and bounded
             // with them.
             self.replies.send(reply.to_vec());
@@ -766,6 +845,85 @@ mod tests {
         let mut t = lock(&tracked);
         assert_eq!(t.view(), None, "a report with a control char is dropped");
         assert!(t.take_notices().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn marks_after(chunks: &[&[u8]]) -> Vec<u64> {
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
+        let (input, _rx) = mpsc::channel();
+        let scan = OscTracking {
+            scanner: OscScanner::new(),
+            tracked: Arc::clone(&tracked),
+            replies: ReplyQueue::new(input),
+        };
+        run_loop(chunks, scan);
+        let rows = lock(&tracked).marks.rows().collect();
+        rows
+    }
+
+    /// A prompt redrawn on its own row (or above it) replaces the marks there; RIS drops all;
+    /// the alternate screen records none.
+    #[cfg(unix)]
+    #[test]
+    fn prompt_marks_redraw_reset_and_alt_screen() {
+        const A: &[u8] = b"\x1b]133;A\x07";
+        let redraw = [A, b"$ \r\n\r\n", A, b"\r", A, b"$ "].concat();
+        assert_eq!(marks_after(&[&redraw]), [0, 2]);
+        let ris = [A, b"\r\n", A, b"\x1bc\r\n\r\n", A].concat();
+        assert_eq!(marks_after(&[&ris]), [2]);
+        let alt = [A, b"\r\n\x1b[?1049h", A, b"\x1b[?1049l\r\n", A].concat();
+        assert_eq!(marks_after(&[&alt]), [0, 2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_ring_caps_and_jump_math() {
+        let mut m = PromptMarks::default();
+        for r in 0..(MAX_PROMPTS as u64 + 5) {
+            m.record(r * 2, 0);
+        }
+        assert_eq!(m.rows().count(), MAX_PROMPTS);
+        assert_eq!(m.rows().next(), Some(10));
+        m.trim(15);
+        assert_eq!(m.rows().next(), Some(16));
+
+        let mut m = PromptMarks::default();
+        for r in [10, 50, 100] {
+            m.record(r, 0);
+        }
+        let view = |offset| search::Viewport {
+            scrolled: 80,
+            history: 80,
+            offset,
+            cursor: 100,
+        };
+        // Live: 100 is on screen, 50 is the first that moves the view.
+        assert_eq!(m.jump(&view(0), -1), Some(30));
+        assert_eq!(m.jump(&view(30), -1), Some(70));
+        assert_eq!(m.jump(&view(70), -1), None);
+        assert_eq!(m.jump(&view(70), 1), Some(30));
+        assert_eq!(m.jump(&view(30), 1), Some(0));
+        assert_eq!(m.jump(&view(0), 1), None);
+        // Between marks: back to the one above the top, forward to the one below it.
+        assert_eq!(m.jump(&view(50), -1), Some(70));
+        assert_eq!(m.jump(&view(50), 1), Some(30));
+        // Marks before the scrollback's oldest row are not jumped to.
+        let short = search::Viewport {
+            history: 40,
+            ..view(0)
+        };
+        assert_eq!(m.jump(&short, -1), Some(30));
+        assert_eq!(
+            m.jump(
+                &search::Viewport {
+                    offset: 30,
+                    ..short
+                },
+                -1
+            ),
+            None
+        );
+        assert_eq!(m.jump(&view(0), 0), None);
     }
 
     /// Nothing drains the writer: 100k feature queries queue at most the cap's worth of
