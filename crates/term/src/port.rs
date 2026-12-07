@@ -165,6 +165,8 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
 pub struct PortSession<P: PtyPort> {
     /// The emulator; it also keeps the rows-scrolled count.
     term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     port: Arc<P>,
     pid: Option<i32>,
     input: Sender<WriterMsg>,
@@ -199,7 +201,9 @@ impl<P: PtyPort> PortSession<P> {
             };
         // Built before any thread starts: an early return drops it, and `Drop` cleans up
         // whatever was started.
+        let engine = lock(&parts.term).kind();
         let mut session = PortSession {
+            engine,
             term: parts.term,
             port,
             pid,
@@ -381,14 +385,15 @@ impl<P: PtyPort> PortSession<P> {
         false
     }
 
-    /// Which emulator runs this session.
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
     pub fn engine(&self) -> EngineKind {
-        lock(&self.term).kind()
+        self.engine
     }
 
     /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
-    /// must not block, must not call back into this session, and must never cause the session
-    /// to be dropped.
+    /// must not block, must not call back into this session (in particular nothing that reads
+    /// the engine, such as [`screen`](Self::screen) or [`scrolled_rows`](Self::scrolled_rows):
+    /// that would deadlock), and must never cause the session to be dropped.
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }

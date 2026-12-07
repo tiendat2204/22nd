@@ -14,10 +14,10 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, Processor, Rgb as VteRgb, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as VteRgb, StdSyncHandler};
 
 use super::{EngineKind, Raw, TermEngine};
-use crate::screen::{default_color, Cell, Rgb, Screen, Size};
+use crate::screen::{palette, Cell, Rgb, Screen, Size};
 use crate::session::{lock, EventProxy};
 use crate::state;
 
@@ -53,6 +53,27 @@ impl From<Size> for Dims {
             cols: s.cols as usize,
             rows: s.rows as usize,
         }
+    }
+}
+
+/// Colour for an alacritty colour-table index (0-255 indexed, 256+ named), before OSC overrides.
+pub(crate) fn default_color(index: usize) -> Rgb {
+    if index < 256 {
+        return palette::indexed(index as u8);
+    }
+    const FG: usize = NamedColor::Foreground as usize;
+    const BG: usize = NamedColor::Background as usize;
+    const CURSOR: usize = NamedColor::Cursor as usize;
+    const DIM_BLACK: usize = NamedColor::DimBlack as usize;
+    const DIM_WHITE: usize = NamedColor::DimWhite as usize;
+    const BRIGHT_FG: usize = NamedColor::BrightForeground as usize;
+    const DIM_FG: usize = NamedColor::DimForeground as usize;
+    match index {
+        FG | CURSOR | BRIGHT_FG => palette::DEFAULT_FG,
+        BG => palette::DEFAULT_BG,
+        DIM_BLACK..=DIM_WHITE => palette::dim(palette::ANSI[index - DIM_BLACK]),
+        DIM_FG => palette::dim(palette::DEFAULT_FG),
+        _ => palette::DEFAULT_FG,
     }
 }
 
@@ -623,42 +644,6 @@ mod tests {
             offset: grid.display_offset() as u64,
             cursor: rows + grid.cursor.point.line.0.max(0) as u64,
         })
-    }
-
-    /// The colour-table indices `screen::default_color` names by number are alacritty's.
-    #[test]
-    fn default_color_indices_are_alacrittys() {
-        use crate::screen::palette;
-        use alacritty_terminal::vte::ansi::NamedColor;
-        assert_eq!(
-            default_color(NamedColor::Foreground as usize),
-            palette::DEFAULT_FG
-        );
-        assert_eq!(
-            default_color(NamedColor::Background as usize),
-            palette::DEFAULT_BG
-        );
-        assert_eq!(
-            default_color(NamedColor::Cursor as usize),
-            palette::DEFAULT_FG
-        );
-        assert_eq!(
-            default_color(NamedColor::BrightForeground as usize),
-            palette::DEFAULT_FG
-        );
-        assert_eq!(
-            default_color(NamedColor::DimForeground as usize),
-            palette::dim(palette::DEFAULT_FG)
-        );
-        assert_eq!(
-            default_color(NamedColor::DimBlack as usize),
-            palette::dim(palette::ANSI[0])
-        );
-        assert_eq!(
-            default_color(NamedColor::DimWhite as usize),
-            palette::dim(palette::ANSI[7])
-        );
-        assert_eq!(default_color(NamedColor::Red as usize), palette::ANSI[1]);
     }
 
     fn engine(cols: u16, rows: u16) -> AlacrittyEngine {

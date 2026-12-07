@@ -99,11 +99,9 @@ pub(crate) trait TermEngine: Send {
     /// Bumped when rows moved by an amount the engine could not count (alacritty: a resize on
     /// the alternate screen with the primary history at its cap): absolute rows taken from
     /// [`rows_scrolled`](Self::rows_scrolled) before name other rows now. Prompt marks are
-    /// dropped when it moves. An engine that always counts exactly keeps the default.
+    /// dropped when it moves. An engine that always counts exactly returns a constant.
     #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
-    fn scroll_epoch(&self) -> u64 {
-        0
-    }
+    fn scroll_epoch(&self) -> u64;
     /// Row `line` continues on the next row (soft wrap); false out of range.
     fn wraps(&self, line: i32) -> bool;
     /// Append row `line`'s cells to `out`, wide-character spacers skipped; nothing out of

@@ -108,25 +108,3 @@ pub mod palette {
         Rgb(f(c.0), f(c.1), f(c.2))
     }
 }
-
-/// Colour for a colour-table index (0-255 indexed, 256+ named in alacritty's `NamedColor`
-/// order, pinned by a test in `engine::alacritty`), before OSC overrides.
-pub(crate) fn default_color(index: usize) -> Rgb {
-    if index < 256 {
-        return palette::indexed(index as u8);
-    }
-    const FG: usize = 256;
-    const BG: usize = 257;
-    const CURSOR: usize = 258;
-    const DIM_BLACK: usize = 259;
-    const DIM_WHITE: usize = 266;
-    const BRIGHT_FG: usize = 267;
-    const DIM_FG: usize = 268;
-    match index {
-        FG | CURSOR | BRIGHT_FG => palette::DEFAULT_FG,
-        BG => palette::DEFAULT_BG,
-        DIM_BLACK..=DIM_WHITE => palette::dim(palette::ANSI[index - DIM_BLACK]),
-        DIM_FG => palette::dim(palette::DEFAULT_FG),
-        _ => palette::DEFAULT_FG,
-    }
-}

@@ -716,6 +716,36 @@ mod tests {
         }
     }
 
+    /// [`viewport`] over an engine: height changes keep the cursor's absolute row and the
+    /// text at absolute rows; the alternate screen has none.
+    #[cfg(unix)]
+    #[test]
+    fn engine_viewport_keeps_absolute_rows_over_resizes() {
+        let size = |rows| Size { cols: 20, rows };
+        let mut e = new_engine(EngineKind::Alacritty, size(6), test_sink()).unwrap();
+        let out: String = (0..30).map(|i| format!("\r\nline {i}")).collect();
+        e.write(out.as_bytes());
+        let text = |e: &dyn TermEngine, row: u64| {
+            let mut raw = Vec::new();
+            e.row((row as i64 - e.rows_scrolled() as i64) as i32, &mut raw);
+            let s: String = raw.iter().map(|r| r.c).collect();
+            s.trim_end().to_owned()
+        };
+        let view = viewport(&*e).unwrap();
+        assert_eq!(text(&*e, view.cursor), "line 29");
+        assert_eq!(text(&*e, 11), "line 10");
+        for rows in [3, 10, 2, 6, 40, 6, 1, 6] {
+            e.resize(size(rows));
+            let v = viewport(&*e).unwrap();
+            assert_eq!(v.cursor, view.cursor, "rows {rows}");
+            assert_eq!(text(&*e, 11), "line 10", "rows {rows}");
+            assert!(v.scrolled >= v.history);
+        }
+        assert_eq!(viewport(&*e), Some(view));
+        e.write(b"\x1b[?1049h");
+        assert_eq!(viewport(&*e), None);
+    }
+
     /// Final review S6: a match's `line + base` stays the same under output also once the
     /// scrollback is full, and a scan does not drift between chunks while output arrives.
     #[cfg(unix)]

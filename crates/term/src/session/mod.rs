@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use portable_pty::CommandBuilder;
@@ -373,11 +373,18 @@ impl<F: FnMut(&[u8])> Scan for PreScan<F> {
     fn apply(&mut self, _: (), _: &dyn TermEngine) {}
 }
 
+/// The longest the wakeup waits while output arrives held: a flood of synchronized updates
+/// whose holds never line up with a chunk still shows at this pace.
+pub(crate) const MAX_HELD_WAKEUP: Duration = Duration::from_millis(150);
+
 /// Feeds `chunks` into the engine `term`, showing each one to `scan` first: the engine parses a
 /// chunk up to each event's offset, then the event is applied, so it sees the screen as the
 /// program left it at that point. The wakeup runs after every chunk, so derived state is
-/// current then, except while a synchronized update (DEC 2026) holds output back: clients never
-/// see a held screen, the wakeup runs once the hold ends (in the output, or at its deadline).
+/// current then, except for a chunk that only added to one synchronized update (DEC 2026),
+/// held from its start to its end: nothing new can be shown, so clients are not woken for it.
+/// A chunk that released a frame (the hold ended, or one hold ended and the next began, which
+/// moves the deadline) wakes them, and so does the hold's deadline. As a safety net the wakeup
+/// never waits longer than [`MAX_HELD_WAKEUP`] while output keeps arriving.
 pub(crate) fn parse_loop_with<S: Scan>(
     chunks: Receiver<Vec<u8>>,
     term: Arc<Mutex<Box<dyn TermEngine>>>,
@@ -385,15 +392,18 @@ pub(crate) fn parse_loop_with<S: Scan>(
     mut scan: S,
 ) {
     let mut events = Vec::new();
+    let last_wake = std::cell::Cell::new(Instant::now());
     let notify = || {
+        last_wake.set(Instant::now());
         if let Some(f) = lock(&wakeup).as_ref() {
             f();
         }
     };
+    // The active hold's deadline, as of the end of the last chunk (or release).
+    let mut deadline = lock(&term).sync_deadline();
     loop {
         // The engine holds a synchronized update back until it ends or its deadline passes;
         // we must enforce the deadline ourselves.
-        let deadline = lock(&term).sync_deadline();
         let next = match deadline {
             Some(deadline) => {
                 let now = Instant::now();
@@ -405,8 +415,9 @@ pub(crate) fn parse_loop_with<S: Scan>(
             }
             None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        let held = match next {
+        let wake = match next {
             Ok(chunk) => {
+                let before = deadline;
                 scan.scan(&chunk, &mut events);
                 let mut engine = lock(&term);
                 let mut done = 0;
@@ -417,18 +428,21 @@ pub(crate) fn parse_loop_with<S: Scan>(
                     scan.apply(event, &**engine);
                 }
                 engine.write(&chunk[done..]);
-                let held = engine.sync_deadline().is_some();
+                deadline = engine.sync_deadline();
                 drop(engine);
                 scan.chunk_done();
                 // A flood of tiny sequences must not pin a large buffer.
                 if events.capacity() > 1024 {
                     events.shrink_to(1024);
                 }
-                held
+                let one_hold = before.is_some() && deadline == before;
+                !one_hold || last_wake.get().elapsed() >= MAX_HELD_WAKEUP
             }
             Err(RecvTimeoutError::Timeout) => {
-                lock(&term).end_sync();
-                false
+                let mut engine = lock(&term);
+                engine.end_sync();
+                deadline = engine.sync_deadline();
+                true
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Shows whatever a hold still held (nothing without one).
@@ -438,7 +452,7 @@ pub(crate) fn parse_loop_with<S: Scan>(
                 return;
             }
         };
-        if !held {
+        if wake {
             notify();
         }
     }
@@ -835,8 +849,8 @@ mod tests {
         (tx, seen, thread)
     }
 
-    /// Clients never see a held screen: no wakeup while a synchronized update holds output
-    /// back; it runs once the update ends in the output.
+    /// No wakeup for a chunk that only added to one held update; it runs once the update ends
+    /// in the output.
     #[test]
     fn wakeup_waits_for_a_held_update_to_end() {
         let (tx, seen, thread) = held_loop();
@@ -846,14 +860,43 @@ mod tests {
         drop(tx);
         thread.join().unwrap();
         let seen: Vec<(bool, String)> = seen.try_iter().collect();
+        // The chunk that opened the hold also showed "a" (output before the hold); the chunk
+        // that only added to it woke no one.
         assert_eq!(
             seen,
             [
                 (false, "a".to_owned()),
+                (true, "a".to_owned()),
                 (false, "abcd".to_owned()),
                 (false, "abcd".to_owned())
             ]
         );
+    }
+
+    /// Back-to-back synchronized frames (each chunk ends one hold and opens the next, so the
+    /// engine is held at the end of every chunk) still wake clients for every released frame,
+    /// not only at a deadline that each new hold pushes back.
+    #[test]
+    fn back_to_back_sync_frames_keep_waking() {
+        let (tx, seen, thread) = held_loop();
+        tx.send(b"\x1b[?2026h\rf0".to_vec()).unwrap();
+        for i in 1..30 {
+            tx.send(format!("\x1b[?2026l\x1b[?2026h\rf{i}").into_bytes())
+                .unwrap();
+        }
+        let mut rows = Vec::new();
+        while let Ok((_, row)) = seen.recv_timeout(std::time::Duration::from_secs(5)) {
+            let last = row == "f28";
+            rows.push(row);
+            if last {
+                break;
+            }
+        }
+        drop(tx);
+        thread.join().unwrap();
+        let frames: Vec<String> = (0..29).map(|i| format!("f{i}")).collect();
+        let shown: Vec<&String> = rows.iter().filter(|r| !r.is_empty()).collect();
+        assert_eq!(shown, frames.iter().collect::<Vec<_>>(), "{rows:?}");
     }
 
     /// A hold that is never ended in the output is released at its deadline, and the wakeup
@@ -863,14 +906,16 @@ mod tests {
         let (tx, seen, thread) = held_loop();
         let start = Instant::now();
         tx.send(b"\x1b[?2026hheld".to_vec()).unwrap();
-        let first = seen
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("a wakeup after the deadline");
+        let wait = std::time::Duration::from_secs(5);
+        // The chunk that opened the hold: the screen from before it.
+        let opened = seen.recv_timeout(wait).expect("a wakeup for the chunk");
+        assert_eq!(opened, (true, String::new()));
+        let released = seen.recv_timeout(wait).expect("a wakeup at the deadline");
         assert!(
             start.elapsed() >= std::time::Duration::from_millis(100),
-            "woke during the hold"
+            "released before the deadline"
         );
-        assert_eq!(first, (false, "held".to_owned()));
+        assert_eq!(released, (false, "held".to_owned()));
         drop(tx);
         thread.join().unwrap();
     }

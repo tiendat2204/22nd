@@ -275,6 +275,8 @@ pub struct Session {
     /// The emulator; it also keeps the rows-scrolled count (an adopted session's starts at its
     /// restored history size).
     term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -590,7 +592,9 @@ impl Session {
             stop_writer();
         })?;
 
+        let engine = lock(&parts.term).kind();
         Ok(Session {
+            engine,
             term: parts.term,
             master: Some(master),
             input: parts.input,
@@ -868,13 +872,15 @@ impl Session {
         tracked.marks.rows().map(|r| view.line_of(r)).collect()
     }
 
-    /// Which emulator runs this session.
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
     pub fn engine(&self) -> EngineKind {
-        lock(&self.term).kind()
+        self.engine
     }
 
     /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
-    /// must not block and must not call back into this session.
+    /// must not block and must not call back into this session (in particular nothing that
+    /// reads the engine, such as [`screen`](Self::screen) or
+    /// [`scrolled_rows`](Self::scrolled_rows): that would deadlock).
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }

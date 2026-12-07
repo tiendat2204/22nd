@@ -130,6 +130,7 @@ pub(crate) trait TermEngine: Send {
     fn scroll_display(&mut self, delta: i32);          // + = up into history
     fn scroll_to(&mut self, line: i32);                // was search::scroll_term_to
     fn rows_scrolled(&self) -> u64;                    // D3
+    fn scroll_epoch(&self) -> u64;                     // bumped when rows moved by an uncounted amount (P3 Viewport::lost); alacritty: ScrollCount::lost, Ghostty: GE6 bumps on pin loss
     fn wraps(&self, line: i32) -> bool;                // row `line` continues on the next row
     fn row(&self, line: i32, out: &mut Vec<Raw>);      // append the row's cells, spacers skipped
     fn export_within(&mut self, title: Option<&str>, budget: Option<usize>) -> anyhow::Result<(Vec<u8>, bool)>; // inner bytes, not the envelope
