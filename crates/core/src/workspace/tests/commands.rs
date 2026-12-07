@@ -628,3 +628,31 @@ fn feature_env_is_empty_without_features() {
         );
     }
 }
+
+/// Codex hooks are the owner's opt-in: `TWENTY2ND_CODEX_HOOK=1` reaches a new shell only with
+/// `agent_hooks` on and `Settings::codex_hook` set, never with one of the two alone.
+#[test]
+fn codex_hook_env_needs_feature_and_opt_in() {
+    use crate::fake_backend::lock;
+    use crate::features::Features;
+    let cases = [
+        (Features::NONE, false, false),
+        (Features::NONE, true, false),
+        (Features::GPUI, false, false),
+        (Features::GPUI, true, true),
+    ];
+    for (features, opted_in, expect) in cases {
+        let mut r = Rig::new();
+        r.core.set_features(features);
+        lock_settings(&r.core.settings).codex_hook = opted_in;
+        r.command(Command::NewTab);
+        let specs = lock(&r.backend.specs);
+        let spec = specs.last().expect("a spawn");
+        let set = spec
+            .command
+            .env
+            .iter()
+            .any(|(k, v)| k == "TWENTY2ND_CODEX_HOOK" && v == "1");
+        assert_eq!(set, expect, "{features:?} opted_in={opted_in}");
+    }
+}

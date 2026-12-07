@@ -13,6 +13,7 @@ use twenty2nd_proto::{SessionId, SpawnSpec};
 use crate::accounts::session_accounts::Launched;
 use crate::daemon::wiring;
 use crate::jobs::JobHandle;
+use crate::workspace::commands::lock_settings;
 use crate::workspace::core::{WorkspaceCore, PROVISIONAL_BASE, SPAWN_SIZE};
 use crate::workspace::panes::Tab;
 use crate::workspace::snapshot::tag_of;
@@ -97,6 +98,16 @@ pub fn login_in_new_tab(
 }
 
 impl WorkspaceCore {
+    /// `TWENTY2ND_CODEX_HOOK=1` for a spawned session only when agent hooks are on
+    /// (`Features::agent_hooks`) and the owner opted Codex in (`Settings::codex_hook`, G9's
+    /// toggle); the shim (S9) reads it. Kept beside [`Self::feature_env`] rather than in it
+    /// because it also reads the settings (and so S3 / S9 fill `feature_env` without touching
+    /// it).
+    pub fn codex_hook_env(&self) -> Option<(String, String)> {
+        let on = self.features.agent_hooks && lock_settings(&self.settings).codex_hook;
+        on.then(|| ("TWENTY2ND_CODEX_HOOK".to_owned(), "1".to_owned()))
+    }
+
     pub fn spawn_shell(&mut self, wt: &Path) -> Option<SessionId> {
         self.spawn_shell_typing(wt, None)
     }
@@ -110,11 +121,13 @@ impl WorkspaceCore {
         }
         let source = self.accounts.source().clone();
         let feature_env = self.feature_env();
+        let codex_env = self.codex_hook_env();
         let cwd = wt.to_owned();
         let tag = tag_of(wt);
         Some(self.spawn_session(tag.clone(), move |backend| {
             let mut command = source.spec(&cwd);
             command.env.extend(feature_env);
+            command.env.extend(codex_env);
             let spec = SpawnSpec { command, tag };
             let id = backend.spawn(spec, SPAWN_SIZE)?;
             Ok(match typed {

@@ -365,6 +365,8 @@ impl WorkspaceCore {
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     pub fn set_features(&mut self, f: Features) {
         self.features = f;
+        // The glue follows (N2: the per-state matrix with `program_status`).
+        self.notify.set_features(&f);
     }
 
     /// Variables every spawned session gets for the features that are on (none with
@@ -489,6 +491,10 @@ impl WorkspaceCore {
         self.mark_changed();
         self.infos_at = None;
         self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
+        // Closed items of the old lineage cannot be reopened (R5).
+        if self.features.undo_close {
+            self.undo_on_new_epoch();
+        }
         if let Some(sel) = self.layout.selected.clone() {
             if self.snapshot.find(&sel).is_some() {
                 self.new_tab();
@@ -741,12 +747,19 @@ impl WorkspaceCore {
         }
         self.maybe_start();
         self.sync_agent_counts();
-        self.poll_program(now);
+        // Each Rex-adopt step runs only with its flag (S8 reports, N3 notices).
+        if self.features.program_status || self.features.osc_notices {
+            self.poll_program(now);
+        }
         let clock = self.clock(now);
         let focused = self.focused_session_now().filter(|_| window_focused);
         self.update_pane_statuses(focused, clock);
-        self.track_focus();
-        tick.wait(self.expire_undo(now));
+        if self.features.focus_history {
+            self.track_focus();
+        }
+        if self.features.undo_close {
+            tick.wait(self.expire_undo(now));
+        }
         self.save_finished_update_check();
         tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));
