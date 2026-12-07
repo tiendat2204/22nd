@@ -14,12 +14,22 @@
 //! Colour only where it carries meaning (decision 11): provider logos are monochrome, status
 //! colours (signed out, usage levels, a warning) only for status.
 //!
+//! Agent hooks (Rex adopt G9): each tool's card ends with a "Status hooks" row (Installed /
+//! Outdated / Missing / Not 22nd's, read from `<data root>/agent-hooks` at most every
+//! [`HOOK_STATUS_TTL`]) whose Install / Repair rewrites those files off the UI thread, and
+//! Codex's card with the hook opt-in (`Settings::codex_hook`, asked before it is switched on).
+//! Nothing outside the data root is read or written here, and no token is ever shown.
+//!
 //! Debug selectors (tests): a block's buttons are [`selector`]`(tool, key, what)` with `key`
 //! `system` or the account id and `what` one of `use`, `login`, `logout`, `remove`,
 //! `reshare-{i}`; the band is `acct-band` with `acct-band-confirm`, `acct-band-cancel` and
-//! `acct-band-field`. Rows follow the row kit (`add-account-btn-0`, `quota-btn-0`, …).
+//! `acct-band-field`. Rows follow the row kit (`add-account-btn-0`, `quota-btn-0`,
+//! `claude-status-hooks-btn-0`, `send-codex-turns-to-22nd-toggle`, …).
 
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -27,13 +37,15 @@ use gpui::{
     FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
+use twenty2nd_accounts::hooks::{self as agent_hooks, HookStatus};
+use twenty2nd_accounts::layout::Layout;
 use twenty2nd_accounts::{Account, AccountStatus, Selection, Tool};
 use twenty2nd_core::accounts::panel::AccountsPanel;
 use twenty2nd_core::accounts::quota::{self, QuotaCell};
 use twenty2nd_core::accounts::screen::{
     log_out_message, refresh_note, tool_title, warning_options, QuotaOptions, ScreenEvent,
-    ScreenModel, UsageModel, ADD_PROMPT, KEYCHAIN_NOTE, MCP_NOTE, NO_TOOLS_NOTE, QUOTA_UNAVAILABLE,
-    SYSTEM_LOGIN, USAGE_QUOTA_NOTE, WARNING_LEVEL_NOTE,
+    ScreenModel, UsageModel, ADD_PROMPT, HOOK_LABELS, KEYCHAIN_NOTE, MCP_NOTE, NO_TOOLS_NOTE,
+    QUOTA_UNAVAILABLE, SYSTEM_LOGIN, USAGE_QUOTA_NOTE, WARNING_LEVEL_NOTE,
 };
 use twenty2nd_core::accounts::view::{
     diverged_text, remove_message, running_agents_note, status_text, unknown_agents_note,
@@ -76,6 +88,22 @@ const RESET_W: f32 = 112.0;
 const BAND_LABEL_W: f32 = 200.0;
 const BAND_RULE: f32 = 2.0;
 const BAND_PAD_X: f32 = 20.0;
+
+/// Codex's hook opt-in row.
+const CODEX_HOOK: &str = HOOK_LABELS[2];
+/// The opt-in's note: what turning it on costs.
+pub const CODEX_HOOK_NOTE: &str =
+    "Replaces a notify program set in your Codex config while 22nd runs it";
+/// How old the hook status may be before a frame reads it again.
+pub const HOOK_STATUS_TTL: Duration = Duration::from_secs(2);
+
+/// `tool`'s "Status hooks" row label (search and selector; drawn as "Status hooks").
+fn hook_label(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Claude => HOOK_LABELS[0],
+        Tool::Codex => HOOK_LABELS[1],
+    }
+}
 
 /// A block button's debug selector: `acct-{tool}-{key}-{what}`.
 pub fn selector(tool: Tool, key: &str, what: &str) -> String {
@@ -122,6 +150,79 @@ pub struct SectionDrawn {
     pub blocks: Vec<BlockDrawn>,
     /// The "Add account" row.
     pub add: bool,
+    /// The "Status hooks" row (G9): none without accounts or without a hook program.
+    pub hooks: Option<HooksDrawn>,
+}
+
+/// One tool's "Status hooks" row as drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HooksDrawn {
+    pub status: HookStatus,
+    /// "Installed", "Outdated", "Missing" or "Not 22nd's".
+    pub text: &'static str,
+    /// "Install" or "Repair" (none when installed).
+    pub button: Option<&'static str>,
+    /// An install is running (the button is greyed).
+    pub busy: bool,
+    /// Why the last install failed.
+    pub error: Option<String>,
+    /// Codex: the opt-in (`Settings::codex_hook`); `None` for Claude.
+    pub codex_hook: Option<bool>,
+    /// Codex: switching the opt-in on waits for "Turn on" / "Cancel".
+    pub confirming: bool,
+}
+
+impl HooksDrawn {
+    /// The row's sub line: the state, and the last failure after it.
+    pub fn sub(&self) -> String {
+        match &self.error {
+            Some(e) => format!("{} · {e}", self.text),
+            None => self.text.to_owned(),
+        }
+    }
+}
+
+/// The page's hook facts between frames.
+#[derive(Debug, Default)]
+pub struct HookState {
+    /// The hook program (`22nd-daemon` beside the app) the files must name; none: no rows.
+    exe: Option<PathBuf>,
+    /// The status last read, and when.
+    status: Option<HookStatus>,
+    read_at: Option<Instant>,
+    /// An install runs.
+    busy: bool,
+    error: Option<String>,
+    /// The Codex opt-in question is up.
+    confirming: bool,
+}
+
+/// `tool`'s hook row for `status`, with `codex_hook` the saved opt-in.
+pub fn hooks_plan(tool: Tool, status: HookStatus, st: &HookState, codex_hook: bool) -> HooksDrawn {
+    let (text, button) = match status {
+        HookStatus::Current => ("Installed", None),
+        HookStatus::Outdated => ("Outdated", Some("Repair")),
+        HookStatus::Missing => ("Missing", Some("Install")),
+        HookStatus::Foreign => ("Not 22nd's", Some("Repair")),
+    };
+    let codex = tool == Tool::Codex;
+    HooksDrawn {
+        status,
+        text,
+        button,
+        busy: st.busy,
+        error: st.error.clone(),
+        codex_hook: codex.then_some(codex_hook),
+        confirming: codex && st.confirming,
+    }
+}
+
+/// The hook program this app's hook files name: `22nd-daemon` beside it, when it is there
+/// (as the core's install at start, `WorkspaceCore::start_agent_hooks`).
+fn default_hook_exe() -> Option<PathBuf> {
+    twenty2nd_core::daemon::wiring::daemon_exe()
+        .ok()
+        .filter(|p| p.is_file())
 }
 
 /// Which band is open.
@@ -171,6 +272,8 @@ struct Snapshot {
     banner: Option<String>,
     problem: Option<String>,
     band: Option<BandDrawn>,
+    /// The accounts root's layout (where `agent-hooks` lives).
+    layout: Option<Layout>,
 }
 
 impl Snapshot {
@@ -182,6 +285,7 @@ impl Snapshot {
             banner: panel.screen_notice().map(str::to_owned),
             problem: panel.problem().map(str::to_owned),
             band: band_of(panel),
+            layout: panel.source().home().map(|h| h.layout().clone()),
         }
     }
 }
@@ -360,6 +464,7 @@ pub fn plan(model: &ScreenModel, band: Option<BandDrawn>) -> AccountsDrawn {
                     .map(|a| block_plan(state, a, model))
                     .collect(),
                 add: true,
+                hooks: None,
             });
         }
         d.no_tools = model.tools.is_empty();
@@ -386,6 +491,8 @@ pub struct AccountsPage {
     field: Option<(Entity<TextField>, Subscription)>,
     band_focus: FocusHandle,
     overlay: Option<AnyElement>,
+    /// G9: shared with the hook rows' clicks and the install task.
+    hooks: Rc<RefCell<HookState>>,
     pub drawn: AccountsDrawn,
 }
 
@@ -395,8 +502,40 @@ impl AccountsPage {
             field: None,
             band_focus: cx.focus_handle(),
             overlay: None,
+            hooks: Rc::new(RefCell::new(HookState {
+                exe: default_hook_exe(),
+                ..HookState::default()
+            })),
             drawn: AccountsDrawn::default(),
         }
+    }
+
+    /// Use `exe` as the hook program (none: no hook rows); the status is read again.
+    pub fn set_hook_exe(&mut self, exe: Option<PathBuf>) {
+        let mut st = self.hooks.borrow_mut();
+        st.exe = exe;
+        st.status = None;
+        st.read_at = None;
+    }
+
+    /// Take back the Codex opt-in question; true when it was up (Esc, leaving the page).
+    pub fn cancel_confirm(&mut self) -> bool {
+        std::mem::take(&mut self.hooks.borrow_mut().confirming)
+    }
+
+    /// The hook files' status under `layout`, read again when older than
+    /// [`HOOK_STATUS_TTL`] (and not while an install runs); none without a hook program.
+    fn hook_status(&mut self, layout: Option<&Layout>) -> Option<HookStatus> {
+        let mut st = self.hooks.borrow_mut();
+        let (Some(layout), Some(exe)) = (layout, st.exe.clone()) else {
+            return None;
+        };
+        let stale = st.read_at.is_none_or(|t| t.elapsed() >= HOOK_STATUS_TTL);
+        if (stale || st.status.is_none()) && !st.busy {
+            st.status = Some(agent_hooks::hook_status(layout, &exe));
+            st.read_at = Some(Instant::now());
+        }
+        st.status
     }
 
     /// The keyboard is on a band that is no longer drawn (it closed): the caller gives it back
@@ -508,7 +647,14 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         now: crate::wall_clock::now(cx),
         options,
     };
-    let drawn = plan(&model, snap.band);
+    let mut drawn = plan(&model, snap.band);
+    if let Some(status) = p.accounts.hook_status(snap.layout.as_ref()) {
+        let st = p.accounts.hooks.borrow();
+        for s in &mut drawn.sections {
+            s.hooks = Some(hooks_plan(s.tool, status, &st, p.settings.codex_hook));
+        }
+    }
+    let hooks_state = Rc::clone(&p.accounts.hooks);
     let theme = p.theme;
     let scale = p.window.scale_factor();
     let store = p.store.clone();
@@ -549,7 +695,9 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
                 }));
             }
             let tool = s.tool;
-            rex_rows(rows, c, tool, &store);
+            if let (Some(h), Some(layout)) = (&s.hooks, &snap.layout) {
+                rex_rows(rows, c, tool, h, &hooks_state, layout, &store);
+            }
             let f = on_event(ScreenEvent::Add(tool), &store);
             c.push(button_row(
                 rows,
@@ -582,13 +730,113 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
 }
 
 /// Rex adopt (G9): `tool`'s "Status hooks" row (Installed / Outdated / Missing / Not 22nd's,
-/// with Install / Repair; Codex's opt-in toggle). Scaffold (A2): no rows yet.
+/// with Install / Repair) and, for Codex, the opt-in: switching it on asks first ("Turn on" /
+/// "Cancel", Esc), switching it off does not. The opt-in is saved through the store (the
+/// shell's core saves `settings.json`, `settings_changed`); `codex_hook_env` reads it at the
+/// next spawn.
 fn rex_rows(
-    _rows: &mut rows::Rows,
-    _card: &mut rows::Card,
-    _tool: Tool,
-    _store: &Entity<SettingsStore>,
+    rows: &mut rows::Rows,
+    card: &mut rows::Card,
+    tool: Tool,
+    h: &HooksDrawn,
+    state: &Rc<RefCell<HookState>>,
+    layout: &Layout,
+    store: &Entity<SettingsStore>,
 ) {
+    let buttons: Vec<(&str, ButtonKind)> = h
+        .button
+        .map(|b| {
+            let kind = if h.busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Plain
+            };
+            (b, kind)
+        })
+        .into_iter()
+        .collect();
+    let (st, layout) = (Rc::clone(state), layout.clone());
+    card.push(button_row(
+        rows,
+        hook_label(tool),
+        "Status hooks",
+        Some(&h.sub()),
+        &buttons,
+        move |_, window, cx| {
+            install(&st, layout.clone(), cx);
+            window.refresh();
+        },
+    ));
+    let Some(on) = h.codex_hook else {
+        return;
+    };
+    let st = Rc::clone(state);
+    if h.confirming {
+        let store = store.clone();
+        card.push(button_row(
+            rows,
+            CODEX_HOOK,
+            "Turn on the Codex hook?",
+            Some(CODEX_HOOK_NOTE),
+            &[
+                ("Turn on", ButtonKind::Primary),
+                ("Cancel", ButtonKind::Plain),
+            ],
+            move |i, window, cx| {
+                st.borrow_mut().confirming = false;
+                if i == 0 {
+                    store.update(cx, |s, cx| s.update(cx, |st| st.codex_hook = true));
+                }
+                window.refresh();
+            },
+        ));
+    } else {
+        let off = set(store, |s, v| s.codex_hook = v);
+        card.push(toggle_row(
+            rows,
+            CODEX_HOOK,
+            Some(CODEX_HOOK_NOTE),
+            on,
+            move |v, window, cx| {
+                if v {
+                    st.borrow_mut().confirming = true;
+                } else {
+                    off(false, window, cx);
+                }
+                window.refresh();
+            },
+        ));
+    }
+}
+
+/// Install / Repair: write the hook files under `layout`'s root off the UI thread
+/// (`hooks::install_hooks`, which touches nothing outside `<root>/agent-hooks`), then read the
+/// status again and redraw. One at a time.
+fn install(state: &Rc<RefCell<HookState>>, layout: Layout, cx: &mut App) {
+    let exe = {
+        let mut st = state.borrow_mut();
+        let Some(exe) = st.exe.clone().filter(|_| !st.busy) else {
+            return;
+        };
+        st.busy = true;
+        st.error = None;
+        exe
+    };
+    let job = cx
+        .background_executor()
+        .spawn(async move { agent_hooks::install_hooks(&layout, &exe).map_err(|e| e.to_string()) });
+    let state = Rc::clone(state);
+    cx.spawn(async move |cx| {
+        let result = job.await;
+        {
+            let mut st = state.borrow_mut();
+            st.busy = false;
+            st.read_at = None;
+            st.error = result.err();
+        }
+        cx.update(super::super::refresh);
+    })
+    .detach();
 }
 
 /// The Options card: the two settings rows, the usage-quota switches, the footer.
@@ -1226,6 +1474,38 @@ mod tests {
                 "Quota"
             ]
         );
+    }
+
+    /// G9: each hook state's words and button; the Codex row carries the opt-in (and its
+    /// question while it is asked); a running install greys its button.
+    #[test]
+    fn hook_row_shows_status() {
+        let mut st = HookState::default();
+        let row = |st: &HookState, tool, status| hooks_plan(tool, status, st, false);
+        for (status, text, button) in [
+            (HookStatus::Current, "Installed", None),
+            (HookStatus::Outdated, "Outdated", Some("Repair")),
+            (HookStatus::Missing, "Missing", Some("Install")),
+            (HookStatus::Foreign, "Not 22nd's", Some("Repair")),
+        ] {
+            let r = row(&st, Tool::Claude, status);
+            assert_eq!((r.status, r.text, r.button), (status, text, button));
+            assert_eq!(r.codex_hook, None, "Claude has no opt-in");
+            assert_eq!(row(&st, Tool::Codex, status).codex_hook, Some(false));
+        }
+        assert_eq!(
+            hooks_plan(Tool::Codex, HookStatus::Current, &st, true).codex_hook,
+            Some(true)
+        );
+        st.confirming = true;
+        assert!(row(&st, Tool::Codex, HookStatus::Current).confirming);
+        assert!(!row(&st, Tool::Claude, HookStatus::Current).confirming);
+        st.busy = true;
+        st.error = Some("refused".into());
+        let r = row(&st, Tool::Claude, HookStatus::Foreign);
+        assert!(r.busy);
+        assert_eq!(r.sub(), "Not 22nd's · refused");
+        assert_eq!(r.text, "Not 22nd's");
     }
 
     #[test]

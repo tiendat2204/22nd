@@ -17,7 +17,7 @@ use twenty2nd_core::prefs::settings::{
     CursorStyle, Scheme, Settings, TabBarPosition, UiTextSize, Visibility,
 };
 use twenty2nd_core::prefs::update_check::UpdateChannel;
-use twenty2nd_core::settings_nav::{FONT_SIZES, SHORTCUTS_LABELS};
+use twenty2nd_core::settings_nav::{extra_labels, FONT_SIZES, SHORTCUTS_LABELS};
 use twenty2nd_core::workspace::commands::SETTINGS_SAVE_DEBOUNCE as SAVE_DEBOUNCE;
 use twenty2nd_gpui::keymap::OpenLauncher;
 use twenty2nd_gpui::settings_store::SettingsStore;
@@ -351,7 +351,7 @@ fn every_drawn_label_is_searchable() {
         let recorded = h.read_entity(&v, |v| v.drawn().recorded.clone());
         for label in &recorded {
             assert!(
-                p.labels().contains(label),
+                p.labels().contains(label) || extra_labels(p).contains(label),
                 "{p:?} draws {label:?}, not in its labels"
             );
         }

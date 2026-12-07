@@ -359,6 +359,7 @@ impl SettingsView {
     /// A new page: open lists close, the page scrolls to its top.
     fn page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dropdowns.close_all(window, cx);
+        self.accounts_page.cancel_confirm();
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -371,7 +372,10 @@ impl SettingsView {
     /// first (its `Dropdown` context is deeper).
     pub fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         // An accounts band is the innermost thing (G9b).
-        if self.page() == Page::Accounts && pages::accounts::cancel_band(cx) {
+        // The Codex hook question (G9) is as inner as a band.
+        if self.page() == Page::Accounts
+            && (self.accounts_page.cancel_confirm() || pages::accounts::cancel_band(cx))
+        {
             cx.notify();
             return;
         }
@@ -403,6 +407,12 @@ impl SettingsView {
             }
             crate::app::request_quit(cx);
         });
+    }
+
+    /// Point the Accounts page's hook rows at `exe` (none: no hook rows); by default the
+    /// `22nd-daemon` beside the app. Tests use a stand-in under their temp dir.
+    pub fn set_hook_exe(&mut self, exe: Option<std::path::PathBuf>) {
+        self.accounts_page.set_hook_exe(exe);
     }
 
     /// What the Accounts page drew last (G9b).

@@ -459,8 +459,9 @@ impl Page {
 /// these. The egui window searches `labels` alone. Empty until G4 fills it.
 pub fn extra_labels(page: Page) -> &'static [&'static str] {
     match page {
-        Page::Accounts
-        | Page::General
+        // G9: each tool's "Status hooks" row and Codex's hook opt-in.
+        Page::Accounts => crate::accounts::screen::HOOK_LABELS,
+        Page::General
         | Page::Interface
         | Page::Themes
         | Page::Terminal
