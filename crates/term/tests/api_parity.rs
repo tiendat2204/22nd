@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use twenty2nd_term::program::{ProgramView, TermNotice};
 use twenty2nd_term::{
-    CommandSpec, Exit, Match, Screen, SearchOpts, Session, ShellState, Size, TermEvent,
+    CommandSpec, EngineKind, Exit, Match, Screen, SearchOpts, Session, ShellState, Size, TermEvent,
 };
 
 #[test]
@@ -39,6 +39,7 @@ fn session_api_has_the_same_shape_on_every_platform() {
     let _: fn(&Session) -> u64 = Session::report_gen;
     let _: fn(&Session) = Session::drop_live_records;
     let _: fn(&Session, i8) -> bool = Session::jump_prompt;
+    let _: fn(&Session) -> EngineKind = Session::engine;
     let _: fn(&Session, Box<dyn Fn(TermEvent) + Send + Sync>) = Session::set_event_hook;
     let _: fn(&Session, Box<dyn Fn() + Send + Sync>) = Session::set_wakeup;
     let _: fn(&Session, Duration) -> bool = twenty2nd_term::kill::terminate_session;

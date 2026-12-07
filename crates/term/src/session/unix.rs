@@ -8,17 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::Term;
 use anyhow::Context;
 use portable_pty::{native_pty_system, Child, PtySize};
 
 use super::{
-    lock, normalize, parse_loop_with, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
-    OscTracking, Parts, TermEvent, Tracked, Wakeup, WriterMsg,
+    lock, normalize, parse_loop_with, spawn_thread, CommandSpec, EventHook, Exit, OscTracking,
+    Parts, TermEvent, Tracked, Wakeup, WriterMsg,
 };
+use crate::engine::{new_engine, EngineKind, TermEngine};
 use crate::program::{ProgramView, TermNotice};
-use crate::screen::{self, Screen, Size};
+use crate::screen::{Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::state;
 use crate::{OscScanner, ShellState};
@@ -267,16 +266,17 @@ impl Threads {
 /// A running child process attached to a terminal emulator.
 ///
 /// Threads: `22nd-pty-reader` polls the PTY master (and a stop pipe) and reads it,
-/// `22nd-pty-parser` feeds the output into the `Term` (and times out synchronized updates),
+/// `22nd-pty-parser` feeds the output into the engine (and times out synchronized updates),
 /// `22nd-pty-writer` owns all PTY writes. All three use their own `dup` of the master.
 ///
 /// A session is either spawned (its child is ours: exit codes are known) or adopted from a
 /// [`Frozen`] one handed over by another process (the child is not ours: exit code unknown).
 pub struct Session {
-    term: Arc<Mutex<Term<EventProxy>>>,
-    /// Rows ever scrolled into history (updated under the `term` lock by the parser; starts at
-    /// the history size, so adopted sessions start where their scrollback is).
-    scrolled: Arc<search::ScrollCount>,
+    /// The emulator; it also keeps the rows-scrolled count (an adopted session's starts at its
+    /// restored history size).
+    term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -351,12 +351,8 @@ impl Session {
         drop(pair.slave);
         drop(pair.master);
 
-        let parts = Parts::new(|proxy| {
-            Ok((
-                Term::new(crate::term_config(), &Dims::from(size), proxy),
-                None,
-            ))
-        })?;
+        let parts =
+            Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None)))?;
         Session::start(master, parts, Some(child), pid, None, false)
     }
 
@@ -407,10 +403,10 @@ impl Session {
         // encode, so no buffer on this path is larger than its cap.
         let (state, local_state) = {
             let mut term = lock(&self.term);
-            match state::export_within(&mut term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
+            match term.export_within(title.as_deref(), Some(state::MAX_STATE_BYTES)) {
                 Ok((state, true)) => {
                     let cap = state::MAX_ROLLBACK_STATE_BYTES;
-                    let full = state::export_whole(&mut term, title.as_deref(), cap);
+                    let full = term.export_whole(title.as_deref(), cap);
                     (state, full.ok().flatten())
                 }
                 Ok((state, false)) => (state, None),
@@ -489,18 +485,13 @@ impl Session {
         let state = local_state.unwrap_or(state);
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
-            Parts::new(|proxy| {
-                Ok((
-                    Term::new(crate::term_config(), &Dims::from(size), proxy),
-                    None,
-                ))
-            })
+            Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None)))
         };
         let mut restore_error = None;
         let parts = if state.is_empty() {
             blank(master.as_fd())?
         } else {
-            match Parts::new(|proxy| state::import(&state, proxy)) {
+            match Parts::new(|proxy| state::import_engine(&state, proxy)) {
                 Ok(parts) => parts,
                 Err(e) => {
                     restore_error = Some(format!("{e:#}"));
@@ -559,9 +550,6 @@ impl Session {
         let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let scrolled = Arc::new(search::ScrollCount::new(
-            lock(&parts.term).grid().history_size() as u64,
-        ));
 
         // If a later thread fails to start, stop the ones already running before returning.
         let writer = spawn_thread("22nd-pty-writer", {
@@ -592,22 +580,22 @@ impl Session {
         let parser = spawn_thread("22nd-pty-parser", {
             let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
-            let scrolled = Arc::clone(&scrolled);
             let scan = OscTracking {
                 scanner: OscScanner::new(),
                 tracked: Arc::clone(&tracked),
                 replies: parts.replies.clone(),
             };
-            move || parse_loop_with(chunk_rx, term, wakeup, scrolled, scan)
+            move || parse_loop_with(chunk_rx, term, wakeup, scan)
         })
         .inspect_err(|_| {
             read_stop.signal();
             stop_writer();
         })?;
 
+        let engine = lock(&parts.term).kind();
         Ok(Session {
+            engine,
             term: parts.term,
-            scrolled,
             master: Some(master),
             input: parts.input,
             child: Mutex::new(child),
@@ -657,19 +645,19 @@ impl Session {
     /// `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        search::resize_counted(&mut lock(&self.term), &self.scrolled, Dims::from(size));
+        lock(&self.term).resize(size);
         set_winsize(self.master_fd(), size).context("resize pty")?;
         Ok(())
     }
 
     /// Snapshot of the visible viewport.
     pub fn screen(&self) -> Screen {
-        screen::snapshot(&lock(&self.term))
+        lock(&self.term).snapshot()
     }
 
     /// Scroll the viewport through history; positive moves up (older output).
     pub fn scroll(&self, lines: i32) {
-        lock(&self.term).scroll_display(Scroll::Delta(lines));
+        lock(&self.term).scroll_display(lines);
     }
 
     /// Search the visible screen and scrollback; see [`crate::search`].
@@ -680,41 +668,38 @@ impl Session {
     /// [`search`](Self::search) that asks `cancelled` before every chunk (`None` once it says
     /// yes). Also returns the base the match lines are relative to: the rows ever scrolled
     /// into history, sampled with the first chunk, so `line + base` is a position that output
-    /// does not move, also once the scrollback is full (see [`search::advance_counted`]).
+    /// does not move, also once the scrollback is full (see [`scrolled_rows`](Self::scrolled_rows)).
     pub fn search_until(
         &self,
         query: &str,
         opts: SearchOpts,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Vec<Match>, u64)> {
-        search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
+        search::search_term_until(&self.term, query, opts, cancelled)
     }
 
     /// Rows ever scrolled into history (wraps like the `history` of a search result): it grows
     /// with output also once the scrollback is full, unlike [`history_size`](Self::history_size).
     pub fn scrolled_rows(&self) -> u64 {
-        self.scrolled.load(Ordering::SeqCst)
+        lock(&self.term).rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size; anchor a
     /// match with the base [`search_until`](Self::search_until) returns instead).
     pub fn history_size(&self) -> usize {
-        lock(&self.term).grid().history_size()
+        lock(&self.term).history_size()
     }
 
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
-        search::scroll_term_to(&mut lock(&self.term), line);
+        lock(&self.term).scroll_to(line);
     }
 
     /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (
-            screen::snapshot(&term),
-            self.scrolled.load(Ordering::SeqCst),
-        )
+        (term.snapshot(), term.rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
@@ -722,8 +707,8 @@ impl Session {
     /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
     pub fn scroll_to_since(&self, line: i32, base: u32) {
         let mut term = lock(&self.term);
-        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
-        search::scroll_term_to(&mut term, line);
+        let line = search::line_now(line, base, term.rows_scrolled());
+        term.scroll_to(line);
     }
 
     /// How the child ended, once it has exited. For an adopted session the code is `None`:
@@ -858,7 +843,7 @@ impl Session {
     /// [`MAX_PROMPTS`](super::MAX_PROMPTS) prompts still in the scrollback.
     pub fn jump_prompt(&self, dir: i8) -> bool {
         let mut term = lock(&self.term);
-        let Some(view) = search::viewport(&term, &self.scrolled) else {
+        let Some(view) = search::viewport(&**term) else {
             return false;
         };
         let offset = {
@@ -868,7 +853,7 @@ impl Session {
         };
         match offset {
             Some(offset) => {
-                search::scroll_to_offset(&mut term, offset);
+                search::scroll_to_offset(&mut **term, offset);
                 true
             }
             None => false,
@@ -879,7 +864,7 @@ impl Session {
     #[cfg(test)]
     fn prompt_lines(&self) -> Vec<i32> {
         let term = lock(&self.term);
-        let Some(view) = search::viewport(&term, &self.scrolled) else {
+        let Some(view) = search::viewport(&**term) else {
             return Vec::new();
         };
         let mut tracked = lock(&self.tracked);
@@ -887,8 +872,15 @@ impl Session {
         tracked.marks.rows().map(|r| view.line_of(r)).collect()
     }
 
-    /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
-    /// must not block and must not call back into this session.
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
+    /// must not block and must not call back into this session (in particular nothing that
+    /// reads the engine, such as [`screen`](Self::screen) or
+    /// [`scrolled_rows`](Self::scrolled_rows): that would deadlock).
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }

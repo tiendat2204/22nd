@@ -3,23 +3,21 @@
 //! with a fake port over pipes.
 
 use std::io::{Read, Write};
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::Term;
 use anyhow::Context;
 
+use crate::engine::{new_engine, EngineKind, TermEngine};
 use crate::osc::{OscScanner, ShellState};
 use crate::program::{ProgramView, TermNotice};
-use crate::screen::{self, Screen, Size};
+use crate::screen::{Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::session::{
-    lock, normalize, parse_loop_with, spawn_thread, Dims, EventHook, EventProxy, Exit, Parts,
-    PreScan, TermEvent, Wakeup, WriterMsg,
+    lock, normalize, parse_loop_with, spawn_thread, EventHook, Exit, Parts, PreScan, TermEvent,
+    Wakeup, WriterMsg,
 };
 
 #[cfg(windows)]
@@ -152,7 +150,7 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
     pid.and_then(|p| i32::try_from(p).ok())
 }
 
-/// A child on a [`PtyPort`], parsed into an alacritty `Term`.
+/// A child on a [`PtyPort`], parsed by a [`TermEngine`].
 ///
 /// Threads: `22nd-pty-reader` (blocking read -> bounded channel, [`READ_QUEUE_CHUNKS`]),
 /// `22nd-pty-parser` ([`OscScanner`] then the shared parse loop), `22nd-pty-writer` (owns the
@@ -165,8 +163,10 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
 /// the child or a pipe read never ends: on Windows that closes the job, which kills the tree.
 #[doc(hidden)]
 pub struct PortSession<P: PtyPort> {
-    term: Arc<Mutex<Term<EventProxy>>>,
-    scrolled: Arc<search::ScrollCount>,
+    /// The emulator; it also keeps the rows-scrolled count.
+    term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     port: Arc<P>,
     pid: Option<i32>,
     input: Sender<WriterMsg>,
@@ -188,26 +188,22 @@ impl<P: PtyPort> PortSession<P> {
         let split = port.split().context("split pty port");
         let pid = pid_i32(port.pid());
         let port = Arc::new(port);
-        let parts = match Parts::new(|proxy| {
-            Ok((
-                Term::new(crate::term_config(), &Dims::from(size), proxy),
-                None,
-            ))
-        }) {
-            Ok(parts) => parts,
-            Err(e) => {
-                // The pipes first: nothing drains the output now, and with the read end closed
-                // a pseudoconsole's final frame cannot block its close.
-                drop(split);
-                reap(port.as_ref(), None);
-                return Err(e);
-            }
-        };
-        let history = lock(&parts.term).grid().history_size() as u64;
+        let parts =
+            match Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None))) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    // The pipes first: nothing drains the output now, and with the read end closed
+                    // a pseudoconsole's final frame cannot block its close.
+                    drop(split);
+                    reap(port.as_ref(), None);
+                    return Err(e);
+                }
+            };
         // Built before any thread starts: an early return drops it, and `Drop` cleans up
         // whatever was started.
+        let engine = lock(&parts.term).kind();
         let mut session = PortSession {
-            scrolled: Arc::new(search::ScrollCount::new(history)),
+            engine,
             term: parts.term,
             port,
             pid,
@@ -231,7 +227,6 @@ impl<P: PtyPort> PortSession<P> {
 
         let term = Arc::clone(&session.term);
         let wakeup = Arc::clone(&session.wakeup);
-        let scrolled = Arc::clone(&session.scrolled);
         let shell = Arc::clone(&session.shell);
         spawn_thread("22nd-pty-parser", move || {
             let mut scanner = OscScanner::new();
@@ -245,7 +240,7 @@ impl<P: PtyPort> PortSession<P> {
                     }
                 }
             });
-            parse_loop_with(chunk_rx, term, wakeup, scrolled, scan);
+            parse_loop_with(chunk_rx, term, wakeup, scan);
         })?;
 
         let on_exit = OnExit {
@@ -275,18 +270,18 @@ impl<P: PtyPort> PortSession<P> {
     /// Resize both the emulator grid and the pseudoconsole. `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        search::resize_counted(&mut lock(&self.term), &self.scrolled, Dims::from(size));
+        lock(&self.term).resize(size);
         self.port.resize(size).context("resize pty")
     }
 
     /// Snapshot of the visible viewport.
     pub fn screen(&self) -> Screen {
-        screen::snapshot(&lock(&self.term))
+        lock(&self.term).snapshot()
     }
 
     /// Scroll the viewport through history; positive moves up (older output).
     pub fn scroll(&self, lines: i32) {
-        lock(&self.term).scroll_display(Scroll::Delta(lines));
+        lock(&self.term).scroll_display(lines);
     }
 
     /// Search the visible screen and scrollback; see [`crate::search`].
@@ -301,32 +296,29 @@ impl<P: PtyPort> PortSession<P> {
         opts: SearchOpts,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Vec<Match>, u64)> {
-        search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
+        search::search_term_until(&self.term, query, opts, cancelled)
     }
 
     /// Rows ever scrolled into history; see `Session::scrolled_rows`.
     pub fn scrolled_rows(&self) -> u64 {
-        self.scrolled.load(Ordering::SeqCst)
+        lock(&self.term).rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size).
     pub fn history_size(&self) -> usize {
-        lock(&self.term).grid().history_size()
+        lock(&self.term).history_size()
     }
 
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
-        search::scroll_term_to(&mut lock(&self.term), line);
+        lock(&self.term).scroll_to(line);
     }
 
     /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (
-            screen::snapshot(&term),
-            self.scrolled.load(Ordering::SeqCst),
-        )
+        (term.snapshot(), term.rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
@@ -334,8 +326,8 @@ impl<P: PtyPort> PortSession<P> {
     /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
     pub fn scroll_to_since(&self, line: i32, base: u32) {
         let mut term = lock(&self.term);
-        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
-        search::scroll_term_to(&mut term, line);
+        let line = search::line_now(line, base, term.rows_scrolled());
+        term.scroll_to(line);
     }
 
     /// How the child ended, once the waiter has seen it exit.
@@ -393,9 +385,15 @@ impl<P: PtyPort> PortSession<P> {
         false
     }
 
-    /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
-    /// must not block, must not call back into this session, and must never cause the session
-    /// to be dropped.
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
+    /// must not block, must not call back into this session (in particular nothing that reads
+    /// the engine, such as [`screen`](Self::screen) or [`scrolled_rows`](Self::scrolled_rows):
+    /// that would deadlock), and must never cause the session to be dropped.
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }
