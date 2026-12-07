@@ -21,6 +21,27 @@ jobs:
       - run: cargo test
       - run: bash scripts/check-standalone.sh
       - run: scripts/tests/bundle-test.sh
+  ghostty:
+    # libghostty-vt (macOS only, `link` feature). Zig runs only on a cache miss, i.e. when
+    # scripts/ghostty/versions.env changes; the `check` job never needs it.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - id: pins
+        run: grep '^GHOSTTY_VT_VERSION=' scripts/ghostty/versions.env | sed 's/^GHOSTTY_VT_VERSION=/vt=/' >>"$GITHUB_OUTPUT"
+      - id: vt-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/22nd-ghostty/vt-${{ steps.pins.outputs.vt }}
+          key: ghostty-vt-${{ runner.arch }}-${{ hashFiles('scripts/ghostty/versions.env', 'scripts/ghostty/build-libghostty-vt.sh') }}
+      - if: steps.vt-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ghostty/build-libghostty-vt.sh
+      - run: bash scripts/tests/ghostty-build-test.sh
+      - run: cargo clippy -p twenty2nd-ghostty-vt-sys --features link --all-targets -- -D warnings
+      - run: cargo test -p twenty2nd-ghostty-vt-sys --features link
   gpui:
     runs-on: macos-latest
     env:

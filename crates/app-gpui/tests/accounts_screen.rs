@@ -5,19 +5,23 @@
 
 mod support;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Entity, WindowHandle};
 use support::{sel, Harness};
+use twenty2nd_accounts::hooks::{self, HookStatus};
 use twenty2nd_accounts::{AccountId, AccountsHome, Selection, SharedDirs, Tool};
 use twenty2nd_core::accounts::panel::AccountsPanel;
-use twenty2nd_core::accounts::screen::MCP_NOTE;
+use twenty2nd_core::accounts::screen::{ScreenEvent, MCP_NOTE};
 use twenty2nd_core::accounts::view::AccountAction;
 use twenty2nd_core::fake_backend::Call;
 use twenty2nd_gpui::settings_store::SettingsStore;
-use twenty2nd_gpui::settings_window::pages::accounts::{selector, AccountsDrawn, BandKind};
+use twenty2nd_gpui::settings_window::pages::accounts::{
+    selector, AccountsDrawn, BandKind, HooksDrawn,
+};
 use twenty2nd_gpui::settings_window::{self as sw, Page, SettingsView};
 use twenty2nd_usage::{
     AccountRef, FetchControl, Fetcher, ServiceConfig, UsageReport, UsageService, UsageTarget,
@@ -69,10 +73,26 @@ fn rig_with(
     Arc<AccountsHome>,
     Arc<AtomicUsize>,
 ) {
+    rig_tools(more, false)
+}
+
+/// [`rig_with`], with `~/.codex` present too when `codex` (Codex is then installed).
+fn rig_tools(
+    more: &[&str],
+    codex: bool,
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     let mut h = Harness::new();
     h.open_rig();
     let dir = twenty2nd_core::test_env::tempdir();
     std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+    if codex {
+        std::fs::create_dir_all(dir.path().join("home/.codex")).unwrap();
+    }
     let home = Arc::new(AccountsHome::new(
         dir.path().join("root"),
         SharedDirs::from_home(&dir.path().join("home")),
@@ -129,7 +149,25 @@ fn screen() -> (
     Arc<AtomicUsize>,
     Entity<SettingsView>,
 ) {
-    let (mut h, dir, home, calls) = rig();
+    screen_on(rig())
+}
+
+/// Settings open on the Accounts page over `rig`.
+fn screen_on(
+    rig: (
+        Harness,
+        tempfile::TempDir,
+        Arc<AccountsHome>,
+        Arc<AtomicUsize>,
+    ),
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+    Entity<SettingsView>,
+) {
+    let (mut h, dir, home, calls) = rig;
     h.app(|cx| sw::open(cx, Some(Page::Accounts)));
     let handle = settings_handle(&mut h).expect("Settings opened");
     h.use_window(handle.into());
@@ -563,4 +601,234 @@ fn an_idle_page_with_several_accounts_draws_only_when_the_minute_moves() {
         after.starts_with("resets in 1h"),
         "{after:?} (was {before:?})"
     );
+}
+
+// ----- G9: agent hook status -----
+
+/// `tool`'s "Status hooks" row as last drawn.
+fn hooks_of(d: &AccountsDrawn, tool: Tool) -> Option<HooksDrawn> {
+    d.sections
+        .iter()
+        .find(|s| s.tool == tool)
+        .and_then(|s| s.hooks.clone())
+}
+
+/// A stand-in hook program under the temp dir; the page is told to use it.
+fn fake_hook_exe(h: &mut Harness, v: &Entity<SettingsView>, dir: &Path) -> PathBuf {
+    let exe = dir.join("app/22nd-daemon");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"daemon").unwrap();
+    let e = exe.clone();
+    h.update_entity(v, move |v, _, cx| {
+        v.set_hook_exe(Some(e));
+        cx.notify();
+    });
+    exe
+}
+
+/// Every file under `dir` with its bytes (missing dir: empty).
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 22nd's hook files written for another hook program show "Outdated" with Repair; Repair
+/// rewrites them under the data root (now "Installed") and leaves the fake `$HOME` alone.
+#[test]
+fn repair_rewrites_outdated_file() {
+    let (mut h, dir, home, _calls, v) = screen();
+    let fake_home = dir.path().join("home");
+    std::fs::write(fake_home.join(".claude/settings.json"), b"{\"mine\":1}").unwrap();
+    let before = snapshot(&fake_home);
+    hooks::install_hooks(home.layout(), &dir.path().join("old/22nd-daemon")).unwrap();
+    let exe = fake_hook_exe(&mut h, &v, dir.path());
+    let d = wait_drawn(&mut h, &v, "outdated", |d| {
+        hooks_of(d, Tool::Claude).is_some_and(|r| r.status == Some(HookStatus::Outdated))
+    });
+    let row = hooks_of(&d, Tool::Claude).unwrap();
+    assert_eq!((row.text, row.button), ("Outdated", Some("Repair")));
+    assert_eq!(row.codex_hook, None, "the opt-in is Codex's");
+    assert!(h.has_element("claude-status-hooks-btn-0"));
+    h.click_on("claude-status-hooks-btn-0");
+    let d = wait_drawn(&mut h, &v, "installed", |d| {
+        hooks_of(d, Tool::Claude).is_some_and(|r| r.status == Some(HookStatus::Current))
+    });
+    let row = hooks_of(&d, Tool::Claude).unwrap();
+    assert_eq!((row.text, row.button), ("Installed", None));
+    assert_eq!(hooks::hook_status(home.layout(), &exe), HookStatus::Current);
+    let text = std::fs::read_to_string(hooks::claude_settings_path(home.layout())).unwrap();
+    assert!(text.contains(&*exe.to_string_lossy()), "{text}");
+    assert_eq!(
+        snapshot(&fake_home),
+        before,
+        "nothing outside the data root"
+    );
+    assert!(!fake_home.join(".claude.json").exists());
+}
+
+/// Codex's opt-in: switching it on asks first (with the note); Cancel and Esc keep it off,
+/// "Turn on" saves `codex_hook`; switching it off needs no confirmation.
+#[test]
+fn codex_toggle_needs_confirmation() {
+    let (mut h, dir, home, _calls, v) = screen_on(rig_tools(&[], true));
+    let saved = |h: &mut Harness| h.core(|c| c.settings_changed_at.is_some());
+    let codex_hook = |h: &mut Harness| {
+        h.app(|cx| {
+            let shared = SettingsStore::global(cx).read(cx).shared();
+            let on = shared.lock().unwrap().codex_hook;
+            on
+        })
+    };
+    fake_hook_exe(&mut h, &v, dir.path());
+    let d = wait_drawn(&mut h, &v, "the codex hook row", |d| {
+        hooks_of(d, Tool::Codex).is_some()
+    });
+    let row = hooks_of(&d, Tool::Codex).unwrap();
+    assert_eq!((row.text, row.button), ("Missing", Some("Install")));
+    assert_eq!(row.codex_hook, Some(false));
+    assert!(!row.confirming);
+    // Drawing a Missing row only reads: nothing is created under the data root.
+    assert!(!home.layout().root.join(hooks::HOOKS_DIR).exists());
+    assert!(!saved(&mut h), "nothing saved yet");
+    set_query(&mut h, &v, "codex turns");
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    assert!(!codex_hook(&mut h), "not before the confirmation");
+    assert!(!saved(&mut h), "the question saves nothing");
+    let d = wait_drawn(&mut h, &v, "asks", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| r.confirming)
+    });
+    assert_eq!(hooks_of(&d, Tool::Codex).unwrap().codex_hook, Some(false));
+    assert!(h.has_element("send-codex-turns-to-22nd-btn-0"));
+    // Cancel keeps it off.
+    h.click_on("send-codex-turns-to-22nd-btn-1");
+    assert!(!codex_hook(&mut h));
+    assert!(!saved(&mut h), "Cancel saves nothing");
+    wait_drawn(&mut h, &v, "asks no more", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| !r.confirming)
+    });
+    // Esc takes the question back before it clears the search or closes Settings.
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    wait_drawn(&mut h, &v, "asks again", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| r.confirming)
+    });
+    h.keys("escape");
+    assert!(!codex_hook(&mut h));
+    assert!(!saved(&mut h), "Esc saves nothing");
+    assert!(settings_handle(&mut h).is_some());
+    assert_eq!(h.read_entity(&v, |v| v.query()), "codex turns");
+    wait_drawn(&mut h, &v, "esc took it back", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| !r.confirming)
+    });
+    // Confirm saves it (through the core's settings save).
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    h.click_on("send-codex-turns-to-22nd-btn-0");
+    assert!(codex_hook(&mut h));
+    assert!(h.core(|c| c.settings_changed_at.is_some()), "saved");
+    let d = wait_drawn(&mut h, &v, "on", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| r.codex_hook == Some(true) && !r.confirming)
+    });
+    assert!(!hooks_of(&d, Tool::Codex).unwrap().confirming);
+    // Off at once.
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    assert!(!codex_hook(&mut h));
+}
+
+/// A band opened over the page while the Codex question is up is the innermost thing: Esc
+/// closes the band first, then takes the question back; the search and the window stay.
+#[test]
+fn esc_closes_a_band_before_the_codex_question() {
+    let (mut h, dir, home, _calls, v) = screen_on(rig_tools(&[], true));
+    fake_hook_exe(&mut h, &v, dir.path());
+    wait_drawn(&mut h, &v, "the codex hook row", |d| {
+        hooks_of(d, Tool::Codex).is_some()
+    });
+    set_query(&mut h, &v, "codex turns");
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    wait_drawn(&mut h, &v, "asks", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| r.confirming)
+    });
+    // The remove band opens over the page (its button is filtered out by the search).
+    let work = home.accounts(Tool::Claude).unwrap().remove(0);
+    h.core_mut(move |c| {
+        c.accounts.screen_event(ScreenEvent::AskRemove(work));
+        c.waker.wake();
+    });
+    assert!(h.core(|c| c.accounts.has_dialog()), "the band is up");
+    h.keys("escape");
+    assert!(!h.core(|c| c.accounts.has_dialog()), "the band went first");
+    let d = wait_drawn(&mut h, &v, "band gone", |d| d.band.is_none());
+    assert!(
+        hooks_of(&d, Tool::Codex).is_some_and(|r| r.confirming),
+        "the question stays"
+    );
+    h.keys("escape");
+    wait_drawn(&mut h, &v, "question gone", |d| {
+        hooks_of(d, Tool::Codex).is_some_and(|r| !r.confirming)
+    });
+    assert!(settings_handle(&mut h).is_some());
+    assert_eq!(
+        h.read_entity(&v, |v| v.query()),
+        "codex turns",
+        "the search stays"
+    );
+}
+
+/// No hook program, Codex opt-in on (saved earlier): the toggle stays so it can be turned
+/// off, without a status row; once off, Codex has no hook rows either.
+#[test]
+fn codex_opt_in_stays_offable_without_a_hook_program() {
+    let (mut h, _dir, _home, _calls, v) = screen_on(rig_tools(&[], true));
+    h.app(|cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(cx, |st| st.codex_hook = true))
+    });
+    h.update_entity(&v, |v, _, cx| {
+        v.set_hook_exe(None);
+        cx.notify();
+    });
+    let d = wait_drawn(&mut h, &v, "the codex toggle", |d| {
+        hooks_of(d, Tool::Codex).is_some()
+    });
+    let row = hooks_of(&d, Tool::Codex).unwrap();
+    assert_eq!((row.status, row.codex_hook), (None, Some(true)));
+    assert_eq!(hooks_of(&d, Tool::Claude), None);
+    assert!(!h.has_element("codex-status-hooks-btn-0"));
+    set_query(&mut h, &v, "codex turns");
+    h.click_on("send-codex-turns-to-22nd-toggle");
+    let on = h.app(|cx| {
+        let shared = SettingsStore::global(cx).read(cx).shared();
+        let on = shared.lock().unwrap().codex_hook;
+        on
+    });
+    assert!(!on, "turned off at once");
+    wait_drawn(&mut h, &v, "no codex rows", |d| {
+        hooks_of(d, Tool::Codex).is_none()
+    });
+}
+
+/// No hook program (a build without `22nd-daemon` beside it): no hook rows.
+#[test]
+fn no_hook_program_no_hook_rows() {
+    let (mut h, _dir, _home, _calls, v) = screen();
+    h.update_entity(&v, |v, _, cx| {
+        v.set_hook_exe(None);
+        cx.notify();
+    });
+    h.settle();
+    assert_eq!(hooks_of(&drawn(&mut h, &v), Tool::Claude), None);
+    assert!(!h.has_element("claude-status-hooks-btn-0"));
 }

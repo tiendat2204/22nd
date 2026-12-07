@@ -15,6 +15,7 @@ members = [
     "crates/notify",
     "crates/usage",
     "crates/os",
+    "crates/ghostty-vt-sys",
     "spikes/win-conpty",
 ]
 # Vendored crates are patches, not members.

@@ -374,6 +374,10 @@ impl WorkspaceCore {
             self.scoped.take_notices();
         }
         self.features = f;
+        // G7: the Activity mode ends with its feature.
+        if !f.activity {
+            self.leave_activity();
+        }
         // The glue follows (N2: the per-state matrix with `program_status`).
         self.notify.set_features(&f);
         self.start_agent_hooks();
