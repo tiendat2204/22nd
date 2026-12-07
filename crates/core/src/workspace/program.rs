@@ -15,4 +15,11 @@ pub struct ProgramTrack {}
 impl WorkspaceCore {
     /// Read the attached sessions' program reports (called from `tick`).
     pub(crate) fn poll_program(&mut self, _now: Instant) {}
+
+    /// Panes per program phase for the Dock badge and Activity, in the order of the notify
+    /// matrix rows: `[blocked, error, done-unseen, working]`. S8 fills it (zeros until then).
+    /// Not `status_counts`: that one is the status line's `StatusCounts`, unchanged for egui.
+    pub fn phase_counts(&self) -> [u32; 4] {
+        [0; 4]
+    }
 }

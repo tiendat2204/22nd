@@ -19,6 +19,8 @@ use twenty2nd_notify::{
 };
 use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 
+use crate::features::Features;
+
 /// State behind the status line's notification chip and its menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NotifyChip {
@@ -396,6 +398,23 @@ impl NotifyGlue {
             // Written by its own thread, off the UI thread; rapid toggles keep the latest.
             self.writer.save(root.clone(), self.policy.config.clone());
         }
+    }
+
+    /// The Rex-adopt features in force (from `WorkspaceCore::set_features` and `set_notify`).
+    /// Scaffold (A0b): ignored; N2 turns the per-state matrix on with `program_status`.
+    pub fn set_features(&mut self, _f: &Features) {}
+
+    /// Program phases (N2): notifications by the matrix, the sound queue and the badge.
+    /// Called from `WorkspaceCore::notify_tick` only with `Features::program_status`; N2 adds
+    /// the facts (`WorkspaceCore::phase_facts`) to this signature and its call site. Returns
+    /// the next deadline, as [`Self::tick`]. Scaffold (A0b): nothing to do.
+    pub fn tick_phases(
+        &mut self,
+        _now: Instant,
+        _focused_session: Option<SessionId>,
+        _window_focused: bool,
+    ) -> Option<Instant> {
+        None
     }
 
     /// Feed the current sessions, focus and time, and deliver what the policy releases.

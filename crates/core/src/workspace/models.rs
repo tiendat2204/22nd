@@ -89,7 +89,7 @@ impl WorkspaceCore {
                 PaneStatus::Running => c.running += 1,
                 PaneStatus::Waiting => c.waiting += 1,
                 PaneStatus::Done => c.done += 1,
-                // Not one of the status line's counts (S8 adds the Error count).
+                // Error is counted by `phase_counts` (S8).
                 PaneStatus::Error | PaneStatus::Idle | PaneStatus::None => {}
             }
         }
@@ -456,6 +456,8 @@ impl WorkspaceCore {
     /// Notifications and keep-awake from now on (inert until set).
     pub fn set_notify(&mut self, glue: NotifyGlue) {
         self.notify = glue;
+        // The new glue learns the features (set before or after it is installed).
+        self.notify.set_features(&self.features);
     }
 
     /// Feed `notify` from the sessions, the focused pane and the window focus. Returns when
@@ -490,8 +492,16 @@ impl WorkspaceCore {
         }
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
-        self.notify
-            .tick_cached(now, focused, selected.as_deref(), window_focused)
+        let deadline = self
+            .notify
+            .tick_cached(now, focused, selected.as_deref(), window_focused);
+        if !self.features.program_status {
+            return deadline;
+        }
+        // Program phases (N2: notifications by the matrix, badge, sounds); N2 passes its
+        // facts (`phase_facts`) here.
+        let phases = self.notify.tick_phases(now, focused, window_focused);
+        [deadline, phases].into_iter().flatten().min()
     }
 
     /// The session with keyboard focus in the selected worktree (the one place that knows

@@ -224,6 +224,11 @@ pub struct Settings {
         skip_serializing_if = "is_default_undo_close_secs"
     )]
     pub undo_close_secs: u32,
+    /// Codex status hooks (gpui only, with `Features::agent_hooks`): the owner's opt-in, off by
+    /// default, because `codex -c notify=…` replaces a `notify` program set in their Codex
+    /// config while 22nd runs it. Not written while off, like `undo_close_secs`'s default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_hook: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -263,6 +268,7 @@ impl Default for Settings {
             app_icon: AppIcon::Auto,
             interface_style: InterfaceStyle::Classic,
             undo_close_secs: UNDO_CLOSE_DEFAULT,
+            codex_hook: false,
             unreadable: false,
             extra: Map::new(),
         }
@@ -402,6 +408,7 @@ impl Settings {
                 .map_or(d.undo_close_secs, |v| {
                     v.round().clamp(0.0, f64::from(UNDO_CLOSE_MAX)) as u32
                 }),
+            codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
             unreadable: false,
             extra: Map::new(),
         };
@@ -890,6 +897,37 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("undo_close_secs"), "{text}");
+    }
+
+    #[test]
+    fn codex_hook_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(!Settings::default().codex_hook);
+        assert!(
+            !load(r#"{"version":1}"#).codex_hook,
+            "older files load it off"
+        );
+        assert!(load(r#"{"codex_hook":true}"#).codex_hook);
+        let s = load(r#"{"codex_hook":"yes","later_key":1}"#);
+        assert!(!s.codex_hook, "a wrong type keeps the default");
+        assert_eq!(s.extra["later_key"], 1, "unknown keys are kept");
+        // On is written and read back; off is not written at all.
+        let dir = tempdir();
+        let on = Settings {
+            codex_hook: true,
+            ..Settings::default()
+        };
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"codex_hook\": true"), "{text}");
+        assert!(Settings::load(dir.path()).codex_hook);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("codex_hook"), "{text}");
     }
 
     #[test]
