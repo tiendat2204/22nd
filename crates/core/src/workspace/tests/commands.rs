@@ -608,6 +608,19 @@ fn gpui_commands_do_nothing_without_features() {
 }
 
 #[test]
+fn feature_env_sets_shell_marks_only_when_on() {
+    let mut r = Rig::new();
+    r.core.set_features(crate::features::Features {
+        shell_marks: true,
+        ..crate::features::Features::NONE
+    });
+    assert_eq!(
+        r.core.feature_env(),
+        vec![("TWENTY2ND_SHELL_MARKS".to_owned(), "1".to_owned())]
+    );
+}
+
+#[test]
 fn feature_env_is_empty_without_features() {
     use crate::fake_backend::lock;
     let mut r = Rig::new();
