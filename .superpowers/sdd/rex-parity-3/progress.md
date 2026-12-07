@@ -21,3 +21,6 @@ G8 resumed → done 46a2878 (+ merge 07fa3fe; Features flag autobalance_splits �
 G3 resumed → done ffa2d55 (+ merge 88bd98d; links.rs, links_open_apps Ask/Always/Never, Dialog::OpenLink band, egui 3 unreachable arms) → review dispatched.
 G3 review Ready (minors) → fix round 1 e97f48c (hover input-modality independent + shell forwards modifiers, opens underlined link, decoded file path + runs-code warning, ⌘ double-click, cheap pointer moves, linear trim; 7/8 later) → merged.
 G8 review Needs fixes (I1 nested dragged divider moves) → fix round 1 9872252 (row-wise balance, pinned dividers, autobalance_from on close, M3 poll) → re-review.
+G8 re-review Needs fixes (R1 Undo Close moved dragged divider; R2 clamp panic) → fix round 2 801742b (+ merge 3b17c78) → merged.
+Codex R2: #1 hover link cache from a newer screen than painted → REJECTED (one-frame window, programs get no pointer events, web links are what the program could print anyway; file/mailto still Ask with exact URL) → gap. #2 file link fragment hid .command warning → CONFIRMED, fixed rx-g3b 2c77f02, merged.
+Controller gate after G8: fmt, clippy, core 1066/8 G30, egui 373/2 known, gpui + daemon/client/agent cross-clippy clean.

@@ -128,3 +128,93 @@ correcting.
 ## Verdict
 
 Needs fixes (I1).
+
+## Re-review (fix round 1)
+
+Commit `9872252` on `rx-g8`. Read-only.
+
+- I read the fix diff and the report's "Fix round 1" section.
+- I ran `cargo test -p twenty2nd-core --no-fail-fast` in the worktree: 1045 passed, 8 failed. The 8 are exactly the
+  known G30 failures.
+- I also ran two probe tests. They were in a scratch export of `9872252` (via `git archive`), not in the worktree.
+  Their results are quoted below.
+
+### I1: fixed
+
+- **Each row is balanced as one.** `Node::autobalance` (`panes.rs`) treats each run of same-direction nested splits
+  as one row, via `run_slots`, `run_slots_mut` and `size_run`.
+  - A row without a drag is evened by pane count, as Balance Splits does.
+  - In a row with drags, each dragged divider is pinned at its on-screen place. The slots between two pins, or between
+    a pin and the row's end, share that space evenly, after the divider widths are taken out (`pinned_sizes`).
+  - Every ratio in the row is rewritten from those sizes, the dragged splits' own ratios included.
+  - Each slot then recurses from its old rect to its new one, so an inner row's pins scale with its slot.
+- **Close uses the pre-close positions.** `forget_pane` → `autobalance_shrunk(&before)` → `autobalance_from(old,
+  area)`. A pin is found again by the panes on each side (`p.a ∋ a.first()`, `p.b ∋ b.first()`). That pair has a
+  unique lowest common split in a tree, and a close keeps that relation, so the right pin is always found.
+- **No drift.** A repeated run that moves nothing within float noise (`same_ratios`, 1e-5) puts the exact old ratios
+  back.
+- **Area.**
+  - For the selected worktree, the group's `pane_areas` entry from the last frame. Zoom does not change it, and both
+    split and close clear zoom anyway.
+  - For a worktree not shown, the whole `panes_area`. In a hidden worktree with several groups, that area is too big.
+    Since the pins are proportional, this costs only about a divider's width of error. No fix is needed.
+  - Pins are recomputed from the ratios in the current area on every run. So a window resize between the drag and the
+    autobalance cannot make a pin infeasible.
+- **The tests would catch a regression.**
+  - The round-0 code fails `a_nested_dragged_divider_stays_put_when_a_pane_opens`, `…_when_a_pane_closes` and
+    `…_across_directions`: the divider moves.
+  - `autobalance_does_not_squeeze_a_pane_beside_a_dragged_divider` pins the review's 1800 pt case.
+  - The `tests/groups.rs` flow would fail without `autobalance_shrunk` in `apply_sessions`: B would take B′'s space,
+    so A ≠ B.
+- **M3 is done.** `apply_sessions` calls `autobalance_shrunk(&before)` after `reconcile_keeping`. That only touches
+  tabs whose pane count dropped, matched by a pane id they still hold, and returns early when Autobalance is off.
+- **egui is untouched.** `forget_pane` clones only when `autobalance_on()`. `autobalance_shrunk` checks it again.
+  `Tab::balance` behaves as before. `drag_pane_divider` is unchanged from round 0.
+
+### New findings
+
+#### Important
+
+**R1. Undo Close now moves a dragged divider that sits in the restored pane's sibling subtree.** This is a regression
+from round 0. See `crates/core/src/workspace/undo_close.rs:818` (`tab.autobalance(area)` after `restore`).
+
+- **Why.** `restore` uses `wrap_sibling` to put the pane back. That wraps the closed pane's whole sibling subtree in a
+  new split at the saved ratio, so the restored pane takes a share of the sibling's space. Any dragged divider inside
+  that subtree moves on screen.
+- **Why autobalance does not undo it.** `autobalance(area)` pins dividers where they are now, which is after the
+  restore moved them. The report's statement that "Splits and Undo Close move no dividers" holds only for splits.
+- **Scenario.** Probed through `WorkspaceCore`, with Undo Close and Autobalance on, on a 1000 pt pane area.
+  1. Press ⌘D twice, then drag the B|C divider (`[true]`) to 0.3. C's left edge is at 822.7.
+  2. Focus A and close it. It stays at 822.7, which is correct.
+  3. Press ⇧⌘T. It is now at 978.8.
+
+  The divider moves about 156 pt, and C shrinks to a sliver. With Autobalance off, Undo puts it back exactly. Round 0
+  also kept it, because the relative ratio survived.
+- **Fix.**
+  1. Before `restore`, clone the target tab, or the whole `wt` and find the tab by a pane it shares.
+  2. Then call `tab.autobalance_from(&snapshot, area)` instead of `autobalance(area)`. The lowest-common-split
+     matching then pins each drag where it was before the Undo.
+  3. Add this scenario as a test in `tests/undo_close.rs`.
+
+#### Minor
+
+**R2. `pinned_sizes` can panic in `f32::clamp`.** See `crates/core/src/workspace/panes.rs:451`:
+`((at - start) * scale).clamp(lo, len_new)`.
+
+- **When.** After a pin, `lo = hi + DIVIDER`. If that exceeds `len_new`, the next pin calls `clamp` with min > max,
+  and `f32::clamp` panics.
+- **Probe.** A row with two dragged dividers, autobalanced in a zero-size rect, panics at `core/src/num/f32.rs`.
+- **How likely.**
+  - From the UI I could not reach it. The window minimum is 800×500, the default `panes_area` is 800×600, and splits
+    and closes only grow the space between pins.
+  - Only a nested row whose slot is scaled down a long way (below about DIVIDER over the width after a pin) or a
+    degenerate frame rect would trigger it.
+  - It is still a crash path in code that runs on every close and every sessions-poll change.
+- **Fix.** Replace the call with `((at - start) * scale).max(lo).min(len_new.max(lo))`, or bail out to
+  `even_run(dir)` when `len_new <= 0.0`.
+
+**M1 and M2 from the first review are unchanged.** Both are accepted as documented.
+
+### Verdict
+
+Needs fixes (R1). R2 is a one-line hardening and worth doing in the same round.

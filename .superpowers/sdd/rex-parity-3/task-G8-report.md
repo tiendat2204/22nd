@@ -241,3 +241,55 @@ Undo Close does not bring back a split's drag mark. This is already listed under
 2. Split the first pane: the dragged divider does not move.
 3. Close a pane on either side: it still does not move.
 4. Kill a pane's session from another client: its tab is evened again.
+
+## Fix round 2 (commits `801742b` fix, `3b17c78` merge of gpui-port 1291d29)
+
+Re-review: the "Re-review (fix round 1)" section of `task-G8-review.md`.
+
+### R1: Undo Close moved a dragged divider (fixed)
+
+- **Cause.** `restore` puts the pane back by wrapping the closed pane's sibling subtree. That moves any divider inside
+  the subtree, and `autobalance(area)` then pinned dividers at their moved places.
+- **Fix in `finish_unpark`.** When Autobalance is on, the worktree's tabs are copied before `restore`. The host tab is
+  then autobalanced with `autobalance_from(<the same tab before>, area)`. The tab before is found by a pane both tabs
+  share; a pane restored into a tab of its own falls back to `autobalance(area)`.
+- **Pin lookup.** A pin is now found by ANY pane on each side of the split, not only by each half's first pane. A pane
+  restored at a half's front no longer hides the split. Panes on both sides of a split have it as their lowest common
+  split, so the match is unique.
+- **Test.** `tests/undo_close.rs` `undo_close_keeps_a_dragged_divider_beside_the_restored_pane` runs the reviewer's
+  scenario through `WorkspaceCore` on a 1000 pt area: A | (B | C), drag B|C to 0.3, close A, then ⇧⌘T.
+  - Red before the fix: "after the undo: 978.7993 vs 822.6667".
+  - Green after it.
+
+### R2: clamp panic (fixed)
+
+- `pinned_sizes` now uses `.max(lo).min(len_new.max(lo))` instead of `f32::clamp(lo, len_new)`, which panics when
+  min > max.
+- A zero-length or too-short row now gives zero-size slots instead of a panic.
+- **Test.** `panes.rs` `autobalance_in_a_zero_area_does_not_panic` uses a row with two drags. It runs
+  `autobalance` and `autobalance_from` in a 0×0 area and in a 10 pt area.
+
+### Merge of gpui-port
+
+G3 brought in the `links_open_apps` setting. In each conflict, gpui-port's entries come first and G8's after:
+- `diagnostics.rs`: the destructure.
+- `prefs/actions.rs`: the struct literal in `settings_fields_are_covered`.
+- `prefs/settings.rs`: the field, the default and the load.
+- `settings_nav.rs` tests: I dropped G8's stale `extra_labels(Page::Terminal) == [COPY_ON_SELECTION]` assert. G3's
+  `[COPY_ON_SELECTION, LINKS_OPEN_APPS]` replaces it.
+
+### Gate (Windows, after the merge, 3b17c78)
+
+- fmt (root and `crates/app-gpui`): ok.
+- `cargo clippy --workspace --all-targets -- -D warnings`: ok.
+- `cargo test -p twenty2nd-core --no-fail-fast`: 1066 passed, 8 failed. The 8 are exactly the known G30 failures.
+- `cargo test -p twenty2nd-ui --no-fail-fast`: only the known `fallback_covers_vietnamese` fails.
+- `cargo test -p twenty2nd --no-fail-fast`: 373 passed. Only the 2 known failures:
+  `typing_filters_tabs_worktrees_and_commands_across_worktrees` and `whole_app_audit_at_scales`.
+- gpui cross-clippy (aarch64-apple-darwin): ok.
+- Before the merge, 801742b passed fmt and clippy, and the targeted autobalance and undo_close tests ran green.
+
+### Mac hand check added
+
+1. With Autobalance and Undo Close on, make A | B | C and drag the B|C divider.
+2. Close A, then press ⇧⌘T: the B|C divider stays where it was.
