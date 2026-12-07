@@ -376,7 +376,6 @@ impl WorkspaceCore {
         core
     }
 
-    /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     /// F4: read `keybindings.json` from the settings root (with `Features::keybindings`; else,
     /// or with no root, nothing changes). True when the effective table changed.
     pub fn load_keymap(&mut self) -> bool {
@@ -396,6 +395,7 @@ impl WorkspaceCore {
         changed
     }
 
+    /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     pub fn set_features(&mut self, f: Features) {
         if f.osc_notices && !self.features.osc_notices {
             // Notices raised while they were off are not announced now (`poll_program`, which

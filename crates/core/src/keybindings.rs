@@ -409,10 +409,11 @@ impl Keymap {
         }
         for (at, ch) in lost {
             let b = &mut km.bindings[at];
-            if b.chord.is_some_and(|c| same(c, ch)) {
-                b.chord = None;
-            }
             b.alternatives.retain(|&a| !same(a, ch));
+            if b.chord.is_some_and(|c| same(c, ch)) {
+                // A twin left (⌘K for the launcher) becomes the chord it is known by.
+                b.chord = (!b.alternatives.is_empty()).then(|| b.alternatives.remove(0));
+            }
         }
         km
     }
@@ -695,6 +696,8 @@ mod tests {
                 { "command": "zoom_pane", "keys": "cmd-blah" },
                 { "command": "split_right", "keys": 3 },
                 "close_tab",
+                { "keys": "cmd-y" },
+                { "command": 7, "keys": "cmd-y" },
                 { "command": "add_repo", "keys": "cmd-shift-o" }
             ]"#,
         );
@@ -703,7 +706,7 @@ mod tests {
             km.chord(Command::ZoomPane),
             chord_for(Platform::Mac, Command::ZoomPane)
         );
-        assert_eq!(km.warnings().len(), 4, "{:?}", km.warnings());
+        assert_eq!(km.warnings().len(), 6, "{:?}", km.warnings());
         let line = km.warning().unwrap();
         assert!(
             line.starts_with("keybindings.json: entry 1: unknown command \"nope\""),
@@ -712,6 +715,8 @@ mod tests {
         assert!(line.contains("zoom_pane: unknown key \"blah\""), "{line}");
         assert!(line.contains("entry 3: split_right"), "{line}");
         assert!(line.contains("entry 4: not an object"), "{line}");
+        assert!(line.contains("entry 5: no \"command\""), "{line}");
+        assert!(line.contains("entry 6: no \"command\""), "{line}");
     }
 
     #[test]
@@ -755,6 +760,23 @@ mod tests {
             km.warnings(),
             &["cmd-y moved from add_repo to new_worktree".to_owned()]
         );
+        // The main chord taken, a twin left becomes the chord: ⌘K still opens the launcher.
+        let km = Keymap::from_json(r#"[{ "command": "new_tab", "keys": "cmd-t" }]"#);
+        assert_eq!(km.chord(Command::NewTab), Some((Key::T, cmd())));
+        assert_eq!(km.chord(Command::OpenLauncher), Some((Key::K, cmd())));
+        assert_eq!(km.chords(Command::OpenLauncher), vec![(Key::K, cmd())]);
+        assert_eq!(km.hint(Platform::Mac, Command::OpenLauncher), "⌘K");
+        assert_eq!(
+            km.warnings(),
+            &["cmd-t moved from open_launcher to new_tab".to_owned()]
+        );
+        // Both taken: no chord left.
+        let km = Keymap::from_json(
+            r#"[{ "command": "new_tab", "keys": "cmd-t" },
+                { "command": "add_repo", "keys": "cmd-k" }]"#,
+        );
+        assert_eq!(km.chord(Command::OpenLauncher), None);
+        assert!(km.chords(Command::OpenLauncher).is_empty());
         // A default alternative (⌘K opens the launcher) is taken too; ⌘T stays.
         let km = Keymap::from_json(r#"[{ "command": "toggle_sidebar", "keys": "cmd-k" }]"#);
         assert_eq!(km.chords(Command::OpenLauncher), vec![(Key::T, cmd())]);
@@ -814,6 +836,48 @@ mod tests {
             Some((Key::A, shift_cmd()))
         );
         assert_eq!(km.hint(Platform::Mac, Command::ToggleActivity), "⇧⌘A");
+    }
+
+    /// A file that cannot be read (here a directory of that name): the defaults, one warning,
+    /// and no path in it (the status line never shows the home).
+    #[test]
+    fn an_unreadable_file_warns_without_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        let km = Keymap::load(dir.path());
+        assert_eq!(km.warnings().len(), 1, "{:?}", km.warnings());
+        for &(c, _) in IDS {
+            assert_eq!(km.chord(c), chord_for(Platform::Mac, c), "{c:?}");
+        }
+        let line = km.warning().unwrap();
+        assert!(
+            line.starts_with("keybindings.json: cannot read it"),
+            "{line}"
+        );
+        assert!(!line.contains(dir.path().to_str().unwrap()), "{line}");
+    }
+
+    /// No warning of any kind names a path: bad JSON, not an array, bad entries, conflicts,
+    /// duplicates.
+    #[test]
+    fn no_warning_carries_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        for text in [
+            "{",
+            "\"x\"",
+            r#"[1, {"keys": null}, {"command": "nope", "keys": "cmd-y"},
+                {"command": "add_repo", "keys": "cmd-zz"},
+                {"command": "add_repo", "keys": "cmd-w"},
+                {"command": "add_repo", "keys": "cmd-w"}]"#,
+        ] {
+            std::fs::write(dir.path().join(FILE), text).unwrap();
+            let km = Keymap::load(dir.path());
+            assert!(!km.warnings().is_empty(), "{text}");
+            let line = km.warning().unwrap();
+            assert!(!line.contains(root), "{line}");
+            assert!(!line.contains('/') && !line.contains('\\'), "{line}");
+        }
     }
 
     #[test]
