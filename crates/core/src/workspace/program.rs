@@ -18,13 +18,19 @@
 //!
 //! Reports are sampled once per tick: a Done → Working → Done cycle that happens between two
 //! ticks is seen as one Done (already seen, if it was), so that run is missed.
+//!
+//! Terminal notices (N3, `Features::osc_notices`): the notices the backend received (OSC 9 /
+//! 777, `Backend::take_notices`) are taken every tick and handed to the notify glue, titled
+//! with the pane's name and its worktree's. Taken and dropped while the flag is off, so none
+//! is replayed when it comes on; notices of sessions this view does not know are dropped.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use twenty2nd_proto::{BlockKind, ProgramState, ProgramView, SessionId};
+use twenty2nd_proto::{AgentKind, BlockKind, ProgramState, ProgramView, SessionId, TermNotice};
 
+use crate::notify::NoticeFact;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::pane_status::PaneStatus;
 
@@ -54,6 +60,24 @@ pub struct Attention {
     pub since: Option<f64>,
 }
 
+/// The agent a program report names (`app`), if it is one we know.
+fn agent_of_app(app: Option<&str>) -> Option<AgentKind> {
+    match app {
+        Some(a) if a.eq_ignore_ascii_case("claude") => Some(AgentKind::Claude),
+        Some(a) if a.eq_ignore_ascii_case("codex") => Some(AgentKind::Codex),
+        _ => None,
+    }
+}
+
+/// A notice's text: OSC 777's title and body as "title: body", else whichever is there.
+fn notice_text(n: TermNotice) -> String {
+    match n.title.filter(|t| !t.is_empty()) {
+        Some(t) if n.body.is_empty() => t,
+        Some(t) => format!("{t}: {}", n.body),
+        None => n.body,
+    }
+}
+
 /// The pane status a program view stands for (`seen`: its Done was already focused).
 fn status_of_view(view: &ProgramView, seen: bool) -> PaneStatus {
     match view.state {
@@ -70,8 +94,10 @@ impl WorkspaceCore {
     /// Read the live sessions' program reports (called from `tick`): keep each program view,
     /// save each pane's OSC 7 directory in `layout.pane_cwd` and drop the entries of panes
     /// that are gone (`mark_changed` only when the map changed). Only with
-    /// `Features::program_status`.
-    pub(crate) fn poll_program(&mut self, _now: Instant) {
+    /// `Features::program_status`. First the terminal notices (`poll_notices`; `window_focused`:
+    /// the main window has the focus, so its watched pane is not told).
+    pub(crate) fn poll_program(&mut self, now: Instant, window_focused: bool) {
+        self.poll_notices(now, window_focused);
         if !self.features.program_status {
             return;
         }
@@ -124,6 +150,38 @@ impl WorkspaceCore {
         if changed {
             self.mark_changed();
         }
+    }
+
+    /// Take the backend's terminal notices and, with `Features::osc_notices`, hand them to
+    /// the notify glue (which applies `osc_notify`, the switches and the rate limits).
+    fn poll_notices(&mut self, now: Instant, window_focused: bool) {
+        let taken = self.scoped.take_notices();
+        if taken.is_empty() || !self.features.osc_notices {
+            return;
+        }
+        let facts: Vec<NoticeFact> = taken
+            .into_iter()
+            .filter_map(|(id, n)| {
+                let info = self.infos.get(&id)?;
+                let text = notice_text(n);
+                if text.is_empty() {
+                    return None;
+                }
+                let kind = info.status.agent.or_else(|| {
+                    let report = self.scoped.report(id)?;
+                    agent_of_app(report.program?.app.as_deref())
+                });
+                Some(NoticeFact {
+                    id,
+                    worktree: info.tag.clone(),
+                    label: format!("{} · {}", self.name_of(id), self.worktree_label(&info.tag)),
+                    kind,
+                    text,
+                })
+            })
+            .collect();
+        let focused = self.focused_session_now();
+        self.notify.notices(now, facts, focused, window_focused);
     }
 
     /// `update_pane_statuses`' program step (only with `Features::program_status`): a session
