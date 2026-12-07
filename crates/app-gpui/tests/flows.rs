@@ -905,13 +905,17 @@ fn no_keys_reach_ptys_from_new_chords() {
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
         // The palette-only commands have no chord (`palette_only_pane_commands_type_nothing`
-        // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`); no other
+        // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`; E6's Copy
+        // Debug Info has `copy_debug_info_fills_the_clipboard`); no other
         // gpui-only command may lose its chord.
         let Some(chord) = chord_for(Platform::Mac, *c) else {
             assert!(
                 matches!(
                     c,
-                    Command::BalanceSplits | Command::SplitBestFit | Command::ReloadKeybindings
+                    Command::BalanceSplits
+                        | Command::SplitBestFit
+                        | Command::ReloadKeybindings
+                        | Command::CopyDebugInfo
                 ),
                 "{c:?} lost its Mac chord"
             );
@@ -953,4 +957,24 @@ fn no_keys_reach_ptys_from_new_chords() {
     h.type_text("x");
     wait_written(&mut h, mark, now, b"x");
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
+}
+
+/// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info
+/// notice; no PTY sees a byte.
+#[test]
+fn copy_debug_info_fills_the_clipboard() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.set_clipboard("before");
+    let mark = h.backend().calls().len();
+    h.command(Command::CopyDebugInfo);
+    let text = h.clipboard_text().expect("clipboard text");
+    assert!(text.starts_with("22nd debug info"), "{text}");
+    assert!(text.contains("protocol: "), "{text}");
+    assert!(!text.contains("/r/app"), "{text}");
+    h.core(|c| {
+        assert_eq!(c.message.as_deref(), Some("Debug info copied"));
+        assert_eq!(c.info_message.as_deref(), Some("Debug info copied"));
+    });
+    assert_eq!(writes_since(&h, mark), vec![]);
 }

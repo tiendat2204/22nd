@@ -72,6 +72,7 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::BalanceSplits, "balance_splits"),
     (Command::SplitBestFit, "split_best_fit"),
     (Command::ReloadKeybindings, "reload_keybindings"),
+    (Command::CopyDebugInfo, "copy_debug_info"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -535,6 +536,7 @@ mod tests {
             "balance_splits",
             "split_best_fit",
             "reload_keybindings",
+            "copy_debug_info",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

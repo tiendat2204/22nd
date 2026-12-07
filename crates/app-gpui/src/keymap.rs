@@ -78,10 +78,12 @@ actions!(
         NextPrompt,
         NavigateBack,
         NavigateForward,
-        // Palette-only (no chord): Balance Splits, Split Best Fit, Reload Keybindings (F4).
+        // Palette-only (no chord): Balance Splits, Split Best Fit, Reload Keybindings (F4),
+        // Copy Debug Info (E6).
         BalanceSplits,
         SplitBestFit,
         ReloadKeybindings,
+        CopyDebugInfo,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -168,6 +170,7 @@ command_table! {
     BalanceSplits => Command::BalanceSplits,
     SplitBestFit => Command::SplitBestFit,
     ReloadKeybindings => Command::ReloadKeybindings,
+    CopyDebugInfo => Command::CopyDebugInfo,
 }
 
 /// The view key `a` stands for, if any.
