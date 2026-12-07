@@ -562,12 +562,11 @@ impl Policy {
             .collect();
         held.sort_unstable_by_key(|(id, ..)| *id);
         for (id, reason, kind) in held {
-            // The detector may not know the agent the report named (its state touched the
-            // track with no kind since): judge and announce under the kind it was held with,
-            // as a run's Done does.
+            // Judge and announce under the agent it was held with (its switch, its name),
+            // whatever the detector says now (it may not know the agent the report named, or
+            // see another one); the track's kind is put back after.
             let t = self.tracks.get_mut(&id).expect("listed");
-            let now_kind = t.kind;
-            t.kind = now_kind.or(Some(kind));
+            let now_kind = t.kind.replace(kind);
             match self.verdict(now, id, reason, ctx) {
                 Verdict::Fire { .. } => {
                     let t = self.tracks.get_mut(&id).expect("listed");
@@ -1392,6 +1391,38 @@ mod tests {
             .observe(t0 + ms(1000), ph(3, Phase::Blocked, None), watching(3))
             .is_empty());
         assert!(p.poll(t0 + ms(20_000), BG).is_empty());
+    }
+
+    /// G10 fix round 2: a held phase is judged and announced under the agent it was held
+    /// with, whatever the detector says when it comes due.
+    #[test]
+    fn held_phase_is_judged_under_the_kind_it_was_held_with() {
+        let (mut p, t0) = on();
+        let codex = |session| Event::State {
+            session,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: Some(AgentKind::Codex),
+            state: Running,
+        };
+        // Claude switched off after the hold: nothing, though the detector says Codex now.
+        assert_eq!(p.observe(t0, ph(1, Phase::Blocked, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(1, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        p.config.notify_claude = false;
+        p.observe(t0 + ms(2000), codex(1), BG);
+        assert!(p.poll(t0 + ms(10_000), BG).is_empty());
+        // Switched on: it is announced as Claude's.
+        p.config.notify_claude = true;
+        assert_eq!(p.observe(t0, ph(2, Phase::Blocked, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        p.observe(t0 + ms(2000), codex(2), BG);
+        let n = p.poll(t0 + ms(10_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].title, "Claude needs input");
     }
 
     #[test]
