@@ -207,16 +207,15 @@ impl WorkspaceCore {
             .is_some_and(|wt| self.header_parts(wt).2)
     }
 
-    /// The message of a blocked program in `session` (full palette only; `state` is its badge).
-    fn blocked_msg(&self, session: SessionId, state: Option<AgentState>) -> Option<String> {
-        use twenty2nd_term::program::ProgramState;
-        if !self.features.full_palette || state != Some(AgentState::Wait) {
+    /// The message of a blocked program in `session` (full palette only), from its
+    /// [`Attention`](crate::workspace::program::Attention) while it is `Waiting`.
+    fn blocked_msg(&self, session: SessionId) -> Option<String> {
+        if !self.features.full_palette {
             return None;
         }
-        let view = self.backend.report(session)?.program?;
-        (view.state == ProgramState::Blocked)
-            .then_some(view.msg)
-            .flatten()
+        self.attention(session)
+            .filter(|a| a.status == PaneStatus::Waiting)
+            .and_then(|a| a.msg)
             .filter(|m| !m.is_empty())
     }
 
@@ -244,9 +243,7 @@ impl WorkspaceCore {
                     };
                     let state = self.pane_badge(session);
                     // The full palette shows what a blocked agent asks, in place of the place.
-                    let detail = self
-                        .blocked_msg(session, state)
-                        .unwrap_or_else(|| place.clone());
+                    let detail = self.blocked_msg(session).unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
                         target: launcher::Target::Tab {
                             worktree: path.clone(),
