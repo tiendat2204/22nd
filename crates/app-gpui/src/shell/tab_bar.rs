@@ -23,9 +23,9 @@ use twenty2nd_core::models::controls::{
 };
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{
-    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabInfo,
-    TitleButtons, ToolsMode, VPlan, ACCENT_H, CAP_RADIUS, CELL_PAD, DOT_D, DOT_INSET, ICON_RADIUS,
-    MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
+    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabDrag,
+    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CAP_RADIUS, CELL_PAD, DOT_D, DOT_INSET,
+    ICON_RADIUS, MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
 };
 use twenty2nd_core::prefs::settings::{TabIcons, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
@@ -36,6 +36,7 @@ use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::PLATE_ICON_ONLY;
 use twenty2nd_design::Rgba;
 
+use super::dnd::DraggedTab;
 use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
@@ -65,6 +66,8 @@ pub struct BarOpts {
     pub vertical: bool,
     /// The tabs show (Always, or OnHover while hovered); else only the title buttons.
     pub shown: bool,
+    /// Its tabs can be dragged (not while the epoch is unknown, as egui's `drag_source`).
+    pub tab_drag: bool,
 }
 
 /// One tab's capsule as drawn.
@@ -78,6 +81,8 @@ pub struct TabCell {
     /// The title as cut to fit, and the whole one (its tooltip when cut).
     pub title: String,
     pub full: String,
+    /// The tab's key (its first pane's id): what a drag carries.
+    pub key: u64,
     pub program: Program,
     pub active: bool,
     pub mark: Option<MarkKind>,
@@ -98,6 +103,8 @@ pub struct BarPlan {
     pub rect: Rect,
     pub vertical: bool,
     pub shown: bool,
+    /// Its tabs start drags ([`BarOpts::tab_drag`]).
+    pub tab_drag: bool,
     pub focus: BarFocus,
     pub viewport: Rect,
     pub tabs: Vec<TabCell>,
@@ -168,6 +175,7 @@ fn cell(
         visible: vis,
         title,
         full: info.title.clone(),
+        key: info.key,
         program: info.program,
         active,
         mark,
@@ -198,6 +206,7 @@ pub fn plan_bar(
         rect,
         vertical: opts.vertical,
         shown: opts.shown,
+        tab_drag: opts.tab_drag,
         focus: opts.focus,
         viewport: rect,
         tabs: Vec::new(),
@@ -541,6 +550,7 @@ fn capsule(
     c: &TabCell,
     strip: twenty2nd_core::geom::Pos2,
     g: GroupId,
+    tab_drag: bool,
     act: &Act,
     window: &Window,
     rec: &mut Recorder,
@@ -578,6 +588,22 @@ fn capsule(
             cx.stop_propagation();
             act2(Intent::Group(g, TabAction::Close(i)), window, cx);
         });
+        // A drag moves the tab (G5b): within the bar, to another bar, or onto a body.
+        let payload = DraggedTab {
+            drag: TabDrag {
+                source: g.0,
+                index: i,
+                key: c.key,
+                label: c.full.clone(),
+            },
+            label: c.full.clone().into(),
+            program: c.program,
+        };
+        if tab_drag {
+            cap = cap.on_drag(payload, |tab: &DraggedTab, offset, _, cx| {
+                tab.ghost(offset, cx)
+            });
+        }
     }
     if c.title != c.full {
         let tip: SharedString = c.full.clone().into();
@@ -647,7 +673,8 @@ pub fn bar_element(plan: &BarPlan, act: &Act, window: &Window, rec: &mut Recorde
     let mut bar = place(r)
         .id(SharedString::from(format!("bar-{}", g.0)))
         .debug_selector(|| format!("bar-{}", g.0))
-        .bg(hsla(theme.bg));
+        // Glass: a bar in the title row lets the row's tint through.
+        .when_some(rec.chrome_bg(r), |d, c| d.bg(hsla(c)));
     {
         let act = act.clone();
         bar =
@@ -687,7 +714,7 @@ pub fn bar_element(plan: &BarPlan, act: &Act, window: &Window, rec: &mut Recorde
     let vp = plan.viewport;
     let mut strip = place(local(vp)).overflow_hidden();
     for c in &plan.tabs {
-        strip = strip.child(capsule(c, vp.min, g, act, window, rec));
+        strip = strip.child(capsule(c, vp.min, g, plan.tab_drag, act, window, rec));
     }
     children.push(strip.into_any_element());
     // Window-placed children: a layer offset back to the window's origin.
@@ -796,7 +823,7 @@ pub fn strip_element(plan: &StripPlan, act: &Act, rec: &mut Recorder) -> AnyElem
     div()
         .absolute()
         .size_full()
-        .child(place(r).bg(hsla(theme.bg)))
+        .child(place(r).when_some(rec.chrome_bg(r), |d, c| d.bg(hsla(c))))
         .child(
             place(Rect::from_min_size(
                 pos2(r.min.x, r.max.y - 1.0),
