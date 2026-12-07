@@ -1486,11 +1486,16 @@ impl Shell {
     /// Tab / Shift-Tab: the keyboard moves to the next (`back`: previous) stop of the band's
     /// focus ring (its fields, Cancel, the action).
     fn band_walk(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ring) = self.core.with(|c| c.dialog().map(crate::band::ring)) else {
+        let Some(ring) = self
+            .core
+            .with(|c| c.dialog().map(|d| crate::band::ring(d, t())))
+        else {
             return;
         };
         let current = self.band.focused(&ring, window, cx);
-        let next = crate::band::walk(&ring, current, back);
+        let Some(next) = crate::band::walk(&ring, current, back) else {
+            return;
+        };
         if let Some(h) = self.band.handle(next, cx) {
             window.focus(&h, cx);
         }

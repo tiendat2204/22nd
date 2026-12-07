@@ -234,21 +234,30 @@ fn effective_icon_follows_scheme_for_auto() {
     let (_, icons) = desktop(&mut h);
     write_settings(&h, |s| s.scheme = Scheme::Dark);
     h.open_rig();
-    assert_eq!(icons.borrow().0, [Variant::Night]);
+    // `app::start` sets the startup icon before the daemon gate; the shell's first sync follows.
+    assert_eq!(icons.borrow().0, [Variant::Night, Variant::Night]);
     for _ in 0..10 {
         h.core_mut(|_| ());
     }
-    assert_eq!(icons.borrow().0.len(), 1, "once per change");
+    assert_eq!(icons.borrow().0.len(), 2, "once per change");
     h.set_settings(|s| s.scheme = Scheme::Light);
     h.settle();
-    assert_eq!(icons.borrow().0, [Variant::Night, Variant::Paper]);
+    assert_eq!(
+        icons.borrow().0,
+        [Variant::Night, Variant::Night, Variant::Paper]
+    );
     h.set_settings(|s| s.app_icon = AppIcon::Terminal);
     h.settle();
     h.set_settings(|s| s.scheme = Scheme::Dark);
     h.settle();
     assert_eq!(
         icons.borrow().0,
-        [Variant::Night, Variant::Paper, Variant::Terminal]
+        [
+            Variant::Night,
+            Variant::Night,
+            Variant::Paper,
+            Variant::Terminal
+        ]
     );
 }
 
