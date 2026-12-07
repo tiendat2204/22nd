@@ -33,3 +33,6 @@ F2 done b2e16fd → review Needs fixes (I1 static 3-field TabStatus in app-gpui 
 F1 done 97d8815 (DaemonMsg::Resume at 15; resume_agents BoolKey) → review dispatched (security focus).
 F6 done 1de6d89 (DaemonMsg::Ports at 15; proc_pidfdinfo hand-declared struct 792B) → review dispatched. Proto order F6 → F1: F1 must move Resume to 16 in its fix round/merge.
 F2 fix round 1 9c7375e (merge 15d42a7 + I1 unwrap_or_default + M1 mute mark in row + M2 + tests) controller-checked (I1 line, IDS order) → merged (tree == rx-f2). Order now …MuteTab, MarkTabUnread, ToggleSidebarTabs; PALETTE_ONLY 7. Gaps: Settings window row for sidebar_tabs later.
+F7 dispatched (rx-f7 off 48cf4d2).
+F1 review Needs fixes (I1 resume typed before prompt/cwd confirmed → tmux in .zshrc gets it; I2 alias can add skip-permissions flag → `command claude`; I3 reopen erases account) → fix round 1 sent; merge with F6 later (Resume → 16).
+F6 review Needs fixes (I1 old protocol-7 clients reconnect-loop on unknown variant 15 → client read_loop skips undecodable whole frames; struct layout verified vs proc_info.h) → fix round 1 sent. Gaps: servers outside session (setsid/tmux/brew/docker/sudo), non-loopback bind, pre-F6 apps must quit.
