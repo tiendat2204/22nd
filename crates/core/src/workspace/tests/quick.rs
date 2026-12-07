@@ -342,6 +342,31 @@ fn a_toggle_before_the_first_list_takes_back_the_earlier_one_and_starts_none() {
     assert_eq!(quick_spawns(&r), 0);
 }
 
+/// Codex review: an attach that failed (the link dropped between the list and the attach)
+/// is tried again on the next settled list, so the panel does not stay "connecting…".
+#[test]
+fn a_failed_attach_is_retried_on_the_next_list() {
+    let mut r = quick_rig();
+    let id = show(&mut r);
+    // As if the attach had failed: core never recorded it.
+    r.core.attached.remove(&id);
+    let before = r
+        .backend
+        .calls()
+        .iter()
+        .filter(|c| **c == Call::Attach(id))
+        .count();
+    r.until(|c| c.attached.contains(&id));
+    let after = r
+        .backend
+        .calls()
+        .iter()
+        .filter(|c| **c == Call::Attach(id))
+        .count();
+    assert_eq!(after, before + 1);
+    assert_eq!(r.core.quick_session(), Some(id));
+}
+
 /// Review minor 4: a shell that cannot start is not retried on every tick; the panel shows
 /// why, a press hides it, and the next show tries again.
 #[test]
