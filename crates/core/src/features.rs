@@ -40,6 +40,9 @@ pub struct Features {
     pub quick_terminal: bool,
     /// ⇧⌘X enters copy mode on the focused terminal (F3).
     pub copy_mode: bool,
+    /// The terminal types macOS's text-editing keys (G1, Rex's Send Key defaults): ⌘← ^A,
+    /// ⌘→ ^E, ⌘⌫ ^U, ⌥← ESC b, ⌥→ ESC f, unless a command holds the chord.
+    pub text_edit_keys: bool,
 }
 
 impl Features {
@@ -60,6 +63,7 @@ impl Features {
         ports_chip: false,
         quick_terminal: false,
         copy_mode: false,
+        text_edit_keys: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -79,6 +83,7 @@ impl Features {
         ports_chip: true,
         quick_terminal: true,
         copy_mode: true,
+        text_edit_keys: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -125,7 +130,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..15)
+        let singles: Vec<Features> = (0..16)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -144,6 +149,7 @@ mod tests {
                     &mut f.ports_chip,
                     &mut f.quick_terminal,
                     &mut f.copy_mode,
+                    &mut f.text_edit_keys,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

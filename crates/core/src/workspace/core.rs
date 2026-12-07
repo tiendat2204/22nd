@@ -29,6 +29,7 @@ use crate::models::activity::ActivityState;
 use crate::notify::NotifyGlue;
 use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
 use crate::prefs::update_check::{self, UpdateChecker};
+use crate::terminal::input::EditKeys;
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
@@ -399,7 +400,16 @@ impl WorkspaceCore {
         }
         let changed = *self.keymap != keymap;
         self.keymap = Arc::new(keymap);
+        self.refresh_edit_keys();
         changed
+    }
+
+    /// G1: every terminal types the text-editing chords the features and keymap allow.
+    fn refresh_edit_keys(&mut self) {
+        let keys = EditKeys::effective(self.features, &self.keymap);
+        for st in self.terminals.values_mut() {
+            st.edit_keys = keys.clone();
+        }
     }
 
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
@@ -417,6 +427,7 @@ impl WorkspaceCore {
             let rest = self.take_quick(infos.into_values().collect());
             self.infos = rest.into_iter().map(|s| (s.id, s)).collect();
         }
+        self.refresh_edit_keys();
         // G7: the Activity mode ends with its feature.
         if !f.activity {
             self.leave_activity();
@@ -777,6 +788,7 @@ impl WorkspaceCore {
         self.terminals.entry(id).or_insert_with(|| {
             let mut s = TerminalState::new(id);
             s.set_platform(platform);
+            s.edit_keys = EditKeys::effective(self.features, &self.keymap);
             s
         })
     }

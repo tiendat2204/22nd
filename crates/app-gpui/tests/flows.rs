@@ -975,6 +975,42 @@ fn no_keys_reach_ptys_from_new_chords() {
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
 }
 
+/// G1: ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ type macOS's text-editing bytes (^A ^E ^U ESC b ESC f) into the
+/// focused pane only; ⌥⌫ keeps ESC DEL. These are not commands, so
+/// `no_keys_reach_ptys_from_new_chords` (which presses command chords) does not cover them.
+/// A chord bound to a command in keybindings.json runs the command and types nothing.
+#[test]
+fn text_edit_keys_reach_the_focused_pty() {
+    let mut h = Harness::new();
+    three_shells(&mut h);
+    let pane = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    h.keys("cmd-left cmd-right cmd-backspace alt-left alt-right alt-backspace");
+    wait_written(&mut h, mark, pane, b"bf");
+    h.settle();
+    assert!(
+        writes_since(&h, mark).iter().all(|(s, _)| *s == pane),
+        "only the focused pane types"
+    );
+    assert_eq!(h.frame().panes.len(), 3, "no command ran");
+    // Rebound: ⌘← splits instead; ⌘→ still types.
+    std::fs::write(
+        h.paths().root.join("keybindings.json"),
+        r#"[{ "command": "split_right", "keys": "cmd-left" }]"#,
+    )
+    .unwrap();
+    h.command(Command::ReloadKeybindings);
+    h.settle();
+    let mark = h.backend().calls().len();
+    h.keys("cmd-left");
+    wait_sessions(&mut h, 4);
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_right only");
+    let now = focused_session(&mut h);
+    h.keys("cmd-right");
+    wait_written(&mut h, mark, now, b"");
+}
+
 /// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info
 /// notice; no PTY sees a byte.
 #[test]
