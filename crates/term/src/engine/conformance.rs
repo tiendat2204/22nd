@@ -157,7 +157,7 @@ macro_rules! engine_conformance {
                 e.write(b"primary");
                 e.write(b"\x1b[?1049h");
                 let s = e.snapshot();
-                assert!(s.alt_screen);
+                assert!(s.alt_screen && e.alt_screen());
                 assert_eq!(text(&s, 0), "");
                 // Entering keeps the cursor where it was.
                 assert_eq!(e.snapshot().cursor, (7, 0));
@@ -165,7 +165,7 @@ macro_rules! engine_conformance {
                 assert_eq!(text(&e.snapshot(), 0), "alt");
                 e.write(b"\x1b[?1049l");
                 let s = e.snapshot();
-                assert!(!s.alt_screen);
+                assert!(!s.alt_screen && !e.alt_screen());
                 assert_eq!(text(&s, 0), "primary");
                 assert_eq!(s.cursor, (7, 0));
             }
@@ -336,6 +336,43 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            fn rows_scrolled_counts_rows_released_by_end_sync() {
+                let mut e = make(20, 10);
+                e.write(b"\x1b[?2026h");
+                e.write(&lines(0..30));
+                assert!(e.sync_deadline().is_some());
+                e.end_sync();
+                assert_eq!(e.sync_deadline(), None);
+                assert_eq!(e.rows_scrolled(), 21);
+                assert_eq!(text(&e.snapshot(), 0), "line 21");
+            }
+
+            #[test]
+            fn live_coordinates_ignore_the_viewport() {
+                let mut e = make(10, 5);
+                e.write(b"0123456789AB\r\n");
+                e.write(&lines(0..10));
+                e.write(b"tail");
+                let rows = |e: &dyn TermEngine| {
+                    (-8..5)
+                        .map(|l| {
+                            let mut out = Vec::new();
+                            e.row(l, &mut out);
+                            let t: String = out.iter().map(|r| r.c).collect();
+                            (t.trim_end().to_owned(), e.wraps(l))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let before = (rows(&*e), e.cursor_line());
+                assert_eq!(before.1, 4);
+                assert_eq!(before.0[0], ("0123456789".to_owned(), true));
+                assert_eq!(before.0[12].0, "tail");
+                e.scroll_display(5);
+                assert_eq!(e.display_offset(), 5);
+                assert_eq!((rows(&*e), e.cursor_line()), before);
+            }
+
+            #[test]
             fn sync_hold_sets_deadline_and_end_sync_releases() {
                 let mut e = make(20, 5);
                 assert_eq!(e.sync_deadline(), None);
@@ -343,7 +380,6 @@ macro_rules! engine_conformance {
                 e.write(b"\x1b[?2026hheld");
                 let deadline = e.sync_deadline().expect("held");
                 assert!(deadline > before);
-                assert_eq!(text(&e.snapshot(), 0), "", "held output is not shown yet");
                 e.end_sync();
                 assert_eq!(e.sync_deadline(), None);
                 assert_eq!(text(&e.snapshot(), 0), "held");

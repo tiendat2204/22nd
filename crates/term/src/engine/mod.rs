@@ -30,7 +30,7 @@ impl EngineKind {
     /// The tag a state export names its layout with.
     pub fn tag(self) -> &'static str {
         match self {
-            // Must equal `state::ALACRITTY` (pinned to Cargo.lock by a state test).
+            // Equal to `state::ALACRITTY`; both are pinned to Cargo.lock by tests.
             EngineKind::Alacritty => "alacritty_terminal 0.26.0",
             EngineKind::Ghostty => "libghostty-vt 1.0.2 snapshot v1",
         }
@@ -66,6 +66,11 @@ pub(crate) trait TermEngine: Send {
     /// Parse `bytes`; keeps [`rows_scrolled`](Self::rows_scrolled) current.
     fn write(&mut self, bytes: &[u8]);
     /// While a synchronized update (DEC 2026) holds output back: when the hold must end.
+    ///
+    /// What a snapshot shows during a hold is engine-defined (alacritty buffers the held
+    /// bytes, so it shows the screen from before the hold). Clients never see a held screen
+    /// either way: the session skips the wakeup while a hold is active and runs it after
+    /// [`end_sync`](Self::end_sync) (GE4).
     fn sync_deadline(&self) -> Option<Instant>;
     /// The hold's deadline passed: show what it held (nothing when no hold is active).
     fn end_sync(&mut self);
@@ -73,6 +78,8 @@ pub(crate) trait TermEngine: Send {
     fn resize(&mut self, size: Size);
     fn size(&self) -> Size;
     fn snapshot(&self) -> Screen;
+    /// The alternate screen is active (cheap; no snapshot needed).
+    fn alt_screen(&self) -> bool;
     /// Live-relative row of the cursor.
     fn cursor_line(&self) -> i32;
     fn history_size(&self) -> usize;
@@ -84,6 +91,9 @@ pub(crate) trait TermEngine: Send {
     /// Rows ever pushed into the primary screen's history, also once it is full (rows pushed
     /// while the alternate screen is active are not counted): a line seen at `L` when the
     /// count was `c` is at `L - (c' - c)` when it is `c'`, while it is still in history.
+    /// Kept by [`write`](Self::write) and [`end_sync`](Self::end_sync). A
+    /// [`resize`](Self::resize) is not counted (it reflows rows anyway): the session adjusts
+    /// for it.
     fn rows_scrolled(&self) -> u64;
     /// Row `line` continues on the next row (soft wrap); false out of range.
     fn wraps(&self, line: i32) -> bool;
@@ -126,6 +136,26 @@ mod tests {
         assert_eq!(
             EngineKind::Ghostty.available(),
             cfg!(all(feature = "ghostty", target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn alacritty_tag_names_the_version_in_cargo_lock() {
+        let lock =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+                .expect("Cargo.lock");
+        let block = lock
+            .split("[[package]]")
+            .find(|b| b.contains("name = \"alacritty_terminal\""))
+            .expect("alacritty_terminal in Cargo.lock");
+        let version = block
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("version line");
+        assert_eq!(
+            EngineKind::Alacritty.tag(),
+            format!("alacritty_terminal {version}")
         );
     }
 

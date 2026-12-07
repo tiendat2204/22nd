@@ -6,7 +6,7 @@ use std::time::Instant;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 
 use super::{EngineKind, Raw, TermEngine};
@@ -98,6 +98,10 @@ impl TermEngine for AlacrittyEngine {
 
     fn snapshot(&self) -> Screen {
         screen::snapshot(&self.term)
+    }
+
+    fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     fn cursor_line(&self) -> i32 {
@@ -210,6 +214,18 @@ mod tests {
         assert_eq!(text(&e.snapshot(), 0), "line 21");
         e.write(&lines(30..35));
         assert_eq!(e.rows_scrolled(), 26);
+    }
+
+    /// alacritty buffers held bytes in its parser: a snapshot during a hold shows the screen
+    /// from before it.
+    #[test]
+    fn held_output_is_not_parsed_until_released() {
+        let mut e = engine(20, 5);
+        e.write(b"\x1b[?2026hheld");
+        assert!(e.sync_deadline().is_some());
+        assert_eq!(text(&e.snapshot(), 0), "");
+        e.end_sync();
+        assert_eq!(text(&e.snapshot(), 0), "held");
     }
 
     #[test]
