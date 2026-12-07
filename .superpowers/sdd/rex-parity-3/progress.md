@@ -6,3 +6,7 @@ Codex round 2: #1 copy mode `g V G y` before g's frame → anchor at old top, sh
 Codex round 3: #1 = round 2 #1 (fixed on rx-f3b 0fbe421: keys queue while a scroll target is unconfirmed). #2 copy mode exits at once on an already-exited pane → CONFIRMED (spec meant live→ended) → F3 round 4 on rx-f3b.
 G4 review Ready (M1 pre-existing drag uses live screen → follow first; M2 unit lost on drop; M3/M4 tests) → fix round 1 + merge gpui-port sent.
 G7 done 0ae58b5 (SettingAction::Theme; rows behind full_palette) → review dispatched.
+F3 round 4 e170e40 (copy an exited pane) → rx-f3b merged 487e8d0; controller gate fmt, clippy, core 954/8 G30, gpui cross-clippy.
+G4 fix round 1 (dd21df5 merge + 14ffcdb: follow before drag_to, unit kept on drop, copy-mode double-click test, 4+ clicks) → merged.
+G7 review Needs fixes (I1 "Dark theme:" rows outscore "Colour scheme" for dark/light) → fix round 1 sent (relabel "Theme: <name> (dark)").
+G5 dispatched (rx-g5). G6 dispatched (rx-g6).

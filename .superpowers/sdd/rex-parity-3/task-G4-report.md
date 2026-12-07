@@ -160,3 +160,65 @@ Then run the usual GPUI gate and Ghostty gate from the handoff. Core has nothing
   triple-click.
 - egui has no multi-click selection (out of scope; egui stays unchanged).
 - KNOWN-GAPS G55 can be closed by the controller once this is merged and passes on the Mac.
+
+## Fix round 1 (review `task-G4-review.md`, verdict Ready; Minors 1 to 4)
+
+Commits:
+- `dd21df5` merges gpui-port 93ff073 into rx-g4 (no rebase).
+  - Git hit one conflict, against the review's expectation. It was the import lines in `view.rs`: G1 added
+    `translate_with` and G4 added `Unit`, on neighbouring lines.
+  - I resolved it by keeping both: `{dropped_paths_text, translate, translate_with}` and `{Anchored, Point, Unit}`.
+- `14ffcdb`: G4 fix round 1: drag follows the newest screen, keeps its unit.
+
+What changed (`crates/app-gpui/src/terminal/view.rs`):
+- **M1.** This bug predates G4; it comes from BR1's drag path.
+  - `drag_move` now runs `follow(&screen)` on the newest backend screen before `drag_to`. If `follow` returns false,
+    the selection is dropped, as `prepare` does.
+  - `follow` changes nothing when the screen is the one from the last frame.
+- **M2.** `press` is now `Option<(Point, Option<Unit>)>`: the press cell, plus the unit for a double- or
+  triple-click.
+  - When `drag_move` finds no selection, it rebuilds a word or line press with `Anchored::by_unit(&screen, press,
+    unit)`. A plain press keeps the old restart from the press cell, once the pointer has left that cell.
+  - Either way, `drag_to` then runs on the rebuilt selection.
+
+Tests:
+- **Core** (it ran here). `drag_on_a_newer_screen_after_follow_reads_the_new_lines` covers a plain and a word
+  selection.
+  - The screen scrolls 2 lines without a frame in between. `follow` then `drag_to` reads the pointer's row against
+    the new lines, and the text is `a2\na3\na4`. A second `follow` on the same screen changes nothing.
+  - It passed on its first run. It pins the core contract the gpui fix relies on, because the bug was in gpui's
+    calling order, not in core. Showing the old wrong behaviour in gpui would take a test that changes the screen
+    between frames on the Mac.
+  - Selection tests: 28 passed.
+- **gpui** (written and cross-clippy'd, run on the Mac):
+  - `terminal_input.rs` `a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words` (M2, and M1's drop path):
+    - a double-click press on "beta";
+    - the screen switches to the alternate screen, which drops the selection;
+    - the drag goes on to "epsilon";
+    - on release, copy on select copies `beta gamma\ndelta epsilon`. A character fallback would give a partial word.
+  - `copy_mode.rs` `a_double_click_in_copy_mode_leaves_it_and_selects_the_word` (M3): afterwards the view is not in copy
+    mode, and `selection.text()` is `world`.
+  - `terminal_input.rs` `triple_click_selects_the_line` now also checks 4 clicks (M4): the same line is copied, and the
+    selection is kept.
+  - The harness gains `press`, `move_pressed` and `release` (`tests/support/mod.rs`).
+
+Gate (Windows, `CARGO_BUILD_JOBS=4`):
+- fmt passes at the root and in app-gpui.
+- `cargo clippy --workspace --all-targets -- -D warnings`: Finished, no warnings.
+- `cargo test -p twenty2nd-core --no-fail-fast`: 958 passed, 8 failed. The 8 are exactly the known G30 failures.
+- `cargo test -p twenty2nd-term --no-fail-fast`: all pass (210 + 1 + 6).
+- gpui cross-clippy (`aarch64-apple-darwin`, `-D warnings`): Finished, no warnings.
+
+Run on the Mac, in addition to the commands above:
+
+```
+cargo test --test terminal_input a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words
+cargo test --test terminal_input triple_click_selects_the_line
+cargo test --test copy_mode a_double_click_in_copy_mode_leaves_it_and_selects_the_word
+cargo test --test copy_mode
+```
+
+Hand check, in addition to the list above:
+1. In a pane where an agent is streaming output, double-click a word and drag up over several lines.
+2. Release with copy on select on.
+3. The pasted text matches the highlight, with no line repeated or shifted.
