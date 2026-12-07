@@ -337,6 +337,32 @@ mod tests {
         assert_eq!(load(&path), l);
     }
 
+    /// G8: a divider's drag mark is saved in `layout.json` and read back; a file written
+    /// before it (the v2 fixture, parsed: its bytes are checked elsewhere) loads unmarked and
+    /// saves without the key.
+    #[test]
+    fn layout_drag_marks_are_optional() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        let fixture = include_bytes!("../../tests/fixtures/layout-v2.json");
+        assert!(!std::str::from_utf8(fixture).unwrap().contains("user_sized"));
+        std::fs::write(&path, fixture).unwrap();
+        let l = load(&path);
+        assert_eq!(l.worktrees.len(), 2);
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("user_sized"), "{text}");
+        assert_eq!(load(&path), l);
+        // A dragged divider in `/a`'s first tab is written and read back.
+        let mut l = sample();
+        let wt = l.worktrees.get_mut(Path::new("/a")).unwrap();
+        wt.tabs_mut().next().unwrap().drag_ratio(&[], 0.3);
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"user_sized\": true").count(), 1, "{text}");
+        assert_eq!(load(&path), l);
+    }
+
     #[test]
     fn layout_pane_cwd_is_optional() {
         let dir = crate::test_env::tempdir();

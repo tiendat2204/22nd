@@ -1,6 +1,7 @@
 //! Tab, group and pane operations on the selected worktree: focus, split, close (asking first
 //! when agents run), step, drag-and-drop and divider drags.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use twenty2nd_accounts::{AccountId, Selection, Tool};
@@ -12,12 +13,13 @@ use crate::daemon::wiring::deferred_launch_line;
 use crate::geom::Rect;
 use crate::models::group_geom::Drop;
 use crate::models::tabs::{TabAction, TabDrag};
-use crate::workspace::commands::Effects;
+use crate::workspace::commands::{lock_settings, Effects};
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::frame_cache::{min_extent_ratio, min_group, min_group_w, MIN_PANE};
 use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::groups::{GroupId, Side};
+use crate::workspace::layout::LayoutFile;
 use crate::workspace::panes::{Dir, PaneId, Tab, DIVIDER};
 use crate::workspace::spawn::is_provisional;
 
@@ -161,6 +163,61 @@ impl WorkspaceCore {
         }
     }
 
+    /// Autobalance Splits (G8) acts: its feature (gpui) and its setting are both on.
+    pub(crate) fn autobalance_on(&self) -> bool {
+        self.features.autobalance_splits && lock_settings(&self.settings).autobalance_splits
+    }
+
+    /// The body a tab of `group` in `worktree` is laid out in: that group's pane area from
+    /// the last frame when `worktree` is the selected one, else the whole pane area (the
+    /// window has the same size whichever worktree shows).
+    pub(crate) fn tab_area(&self, worktree: &Path, group: GroupId) -> Rect {
+        let selected = self.layout.selected.as_deref() == Some(worktree);
+        self.cache
+            .pane_areas
+            .iter()
+            .find(|(g, _)| selected && *g == group)
+            .map_or(self.cache.panes_area, |(_, r)| *r)
+    }
+
+    /// Autobalance Splits (G8) for every tab with fewer panes than it had in `before` (a pane
+    /// left it: a close, or a session gone from the sessions poll), dragged dividers kept where
+    /// they were in `before`. Tabs are matched by a pane id they still hold. Nothing when
+    /// Autobalance Splits is off.
+    pub(crate) fn autobalance_shrunk(&mut self, before: &LayoutFile) {
+        if !self.autobalance_on() {
+            return;
+        }
+        let mut had: BTreeMap<PaneId, &Tab> = BTreeMap::new();
+        for tab in before.worktrees.values().flat_map(|w| w.tabs()) {
+            had.extend(tab.leaves().into_iter().map(|(p, _)| (p, tab)));
+        }
+        let mut shrunk = Vec::new();
+        for (path, wt) in &self.layout.worktrees {
+            for g in wt.groups() {
+                for (i, tab) in g.tabs.iter().enumerate() {
+                    let leaves = tab.leaves();
+                    let old = leaves.first().and_then(|(p, _)| had.get(p));
+                    if let Some(old) = old.filter(|t| t.leaves().len() > leaves.len()) {
+                        shrunk.push((path.clone(), g.id, i, *old));
+                    }
+                }
+            }
+        }
+        for (path, group, i, old) in shrunk {
+            let area = self.tab_area(&path, group);
+            let tab = self
+                .layout
+                .worktrees
+                .get_mut(&path)
+                .and_then(|w| w.group_mut(group))
+                .and_then(|g| g.tabs.get_mut(i));
+            if let Some(tab) = tab {
+                tab.autobalance_from(old, area);
+            }
+        }
+    }
+
     pub fn split(&mut self, dir: Dir) {
         let area = self.focused_body();
         let Some(tab) = self.active_tab_mut() else {
@@ -180,8 +237,11 @@ impl WorkspaceCore {
             return;
         };
         let pane = self.layout.alloc_pane();
+        let auto = self.autobalance_on();
         if let Some(tab) = self.active_tab_mut() {
-            tab.split(dir, pane, id, area, MIN_PANE);
+            if tab.split(dir, pane, id, area, MIN_PANE) && auto {
+                tab.autobalance(area);
+            }
         }
         self.mark_changed();
     }
@@ -537,10 +597,17 @@ impl WorkspaceCore {
         self.mark_changed();
     }
 
-    /// A drag of the divider at `path` in group `group`'s active tab asks for `ratio`.
+    /// A drag of the divider at `path` in group `group`'s active tab asks for `ratio`. With
+    /// `Features::autobalance_splits` (gpui) the split is marked as dragged, whether the
+    /// setting is on or not, so Autobalance Splits keeps it once turned on.
     pub fn drag_pane_divider(&mut self, group: GroupId, path: &[bool], ratio: f32) {
+        let mark = self.features.autobalance_splits;
         if let Some(t) = self.group_tab_mut(group) {
-            t.set_ratio(path, ratio);
+            if mark {
+                t.drag_ratio(path, ratio);
+            } else {
+                t.set_ratio(path, ratio);
+            }
         }
         self.mark_changed();
     }

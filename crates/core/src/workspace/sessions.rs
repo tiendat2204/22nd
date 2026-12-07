@@ -110,6 +110,9 @@ impl WorkspaceCore {
             self.pending_spawns.iter().map(|p| p.placeholder).collect();
         layout::reconcile_keeping(&mut self.layout, &sessions, &starting);
         if self.layout != before {
+            // A session gone elsewhere (another client, the daemon) took its pane: Autobalance
+            // Splits evens that tab as for a close (review M3).
+            self.autobalance_shrunk(&before);
             self.mark_changed();
         }
         self.infos = sessions.into_iter().map(|s| (s.id, s)).collect();

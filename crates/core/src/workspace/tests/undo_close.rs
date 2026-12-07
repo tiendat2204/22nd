@@ -158,6 +158,79 @@ fn exited_session_is_killed_not_parked() {
     assert!(r.parks().is_empty());
 }
 
+/// G8: a pane Undo Close puts back beside its siblings is a pane opening: with Autobalance
+/// Splits on, the tab is evened again (without it, the pane takes its old share of the
+/// sibling's space: half, quarter, quarter).
+#[test]
+fn undo_close_autobalances_the_restored_pane() {
+    for auto in [false, true] {
+        let mut r = Rig::new();
+        r.core.set_features(Features {
+            undo_close: true,
+            autobalance_splits: true,
+            ..Features::NONE
+        });
+        lock_settings(&r.core.settings).autobalance_splits = auto;
+        r.command(Command::SplitRight);
+        r.command(Command::SplitRight);
+        r.close_and_wait(|r| r.core.close_pane());
+        assert_eq!(r.tab_sessions().len(), 2);
+        r.undo();
+        assert_eq!(r.tab_sessions().len(), 3);
+        let w: Vec<f32> = r
+            .tab()
+            .rects(r.core.focused_body())
+            .iter()
+            .map(|(_, r)| r.width())
+            .collect();
+        let even = w
+            .iter()
+            .all(|x| (x - w[0]).abs() <= crate::workspace::panes::DIVIDER);
+        assert_eq!(even, auto, "auto={auto}: {w:?}");
+    }
+}
+
+/// Review R1: Undo Close wraps the closed pane's sibling subtree, which moves a dragged
+/// divider inside it; autobalance pins it where it was before the undo. A | (B | C) with
+/// B | C dragged: close A, ⇧⌘T, and C keeps its left edge.
+#[test]
+fn undo_close_keeps_a_dragged_divider_beside_the_restored_pane() {
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        undo_close: true,
+        autobalance_splits: true,
+        ..Features::NONE
+    });
+    lock_settings(&r.core.settings).autobalance_splits = true;
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let group = r.wt().focused;
+    r.core.drag_pane_divider(group, &[true], 0.3);
+    let c = r.tab().leaves()[2].0;
+    let left_of_c = |r: &Rig| {
+        let body = r.core.focused_body();
+        r.tab()
+            .rects(body)
+            .into_iter()
+            .find(|(p, _)| *p == c)
+            .map(|(_, rect)| rect.min.x)
+            .unwrap()
+    };
+    let x = left_of_c(&r);
+    let a = r.tab().leaves()[0].0;
+    r.core.active_tab_mut().unwrap().focused = a;
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.tab_sessions().len(), 2);
+    assert!((left_of_c(&r) - x).abs() < 1e-3, "after the close");
+    r.undo();
+    assert_eq!(r.tab_sessions().len(), 3);
+    assert!(
+        (left_of_c(&r) - x).abs() < 1e-3,
+        "after the undo: {} vs {x}",
+        left_of_c(&r)
+    );
+}
+
 #[test]
 fn undo_restores_pane_beside_neighbour() {
     let mut r = rig();

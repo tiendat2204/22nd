@@ -38,10 +38,11 @@ pub enum BoolKey {
     AutoUpdateCheck,
     CopyOnSelect,
     ResumeAgents,
+    AutobalanceSplits,
 }
 
 impl BoolKey {
-    pub const ALL: [BoolKey; 9] = [
+    pub const ALL: [BoolKey; 10] = [
         BoolKey::StatusOnTabs,
         BoolKey::ReopenOnLaunch,
         BoolKey::ImproveContrast,
@@ -51,6 +52,7 @@ impl BoolKey {
         BoolKey::AutoUpdateCheck,
         BoolKey::CopyOnSelect,
         BoolKey::ResumeAgents,
+        BoolKey::AutobalanceSplits,
     ];
 
     /// The setting's row label in the Settings window.
@@ -65,6 +67,7 @@ impl BoolKey {
             BoolKey::AutoUpdateCheck => nav::CHECK_FOR_UPDATES,
             BoolKey::CopyOnSelect => nav::COPY_ON_SELECTION,
             BoolKey::ResumeAgents => nav::RESUME_AGENTS,
+            BoolKey::AutobalanceSplits => nav::AUTOBALANCE_SPLITS,
         }
     }
 
@@ -90,6 +93,7 @@ impl BoolKey {
             BoolKey::AutoUpdateCheck => &mut s.auto_update_check,
             BoolKey::CopyOnSelect => &mut s.copy_on_select,
             BoolKey::ResumeAgents => &mut s.resume_agents,
+            BoolKey::AutobalanceSplits => &mut s.autobalance_splits,
         }
     }
 
@@ -104,6 +108,7 @@ impl BoolKey {
             BoolKey::AutoUpdateCheck => s.auto_update_check,
             BoolKey::CopyOnSelect => s.copy_on_select,
             BoolKey::ResumeAgents => s.resume_agents,
+            BoolKey::AutobalanceSplits => s.autobalance_splits,
         }
     }
 }
@@ -505,6 +510,7 @@ mod tests {
                 BoolKey::AutoUpdateCheck => "auto_update_check",
                 BoolKey::CopyOnSelect => "copy_on_select",
                 BoolKey::ResumeAgents => "resume_agents",
+                BoolKey::AutobalanceSplits => "autobalance_splits",
             },
             SettingAction::Set(v) => match v {
                 EnumValue::Scheme(_) => "scheme",
@@ -547,6 +553,7 @@ mod tests {
             ("auto_update_check", 1),
             ("copy_on_select", 1),
             ("resume_agents", 1),
+            ("autobalance_splits", 1),
             ("scheme", 3),
             ("ui_text_size", 3),
             ("tab_bar_position", 4),
@@ -595,6 +602,7 @@ mod tests {
         assert!(find("Toggle cursor blink").is_some());
         assert!(find("Toggle copy on selection").is_some());
         assert!(find("Toggle resume agents").is_some());
+        assert!(find("Toggle autobalance splits").is_some());
         let hover = find("Pane header: On hover").expect("value row");
         assert_eq!(
             action(&hover),
@@ -683,6 +691,7 @@ mod tests {
             resume_agents: !d.resume_agents,
             quick_terminal_hotkey: "ctrl-`".to_owned(),
             links_open_apps: LinksOpenApps::Never,
+            autobalance_splits: !d.autobalance_splits,
             unreadable: true,
             extra: serde_json::Map::new(),
         };

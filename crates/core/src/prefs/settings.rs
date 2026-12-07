@@ -278,6 +278,12 @@ pub struct Settings {
     /// always opens, or never opens. Not written at its default.
     #[serde(default, skip_serializing_if = "is_default_links_open_apps")]
     pub links_open_apps: LinksOpenApps,
+    /// Autobalance Splits (G8, gpui only, with `Features::autobalance_splits`; Rex's
+    /// Interface > Splits & Focus): a split or a pane close evens the tab's panes, keeping
+    /// dividers the owner dragged. Off by default (Rex's default is not documented) and not
+    /// written while off, like `copy_on_select`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autobalance_splits: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -323,6 +329,7 @@ impl Default for Settings {
             resume_agents: true,
             quick_terminal_hotkey: String::new(),
             links_open_apps: LinksOpenApps::Ask,
+            autobalance_splits: false,
             unreadable: false,
             extra: Map::new(),
         }
@@ -469,6 +476,8 @@ impl Settings {
             quick_terminal_hotkey: take_as(&mut m, "quick_terminal_hotkey")
                 .unwrap_or(d.quick_terminal_hotkey),
             links_open_apps: take_as(&mut m, "links_open_apps").unwrap_or(d.links_open_apps),
+            autobalance_splits: take_as(&mut m, "autobalance_splits")
+                .unwrap_or(d.autobalance_splits),
             unreadable: false,
             extra: Map::new(),
         };
@@ -1133,6 +1142,38 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("copy_on_select"), "{text}");
+    }
+
+    #[test]
+    fn autobalance_splits_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(!Settings::default().autobalance_splits);
+        assert!(
+            !load(r#"{"version":1}"#).autobalance_splits,
+            "older files load it off"
+        );
+        assert!(load(r#"{"autobalance_splits":true}"#).autobalance_splits);
+        assert!(
+            !load(r#"{"autobalance_splits":"yes"}"#).autobalance_splits,
+            "a wrong type keeps the default"
+        );
+        // On is written and read back; off is not written at all.
+        let dir = tempdir();
+        let on = Settings {
+            autobalance_splits: true,
+            ..Settings::default()
+        };
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"autobalance_splits\": true"), "{text}");
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("autobalance_splits"), "{text}");
     }
 
     #[test]

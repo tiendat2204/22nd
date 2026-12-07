@@ -190,7 +190,10 @@ fn leaf_panes(n: &Node) -> Vec<PaneId> {
 /// Where `pane` sits in `tab`, to put it back after it closes.
 pub fn place_of(tab: &Tab, pane: PaneId) -> Place {
     fn go(n: &Node, pane: PaneId) -> Option<Place> {
-        let Node::Split { dir, ratio, a, b } = n else {
+        let Node::Split {
+            dir, ratio, a, b, ..
+        } = n
+        else {
             return None;
         };
         let leaf = |n: &Node| matches!(n, Node::Leaf { pane: p, .. } if *p == pane);
@@ -248,6 +251,7 @@ fn wrap_sibling(
     *n = Node::Split {
         dir,
         ratio,
+        user_sized: false,
         a: Box::new(a),
         b: Box::new(b),
     };
@@ -777,6 +781,9 @@ impl WorkspaceCore {
             return;
         }
         let mut wt = self.layout.worktrees.remove(&worktree).unwrap_or_default();
+        // The tabs as they were, so autobalance can keep dragged dividers where they were
+        // before the restore moved them (G8, review R1).
+        let wt_before = self.autobalance_on().then(|| wt.clone());
         // The old pane ids where free, else fresh ones (one per `alloc` call, leaf order).
         let mut used: std::collections::BTreeSet<PaneId> = self
             .layout
@@ -805,6 +812,31 @@ impl WorkspaceCore {
                 first.expect("back is not empty")
             }
         };
+        // A pane back beside its siblings opens in that tab: Autobalance Splits (G8) evens it,
+        // as for a split, each dragged divider kept where it was before the restore (putting
+        // the pane back wraps its sibling subtree, which moves dividers inside it). A whole
+        // tab comes back with its own ratios.
+        if let (Closed::Pane { .. }, Some(wt_before)) = (&closed, &wt_before) {
+            if let Some((gid, ti)) = wt.locate_pane(pane) {
+                let area = self.tab_area(&worktree, gid);
+                if let Some(tab) = wt.group_mut(gid).and_then(|g| g.tabs.get_mut(ti)) {
+                    // The same tab before: the one holding a pane it shares (none when the
+                    // pane came back into a tab of its own).
+                    let old = tab
+                        .leaves()
+                        .into_iter()
+                        .filter(|(p, _)| *p != pane)
+                        .find_map(|(p, _)| {
+                            let (g, i) = wt_before.locate_pane(p)?;
+                            wt_before.group(g)?.tabs.get(i).cloned()
+                        });
+                    match old {
+                        Some(old) => tab.autobalance_from(&old, area),
+                        None => tab.autobalance(area),
+                    };
+                }
+            }
+        }
         self.layout.worktrees.insert(worktree.clone(), wt);
         // Sessions that did not come back leave the restored tab.
         for id in lost {
@@ -946,6 +978,7 @@ mod tests {
         Node::Split {
             dir,
             ratio: 0.5,
+            user_sized: false,
             a: Box::new(a),
             b: Box::new(b),
         }

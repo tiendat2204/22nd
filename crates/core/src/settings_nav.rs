@@ -481,8 +481,11 @@ pub const NOTIFICATIONS_EXTRA_LABELS: &[&str] = &[
 ];
 /// F1: rebuilt panes resume their Claude Code / Codex conversation (Interface page).
 pub const RESUME_AGENTS: &str = "Resume agents";
-/// G4: the Interface page's gpui-only rows (and F1's).
-pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE, RESUME_AGENTS];
+/// G8: a split or a close evens the tab's panes, keeping dragged dividers (Interface page,
+/// Rex's Interface > Splits & Focus).
+pub const AUTOBALANCE_SPLITS: &str = "Autobalance splits";
+/// G4: the Interface page's gpui-only rows (and F1's, G8's).
+pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE, RESUME_AGENTS, AUTOBALANCE_SPLITS];
 /// Copy a finished mouse selection (Terminal page, Rex's Terminal > Selection).
 pub const COPY_ON_SELECTION: &str = "Copy on selection";
 /// G3: what ⌘-click on a `file://` or `mailto:` link does (Terminal page, Rex's Terminal >
@@ -999,13 +1002,17 @@ mod tests {
                 TERMINAL_NOTIFICATIONS,
             ]
         );
-        assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE, RESUME_AGENTS]);
+        assert_eq!(
+            extra_labels(Page::Interface),
+            [UNDO_CLOSE, RESUME_AGENTS, AUTOBALANCE_SPLITS]
+        );
         assert_eq!(RESUME_AGENTS, "Resume agents");
         assert_eq!(
             extra_labels(Page::Terminal),
             [COPY_ON_SELECTION, LINKS_OPEN_APPS]
         );
         assert_eq!(LINKS_OPEN_APPS, "Links that open apps");
+        assert_eq!(AUTOBALANCE_SPLITS, "Autobalance splits");
         assert_eq!(COPY_ON_SELECTION, "Copy on selection");
         assert_eq!(PROGRAM_ACTIVITY, "Program activity");
         assert_eq!(TERMINAL_NOTIFICATIONS, "Terminal notifications");
