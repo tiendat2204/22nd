@@ -440,6 +440,11 @@ impl NotifyGlue {
         }
     }
 
+    /// The whole config as it is (the gpui Settings' Notifications page draws from it).
+    pub fn config(&self) -> &NotifyConfig {
+        &self.policy.config
+    }
+
     /// Change the settings, apply them at once and save them.
     pub fn update_config(&mut self, f: impl FnOnce(&mut NotifyConfig)) {
         f(&mut self.policy.config);
