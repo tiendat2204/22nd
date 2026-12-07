@@ -664,3 +664,47 @@ fn stopped_terminals_of_another_lineage_never_reach_git() {
     ));
     assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
 }
+
+/// G3: ⌘-click on a `file://` or `mailto:` link with `links_open_apps` at Ask opens the band;
+/// confirming hands the URL to the frontend once, Esc drops it.
+#[test]
+fn open_link_band_hands_the_url_over_once_when_confirmed() {
+    let mut r = Rig::new();
+    assert_eq!(r.core.take_link_to_open(), None);
+    r.core.ask_open_link("file:///tmp/a.txt".to_owned());
+    assert!(matches!(
+        &r.core.dialog,
+        Some(Dialog::OpenLink { url }) if url == "file:///tmp/a.txt"
+    ));
+    assert!(!r.core.dialog.as_ref().unwrap().busy(), "Esc cancels it");
+    r.frame();
+    assert!(r.core.dialog.is_some(), "it waits for the owner");
+    assert_eq!(r.core.take_link_to_open(), None);
+    r.core
+        .apply_dialog_outcome(DialogOutcome::OpenLinkConfirmed);
+    assert!(r.core.dialog.is_none());
+    assert_eq!(
+        r.core.take_link_to_open().as_deref(),
+        Some("file:///tmp/a.txt")
+    );
+    assert_eq!(r.core.take_link_to_open(), None, "handed over once");
+
+    r.core.ask_open_link("mailto:a@b.c".to_owned());
+    r.core.apply_dialog_outcome(DialogOutcome::Cancel);
+    assert!(r.core.dialog.is_none());
+    assert_eq!(r.core.take_link_to_open(), None, "cancelled: nothing opens");
+}
+
+/// An open dialog is never replaced by a link's question (its scrim takes the clicks anyway).
+#[test]
+fn open_link_band_never_replaces_another_dialog() {
+    let mut r = Rig::new();
+    r.core.open_add_repo();
+    r.core.ask_open_link("file:///tmp/a.txt".to_owned());
+    assert!(matches!(r.core.dialog, Some(Dialog::AddRepo { .. })));
+    // A confirm with no link band open hands nothing over.
+    r.core
+        .apply_dialog_outcome(DialogOutcome::OpenLinkConfirmed);
+    assert!(matches!(r.core.dialog, Some(Dialog::AddRepo { .. })));
+    assert_eq!(r.core.take_link_to_open(), None);
+}

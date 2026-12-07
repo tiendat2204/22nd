@@ -485,8 +485,11 @@ pub const RESUME_AGENTS: &str = "Resume agents";
 pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE, RESUME_AGENTS];
 /// Copy a finished mouse selection (Terminal page, Rex's Terminal > Selection).
 pub const COPY_ON_SELECTION: &str = "Copy on selection";
-/// The Terminal page's gpui-only row.
-pub const TERMINAL_EXTRA_LABELS: &[&str] = &[COPY_ON_SELECTION];
+/// G3: what ⌘-click on a `file://` or `mailto:` link does (Terminal page, Rex's Terminal >
+/// Links).
+pub const LINKS_OPEN_APPS: &str = "Links that open apps";
+/// The Terminal page's gpui-only rows.
+pub const TERMINAL_EXTRA_LABELS: &[&str] = &[COPY_ON_SELECTION, LINKS_OPEN_APPS];
 
 /// The Undo close steps the dropdown offers (seconds; 0 is off).
 pub const UNDO_CLOSE_STEPS: [u32; 5] = [0, 10, 30, 60, 300];
@@ -521,7 +524,7 @@ pub fn extra_labels(page: Page) -> &'static [&'static str] {
         Page::Interface => INTERFACE_EXTRA_LABELS,
         // G9: each tool's "Status hooks" row and Codex's hook opt-in.
         Page::Accounts => crate::accounts::screen::HOOK_LABELS,
-        // Copy on selection.
+        // Copy on selection; links that open apps (G3).
         Page::Terminal => TERMINAL_EXTRA_LABELS,
         Page::General | Page::Themes | Page::Shortcuts => &[],
     }
@@ -998,7 +1001,11 @@ mod tests {
         );
         assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE, RESUME_AGENTS]);
         assert_eq!(RESUME_AGENTS, "Resume agents");
-        assert_eq!(extra_labels(Page::Terminal), [COPY_ON_SELECTION]);
+        assert_eq!(
+            extra_labels(Page::Terminal),
+            [COPY_ON_SELECTION, LINKS_OPEN_APPS]
+        );
+        assert_eq!(LINKS_OPEN_APPS, "Links that open apps");
         assert_eq!(COPY_ON_SELECTION, "Copy on selection");
         assert_eq!(PROGRAM_ACTIVITY, "Program activity");
         assert_eq!(TERMINAL_NOTIFICATIONS, "Terminal notifications");
@@ -1021,6 +1028,7 @@ mod tests {
             ("blocked", Page::Notifications),
             ("undo", Page::Interface),
             ("copy on sel", Page::Terminal),
+            ("links that open", Page::Terminal),
             ("resume ag", Page::Interface),
         ] {
             let mut nav = Nav::with_extra_labels();

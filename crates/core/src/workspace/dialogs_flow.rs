@@ -75,6 +75,9 @@ pub enum Dialog {
         /// (Undo Close off, and always in egui). Only the band's words differ.
         undo_secs: u32,
     },
+    /// G3 (gpui only): ⌘-click on a `file://` or `mailto:` link with `links_open_apps` at
+    /// Ask. Confirming hands `url` to the frontend (`take_link_to_open`); egui never opens it.
+    OpenLink { url: String },
 }
 
 impl Dialog {
@@ -89,7 +92,7 @@ impl Dialog {
                 stopping,
                 ..
             } => busy.is_some() || verifying.is_some() || stopping.is_some(),
-            Dialog::Close { .. } => false,
+            Dialog::Close { .. } | Dialog::OpenLink { .. } => false,
         }
     }
 }
@@ -111,6 +114,8 @@ pub enum DialogOutcome {
     TerminalsStopped(Vec<SessionId>),
     Deleted,
     CloseConfirmed,
+    /// G3: the Open link band's action: its link goes to the frontend to open.
+    OpenLinkConfirmed,
 }
 
 impl WorkspaceCore {
@@ -120,6 +125,19 @@ impl WorkspaceCore {
 
     pub fn dialog_mut(&mut self) -> Option<&mut Dialog> {
         self.dialog.as_mut()
+    }
+
+    /// G3: ask before opening `url` (a `file://` or `mailto:` link; the view decided with
+    /// `links::open_decision`). Another open dialog stays: its scrim takes the clicks anyway.
+    pub fn ask_open_link(&mut self, url: String) {
+        if self.dialog.is_none() {
+            self.dialog = Some(Dialog::OpenLink { url });
+        }
+    }
+
+    /// G3: the link the Open link band confirmed, once; the frontend opens it.
+    pub fn take_link_to_open(&mut self) -> Option<String> {
+        self.link_to_open.take()
     }
 
     pub fn open_add_repo(&mut self) {
@@ -411,7 +429,7 @@ impl WorkspaceCore {
                     None
                 }
             }
-            Dialog::Close { .. } => None,
+            Dialog::Close { .. } | Dialog::OpenLink { .. } => None,
         };
         self.dialog = Some(dialog);
         out
@@ -476,6 +494,13 @@ impl WorkspaceCore {
                     self.mark_changed();
                 }
                 self.start_refresh();
+            }
+            DialogOutcome::OpenLinkConfirmed => {
+                if let Some(Dialog::OpenLink { .. }) = &self.dialog {
+                    if let Some(Dialog::OpenLink { url }) = self.dialog.take() {
+                        self.link_to_open = Some(url);
+                    }
+                }
             }
             DialogOutcome::CloseConfirmed => {
                 if let Some(Dialog::Close {

@@ -14,7 +14,7 @@ use super::selection::{Anchored, Point};
 use crate::commands::Platform;
 use crate::geom::{Pos2, Vec2};
 use crate::input::Modifiers;
-use crate::prefs::settings::{FONT_MAX, FONT_MIN};
+use crate::prefs::settings::{LinksOpenApps, FONT_MAX, FONT_MIN};
 
 /// Inset between the pane edge and the grid, in points.
 pub const PADDING_X: f32 = LAYOUT_PANE_PAD;
@@ -93,6 +93,9 @@ pub struct TerminalState {
     /// G1: the text-editing chords this terminal types (`translate_with`); the core keeps
     /// them in step with its features and keymap.
     pub edit_keys: EditKeys,
+    /// G3: what ⌘-click on a `file://` or `mailto:` link does (`Settings::links_open_apps`;
+    /// gpui only).
+    pub links_open_apps: LinksOpenApps,
 }
 
 impl TerminalState {
@@ -117,6 +120,7 @@ impl TerminalState {
             copy_on_select: false,
             copy: None,
             edit_keys: EditKeys::NONE,
+            links_open_apps: LinksOpenApps::Ask,
         }
     }
 

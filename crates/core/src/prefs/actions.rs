@@ -15,8 +15,8 @@ use twenty2nd_design::themes::{builtins, find, imported, ThemeDef};
 use crate::launcher::{Entry, Target};
 use crate::prefs::app_icon::AppIcon;
 use crate::prefs::settings::{
-    CursorStyle, InterfaceStyle, Outline, PaneStyle, Scheme, Settings, TabBarPosition, TabIcons,
-    UiTextSize, Visibility,
+    CursorStyle, InterfaceStyle, LinksOpenApps, Outline, PaneStyle, Scheme, Settings,
+    TabBarPosition, TabIcons, UiTextSize, Visibility,
 };
 use crate::prefs::update_check::UpdateChannel;
 use crate::settings_nav as nav;
@@ -132,6 +132,8 @@ pub enum EnumValue {
     UpdateChannel(UpdateChannel),
     /// One of [`UNDO_CLOSE_CHOICES`].
     UndoCloseSecs(u32),
+    /// G3: Rex's "Links that open apps" (Terminal page).
+    LinksOpenApps(LinksOpenApps),
 }
 
 const VISIBILITY: [Visibility; 3] = [Visibility::Always, Visibility::OnHover, Visibility::Hidden];
@@ -173,6 +175,14 @@ impl EnumValue {
         );
         out.extend(
             [
+                LinksOpenApps::Ask,
+                LinksOpenApps::Always,
+                LinksOpenApps::Never,
+            ]
+            .map(E::LinksOpenApps),
+        );
+        out.extend(
+            [
                 AppIcon::Auto,
                 AppIcon::Night,
                 AppIcon::Paper,
@@ -202,6 +212,7 @@ impl EnumValue {
             EnumValue::AppIcon(_) => nav::APP_ICON,
             EnumValue::UpdateChannel(_) => nav::UPDATE_CHANNEL,
             EnumValue::UndoCloseSecs(_) => UNDO_CLOSE,
+            EnumValue::LinksOpenApps(_) => nav::LINKS_OPEN_APPS,
         }
     }
 
@@ -259,6 +270,11 @@ impl EnumValue {
                 UpdateChannel::Stable => "Stable",
                 UpdateChannel::Preview => "Preview",
             },
+            EnumValue::LinksOpenApps(v) => match v {
+                LinksOpenApps::Ask => "Ask",
+                LinksOpenApps::Always => "Always",
+                LinksOpenApps::Never => "Never",
+            },
             EnumValue::UndoCloseSecs(0) => "Off",
             EnumValue::UndoCloseSecs(n) if n % 60 == 0 => return format!("{} min", n / 60),
             EnumValue::UndoCloseSecs(n) => return format!("{n} s"),
@@ -282,6 +298,7 @@ impl EnumValue {
             EnumValue::AppIcon(v) => s.app_icon == v,
             EnumValue::UpdateChannel(v) => s.update_channel == v,
             EnumValue::UndoCloseSecs(v) => s.undo_close_secs == v,
+            EnumValue::LinksOpenApps(v) => s.links_open_apps == v,
         }
     }
 }
@@ -409,6 +426,7 @@ pub fn apply(s: &mut Settings, a: SettingAction) {
             EnumValue::UndoCloseSecs(v) => {
                 s.undo_close_secs = v.min(crate::prefs::settings::UNDO_CLOSE_MAX);
             }
+            EnumValue::LinksOpenApps(v) => s.links_open_apps = v,
         },
     }
 }
@@ -502,6 +520,7 @@ mod tests {
                 EnumValue::AppIcon(_) => "app_icon",
                 EnumValue::UpdateChannel(_) => "update_channel",
                 EnumValue::UndoCloseSecs(_) => "undo_close_secs",
+                EnumValue::LinksOpenApps(_) => "links_open_apps",
             },
             SettingAction::Theme { dark: true, .. } => "dark_theme",
             SettingAction::Theme { dark: false, .. } => "light_theme",
@@ -541,6 +560,7 @@ mod tests {
             ("app_icon", 5),
             ("update_channel", 2),
             ("undo_close_secs", 5),
+            ("links_open_apps", 3),
         ];
         let entries = setting_entries_for(&Settings::default(), true);
         assert_eq!(
@@ -585,6 +605,13 @@ mod tests {
         assert_eq!(find("Undo close: 30 s").unwrap().detail, "current");
         assert!(find("Undo close: Off").is_some());
         assert!(find("Undo close: 5 min").is_some());
+        // G3: Rex's "Links that open apps", Ask by default.
+        assert_eq!(find("Links that open apps: Ask").unwrap().detail, "current");
+        assert_eq!(
+            action(&find("Links that open apps: Never").expect("value row")),
+            SettingAction::Set(EnumValue::LinksOpenApps(LinksOpenApps::Never))
+        );
+        assert!(find("Links that open apps: Always").is_some());
         // Exactly one current value per choice setting.
         for &(key, _) in table.iter().skip(BoolKey::ALL.len()) {
             let current = entries
@@ -655,6 +682,7 @@ mod tests {
             sidebar_tabs: !d.sidebar_tabs,
             resume_agents: !d.resume_agents,
             quick_terminal_hotkey: "ctrl-`".to_owned(),
+            links_open_apps: LinksOpenApps::Never,
             unreadable: true,
             extra: serde_json::Map::new(),
         };

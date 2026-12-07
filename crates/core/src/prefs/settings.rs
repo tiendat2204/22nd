@@ -175,6 +175,22 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// G3: what a ⌘-click on a link that opens another app (`file://`, `mailto:`) does (Rex's
+/// Settings > Terminal > Links, "Links that open apps"). Web links always open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinksOpenApps {
+    /// The dialog band asks first.
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+fn is_default_links_open_apps(v: &LinksOpenApps) -> bool {
+    *v == LinksOpenApps::default()
+}
+
 /// The window material (spec §9): Glass only where the spike passed (`glass::supported`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +274,10 @@ pub struct Settings {
     /// Settings window has no chord field yet).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quick_terminal_hotkey: String,
+    /// G3 (gpui only): ⌘-click on a `file://` or `mailto:` link asks first (the default),
+    /// always opens, or never opens. Not written at its default.
+    #[serde(default, skip_serializing_if = "is_default_links_open_apps")]
+    pub links_open_apps: LinksOpenApps,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -302,6 +322,7 @@ impl Default for Settings {
             sidebar_tabs: true,
             resume_agents: true,
             quick_terminal_hotkey: String::new(),
+            links_open_apps: LinksOpenApps::Ask,
             unreadable: false,
             extra: Map::new(),
         }
@@ -447,6 +468,7 @@ impl Settings {
             resume_agents: take_as(&mut m, "resume_agents").unwrap_or(d.resume_agents),
             quick_terminal_hotkey: take_as(&mut m, "quick_terminal_hotkey")
                 .unwrap_or(d.quick_terminal_hotkey),
+            links_open_apps: take_as(&mut m, "links_open_apps").unwrap_or(d.links_open_apps),
             unreadable: false,
             extra: Map::new(),
         };
@@ -518,6 +540,7 @@ impl Settings {
             interface_style: self.interface_style,
             copy_on_select: self.copy_on_select,
             sidebar_tabs: self.sidebar_tabs,
+            links_open_apps: self.links_open_apps,
         }
     }
 }
@@ -553,6 +576,8 @@ pub struct Prefs {
     pub copy_on_select: bool,
     /// The selected worktree lists its tabs in the sidebar (gpui, `Features::sidebar_tabs`).
     pub sidebar_tabs: bool,
+    /// G3: ⌘-click on a `file://` or `mailto:` link (gpui only).
+    pub links_open_apps: LinksOpenApps,
 }
 
 impl Prefs {
@@ -1022,6 +1047,57 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("resume_agents"), "{text}");
+    }
+
+    #[test]
+    fn links_open_apps_defaults_to_ask_and_is_not_written_at_ask() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert_eq!(Settings::default().links_open_apps, LinksOpenApps::Ask);
+        assert_eq!(
+            Settings::default().prefs(None).links_open_apps,
+            LinksOpenApps::Ask
+        );
+        assert_eq!(
+            load(r#"{"version":1}"#).links_open_apps,
+            LinksOpenApps::Ask,
+            "older files load Ask"
+        );
+        for (json, want) in [
+            (r#"{"links_open_apps":"always"}"#, LinksOpenApps::Always),
+            (r#"{"links_open_apps":"never"}"#, LinksOpenApps::Never),
+            (r#"{"links_open_apps":"ask"}"#, LinksOpenApps::Ask),
+            // A wrong value or type keeps the default.
+            (r#"{"links_open_apps":"sometimes"}"#, LinksOpenApps::Ask),
+            (r#"{"links_open_apps":true}"#, LinksOpenApps::Ask),
+        ] {
+            let s = load(json);
+            assert_eq!(s.links_open_apps, want, "{json}");
+            assert_eq!(
+                s.prefs(None).links_open_apps,
+                want,
+                "the views read it in Prefs"
+            );
+            assert!(s.extra.is_empty(), "{json}: not kept as an unknown key");
+        }
+        // Always and Never are written and read back; Ask is not written at all.
+        let dir = tempdir();
+        for v in [LinksOpenApps::Always, LinksOpenApps::Never] {
+            let s = Settings {
+                links_open_apps: v,
+                ..Settings::default()
+            };
+            s.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+            assert!(text.contains("\"links_open_apps\": \""), "{text}");
+            assert_eq!(Settings::load(dir.path()), s);
+        }
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("links_open_apps"), "{text}");
     }
 
     #[test]

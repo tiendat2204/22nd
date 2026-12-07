@@ -120,6 +120,7 @@ pub fn report(f: &Facts) -> String {
         sidebar_tabs,
         resume_agents,
         quick_terminal_hotkey,
+        links_open_apps,
         unreadable,
         extra,
     } = f.settings;
@@ -142,6 +143,7 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  improve_contrast: {}", on(*improve_contrast));
     let _ = writeln!(s, "  cursor: {cursor_style:?}, blink {}", on(*cursor_blink));
     let _ = writeln!(s, "  copy_on_select: {}", on(*copy_on_select));
+    let _ = writeln!(s, "  links_open_apps: {links_open_apps:?}");
     let _ = writeln!(s, "  reopen_on_launch: {}", on(*reopen_on_launch));
     let _ = writeln!(
         s,
@@ -407,6 +409,7 @@ mod tests {
         assert!(text.contains("dark_theme: custom"), "{text}");
         assert!(!text.contains("os: fake"), "{text}");
         assert!(text.contains("copy_on_select: off"), "{text}");
+        assert!(text.contains("links_open_apps: Ask"), "{text}");
         assert!(text.contains("resume_agents: on"), "{text}");
         assert!(text.contains("quick_terminal_hotkey: off"), "{text}");
         let hotkey = Settings {

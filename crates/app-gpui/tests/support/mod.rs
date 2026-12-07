@@ -457,6 +457,67 @@ impl Harness {
         self.run_until_idle();
     }
 
+    /// G3: the pointer moves to (x, y) with `modifiers` held (⌘: `Modifiers::command()`).
+    pub fn hover_with(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        self.vcx()
+            .simulate_mouse_move(Self::at(x, y), None, modifiers);
+        self.run_until_idle();
+    }
+
+    /// G3: the modifiers change (⌘ pressed or released) with the pointer still.
+    pub fn modifiers_change(&mut self, modifiers: Modifiers) {
+        self.vcx().simulate_modifiers_change(modifiers);
+        self.run_until_idle();
+    }
+
+    /// G3: the pointer moves to (x, y) and clicks there with `modifiers` held, as the
+    /// `clicks`-th click (1: a single click).
+    pub fn click_with(&mut self, x: f32, y: f32, modifiers: Modifiers, clicks: usize) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(position, None, modifiers);
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: clicks,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: clicks,
+        });
+        self.run_until_idle();
+    }
+
+    /// G3: a left press and release at (x, y) with `modifiers` held, with no pointer move
+    /// first (the pointer is already there).
+    pub fn press_release_here(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+
+    /// G3: the last URL the app asked the platform to open (`cx.open_url`).
+    pub fn opened_url(&mut self) -> Option<String> {
+        self.test_cx().opened_url()
+    }
+
     /// A right click (secondary button) at (x, y).
     pub fn right_click(&mut self, x: f32, y: f32) {
         let position = Self::at(x, y);

@@ -17,6 +17,7 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::prefs::settings::LinksOpenApps;
 use twenty2nd_core::terminal::input::dropped_paths_text;
 use twenty2nd_core::terminal::paste::PasteRefusal;
 use twenty2nd_gpui::keymap::Quit;
@@ -760,7 +761,7 @@ impl PaneAndGap {
         let events: Rc<std::cell::RefCell<Vec<TerminalEvent>>> = Rc::default();
         let log = Rc::clone(&events);
         cx.subscribe(&pane, move |_, _, e: &TerminalEvent, _| {
-            log.borrow_mut().push(*e)
+            log.borrow_mut().push(e.clone())
         })
         .detach();
         PaneAndGap { pane, events }
@@ -881,4 +882,190 @@ fn files_dropped_on_an_unfocused_pane_go_there_and_focus_it() {
     assert!(!h.read_entity(&a, |v| v.is_focused()));
     h.type_text("x");
     assert_eq!(written(&h, ib), [&typed[..], b"x"].concat());
+}
+
+/// G3: the link under the pointer, as the last frame underlined it.
+fn hovered_url(h: &mut Harness, view: &Entity<TerminalView>) -> Option<String> {
+    h.read_entity(view, |v| v.hovered_link().map(|l| l.url.clone()))
+}
+
+/// G3: the underline (and the pointing hand) shows only while ⌘ is held over a link: pressing
+/// ⌘ with the pointer still shows it, moving off the link or releasing ⌘ hides it.
+#[test]
+fn cmd_hover_marks_a_link_only_while_cmd_is_held() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["see https://x.io/a now"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 8, 0);
+    h.hover(x, y);
+    assert_eq!(hovered_url(&mut h, &view), None, "no ⌘: no underline");
+    // Review M1: typing (the pointer still) must not end the hover.
+    h.type_text("x");
+    h.modifiers_change(Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    let (x0, y0) = cell_center(&mut h, &view, 1, 0);
+    h.hover_with(x0, y0, Modifiers::command());
+    assert_eq!(hovered_url(&mut h, &view), None, "off the link");
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    h.modifiers_change(Modifiers::default());
+    assert_eq!(hovered_url(&mut h, &view), None, "⌘ released");
+    // ⌘ with other modifiers still counts (⇧⌘).
+    h.modifiers_change(Modifiers {
+        platform: true,
+        shift: true,
+        ..Modifiers::default()
+    });
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    assert_eq!(written(&h, id), b"x", "only the typed key");
+}
+
+/// G3: ⌘-click opens a web link, selects nothing and sends nothing; a plain click and a
+/// double-click on a link still select as before (G4) and open nothing.
+#[test]
+fn cmd_click_opens_a_web_link_and_a_plain_click_still_selects() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["(https://x.io/a?b=1). and http://y.io/z"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 10, 0);
+    h.click_with(x, y, Modifiers::command(), 1);
+    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert!(!h.read_entity(&view, |v| v.dragging()), "no drag began");
+    // The second click of a ⌘ double-click (the last press opened a link) opens nothing more
+    // and selects nothing.
+    let (zx, zy) = cell_center(&mut h, &view, 32, 0);
+    h.click_with(zx, zy, Modifiers::command(), 2);
+    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    // Review M4: a plain click, then a ⌘-click AppKit counts as its double-click: it opens.
+    let (px0, py0) = cell_center(&mut h, &view, 24, 0);
+    h.multi_click(px0, py0, 1);
+    h.click_with(zx, zy, Modifiers::command(), 2);
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    // Plain clicks: a double-click selects the word, nothing opens.
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    h.multi_click(x, y, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("https://x.io/a?b=1"));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    // ⌘-click off a link acts as a plain click (clears the selection).
+    h.click_with(px0, py0, Modifiers::command(), 1);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// Review M2: ⌘-click opens the link the last frame underlined when it covers the clicked
+/// cell, even if output moved the text under the pointer since that frame.
+#[test]
+fn cmd_click_opens_the_underlined_link_not_a_newer_screens() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["see https://seen.io/a now", "and https://next.io/b"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 8, 0);
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://seen.io/a")
+    );
+    // Output scrolls one row with no frame in between: row 0 now holds the other link.
+    if let Some(s) = lock(&h.backend().screens).get_mut(&id) {
+        *s = text_screen(&["and https://next.io/b", ""], 0);
+    }
+    h.press_release_here(x, y, Modifiers::command());
+    assert_eq!(h.opened_url().as_deref(), Some("https://seen.io/a"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G3: a URL soft-wrapped over two rows is one link: ⌘ on either row marks it, and ⌘-click
+/// opens the whole URL.
+#[test]
+fn cmd_click_on_a_wrapped_link_opens_the_whole_url() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let first = format!("{}https://example.com/", "x ".repeat(30));
+    assert_eq!(first.chars().count(), 80, "fills the row");
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&[&first, "very/long/path ok"], 0);
+        s.wrapped[0] = true;
+    });
+    let (x, y) = cell_center(&mut h, &view, 3, 1);
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://example.com/very/long/path")
+    );
+    let (x, y) = cell_center(&mut h, &view, 70, 0);
+    h.click_with(x, y, Modifiers::command(), 1);
+    assert_eq!(
+        h.opened_url().as_deref(),
+        Some("https://example.com/very/long/path")
+    );
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G3: `file://` and `mailto:` links follow Links that open apps: Ask tells the owner (the
+/// shell shows the band), Always opens, Never tells the owner to warn; none selects or types.
+#[test]
+fn cmd_click_on_an_app_link_follows_links_open_apps() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["open file:///tmp/a.txt or mailto:me@x.io"], 0)
+    });
+    let file = cell_center(&mut h, &view, 8, 0);
+    let mail = cell_center(&mut h, &view, 30, 0);
+    let clicked = |h: &mut Harness, (x, y): (f32, f32)| {
+        events.borrow_mut().clear();
+        h.click_with(x, y, Modifiers::command(), 1);
+        events
+            .borrow()
+            .iter()
+            .filter(|e| **e != TerminalEvent::Pressed)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Ask (the default): the owner hears the URL; nothing opens yet.
+    assert_eq!(
+        clicked(&mut h, file),
+        [TerminalEvent::AskOpenLink("file:///tmp/a.txt".into())]
+    );
+    assert_eq!(
+        clicked(&mut h, mail),
+        [TerminalEvent::AskOpenLink("mailto:me@x.io".into())]
+    );
+    assert_eq!(h.opened_url(), None);
+
+    h.update_in(&view, |v, _| v.set_links_open_apps(LinksOpenApps::Never));
+    assert_eq!(clicked(&mut h, file), [TerminalEvent::LinkRefused]);
+    assert_eq!(h.opened_url(), None);
+
+    h.update_in(&view, |v, _| v.set_links_open_apps(LinksOpenApps::Always));
+    assert!(clicked(&mut h, mail).is_empty());
+    assert_eq!(h.opened_url().as_deref(), Some("mailto:me@x.io"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(written(&h, id), b"");
 }
