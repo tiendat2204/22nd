@@ -334,7 +334,7 @@ fn section(
     let font = mono(11.0);
     let chevron_w = if pickable { 16.0 } else { 0.0 };
     let room = WIDTH - 2.0 * PAD - LOGO - 8.0 - 70.0 - chevron_w;
-    let who = crate::sidebar::fit(&painter, &who, font.clone(), room);
+    let who = crate::draw::fit_width(&painter, &who, font.clone(), room);
     let who_w = draw::width(&painter, &who, font.clone());
     let who_r = Rect::from_min_max(
         pos2(top.max.x - PAD - chevron_w - who_w - 6.0, top.min.y + 2.0),

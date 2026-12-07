@@ -244,7 +244,7 @@ fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<S
     painter.text(
         pos2(head.min.x + TEXT_X, head.min.y + 10.0),
         Align2::LEFT_CENTER,
-        crate::sidebar::fit(&painter, &name, name_font.clone(), text_room),
+        crate::draw::fit_width(&painter, &name, name_font.clone(), text_room),
         name_font,
         t().fg,
     );
@@ -263,7 +263,7 @@ fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<S
         painter.text(
             pos2(head.min.x + TEXT_X, head.min.y + 27.0),
             Align2::LEFT_CENTER,
-            crate::sidebar::fit(&painter, &detail, mono(SMALL), text_room),
+            crate::draw::fit_width(&painter, &detail, mono(SMALL), text_room),
             mono(SMALL),
             color,
         );
@@ -312,7 +312,7 @@ fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<S
             painter.text(
                 pos2(line.min.x + TEXT_X, line.center().y),
                 Align2::LEFT_CENTER,
-                crate::sidebar::fit(painter, reason, mono(SMALL), w - TEXT_X),
+                crate::draw::fit_width(painter, reason, mono(SMALL), w - TEXT_X),
                 mono(SMALL),
                 t().faint,
             );
@@ -329,7 +329,7 @@ fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<S
         painter.text(
             pos2(line.min.x + TEXT_X, line.center().y),
             Align2::LEFT_CENTER,
-            crate::sidebar::fit(
+            crate::draw::fit_width(
                 painter,
                 &format!("{}  {}", Icon::TriangleAlert, diverged_text(name)),
                 mono(SMALL),
@@ -399,7 +399,7 @@ fn bar_line(ui: &mut Ui, b: &Bar, now: SystemTime) {
     painter.text(
         pos2(x0, y),
         Align2::LEFT_CENTER,
-        crate::sidebar::fit(painter, &b.label, mono(SMALL), BAR_LABEL_W - 6.0),
+        crate::draw::fit_width(painter, &b.label, mono(SMALL), BAR_LABEL_W - 6.0),
         mono(SMALL),
         t().dim,
     );
@@ -423,7 +423,7 @@ fn bar_line(ui: &mut Ui, b: &Bar, now: SystemTime) {
         painter.text(
             pos2(line.max.x, y),
             Align2::RIGHT_CENTER,
-            crate::sidebar::fit(painter, &reset, mono(SMALL), RESET_W - 8.0),
+            crate::draw::fit_width(painter, &reset, mono(SMALL), RESET_W - 8.0),
             mono(SMALL),
             t().faint,
         );

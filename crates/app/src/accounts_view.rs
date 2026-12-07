@@ -105,7 +105,7 @@ pub fn row_ui(
     };
     let room = right_min - 8.0 - (r.min.x + NAME_X);
     let painter = ui.painter();
-    let name = crate::sidebar::fit(painter, &name, font.clone(), room);
+    let name = crate::draw::fit_width(painter, &name, font.clone(), room);
     let name_r = painter.text(
         egui::pos2(r.min.x + NAME_X, r.center().y),
         egui::Align2::LEFT_CENTER,
