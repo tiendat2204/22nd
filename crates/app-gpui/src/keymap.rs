@@ -292,8 +292,23 @@ pub fn bindings() -> Vec<KeyBinding> {
     out
 }
 
+/// G6: the launcher's list keys besides ↑ ↓ (its field's `NavDown` / `NavUp`): ⌃J and ⌃N
+/// down, ⌃K and ⌃P up, in the `Launcher` context only (no core chord: a terminal never sees
+/// them while the launcher is open, and outside it they stay the shell's).
+pub fn launcher_bindings() -> Vec<KeyBinding> {
+    use crate::kit::text_field::{NavDown, NavUp};
+    let c = Some(crate::launcher::CONTEXT);
+    vec![
+        KeyBinding::new("ctrl-j", NavDown, c),
+        KeyBinding::new("ctrl-n", NavDown, c),
+        KeyBinding::new("ctrl-k", NavUp, c),
+        KeyBinding::new("ctrl-p", NavUp, c),
+    ]
+}
+
 pub fn install(cx: &mut App) {
     cx.bind_keys(bindings());
+    cx.bind_keys(launcher_bindings());
     crate::kit::bind_keys(cx);
     crate::terminal::input::bind_keys(cx);
     // G8: the dialog band and CHANGES.

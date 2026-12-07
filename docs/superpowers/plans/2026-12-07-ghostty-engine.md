@@ -123,6 +123,7 @@ pub(crate) trait TermEngine: Send {
     fn resize(&mut self, size: Size);                  // size is already normalized
     fn size(&self) -> Size;
     fn snapshot(&self) -> Screen;
+    fn alt_screen(&self) -> bool;                      // cheap alt-screen check (P3 search::viewport); Ghostty: DATA_ACTIVE_SCREEN
     fn cursor_line(&self) -> i32;                      // live-relative row of the cursor (P3 prompt marks)
     fn history_size(&self) -> usize;
     fn display_offset(&self) -> usize;

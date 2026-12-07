@@ -601,6 +601,12 @@ impl Harness {
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
         self.cx.read(|cx| cx.active_window())
     }
+
+    /// G3: the test platform itself (its system notifications: the identity it posts under,
+    /// what it delivered, a simulated click).
+    pub fn test_cx(&mut self) -> &mut TestAppContext {
+        &mut self.cx
+    }
 }
 
 /// G5a: the workspace shell over a memory workspace and the fake daemon.

@@ -114,12 +114,13 @@ pub struct ShellServices {
 impl Global for ShellServices {}
 
 impl ShellServices {
-    /// The app's: accounts, `curl`, and the platform's notifier.
+    /// The app's: accounts, `curl`, and the platform's notifier (G3: `notify_mac`).
     pub fn production() -> ShellServices {
         ShellServices {
             accounts: true,
             updates: Arc::new(update_check::CurlSource::default()),
-            notify: Rc::new(NotifyGlue::start),
+            // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
+            notify: Rc::new(crate::notify_mac::start_glue),
         }
     }
 
@@ -507,6 +508,9 @@ impl Shell {
         // Rex adopt (G3): a notification click wakes the pump, which delivers it.
         let mut pump = Pump::default();
         pump.clicks = crate::notify_mac::Clicks::new(waker.clone());
+        // G3: the platform's notification clicks go to the bridge; sounds to the speaker.
+        crate::notify_mac::listen(&pump.clicks, cx);
+        pump.sounds = crate::sound::Player::for_app(cx);
         Shell {
             core,
             views: HashMap::new(),
@@ -1037,8 +1041,8 @@ impl Shell {
     }
 
     /// The title cell, as Rex's (UX1): the traffic lights' room and the sidebar toggle centred
-    /// on their row; no wordmark, no version (Settings → General shows it). The rest drags
-    /// the window.
+    /// on their row; no wordmark, no version (Settings → General shows it); with the sidebar
+    /// shown, the eye / ⌘ / + at its right edge (G8). The rest drags the window.
     fn title_cell(
         &self,
         layout: &Layout,
@@ -1058,10 +1062,18 @@ impl Shell {
         rec.button("sidebar-toggle", toggle, Some(&tip));
         rec.fill("title-cell", cell, chrome);
         let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(chrome)).into_any_element()];
-        // The drag areas around the toggle (never under it).
+        // The drag areas around the toggle and the eye / ⌘ / + (never under them).
+        let tools = layout.title_tools.as_ref().map(|tt| tt.span());
+        let after_toggle = tools.map_or(cell.max.x, |t| t.min.x);
         for r in [
             Rect::from_min_max(cell.min, pos2(toggle.min.x, cell.max.y)),
-            Rect::from_min_max(pos2(toggle.max.x, cell.min.y), cell.max),
+            Rect::from_min_max(
+                pos2(toggle.max.x, cell.min.y),
+                pos2(after_toggle, cell.max.y),
+            ),
+            tools.map_or(Rect::NOTHING, |t| {
+                Rect::from_min_max(pos2(t.max.x, cell.min.y), cell.max)
+            }),
         ] {
             if r.is_positive() {
                 rec.drag(r);
@@ -1236,30 +1248,34 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity) = self.core.with_mut(|core| {
-            core.refresh_prefs();
-            set_ui_text_size(core.prefs.ui_text_size);
-            let now = Instant::now();
-            let input = LayoutInput {
-                window: win,
-                platform,
-                measure: &GpuiMeasure(window),
-                now: core.clock(now),
-                now_unix: now_unix(),
-            };
-            let layout = groups::plan(core, &input, ui);
-            let model = core.sidebar_model();
-            core.take_reveal();
-            let (h, m, _) = twenty2nd_core::models::clock::local_time();
-            let status = core.status_line_model(&model, now_unix(), (h, m));
-            // G7: the Activity rows (aged on the run clock) and the highlighted one.
-            let activity = core.activity_mode().then(|| {
-                let rows = core.activity_list(core.clock(now));
-                let highlight = core.activity_highlight_in(&rows);
-                (rows, highlight)
+        let (layout, side_model, status_model, activity, (blocked, side_still)) =
+            self.core.with_mut(|core| {
+                core.refresh_prefs();
+                set_ui_text_size(core.prefs.ui_text_size);
+                let now = Instant::now();
+                let input = LayoutInput {
+                    window: win,
+                    platform,
+                    measure: &GpuiMeasure(window),
+                    now: core.clock(now),
+                    now_unix: now_unix(),
+                };
+                let layout = groups::plan(core, &input, ui);
+                let model = core.sidebar_model();
+                core.take_reveal();
+                let (h, m, _) = twenty2nd_core::models::clock::local_time();
+                let status = core.status_line_model(&model, now_unix(), (h, m));
+                // G1: the sidebar rows' tooltips (blocked messages per worktree).
+                let blocked = crate::tab_status::blocked_messages(core);
+                let still = crate::tab_status::side_still(core);
+                // G7: the Activity rows (aged on the run clock) and the highlighted one.
+                let activity = core.activity_mode().then(|| {
+                    let rows = core.activity_list(core.clock(now));
+                    let highlight = core.activity_highlight_in(&rows);
+                    (rows, highlight)
+                });
+                (layout, model, status, activity, (blocked, still))
             });
-            (layout, model, status, activity)
-        });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
         let drawn = if changes_open {
@@ -1373,6 +1389,8 @@ impl Shell {
             } else {
                 sidebar(&side_model, &self.sidebar, theme, on)
                     .fill(fill)
+                    .blocked(blocked)
+                    .still(side_still)
                     .into_any_element()
             };
             children.push(place(side).child(body).into_any_element());

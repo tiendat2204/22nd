@@ -816,7 +816,7 @@ impl WorkspaceCore {
         self.sync_agent_counts();
         // Each Rex-adopt step runs only with its flag (S8 reports, N3 notices).
         if self.features.program_status || self.features.osc_notices {
-            self.poll_program(now);
+            self.poll_program(now, window_focused);
         }
         let clock = self.clock(now);
         let focused = self.focused_session_now().filter(|_| window_focused);

@@ -289,7 +289,7 @@ fn row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when_some(kind, |d, k| d.child(status_mark(k, theme, phase))),
+                .when_some(kind, |d, k| d.child(status_mark(k, theme, phase, None))),
         )
         .child(
             div()

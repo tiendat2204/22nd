@@ -109,9 +109,12 @@ would be the same kind of vendored `gpui_macos` patch calling
 - The lights' span (`PLACED_LIGHTS_SPAN` 61 pt, ~9.5 pt between buttons) was measured on
   macOS 26 only. Owner hand check on macOS 15 and 26: the lights sit level with the toggle and
   clear of it, sidebar shown and hidden.
-- Rex puts its eye / ⌘ / `+` at the right edge of the sidebar column; gpui keeps them in the
-  title-row tab bar (P23). Moving them is a layout change across tab bars and core, left for
-  a follow-up.
+- As Rex (G8): with the sidebar shown, the eye / ⌘ / `+` sit at the right edge of the title
+  cell (core's `frame::title_tools_rects`, the `+` 8 pt inside the cell's right rule); the
+  title-row tab bar and the title strip then lose their eye and ⌘ (each bar keeps its own `+`
+  and close-group). With the sidebar hidden, or a cell too narrow to clear the toggle, they
+  go back to the top-right bar (P23). The title cell's `+` opens the launcher in the focused
+  group (as a bar's `+`). egui keeps today's placement.
 
 ### Sidebar head and status counts (UX1 C)
 
