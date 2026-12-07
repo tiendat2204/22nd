@@ -1035,6 +1035,7 @@ impl Shell {
                     // The header's COPY mark.
                     TerminalEvent::CopyMode => cx.notify(),
                     TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
+                    TerminalEvent::PasteRefused(why) => shell.warn(why.notice(), cx),
                 },
             );
             self.view_subs.insert(id, sub);

@@ -96,6 +96,9 @@ fn copy_mode_keys_never_reach_the_session() {
     h.ime(&["v"], "v");
     h.set_clipboard("pasted");
     h.keys("cmd-v");
+    // G2: nor does a Finder copy's paths.
+    h.set_clipboard_files(&["/tmp/a.png"]);
+    h.keys("cmd-v");
     assert!(copying(&mut h, &view));
     assert_eq!(written(&h, id), b"");
     // Out of copy mode the terminal types again.
