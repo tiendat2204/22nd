@@ -54,6 +54,17 @@ case "$(uname -m)" in
   *) die "unsupported CPU: $(uname -m)" ;;
 esac
 
+# The prefix is replaced wholesale, so it must be empty, missing, or an earlier install of this
+# script (it holds our marker file or lib/libghostty-vt.a). Anything else is someone's directory.
+marker=.22nd-ghostty-vt
+replaceable() {
+  [ ! -e "$1" ] && return 0
+  [ -d "$1" ] || return 1
+  [ -z "$(ls -A "$1")" ] || [ -f "$1/$marker" ] || [ -f "$1/lib/libghostty-vt.a" ]
+}
+replaceable "$prefix" ||
+  die "refusing to replace $prefix: it is not empty and not a libghostty-vt prefix (no $marker or lib/libghostty-vt.a)"
+
 # Disk: Zig (~0.4 GB), sources and the build caches (~0.5 GB) peak around 1.4 GB.
 mkdir -p "$cache"
 avail_kib="$(df -Pk "$cache" | awk 'NR == 2 { print $4 }')"
@@ -86,7 +97,7 @@ fetch() { # file url sha256 -> path of a verified copy
     path="$scratch/dl/$file"
     mkdir -p "$scratch/dl"
     echo "downloading $url" >&2
-    curl -fL --retry 3 --silent --show-error -o "$path" "$url" || die "download failed: $url"
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --silent --show-error -o "$path" "$url" || die "download failed: $url"
   fi
   got="$(shasum -a 256 "$path" | cut -d' ' -f1)"
   [ "$got" = "$want" ] || die "checksum mismatch for $file: expected $want, got $got"
@@ -94,10 +105,14 @@ fetch() { # file url sha256 -> path of a verified copy
 }
 
 # Verify every tarball before extracting any of them.
+# A kept toolchain is reused only if it came from the pinned tarball (its recorded checksum) and
+# reports exactly the pinned version; otherwise it is discarded and fetched again.
 zig=
-if [ -x "$kept_zig/zig" ]; then
+if [ -x "$kept_zig/zig" ] && [ "$(cat "$kept_zig/.22nd-sha256" 2>/dev/null)" = "$zig_sha" ] &&
+  [ "$("$kept_zig/zig" version 2>/dev/null)" = "$ZIG_VERSION" ]; then
   zig="$kept_zig/zig"
 else
+  rm -rf "$kept_zig"
   zig_tar="$(fetch "$zig_name.tar.xz" "$zig_url" "$zig_sha")"
 fi
 src_tar="$(fetch "$src_name.tar.gz" "$src_url" "$GHOSTTY_VT_SRC_SHA256")"
@@ -112,7 +127,7 @@ unpack() { # tarball expected-top-dir into-dir
 if [ -z "$zig" ]; then
   if [ "$keep_toolchain" = 1 ]; then
     unpack "$zig_tar" "$zig_name" "$scratch/zig"
-    rm -rf "$kept_zig"
+    echo "$zig_sha" >"$scratch/zig/$zig_name/.22nd-sha256"
     mv "$scratch/zig/$zig_name" "$kept_zig"
     zig="$kept_zig/zig"
   else
@@ -144,6 +159,7 @@ mkdir -p "$(dirname "$prefix")"
 stage="$(mktemp -d "$(dirname "$prefix")/.vt-stage.XXXXXX")"
 mkdir -p "$stage/lib" "$stage/share/licenses"
 cp "$scratch/install/lib/libghostty-vt.a" "$stage/lib/"
+echo "libghostty-vt $GHOSTTY_VT_VERSION, made by scripts/ghostty/build-libghostty-vt.sh" >"$stage/$marker"
 cp -R "$scratch/install/include" "$stage/include"
 
 # License texts: Ghostty's, each dependency's in the deps tarball, and vendored ones in pkg/*/vendor.
@@ -173,6 +189,7 @@ for d in "$src"/pkg/*/vendor; do
   [ -d "$d" ] && copy_licenses "$d" "$(basename "$(dirname "$d")")"
 done
 
+replaceable "$prefix" || die "refusing to replace $prefix: it changed during the build"
 rm -rf "$prefix"
 mv "$stage" "$prefix"
 stage=

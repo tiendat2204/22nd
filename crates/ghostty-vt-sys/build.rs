@@ -1,18 +1,30 @@
 //! Links the static libghostty-vt.a, but only on macOS with the `link` feature. Without it this
-//! does nothing, so a default build needs neither the prefix nor Zig.
+//! only reads the pinned version from `scripts/ghostty/versions.env` (for `PINNED_VERSION`), so
+//! a default build needs neither the prefix nor Zig.
 //!
-//! The prefix (`GHOSTTY_VT_PREFIX`, default `~/.cache/22nd-ghostty/vt-1.0.2`) is made by
-//! `scripts/ghostty/build-libghostty-vt.sh`. Nothing here downloads or builds anything.
+//! The prefix (`GHOSTTY_VT_PREFIX`, default `~/.cache/22nd-ghostty/vt-<pinned version>`) is made
+//! by `scripts/ghostty/build-libghostty-vt.sh`. Nothing here downloads or builds anything.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_PREFIX: &str = ".cache/22nd-ghostty/vt-1.0.2";
-
 fn main() {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let versions = manifest.join("../../scripts/ghostty/versions.env");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", versions.display());
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFIX");
+    let version = fs::read_to_string(&versions)
+        .expect("read scripts/ghostty/versions.env")
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("GHOSTTY_VT_VERSION=")
+                .map(|v| v.trim().to_owned())
+        })
+        .expect("versions.env sets GHOSTTY_VT_VERSION");
+    println!("cargo:rustc-env=TWENTY2ND_GHOSTTY_VT_VERSION={version}");
+
     let macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     if !macos || env::var_os("CARGO_FEATURE_LINK").is_none() {
         return;
@@ -20,35 +32,35 @@ fn main() {
 
     let prefix = match env::var_os("GHOSTTY_VT_PREFIX") {
         Some(p) => PathBuf::from(p),
-        None => PathBuf::from(env::var_os("HOME").expect("HOME is not set")).join(DEFAULT_PREFIX),
+        None => PathBuf::from(env::var_os("HOME").expect("HOME is not set"))
+            .join(format!(".cache/22nd-ghostty/vt-{version}")),
     };
     let archive = prefix.join("lib/libghostty-vt.a");
-    let header = prefix.join("include/ghostty/vt.h");
-    if !archive.is_file() || !header.is_file() {
+    let include = prefix.join("include");
+    if !archive.is_file() || !include.join("ghostty/vt.h").is_file() {
         panic!(
             "libghostty-vt not found at {}: run scripts/ghostty/build-libghostty-vt.sh",
             prefix.display()
         );
     }
 
-    // The committed bindings must come from these headers.
-    let bindings = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/bindings.rs");
+    // The committed bindings must come from exactly these headers (all of include/ghostty).
+    let bindings = manifest.join("src/bindings.rs");
     println!("cargo:rerun-if-changed={}", bindings.display());
-    println!("cargo:rerun-if-changed={}", header.display());
     println!("cargo:rerun-if-changed={}", archive.display());
     let text = fs::read_to_string(&bindings).expect("read src/bindings.rs");
     let pinned = text
         .lines()
         .next()
-        .and_then(|l| l.strip_prefix("// vt.h sha256: "))
+        .and_then(|l| l.strip_prefix("// include/ghostty sha256: "))
         .map(str::trim)
         .unwrap_or_default();
-    let actual = hex(&sha256(&fs::read(&header).expect("read vt.h")));
+    let actual = headers_hash(&include);
     if pinned != actual {
         panic!(
             "bindings are for another libghostty-vt; run scripts/ghostty/bindgen.sh \
-             (bindings.rs has vt.h sha256 {pinned:?}, {} has {actual})",
-            header.display()
+             (bindings.rs has include/ghostty sha256 {pinned:?}, {} has {actual})",
+            include.display()
         );
     }
 
@@ -59,6 +71,35 @@ fn main() {
     fs::copy(&archive, link_dir.join("libghostty-vt.a")).expect("copy libghostty-vt.a");
     println!("cargo:rustc-link-search=native={}", link_dir.display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
+}
+
+/// The SHA-256 of the manifest `shasum -a 256` prints for every file under `include/ghostty`,
+/// sorted bytewise by path (`<hex>  ghostty/<path>` lines). `scripts/ghostty/bindgen.sh`
+/// (`headers_hash`) computes the same thing.
+fn headers_hash(include: &Path) -> String {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
+        for entry in fs::read_dir(dir).expect("read include dir") {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().expect("UTF-8 header path");
+            let rel = format!("{rel}/{name}");
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, &rel, out);
+            } else {
+                out.push((rel, path));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&include.join("ghostty"), "ghostty", &mut files);
+    files.sort();
+    let mut manifest = String::new();
+    for (rel, path) in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let digest = hex(&sha256(&fs::read(&path).expect("read header")));
+        manifest.push_str(&format!("{digest}  {rel}\n"));
+    }
+    hex(&sha256(manifest.as_bytes()))
 }
 
 fn hex(bytes: &[u8]) -> String {

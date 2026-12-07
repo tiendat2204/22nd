@@ -21,8 +21,8 @@ mod extra;
 pub use bindings::*;
 pub use extra::*;
 
-/// The libghostty-vt release these bindings and `scripts/ghostty/versions.env` pin.
-pub const PINNED_VERSION: &str = "1.0.2";
+/// The libghostty-vt release `scripts/ghostty/versions.env` pins (read by `build.rs`).
+pub const PINNED_VERSION: &str = env!("TWENTY2ND_GHOSTTY_VT_VERSION");
 
 #[cfg(test)]
 mod tests {
@@ -39,6 +39,17 @@ mod tests {
         assert!(VERSIONS_ENV
             .lines()
             .any(|l| l == format!("GHOSTTY_VT_VERSION={PINNED_VERSION}")));
+    }
+
+    /// The CI cache path comes from versions.env too, not a copy of the version.
+    #[test]
+    fn ci_reads_the_version_from_versions_env() {
+        let ci = include_str!("../../../.github/workflows/ci.yml");
+        assert!(ci.contains("vt-${{ steps.pins.outputs.vt }}"));
+        assert!(!ci.contains(&format!("vt-{PINNED_VERSION}")));
+        assert!(ci.contains(
+            "hashFiles('scripts/ghostty/versions.env', 'scripts/ghostty/build-libghostty-vt.sh')"
+        ));
     }
 
     #[test]

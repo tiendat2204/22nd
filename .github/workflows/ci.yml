@@ -30,11 +30,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - id: pins
+        run: grep '^GHOSTTY_VT_VERSION=' scripts/ghostty/versions.env | sed 's/^GHOSTTY_VT_VERSION=/vt=/' >>"$GITHUB_OUTPUT"
       - id: vt-cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/22nd-ghostty/vt-1.0.2
-          key: ghostty-vt-${{ runner.arch }}-${{ hashFiles('scripts/ghostty/versions.env') }}
+          path: ~/.cache/22nd-ghostty/vt-${{ steps.pins.outputs.vt }}
+          key: ghostty-vt-${{ runner.arch }}-${{ hashFiles('scripts/ghostty/versions.env', 'scripts/ghostty/build-libghostty-vt.sh') }}
       - if: steps.vt-cache.outputs.cache-hit != 'true'
         run: bash scripts/ghostty/build-libghostty-vt.sh
       - run: bash scripts/tests/ghostty-build-test.sh

@@ -62,12 +62,14 @@ GHOSTTY_VT_BASE_URL=https://invalid.example/never-fetched
 EOF
 
 # Each case gets its own HOME, cache dir and prefix.
-run_case() { # name versions-file [extra PATH dir] -- runs the script, sets $C, $OUT, $ERR, $RC
+# $OFF overrides the offline dir; extra script flags follow the third argument.
+run_case() { # name versions-file [extra PATH dir] [flags...] -- runs the script, sets $C, $OUT, $ERR, $RC
   C="$TMP/case-$1"; mkdir -p "$C/home"
   local path="$PATH"; [ -n "${3:-}" ] && path="$3:$PATH"
+  local versions="$2"; shift 2; [ $# -gt 0 ] && shift
   set +e
-  env HOME="$C/home" PATH="$path" GHOSTTY_CACHE_DIR="$C/cache" GHOSTTY_VT_VERSIONS="$2" \
-    bash "$BUILD" --offline "$DL" --prefix "$C/prefix" >"$C/out" 2>"$C/err"
+  env HOME="$C/home" PATH="$path" GHOSTTY_CACHE_DIR="$C/cache" GHOSTTY_VT_VERSIONS="$versions" \
+    bash "$BUILD" --offline "${OFF:-$DL}" --prefix "$C/prefix" "$@" >"$C/out" 2>"$C/err"
   RC=$?
   set -e
   OUT="$(cat "$C/out")" ERR="$(cat "$C/err")"
@@ -114,5 +116,54 @@ no_scratch || fail prefix_holds_only_archive_headers_licenses "scratch dir left 
 [ -z "$(find "$C/cache" -maxdepth 1 -name 'zig-*')" ] || fail prefix_holds_only_archive_headers_licenses "toolchain kept without --keep-toolchain"
 [ "$(tail -n1 <<<"$OUT")" = "$P" ] || fail prefix_holds_only_archive_headers_licenses "last line is not the prefix: $OUT"
 pass prefix_holds_only_archive_headers_licenses
+
+# --- prefix_refuses_unrelated_dir ---------------------------------------------------------------
+C="$TMP/case-unrelated"; mkdir -p "$C/prefix/docs"; echo keep >"$C/prefix/docs/precious.txt"
+run_case unrelated "$GOOD"
+[ "$RC" -ne 0 ] || fail prefix_refuses_unrelated_dir "exit 0"
+grep -q "refusing" <<<"$ERR" || fail prefix_refuses_unrelated_dir "stderr: $ERR"
+[ "$(cd "$C/prefix" && find . | sort | tr '\n' ' ')" = ". ./docs ./docs/precious.txt " ] ||
+  fail prefix_refuses_unrelated_dir "prefix changed: $(find "$C/prefix")"
+[ -z "$(find "$C/cache" -name 'build.zig' 2>/dev/null)" ] || fail prefix_refuses_unrelated_dir "built before refusing"
+pass prefix_refuses_unrelated_dir
+
+# --- prefix_replaces_previous_install -------------------------------------------------------------
+C="$TMP/case-previous"; mkdir -p "$C/prefix/lib"; echo old >"$C/prefix/lib/libghostty-vt.a"; echo stale >"$C/prefix/stale"
+run_case previous "$GOOD"
+[ "$RC" -eq 0 ] || fail prefix_replaces_previous_install "exit $RC: $ERR"
+[ ! -e "$C/prefix/stale" ] && grep -q archive "$C/prefix/lib/libghostty-vt.a" || fail prefix_replaces_previous_install "old prefix kept"
+[ -f "$C/prefix/.22nd-ghostty-vt" ] || fail prefix_replaces_previous_install "no marker file"
+C="$TMP/case-ok"; run_case ok "$GOOD"   # a marked prefix (from the earlier case) is replaced too
+[ "$RC" -eq 0 ] || fail prefix_replaces_previous_install "rerun into a marked prefix: exit $RC: $ERR"
+pass prefix_replaces_previous_install
+
+# --- tarball_with_wrong_folder_rejected -----------------------------------------------------------
+W="$TMP/offline-wrong"; mkdir -p "$W" "$TMP/wrong/not-the-deps"; cp "$DL"/* "$W/"
+echo x >"$TMP/wrong/not-the-deps/file"
+tar -C "$TMP/wrong" -czf "$W/libghostty-vt-$V-deps.tar.gz" not-the-deps
+sed "s/^GHOSTTY_VT_DEPS_SHA256=.*/GHOSTTY_VT_DEPS_SHA256=$(sha "$W/libghostty-vt-$V-deps.tar.gz")/" "$GOOD" >"$TMP/wrong.env"
+OFF="$W" run_case wrongdir "$TMP/wrong.env"
+[ "$RC" -ne 0 ] || fail tarball_with_wrong_folder_rejected "exit 0"
+grep -q "did not unpack to libghostty-vt-$V-deps/" <<<"$ERR" || fail tarball_with_wrong_folder_rejected "stderr: $ERR"
+[ ! -e "$C/prefix" ] || fail tarball_with_wrong_folder_rejected "prefix created"
+no_scratch || fail tarball_with_wrong_folder_rejected "scratch dir left behind"
+pass tarball_with_wrong_folder_rejected
+
+# --- kept_toolchain_reused_only_when_it_matches_the_pin -------------------------------------------
+run_case keep "$GOOD" "" --keep-toolchain
+[ "$RC" -eq 0 ] || fail kept_toolchain_reused_only_when_it_matches_the_pin "exit $RC: $ERR"
+kz="$C/cache/zig-$Z/zig"
+[ -x "$kz" ] || fail kept_toolchain_reused_only_when_it_matches_the_pin "toolchain not kept"
+sed -i '' "s/echo $Z; exit 0/echo 0.17.0; exit 0/" "$kz"     # a different patch release in its place
+OFF="$TMP/empty-offline"; mkdir -p "$OFF"; cp "$DL/libghostty-vt-$V"*.tar.gz "$OFF/"
+run_case keep "$GOOD" "" --keep-toolchain                     # no zig tarball offered: must not reuse it
+unset OFF
+[ "$RC" -ne 0 ] && grep -q "zig-.*-macos-$Z.tar.xz is missing" <<<"$ERR" ||
+  fail kept_toolchain_reused_only_when_it_matches_the_pin "reused a zig reporting 0.17.0: rc=$RC $ERR"
+run_case keep "$GOOD" "" --keep-toolchain
+[ "$RC" -eq 0 ] && [ "$("$kz" version)" = "$Z" ] || fail kept_toolchain_reused_only_when_it_matches_the_pin "not replaced: $ERR"
+OFF="$TMP/empty-offline" run_case keep "$GOOD" "" --keep-toolchain   # a matching kept zig is reused offline
+[ "$RC" -eq 0 ] || fail kept_toolchain_reused_only_when_it_matches_the_pin "matching zig not reused: $ERR"
+pass kept_toolchain_reused_only_when_it_matches_the_pin
 
 echo "ghostty-build-test: all passed"
