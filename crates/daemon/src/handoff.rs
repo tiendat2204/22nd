@@ -5,8 +5,8 @@
 //! new → old  ClientMsg::Takeover { HANDOFF_VERSION, build }
 //! old        unsupported version / busy → Refused, keep serving
 //!            else drain (spawns refused), freeze every session
-//! old → new  Begin { old_pid, next_id, count, epoch }  + fds [lock, listener]
-//!            Session { info, pid, state } × count       + fd  [pty master]
+//! old → new  Begin { version, old_pid, next_id, count, epoch } + fds [lock, listener]
+//!            Session { info, pid, state } × count                + fd  [pty master]
 //!            End
 //! new        adopt each session (its threads start reading the PTY)
 //! new → old  Adopted { ids }
@@ -34,6 +34,14 @@
 //! description, and the socket path keeps accepting (into the backlog) while the daemons
 //! switch over. Clients therefore never see the socket missing, never launch a daemon of
 //! their own in the gap, and reconnect into the same epoch, keeping their mirrors.
+//!
+//! Versions ([`ACCEPTED_HANDOFF`]): both sides speak 3 and 4, whose frames are the same; only
+//! the state bytes differ. Under 4 a session's state is the engine-tagged envelope (state
+//! version 2); under 3 it is a version 1 (alacritty) payload, so a Ghostty session crosses as
+//! a blank screen (its PTY and child kept). The old side answers in the version it was asked
+//! in (`Begin` echoes it). The new side asks for 4; a daemon of the previous release refuses
+//! that with `handoff version 4 is not supported (this daemon speaks 3)`, and on a refusal
+//! starting with [`REFUSED_VERSION`] the new side connects once more and asks for 3.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -46,7 +54,8 @@ use anyhow::{anyhow, bail, Context};
 use twenty2nd_proto::frame::{decode_payload, encode_frame, MAX_FRAME};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{ClientMsg, DaemonMsg, HandoffMsg, SessionId, SessionInfo, HANDOFF_VERSION};
-use twenty2nd_term::{Frozen, Session};
+use twenty2nd_term::state::{blank_state, engine_of, legacy_v1};
+use twenty2nd_term::{EngineKind, Frozen, Session};
 
 use crate::fdpass::{recv_with_fds, send_with_fds};
 use crate::registry::Registry;
@@ -91,6 +100,75 @@ fn peer_grace() -> Duration {
 
 fn step_deadline() -> Option<Instant> {
     Some(Instant::now() + step_timeout())
+}
+
+/// The handoff versions this daemon serves and takes, oldest first; the last is
+/// `HANDOFF_VERSION`.
+pub const ACCEPTED_HANDOFF: [u32; 2] = [3, 4];
+const _: () = assert!(ACCEPTED_HANDOFF[ACCEPTED_HANDOFF.len() - 1] == HANDOFF_VERSION);
+
+/// The first handoff version whose states are engine-tagged envelopes; older ones carry
+/// version 1 (alacritty) payloads.
+const ENVELOPE_HANDOFF: u32 = 4;
+
+/// Debug builds only: `3` makes this daemon speak handoff 3 alone, on both sides (it refuses
+/// 4 with the version 3 text, sends version 1 states and restores nothing else), so tests can
+/// stand in for the previous release. Any version of [`ACCEPTED_HANDOFF`] works the same way;
+/// other values are ignored. Release builds always speak every accepted version.
+pub const ADVERTISE_ENV: &str = "TWENTY2ND_ADVERTISE_HANDOFF";
+
+/// How every daemon since version 3 starts its refusal of a handoff version it does not
+/// speak; the new side asks again in an older version only after this.
+const REFUSED_VERSION: &str = "handoff version ";
+
+/// The versions spoken when [`ADVERTISE_ENV`] is `advertise`: the accepted ones up to it.
+fn spoken_from(advertise: Option<&str>) -> &'static [u32] {
+    advertise
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .and_then(|v| ACCEPTED_HANDOFF.iter().position(|&a| a == v))
+        .map_or(&ACCEPTED_HANDOFF[..], |i| &ACCEPTED_HANDOFF[..=i])
+}
+
+/// The handoff versions this daemon speaks, oldest first (never empty).
+fn spoken() -> &'static [u32] {
+    if cfg!(debug_assertions) {
+        spoken_from(std::env::var(ADVERTISE_ENV).ok().as_deref())
+    } else {
+        &ACCEPTED_HANDOFF
+    }
+}
+
+/// The refusal of `version` by a daemon that speaks `spoken`. For `[3]` this is exactly the
+/// text of the previous release, which the new side's fallback relies on.
+fn unsupported(version: u32, spoken: &[u32]) -> String {
+    let list = spoken
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" and ");
+    format!("{REFUSED_VERSION}{version} is not supported (this daemon speaks {list})")
+}
+
+/// The state a peer of handoff `version` gets for a session frozen with `state` (an envelope
+/// from this build): itself under 4, its version 1 payload under 3 (empty for any engine but
+/// alacritty: a blank screen there).
+fn state_for_peer(version: u32, state: &[u8]) -> Vec<u8> {
+    if version >= ENVELOPE_HANDOFF {
+        state.to_vec()
+    } else {
+        legacy_v1(state)
+    }
+}
+
+/// What a peer of handoff `version` gets in place of `state` when it does not fit a frame: a
+/// blank screen on the session's engine under 4 (an envelope with no bytes, so the engine is
+/// kept), empty bytes under 3.
+fn blank_for_peer(version: u32, state: &[u8]) -> Vec<u8> {
+    if version >= ENVELOPE_HANDOFF {
+        blank_state(engine_of(state).unwrap_or(EngineKind::Alacritty))
+    } else {
+        Vec::new()
+    }
 }
 
 /// One takeover at a time per process.
@@ -194,10 +272,9 @@ pub fn serve_takeover(
     handoff_version: u32,
     ctx: &TakeoverCtx<'_>,
 ) -> anyhow::Result<TakeoverOutcome> {
-    if handoff_version != HANDOFF_VERSION {
-        let reason = format!(
-            "handoff version {handoff_version} is not supported (this daemon speaks {HANDOFF_VERSION})"
-        );
+    let spoken = spoken();
+    if !spoken.contains(&handoff_version) {
+        let reason = unsupported(handoff_version, spoken);
         refuse(&conn, &reason);
         return Ok(TakeoverOutcome::Aborted(reason));
     }
@@ -213,7 +290,7 @@ pub fn serve_takeover(
         "takeover: handing over {} sessions",
         frozen.len()
     ));
-    match hand_over(&conn, ctx, &frozen) {
+    match hand_over(&conn, ctx, &frozen, handoff_version) {
         Ok(()) => {
             // The new daemon owns the sessions and waits for our exit (EOF on `conn`) to start
             // serving. Nothing fallible may run between here and the exit: a panic or a stuck
@@ -240,14 +317,16 @@ pub fn serve_takeover(
     }
 }
 
-/// Send everything and wait for `Adopted` naming exactly the sessions sent.
+/// Send everything in handoff `version` and wait for `Adopted` naming exactly the sessions
+/// sent.
 fn hand_over(
     conn: &UnixStream,
     ctx: &TakeoverCtx<'_>,
     frozen: &[(SessionInfo, Frozen)],
+    version: u32,
 ) -> anyhow::Result<()> {
     let begin = HandoffMsg::Begin {
-        handoff_version: HANDOFF_VERSION,
+        handoff_version: version,
         old_pid: std::process::id(),
         next_id: ctx.registry.next_id(),
         count: u32::try_from(frozen.len()).context("too many sessions")?,
@@ -257,10 +336,20 @@ fn hand_over(
     // otherwise keep us blocked, with every session frozen, forever.
     send(conn, &begin, &[ctx.lock, ctx.listener]).context("send Begin")?;
     for (info, f) in frozen {
+        let state = state_for_peer(version, &f.state);
+        let lost = engine_of(&f.state)
+            .filter(|&k| version < ENVELOPE_HANDOFF && k != EngineKind::Alacritty);
+        if let Some(kind) = lost {
+            log(format_args!(
+                "takeover: id={} runs on {}, which handoff {version} cannot carry; handing over a blank screen",
+                info.id,
+                kind.tag()
+            ));
+        }
         let mut msg = HandoffMsg::Session {
             info: info.clone(),
             pid: f.pid,
-            state: f.state.clone(),
+            state,
             leader_group_owned: f.leader_group_owned,
         };
         let mut frame = encode_frame(&msg)?;
@@ -272,14 +361,15 @@ fn hand_over(
             // plain cells of two screens at the largest size `clamp_size` allows (1000 columns,
             // 500,000 cells each). On Ghostty nothing is dropped past the history: a snapshot
             // with no history left goes out as it is (both screens, their cells' extras and up
-            // to 1 MiB of unfinished input), so this check is its only backstop.
-            log(format_args!(
-                "takeover: screen of id={} too large ({} bytes), handing over a blank one",
-                info.id,
-                f.state.len()
-            ));
+            // to 1 MiB of unfinished input), so this check is its only backstop. Under handoff
+            // 4 the blank screen still names the session's engine, which the adopter keeps.
             if let HandoffMsg::Session { state, .. } = &mut msg {
-                state.clear();
+                log(format_args!(
+                    "takeover: screen of id={} too large ({} bytes), handing over a blank one",
+                    info.id,
+                    state.len()
+                ));
+                *state = blank_for_peer(version, &f.state);
             }
             frame = encode_frame(&msg)?;
         }
@@ -447,9 +537,24 @@ fn release(sessions: Vec<(SessionInfo, Session)>) {
     }
 }
 
-/// New side: take over the daemon listening on `paths.socket()`. `Ok(None)` when no daemon
-/// is listening (the caller then starts normally). On success the old daemon has exited.
-pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> {
+/// How the old daemon answered a `Takeover`.
+enum Opening {
+    /// No daemon is listening.
+    Nobody,
+    /// It refused, keeping its sessions.
+    Refused(String),
+    /// It started handing over in the version asked for.
+    Begun {
+        conn: UnixStream,
+        fds: Vec<OwnedFd>,
+        next_id: SessionId,
+        count: u32,
+        epoch: u64,
+    },
+}
+
+/// Connect to `paths.socket()` and ask for a takeover in handoff `version`.
+fn open(paths: &Paths, build: &str, version: u32) -> anyhow::Result<Opening> {
     let socket = paths.socket();
     let mut conn = match UnixStream::connect(&socket) {
         Ok(c) => c,
@@ -459,34 +564,74 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            return Ok(None)
+            return Ok(Opening::Nobody)
         }
         Err(e) => return Err(e).with_context(|| format!("connect to {}", socket.display())),
     };
     let hello = encode_frame(&ClientMsg::Takeover {
-        handoff_version: HANDOFF_VERSION,
+        handoff_version: version,
         build: build.to_owned(),
     })?;
     conn.write_all(&hello).context("send Takeover")?;
 
     let (begin, fds) = recv(&conn, Some(step_timeout())).context("wait for Begin")?;
-    let (next_id, count, epoch) = match begin {
+    match begin {
         HandoffMsg::Begin {
             handoff_version,
             next_id,
             count,
             epoch,
             ..
-        } if handoff_version == HANDOFF_VERSION => (next_id, count, epoch),
+        } if handoff_version == version => Ok(Opening::Begun {
+            conn,
+            fds,
+            next_id,
+            count,
+            epoch,
+        }),
         HandoffMsg::Begin {
             handoff_version, ..
-        } => bail!("old daemon speaks handoff version {handoff_version}"),
-        HandoffMsg::Refused { reason } => bail!("takeover refused: {reason}"),
+        } => bail!("old daemon answered handoff version {version} with {handoff_version}"),
+        HandoffMsg::Refused { reason } => Ok(Opening::Refused(reason)),
         _ => bail!("expected Begin"),
+    }
+}
+
+/// New side: take over the daemon listening on `paths.socket()`. `Ok(None)` when no daemon
+/// is listening (the caller then starts normally). On success the old daemon has exited.
+pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> {
+    let spoken = spoken();
+    let newest = spoken[spoken.len() - 1];
+    let mut opening = open(paths, build, newest)?;
+    if let Opening::Refused(reason) = &opening {
+        // A daemon of the previous release refuses a newer version with its fixed text: ask
+        // once more in the version before. It refused before freezing anything, so nothing
+        // needs undoing.
+        let older = spoken.iter().rev().nth(1).copied();
+        if let Some(older) = older.filter(|_| reason.starts_with(REFUSED_VERSION)) {
+            log(format_args!(
+                "takeover: the old daemon refused handoff {newest} ({reason}); asking for {older}"
+            ));
+            opening = open(paths, build, older)?;
+        }
+    }
+    let (conn, fds, next_id, count, epoch) = match opening {
+        Opening::Nobody => return Ok(None),
+        Opening::Refused(reason) => bail!("takeover refused: {reason}"),
+        Opening::Begun {
+            conn,
+            fds,
+            next_id,
+            count,
+            epoch,
+        } => (conn, fds, next_id, count, epoch),
     };
     let [lock, listener]: [OwnedFd; 2] = fds
         .try_into()
         .map_err(|_| anyhow!("Begin must carry the lock and the listener"))?;
+    // A daemon that speaks only 3 (a test standing in for the previous release) restores
+    // version 1 states alone, as that release does.
+    let v1_only = newest < ENVELOPE_HANDOFF;
 
     // From here on the old daemon holds its own copies of every fd until it either exits
     // (handing over) or sends `Refused` (keeping its sessions). The connection closing
@@ -503,7 +648,7 @@ pub fn take_over(paths: &Paths, build: &str) -> anyhow::Result<Option<Adopted>> 
             listener: UnixListener::from(listener),
         }))
     };
-    if let Err(e) = receive_sessions(&conn, count, &mut sessions) {
+    if let Err(e) = receive_sessions(&conn, count, v1_only, &mut sessions) {
         if peer_gone(&e) {
             return commit(
                 sessions,
@@ -555,9 +700,12 @@ fn peer_gone(e: &anyhow::Error) -> bool {
         })
 }
 
+/// Adopt `count` sessions, paused. With `v1_only` (see [`ADVERTISE_ENV`]) any state but a
+/// version 1 payload is not restored, as in a daemon of handoff 3.
 fn receive_sessions(
     conn: &UnixStream,
     count: u32,
+    v1_only: bool,
     out: &mut Vec<(SessionInfo, Session)>,
 ) -> anyhow::Result<()> {
     for _ in 0..count {
@@ -574,6 +722,17 @@ fn receive_sessions(
         let [master]: [OwnedFd; 1] = fds
             .try_into()
             .map_err(|_| anyhow!("Session must carry one pty master"))?;
+        // `legacy_v1` gives back exactly a version 1 payload (or nothing), and differs from
+        // anything else.
+        let state = if v1_only && legacy_v1(&state) != state {
+            log(format_args!(
+                "takeover: screen of id={} not restored: a handoff 3 daemon reads only version 1 states",
+                info.id
+            ));
+            Vec::new()
+        } else {
+            state
+        };
         // Paused: nothing is read from the PTY until the handoff commits, so a rollback hands
         // back every byte of output the old daemon has not seen.
         let session = Session::adopt_paused(Frozen {
@@ -592,6 +751,11 @@ fn receive_sessions(
                 info.id
             ));
         }
+        log(format_args!(
+            "takeover: received id={} engine={}",
+            info.id,
+            session.engine().tag()
+        ));
         out.push((info, session));
     }
     match recv(conn, Some(step_timeout())).context("wait for End")?.0 {
@@ -603,6 +767,86 @@ fn receive_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version 2 state as `state::wrap` writes it (postcard: version, tag, bytes; each
+    /// length below 128 here, so one byte).
+    fn envelope(tag: &str, inner: &[u8]) -> Vec<u8> {
+        let mut v = vec![2, tag.len() as u8];
+        v.extend_from_slice(tag.as_bytes());
+        v.push(inner.len() as u8);
+        v.extend_from_slice(inner);
+        v
+    }
+
+    #[test]
+    fn envelope_helper_matches_the_term_crate() {
+        let tag = EngineKind::Ghostty.tag();
+        assert_eq!(envelope(tag, &[]), blank_state(EngineKind::Ghostty));
+        assert_eq!(engine_of(&envelope(tag, &[7])), Some(EngineKind::Ghostty));
+    }
+
+    #[test]
+    fn speaks_3_and_4_unless_told_to_stand_in_for_3() {
+        assert_eq!(ACCEPTED_HANDOFF, [3, 4]);
+        assert_eq!(spoken_from(None), &[3, 4]);
+        assert_eq!(spoken_from(Some("3")), &[3]);
+        assert_eq!(spoken_from(Some(" 3 ")), &[3]);
+        assert_eq!(spoken_from(Some("4")), &[3, 4]);
+        // Not a version this build has: ignored.
+        assert_eq!(spoken_from(Some("2")), &[3, 4]);
+        assert_eq!(spoken_from(Some("5")), &[3, 4]);
+        assert_eq!(spoken_from(Some("junk")), &[3, 4]);
+    }
+
+    /// D5: the new side falls back only on the previous release's exact refusal text.
+    #[test]
+    fn refusal_text_is_the_previous_releases() {
+        assert_eq!(
+            unsupported(4, &[3]),
+            "handoff version 4 is not supported (this daemon speaks 3)"
+        );
+        let r = unsupported(5, &ACCEPTED_HANDOFF);
+        assert_eq!(
+            r,
+            "handoff version 5 is not supported (this daemon speaks 3 and 4)"
+        );
+        assert!(r.starts_with(REFUSED_VERSION));
+    }
+
+    #[test]
+    fn v3_peer_gets_version_1_states() {
+        let alacritty = EngineKind::Alacritty.tag();
+        let ghostty = EngineKind::Ghostty.tag();
+        let v1 = [1u8, 9, 9];
+        assert_eq!(state_for_peer(3, &envelope(alacritty, &v1)), v1);
+        // A version 1 payload passes as it is; nothing stays nothing.
+        assert_eq!(state_for_peer(3, &v1), v1);
+        assert!(state_for_peer(3, &[]).is_empty());
+        // Ghostty, or an engine no build knows: a blank screen.
+        assert!(state_for_peer(3, &envelope(ghostty, &[5, 5])).is_empty());
+        assert!(state_for_peer(3, &envelope("other 1.0", &v1)).is_empty());
+    }
+
+    #[test]
+    fn v4_peer_gets_the_envelope() {
+        for tag in [EngineKind::Alacritty.tag(), EngineKind::Ghostty.tag()] {
+            let state = envelope(tag, &[1, 2, 3]);
+            assert_eq!(state_for_peer(4, &state), state);
+        }
+    }
+
+    /// A state too large for a frame: under 4 the blank keeps the engine, under 3 it is empty.
+    #[test]
+    fn too_large_fallback_keeps_the_engine_under_4() {
+        for kind in [EngineKind::Alacritty, EngineKind::Ghostty] {
+            let state = envelope(kind.tag(), &[1, 2, 3]);
+            let blank = blank_for_peer(4, &state);
+            assert_eq!(blank, blank_state(kind));
+            assert!(!blank.is_empty());
+            assert_eq!(engine_of(&blank), Some(kind));
+            assert!(blank_for_peer(3, &state).is_empty());
+        }
+    }
 
     /// Fix M2: the overrides exist for tests and may only shorten a timeout.
     #[test]

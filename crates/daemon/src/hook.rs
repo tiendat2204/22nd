@@ -16,8 +16,8 @@
 //! export them. Any value of these two names the spawn spec carries, or the daemon inherited,
 //! is removed, so a session that did not ask for hooks has neither and a client cannot choose
 //! a token. The token is forgotten when the session's child exits (or the session is killed);
-//! it does not survive a daemon takeover (`HANDOFF_VERSION` stays 3), so hooks of sessions
-//! adopted from an older daemon report nothing until they are respawned.
+//! it does not survive a daemon takeover (no `HANDOFF_VERSION` carries it, 4 included), so
+//! hooks of sessions adopted from an older daemon report nothing until they are respawned.
 //!
 //! A report is matched to its session by comparing the token with every live session's token
 //! (`HookToken::ct_eq`, constant time; an unknown token is dropped silently), then applied
