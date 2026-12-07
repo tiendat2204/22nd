@@ -246,6 +246,7 @@ impl Focusable for Root {
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders.fetch_add(1, Ordering::Relaxed);
+        crate::probe::count(crate::probe::Site::Root);
         // The frame boundary for the status marks' spinner (frames only while one animates).
         crate::kit::spinner::drive(cx);
         let theme = self.apply_theme(cx);

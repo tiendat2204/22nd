@@ -20,7 +20,6 @@
 //! `acct-band-field`. Rows follow the row kit (`add-account-btn-0`, `quota-btn-0`, …).
 
 use std::rc::Rc;
-use std::time::SystemTime;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -506,7 +505,7 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         busy: snap.busy.as_deref(),
         banner: snap.banner.as_deref(),
         problem: snap.problem.as_deref(),
-        now: SystemTime::now(),
+        now: crate::wall_clock::now(cx),
         options,
     };
     let drawn = plan(&model, snap.band);
@@ -1151,7 +1150,7 @@ mod tests {
             busy: None,
             banner: None,
             problem: None,
-            now: SystemTime::now(),
+            now: std::time::SystemTime::now(),
             options: QuotaOptions::default(),
         }
     }

@@ -26,7 +26,7 @@ pub enum AccountAction {
 }
 
 /// Everything the view needs to draw one tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolState {
     pub tool: Tool,
     pub accounts: Vec<Account>,

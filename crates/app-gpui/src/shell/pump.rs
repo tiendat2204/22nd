@@ -92,6 +92,9 @@ pub struct Pump {
     seen: Option<Seen>,
     /// What the Settings window's hooks read, last turn (it redraws when they change).
     settings_seen: Option<(UpdateState, DaemonRow)>,
+    /// What the Settings Accounts page draws from the panel, last turn (G11: it redraws only
+    /// when this changes, not on every turn).
+    accounts_seen: Option<AccountsSeen>,
     /// Turns run so far (tests).
     pub turns: u64,
 }
@@ -113,7 +116,9 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let now = cx.background_executor().now();
     let active = window.is_window_active();
     let settings_page = crate::settings_window::shown_page(cx);
-    let (tick, removed, seen, settings_now) = shell.core.with_mut(|core| {
+    let on_accounts = settings_page == Some(twenty2nd_core::settings_nav::Page::Accounts);
+    let minute = crate::wall_clock::minute(cx);
+    let (tick, removed, seen, settings_now, accounts_now) = shell.core.with_mut(|core| {
         core.refresh_prefs();
         // Settings is its own window here, never a sheet over this one.
         core.settings_shown(false, settings_page);
@@ -134,7 +139,14 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
             core.want_diff(&sel, active);
         }
         let settings_now = (core.updates.state(), core.daemon_row());
-        (tick, removed, Seen::of(core, active), settings_now)
+        let accounts_now = on_accounts.then(|| AccountsSeen::of(&core.accounts, minute));
+        (
+            tick,
+            removed,
+            Seen::of(core, active),
+            settings_now,
+            accounts_now,
+        )
     });
     // The Dock icon follows a changed pick or scheme even while nothing is drawn.
     shell.sync_icon();
@@ -147,9 +159,12 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         cx.defer(crate::settings_window::refresh);
     }
     // G9b: the Accounts page draws the panel, which this turn polled (jobs, quota reports).
-    if settings_page == Some(twenty2nd_core::settings_nav::Page::Accounts) {
+    // G11: only when what it draws changed (an idle page drew once per turn before), or the
+    // minute moved on (its reset times age; one frame a minute, like the status-line clock).
+    if accounts_now.is_some() && shell.pump.accounts_seen != accounts_now {
         cx.defer(crate::settings_window::refresh);
     }
+    shell.pump.accounts_seen = accounts_now;
     let effects = tick.effects.clone();
     let mut notify = changed || removed || !tick.messages.is_empty();
     if effects != Default::default() {
@@ -166,6 +181,38 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     schedule(shell, tick.repaint_after, now, window, cx);
     if notify {
         cx.notify();
+    }
+}
+
+/// What the Settings Accounts page reads from the panel (its `Snapshot`, the open band and
+/// the quota time), plus the wall-clock minute (its "resets in …" text ages): compared turn to
+/// turn with `PartialEq`, so the panel's fresh `HashMap`s compare by content, not order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AccountsSeen {
+    states: Vec<twenty2nd_core::accounts::view::ToolState>,
+    usage: Option<twenty2nd_core::accounts::screen::UsageModel>,
+    busy: Option<String>,
+    notice: Option<String>,
+    problem: Option<String>,
+    dialog: bool,
+    can_pick: bool,
+    quota_updated: Option<std::time::SystemTime>,
+    minute: u64,
+}
+
+impl AccountsSeen {
+    fn of(panel: &twenty2nd_core::accounts::panel::AccountsPanel, minute: u64) -> AccountsSeen {
+        AccountsSeen {
+            states: panel.states(),
+            usage: panel.usage_model(),
+            busy: panel.busy().map(str::to_owned),
+            notice: panel.screen_notice().map(str::to_owned),
+            problem: panel.problem().map(str::to_owned),
+            dialog: panel.has_dialog(),
+            can_pick: panel.can_pick(),
+            quota_updated: panel.quota_updated(),
+            minute,
+        }
     }
 }
 

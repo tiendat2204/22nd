@@ -174,7 +174,11 @@ pub fn open(cx: &mut App, page: Option<Page>) {
             match res {
                 Ok(h) => {
                     host.handle = Some(h);
-                    h.update(cx, |_, window, _| window.activate_window()).ok();
+                    h.update(cx, |_, window, _| {
+                        window.activate_window();
+                        crate::probe::print_window("settings", window);
+                    })
+                    .ok();
                 }
                 Err(e) => eprintln!("22nd-gpui: cannot open Settings: {e:#}"),
             }
@@ -469,6 +473,7 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::count(crate::probe::Site::Settings);
         let page = self.nav.borrow().page();
         if self.shown != Some(page) {
             self.shown = Some(page);

@@ -57,6 +57,18 @@ fn rig() -> (
     Arc<AccountsHome>,
     Arc<AtomicUsize>,
 ) {
+    rig_with(&[])
+}
+
+/// [`rig`] with more Claude accounts after `Work`.
+fn rig_with(
+    more: &[&str],
+) -> (
+    Harness,
+    tempfile::TempDir,
+    Arc<AccountsHome>,
+    Arc<AtomicUsize>,
+) {
     let mut h = Harness::new();
     h.open_rig();
     let dir = twenty2nd_core::test_env::tempdir();
@@ -67,6 +79,9 @@ fn rig() -> (
     ));
     home.install().unwrap();
     home.add(Tool::Claude, "Work", 0).unwrap();
+    for label in more {
+        home.add(Tool::Claude, label, 0).unwrap();
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let usage = Arc::new(UsageService::start(
         dir.path().join("usage-root"),
@@ -493,5 +508,59 @@ fn the_claude_section_carries_the_mcp_note() {
     assert_eq!(
         MCP_NOTE,
         "MCP servers: add them with the system account; 22nd copies them to every account."
+    );
+}
+
+/// G11 fix round 1: with four accounts (the panel's statuses are fresh `HashMap`s each turn)
+/// an idle Accounts page draws nothing; when the wall clock's minute moves on it draws again
+/// and its "resets in …" text has aged.
+#[test]
+fn an_idle_page_with_several_accounts_draws_only_when_the_minute_moves() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::SystemTime;
+    use twenty2nd_gpui::wall_clock::WallClock;
+    let (mut h, _dir, _home, _calls) = rig_with(&["Home", "Side", "Spare"]);
+    let base = SystemTime::now();
+    let shift = Rc::new(Cell::new(Duration::ZERO));
+    let moved = Rc::clone(&shift);
+    h.app(move |cx| cx.set_global(WallClock(Rc::new(move || base + moved.get()))));
+    h.wait_core("every account has a status", |c| {
+        c.accounts
+            .states()
+            .iter()
+            .any(|s| s.tool == Tool::Claude && s.accounts.len() == 4 && s.statuses.len() >= 4)
+    });
+    h.app(|cx| sw::open(cx, Some(Page::Accounts)));
+    let handle = settings_handle(&mut h).expect("Settings opened");
+    h.use_window(handle.into());
+    let v = view(&mut h);
+    h.settle();
+    h.settle();
+    let reset = |h: &mut Harness| drawn(h, &v).sections[0].blocks[0].bars[0].reset.clone();
+    let before = reset(&mut h);
+    assert!(before.starts_with("resets in 2h"), "{before:?}");
+    let frames = twenty2nd_gpui::probe::renders().settings;
+    for _ in 0..100 {
+        h.advance_synced(Duration::from_millis(100));
+    }
+    assert_eq!(
+        twenty2nd_gpui::probe::renders().settings,
+        frames,
+        "an idle page draws nothing, whatever order its maps iterate in"
+    );
+    // Ten minutes later (the next pump turn sees the new minute).
+    shift.set(Duration::from_secs(600));
+    for _ in 0..100 {
+        h.advance_synced(Duration::from_millis(100));
+    }
+    assert!(
+        twenty2nd_gpui::probe::renders().settings > frames,
+        "the minute drew it"
+    );
+    let after = reset(&mut h);
+    assert!(
+        after.starts_with("resets in 1h"),
+        "{after:?} (was {before:?})"
     );
 }
