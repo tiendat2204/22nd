@@ -574,14 +574,16 @@ impl DaemonRow {
 }
 
 /// The page history and the search; kept while the window is closed (it reopens on the
-/// page it showed), the search cleared on close. The gpui window's: its search covers
-/// [`extra_labels`] too.
+/// page it showed), the search cleared on close. Both windows use it: `default` (egui)
+/// searches [`Page::labels`]; [`Nav::with_extra_labels`] (gpui) adds [`extra_labels`].
 #[derive(Debug)]
 pub struct Nav {
     history: Vec<Page>,
     at: usize,
     /// The search as typed.
     query: String,
+    /// The search covers [`extra_labels`] too (the gpui window's rows).
+    extra: bool,
 }
 
 impl Default for Nav {
@@ -590,11 +592,29 @@ impl Default for Nav {
             history: vec![Page::Accounts],
             at: 0,
             query: String::new(),
+            extra: false,
         }
     }
 }
 
 impl Nav {
+    /// The gpui window's nav: its search also finds the rows only gpui draws.
+    pub fn with_extra_labels() -> Nav {
+        Nav {
+            extra: true,
+            ..Nav::default()
+        }
+    }
+
+    /// Some row of `page` this nav searches matches the normalised `query`.
+    fn hit(&self, page: Page, query: &str) -> bool {
+        if self.extra {
+            hit_with_extra(page, query)
+        } else {
+            page.hit(query)
+        }
+    }
+
     pub fn page(&self) -> Page {
         self.history[self.at]
     }
@@ -636,10 +656,10 @@ impl Nav {
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_owned();
         let query = normalize(q);
-        if query.is_empty() || hit_with_extra(self.page(), &query) {
+        if query.is_empty() || self.hit(self.page(), &query) {
             return;
         }
-        if let Some(first) = Page::ALL.into_iter().find(|p| hit_with_extra(*p, &query)) {
+        if let Some(first) = Page::ALL.into_iter().find(|p| self.hit(*p, &query)) {
             self.go(first);
         }
     }
@@ -649,7 +669,7 @@ impl Nav {
         let q = normalize(&self.query);
         Page::ALL
             .into_iter()
-            .map(|p| (p, hit_with_extra(p, &q)))
+            .map(|p| (p, self.hit(p, &q)))
             .collect()
     }
 }
@@ -988,7 +1008,7 @@ mod tests {
             ("blocked", Page::Notifications),
             ("undo", Page::Interface),
         ] {
-            let mut nav = Nav::default();
+            let mut nav = Nav::with_extra_labels();
             nav.set_query(q);
             assert_eq!(nav.page(), want, "{q}");
             let hits: Vec<Page> = nav
@@ -1001,6 +1021,23 @@ mod tests {
         }
         assert!(hit_with_extra(Page::Interface, "undo close"));
         assert!(!Page::Interface.hit("undo close"));
+    }
+
+    /// egui's nav (`default`) never jumps to a page for a row only gpui draws.
+    #[test]
+    fn egui_nav_ignores_the_gpui_rows() {
+        for q in [
+            "undo",
+            "sound",
+            "blocked",
+            "program activity",
+            "terminal notif",
+        ] {
+            let mut nav = Nav::default();
+            nav.set_query(q);
+            assert_eq!(nav.page(), Page::Accounts, "{q}");
+            assert!(nav.hits().iter().all(|(_, h)| !*h), "{q}");
+        }
     }
 
     #[test]

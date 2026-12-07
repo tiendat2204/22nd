@@ -833,6 +833,16 @@ fn search_finds_program_activity_rows() {
     );
     assert!(!h.has_element("row-claude"), "today's card is filtered out");
     assert!(!h.has_element("row-terminal-notifications"));
+    assert_eq!(
+        h.read_entity(&v, |v| v.drawn().hits),
+        5,
+        "the header and four state rows"
+    );
+    // "o" matches the title, three states and two channels: still one hit per row.
+    set_query(&mut h, &v, "o");
+    h.update_entity(&v, |v, w, cx| v.go(Page::Notifications, w, cx));
+    // Today's card ("Notifications", "Codex"), the grid (5), terminal notifications.
+    assert_eq!(h.read_entity(&v, |v| v.drawn().hits), 2 + 5 + 1);
     // A state or a channel finds the grid too.
     for q in ["blocked", "sound"] {
         set_query(&mut h, &v, q);

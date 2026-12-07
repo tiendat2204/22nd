@@ -78,7 +78,8 @@ pub fn install(data_root: &Path, cx: &mut App) {
     cx.set_global(Host {
         handle: None,
         opening: false,
-        nav: Rc::default(),
+        // The search also finds the rows only this window draws (`extra_labels`).
+        nav: Rc::new(RefCell::new(Nav::with_extra_labels())),
         data_root: data_root.to_owned(),
     });
     if cx.try_global::<SettingsHooks>().is_none() {

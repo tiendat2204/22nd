@@ -73,13 +73,18 @@ fn rex_rows(p: &mut PageCx, cx: &mut Context<SettingsView>) {
     card(p.rows, |rows, c| {
         // The grid is one piece: a search for its title, a state or a channel shows all of
         // it. Every label is asked about, so the search records them all.
+        let before = rows.hits;
         let mut shown = rows.shows(PROGRAM_ACTIVITY);
         for l in ACTIVITY_STATES.into_iter().chain(ACTIVITY_CHANNELS) {
             shown |= rows.shows(l);
         }
+        // `hits` counts rows shown: the header and the state rows, once each, however many
+        // labels matched.
+        rows.hits = before;
         if !shown {
             return;
         }
+        rows.hits += 1 + ACTIVITY_STATES.len();
         c.push(Some(header()));
         for (i, state) in ACTIVITY_STATES.into_iter().enumerate() {
             c.push(Some(state_row(i, state, &config.matrix)));
@@ -90,7 +95,7 @@ fn rex_rows(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         c.push(dropdown_row(
             rows,
             TERMINAL_NOTIFICATIONS,
-            Some("Notifications programs send (OSC 9 and 777)"),
+            Some("Notifications programs send (OSC 9 and 777); their sound follows Blocked"),
             || {
                 let labels: Vec<SharedString> = OSC_OPTIONS
                     .iter()
