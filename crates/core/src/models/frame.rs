@@ -213,10 +213,15 @@ pub fn toggle_slot_room(layout: &FrameLayout, p: Platform, lights: f32) -> Rect 
 /// The eye, ⌘ and + plates at the right end of the sidebar's title `cell`: three
 /// `TOGGLE_SIZE` plates 4 points apart, the last 8 points inside the cell's right rule (1 pt),
 /// vertically centred. `None` when they would touch the sidebar toggle (after `lights_room`
-/// of traffic lights): the sidebar is hidden or too narrow.
+/// of traffic lights): the sidebar is hidden or too narrow, or the cell is shorter than a plate
+/// (the Windows cell has no height). The frontend draws the plates with `TOGGLE_RADIUS`.
 pub fn title_tools_rects(cell: Rect, lights_room: f32) -> Option<[Rect; 3]> {
     const GAP: f32 = 4.0;
+    // The cell's 1 pt right rule plus 8 pt of air.
     const INSET: f32 = 8.0 + 1.0;
+    if cell.height() < TOGGLE_SIZE {
+        return None;
+    }
     let y = cell.center().y - TOGGLE_SIZE / 2.0;
     let last_x = cell.max.x - INSET - TOGGLE_SIZE;
     let at = |i: f32| {
@@ -270,13 +275,28 @@ mod tests {
                 let cell = r(0.0, 0.0, w, 36.0);
                 if let Some(t) = title_tools_rects(cell, lights) {
                     let slot = r(lights, 0.0, w, 36.0);
-                    assert!(t[0].min.x > toggle_rect(slot).max.x, "{w} {lights}");
+                    assert!(t[0].min.x >= toggle_rect(slot).max.x + 4.0, "{w} {lights}");
                     assert!(t[2].max.x <= w - 1.0);
                 }
                 w += 1.0;
             }
             assert!(title_tools_rects(r(0.0, 0.0, 120.0, 36.0), lights).is_none());
         }
+    }
+
+    #[test]
+    fn tools_fit_the_default_sidebar_and_flip_at_the_transition() {
+        for (lights, w) in [(62.0, 199.0), (76.0, 213.0)] {
+            assert!(title_tools_rects(r(0.0, 0.0, 300.0, 36.0), lights).is_some());
+            assert!(title_tools_rects(r(0.0, 0.0, w, 36.0), lights).is_some());
+            assert!(title_tools_rects(r(0.0, 0.0, w - 1.0, 36.0), lights).is_none());
+        }
+    }
+
+    #[test]
+    fn windows_title_cell_has_no_tools() {
+        let l = frame_layout_room(window(1440.0, 900.0), Platform::Windows, false, 36.0, 76.0);
+        assert!(title_tools_rects(l.title_cell, 76.0).is_none());
     }
 
     #[test]

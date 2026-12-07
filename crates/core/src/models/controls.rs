@@ -201,8 +201,8 @@ pub fn title_cell_tools(changes_dot: bool, p: Platform) -> [Tool; 3] {
         },
         Tool {
             icon: Icon::Plus,
-            // ⌘T opens the launcher, which is how a new tab starts: `NewTab` has no key of its own.
-            tip: tip("New tab", Command::OpenLauncher),
+            // `+` opens the launcher (⌘T), it does not run `Command::NewTab`.
+            tip: NEW_TAB_TIP.to_owned(),
             action: TabAction::New,
             dot: false,
         },
@@ -308,6 +308,6 @@ mod tests {
         assert!(t[0].dot && !t[1].dot && !t[2].dot);
         assert_eq!(t[0].tip, "Changes ⌘⇧C");
         assert_eq!(t[1].tip, "Open launcher ⌘T");
-        assert_eq!(t[2].tip, "New tab ⌘T");
+        assert_eq!(t[2].tip, NEW_TAB_TIP);
     }
 }
