@@ -125,8 +125,15 @@ pub enum Stop {
     Action,
 }
 
-/// The band's focus ring, in Tab order: its fields, then Cancel and the action.
-pub fn ring(d: &Dialog) -> Vec<Stop> {
+/// The band's focus ring, in Tab order: its fields, then Cancel and the action, each of the
+/// two only while it is enabled (a disabled plate takes no keyboard).
+pub fn ring(d: &Dialog, theme: &Theme) -> Vec<Stop> {
+    ring_of(d, &body(d, theme))
+}
+
+/// [`ring`] for the band `b` shows: Cancel needs `cancellable`; the action needs its foot
+/// enabled and not busy.
+fn ring_of(d: &Dialog, b: &Body) -> Vec<Stop> {
     let mut out = match d {
         Dialog::AddRepo { .. } => vec![Stop::Field(Field::Path)],
         Dialog::NewWorktree {
@@ -137,20 +144,30 @@ pub fn ring(d: &Dialog) -> Vec<Stop> {
         Dialog::NewWorktree { existing: true, .. } => vec![Stop::Field(Field::Filter)],
         Dialog::Delete { .. } | Dialog::Close { .. } => Vec::new(),
     };
-    out.extend([Stop::Cancel, Stop::Action]);
+    if b.cancellable {
+        out.push(Stop::Cancel);
+    }
+    if b.foot.enabled && b.foot.busy.is_none() {
+        out.push(Stop::Action);
+    }
     out
 }
 
 /// The stop after (`back`: before) `current` on `ring`; from outside the ring, its first
-/// (`back`: last) stop.
-pub fn walk(ring: &[Stop], current: Option<Stop>, back: bool) -> Stop {
+/// (`back`: last) stop; none when the ring is empty.
+pub fn walk(ring: &[Stop], current: Option<Stop>, back: bool) -> Option<Stop> {
     let n = ring.len();
-    match current.and_then(|c| ring.iter().position(|s| *s == c)) {
-        Some(i) if back => ring[(i + n - 1) % n],
-        Some(i) => ring[(i + 1) % n],
-        None if back => ring[n - 1],
-        None => ring[0],
+    if n == 0 {
+        return None;
     }
+    Some(
+        match current.and_then(|c| ring.iter().position(|s| *s == c)) {
+            Some(i) if back => ring[(i + n - 1) % n],
+            Some(i) => ring[(i + 1) % n],
+            None if back => ring[n - 1],
+            None => ring[0],
+        },
+    )
 }
 
 /// Which dialog the band's fields belong to: its kind and its target (the repo, the
@@ -797,17 +814,52 @@ mod tests {
             Stop::Cancel,
             Stop::Action,
         ];
+        let f = |c, back| walk(&r, c, back);
         assert_eq!(
-            walk(&r, Some(Stop::Field(Field::Name)), false),
-            Stop::Field(Field::Base)
+            f(Some(Stop::Field(Field::Name)), false),
+            Some(Stop::Field(Field::Base))
+        );
+        assert_eq!(f(Some(Stop::Action), false), Some(Stop::Field(Field::Name)));
+        assert_eq!(f(Some(Stop::Field(Field::Name)), true), Some(Stop::Action));
+        assert_eq!(f(None, false), Some(Stop::Field(Field::Name)));
+        assert_eq!(f(None, true), Some(Stop::Action));
+        assert_eq!(walk(&[], None, false), None);
+    }
+
+    fn add_repo(input: &str) -> Dialog {
+        Dialog::AddRepo {
+            fresh: true,
+            input: input.to_owned(),
+            error: None,
+            busy: None,
+        }
+    }
+
+    #[test]
+    fn the_ring_skips_disabled_stops() {
+        let th = dark();
+        // Nothing typed: the action is disabled, so Tab never lands on it.
+        assert_eq!(
+            ring(&add_repo(""), th),
+            [Stop::Field(Field::Path), Stop::Cancel]
         );
         assert_eq!(
-            walk(&r, Some(Stop::Action), false),
-            Stop::Field(Field::Name)
+            ring(&add_repo("~/x"), th),
+            [Stop::Field(Field::Path), Stop::Cancel, Stop::Action]
         );
-        assert_eq!(walk(&r, Some(Stop::Field(Field::Name)), true), Stop::Action);
-        assert_eq!(walk(&r, None, false), Stop::Field(Field::Name));
-        assert_eq!(walk(&r, None, true), Stop::Action);
+        let d = add_repo("~/x");
+        // A running job: no Cancel, no action; only the field.
+        let mut b = body(&d, th);
+        b.cancellable = false;
+        b.foot.busy = Some("adding…");
+        assert_eq!(ring_of(&d, &b), [Stop::Field(Field::Path)]);
+        // Busy alone drops the action; not cancellable alone drops Cancel.
+        let mut b = body(&d, th);
+        b.foot.busy = Some("adding…");
+        assert_eq!(ring_of(&d, &b), [Stop::Field(Field::Path), Stop::Cancel]);
+        let mut b = body(&d, th);
+        b.cancellable = false;
+        assert_eq!(ring_of(&d, &b), [Stop::Field(Field::Path), Stop::Action]);
     }
 
     #[test]

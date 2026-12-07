@@ -22,7 +22,7 @@ Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/relea
 ## Features
 
 - **Terminals that outlive the app.** A daemon (`22nd-daemon`) owns every shell. Quit the app, reopen it: tabs, splits and scrollback come back. Rebuilding or replacing the app upgrades a running daemon in place without restarting terminals.
-- **Repos and worktrees.** Sidebar with branch, dirty count, ahead/behind and agent state (RUN / WAIT / IDLE) per worktree; create and safely delete worktrees.
+- **Repos and worktrees.** Sidebar with branch, dirty count and agent state (RUN / WAIT / IDLE) per worktree (ahead/behind of the focused pane's branch is in the status line); create and safely delete worktrees.
 - **Tab groups (⌘\ and ⌘⇧\).** Split the workspace into groups, each with its own tab bar; drag tabs between groups. Closing a group merges its tabs into the neighbour.
 - **Launcher (⌘T or ⌘K).** Fuzzy quick-open for tabs, worktrees, commands, and new Terminal / Claude / Codex tabs with a chosen account.
 - **Find (⌘F).** Searches the whole scrollback of a pane, with highlights and a match counter.
@@ -100,7 +100,20 @@ scripts/bundle.sh                    # writes target/bundle/22nd.app
 scripts/bundle.sh --install          # also copies it to /Applications (replaces only a 22nd bundle)
 ```
 
-Because the bundle is not notarised, a downloaded copy needs right-click, Open the first time. Options for `bundle.sh`: `--out DIR`, `--install-dir DIR`, `--no-sign`, `--bin-dir DIR`, `--icon FILE`.
+Because the bundle is not notarised, a downloaded copy needs right-click, Open the first time. Options for `bundle.sh`: `--frontend egui|gpui`, `--out DIR`, `--install-dir DIR`, `--no-sign`, `--bin-dir DIR`, `--icon FILE`.
+
+### The gpui frontend (macOS, in testing)
+
+`crates/app-gpui` is a second macOS frontend, `22nd-gpui`, drawn with [gpui](https://github.com/zed-industries/zed) over the same core, data root and daemon. It is its own Cargo workspace (egui and gpui cannot share a build), so build it through its wrapper, which puts every gpui build in one shared target directory (`$GPUI_TARGET_DIR`, default `~/.cache/22nd-gpui-target`):
+
+```sh
+crates/app-gpui/scripts/cargo.sh build --release   # builds 22nd-gpui
+crates/app-gpui/scripts/run.sh                     # builds and runs it with its daemon on a temp data root
+crates/app-gpui/scripts/run.sh --real-home         # the real data root (quit the egui 22nd first)
+scripts/bundle.sh --frontend gpui                  # target/bundle/22nd.app running 22nd-gpui
+```
+
+The gpui bundle has the same bundle id, daemon, icon, licences and signing as the egui one; only `Contents/MacOS/22nd-gpui` (and `CFBundleExecutable`) differ. The default stays `egui` until the owner signs off the parity check. Only one frontend runs at a time on a data root: each refuses to start while the other is open. Known gaps (VoiceOver, Option-as-Meta, Windows and the accepted differences from egui) are in [`crates/app-gpui/KNOWN-GAPS.md`](crates/app-gpui/KNOWN-GAPS.md); the parity record is [`docs/handoff/gpui-parity.md`](docs/handoff/gpui-parity.md).
 
 The build produces two binaries:
 

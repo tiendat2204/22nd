@@ -555,7 +555,7 @@ pub fn info_row(
     // (review A10).
     let label_w = text_w(ui, label, font.clone());
     let room = (ui.available_width() - 2.0 * PAD_X - GAP - label_w).max(40.0);
-    let value = crate::sidebar::fit(ui.painter(), value, font.clone(), room);
+    let value = crate::draw::fit_width(ui.painter(), value, font.clone(), room);
     let galley = ui.painter().layout_no_wrap(value, font, t().dim);
     let r = row_frame(ui, rows, label, sub, galley.size());
     ui.painter().galley(r.control.min, galley, t().dim);

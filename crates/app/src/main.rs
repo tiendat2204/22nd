@@ -211,9 +211,7 @@ fn take_instance_lock(root: &std::path::Path) -> Option<twenty2nd_core::instance
 /// failing open, so a log that cannot be written is ignored.
 fn fail_open_log(root: &std::path::Path, message: &str) {
     use std::io::Write as _;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = twenty2nd_core::models::clock::now_unix();
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

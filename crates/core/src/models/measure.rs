@@ -42,21 +42,32 @@ pub fn fit_width(m: &dyn Measure, s: &str, style: TextStyle, max_w: f32) -> Stri
 
 /// [`fit_width`] with the width given by `width`, for a frontend measuring in a font that is not
 /// one of the [`TextStyle`]s.
+///
+/// Whole when it fits; else the longest proper prefix plus `…` that fits (a binary search, the
+/// width growing with the prefix); `…` alone when only it fits; empty when not even `…` does.
 pub fn fit_width_by(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
     if width(s) <= max_w {
         return s.to_owned();
     }
-    // Largest char count whose ellipsized form fits (the width grows with the count).
-    let (mut lo, mut hi) = (1, s.chars().count());
+    let with_tail = |n: usize| -> String {
+        let mut out: String = s.chars().take(n).collect();
+        out.push('…');
+        out
+    };
+    if width("…") > max_w {
+        return String::new();
+    }
+    // Largest prefix length n < len whose `prefix…` fits; n = 0 is known to fit.
+    let (mut lo, mut hi) = (0, s.chars().count().saturating_sub(1));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if width(&ellipsize(s, mid)) <= max_w {
+        if width(&with_tail(mid)) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    ellipsize(s, lo)
+    with_tail(lo)
 }
 
 /// `s` cut from the left (`…tail`) so it is at most `max_w` wide in `style` (whole when it fits;
@@ -137,5 +148,69 @@ mod tests {
             fit_left(&Fixed, "日本語のパス", TextStyle::Body, 21.0),
             "…パス"
         );
+    }
+
+    /// The linear search egui's sidebar used: longest proper prefix plus `…` that fits.
+    fn linear(s: &str, max_w: f32, w: &dyn Fn(&str) -> f32) -> String {
+        if w(s) <= max_w {
+            return s.to_owned();
+        }
+        let chars: Vec<char> = s.chars().collect();
+        for n in (0..chars.len()).rev() {
+            let t: String = chars[..n].iter().copied().chain(Some('…')).collect();
+            if w(&t) <= max_w {
+                return t;
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn fit_width_tiny_rooms() {
+        let w = |s: &str| 7.0 * s.chars().count() as f32;
+        // A 1-char string that does not fit becomes `…` when that fits.
+        assert_eq!(fit_width_by("x", 3.0, w), "");
+        assert_eq!(fit_width_by("x", 7.0, w), "x");
+        let wide = |s: &str| if s == "x" { 20.0 } else { w(s) };
+        assert_eq!(fit_width_by("x", 10.0, wide), "…");
+        // Narrower than `…`: empty.
+        assert_eq!(fit_width_by("abc", 5.0, w), "");
+        assert_eq!(fit_width_by("abc", 0.0, w), "");
+        assert_eq!(fit_width_by("", -1.0, w), "");
+    }
+
+    #[test]
+    fn fit_width_matches_the_linear_search() {
+        // Per-char advances: narrow ASCII, wider marks-bearing Vietnamese, double-width CJK.
+        let w = |s: &str| {
+            s.chars()
+                .map(|c| match c {
+                    '…' => 6.0,
+                    c if c.is_ascii() => 5.0 + (c as u32 % 3) as f32,
+                    c if (c as u32) < 0x3000 => 7.5,
+                    _ => 13.0,
+                })
+                .sum::<f32>()
+        };
+        let strings = [
+            "",
+            "x",
+            "main",
+            "feat/very-long-branch-name",
+            "Dự án 1 — một cái tên dài",
+            "Đường dẫn tới thư mục làm việc",
+            "日本語のパスと名前",
+            "mix 日本 và tiếng Việt ok",
+        ];
+        for s in strings {
+            for step in 0..=120 {
+                let max_w = step as f32 * 3.0 - 6.0;
+                assert_eq!(
+                    fit_width_by(s, max_w, w),
+                    linear(s, max_w, &w),
+                    "{s:?} in {max_w}"
+                );
+            }
+        }
     }
 }
