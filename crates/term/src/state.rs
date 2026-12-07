@@ -1,8 +1,14 @@
 //! Terminal state export/import for handing a live session to another process.
 //!
-//! The payload (postcard) carries both grids with scrollback, the cursors, the mode bits that
+//! The state (postcard) is an [`Envelope`] ([`STATE_VERSION`] 2): the version, the tag of the
+//! engine that wrote it ([`EngineKind::tag`]) and that engine's own bytes. `import` dispatches
+//! on the tag to an engine this build has, and still reads a bare version 1 payload (the
+//! alacritty payload below, as a v3 handoff sends it).
+//!
+//! The alacritty payload carries both grids with scrollback, the cursors, the mode bits that
 //! programs set and the title. Not carried (healed by the resize nudge after a takeover): the
-//! scroll region, OSC colour overrides, the kitty keyboard stack, tab stops and charsets.
+//! scroll region, OSC colour overrides, the kitty keyboard stack, tab stops and charsets. The
+//! Ghostty bytes are a libghostty-vt snapshot plus the title (`engine/ghostty/state.rs`).
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
@@ -14,7 +20,7 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::alacritty::{term_config, AlacrittyEngine, Dims};
-use crate::engine::TermEngine;
+use crate::engine::{EngineKind, TermEngine};
 use crate::session::EventProxy;
 
 /// Largest grid a session runs, in cells. Mirrors `twenty2nd_proto::MAX_CELLS` (term does not
@@ -38,8 +44,179 @@ pub const MAX_ROLLBACK_STATE_BYTES: usize = 4 * MAX_STATE_BYTES;
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 const ALACRITTY: &str = "alacritty_terminal 0.26.0";
 
-/// Version of the payload; `import` rejects any other.
-pub const STATE_VERSION: u32 = 1;
+/// Version of the state format: 2 is the engine-tagged [`Envelope`]. `import` also reads
+/// [`V1_VERSION`] (a bare alacritty payload) and rejects any other.
+pub const STATE_VERSION: u32 = 2;
+
+/// Version of the alacritty payload, also the whole state format before the envelope.
+pub const V1_VERSION: u32 = 1;
+
+/// The state: which engine wrote it, and that engine's own bytes (for alacritty exactly a
+/// version 1 payload). `version` must stay the first field: `import` reads it alone first.
+#[derive(Serialize, Deserialize)]
+struct Envelope<'a> {
+    version: u32,
+    /// [`EngineKind::tag`] of the writer.
+    engine: &'a str,
+    bytes: &'a [u8],
+}
+
+/// Bytes postcard uses for `n` as a varint (a length prefix).
+pub(crate) fn varint_len(n: usize) -> usize {
+    let mut n = n as u64;
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Bytes an envelope tagged `tag` adds around inner bytes of at most `max` bytes.
+fn overhead(tag: &str, max: usize) -> usize {
+    // version (one byte for 2), the tag with its length, the inner bytes' length.
+    varint_len(STATE_VERSION as usize) + varint_len(tag.len()) + tag.len() + varint_len(max)
+}
+
+/// `inner` (bytes of the engine tagged `tag`) in an envelope.
+fn wrap(tag: &str, inner: &[u8]) -> anyhow::Result<Vec<u8>> {
+    postcard::to_stdvec(&Envelope {
+        version: STATE_VERSION,
+        engine: tag,
+        bytes: inner,
+    })
+    .context("encode terminal state envelope")
+}
+
+/// The state of `engine` in an envelope, trimmed to fit `budget` (`None`: keep everything);
+/// also says whether anything was dropped. The budget bounds the whole envelope; like the
+/// engines' own export it is a target, not a failure (see [`export_v1_within`]).
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn export_within(
+    engine: &mut dyn TermEngine,
+    title: Option<&str>,
+    budget: Option<usize>,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let tag = engine.kind().tag();
+    let inner_budget = budget.map(|b| b.saturating_sub(overhead(tag, b)));
+    let (inner, trimmed) = engine.export_within(title, inner_budget)?;
+    Ok((wrap(tag, &inner)?, trimmed))
+}
+
+/// The whole state of `engine` in an envelope, if that is at most `cap` bytes (`None` past
+/// it, without encoding more than `cap` allows).
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn export_whole(
+    engine: &mut dyn TermEngine,
+    title: Option<&str>,
+    cap: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let tag = engine.kind().tag();
+    let Some(inner_cap) = cap.checked_sub(overhead(tag, cap)) else {
+        return Ok(None);
+    };
+    match engine.export_whole(title, inner_cap)? {
+        Some(inner) => wrap(tag, &inner).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The version a state starts with.
+fn version_of(state: &[u8]) -> Option<u32> {
+    postcard::take_from_bytes::<u32>(state).ok().map(|(v, _)| v)
+}
+
+/// The envelope of a version 2 state.
+fn envelope_of(state: &[u8]) -> Option<Envelope<'_>> {
+    (version_of(state)? == STATE_VERSION)
+        .then(|| postcard::from_bytes(state).ok())
+        .flatten()
+}
+
+/// Which engine wrote `state`: a version 1 payload is alacritty's; an envelope names its
+/// engine (`None` for a tag no build of this version knows, such as another libghostty-vt).
+/// Says nothing about whether this build can run that engine ([`EngineKind::available`]).
+pub fn engine_of(state: &[u8]) -> Option<EngineKind> {
+    match version_of(state)? {
+        V1_VERSION => Some(EngineKind::Alacritty),
+        STATE_VERSION => {
+            let env = envelope_of(state)?;
+            [EngineKind::Alacritty, EngineKind::Ghostty]
+                .into_iter()
+                .find(|k| k.tag() == env.engine)
+        }
+        _ => None,
+    }
+}
+
+/// `state` as a version 1 payload, for a peer that reads only that (handoff 3): an
+/// alacritty envelope gives its inner bytes, a version 1 payload itself; anything else
+/// (a Ghostty state, an unknown tag or version, nothing) gives empty bytes, which the peer
+/// restores as a blank screen.
+pub fn legacy_v1(envelope: &[u8]) -> Vec<u8> {
+    match version_of(envelope) {
+        Some(V1_VERSION) => envelope.to_vec(),
+        Some(STATE_VERSION) => envelope_of(envelope)
+            .filter(|env| env.engine == EngineKind::Alacritty.tag())
+            .map(|env| env.bytes.to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// `state` holds no screen: empty, or an envelope with no inner bytes (a state the sender
+/// could not fit; the engine tag is still worth keeping). The adopter starts blank, with no
+/// restore error.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn is_blank(state: &[u8]) -> bool {
+    state.is_empty() || envelope_of(state).is_some_and(|env| env.bytes.is_empty())
+}
+
+/// The tags of the engines this build runs, for errors.
+fn available_tags() -> String {
+    [EngineKind::Alacritty, EngineKind::Ghostty]
+        .into_iter()
+        .filter(|k| k.available())
+        .map(EngineKind::tag)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Rebuild an engine from a state: a version 1 payload (alacritty), or an envelope whose tag
+/// is an engine this build has. Returns the engine and the saved title. An envelope from any
+/// other engine fails with `terminal state from {tag}, this build runs {tags}`.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn import(
+    bytes: &[u8],
+    sink: EventProxy,
+) -> anyhow::Result<(Box<dyn TermEngine>, Option<String>)> {
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes).context("terminal state version")?;
+    match version {
+        V1_VERSION => import_alacritty(bytes, sink),
+        STATE_VERSION => {
+            let env: Envelope<'_> =
+                postcard::from_bytes(bytes).context("decode terminal state envelope")?;
+            if env.engine == EngineKind::Alacritty.tag() {
+                return import_alacritty(env.bytes, sink);
+            }
+            #[cfg(all(feature = "ghostty", target_os = "macos"))]
+            if env.engine == EngineKind::Ghostty.tag() {
+                let (engine, title) = crate::engine::ghostty::state::import(env.bytes, sink)
+                    .with_context(|| format!("terminal state from {}", env.engine))?;
+                return Ok((Box::new(engine), title));
+            }
+            bail!(
+                "terminal state from {}, this build runs {}",
+                env.engine,
+                available_tags()
+            )
+        }
+        _ => bail!(
+            "unsupported terminal state version {version} (expected {V1_VERSION} or \
+             {STATE_VERSION})"
+        ),
+    }
+}
 
 /// A cursor without its charsets (not serializable; programs that use them re-select).
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
@@ -74,8 +251,8 @@ impl CursorState {
     }
 }
 
-/// `version` and `alacritty` must stay the first fields: `import` checks them alone before
-/// decoding the rest.
+/// The alacritty payload (version 1). `version` and `alacritty` must stay the first fields:
+/// `import_v1` checks them alone before decoding the rest.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 #[derive(Serialize, Deserialize)]
 struct Payload {
@@ -95,10 +272,10 @@ struct Payload {
     title: Option<String>,
 }
 
-/// [`export_within`] with the [`MAX_STATE_BYTES`] budget.
+/// [`export_v1_within`] with the [`MAX_STATE_BYTES`] budget.
 #[cfg(test)]
-pub(crate) fn export<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    export_within(term, title, Some(MAX_STATE_BYTES)).map(|(bytes, _)| bytes)
+pub(crate) fn export_v1<T>(term: &mut Term<T>, title: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    export_v1_within(term, title, Some(MAX_STATE_BYTES)).map(|(bytes, _)| bytes)
 }
 
 /// The payload for `term`: copies of its grids, cursors and modes. Leaves `term` as it was
@@ -120,7 +297,7 @@ fn payload<T>(term: &mut Term<T>, title: Option<&str>) -> Payload {
     };
     let active = alt.as_ref().unwrap_or(&primary);
     Payload {
-        version: STATE_VERSION,
+        version: V1_VERSION,
         alacritty: ALACRITTY.to_owned(),
         cols: cols as u32,
         rows: rows as u32,
@@ -137,7 +314,7 @@ fn payload<T>(term: &mut Term<T>, title: Option<&str>) -> Payload {
 /// The whole state, nothing dropped, but only if it encodes to at most `cap` bytes (`None`
 /// past it). It is measured before it is encoded, so no buffer over `cap` is allocated.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
-pub(crate) fn export_whole<T>(
+pub(crate) fn export_v1_whole<T>(
     term: &mut Term<T>,
     title: Option<&str>,
     cap: usize,
@@ -162,7 +339,7 @@ pub(crate) fn export_whole<T>(
 /// (hyperlinks, combining marks, underline colours) are dropped. Then it is returned as is (a
 /// 1000x500 grid in both screens can exceed [`MAX_STATE_BYTES`]); export never fails for size.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
-pub(crate) fn export_within<T>(
+pub(crate) fn export_v1_within<T>(
     term: &mut Term<T>,
     title: Option<&str>,
     budget: Option<usize>,
@@ -260,15 +437,16 @@ fn check_grid(grid: &Grid<Cell>, cols: usize, rows: usize, which: &str) -> anyho
     Ok(())
 }
 
-/// Rebuild a `Term` from `export`'s bytes. Returns the term and the saved title.
+/// Rebuild a `Term` from an alacritty payload (version 1). Returns the term and the saved
+/// title.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
-pub(crate) fn import<T: EventListener>(
+pub(crate) fn import_v1<T: EventListener>(
     bytes: &[u8],
     listener: T,
 ) -> anyhow::Result<(Term<T>, Option<String>)> {
     let (version, _) = postcard::take_from_bytes::<u32>(bytes).context("terminal state version")?;
-    if version != STATE_VERSION {
-        bail!("unsupported terminal state version {version} (expected {STATE_VERSION})");
+    if version != V1_VERSION {
+        bail!("unsupported alacritty state version {version} (expected {V1_VERSION})");
     }
     let (_, rest) = postcard::take_from_bytes::<u32>(bytes).context("terminal state version")?;
     let (layout, _) = postcard::take_from_bytes::<String>(rest).context("terminal state layout")?;
@@ -314,13 +492,14 @@ pub(crate) fn import<T: EventListener>(
     Ok((term, p.title))
 }
 
-/// [`import`] as a session's engine: the rows-scrolled count starts at the restored history.
+/// [`import_v1`] as a session's engine: the rows-scrolled count starts at the restored
+/// history.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
-pub(crate) fn import_engine(
+fn import_alacritty(
     bytes: &[u8],
     sink: EventProxy,
 ) -> anyhow::Result<(Box<dyn TermEngine>, Option<String>)> {
-    let (term, title) = import(bytes, sink)?;
+    let (term, title) = import_v1(bytes, sink)?;
     let history = term.grid().history_size() as u64;
     Ok((Box::new(AlacrittyEngine::from_term(term, history)), title))
 }
@@ -331,6 +510,7 @@ mod tests {
     use alacritty_terminal::term::Config;
 
     use super::*;
+    use crate::engine::conformance::test_sink;
 
     fn term_after(bytes: &[u8]) -> Term<VoidListener> {
         let mut term = Term::new(Config::default(), &Dims { cols: 20, rows: 5 }, VoidListener);
@@ -344,8 +524,8 @@ mod tests {
             b"\x1b[?25l\x1b[?1h\x1b=\x1b[?1004h\x1b[?1002h\x1b[?1006h\x1b[?1007l\x1b[?7l\x1b[4h\
               \x1b[3;4r\x1b[2;7H\x1b[31;1m",
         );
-        let bytes = export(&mut term, None).expect("export");
-        let (back, title) = import(&bytes, VoidListener).expect("import");
+        let bytes = export_v1(&mut term, None).expect("export");
+        let (back, title) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(title, None);
         assert_eq!(back.mode(), term.mode());
         assert_eq!(back.grid().cursor.point, term.grid().cursor.point);
@@ -356,7 +536,7 @@ mod tests {
     fn export_leaves_alt_screen_term_unchanged() {
         let mut term = term_after(b"base\x1b[?1049h\x1b[HALT");
         let point = term.grid().cursor.point;
-        export(&mut term, None).expect("export");
+        export_v1(&mut term, None).expect("export");
         assert!(term.mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(term.grid().cursor.point, point);
         assert_eq!(term.grid()[Line(0)][Column(0)].c, 'A');
@@ -365,13 +545,13 @@ mod tests {
     #[test]
     fn rejects_mismatched_grid() {
         let mut term = term_after(b"x");
-        let mut bytes = export(&mut term, None).expect("export");
+        let mut bytes = export_v1(&mut term, None).expect("export");
         // cols follows the version and layout header: claim 21 columns for a 20-column grid.
-        let at = postcard::to_stdvec(&STATE_VERSION).expect("encode").len()
+        let at = postcard::to_stdvec(&V1_VERSION).expect("encode").len()
             + postcard::to_stdvec(ALACRITTY).expect("encode").len();
         assert_eq!(bytes[at], 20);
         bytes[at] = 21;
-        let err = import(&bytes, VoidListener).err().expect("must fail");
+        let err = import_v1(&bytes, VoidListener).err().expect("must fail");
         assert!(format!("{err:#}").contains("grid"), "{err:#}");
     }
 
@@ -403,9 +583,9 @@ mod tests {
             parser.advance(&mut term, &out);
         }
         assert!(term.grid().history_size() >= 9_000);
-        let bytes = export(&mut term, None).expect("export");
+        let bytes = export_v1(&mut term, None).expect("export");
         assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
-        let (back, _) = import(&bytes, VoidListener).expect("import");
+        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
         // The newest output survives; only the oldest history was dropped.
         let last = back.grid().screen_lines() as i32 - 2;
         let line: String = (0..5)
@@ -443,9 +623,9 @@ mod tests {
         }
         Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, &out);
         assert_eq!(term.grid().history_size(), 0);
-        let bytes = export(&mut term, None).expect("export");
+        let bytes = export_v1(&mut term, None).expect("export");
         assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
-        let (back, _) = import(&bytes, VoidListener).expect("import");
+        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(back.grid()[Line(0)][Column(0)].c, 'a');
         assert_eq!(
             back.grid()[Line(29)][Column(98)].c,
@@ -457,12 +637,12 @@ mod tests {
     #[test]
     fn export_whole_keeps_everything_or_nothing() {
         let mut term = term_after(&b"line\r\n".repeat(300));
-        let full = export_whole(&mut term, None, MAX_ROLLBACK_STATE_BYTES)
+        let full = export_v1_whole(&mut term, None, MAX_ROLLBACK_STATE_BYTES)
             .expect("export")
             .expect("fits");
-        let (back, _) = import(&full, VoidListener).expect("import");
+        let (back, _) = import_v1(&full, VoidListener).expect("import");
         assert_eq!(back.grid().history_size(), term.grid().history_size());
-        let none = export_whole(&mut term, None, full.len() - 1).expect("export");
+        let none = export_v1_whole(&mut term, None, full.len() - 1).expect("export");
         assert!(none.is_none(), "a state over the cap is not kept");
     }
 
@@ -470,11 +650,13 @@ mod tests {
     fn small_state_keeps_full_history() {
         let mut term = term_after(&b"line\r\n".repeat(300));
         let history = term.grid().history_size();
-        let bytes = export(&mut term, None).expect("export");
-        let (back, _) = import(&bytes, VoidListener).expect("import");
+        let bytes = export_v1(&mut term, None).expect("export");
+        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(back.grid().history_size(), history);
     }
 
+    /// The tag in the envelope and the layout name inside its v1 payload both name the
+    /// alacritty_terminal of Cargo.lock.
     #[test]
     fn header_names_the_alacritty_version_in_cargo_lock() {
         let lock =
@@ -489,19 +671,195 @@ mod tests {
             .find_map(|l| l.strip_prefix("version = \""))
             .and_then(|v| v.strip_suffix('"'))
             .expect("version line");
-        assert_eq!(ALACRITTY, format!("alacritty_terminal {version}"));
+        let want = format!("alacritty_terminal {version}");
+        assert_eq!(ALACRITTY, want);
+        let mut e = alacritty_engine(b"x");
+        let (state, _) = export_within(&mut e, None, None).expect("export");
+        let env = envelope(&state);
+        assert_eq!(env.engine, want);
+        // The v1 layout name follows the payload's version, at the start of the inner bytes.
+        let (version, rest) = postcard::take_from_bytes::<u32>(env.bytes).expect("version");
+        assert_eq!(version, V1_VERSION);
+        let (layout, _) = postcard::take_from_bytes::<String>(rest).expect("layout");
+        assert_eq!(layout, want);
+    }
+
+    fn alacritty_engine(bytes: &[u8]) -> AlacrittyEngine {
+        let mut e = AlacrittyEngine::new(crate::screen::Size { cols: 20, rows: 5 }, test_sink());
+        e.write(bytes);
+        e
+    }
+
+    fn envelope(bytes: &[u8]) -> Envelope<'_> {
+        postcard::from_bytes(bytes).expect("an envelope")
+    }
+
+    fn forged(tag: &str, inner: &[u8]) -> Vec<u8> {
+        postcard::to_stdvec(&Envelope {
+            version: STATE_VERSION,
+            engine: tag,
+            bytes: inner,
+        })
+        .expect("encode")
+    }
+
+    #[test]
+    fn envelope_round_trip_alacritty() {
+        assert_eq!(STATE_VERSION, 2);
+        let mut e = alacritty_engine(b"one\r\ntwo\x1b[31m red");
+        let (inner, _) = e.export_within(Some("t"), None).expect("inner");
+        let (state, trimmed) = export_within(&mut e, Some("t"), Some(MAX_STATE_BYTES)).unwrap();
+        assert!(!trimmed);
+        let env = envelope(&state);
+        assert_eq!(env.version, 2);
+        assert_eq!(env.engine, EngineKind::Alacritty.tag());
+        assert_eq!(
+            env.bytes,
+            &inner[..],
+            "the envelope carries the v1 payload as is"
+        );
+        assert_eq!(engine_of(&state), Some(EngineKind::Alacritty));
+        let (back, title) = import(&state, test_sink()).expect("import");
+        assert_eq!(back.kind(), EngineKind::Alacritty);
+        assert_eq!(title.as_deref(), Some("t"));
+        assert_eq!(back.snapshot(), e.snapshot());
+        let whole = export_whole(&mut e, Some("t"), usize::MAX)
+            .unwrap()
+            .expect("fits");
+        assert_eq!(whole, state);
+        assert_eq!(
+            export_whole(&mut e, Some("t"), whole.len()).unwrap(),
+            Some(whole.clone())
+        );
+        assert_eq!(
+            export_whole(&mut e, Some("t"), whole.len() - 1).unwrap(),
+            None
+        );
+    }
+
+    /// The budget bounds the envelope, header included.
+    #[test]
+    fn envelope_fits_the_budget() {
+        // Wide and long enough that alacritty really drops rows (it keeps up to 1000 freed
+        // rows cached, and those still serialize).
+        let size = crate::screen::Size {
+            cols: 250,
+            rows: 24,
+        };
+        let mut e = AlacrittyEngine::new(size, test_sink());
+        for i in 0..3_000u32 {
+            let text: String = (0..240)
+                .map(|j| char::from(b'a' + ((i + j) % 26) as u8))
+                .collect();
+            e.write(format!("\x1b[38;2;{};80;9m{i:05}{text}\r\n", i % 256).as_bytes());
+        }
+        let (whole, trimmed) = export_within(&mut e, None, None).unwrap();
+        assert!(!trimmed);
+        let (same, trimmed) = export_within(&mut e, None, Some(whole.len())).unwrap();
+        assert!(
+            !trimmed,
+            "a budget of exactly the envelope's size drops nothing"
+        );
+        assert_eq!(same, whole);
+        let budget = whole.len() / 2;
+        let (state, trimmed) = export_within(&mut e, None, Some(budget)).unwrap();
+        assert!(trimmed);
+        assert!(state.len() <= budget, "{} > {budget}", state.len());
+        let (back, _) = import(&state, test_sink()).expect("import");
+        assert!(back.history_size() < e.history_size());
+    }
+
+    #[test]
+    fn v1_bytes_still_import() {
+        let mut e = alacritty_engine(b"from v1\x1b]2;x\x07");
+        let (v1, _) = e.export_within(Some("v1 title"), None).expect("v1");
+        assert_eq!(postcard::take_from_bytes::<u32>(&v1).unwrap().0, V1_VERSION);
+        assert_eq!(engine_of(&v1), Some(EngineKind::Alacritty));
+        let (back, title) = import(&v1, test_sink()).expect("import v1");
+        assert_eq!(back.kind(), EngineKind::Alacritty);
+        assert_eq!(title.as_deref(), Some("v1 title"));
+        assert_eq!(back.snapshot(), e.snapshot());
+    }
+
+    #[test]
+    fn legacy_v1_unwraps_alacritty_and_blanks_ghostty() {
+        let mut e = alacritty_engine(b"legacy");
+        let (inner, _) = e.export_within(None, None).unwrap();
+        let (state, _) = export_within(&mut e, None, None).unwrap();
+        assert_eq!(legacy_v1(&state), inner);
+        assert_eq!(legacy_v1(&inner), inner, "v1 bytes pass through");
+        let ghostty = forged(EngineKind::Ghostty.tag(), b"snapshot bytes");
+        assert_eq!(engine_of(&ghostty), Some(EngineKind::Ghostty));
+        assert!(legacy_v1(&ghostty).is_empty());
+        let other = forged("libghostty-vt 1.0.1 snapshot v1", b"snapshot bytes");
+        assert_eq!(engine_of(&other), None);
+        assert!(legacy_v1(&other).is_empty());
+        assert!(legacy_v1(&[]).is_empty());
+        assert_eq!(engine_of(&[]), None);
+        let unknown = postcard::to_stdvec(&99u32).unwrap();
+        assert!(legacy_v1(&unknown).is_empty());
+        assert_eq!(engine_of(&unknown), None);
+    }
+
+    /// An envelope with no inner bytes (a state too large to send) restores as a blank
+    /// terminal on its engine.
+    #[test]
+    fn empty_envelope_is_blank() {
+        assert!(is_blank(&[]));
+        assert!(is_blank(&forged(EngineKind::Alacritty.tag(), &[])));
+        assert!(is_blank(&forged(EngineKind::Ghostty.tag(), &[])));
+        assert!(!is_blank(&forged(EngineKind::Ghostty.tag(), b"x")));
+        let mut e = alacritty_engine(b"x");
+        let (v1, _) = e.export_within(None, None).unwrap();
+        assert!(!is_blank(&v1));
+    }
+
+    /// Review Focus 2: a ghostty state reaching a build without the ghostty engine fails with
+    /// the tag named (the session then starts blank on alacritty and keeps the child).
+    #[cfg(not(all(feature = "ghostty", target_os = "macos")))]
+    #[test]
+    fn ghostty_state_without_ghostty_starts_blank() {
+        let state = forged(EngineKind::Ghostty.tag(), b"a libghostty-vt snapshot");
+        let err = import(&state, test_sink()).err().expect("must fail");
+        let err = format!("{err:#}");
+        assert_eq!(
+            err,
+            "terminal state from libghostty-vt 1.0.2 snapshot v1, this build runs \
+             alacritty_terminal 0.26.0"
+        );
+    }
+
+    #[test]
+    fn unknown_engine_is_rejected_by_name() {
+        let state = forged("libghostty-vt 1.0.1 snapshot v1", b"bytes");
+        let err = format!(
+            "{:#}",
+            import(&state, test_sink()).err().expect("must fail")
+        );
+        assert!(
+            err.starts_with("terminal state from libghostty-vt 1.0.1 snapshot v1, this build runs alacritty_terminal 0.26.0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_version() {
+        let err = import(&postcard::to_stdvec(&3u32).unwrap(), test_sink())
+            .err()
+            .expect("must fail");
+        assert!(format!("{err:#}").contains("state version 3"), "{err:#}");
     }
 
     #[test]
     fn rejects_other_alacritty_layout() {
         let mut term = term_after(b"x");
-        let bytes = export(&mut term, None).expect("export");
+        let bytes = export_v1(&mut term, None).expect("export");
         let (_, rest) = postcard::take_from_bytes::<u32>(&bytes).expect("version");
         let (_, rest) = postcard::take_from_bytes::<String>(rest).expect("layout");
-        let mut forged = postcard::to_stdvec(&STATE_VERSION).expect("encode");
+        let mut forged = postcard::to_stdvec(&V1_VERSION).expect("encode");
         forged.extend(postcard::to_stdvec("alacritty_terminal 0.0.1").expect("encode"));
         forged.extend_from_slice(rest);
-        let err = import(&forged, VoidListener).err().expect("must fail");
+        let err = import_v1(&forged, VoidListener).err().expect("must fail");
         assert!(
             format!("{err:#}").contains("alacritty_terminal 0.0.1"),
             "{err:#}"

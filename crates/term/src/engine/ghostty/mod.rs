@@ -26,7 +26,7 @@ use crate::session::EventProxy;
 
 mod history;
 mod render;
-mod state;
+pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +56,9 @@ pub(crate) struct GhosttyEngine {
     fx: *mut Effects,
     /// Spots `CSI 3 J` (clear the scrollback), which no callback reports.
     clears: ClearScan,
+    /// Rows the count had reached before this engine: the restored history of an imported
+    /// terminal (plan D3: the count starts there), 0 for a new one. Added to GE6's count.
+    restored: u64,
 }
 
 // SAFETY: the handle has no thread affinity: libghostty-vt creates no threads, runs callbacks
@@ -100,19 +103,31 @@ impl GhosttyEngine {
                 size.rows
             );
         }
+        // SAFETY: `t` was just created and is used by nothing else.
+        let engine = unsafe { GhosttyEngine::wrap(t, sink) };
+        // From here on Drop frees both, also when an option below fails.
+        engine.configure()?;
+        Ok(engine)
+    }
+
+    /// Take ownership of the terminal `t` (a new one, or one a snapshot decoder restored),
+    /// with no options set yet: [`configure`](Self::configure) gives it those and the
+    /// callbacks. Dropping the engine frees `t`.
+    ///
+    /// # Safety
+    /// `t` is a live terminal that nothing else frees or uses while the engine does.
+    unsafe fn wrap(t: ffi::GhosttyTerminal, sink: EventProxy) -> GhosttyEngine {
         let fx = Box::into_raw(Box::new(Effects {
             sink,
             hold: Cell::new(None),
             epoch: Cell::new(0),
         }));
-        // From here on Drop frees both, also when an option below fails.
-        let engine = GhosttyEngine {
+        GhosttyEngine {
             t,
             fx,
             clears: ClearScan::default(),
-        };
-        engine.configure()?;
-        Ok(engine)
+            restored: 0,
+        }
     }
 
     /// The options every terminal gets (plan, Global Constraints) and the callbacks.
@@ -153,6 +168,18 @@ impl GhosttyEngine {
         let bg = color(palette::DEFAULT_BG);
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, ptr_of(&fg))?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, ptr_of(&bg))?;
+        // A snapshot (state.rs) of a terminal whose last write stopped inside a sequence needs
+        // that sequence's bytes, which are kept only while tracking is on. A restored terminal
+        // already tracks with this limit (the decoder retains its continuation); setting it
+        // again might drop the restored one, so only a terminal without it sets it.
+        let keep = state::CONTINUATION_MAX_BYTES;
+        // SAFETY: CONTINUATION_MAX_BYTES outputs a `size_t`.
+        if unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES, 0usize) } != keep {
+            self.set(
+                ffi::GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                ptr_of(&keep),
+            )?;
+        }
         Ok(())
     }
 
@@ -309,7 +336,7 @@ impl TermEngine for GhosttyEngine {
     }
 
     fn rows_scrolled(&self) -> u64 {
-        history::rows_scrolled(self)
+        self.restored + history::rows_scrolled(self)
     }
 
     /// Bumped by a full reset (RIS) and a scrollback clear (`CSI 3 J`), which drop history,

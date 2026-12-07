@@ -318,6 +318,15 @@ pub struct Session {
 impl Session {
     /// Spawn `cmd` on a new PTY of `size` (clamped to at least 2x1) and start reading its output.
     pub fn spawn(cmd: CommandSpec, size: Size) -> anyhow::Result<Session> {
+        Session::spawn_on(cmd, size, EngineKind::Alacritty)
+    }
+
+    /// [`spawn`](Self::spawn) on the engine `kind`.
+    pub(crate) fn spawn_on(
+        cmd: CommandSpec,
+        size: Size,
+        kind: EngineKind,
+    ) -> anyhow::Result<Session> {
         let size = normalize(size);
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -351,8 +360,7 @@ impl Session {
         drop(pair.slave);
         drop(pair.master);
 
-        let parts =
-            Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None)))?;
+        let parts = Parts::new(|proxy| Ok((new_engine(kind, size, proxy)?, None)))?;
         Session::start(master, parts, Some(child), pid, None, false)
     }
 
@@ -392,8 +400,9 @@ impl Session {
         let exit = self.exited();
         let leader_group_owned = self.leader_group_owned();
         let title = self.title();
-        // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
-        // blank screen rather than lose (and kill) the child.
+        // Encoding in-memory grids cannot realistically fail (a Ghostty snapshot can, in theory:
+        // see `engine/ghostty/state.rs`); if it ever does, hand over a blank screen rather than
+        // lose (and kill) the child. Both states are engine-tagged envelopes (state v2).
         //
         // When the wire state had to be trimmed, the untrimmed state is kept for a rollback in
         // this process, but only if it fits `MAX_ROLLBACK_STATE_BYTES` whole: its encoding is
@@ -403,10 +412,11 @@ impl Session {
         // encode, so no buffer on this path is larger than its cap.
         let (state, local_state) = {
             let mut term = lock(&self.term);
-            match term.export_within(title.as_deref(), Some(state::MAX_STATE_BYTES)) {
+            let term: &mut dyn TermEngine = &mut **term;
+            match state::export_within(term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
                 Ok((state, true)) => {
                     let cap = state::MAX_ROLLBACK_STATE_BYTES;
-                    let full = term.export_whole(title.as_deref(), cap);
+                    let full = state::export_whole(term, title.as_deref(), cap);
                     (state, full.ok().flatten())
                 }
                 Ok((state, false)) => (state, None),
@@ -447,9 +457,11 @@ impl Session {
     /// adopted session that is not the child's parent reports its exit code as unknown; one
     /// that is (the process that spawned it takes it back) reaps it and reports the code.
     ///
-    /// An empty `state` starts a blank terminal of the PTY's current size. A state that cannot
-    /// be restored (other version or alacritty build, corrupt bytes) does the same: the child
-    /// is kept and the reason is available from [`Session::state_restore_error`].
+    /// An empty `state` (or an envelope with no bytes) starts a blank terminal of the PTY's
+    /// current size. A state that cannot be restored (other version, engine or alacritty
+    /// build, corrupt bytes) does the same: the child is kept and the reason is available from
+    /// [`Session::state_restore_error`]. The blank terminal runs the engine the state names
+    /// when this build has it, else alacritty.
     ///
     /// If this fails, `frozen.master` is closed: the old side must still hold its own copy
     /// (see [`Frozen`]) so the child is not hung up.
@@ -483,15 +495,24 @@ impl Session {
             leader_group_owned,
         } = frozen;
         let state = local_state.unwrap_or(state);
+        let kind = state::engine_of(&state)
+            .filter(|k| k.available())
+            .unwrap_or(EngineKind::Alacritty);
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
-            Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None)))
+            Parts::new(|proxy| {
+                // A blank engine of the tagged kind cannot realistically fail; alacritty
+                // keeps the child if it ever does.
+                let engine = new_engine(kind, size, proxy.clone())
+                    .or_else(|_| new_engine(EngineKind::Alacritty, size, proxy))?;
+                Ok((engine, None))
+            })
         };
         let mut restore_error = None;
-        let parts = if state.is_empty() {
+        let parts = if state::is_blank(&state) {
             blank(master.as_fd())?
         } else {
-            match Parts::new(|proxy| state::import_engine(&state, proxy)) {
+            match Parts::new(|proxy| state::import(&state, proxy)) {
                 Ok(parts) => parts,
                 Err(e) => {
                     restore_error = Some(format!("{e:#}"));
@@ -1181,6 +1202,55 @@ mod tests {
         assert_eq!(a.cwd(), None);
         assert!(a.take_notices().is_empty());
         assert_eq!(a.report_gen(), 0);
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    /// A Ghostty session handed over comes back on Ghostty, with its screen and title; the
+    /// state names the engine.
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    #[test]
+    fn adopted_session_keeps_engine() {
+        let s = Session::spawn_on(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r"printf '\033]2;gt\007one\r\ntwo \033[31mred\033[0m'; read -r x; printf 'got:%s' $x; read -r x".into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+            EngineKind::Ghostty,
+        )
+        .expect("spawn on ghostty");
+        assert_eq!(s.engine(), EngineKind::Ghostty);
+        let red = |s: &Session| {
+            let scr = s.screen();
+            scr.cells.iter().any(|c| c.ch == 'r') && s.title().as_deref() == Some("gt")
+        };
+        wait_until("the screen", || red(&s));
+        let before = s.screen();
+        let frozen = s.freeze().expect("freeze");
+        let pid = frozen.pid;
+        assert_eq!(state::engine_of(&frozen.state), Some(EngineKind::Ghostty));
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.state_restore_error(), None);
+        assert_eq!(a.engine(), EngineKind::Ghostty);
+        assert_eq!(a.title().as_deref(), Some("gt"));
+        assert_eq!(a.screen(), before);
+        a.write(b"yo\n").unwrap();
+        wait_until("the child's reply", || {
+            a.screen().cells.chunks(80).any(|row| {
+                row.iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .contains("got:yo")
+            })
+        });
         drop(a);
         // SAFETY: reap our own child, which the adopted session's drop signals.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
