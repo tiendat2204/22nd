@@ -330,3 +330,38 @@ fn idle_with_settings_on_accounts_stays_flat() {
     }
     assert_eq!(twenty2nd_gpui::probe::renders(), all, "nothing renders");
 }
+
+/// Undo Close (on in gpui): ⌘W parks the pane's session and the pane goes; ⇧⌘T brings it
+/// back beside its neighbour with the same session, which nothing killed.
+#[test]
+fn close_pane_then_cmd_shift_t_brings_it_back() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    h.wait_core("two panes", |c| {
+        c.pending_spawns.is_empty() && c.infos.len() == 2
+    });
+    h.settle();
+    let panes = |c: &WorkspaceCore| {
+        let sel = c.layout.selected.as_ref().unwrap();
+        c.layout.worktrees[sel]
+            .active_tab()
+            .unwrap()
+            .leaves()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+    };
+    let before = h.core(panes);
+    assert_eq!(before.len(), 2);
+    h.core_mut(|c| c.close_pane());
+    h.wait_core("parked", |c| !c.undo.busy() && c.undo.len() == 1);
+    h.settle();
+    assert_eq!(h.core(panes), before[..1]);
+    h.keys("cmd-shift-t");
+    h.wait_core("reopened", |c| !c.undo.busy() && c.undo.is_empty());
+    h.settle();
+    assert_eq!(h.core(panes), before);
+    assert_eq!(stopped(&h), vec![before[1]], "parked once, never killed");
+    assert!(!h.backend().calls().contains(&Call::Kill(before[1])));
+}

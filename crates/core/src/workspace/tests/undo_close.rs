@@ -3,10 +3,12 @@
 //! daemon, a deleted worktree) behaves.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use twenty2nd_proto::SessionId;
-use twenty2nd_term::Exit;
+use twenty2nd_client::{Backend, ConnectionState, Wakeup};
+use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_term::{Exit, Screen, Size};
 
 use super::rig::Rig;
 use crate::commands::Command;
@@ -247,6 +249,12 @@ fn undo_after_ttl_reports_gone() {
 fn worktree_delete_never_parks() {
     let mut r = rig();
     r.select("/r/app-x");
+    // A pane closed earlier is parked: the delete stops it too.
+    r.command(Command::SplitRight);
+    let closed = r.tab_sessions()[1];
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.parks(), vec![closed]);
+    assert_eq!(r.core.undo.len(), 1);
     let ids = r.all_sessions();
     assert!(!ids.is_empty());
     // A frontend that draws the dialog: tick, then apply what its jobs finished.
@@ -281,7 +289,8 @@ fn worktree_delete_never_parks() {
     for id in ids {
         assert!(r.kills().contains(&id));
     }
-    assert!(r.parks().is_empty());
+    assert!(r.kills().contains(&closed), "the parked pane was stopped");
+    assert_eq!(r.parks(), vec![closed], "nothing parked by the delete");
     assert_eq!(r.core.undo.len(), 0);
 }
 
@@ -320,4 +329,209 @@ fn new_epoch_clears_undo() {
         .calls()
         .iter()
         .any(|c| matches!(c, Call::Unpark(_))));
+}
+
+#[test]
+fn undo_twice_restores_split_order() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let before = r.tab();
+    let [_, b, c] = r.tab_sessions()[..] else {
+        panic!("a | b | c")
+    };
+    assert_eq!(before.focused_session(), Some(c));
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.tab().focused_session(), Some(b));
+    r.close_and_wait(|r| r.core.close_pane());
+    r.undo();
+    r.undo();
+    assert_eq!(
+        r.tab().root,
+        before.root,
+        "a | b | c, same panes and ratios"
+    );
+}
+
+#[test]
+fn undo_restores_tab_closed_down_to_last_pane() {
+    let mut r = rig();
+    r.command(Command::NewTab);
+    r.command(Command::SplitDown);
+    let before = r.tab();
+    let tabs = r.wt().focused_group().tabs.len();
+    // The second pane, then the tab's last one (the tab goes with it).
+    r.close_and_wait(|r| r.core.close_pane());
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.wt().focused_group().tabs.len(), tabs - 1);
+    assert_eq!(r.core.undo.len(), 2);
+    r.undo();
+    r.undo();
+    assert_eq!(r.wt().focused_group().tabs.len(), tabs);
+    assert_eq!(r.tab().root, before.root);
+    assert!(r.kills().is_empty());
+}
+
+#[test]
+fn layout_only_worktree_comes_back() {
+    let mut r = rig();
+    // A worktree the snapshot does not know (only the layout does), whose directory exists.
+    let dir = crate::test_env::tempdir();
+    let path = dir.path().to_path_buf();
+    r.core.select(&path);
+    r.core.new_tab();
+    r.settle();
+    let [id] = r.tab_sessions()[..] else {
+        panic!("one pane")
+    };
+    r.close_and_wait(|r| r.core.close_pane());
+    assert!(
+        !r.core.layout.worktrees.contains_key(&path),
+        "its entry went with its last tab"
+    );
+    r.undo();
+    assert!(r.kills().is_empty(), "{:?}", r.message());
+    assert_eq!(r.core.layout.selected.as_deref(), Some(path.as_path()));
+    assert_eq!(r.tab_sessions(), vec![id]);
+}
+
+#[test]
+fn undo_while_parking_waits_for_the_park() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    let sessions = r.tab_sessions();
+    r.core.close_pane();
+    // ⇧⌘T before the park has answered.
+    r.run(Command::UndoClose);
+    assert_ne!(r.message(), "Nothing to undo");
+    r.until(|c| !c.undo.busy());
+    r.settle();
+    assert_eq!(r.tab_sessions(), sessions);
+    assert_eq!(r.core.undo.len(), 0);
+}
+
+#[test]
+fn eviction_past_the_session_cap_kills() {
+    let mut r = rig();
+    // Nine two-pane tabs: 18 sessions, past `MAX_PARKED` (16).
+    let mut closed = Vec::new();
+    for _ in 0..9 {
+        r.command(Command::NewTab);
+        r.command(Command::SplitRight);
+        closed.push(r.tab_sessions());
+        let i = r.wt().focused_group().active;
+        r.close_and_wait(|r| r.core.close_tab(Some(i)));
+    }
+    r.until(|c| c.closing.is_empty());
+    assert_eq!(r.kills(), closed[0], "the oldest tab's sessions are killed");
+    assert_eq!(r.core.undo.len(), 8);
+}
+
+/// The fake daemon, but `unpark` fails with a timeout (not "no such session").
+struct UnparkTimesOut(Arc<dyn Backend>);
+
+impl Backend for UnparkTimesOut {
+    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        self.0.spawn(spec, size)
+    }
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        self.0.sessions()
+    }
+    fn attach(&self, id: SessionId) -> anyhow::Result<()> {
+        self.0.attach(id)
+    }
+    fn detach(&self, id: SessionId) {
+        self.0.detach(id)
+    }
+    fn write(&self, id: SessionId, bytes: &[u8]) -> anyhow::Result<()> {
+        self.0.write(id, bytes)
+    }
+    fn resize(&self, id: SessionId, size: Size) -> anyhow::Result<()> {
+        self.0.resize(id, size)
+    }
+    fn scroll(&self, id: SessionId, lines: i32) -> anyhow::Result<()> {
+        self.0.scroll(id, lines)
+    }
+    fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        self.0.kill(id)
+    }
+    fn screen(&self, id: SessionId) -> Option<Screen> {
+        self.0.screen(id)
+    }
+    fn info(&self, id: SessionId) -> Option<SessionInfo> {
+        self.0.info(id)
+    }
+    fn detail(&self, id: SessionId) -> Option<SessionDetail> {
+        self.0.detail(id)
+    }
+    fn park(&self, id: SessionId, ttl: Duration) -> anyhow::Result<()> {
+        self.0.park(id, ttl)
+    }
+    fn unpark(&self, _id: SessionId) -> anyhow::Result<()> {
+        anyhow::bail!("the daemon did not answer in time")
+    }
+    fn connection(&self) -> ConnectionState {
+        self.0.connection()
+    }
+    fn set_wakeup(&self, f: Wakeup) {
+        self.0.set_wakeup(f)
+    }
+}
+
+#[test]
+fn unpark_error_keeps_the_item() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    let sessions = r.tab_sessions();
+    r.close_and_wait(|r| r.core.close_pane());
+    let real = Arc::clone(&r.core.scoped);
+    r.core.scoped = Arc::new(UnparkTimesOut(Arc::clone(&real)));
+    r.undo();
+    assert!(
+        r.message().starts_with("could not reopen "),
+        "{}",
+        r.message()
+    );
+    assert_eq!(r.core.undo.len(), 1, "back on the stack");
+    assert_eq!(r.tab_sessions(), sessions[..1]);
+    // The daemon answers again: ⇧⌘T reopens it.
+    r.core.scoped = real;
+    r.undo();
+    assert_eq!(r.tab_sessions(), sessions);
+}
+
+#[test]
+fn partial_tab_unpark_restores_what_came_back() {
+    let mut r = rig();
+    r.command(Command::NewTab);
+    r.command(Command::SplitRight);
+    let [a, b] = r.tab_sessions()[..] else {
+        panic!("two panes")
+    };
+    r.close_and_wait(|r| r.core.close_tab(None));
+    assert_eq!(r.core.undo.len(), 1);
+    // The daemon reaped one of them meanwhile.
+    lock(&r.backend.parked).remove(&a);
+    r.undo();
+    assert_eq!(r.tab_sessions(), vec![b]);
+    assert!(!r.message().ends_with(" is gone"), "{}", r.message());
+}
+
+#[test]
+fn close_band_says_closes_with_undo_on() {
+    let mut r = rig();
+    r.agent(r.tab_sessions()[0], twenty2nd_proto::AgentState::Running);
+    r.core.request_close_pane();
+    let Some(Dialog::Close { undo_secs, .. }) = r.core.dialog else {
+        panic!("the band")
+    };
+    assert_eq!(undo_secs, 30);
+    // Off (egui): the band says the agents stop.
+    let mut r = Rig::new();
+    r.agent(r.tab_sessions()[0], twenty2nd_proto::AgentState::Running);
+    r.core.request_close_pane();
+    let Some(Dialog::Close { undo_secs, .. }) = r.core.dialog else {
+        panic!("the band")
+    };
+    assert_eq!(undo_secs, 0);
 }

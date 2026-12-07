@@ -193,6 +193,18 @@ fn close_band_keeps_its_target_when_tabs_shift() {
         vec![ids[1]],
         "only the tab the band was opened for"
     );
+    // Undo Close is on in gpui: parked, not killed.
+    let parks: Vec<SessionId> = h
+        .backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Park(id, _) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parks, vec![ids[1]]);
+    assert!(kills(&h).is_empty());
 }
 
 #[test]

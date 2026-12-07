@@ -115,6 +115,34 @@ pub fn close_message(agents: usize) -> String {
     format!("{agents} agent(s) running here will be stopped.")
 }
 
+/// The Close band's words (gpui): what the line says, the key hint and the button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseCopy {
+    pub message: String,
+    pub hint: &'static str,
+    pub label: String,
+}
+
+/// The Close band for a tab (or a pane) with `agents` running. With Undo Close on
+/// (`undo_secs` > 0) closing parks them, so it does not say they stop; otherwise today's copy.
+pub fn close_copy(tab: bool, agents: usize, undo_secs: u32) -> CloseCopy {
+    let what = if tab { "tab" } else { "pane" };
+    if undo_secs == 0 {
+        return CloseCopy {
+            message: close_message(agents),
+            hint: "esc cancels · enter stops and closes",
+            label: format!("stop & close {what}"),
+        };
+    }
+    CloseCopy {
+        message: format!(
+            "{agents} agent(s) running here. Closes it. ⇧⌘T within {undo_secs}s to reopen."
+        ),
+        hint: "esc cancels · enter closes",
+        label: format!("close {what}"),
+    }
+}
+
 /// Sessions shown in `wt`'s panes.
 pub fn layout_sessions(layout: &LayoutFile, wt: &Path) -> Vec<SessionId> {
     layout
@@ -709,5 +737,16 @@ mod tests {
         };
         assert!(close_needs_confirm(&[AgentStatus::default(), claude]));
         assert_eq!(close_message(2), "2 agent(s) running here will be stopped.");
+        assert_eq!(close_copy(true, 2, 0).message, close_message(2));
+        assert_eq!(close_copy(true, 2, 0).label, "stop & close tab");
+        let on = close_copy(false, 1, 30);
+        assert_eq!(
+            on.message,
+            "1 agent(s) running here. Closes it. ⇧⌘T within 30s to reopen."
+        );
+        assert_eq!(
+            (on.hint, on.label.as_str()),
+            ("esc cancels · enter closes", "close pane")
+        );
     }
 }
