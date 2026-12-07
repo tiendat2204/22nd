@@ -12,9 +12,9 @@ the X1 brief, the X1a–X1h task reports and the session handoff
   so you can still find it when lines move.
 - The Rex parity batch (E1–E7, F1–F7, 2026-12-07 night) added G44–G85. Its references point at gpui-port f3cf7b6
   and its sources are in `.superpowers/sdd/rex-parity-2/`.
-- F3 and F5 (merged later that night) added G86–G97, and Rex parity batch G (2026-12-08 night) added G98–G117. Their
-  references point at gpui-port 7516397. Batch G's sources are in `.superpowers/sdd/rex-parity-3/`. Task names G1–G8
-  there are not gap ids G01–G08 here.
+- F3 and F5 (merged later that night) added G86–G97, and Rex parity batch G (2026-12-08 night) added G98–G129. Their
+  references point at gpui-port 7516397, except tasks G3 and G8 (G118–G129), which point at df7f802. Batch G's
+  sources are in `.superpowers/sdd/rex-parity-3/`. Task names G1–G8 there are not gap ids G01–G08 here.
 - The gaps of the gpui frontend itself (accessibility, IME, gpui limits) are in
   `crates/app-gpui/KNOWN-GAPS.md`.
 - The task reports cited here (`task-<ID>-report.md`) are in `.superpowers/sdd/2026-12-07-rex-adopt/`.
@@ -491,10 +491,10 @@ F5, Quick Terminal (merged db69eff, rx-f5b 76aaa22, rx-f5c cc41218)
 ### Rex parity batch G: gaps left
 
 Built on Windows on 2026-12-08 and merged into `gpui-port` (tasks G1 2a737a4 + b014cd5, G4 c16c138, G7 7549ba3, G2
-c61bb9e, G5 8d42163, G6 620cb18), not yet run on the Mac. Sources are in `.superpowers/sdd/rex-parity-3/`
-(`task-G<n>-report.md` with its fix rounds, `task-G<n>-review.md`, `progress.md`, `g-batch.md`, `research.md`);
-"G2 review M2" means `rex-parity-3/task-G2-review.md`, finding M2. The Mac run list and hand checks are in
-`docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-08: Rex parity batch G".
+c61bb9e, G5 8d42163, G6 620cb18, G3 1b9b425 + 692c45a, G8 9da6fca), not yet run on the Mac. Sources are in
+`.superpowers/sdd/rex-parity-3/` (`task-G<n>-report.md` with its fix rounds, `task-G<n>-review.md`, `progress.md`,
+`g-batch.md`, `research.md`); "G2 review M2" means `rex-parity-3/task-G2-review.md`, finding M2. The Mac run list
+and hand checks are in `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-08: Rex parity batch G".
 
 Closed by the batch, pending the Mac run: G55 for gpui (task G4); G84's zoom reset (task G5).
 
@@ -582,16 +582,69 @@ Task G7, theme rows
   rows (the ids differ, so picking works). Source: `task-G7-report.md` "Later".
 
 Task G3, clickable URLs
-- **TODO(controller): G3 … gaps go here after G3 merges.**
+- **G118: the Quick Terminal does nothing on a file or mailto ⌘-click with Ask or Never.** `QuickView`
+  (`crates/app-gpui/src/quick.rs`) does not subscribe to its view's events. Scenario: with the default Ask, ⌘-click
+  `file:///tmp/` in the Quick Terminal: no band, no notice, nothing opens. It fails safe, web links and Always work,
+  and Quick drops `PasteRefused` and `CopyCancelled` the same way. Fix: subscribe in `QuickView` and route
+  `AskOpenLink` and `LinkRefused` to the main window's band and notice, or show a one-line notice in Quick. Source: G3
+  review M7.
+- **G119: a URL with non-ASCII characters stops early.** `find_urls` (`crates/core/src/terminal/links.rs`) takes only
+  RFC 3986's ASCII set. Scenario: `https://ja.wikipedia.org/wiki/東京` links only up to `wiki/`. (A URL pasted straight
+  into CJK text, `…/a中文`, stopping at the CJK text is wanted.) Fix: accept IRI characters, keeping control, bidi and
+  zero-width ones out. Source: `task-G3-report.md` Design, "Later".
+- **G120: a wrapped URL cut by the viewport edge opens truncated.** `links_in` / `link_at` (`links.rs`) read only the
+  `Screen` snapshot. Scenario: a wrapped line whose start has scrolled off the top is read from row 0, so ⌘-click opens
+  the URL without its start; scrolled back, a bottom row showing `https://example.com/very/lo` opens that partial URL.
+  It matches what is visible, so it is not a spoof. Fix: read history rows (as G108 needs for words). Source:
+  `task-G3-report.md` "Later", G3 review M8.
+- **G121: two URLs joined by a comma are one link.** `find_urls` (`links.rs`). Scenario: `https://a.io,https://b.io`
+  underlines and opens as one URL, because `,` is a URL character. Fix: end a URL where a new scheme starts right after
+  a `,`. Source: `task-G3-report.md` "Later".
+- **G122: the hover underline is always `term_fg`.** The link underline in `crates/app-gpui/src/terminal/view.rs`.
+  Scenario: it ignores the cell's own colour and is not dimmed in an inactive pane; how it looks on Glass is a Mac
+  judgement. Fix: follow the cell colour or the accent, dimmed like the text, after the Glass hand check. Source:
+  `task-G3-report.md` "Left out", `research.md` §4.
+- **G123: the shell misses modifier changes when nothing has focus.** `Shell::modifiers_changed`
+  (`crates/app-gpui/src/shell/mod.rs`); gpui sends `ModifiersChanged` only along the focus path. Scenario: with nothing
+  in the window focused, ⌘ over a URL shows no underline, and releasing ⌘ leaves a stale underline and hand, until the
+  next pointer move or frame. A ⌘-click still works. Not seen in the running app. Fix: a handler on the stage root.
+  Source: `task-G3-report.md` fix round 1, M1.
+- **G124: a click can open a URL that has not been painted yet (Codex R2 #1, rejected for now).** `refresh_link` /
+  `link_to_click` (`crates/app-gpui/src/terminal/view.rs`): the hover link cache reads the backend's newest screen,
+  not the painted frame. Scenario: a pointer move and a click inside one frame, while output rewrites the same cells,
+  open a URL the user never saw. Rejected for now: it is a one-frame window, programs get no pointer events, a web link
+  is something the program could print anyway, and file and mailto links still go through Ask with the exact URL.
+  Fix: resolve clicks against the last painted screen. Source: `progress.md`, Codex R2.
+- **G125: later.** OSC 8 hyperlink targets (a `Screen` field and an appended proto change); Quick Look (⌘Y) on this
+  detector; Rex's "Trusted links" list. Source: `task-G3-report.md` "Later".
 
 Task G8, autobalance splits
-- **TODO(controller): G8 … gaps go here after G8 merges.**
+- **G126: Undo Close does not bring back a split's drag mark.** `place_of` and `wrap_sibling`
+  (`crates/core/src/workspace/undo_close.rs`): `Place::Beside` does not record `user_sized`, and the rebuilt split is
+  unmarked. Scenario: in A | (B | C), drag B|C, close C (the split and its mark go), then ⇧⌘T: C comes back beside B
+  and is evened to half. Fix: record `user_sized` in `Place::Beside` and pass it to `wrap_sibling`. Source: G8 review
+  M1.
+- **G127: a drag is marked even while the setting is off (by design).** `drag_pane_divider`
+  (`crates/core/src/workspace/tabs_ops.rs`) → `Tab::drag_ratio` (`panes.rs`). Scenario: in gpui, any pane divider
+  drag writes `"user_sized": true` to `layout.json` with Autobalance off. Ratios and behaviour do not change, older
+  builds ignore the key and egui never writes it; the mark lets Autobalance, turned on later, keep dividers dragged
+  before. Fix, if the owner wants the key out while off: mark only when `autobalance_on()`, and lose that. Source: G8
+  review M2, `task-G8-report.md` fix round 1.
+- **G128: no autobalance when a saved layout is restored.** `reconcile` and `LayoutFile::dedupe`
+  (`crates/core/src/workspace/layout.rs`), `apply_rebuild` (`rebuild.rs`). Scenario: a layout saved uneven (the
+  setting was off, or an older build) stays uneven at startup and on reconnect, and a rebuild that drops panes is not
+  evened until the next split or close. Deliberate: these restore a saved shape rather than open or close a pane. (A
+  pane dropped by the sessions poll is evened.) Fix: decide whether they should autobalance. Source:
+  `task-G8-report.md` "Left out", "Later".
+- **G129: a hidden worktree with several groups is autobalanced in the whole pane area.** `WorkspaceCore::tab_area`
+  (`tabs_ops.rs`). Scenario: a pane closes in a worktree that is not shown and has several groups; its tab is evened
+  as if it filled the whole pane area, so its dragged dividers land about one divider width off. Fix: none needed
+  (pins are proportional), or keep each group's last area. Source: G8 re-review, "Area".
 
 Docs
 - **G117: no parity rows for F3, F5 and batch G.** `docs/handoff/gpui-parity.md`. Scenario: copy mode, Quick Terminal
-  and tasks G1, G2, G4–G7 have no row, so the Mac run has nowhere to record a result. Fix: add the rows with the tests
-  the reports list (plus G3 and G8 once merged), then set Result after the Mac run. Source: `task-G1-report.md` and
-  `task-G2-report.md` "Later".
+  and tasks G1–G8 have no row, so the Mac run has nowhere to record a result. Fix: add the rows with the tests the
+  reports list, then set Result after the Mac run. Source: `task-G1-report.md` and `task-G2-report.md` "Later".
 
 ## Left for the Mac
 
@@ -628,13 +681,15 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
   test list is in `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch". F3 (copy
   mode) and F5 (Quick Terminal) are in that list too: `--test copy_mode`, `--test quick`, and the Quick Terminal's
   native panel and Carbon hotkey, which only hand checks cover (G96).
-- **Rex parity batch G** (tasks G1, G2, G4–G7; G3 and G8 still being built): none of its gpui code has run. On the Mac
-  only: G2's `cfg(unix)` paste-dir tests (`cargo test -p twenty2nd-core terminal::paste`), G6's layout fixture tests on
-  an LF checkout, and every new gpui test (`text_edit_keys_reach_the_focused_pty`, `ctrl_tab_steps_tabs_and_types_nothing`,
-  the double-click and paste tests in `terminal_input.rs`, `rename_tab_and_pane_through_the_prompt`,
-  `enter_on_theme_row_applies_and_repaints`, the menu tests). The ordered list and hand checks are in
+- **Rex parity batch G** (tasks G1–G8): none of its gpui code has run. On the Mac only: G2's `cfg(unix)` paste-dir
+  tests (`cargo test -p twenty2nd-core terminal::paste`), G6's layout fixture tests on an LF checkout, and every new
+  gpui test (`text_edit_keys_reach_the_focused_pty`, `ctrl_tab_steps_tabs_and_types_nothing`, the double-click and
+  paste tests in `terminal_input.rs`, `rename_tab_and_pane_through_the_prompt`,
+  `enter_on_theme_row_applies_and_repaints`, the menu tests, G3's `cmd_` tests in `terminal_input.rs`,
+  `open_link_band_opens_on_enter_and_not_on_esc` in `band.rs`, `an_open_link_band_asks_with_the_url_and_enter_opens`
+  in `band/mod.rs`, and the `links_open_apps_dropdown_writes_settings` and `autobalance_splits_toggle_writes_settings`
+  tests in `settings_window.rs`). The ordered list and hand checks are in
   `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-08: Rex parity batch G".
-  TODO(controller): G3 … and G8 … Mac tests.
 
 ## Windows (later, owner: macOS first)
 
@@ -810,6 +865,9 @@ Analysis and reviews: `.superpowers/sdd/owner-decisions/`.
   - **G5: Select All in Pane does not copy, even with `copy_on_select` on.** Copy on select fires only on a drag's
     mouse-up; Rex documents neither behaviour, so today the user presses ⌘C (G5 review #6).
   - **G6: labels in Activity and notification titles** (G112). **G7: a "Change Theme…" picker** (G114).
+  - **G8: Autobalance is off by default, and Balance Splits clears the drag marks.** Both are inferences: Rex's docs
+    give neither its default nor how the two interact (`task-G8-report.md` Design). A drag is marked even while the
+    setting is off (G127).
   - **Built differently from Rex, kept as they are** (`research.md` §3, `g-batch.md`):
     - Toggle Sidebar is ⌘B (Rex: ⌘/).
     - Close Tab is ⇧⌘W (Rex: ⌥⌘W; Rex's ⇧⌘W is Close Window).
