@@ -117,6 +117,7 @@ pub fn report(f: &Facts) -> String {
         undo_close_secs,
         codex_hook,
         copy_on_select,
+        resume_agents,
         unreadable,
         extra,
     } = f.settings;
@@ -153,6 +154,7 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  app_icon: {app_icon:?}");
     let _ = writeln!(s, "  undo_close_secs: {undo_close_secs}");
     let _ = writeln!(s, "  codex_hook: {}", on(*codex_hook));
+    let _ = writeln!(s, "  resume_agents: {}", on(*resume_agents));
     let _ = writeln!(s, "  unreadable: {unreadable}");
     // Their values could be anything (a newer build's, or the owner's): counted only.
     let _ = writeln!(s, "  unknown keys: {}", extra.len());
@@ -396,6 +398,7 @@ mod tests {
         assert!(text.contains("dark_theme: custom"), "{text}");
         assert!(!text.contains("os: fake"), "{text}");
         assert!(text.contains("copy_on_select: off"), "{text}");
+        assert!(text.contains("resume_agents: on"), "{text}");
     }
 
     #[test]

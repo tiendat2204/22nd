@@ -147,6 +147,8 @@ impl WorkspaceCore {
             self.layout.pane_cwd.retain(|pane, _| live.contains(pane));
             changed |= self.layout.pane_cwd.len() != before;
         }
+        // After the directories: a conversation is kept with its pane's directory (F1).
+        changed |= self.record_resume(&pane_of);
         if changed {
             self.mark_changed();
         }

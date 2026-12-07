@@ -8,7 +8,7 @@ use twenty2nd_proto::SessionId;
 
 use crate::accounts::session_accounts::Launched;
 use crate::commands::Command;
-use crate::daemon::wiring::{bare_launch_line, deferred_launch_line};
+use crate::daemon::wiring::deferred_launch_line;
 use crate::geom::Rect;
 use crate::models::group_geom::Drop;
 use crate::models::tabs::{TabAction, TabDrag};
@@ -396,15 +396,32 @@ impl WorkspaceCore {
         // One Selection decides both what is typed and what is recorded: the picker may move
         // before the shim runs, so the line always names the account explicitly.
         let chosen = account.or_else(|| self.accounts.selection_of(tool));
+        let Some((command, launched)) = self.agent_command(tool, chosen) else {
+            return;
+        };
+        let line = format!("{command}\r");
+        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+    }
+
+    /// The command (no `\r`) that starts `tool` with `chosen` in a shell, and the account it
+    /// is recorded as: the shim by its absolute path with the account override, or the bare
+    /// name while accounts are not loaded (`None`). `None` (and a status message) when it
+    /// cannot be typed safely: an invalid account id, no shim, or a shim path with a quote.
+    /// Shared by the launcher and program resume (F1).
+    pub(crate) fn agent_command(
+        &mut self,
+        tool: Tool,
+        chosen: Option<Selection>,
+    ) -> Option<(String, Launched)> {
         // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
         // quoted anyway.
         if let Some(Selection::Account(id)) = &chosen {
             if AccountId::parse(id.as_str()).is_err() {
                 self.message = Some("invalid account id".to_owned());
-                return;
+                return None;
             }
         }
-        let (line, launched) = match &chosen {
+        Some(match &chosen {
             Some(sel) => {
                 let name = match sel {
                     Selection::Account(id) => id.as_str(),
@@ -418,7 +435,7 @@ impl WorkspaceCore {
                     Some(home) => home.layout().shim(tool),
                     None => {
                         self.message = Some("accounts are not ready: nothing was launched".into());
-                        return;
+                        return None;
                     }
                 };
                 let shown = shim.to_string_lossy().into_owned();
@@ -427,15 +444,15 @@ impl WorkspaceCore {
                         "the {} shim is missing ({shown}): nothing was launched",
                         tool.name()
                     ));
-                    return;
+                    return None;
                 }
                 if shown.contains(['\'', '\n', '\r']) {
                     self.message = Some("the shim path cannot be typed safely".into());
-                    return;
+                    return None;
                 }
                 (
                     format!(
-                        "/usr/bin/env {}='{}' '{}'\r",
+                        "/usr/bin/env {}='{}' '{}'",
                         tool.override_env(),
                         name,
                         shown
@@ -444,9 +461,8 @@ impl WorkspaceCore {
                 )
             }
             // Accounts not loaded yet: the shim reads the selection; the account is unknown.
-            None => (bare_launch_line(tool), Launched::Unknown),
-        };
-        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+            None => (tool.name().to_owned(), Launched::Unknown),
+        })
     }
 
     /// How many tabs group `group` of the selected worktree holds.

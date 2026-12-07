@@ -7,6 +7,8 @@ pub mod frame;
 pub mod hook;
 pub mod msg;
 pub mod paths;
+pub mod resume;
 
 pub use diff::{apply, diff, DiffError, ScreenUpdate, MAX_CELLS};
 pub use msg::*;
+pub use resume::{ResumeId, ResumeRef};

@@ -328,6 +328,11 @@ impl Backend for ScopedLink {
         self.on_epoch(&client).then(|| client.report(id)).flatten()
     }
 
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        let client = self.link.inner.client();
+        self.on_epoch(&client).then(|| client.resume(id)).flatten()
+    }
+
     /// Notices of this epoch only: another lineage's ids name other sessions, so they are
     /// left for nobody (the client drops them on an epoch change).
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
@@ -439,6 +444,10 @@ impl Backend for DaemonLink {
 
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         self.inner.client().report(id)
+    }
+
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        self.inner.client().resume(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {

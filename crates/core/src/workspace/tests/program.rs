@@ -913,3 +913,56 @@ mod notices {
         );
     }
 }
+
+/// F1: the daemon's word on each live pane's conversation is kept in `pane_resume` with the
+/// pane's directory; no word yet keeps a saved record; "none" drops it; no directory, no
+/// record; the setting off keeps nothing.
+#[test]
+fn resume_records_follow_the_daemon() {
+    use twenty2nd_proto::{AgentKind, ResumeId, ResumeRef};
+    const ID: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+    let (mut r, a, b) = two_panes();
+    let (pa, pb) = (pane_of(&r, a), pane_of(&r, b));
+    let conv = ResumeRef {
+        agent: AgentKind::Claude,
+        id: ResumeId::parse(ID).unwrap(),
+    };
+    let dir = if cfg!(windows) { "C:/w/sub" } else { "/w/sub" };
+    r.backend.set_report(
+        a,
+        SessionReport {
+            program: None,
+            cwd: Some(dir.into()),
+        },
+    );
+    crate::fake_backend::lock(&r.backend.resumes).insert(a, Some(conv.clone()));
+    // b has a conversation but no directory: not kept.
+    crate::fake_backend::lock(&r.backend.resumes).insert(b, Some(conv.clone()));
+    tick_away(&mut r);
+    let rec = r
+        .core
+        .layout
+        .pane_resume
+        .get(&pa)
+        .expect("recorded")
+        .clone();
+    assert_eq!(rec.id.as_str(), ID);
+    assert_eq!(rec.agent, AgentKind::Claude);
+    assert_eq!(rec.cwd, PathBuf::from(dir));
+    assert!(!r.core.layout.pane_resume.contains_key(&pb));
+    // No word (e.g. reconnecting): the record stays.
+    crate::fake_backend::lock(&r.backend.resumes).remove(&a);
+    tick_away(&mut r);
+    assert!(r.core.layout.pane_resume.contains_key(&pa));
+    // The daemon says the agent is gone: dropped.
+    crate::fake_backend::lock(&r.backend.resumes).insert(a, None);
+    tick_away(&mut r);
+    assert!(r.core.layout.pane_resume.is_empty());
+    // Setting off: nothing kept.
+    crate::fake_backend::lock(&r.backend.resumes).insert(a, Some(conv));
+    tick_away(&mut r);
+    assert!(r.core.layout.pane_resume.contains_key(&pa));
+    crate::workspace::commands::lock_settings(&r.core.settings).resume_agents = false;
+    tick_away(&mut r);
+    assert!(r.core.layout.pane_resume.is_empty());
+}

@@ -517,6 +517,12 @@ impl Shared {
                     self.wake();
                 }
             }
+            DaemonMsg::Resume { session, resume } => {
+                if lock(&self.infos).contains_key(&session) {
+                    lock(&self.reports).set_resume(session, resume);
+                    self.wake();
+                }
+            }
             DaemonMsg::Notice { session, notice } => {
                 if lock(&self.infos).contains_key(&session) {
                     lock(&self.reports).push_notice(session, notice);
@@ -1282,6 +1288,10 @@ impl Backend for DaemonClient {
 
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         lock(&self.shared.reports).get(id)
+    }
+
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        lock(&self.shared.reports).resume(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {

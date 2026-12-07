@@ -15,7 +15,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use twenty2nd_proto::{HookToken, ProgramState, ProgramView, SessionId, SessionReport};
+use twenty2nd_agent::resume::{ResumeSlot, ResumeUpdate};
+use twenty2nd_proto::{HookToken, ProgramState, ProgramView, ResumeRef, SessionId, SessionReport};
 use twenty2nd_term::program::{Records, Report};
 
 use crate::registry::{Entry, Registry, RegistryEvent};
@@ -44,6 +45,9 @@ pub(crate) struct ReportState {
     announced: bool,
     /// The child's exit was handled (token forgotten, live hook records dropped).
     exit_seen: bool,
+    /// The agent conversation the hooks reported (F1), sent as `DaemonMsg::Resume` with each
+    /// `Report`.
+    resume: ResumeSlot,
 }
 
 /// Higher is more urgent (the order `Records::view` folds by).
@@ -94,13 +98,20 @@ pub(crate) fn current(entry: &Entry) -> SessionReport {
     lock(&entry.report).current.clone()
 }
 
+/// The session's agent conversation (what `DaemonMsg::Resume` carries).
+pub(crate) fn resume(entry: &Entry) -> Option<ResumeRef> {
+    lock(&entry.report).resume.current().cloned()
+}
+
 /// The session's `Info` has been broadcast: from now on its report changes go out too, and
 /// one goes out now if there is anything to report.
 pub(crate) fn announce(registry: &Registry, id: SessionId, entry: &Entry) {
     let send = {
         let mut st = lock(&entry.report);
         st.announced = true;
-        refresh(entry, &mut st) || st.current != SessionReport::default()
+        refresh(entry, &mut st)
+            || st.current != SessionReport::default()
+            || st.resume.current().is_some()
     };
     if send {
         registry.broadcast_if_live(id, entry, vec![RegistryEvent::Report(id)]);
@@ -123,7 +134,7 @@ pub(crate) fn on_unpark(entry: &Entry) {
 }
 
 /// Apply one hook report (already matched to the session by its token) that was accepted
-/// with `stamp`. A report accepted before the last one applied is dropped: hook connections
+/// with `stamp`, and its conversation update (`resume`, F1). A report accepted before the last one applied is dropped: hook connections
 /// are served on their own threads, so a `PreToolUse` may otherwise land after the
 /// `PermissionRequest` that followed it.
 pub(crate) fn apply_hook(
@@ -131,6 +142,7 @@ pub(crate) fn apply_hook(
     id: SessionId,
     entry: &Entry,
     report: Report,
+    resume: ResumeUpdate,
     stamp: u64,
 ) {
     let changed = {
@@ -140,7 +152,8 @@ pub(crate) fn apply_hook(
         }
         st.hook_stamp = stamp;
         st.hook.apply(report, stamp);
-        refresh(entry, &mut st)
+        let resumed = st.resume.apply(resume) && st.announced;
+        refresh(entry, &mut st) || resumed
     };
     if changed {
         // A parked session is not live: its unpark sends the report.
@@ -149,7 +162,10 @@ pub(crate) fn apply_hook(
 }
 
 /// Per-session work on the registry's ticker:
-/// - on the child's exit, forget the hook token and drop the live hook records;
+/// - on the child's exit, forget the hook token and drop the live hook records and the agent
+///   conversation (F1);
+/// - the conversation goes too once the foreground process group it was seen with changes
+///   (the agent quit; `ResumeSlot::on_tick`);
 /// - the foreground-exit rule: remember the PTY's foreground process group seen with the first
 ///   live record; when it changes (the program ended without a prompt mark, e.g. under a plain
 ///   zsh, or was suspended), drop the live records of both stores;
@@ -165,7 +181,12 @@ pub(crate) fn on_tick(registry: &Registry, id: SessionId, entry: &Entry) {
             st.token = None;
             st.fg = None;
             st.hook.on_exit();
-            changed |= refresh(entry, &mut st);
+            let resumed = st.resume.clear() && st.announced;
+            changed |= refresh(entry, &mut st) || resumed;
+        }
+        if !st.exit_seen && st.resume.current().is_some() {
+            let fg = session.foreground_pgid();
+            changed |= st.resume.on_tick(fg) && st.announced;
         }
         if st.term_gen != Some(session.report_gen()) {
             changed |= refresh(entry, &mut st);

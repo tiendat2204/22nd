@@ -386,6 +386,12 @@ impl Registry {
         self.get(id).map(|e| crate::report::current(&e))
     }
 
+    /// The agent conversation the session runs, from its hooks (F1); `None` for none or an
+    /// unknown session.
+    pub fn resume(&self, id: SessionId) -> Option<twenty2nd_proto::ResumeRef> {
+        self.get(id).and_then(|e| crate::report::resume(&e))
+    }
+
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
         self.get(id)
             .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))

@@ -58,7 +58,8 @@ pub use crate::hook::{HookReportBody, HookToken};
 /// 7: `ClientMsg::Park` / `Unpark` (answered by `DaemonMsg::Parked` / `Unparked` or
 ///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
 ///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
-///    `Hello`, from an agent hook). Nothing reachable from `HandoffMsg` changed.
+///    `Hello`, from an agent hook), and `DaemonMsg::Resume` (the session's agent
+///    conversation, F1). Nothing reachable from `HandoffMsg` changed.
 pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
@@ -334,6 +335,13 @@ pub enum DaemonMsg {
     Unparked {
         req: u32,
         session: SessionId,
+    },
+    /// The agent conversation the session runs (F1 program resume), from its agent hooks;
+    /// `None` once the agent is gone. Sent right after each `Report` for the session (so on
+    /// attach and whenever the report or the conversation changes). Appended in 7.
+    Resume {
+        session: SessionId,
+        resume: Option<crate::ResumeRef>,
     },
 }
 

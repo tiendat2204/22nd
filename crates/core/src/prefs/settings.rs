@@ -51,6 +51,15 @@ fn is_default_undo_close_secs(v: &u32) -> bool {
     *v == UNDO_CLOSE_DEFAULT
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// A setting that is on by default is not written while on (see `resume_agents`).
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 pub type SharedSettings = Arc<Mutex<Settings>>;
 
 /// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
@@ -233,6 +242,11 @@ pub struct Settings {
     /// copies it, as ⌘C does. Off by default and not written while off, like `codex_hook`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copy_on_select: bool,
+    /// Program resume (F1, gpui only; Rex's default, on): after a daemon restart or a reboot,
+    /// a rebuilt pane that ran Claude Code or Codex resumes that conversation. On by default
+    /// and not written while on, so files saved before it existed round-trip unchanged.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub resume_agents: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -274,6 +288,7 @@ impl Default for Settings {
             undo_close_secs: UNDO_CLOSE_DEFAULT,
             codex_hook: false,
             copy_on_select: false,
+            resume_agents: true,
             unreadable: false,
             extra: Map::new(),
         }
@@ -415,6 +430,7 @@ impl Settings {
                 }),
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
             copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
+            resume_agents: take_as(&mut m, "resume_agents").unwrap_or(d.resume_agents),
             unreadable: false,
             extra: Map::new(),
         };
@@ -937,6 +953,38 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("codex_hook"), "{text}");
+    }
+
+    #[test]
+    fn resume_agents_defaults_on_and_is_not_written_on() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(Settings::default().resume_agents);
+        assert!(
+            load(r#"{"version":1}"#).resume_agents,
+            "older files load it on"
+        );
+        assert!(!load(r#"{"resume_agents":false}"#).resume_agents);
+        assert!(
+            load(r#"{"resume_agents":"no"}"#).resume_agents,
+            "a wrong type keeps the default"
+        );
+        // Off is written and read back; on is not written at all.
+        let dir = tempdir();
+        let off = Settings {
+            resume_agents: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"resume_agents\": false"), "{text}");
+        assert_eq!(Settings::load(dir.path()), off);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("resume_agents"), "{text}");
     }
 
     #[test]

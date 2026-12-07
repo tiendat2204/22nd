@@ -6,14 +6,19 @@
 //! `docs/research/2026-12-07-agent-hooks-spike.md` ("Event → state table").
 //!
 //! The payload is untrusted and may hold prompts, tool input and assistant text. Only
-//! `hook_event_name`, `tool_name`, `notification_type`, `message`, `error` (Claude) and `type`
-//! (Codex) are read, and only `tool_name`, `message`, `error` and `tool_input.description` can
-//! reach `msg`: sanitized, cut to 2048 bytes on a char boundary, base64. Nothing here prints or
-//! logs.
+//! `hook_event_name`, `tool_name`, `notification_type`, `message`, `error`, `session_id`
+//! (Claude) and `type`, `thread-id` (Codex) are read, and only `tool_name`, `message`, `error`
+//! and `tool_input.description` can reach `msg`: sanitized, cut to 2048 bytes on a char
+//! boundary, base64. The conversation id (`session_id` / `thread-id`) goes out as
+//! `sid=<uuid>` for program resume (`crate::resume`), and only when it is a canonical UUID.
+//! Nothing here prints or logs.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{Map, Value};
+use twenty2nd_proto::ResumeId;
+
+use crate::resume::SID_KEY;
 
 /// The most of a Claude event (stdin) a hook parses; a larger event gives no report (the rest
 /// is drained, see [`read_bounded`]). Large events are tool results, which report only
@@ -109,21 +114,31 @@ fn claude(event: Option<&str>, obj: &Map<String, Value>) -> Option<String> {
         "SessionEnd" => (CLEAR, None),
         _ => return None,
     };
-    Some(body(state, "claude", msg.as_deref()))
+    // A clear ends the conversation's record: it names none.
+    let sid = sid_of(obj, "session_id").filter(|_| state != CLEAR);
+    Some(body(state, "claude", msg.as_deref(), sid.as_ref()))
 }
 
 fn codex(event: Option<&str>, obj: &Map<String, Value>) -> Option<String> {
     match event.or_else(|| str_field(obj, "type"))? {
-        "agent-turn-complete" => Some(body(DONE, "codex", None)),
+        "agent-turn-complete" => Some(body(DONE, "codex", None, sid_of(obj, "thread-id").as_ref())),
         _ => None,
     }
 }
 
-fn body(state: &str, app: &str, msg: Option<&str>) -> String {
+/// The conversation id in `key`, when it is a canonical UUID.
+fn sid_of(obj: &Map<String, Value>, key: &str) -> Option<ResumeId> {
+    str_field(obj, key).and_then(ResumeId::parse)
+}
+
+fn body(state: &str, app: &str, msg: Option<&str>, sid: Option<&ResumeId>) -> String {
     let mut out = format!("{state}:app={app}");
     if let Some(encoded) = msg.and_then(encode_msg) {
         out.push_str(":msg=");
         out.push_str(&encoded);
+    }
+    if let Some(sid) = sid {
+        out.push_str(&format!(":{SID_KEY}={sid}"));
     }
     out
 }
@@ -521,6 +536,46 @@ mod tests {
         // A Notification without its type reports nothing.
         let payload = claude_json(r#""hook_event_name":"Notification","message":"m""#);
         assert_eq!(report_for(HookTool::Claude, None, &payload), None);
+    }
+
+    /// F1: the conversation id rides along as `sid=` when it is a canonical uuid, and the
+    /// report still parses to the same state.
+    #[test]
+    fn conversation_id_is_reported_only_as_a_uuid() {
+        use crate::resume::{update_of, ResumeUpdate};
+        use twenty2nd_proto::{AgentKind, ResumeRef};
+        const ID: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+        let claude = |sid: &str, event: &str| {
+            serde_json::json!({ "session_id": sid, "hook_event_name": event }).to_string()
+        };
+        let body = report_for(HookTool::Claude, None, claude(ID, "Stop").as_bytes()).unwrap();
+        assert_eq!(body, format!("state=done:app=claude:sid={ID}"));
+        assert_eq!(parsed(&body), record(Done, None, "claude", None));
+        assert_eq!(
+            update_of(&parsed(&body), &body),
+            ResumeUpdate::Set(ResumeRef {
+                agent: AgentKind::Claude,
+                id: ResumeId::parse(ID).unwrap(),
+            })
+        );
+        // SessionEnd clears, naming no conversation.
+        let body = report_for(HookTool::Claude, None, claude(ID, "SessionEnd").as_bytes()).unwrap();
+        assert_eq!(body, "state=clear:app=claude");
+        // Anything but a canonical uuid never reaches the body.
+        for bad in [
+            "s",
+            "x:state=clear",
+            "$(touch /tmp/p)",
+            "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f; rm -rf ~",
+            "--dangerously-skip-permissions",
+        ] {
+            let body = report_for(HookTool::Claude, None, claude(bad, "Stop").as_bytes()).unwrap();
+            assert_eq!(body, "state=done:app=claude", "{bad}");
+        }
+        let codex = serde_json::json!({ "type": "agent-turn-complete", "thread-id": ID });
+        let body = report_for(HookTool::Codex, None, codex.to_string().as_bytes()).unwrap();
+        assert_eq!(body, format!("state=done:app=codex:sid={ID}"));
+        assert_eq!(parsed(&body), record(Done, None, "codex", None));
     }
 
     #[test]

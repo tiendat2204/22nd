@@ -1087,3 +1087,108 @@ fn layout_is_not_saved_while_rebuilt_shells_start() {
         "{ids:?}"
     );
 }
+
+/// F1: the split tab's two panes, both with a saved conversation: `a` recorded in `sub`, its
+/// saved directory; `b` recorded in `sub` too, but with no saved directory its shell starts in
+/// the worktree, so it must not resume.
+fn with_resume_records(t: &RealTree, r: &mut Rig) -> (PaneId, PaneId) {
+    use crate::workspace::resume::PaneResume;
+    use twenty2nd_proto::ResumeId;
+    let sub = t.app_x.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let first = r
+        .wt()
+        .tabs()
+        .find(|t| t.leaves().len() == 2)
+        .unwrap()
+        .clone();
+    let (a, b) = (first.leaves()[0].0, first.leaves()[1].0);
+    r.core.layout.pane_cwd.insert(a.0, sub.clone());
+    for (pane, agent, id) in [
+        (a, AgentKind::Claude, RESUME_A),
+        (b, AgentKind::Codex, RESUME_B),
+    ] {
+        r.core.layout.pane_resume.insert(
+            pane.0,
+            PaneResume {
+                agent,
+                id: ResumeId::parse(id).unwrap(),
+                cwd: sub.clone(),
+                account: None,
+            },
+        );
+    }
+    (a, b)
+}
+
+const RESUME_A: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+const RESUME_B: &str = "0190a8b2-1c3d-7e4f-8a9b-0c1d2e3f4a5b";
+
+fn typed(r: &Rig) -> Vec<(SessionId, String)> {
+    r.core
+        .typing
+        .iter()
+        .map(|t| (t.id, String::from_utf8(t.bytes.clone()).unwrap()))
+        .collect()
+}
+
+/// F1: the rebuild types `claude --resume <id>` into the pane recorded in its own directory,
+/// nothing into the one whose shell starts elsewhere; the records are consumed, so a second
+/// restart resumes nothing (one attempt).
+#[test]
+fn rebuild_resumes_a_recorded_agent_once_in_its_directory() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let (a, b) = with_resume_records(&t, &mut r);
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    let now = sessions_by_pane(&r);
+    assert_eq!(
+        typed(&r),
+        vec![(now[&a], format!("claude --resume {RESUME_A}\r"))]
+    );
+    assert!(!typed(&r).iter().any(|(id, _)| *id == now[&b]));
+    assert!(r.core.layout.pane_resume.is_empty(), "consumed");
+    let leaves = now.len();
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some(
+            format!("The daemon restarted: rebuilt {leaves} terminals (resuming 1 agent)").as_str()
+        )
+    );
+    // Again: nothing left to resume, whatever came of the first attempt.
+    r.core.typing.clear();
+    r.backend.restart_daemon();
+    *lock(&r.backend.next) = 200;
+    r.backend.set_epoch(Some(3));
+    r.tick();
+    r.until(|c| c.pending_spawns.is_empty() && c.layout.epoch == Some(3));
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+    let msg = r.core.message.clone().unwrap_or_default();
+    assert!(msg.ends_with("(agents need restarting)"), "{msg}");
+}
+
+/// F1: with Resume agents off the rebuild starts plain shells (and drops the records).
+#[test]
+fn rebuild_does_not_resume_with_the_setting_off() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    with_resume_records(&t, &mut r);
+    crate::workspace::commands::lock_settings(&r.core.settings).resume_agents = false;
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+    assert!(r.core.layout.pane_resume.is_empty());
+}
+
+/// F1: a recorded directory that is gone resumes nothing (its pane starts in the worktree).
+#[test]
+fn rebuild_does_not_resume_when_the_directory_is_gone() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    with_resume_records(&t, &mut r);
+    std::fs::remove_dir(t.app_x.join("sub")).unwrap();
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+}

@@ -57,6 +57,8 @@ pub struct FakeBackend {
     pub detail_threads: Mutex<Vec<std::thread::ThreadId>>,
     /// What `report` answers per session (`set_report`).
     pub reports: Mutex<BTreeMap<SessionId, SessionReport>>,
+    /// What `resume` answers per session (F1).
+    pub resumes: Mutex<BTreeMap<SessionId, Option<twenty2nd_proto::ResumeRef>>>,
     /// Notices `take_notices` hands out next (`push_notice`).
     pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
     /// When set, `park` and `unpark` fail (after recording the call).
@@ -256,6 +258,10 @@ impl Backend for FakeBackend {
         lock(&self.reports).get(&id).cloned()
     }
 
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        lock(&self.resumes).get(&id).cloned()
+    }
+
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
         std::mem::take(&mut *lock(&self.notices))
     }
@@ -372,6 +378,11 @@ impl Backend for ScopedFake {
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         self.check().ok()?;
         self.inner.report(id)
+    }
+
+    fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
+        self.check().ok()?;
+        self.inner.resume(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {

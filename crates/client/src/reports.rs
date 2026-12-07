@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use twenty2nd_proto::{SessionId, SessionReport, TermNotice};
+use twenty2nd_proto::{ResumeRef, SessionId, SessionReport, TermNotice};
 
 /// Notices kept until drained; the oldest goes first when more arrive (a flood never grows
 /// memory).
@@ -13,6 +13,8 @@ pub const MAX_NOTICES: usize = 32;
 pub struct ReportCache {
     reports: HashMap<SessionId, SessionReport>,
     notices: VecDeque<(SessionId, TermNotice)>,
+    /// The last `DaemonMsg::Resume` per session (F1); absent until one arrived.
+    resume: HashMap<SessionId, Option<ResumeRef>>,
 }
 
 impl ReportCache {
@@ -23,6 +25,16 @@ impl ReportCache {
 
     pub fn get(&self, id: SessionId) -> Option<SessionReport> {
         self.reports.get(&id).cloned()
+    }
+
+    /// Keep the session's agent conversation as the daemon last said it.
+    pub fn set_resume(&mut self, id: SessionId, resume: Option<ResumeRef>) {
+        self.resume.insert(id, resume);
+    }
+
+    /// The session's conversation: `None` until the daemon said, `Some(None)` for none.
+    pub fn resume(&self, id: SessionId) -> Option<Option<ResumeRef>> {
+        self.resume.get(&id).cloned()
     }
 
     /// Queue a notice; drops the oldest beyond [`MAX_NOTICES`].
@@ -41,18 +53,21 @@ impl ReportCache {
     /// Forget the session's report and its queued notices (removed, killed or parked).
     pub fn forget(&mut self, id: SessionId) {
         self.reports.remove(&id);
+        self.resume.remove(&id);
         self.notices.retain(|(s, _)| *s != id);
     }
 
     /// Keep only the reports and queued notices of sessions for which `keep` is true.
     pub fn retain(&mut self, mut keep: impl FnMut(SessionId) -> bool) {
         self.reports.retain(|id, _| keep(*id));
+        self.resume.retain(|id, _| keep(*id));
         self.notices.retain(|(id, _)| keep(*id));
     }
 
     /// Forget everything (another daemon epoch: ids name other sessions).
     pub fn clear(&mut self) {
         self.reports.clear();
+        self.resume.clear();
         self.notices.clear();
     }
 }
@@ -118,5 +133,29 @@ mod tests {
         c.clear();
         assert_eq!(c.get(2), None);
         assert_eq!(c.get(3), None);
+    }
+
+    /// F1: unknown until the daemon says; its word (a conversation or none) is kept until the
+    /// session is forgotten.
+    #[test]
+    fn resume_is_unknown_until_said() {
+        use twenty2nd_proto::{AgentKind, ResumeId};
+        let r = ResumeRef {
+            agent: AgentKind::Claude,
+            id: ResumeId::parse("3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f").unwrap(),
+        };
+        let mut c = ReportCache::default();
+        assert_eq!(c.resume(1), None);
+        c.set_resume(1, Some(r.clone()));
+        c.set_resume(2, None);
+        assert_eq!(c.resume(1), Some(Some(r.clone())));
+        assert_eq!(c.resume(2), Some(None));
+        c.forget(1);
+        assert_eq!(c.resume(1), None);
+        c.set_resume(1, Some(r));
+        c.retain(|id| id == 2);
+        assert_eq!(c.resume(1), None);
+        c.clear();
+        assert_eq!(c.resume(2), None);
     }
 }
