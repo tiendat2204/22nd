@@ -5338,6 +5338,7 @@ dependencies = [
 name = "twenty2nd-accounts"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "twenty2nd-os",

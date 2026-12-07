@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use twenty2nd_notify::{
     default_notifier, default_power, Context, Event, KeepAwake, Notification, Notifier,
-    NotifyConfig, NullNotifier, NullPower, Policy, PowerBackend,
+    NotifyConfig, NullNotifier, NullPower, Phase, Policy, PowerBackend,
 };
 use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 
@@ -81,6 +81,39 @@ pub struct SessionFacts {
     pub label: String,
     pub status: AgentStatus,
 }
+
+/// One session's program phase as its report gives it (`WorkspaceCore::phase_facts`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaseFact {
+    pub id: SessionId,
+    pub worktree: String,
+    pub label: String,
+    pub kind: Option<AgentKind>,
+    /// `None`: the program reported Idle (still a reporting program).
+    pub phase: Option<Phase>,
+    pub msg: Option<String>,
+}
+
+/// The reported phase already ended the turn the detector's WAIT is about.
+fn covers_turn(p: Option<Phase>) -> bool {
+    matches!(p, Some(Phase::Done | Phase::Blocked | Phase::Error))
+}
+
+/// A session whose program reports (N2).
+#[derive(Debug, Clone, Copy)]
+struct Reporting {
+    phase: Option<Phase>,
+    /// When the report last changed (or was first seen).
+    changed: Instant,
+    /// It has reported Working or Blocked: it speaks for its whole turn, so its phases are
+    /// announced and the detector is muted for runs it reports on. A program that only ever
+    /// reports Done (the Codex hook) drives the pane status only; the detector announces it.
+    live: bool,
+}
+
+/// A report change this close before the detector's Running edge still counts for that run
+/// (the hook and the screen detector see a turn start at slightly different times).
+pub const RUN_GRACE: Duration = Duration::from_secs(2);
 
 /// Most notifications waiting for the worker; more are dropped.
 const QUEUE_CAP: usize = 8;
@@ -293,6 +326,18 @@ pub struct NotifyGlue {
     root: Option<PathBuf>,
     seen: HashMap<SessionId, AgentStatus>,
     last_ctx: Option<Context>,
+    /// Sessions whose program reports (N2, `Features::program_status`).
+    phases: HashMap<SessionId, Reporting>,
+    /// The detector's last Running edge per session (the start of its current run).
+    run_start: HashMap<SessionId, Instant>,
+    /// Blocked / Error phases held back because the user watched the pane; announced when
+    /// the focus moves while the phase lasts.
+    owed: HashSet<SessionId>,
+    last_phase_ctx: Option<Context>,
+    /// Sounds for delivered notifications, one per phase, until [`Self::take_sounds`].
+    sounds: Vec<Phase>,
+    /// `Features::program_status`: phases and the matrix apply.
+    program: bool,
 }
 
 impl NotifyGlue {
@@ -336,6 +381,12 @@ impl NotifyGlue {
             root,
             seen: HashMap::new(),
             last_ctx: None,
+            phases: HashMap::new(),
+            run_start: HashMap::new(),
+            owed: HashSet::new(),
+            last_phase_ctx: None,
+            sounds: Vec::new(),
+            program: false,
         }
     }
 
@@ -400,21 +451,204 @@ impl NotifyGlue {
         }
     }
 
-    /// The Rex-adopt features in force (from `WorkspaceCore::set_features` and `set_notify`).
-    /// Scaffold (A0b): ignored; N2 turns the per-state matrix on with `program_status`.
-    pub fn set_features(&mut self, _f: &Features) {}
+    /// The Rex-adopt features in force (from `WorkspaceCore::set_features` and `set_notify`):
+    /// the per-state matrix applies with `program_status`. Off ([`Features::NONE`], the egui
+    /// app): the policy's rules as before, and nothing the phases kept survives.
+    pub fn set_features(&mut self, f: &Features) {
+        self.program = f.program_status;
+        self.policy.set_matrix(f.program_status);
+        if !f.program_status {
+            let ids: Vec<SessionId> = self.phases.keys().copied().collect();
+            for id in ids {
+                // What was held while muted belonged to the reports, now gone.
+                if self.policy.is_muted(id) {
+                    self.policy.cancel_wait(id);
+                }
+                self.policy.set_muted(id, false);
+            }
+            self.phases.clear();
+            self.run_start.clear();
+            self.owed.clear();
+            self.last_phase_ctx = None;
+            self.sounds.clear();
+        }
+    }
 
-    /// Program phases (N2): notifications by the matrix, the sound queue and the badge.
-    /// Called from `WorkspaceCore::notify_tick` only with `Features::program_status`; N2 adds
-    /// the facts (`WorkspaceCore::phase_facts`) to this signature and its call site. Returns
-    /// the next deadline, as [`Self::tick`]. Scaffold (A0b): nothing to do.
+    /// Whether the detector's announcements of `id` are withheld: a live reporter whose
+    /// report changed since the detector's current run started (less [`RUN_GRACE`]). A run
+    /// the report did not follow (the program crashed, its hooks are gone, a Done-only
+    /// reporter) is the detector's to announce.
+    fn muted(&self, id: SessionId) -> bool {
+        self.phases.get(&id).is_some_and(|r| {
+            r.live
+                && self
+                    .run_start
+                    .get(&id)
+                    .is_none_or(|s| r.changed + RUN_GRACE >= *s)
+        })
+    }
+
+    /// The last reported phase of `id` (`None`: Idle, or not reporting).
+    fn reported(&self, id: SessionId) -> Option<Phase> {
+        self.phases.get(&id).and_then(|r| r.phase)
+    }
+
+    /// Mute or hand back `id`. A WAIT held while muted is dropped on hand-back when the last
+    /// reported phase (`last`) already covered the turn (Done, Blocked, Error): the report
+    /// announced it, and releasing the WAIT then (on /clear, an epoch change, hours later)
+    /// would be a late duplicate. After Working or Idle it is kept: the report never said
+    /// the turn ended.
+    fn set_mute(&mut self, id: SessionId, muted: bool, last: Option<Phase>) {
+        if !muted && self.policy.is_muted(id) && covers_turn(last) {
+            self.policy.cancel_wait(id);
+        }
+        self.policy.set_muted(id, muted);
+    }
+
+    /// Program phases (`WorkspaceCore::phase_facts`, called from `notify_tick` only with
+    /// `Features::program_status`; a no-op unless [`Self::set_features`] turned it on). A
+    /// change of a live reporter's phase is announced by the matrix (Blocked / Error with the
+    /// program's message) and drops the detector's held WAIT for it; the first phase seen of
+    /// a session is not a change. While muted (see `muted`) the detector's Waiting, Bell and
+    /// Done of that session are withheld by the policy, whose track still follows the states:
+    /// one change is never announced twice, and a session handed back while waiting still
+    /// gets its WAIT. Returns the policy's next deadline (a hand-back can make a held WAIT due).
     pub fn tick_phases(
         &mut self,
-        _now: Instant,
-        _focused_session: Option<SessionId>,
-        _window_focused: bool,
+        now: Instant,
+        facts: &[PhaseFact],
+        focused_session: Option<SessionId>,
+        window_focused: bool,
     ) -> Option<Instant> {
-        None
+        if !self.program {
+            return None;
+        }
+        let ctx = Context {
+            focused_session,
+            window_focused,
+        };
+        let watched = |id: SessionId| window_focused && focused_session == Some(id);
+        let ctx_changed = self.last_phase_ctx.is_some_and(|c| c != ctx);
+        self.last_phase_ctx = Some(ctx);
+        let mut out = Vec::new();
+        let mut live = HashSet::with_capacity(facts.len());
+        for f in facts {
+            live.insert(f.id);
+            let kind = f.kind.or_else(|| self.kinds.get(&f.id).copied());
+            if let Some(k) = kind {
+                self.kinds.insert(f.id, k);
+            }
+            let is_live = matches!(f.phase, Some(Phase::Working | Phase::Blocked));
+            let changed = match self.phases.get_mut(&f.id) {
+                None => {
+                    self.phases.insert(
+                        f.id,
+                        Reporting {
+                            phase: f.phase,
+                            changed: now,
+                            live: is_live,
+                        },
+                    );
+                    false
+                }
+                Some(r) if r.phase != f.phase => {
+                    r.phase = f.phase;
+                    r.changed = now;
+                    r.live |= is_live;
+                    true
+                }
+                Some(_) => false,
+            };
+            let reporter = self.phases[&f.id].live;
+            if changed {
+                self.owed.remove(&f.id);
+                if reporter {
+                    // Any reported change (Idle included) speaks for the turn the detector's
+                    // held WAIT is about.
+                    self.policy.cancel_wait(f.id);
+                }
+            }
+            let (Some(phase), true) = (f.phase, reporter) else {
+                continue;
+            };
+            let retry = !changed && ctx_changed && self.owed.contains(&f.id) && !watched(f.id);
+            if !changed && !retry {
+                continue;
+            }
+            let got = self.policy.observe(
+                now,
+                Event::Phase {
+                    session: f.id,
+                    worktree: f.worktree.clone(),
+                    label: f.label.clone(),
+                    kind,
+                    phase,
+                    msg: f.msg.clone(),
+                },
+                ctx,
+            );
+            if got.is_empty() && watched(f.id) && matches!(phase, Phase::Blocked | Phase::Error) {
+                self.owed.insert(f.id);
+            } else {
+                self.owed.remove(&f.id);
+            }
+            out.extend(got);
+        }
+        let gone: Vec<SessionId> = self
+            .phases
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in gone {
+            let last = self.reported(id);
+            self.phases.remove(&id);
+            self.set_mute(id, false, last);
+        }
+        self.owed.retain(|id| live.contains(id));
+        for f in facts {
+            let m = self.muted(f.id);
+            self.set_mute(f.id, m, f.phase);
+        }
+        self.deliver(now, out);
+        self.policy.next_deadline(ctx)
+    }
+
+    /// Queue `out` for delivery, and their sounds. A sound is queued for every notification
+    /// the policy released whose row wants one, banner or not; the delivery worker may still
+    /// drop the banner (stale, queue full, switched off since): the sound then plays without
+    /// it. Accepted: both report the same event, and the sound is never played for an event
+    /// the policy held back.
+    fn deliver(&mut self, now: Instant, out: Vec<Notification>) {
+        for n in out {
+            if self.policy.wants_sound_for(&n) {
+                let phase = n.reason.phase().unwrap_or(Phase::Blocked);
+                if !self.sounds.contains(&phase) {
+                    self.sounds.push(phase);
+                }
+            }
+            if n.banner {
+                let kind = self.kinds.get(&n.session).copied();
+                self.delivery.push(now, kind, n);
+            }
+        }
+    }
+
+    /// The sounds owed since the last call, at most one per phase (the frontend plays them;
+    /// none unless the matrix's `sound` switch is on, which it is not by default).
+    pub fn take_sounds(&mut self) -> Vec<Phase> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// The Dock badge: of `counts` (`WorkspaceCore::phase_counts`: blocked, error,
+    /// done-unseen, working), the sum of the phases whose `badge` switch is on.
+    pub fn badge(&self, counts: [u32; 4]) -> u32 {
+        [Phase::Blocked, Phase::Error, Phase::Done, Phase::Working]
+            .into_iter()
+            .zip(counts)
+            .filter(|(p, _)| self.policy.badge_counts(*p))
+            .map(|(_, n)| n)
+            .sum()
     }
 
     /// Feed the current sessions, focus and time, and deliver what the policy releases.
@@ -441,6 +675,19 @@ impl NotifyGlue {
             }
             let prev = self.seen.insert(s.id, s.status);
             let kind = s.status.agent;
+            let was = prev.map(|p| p.state == AgentState::Running);
+            let is = s.status.state == AgentState::Running;
+            if was != Some(is) {
+                self.keep.set_running(s.id, is);
+            }
+            if self.program {
+                if is && was != Some(true) {
+                    self.run_start.insert(s.id, now);
+                }
+                let m = self.muted(s.id);
+                let last = self.reported(s.id);
+                self.set_mute(s.id, m, last);
+            }
             out.extend(self.policy.observe(
                 now,
                 Event::State {
@@ -452,6 +699,16 @@ impl NotifyGlue {
                 },
                 ctx,
             ));
+            // A WAIT edge while muted after the report already ended the turn (Done,
+            // Blocked, Error) is the same event seen late: not held for a hand-back.
+            if self.program
+                && s.status.state == AgentState::Waiting
+                && prev.is_none_or(|p| p.state != AgentState::Waiting)
+                && self.policy.is_muted(s.id)
+                && covers_turn(self.reported(s.id))
+            {
+                self.policy.cancel_wait(s.id);
+            }
             if prev.is_some_and(|p| !p.attention) && s.status.attention {
                 out.extend(self.policy.observe(
                     now,
@@ -464,11 +721,6 @@ impl NotifyGlue {
                     ctx,
                 ));
             }
-            let was = prev.map(|p| p.state == AgentState::Running);
-            let is = s.status.state == AgentState::Running;
-            if was != Some(is) {
-                self.keep.set_running(s.id, is);
-            }
         }
         let gone: Vec<SessionId> = self
             .seen
@@ -478,6 +730,7 @@ impl NotifyGlue {
             .collect();
         for id in gone {
             self.seen.remove(&id);
+            self.run_start.remove(&id);
             self.policy.forget(id);
             self.keep.set_running(id, false);
         }
@@ -491,10 +744,7 @@ impl NotifyGlue {
             out.extend(self.policy.poll(now, ctx));
         }
         self.last_ctx = Some(ctx);
-        for n in out {
-            let kind = self.kinds.get(&n.session).copied();
-            self.delivery.push(now, kind, n);
-        }
+        self.deliver(now, out);
         self.kinds.retain(|id, _| live.contains(id));
         self.policy.next_deadline(ctx)
     }
@@ -796,6 +1046,7 @@ mod tests {
             title: "t".into(),
             body: body.into(),
             reason: twenty2nd_notify::Reason::Waiting,
+            banner: true,
         }
     }
 
@@ -1019,5 +1270,506 @@ mod tests {
         assert_eq!(r.glue.kinds.get(&7), Some(&AgentKind::Claude));
         r.glue.tick(Instant::now(), &[], None, None, false);
         assert!(r.glue.kinds.is_empty());
+    }
+
+    // --- Program phases (N2) ---
+
+    fn program() -> Features {
+        Features {
+            program_status: true,
+            ..Features::NONE
+        }
+    }
+
+    fn phase_rig() -> Rig {
+        let mut r = rig();
+        r.glue.set_features(&program());
+        r
+    }
+
+    fn fact(id: SessionId, phase: Option<Phase>, msg: Option<&str>) -> PhaseFact {
+        PhaseFact {
+            id,
+            worktree: "/r/x".into(),
+            label: "x".into(),
+            kind: Some(AgentKind::Claude),
+            phase,
+            msg: msg.map(str::to_owned),
+        }
+    }
+
+    /// One `tick_phases` per entry, a second apart, in an unfocused window.
+    fn phases(r: &mut Rig, t0: Instant, steps: &[Vec<PhaseFact>]) {
+        for (i, f) in steps.iter().enumerate() {
+            r.glue
+                .tick_phases(t0 + Duration::from_secs(i as u64), f, None, false);
+        }
+    }
+
+    fn sent(r: &Rig) -> Vec<Notification> {
+        r.notifier.sent.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn blocked_phase_notifies_with_msg() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        phases(
+            &mut r,
+            t0,
+            &[
+                vec![fact(7, Some(Phase::Working), None)],
+                vec![fact(7, Some(Phase::Blocked), Some("Allow Bash?"))],
+                // Still blocked: no second notification.
+                vec![fact(7, Some(Phase::Blocked), Some("Allow Bash?"))],
+            ],
+        );
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        let n = &sent(&r)[0];
+        assert_eq!(n.session, 7);
+        assert_eq!(n.title, "Claude needs input");
+        assert_eq!(n.body, "Allow Bash?");
+        assert_eq!(n.reason, twenty2nd_notify::Reason::Blocked);
+        assert!(r.glue.has_unread("/r/x"));
+    }
+
+    #[test]
+    fn first_report_of_a_session_does_not_notify() {
+        // Attaching to a session that is already blocked is not a change.
+        let mut r = phase_rig();
+        phases(
+            &mut r,
+            Instant::now(),
+            &[vec![fact(7, Some(Phase::Blocked), Some("old"))]],
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+    }
+
+    #[test]
+    fn matrix_switches_respected() {
+        let mut r = phase_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.notify = false;
+            c.matrix.working.notify = true;
+        });
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        r.glue
+            .tick_phases(at(0), &[fact(7, None, None)], None, false);
+        let step = |r: &mut Rig, s: u64, p: Phase, msg: Option<&str>| {
+            r.glue
+                .tick_phases(at(s), &[fact(7, Some(p), msg)], None, false);
+        };
+        step(&mut r, 1, Phase::Blocked, Some("hidden"));
+        step(&mut r, 2, Phase::Working, None);
+        // (Delivery keeps only the latest queued item of a session: let each one through.)
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        step(&mut r, 3, Phase::Error, Some("boom"));
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        r.glue.update_config(|c| c.matrix.done.notify = false);
+        step(&mut r, 4, Phase::Done, None);
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        let got: Vec<_> = sent(&r).iter().map(|n| n.reason).collect();
+        assert_eq!(
+            got,
+            [
+                twenty2nd_notify::Reason::Working,
+                twenty2nd_notify::Reason::Error
+            ]
+        );
+        assert_eq!(sent(&r)[1].title, "Claude hit an error");
+        assert_eq!(sent(&r)[1].body, "boom");
+    }
+
+    #[test]
+    fn sounds_coalesce_and_default_off() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let both = |p: Option<Phase>| vec![fact(7, p, None), fact(8, p, None)];
+        phases(
+            &mut r,
+            t0,
+            &[both(Some(Phase::Working)), both(Some(Phase::Blocked))],
+        );
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        // Off by default.
+        assert!(r.glue.take_sounds().is_empty());
+        r.glue.update_config(|c| {
+            c.matrix.error.sound = true;
+            c.matrix.done.sound = true;
+        });
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(2),
+            &both(Some(Phase::Error)),
+            None,
+            false,
+        );
+        assert_eq!(wait_sent(&r.notifier, 4), 4);
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(3),
+            &both(Some(Phase::Done)),
+            None,
+            false,
+        );
+        assert_eq!(wait_sent(&r.notifier, 6), 6);
+        // Two sessions each: one sound per phase.
+        assert_eq!(r.glue.take_sounds(), [Phase::Error, Phase::Done]);
+        assert!(r.glue.take_sounds().is_empty());
+    }
+
+    #[test]
+    fn suppressed_notification_plays_no_sound() {
+        let mut r = phase_rig();
+        r.glue.update_config(|c| c.matrix.blocked.sound = true);
+        let t0 = Instant::now();
+        // The user watches the pane: no notification, so no sound.
+        r.glue
+            .tick_phases(t0, &[fact(7, Some(Phase::Working), None)], Some(7), true);
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(1),
+            &[fact(7, Some(Phase::Blocked), None)],
+            Some(7),
+            true,
+        );
+        assert!(r.glue.take_sounds().is_empty());
+    }
+
+    #[test]
+    fn badge_counts_only_enabled_phases() {
+        let mut r = phase_rig();
+        // [blocked, error, done, working]; Working is off by default.
+        assert_eq!(r.glue.badge([2, 1, 3, 4]), 6);
+        r.glue.update_config(|c| c.matrix.error.badge = false);
+        assert_eq!(r.glue.badge([2, 1, 3, 4]), 5);
+        r.glue.update_config(|c| c.matrix.working.badge = true);
+        assert_eq!(r.glue.badge([2, 1, 3, 4]), 9);
+        assert_eq!(r.glue.badge([0; 4]), 0);
+    }
+
+    #[test]
+    fn blocked_while_watched_notifies_once_focus_leaves() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let f = |p| [fact(7, Some(p), Some("why"))];
+        r.glue.tick_phases(t0, &f(Phase::Working), Some(7), true);
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(1),
+            &f(Phase::Blocked),
+            Some(7),
+            true,
+        );
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(2),
+            &f(Phase::Blocked),
+            Some(7),
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(sent(&r).is_empty());
+        // The user looks away while it is still blocked.
+        r.glue
+            .tick_phases(t0 + Duration::from_secs(3), &f(Phase::Blocked), None, true);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        // Owed only once.
+        r.glue.tick_phases(
+            t0 + Duration::from_secs(4),
+            &f(Phase::Blocked),
+            Some(7),
+            true,
+        );
+        r.glue
+            .tick_phases(t0 + Duration::from_secs(20), &f(Phase::Blocked), None, true);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
+    /// N1 note: a reported Done and the detector's Done (agent exit after a long run) must not
+    /// both notify, however far apart they are.
+    #[test]
+    fn reported_and_detected_done_notify_once() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let run = facts(AgentState::Running, false);
+        // The detector sees a long run; then the program starts reporting.
+        r.glue.tick(at(0), &run, None, None, false);
+        r.glue.tick(at(5), &run, None, None, false);
+        r.glue
+            .tick_phases(at(5), &[fact(7, Some(Phase::Working), None)], None, false);
+        r.glue.tick(at(6), &run, None, None, false);
+        r.glue
+            .tick_phases(at(6), &[fact(7, Some(Phase::Done), None)], None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        // Much later the agent exits: its Done stays, the detector says NoAgent.
+        let done = [fact(7, Some(Phase::Done), None)];
+        r.glue.tick(at(60), &run, None, None, false);
+        r.glue.tick_phases(at(60), &done, None, false);
+        r.glue.tick(
+            at(61),
+            &facts(AgentState::NoAgent, false),
+            None,
+            None,
+            false,
+        );
+        r.glue.tick_phases(at(61), &done, None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        // Back on the detector: a fresh run that ends in a wait notifies as before.
+        r.glue.tick(at(70), &run, None, None, false);
+        r.glue.tick(
+            at(80),
+            &facts(AgentState::Waiting, false),
+            None,
+            None,
+            false,
+        );
+        r.glue.tick(
+            at(82),
+            &facts(AgentState::Waiting, false),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+    }
+
+    #[test]
+    fn detector_wait_of_a_reporting_session_is_not_announced_twice() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        r.glue
+            .tick(at(0), &facts(AgentState::Running, false), None, None, false);
+        r.glue
+            .tick_phases(at(0), &[fact(7, Some(Phase::Working), None)], None, false);
+        r.glue
+            .tick(at(5), &facts(AgentState::Waiting, false), None, None, false);
+        r.glue
+            .tick_phases(at(5), &[fact(7, Some(Phase::Blocked), None)], None, false);
+        for s in [7, 20, 40] {
+            r.glue
+                .tick(at(s), &facts(AgentState::Waiting, false), None, None, false);
+            r.glue
+                .tick_phases(at(s), &[fact(7, Some(Phase::Blocked), None)], None, false);
+        }
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Blocked);
+    }
+
+    /// The egui app never sets features: phases are ignored, no sound is queued, and the
+    /// detector path is exactly as before (the tests above it run with `Features::NONE`).
+    #[test]
+    fn egui_glue_unchanged_without_features() {
+        let mut r = rig();
+        r.glue.set_features(&Features::NONE);
+        r.glue.update_config(|c| c.matrix.blocked.sound = true);
+        let t0 = Instant::now();
+        phases(
+            &mut r,
+            t0,
+            &[
+                vec![fact(7, Some(Phase::Working), None)],
+                vec![fact(7, Some(Phase::Blocked), Some("x"))],
+            ],
+        );
+        run_then_wait(&mut r, None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Waiting);
+        assert!(r.glue.take_sounds().is_empty());
+        // Turning the features off again drops what the phases kept.
+        let mut r = phase_rig();
+        r.glue.update_config(|c| c.matrix.blocked.sound = true);
+        phases(
+            &mut r,
+            t0,
+            &[
+                vec![fact(7, Some(Phase::Working), None)],
+                vec![fact(7, Some(Phase::Blocked), None)],
+            ],
+        );
+        r.glue.set_features(&Features::NONE);
+        assert!(r.glue.take_sounds().is_empty());
+        assert!(r.glue.phases.is_empty());
+    }
+
+    // --- Fix round 1: muting by run, hand-back, sound-only rows ---
+
+    fn both(r: &mut Rig, s: u64, t0: Instant, st: AgentState, f: &[PhaseFact]) -> Option<Instant> {
+        let at = t0 + Duration::from_secs(s);
+        r.glue.tick(at, &facts(st, false), None, None, false);
+        r.glue.tick_phases(at, f, None, false)
+    }
+
+    #[test]
+    fn done_only_reporter_keeps_the_detector() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let done = [fact(7, Some(Phase::Done), None)];
+        let idle = [fact(7, None, None)];
+        both(&mut r, 0, t0, AgentState::Running, &done);
+        both(&mut r, 5, t0, AgentState::Waiting, &done);
+        both(&mut r, 7, t0, AgentState::Waiting, &idle);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Waiting);
+        both(&mut r, 20, t0, AgentState::Running, &idle);
+        both(&mut r, 30, t0, AgentState::NoAgent, &done);
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        // The detector's Done; the reported Done announced nothing.
+        assert_eq!(sent(&r)[1].reason, twenty2nd_notify::Reason::Done);
+        assert_eq!(sent(&r)[1].body, "x");
+    }
+
+    #[test]
+    fn sticky_done_after_a_crash_leaves_later_runs_to_the_detector() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        let done = [fact(7, Some(Phase::Done), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 10, t0, AgentState::Running, &done);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        // The agent crashed later; its Done stays. A new run the report does not follow:
+        both(&mut r, 100, t0, AgentState::NoAgent, &done);
+        both(&mut r, 200, t0, AgentState::Running, &done);
+        both(&mut r, 210, t0, AgentState::Waiting, &done);
+        both(&mut r, 212, t0, AgentState::Waiting, &done);
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        assert_eq!(sent(&r)[1].reason, twenty2nd_notify::Reason::Waiting);
+    }
+
+    #[test]
+    fn hook_stop_right_after_detector_waiting_notifies_once() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let working = [fact(7, Some(Phase::Working), None)];
+        let done = [fact(7, Some(Phase::Done), None)];
+        let step = |r: &mut Rig, ms: u64, st: AgentState, f: &[PhaseFact]| {
+            r.glue.tick(at(ms), &facts(st, false), None, None, false);
+            r.glue.tick_phases(at(ms), f, None, false);
+        };
+        step(&mut r, 0, AgentState::Running, &[fact(7, None, None)]);
+        step(&mut r, 500, AgentState::Running, &working);
+        step(&mut r, 5_000, AgentState::Waiting, &working);
+        step(&mut r, 5_500, AgentState::Waiting, &done);
+        for ms in [7_000, 20_000, 40_000] {
+            step(&mut r, ms, AgentState::Waiting, &done);
+        }
+        // Handed back much later (the report goes): the WAIT the Done covered stays quiet.
+        step(&mut r, 41_000, AgentState::Waiting, &[]);
+        step(&mut r, 42_000, AgentState::Waiting, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Done);
+    }
+
+    #[test]
+    fn hand_back_while_waiting_still_fires() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        both(&mut r, 7, t0, AgentState::Waiting, &working);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(sent(&r).is_empty());
+        // The report goes (live records dropped) while the detector still says Waiting: the
+        // held WAIT is due at once.
+        let due = both(&mut r, 8, t0, AgentState::Waiting, &[]);
+        assert!(due.is_some_and(|d| d <= t0 + Duration::from_secs(8)));
+        both(&mut r, 8, t0, AgentState::Waiting, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Waiting);
+    }
+
+    #[test]
+    fn unread_dot_survives_a_session_starting_to_report() {
+        let mut r = phase_rig();
+        run_then_wait(&mut r, None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert!(r.glue.has_unread("/r/x"));
+        r.glue.tick_phases(
+            Instant::now() + Duration::from_secs(5),
+            &[fact(7, Some(Phase::Working), None)],
+            None,
+            false,
+        );
+        assert!(r.glue.has_unread("/r/x"));
+    }
+
+    #[test]
+    fn sound_only_row_plays_without_a_banner() {
+        let mut r = phase_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.notify = false;
+            c.matrix.blocked.sound = true;
+        });
+        phases(
+            &mut r,
+            Instant::now(),
+            &[
+                vec![fact(7, Some(Phase::Working), None)],
+                vec![fact(7, Some(Phase::Blocked), Some("why"))],
+            ],
+        );
+        assert_eq!(r.glue.take_sounds(), [Phase::Blocked]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+        assert!(!r.glue.has_unread("/r/x"));
+    }
+
+    // --- Fix round 2: held WAITs the report already covered ---
+
+    fn reasons(r: &Rig) -> Vec<twenty2nd_notify::Reason> {
+        sent(r).iter().map(|n| n.reason).collect()
+    }
+
+    #[test]
+    fn wait_after_reported_done_never_fires_late() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        let done = [fact(7, Some(Phase::Done), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 30, t0, AgentState::Running, &done);
+        both(&mut r, 31, t0, AgentState::Waiting, &done);
+        both(&mut r, 40, t0, AgentState::Waiting, &done);
+        // An hour later the report is cleared (/clear, a new epoch): nothing more.
+        let due = both(&mut r, 3600, t0, AgentState::Waiting, &[]);
+        assert_eq!(due, None);
+        both(&mut r, 3601, t0, AgentState::Waiting, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(reasons(&r), [twenty2nd_notify::Reason::Done]);
+    }
+
+    #[test]
+    fn reported_idle_drops_the_held_wait() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        let idle = [fact(7, None, None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        both(&mut r, 6, t0, AgentState::Waiting, &idle);
+        both(&mut r, 3600, t0, AgentState::Waiting, &[]);
+        both(&mut r, 3601, t0, AgentState::Waiting, &[]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+    }
+
+    #[test]
+    fn features_off_drops_the_held_waits() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        r.glue.set_features(&Features::NONE);
+        let at = t0 + Duration::from_secs(10);
+        assert_eq!(
+            r.glue
+                .tick(at, &facts(AgentState::Waiting, false), None, None, false),
+            None
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
     }
 }

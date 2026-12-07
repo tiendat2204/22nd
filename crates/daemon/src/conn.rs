@@ -356,10 +356,10 @@ fn handle(
             )));
             None
         }
+        // No answer, not even for an unknown session: the new screen follows if it moved.
         ClientMsg::JumpPrompt { session, dir } => {
-            crate::report::jump_prompt(registry, session, dir)
-                .err()
-                .map(|e| error(None, e))
+            crate::report::jump_prompt(registry, session, dir);
+            None
         }
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
         // Answered from the kill thread once the process tree is gone (or could not be

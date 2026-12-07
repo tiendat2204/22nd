@@ -25,5 +25,9 @@ libc = "0.2"
 serde_json = "1.0"
 tempfile = "3.27"
 
+[features]
+# libghostty-vt engine (macOS only; needs the prefix from scripts/ghostty). Never default.
+ghostty = []
+
 [lints]
 workspace = true

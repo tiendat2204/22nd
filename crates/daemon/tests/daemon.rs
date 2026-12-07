@@ -546,25 +546,110 @@ fn spawn_list_kill() {
     assert!(c.list().is_empty());
 }
 
-/// A1 scaffold: `Park` / `Unpark` are answered with an `Error` carrying their request id
-/// (the client waits for exactly that), `JumpPrompt` with an unscoped `Error`; the session
-/// is untouched.
+// ---------------------------------------------------------------------------------------
+// P4: prompt jumps
+
+impl Client {
+    /// Every message that arrives before the answer to a `List` sent now (the connection's
+    /// replies are in order, so anything a frame sent earlier caused is among them).
+    fn until_list(&mut self) -> Vec<DaemonMsg> {
+        let req = self.req();
+        self.send(ClientMsg::List { req });
+        let mut seen = Vec::new();
+        self.wait_for("Sessions", |m| match m {
+            DaemonMsg::Sessions { req: r, .. } if *r == req => Some(()),
+            other => {
+                seen.push(other.clone());
+                None
+            }
+        });
+        seen
+    }
+}
+
+/// `JumpPrompt` has no answer: an unknown, parked or mark-less session is ignored (no `Error`,
+/// no screen), and the session is untouched.
 #[test]
-fn jump_answers_unsupported_until_implemented() {
+fn jump_prompt_unknown_session_is_ignored() {
     let d = Daemon::start();
     let mut c = d.client();
     let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    c.wait_screen(id, "first screen", |_| true);
+    c.until_list();
+    for (session, dir) in [(id + 1000, -1), (id + 1000, 1), (id, -1), (id, 1)] {
+        c.send(ClientMsg::JumpPrompt { session, dir });
+    }
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            DaemonMsg::Error { .. } | DaemonMsg::Screen { .. } | DaemonMsg::Removed { .. }
+        )),
+        "a jump that went nowhere must stay silent: {seen:?}"
+    );
+    assert!(c
+        .drain(Duration::from_millis(300))
+        .iter()
+        .all(|m| !matches!(m, DaemonMsg::Error { .. } | DaemonMsg::Screen { .. })));
+    let list = c.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+}
+
+/// `JumpPrompt` scrolls the session to its OSC 133 prompt marks, and every attached client
+/// gets the moved screen (the daemon broadcasts `Dirty`). Needs the term-side marks (P3).
+#[test]
+#[ignore = "needs P3"]
+fn jump_prompt_moves_viewport_end_to_end() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let mut other = d.client();
+    let id = c.spawn(
+        sh("printf '\\033]133;A\\007MARK-ONE\\n'; seq 1 100; \
+            printf '\\033]133;A\\007MARK-TWO\\n'; seq 101 200; exec sleep 1000"),
+        SIZE,
+    );
+    c.attach(id);
+    other.attach(id);
+    let live = |s: &Screen| s.display_offset == 0 && screen_text(s).contains("200");
+    c.wait_screen(id, "all output", live);
+    other.wait_screen(id, "all output", live);
+    let top_is = |mark: &'static str| move |s: &Screen| row_text(s, 0) == mark;
+
     c.send(ClientMsg::JumpPrompt {
         session: id,
         dir: -1,
     });
-    c.wait_for("JumpPrompt refused", |m| match m {
-        DaemonMsg::Error { req: None, .. } => Some(()),
-        _ => None,
+    c.wait_screen(id, "MARK-TWO at the top", top_is("MARK-TWO"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-TWO"));
+    assert!(c.screen(id).unwrap().display_offset > 0);
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
     });
-    let list = c.list();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].id, id);
+    c.wait_screen(id, "MARK-ONE at the top", top_is("MARK-ONE"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-ONE"));
+
+    // Nothing above the first mark: no screen, no error.
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(row_text(c.screen(id).unwrap(), 0), "MARK-ONE");
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: 1,
+    });
+    c.wait_screen(id, "back to MARK-TWO", top_is("MARK-TWO"));
+    c.send(ClientMsg::Kill { session: id });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1589,6 +1674,119 @@ fn client_sees_report_after_attach_and_change() {
         "{stray:?}"
     );
     assert_eq!(a.list().len(), 2);
+}
+
+/// S9 end to end: a real daemon spawns a shell that asked for hooks (`TWENTY2ND_AGENT_HOOKS`);
+/// `claude` there is 22nd's shim, which puts `--settings <claude-settings.json>` first; the fake
+/// agent runs the settings file's own hook command (`22nd-daemon hook claude`) with each event
+/// on stdin, and the client sees Working, then Blocked (permission), then Done. Temp data root
+/// and HOME only; nothing reads or writes the owner's `~/.claude`.
+#[test]
+fn shim_hooks_reach_the_client_working_blocked_done() {
+    use twenty2nd_accounts::hooks::{claude_settings_path, install_hooks};
+    use twenty2nd_accounts::shim::install_shims;
+    use twenty2nd_accounts::Layout;
+    use twenty2nd_proto::{BlockKind, ProgramState};
+
+    let d = Daemon::start();
+    let layout = Layout::new(d.paths().root);
+    install_shims(&layout).unwrap();
+    let hook_exe = PathBuf::from(env!("CARGO_BIN_EXE_22nd-daemon"));
+    install_hooks(&layout, &hook_exe).unwrap();
+
+    let dir = tmp_dir();
+    let real = dir.path().join("real");
+    let go = dir.path().join("go");
+    let home = dir.path().join("home");
+    for p in [&real, &go, &home] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    // The fake agent: checks the shim's flag, then plays Claude Code running the settings
+    // file's hook command for three events, each once the test saw the previous report.
+    let agent = real.join("claude");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+[ "$1" = --settings ] && [ -f "$2" ] || { echo "NO-SETTINGS"; exec cat; }
+echo "ARG1=$1"
+cmd=$(/usr/bin/sed -n 's/^ *"command": "\(.*\)",$/\1/p' "$2" | /usr/bin/head -n 1)
+step() {
+  printf '%s' "$2" | eval "$cmd"
+  echo "SENT-$1"
+  while [ ! -e "$GO/$1" ]; do sleep 0.05; done
+}
+step 1 '{"hook_event_name":"UserPromptSubmit","session_id":"s"}'
+step 2 '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{}}'
+step 3 '{"hook_event_name":"Stop"}'
+echo "AGENT-DONE"
+exec cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = sh("claude");
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        layout.bin_dir().display(),
+        real.display()
+    );
+    let settings = claude_settings_path(&layout).display().to_string();
+    s.command.env.extend([
+        ("PATH".to_owned(), path),
+        ("HOME".to_owned(), home.display().to_string()),
+        ("GO".to_owned(), go.display().to_string()),
+        ("TWENTY2ND_AGENT_HOOKS".to_owned(), settings),
+    ]);
+    s.command.env_remove.extend([
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "TWENTY2ND_CLAUDE_ACCOUNT".to_owned(),
+    ]);
+
+    let mut c = d.client();
+    let id = c.spawn(s, SIZE);
+    c.attach(id);
+    c.wait_screen(id, "the shim added --settings", |scr| {
+        let t = screen_text(scr);
+        assert!(!t.contains("NO-SETTINGS"), "{t}");
+        t.contains("ARG1=--settings")
+    });
+
+    let wait_state = |c: &mut Client, want: ProgramState| {
+        c.wait_for("hook report", |m| match m {
+            DaemonMsg::Report { session, report } if *session == id => {
+                report.program.clone().filter(|p| p.state == want)
+            }
+            _ => None,
+        })
+    };
+    let p = wait_state(&mut c, ProgramState::Working);
+    assert_eq!(p.app.as_deref(), Some("claude"));
+    std::fs::write(go.join("1"), b"").unwrap();
+    let p = wait_state(&mut c, ProgramState::Blocked);
+    assert_eq!(p.kind, Some(BlockKind::Permission));
+    assert_eq!(p.msg.as_deref(), Some("Allow Bash?"));
+    std::fs::write(go.join("2"), b"").unwrap();
+    wait_state(&mut c, ProgramState::Done);
+    std::fs::write(go.join("3"), b"").unwrap();
+    c.wait_screen(id, "agent finished", |scr| {
+        screen_text(scr).contains("AGENT-DONE")
+    });
+    // The hook printed nothing into the terminal, and no owner config appeared.
+    let text = screen_text(c.screen(id).unwrap());
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        [
+            "ARG1=--settings",
+            "SENT-1",
+            "SENT-2",
+            "SENT-3",
+            "AGENT-DONE"
+        ],
+        "{text}"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
 }
 
 /// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients, bounded.

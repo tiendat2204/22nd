@@ -3690,6 +3690,7 @@ dependencies = [
 name = "twenty2nd-accounts"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -3749,6 +3750,7 @@ dependencies = [
  "anyhow",
  "libc",
  "tempfile",
+ "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
  "twenty2nd-proto",

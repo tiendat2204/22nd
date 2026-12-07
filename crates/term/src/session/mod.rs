@@ -259,20 +259,33 @@ impl EventProxy {
             f(event);
         }
     }
+
+    /// The terminal rang its bell.
+    pub(crate) fn bell(&self) {
+        self.emit(TermEvent::Bell);
+    }
+
+    /// The program set the title (`None`: reset it).
+    pub(crate) fn set_title(&self, title: Option<String>) {
+        *lock(&self.title) = title.clone();
+        self.emit(match title {
+            Some(title) => TermEvent::Title(title),
+            None => TermEvent::ResetTitle,
+        });
+    }
+
+    /// Queue a reply the terminal generated for the PTY (bounded, see [`ReplyQueue`]).
+    pub(crate) fn pty_write(&self, bytes: Vec<u8>) {
+        self.replies.send(bytes);
+    }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let reply = match event {
-            Event::Bell => return self.emit(TermEvent::Bell),
-            Event::Title(title) => {
-                *lock(&self.title) = Some(title.clone());
-                return self.emit(TermEvent::Title(title));
-            }
-            Event::ResetTitle => {
-                *lock(&self.title) = None;
-                return self.emit(TermEvent::ResetTitle);
-            }
+            Event::Bell => return self.bell(),
+            Event::Title(title) => return self.set_title(Some(title)),
+            Event::ResetTitle => return self.set_title(None),
             Event::PtyWrite(text) => text,
             Event::ColorRequest(index, format) => {
                 let c = screen::default_color(index);
@@ -284,7 +297,7 @@ impl EventListener for EventProxy {
             }
             _ => return,
         };
-        self.replies.send(reply.into_bytes());
+        self.pty_write(reply.into_bytes());
     }
 }
 

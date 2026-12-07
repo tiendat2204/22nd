@@ -19,6 +19,7 @@ use crate::workspace::frame_cache::{min_extent_ratio, min_group, min_group_w, MI
 use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::groups::{GroupId, Side};
 use crate::workspace::panes::{Dir, PaneId, Tab, DIVIDER};
+use crate::workspace::spawn::is_provisional;
 
 impl WorkspaceCore {
     pub fn selected_tabs_mut(&mut self) -> Option<&mut WorktreeTabs> {
@@ -51,6 +52,42 @@ impl WorkspaceCore {
             }
             t.focused = pane;
         }
+    }
+
+    /// Bring session `id`'s pane forward (a notification click, Activity, navigation): select
+    /// its worktree, then its group, tab and pane; CHANGES closes so the pane shows. False,
+    /// with nothing changed, when no pane shows `id`: an unknown id, a placeholder before its
+    /// shell exists, a closed or parked pane's session.
+    pub fn focus_session(&mut self, id: SessionId) -> bool {
+        if is_provisional(id) {
+            return false;
+        }
+        let found = self.layout.worktrees.iter().find_map(|(path, wt)| {
+            wt.groups().into_iter().find_map(|g| {
+                g.tabs.iter().enumerate().find_map(|(i, t)| {
+                    t.leaves()
+                        .into_iter()
+                        .find(|(_, s)| *s == id)
+                        .map(|(pane, _)| (path.clone(), g.id, i, pane))
+                })
+            })
+        });
+        let Some((path, group, tab, pane)) = found else {
+            return false;
+        };
+        if self.changes.is_some() {
+            self.close_changes();
+        }
+        self.select(&path);
+        if let Some(wt) = self.layout.worktrees.get_mut(&path) {
+            wt.focused = group;
+            if let Some(g) = wt.group_mut(group) {
+                g.active = tab;
+            }
+        }
+        self.focus_pane(group, pane);
+        self.mark_changed();
+        true
     }
 
     /// A click on pane `pane` of group `group`: a header button runs `command` on that pane
@@ -154,6 +191,7 @@ impl WorkspaceCore {
                 tab: false,
                 epoch: self.epoch,
                 agents,
+                undo_secs: self.undo_window_secs(),
             });
         } else {
             self.close_pane();
@@ -182,6 +220,7 @@ impl WorkspaceCore {
                 tab: true,
                 epoch: self.epoch,
                 agents,
+                undo_secs: self.undo_window_secs(),
             });
         } else {
             self.close_tab(Some(i));
@@ -229,6 +268,7 @@ impl WorkspaceCore {
                 tab,
                 epoch,
                 agents: now,
+                undo_secs: self.undo_window_secs(),
             });
             return;
         }

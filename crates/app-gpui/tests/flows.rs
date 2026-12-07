@@ -153,12 +153,13 @@ fn tab_sessions(c: &WorkspaceCore) -> Vec<SessionId> {
         .collect()
 }
 
-fn kills(h: &Harness) -> Vec<SessionId> {
+/// Sessions closed: killed, or parked for Undo Close (on in gpui, R5).
+fn stopped(h: &Harness) -> Vec<SessionId> {
     h.backend()
         .calls()
         .into_iter()
         .filter_map(|c| match c {
-            Call::Kill(id) => Some(id),
+            Call::Kill(id) | Call::Park(id, _) => Some(id),
             _ => None,
         })
         .collect()
@@ -215,11 +216,13 @@ fn drag_tab_then_close_confirm_targets_the_moved_tab() {
         )),
         "the close band asks first"
     );
-    assert!(kills(&h).is_empty(), "nothing stopped before the answer");
+    assert!(stopped(&h).is_empty(), "nothing stopped before the answer");
     h.keys("enter");
-    h.wait_core("the close", |c| c.closing.is_empty() && c.dialog.is_none());
+    h.wait_core("the close", |c| {
+        c.closing.is_empty() && !c.undo.busy() && c.dialog.is_none()
+    });
     h.settle();
-    assert_eq!(kills(&h), vec![moved], "only the moved tab's session");
+    assert_eq!(stopped(&h), vec![moved], "only the moved tab's session");
     assert_eq!(h.core(tab_sessions), vec![before[1], before[2]]);
 }
 
@@ -326,4 +329,39 @@ fn idle_with_settings_on_accounts_stays_flat() {
         h.advance_synced(Duration::from_millis(100));
     }
     assert_eq!(twenty2nd_gpui::probe::renders(), all, "nothing renders");
+}
+
+/// Undo Close (on in gpui): ⌘W parks the pane's session and the pane goes; ⇧⌘T brings it
+/// back beside its neighbour with the same session, which nothing killed.
+#[test]
+fn close_pane_then_cmd_shift_t_brings_it_back() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    h.wait_core("two panes", |c| {
+        c.pending_spawns.is_empty() && c.infos.len() == 2
+    });
+    h.settle();
+    let panes = |c: &WorkspaceCore| {
+        let sel = c.layout.selected.as_ref().unwrap();
+        c.layout.worktrees[sel]
+            .active_tab()
+            .unwrap()
+            .leaves()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+    };
+    let before = h.core(panes);
+    assert_eq!(before.len(), 2);
+    h.core_mut(|c| c.close_pane());
+    h.wait_core("parked", |c| !c.undo.busy() && c.undo.len() == 1);
+    h.settle();
+    assert_eq!(h.core(panes), before[..1]);
+    h.keys("cmd-shift-t");
+    h.wait_core("reopened", |c| !c.undo.busy() && c.undo.is_empty());
+    h.settle();
+    assert_eq!(h.core(panes), before);
+    assert_eq!(stopped(&h), vec![before[1]], "parked once, never killed");
+    assert!(!h.backend().calls().contains(&Call::Kill(before[1])));
 }
