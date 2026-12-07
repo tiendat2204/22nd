@@ -399,3 +399,190 @@ fn done_first_seen_at_attach_or_new_epoch_counts_as_seen() {
     }
     assert_eq!(r.core.phase_counts()[2], 0);
 }
+
+// N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
+
+mod notices {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use twenty2nd_notify::config::OscNotify;
+    use twenty2nd_notify::{FakeNotifier, Reason};
+    use twenty2nd_proto::{AgentState, SessionId, TermNotice};
+
+    use super::super::rig::Rig;
+    use crate::commands::Command;
+    use crate::features::Features;
+    use crate::notify::fakes::{rig as glue_rig, wait_sent};
+
+    fn notice(title: Option<&str>, body: &str) -> TermNotice {
+        TermNotice {
+            title: title.map(str::to_owned),
+            body: body.to_owned(),
+        }
+    }
+
+    fn osc_on() -> Features {
+        Features {
+            osc_notices: true,
+            ..Features::NONE
+        }
+    }
+
+    /// `/r/app` with `n` panes side by side, the fake notifier installed, `f` in force.
+    fn panes(n: usize, f: Features) -> (Rig, Vec<SessionId>, Arc<FakeNotifier>) {
+        let mut r = Rig::new();
+        for _ in 1..n {
+            r.command(Command::SplitRight);
+        }
+        let ids = r.tab_sessions();
+        assert_eq!(ids.len(), n);
+        let fake = glue_rig();
+        let notifier = Arc::clone(&fake.notifier);
+        r.core.set_notify(fake.glue);
+        r.core.set_features(f);
+        (r, ids, notifier)
+    }
+
+    #[test]
+    fn notice_from_agent_session_notifies() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend
+            .push_notice(a, notice(Some("Build"), "tests passed"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        let n = notifier.sent.lock().unwrap()[0].clone();
+        let wt = r.core.infos[&a].tag.clone();
+        let label = r.core.worktree_label(&wt);
+        assert_eq!(n.session, a);
+        assert_eq!(n.reason, Reason::Notice);
+        assert_eq!(n.worktree, wt);
+        assert_eq!(n.title, format!("claude · {label}"));
+        assert_eq!(n.body, "Build: tests passed");
+        // An OSC 9 notice (no title) is its body; the focused, watched pane is never told.
+        r.backend.push_notice(a, notice(None, "again"));
+        r.core.tick(t0 + Duration::from_secs(20), true);
+        assert_ne!(r.core.focused_session_now(), Some(a), "b is focused");
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        assert_eq!(notifier.sent.lock().unwrap()[1].body, "again");
+        r.agent(b, AgentState::Running);
+        r.backend.push_notice(b, notice(None, "watched"));
+        r.core.tick(t0 + Duration::from_secs(40), true);
+        assert_eq!(
+            wait_sent(&notifier, 2),
+            2,
+            "the watched pane's notice is dropped"
+        );
+    }
+
+    #[test]
+    fn notice_from_shell_dropped_under_agents_only() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, shell) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Default `osc_notify` is Agents: a plain shell's notice goes nowhere.
+        r.backend.push_notice(shell, notice(None, "from the shell"));
+        r.backend.push_notice(a, notice(None, "from claude"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].session, a);
+        // `All`: the shell's notice comes through too.
+        r.core
+            .notify
+            .update_config(|c| c.osc_notify = OscNotify::All);
+        r.backend.push_notice(shell, notice(None, "from the shell"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        let n = notifier.sent.lock().unwrap()[1].clone();
+        assert_eq!((n.session, n.body.as_str()), (shell, "from the shell"));
+    }
+
+    /// Review Focus 5: a flood of notices from 3 sessions gives one each, and at most 6 in a
+    /// minute however long it goes on.
+    #[test]
+    fn notice_flood_is_rate_limited() {
+        let (mut r, ids, notifier) = panes(3, osc_on());
+        for &id in &ids {
+            r.agent(id, AgentState::Running);
+        }
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.core.tick(at(0), false);
+        // 100 notices within a second.
+        for i in 0..100u64 {
+            let id = ids[(i % 3) as usize];
+            r.backend.push_notice(id, notice(None, &format!("n{i}")));
+            if i % 10 == 9 {
+                r.core.tick(at(i * 10), false);
+            }
+        }
+        assert_eq!(wait_sent(&notifier, 3), 3, "one per session");
+        // A minute later, a notice from each session every 10 s for 30 s: the global cap (6
+        // a minute) stops it at 6 more.
+        let mut expected = 3;
+        for (k, s) in [61_000u64, 71_000, 81_000].into_iter().enumerate() {
+            for &id in &ids {
+                for j in 0..5 {
+                    r.backend.push_notice(id, notice(None, &format!("m{k}{j}")));
+                }
+            }
+            r.core.tick(at(s), false);
+            expected = (expected + 3).min(9);
+            assert_eq!(wait_sent(&notifier, expected), expected, "at {s} ms");
+        }
+        assert_eq!(notifier.sent.lock().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn notice_off_without_feature() {
+        // egui (Features::NONE) and the gpui app with `osc_notices` off but program status on:
+        // notices are taken and dropped, never delivered, never kept for later.
+        for f in [
+            Features::NONE,
+            Features {
+                program_status: true,
+                ..Features::NONE
+            },
+        ] {
+            let (mut r, ids, notifier) = panes(1, f);
+            let a = ids[0];
+            r.agent(a, AgentState::Running);
+            let t0 = Instant::now();
+            r.core.tick(t0, false);
+            r.backend.push_notice(a, notice(None, "hello"));
+            r.core.tick(t0 + Duration::from_millis(100), false);
+            assert_eq!(wait_sent(&notifier, 0), 0, "{f:?}");
+            // The glue alone drops them too while its feature is off.
+            r.core.notify.notices(
+                t0,
+                vec![crate::notify::NoticeFact {
+                    id: a,
+                    worktree: "/r/app".into(),
+                    label: "claude · app".into(),
+                    kind: Some(twenty2nd_proto::AgentKind::Claude),
+                    text: "direct".into(),
+                }],
+                None,
+                false,
+            );
+            assert_eq!(wait_sent(&notifier, 0), 0, "{f:?}");
+            if f.program_status {
+                // Taken (not left queued for when the feature comes on).
+                assert!(r.backend.notices.lock().unwrap().is_empty());
+                r.core.set_features(Features {
+                    osc_notices: true,
+                    ..f
+                });
+                r.core.tick(t0 + Duration::from_secs(1), false);
+                assert_eq!(wait_sent(&notifier, 0), 0, "an old notice is not replayed");
+            }
+        }
+    }
+}

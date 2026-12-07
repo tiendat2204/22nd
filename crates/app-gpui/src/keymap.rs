@@ -314,6 +314,8 @@ pub fn install(cx: &mut App) {
     // G8: the dialog band and CHANGES.
     crate::band::bind_keys(cx);
     crate::diff_view::bind_keys(cx);
+    // Rex adopt (G7): the Activity list's keys.
+    crate::activity_view::bind_keys(cx);
 }
 
 #[cfg(test)]

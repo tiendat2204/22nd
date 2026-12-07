@@ -454,19 +454,75 @@ impl Page {
     }
 }
 
+/// G4: the Notifications page's state × channel grid (its section title and search label).
+pub const PROGRAM_ACTIVITY: &str = "Program activity";
+/// G4: the grid's rows, in `StateMatrix` order, and its columns, in `Channels` order (Dock
+/// is the badge).
+pub const ACTIVITY_STATES: [&str; 4] = ["Working", "Blocked", "Error", "Done"];
+pub const ACTIVITY_CHANNELS: [&str; 4] = ["Tab", "Notify", "Dock", "Sound"];
+/// G4: which tabs' OSC 9 / 777 notifications show (Notifications page).
+pub const TERMINAL_NOTIFICATIONS: &str = "Terminal notifications";
+/// G4: how long a closed tab or pane can be reopened (Interface page).
+pub const UNDO_CLOSE: &str = "Undo close";
+
+/// G4: the Notifications page's gpui-only rows: the grid (title, states, channels), then the
+/// terminal notifications dropdown.
+pub const NOTIFICATIONS_EXTRA_LABELS: &[&str] = &[
+    PROGRAM_ACTIVITY,
+    ACTIVITY_STATES[0],
+    ACTIVITY_STATES[1],
+    ACTIVITY_STATES[2],
+    ACTIVITY_STATES[3],
+    ACTIVITY_CHANNELS[0],
+    ACTIVITY_CHANNELS[1],
+    ACTIVITY_CHANNELS[2],
+    ACTIVITY_CHANNELS[3],
+    TERMINAL_NOTIFICATIONS,
+];
+/// G4: the Interface page's gpui-only row.
+pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE];
+
+/// The Undo close steps the dropdown offers (seconds; 0 is off).
+pub const UNDO_CLOSE_STEPS: [u32; 5] = [0, 10, 30, 60, 300];
+
+/// The Undo close dropdown's entries: the steps, plus `current` as its own entry when it is
+/// not one of them (a hand edit), as the quota warning dropdown does.
+pub fn undo_close_options(current: u32) -> Vec<(u32, String)> {
+    let mut secs = UNDO_CLOSE_STEPS.to_vec();
+    if !secs.contains(&current) {
+        secs.push(current);
+        secs.sort_unstable();
+    }
+    secs.into_iter()
+        .map(|s| {
+            let text = match s {
+                0 => "Off".to_owned(),
+                s if s % 60 == 0 => format!("{} min", s / 60),
+                s => format!("{s} s"),
+            };
+            (s, text)
+        })
+        .collect()
+}
+
 /// Row labels only the gpui Settings window draws on `page` (the Rex-adopt rows: program
 /// activity, terminal notifications, Undo Close); its search uses [`Page::labels`] plus
-/// these. The egui window searches `labels` alone. Empty until G4 fills it.
+/// these ([`hit_with_extra`]). The egui window searches `labels` alone.
 pub fn extra_labels(page: Page) -> &'static [&'static str] {
     match page {
-        Page::Accounts
-        | Page::General
-        | Page::Interface
-        | Page::Themes
-        | Page::Terminal
-        | Page::Shortcuts
-        | Page::Notifications => &[],
+        // G4: the activity grid and terminal notifications; Undo close.
+        Page::Notifications => NOTIFICATIONS_EXTRA_LABELS,
+        Page::Interface => INTERFACE_EXTRA_LABELS,
+        // G9: each tool's "Status hooks" row and Codex's hook opt-in.
+        Page::Accounts => crate::accounts::screen::HOOK_LABELS,
+        Page::General | Page::Themes | Page::Terminal | Page::Shortcuts => &[],
     }
+}
+
+/// The gpui window's search: some row label of `page`, its [`extra_labels`] included, matches
+/// the normalised `query`.
+pub fn hit_with_extra(page: Page, query: &str) -> bool {
+    page.hit(query) || extra_labels(page).iter().any(|l| matches(query, l))
 }
 
 /// Where the terminals live.
@@ -520,13 +576,16 @@ impl DaemonRow {
 }
 
 /// The page history and the search; kept while the window is closed (it reopens on the
-/// page it showed), the search cleared on close.
+/// page it showed), the search cleared on close. Both windows use it: `default` (egui)
+/// searches [`Page::labels`]; [`Nav::with_extra_labels`] (gpui) adds [`extra_labels`].
 #[derive(Debug)]
 pub struct Nav {
     history: Vec<Page>,
     at: usize,
     /// The search as typed.
     query: String,
+    /// The search covers [`extra_labels`] too (the gpui window's rows).
+    extra: bool,
 }
 
 impl Default for Nav {
@@ -535,11 +594,29 @@ impl Default for Nav {
             history: vec![Page::Accounts],
             at: 0,
             query: String::new(),
+            extra: false,
         }
     }
 }
 
 impl Nav {
+    /// The gpui window's nav: its search also finds the rows only gpui draws.
+    pub fn with_extra_labels() -> Nav {
+        Nav {
+            extra: true,
+            ..Nav::default()
+        }
+    }
+
+    /// Some row of `page` this nav searches matches the normalised `query`.
+    fn hit(&self, page: Page, query: &str) -> bool {
+        if self.extra {
+            hit_with_extra(page, query)
+        } else {
+            page.hit(query)
+        }
+    }
+
     pub fn page(&self) -> Page {
         self.history[self.at]
     }
@@ -581,10 +658,10 @@ impl Nav {
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_owned();
         let query = normalize(q);
-        if query.is_empty() || self.page().hit(&query) {
+        if query.is_empty() || self.hit(self.page(), &query) {
             return;
         }
-        if let Some(first) = Page::ALL.into_iter().find(|p| p.hit(&query)) {
+        if let Some(first) = Page::ALL.into_iter().find(|p| self.hit(*p, &query)) {
             self.go(first);
         }
     }
@@ -592,7 +669,10 @@ impl Nav {
     /// Each page in list order with whether the search has a hit on it (all, with no search).
     pub fn hits(&self) -> Vec<(Page, bool)> {
         let q = normalize(&self.query);
-        Page::ALL.into_iter().map(|p| (p, p.hit(&q))).collect()
+        Page::ALL
+            .into_iter()
+            .map(|p| (p, self.hit(p, &q)))
+            .collect()
     }
 }
 
@@ -803,5 +883,185 @@ mod tests {
             "In-app · 3 terminals"
         );
         assert_eq!(row(DaemonState::Reconnecting, 3).text(), "Reconnecting…");
+    }
+
+    // ----- G4: the gpui-only rows (program activity, terminal notifications, Undo Close) -----
+
+    /// egui's search index is what it was before Rex adopt: the new rows are `extra_labels`.
+    #[test]
+    fn egui_labels_unchanged() {
+        let today: [(Page, &[&str]); 7] = [
+            (
+                Page::Accounts,
+                &[
+                    "Claude",
+                    "Codex",
+                    "MCP servers",
+                    "Add account",
+                    "In progress",
+                    "Login failed",
+                    "Accounts unavailable",
+                    "No tools found",
+                    "Show quota in status bar",
+                    "Quota warning level",
+                    "Usage quota",
+                    "Read Claude token from Keychain",
+                    "Quota",
+                ],
+            ),
+            (
+                Page::General,
+                &[
+                    "Updates",
+                    "Update channel",
+                    "Check for updates automatically",
+                    "App icon",
+                    "Reopen tabs and panes on launch",
+                    "Keep the computer awake while agents run",
+                    "Data folder",
+                ],
+            ),
+            (
+                Page::Interface,
+                &[
+                    "Interface style",
+                    "Colour scheme",
+                    "Tint with theme",
+                    "UI text size",
+                    "Tab bar position",
+                    "Tab bar behaviour",
+                    "Status on tabs",
+                    "Coloured tab icons",
+                    "Pane style",
+                    "Pane header",
+                    "Active pane outline",
+                    "Inactive pane dimming",
+                ],
+            ),
+            (
+                Page::Themes,
+                &["Dark mode", "Light mode", "Import a Ghostty or iTerm theme"],
+            ),
+            (
+                Page::Terminal,
+                &[
+                    "Font size",
+                    "Improve text contrast",
+                    "Font",
+                    "Cursor preview",
+                    "Cursor style",
+                    "Blink",
+                ],
+            ),
+            (Page::Shortcuts, SHORTCUTS_LABELS),
+            (Page::Notifications, &["Notifications", "Claude", "Codex"]),
+        ];
+        for (page, labels) in today {
+            assert_eq!(page.labels(), labels, "{page:?}");
+        }
+        assert_eq!(SHORTCUTS_LABELS.len(), 31);
+        // egui's search never sees the gpui rows.
+        for q in [
+            "program activity",
+            "terminal notifications",
+            "undo close",
+            "sound",
+        ] {
+            assert!(Page::ALL.iter().all(|p| !p.hit(q)), "{q}");
+        }
+    }
+
+    #[test]
+    fn extra_labels_are_the_gpui_rows() {
+        assert_eq!(
+            extra_labels(Page::Notifications),
+            [
+                PROGRAM_ACTIVITY,
+                "Working",
+                "Blocked",
+                "Error",
+                "Done",
+                "Tab",
+                "Notify",
+                "Dock",
+                "Sound",
+                TERMINAL_NOTIFICATIONS,
+            ]
+        );
+        assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE]);
+        assert_eq!(PROGRAM_ACTIVITY, "Program activity");
+        assert_eq!(TERMINAL_NOTIFICATIONS, "Terminal notifications");
+        assert_eq!(UNDO_CLOSE, "Undo close");
+        // Nothing a page already searches.
+        for p in Page::ALL {
+            for l in extra_labels(p) {
+                assert!(!p.labels().contains(l), "{p:?} {l:?}");
+            }
+        }
+    }
+
+    /// The gpui nav searches `labels` plus `extra_labels`.
+    #[test]
+    fn nav_search_finds_the_gpui_rows() {
+        for (q, want) in [
+            ("program activity", Page::Notifications),
+            ("Terminal notif", Page::Notifications),
+            ("sound", Page::Notifications),
+            ("blocked", Page::Notifications),
+            ("undo", Page::Interface),
+        ] {
+            let mut nav = Nav::with_extra_labels();
+            nav.set_query(q);
+            assert_eq!(nav.page(), want, "{q}");
+            let hits: Vec<Page> = nav
+                .hits()
+                .into_iter()
+                .filter(|(_, h)| *h)
+                .map(|(p, _)| p)
+                .collect();
+            assert_eq!(hits, [want], "{q}");
+        }
+        assert!(hit_with_extra(Page::Interface, "undo close"));
+        assert!(!Page::Interface.hit("undo close"));
+    }
+
+    /// egui's nav (`default`) never jumps to a page for a row only gpui draws.
+    #[test]
+    fn egui_nav_ignores_the_gpui_rows() {
+        for q in [
+            "undo",
+            "sound",
+            "blocked",
+            "program activity",
+            "terminal notif",
+        ] {
+            let mut nav = Nav::default();
+            nav.set_query(q);
+            assert_eq!(nav.page(), Page::Accounts, "{q}");
+            assert!(nav.hits().iter().all(|(_, h)| !*h), "{q}");
+        }
+    }
+
+    #[test]
+    fn undo_close_options_offer_the_steps_and_a_hand_edit() {
+        let steps = [
+            (0, "Off"),
+            (10, "10 s"),
+            (30, "30 s"),
+            (60, "1 min"),
+            (300, "5 min"),
+        ];
+        let want: Vec<(u32, String)> = steps.iter().map(|(v, s)| (*v, (*s).to_owned())).collect();
+        assert_eq!(undo_close_options(30), want);
+        assert_eq!(undo_close_options(0), want);
+        let with = |v: u32, s: &str| {
+            let mut w = want.clone();
+            w.push((v, s.to_owned()));
+            w.sort_by_key(|(v, _)| *v);
+            w
+        };
+        assert_eq!(undo_close_options(45), with(45, "45 s"));
+        assert_eq!(undo_close_options(600), with(600, "10 min"));
+        assert_eq!(undo_close_options(90), with(90, "90 s"));
     }
 }

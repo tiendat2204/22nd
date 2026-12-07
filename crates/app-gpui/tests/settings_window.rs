@@ -17,7 +17,7 @@ use twenty2nd_core::prefs::settings::{
     CursorStyle, Scheme, Settings, TabBarPosition, UiTextSize, Visibility,
 };
 use twenty2nd_core::prefs::update_check::UpdateChannel;
-use twenty2nd_core::settings_nav::{FONT_SIZES, SHORTCUTS_LABELS};
+use twenty2nd_core::settings_nav::{extra_labels, FONT_SIZES, SHORTCUTS_LABELS};
 use twenty2nd_core::workspace::commands::SETTINGS_SAVE_DEBOUNCE as SAVE_DEBOUNCE;
 use twenty2nd_gpui::keymap::OpenLauncher;
 use twenty2nd_gpui::settings_store::SettingsStore;
@@ -351,7 +351,7 @@ fn every_drawn_label_is_searchable() {
         let recorded = h.read_entity(&v, |v| v.drawn().recorded.clone());
         for label in &recorded {
             assert!(
-                p.labels().contains(label),
+                p.labels().contains(label) || extra_labels(p).contains(label),
                 "{p:?} draws {label:?}, not in its labels"
             );
         }
@@ -654,4 +654,215 @@ fn general_page_shows_the_version() {
             twenty2nd_core::prefs::update_check::RUNNING
         )
     );
+}
+
+// ----- G4: program activity, terminal notifications, Undo Close -----
+
+/// A shell whose notify glue saves `notify.json` under the data root, reached through the
+/// shell's own Settings hooks.
+fn notify_shell() -> Harness {
+    let mut h = Harness::new();
+    h.app(|cx| {
+        let mut services = twenty2nd_gpui::shell::ShellServices::offline();
+        services.notify = Rc::new(|root| {
+            NotifyGlue::new(
+                NotifyConfig::default(),
+                Some(root.to_path_buf()),
+                Box::new(NullNotifier),
+                Box::new(NullPower),
+            )
+        });
+        cx.set_global(services)
+    });
+    h.open();
+    h
+}
+
+/// `notify.json` once `done` holds for it (the writer is its own thread), or as it is after
+/// 10 s.
+fn saved_notify(root: &std::path::Path, done: impl Fn(&NotifyConfig) -> bool) -> NotifyConfig {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let c = NotifyConfig::load(root);
+        if done(&c) || std::time::Instant::now() > end {
+            return c;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn matrix_grid_writes_notify_json() {
+    let mut h = notify_shell();
+    let root = h.paths().root.clone();
+    open_on(&mut h, Some(Page::Notifications));
+    let matrix = |h: &mut Harness| h.core(|c| c.notify.config().matrix);
+    let start = matrix(&mut h);
+    assert_eq!(start, twenty2nd_notify::config::StateMatrix::default());
+    // Every cell has its switch.
+    for sel in [
+        "working-tab-toggle",
+        "working-notify-toggle",
+        "working-dock-toggle",
+        "working-sound-toggle",
+        "blocked-tab-toggle",
+        "error-dock-toggle",
+        "done-sound-toggle",
+        "row-program-activity",
+    ] {
+        assert!(h.has_element(sel), "{sel}");
+    }
+    // Blocked: banner off, then sound on. The sound switch stays live with notify off (a
+    // sound-only row plays without a banner).
+    h.click_on("blocked-notify-toggle");
+    assert!(!matrix(&mut h).blocked.notify, "applied at once");
+    h.click_on("blocked-sound-toggle");
+    h.click_on("working-notify-toggle");
+    h.click_on("error-dock-toggle");
+    h.click_on("done-tab-toggle");
+    let m = matrix(&mut h);
+    assert!(!m.blocked.notify && m.blocked.sound && m.blocked.tab && m.blocked.badge);
+    assert!(m.working.notify && m.working.tab && !m.working.badge);
+    assert!(!m.error.badge && m.error.notify);
+    assert!(!m.done.tab && m.done.notify);
+    let saved = saved_notify(&root, |c| c.matrix == m);
+    assert_eq!(saved.matrix, m, "notify.json");
+    // Other keys keep their values.
+    assert!(saved.notifications_enabled && saved.keep_awake);
+    assert!(
+        !root.join("settings.json").exists(),
+        "settings.json untouched"
+    );
+    // Clicking again turns it back.
+    h.click_on("blocked-sound-toggle");
+    assert!(!matrix(&mut h).blocked.sound);
+}
+
+#[test]
+fn osc_dropdown_writes_notify_json() {
+    use twenty2nd_notify::config::OscNotify;
+    let mut h = notify_shell();
+    let root = h.paths().root.clone();
+    open_on(&mut h, Some(Page::Notifications));
+    let osc = |h: &mut Harness| h.core(|c| c.notify.config().osc_notify);
+    assert_eq!(osc(&mut h), OscNotify::Agents);
+    for (sel, want) in [
+        ("terminal-notifications-dd-opt-0", OscNotify::Off),
+        ("terminal-notifications-dd-opt-2", OscNotify::All),
+        ("terminal-notifications-dd-opt-1", OscNotify::Agents),
+        ("terminal-notifications-dd-opt-2", OscNotify::All),
+    ] {
+        h.click_on("terminal-notifications-dd-trigger");
+        h.click_on(sel);
+        assert_eq!(osc(&mut h), want, "{sel}");
+    }
+    assert_eq!(
+        saved_notify(&root, |c| c.osc_notify == OscNotify::All).osc_notify,
+        OscNotify::All
+    );
+}
+
+#[test]
+fn undo_close_dropdown_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    let v = open_on(&mut h, Some(Page::Interface));
+    // The row is the page's last: the search brings it to the top.
+    set_query(&mut h, &v, "undo close");
+    assert_eq!(settings(&mut h).undo_close_secs, 30);
+    assert!(h.core(|c| c.settings_changed_at.is_none()));
+    for (sel, want) in [
+        ("undo-close-dd-opt-0", 0),
+        ("undo-close-dd-opt-1", 10),
+        ("undo-close-dd-opt-3", 60),
+        ("undo-close-dd-opt-4", 300),
+        ("undo-close-dd-opt-2", 30),
+        ("undo-close-dd-opt-0", 0),
+    ] {
+        h.click_on("undo-close-dd-trigger");
+        h.click_on(sel);
+        assert_eq!(settings(&mut h).undo_close_secs, want, "{sel}");
+    }
+    assert!(
+        h.core(|c| c.settings_changed_at.is_some()),
+        "the core saves it after its debounce"
+    );
+    h.advance_synced(SAVE_DEBOUNCE * 2);
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let root = h.paths().root.clone();
+    let saved = loop {
+        let s = Settings::load(&root);
+        if s.undo_close_secs == 0 || std::time::Instant::now() > end {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        h.advance_synced(Duration::from_millis(1));
+    };
+    assert_eq!(saved.undo_close_secs, 0, "settings.json");
+    // A hand-edited value shows as its own entry, not as "Off".
+    h.app(|cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(cx, |st| st.undo_close_secs = 45))
+    });
+    h.settle();
+    h.click_on("undo-close-dd-trigger");
+    // Off, 10 s, 30 s, 45 s, 1 min, 5 min.
+    assert!(h.has_element("undo-close-dd-opt-5"), "45 s is listed");
+    h.click_on("undo-close-dd-opt-2");
+    assert_eq!(settings(&mut h).undo_close_secs, 30);
+    h.settle();
+    h.click_on("undo-close-dd-trigger");
+    assert!(
+        !h.has_element("undo-close-dd-opt-5"),
+        "the hand edit's entry goes with it"
+    );
+}
+
+#[test]
+fn search_finds_program_activity_rows() {
+    let mut h = Harness::new();
+    h.open();
+    let v = open_on(&mut h, Some(Page::Accounts));
+    set_query(&mut h, &v, "program activity");
+    assert_eq!(page(&mut h, &v), Page::Notifications);
+    assert!(hit(&mut h, &v, Page::Notifications));
+    assert!(!hit(&mut h, &v, Page::Interface));
+    assert!(h.has_element("row-program-activity"));
+    assert!(
+        h.has_element("blocked-sound-toggle"),
+        "the whole grid shows"
+    );
+    assert!(!h.has_element("row-claude"), "today's card is filtered out");
+    assert!(!h.has_element("row-terminal-notifications"));
+    assert_eq!(
+        h.read_entity(&v, |v| v.drawn().hits),
+        5,
+        "the header and four state rows"
+    );
+    // "o" matches the title, three states and two channels: still one hit per row.
+    set_query(&mut h, &v, "o");
+    h.update_entity(&v, |v, w, cx| v.go(Page::Notifications, w, cx));
+    // Today's card ("Notifications", "Codex"), the grid (5), terminal notifications.
+    assert_eq!(h.read_entity(&v, |v| v.drawn().hits), 2 + 5 + 1);
+    // A state or a channel finds the grid too.
+    for q in ["blocked", "sound"] {
+        set_query(&mut h, &v, q);
+        assert_eq!(page(&mut h, &v), Page::Notifications, "{q}");
+        assert!(h.has_element("done-sound-toggle"), "{q}");
+    }
+    set_query(&mut h, &v, "terminal notif");
+    assert!(h.has_element("row-terminal-notifications"));
+    assert!(!h.has_element("row-program-activity"));
+    set_query(&mut h, &v, "undo");
+    assert_eq!(page(&mut h, &v), Page::Interface);
+    assert!(h.has_element("row-undo-close"));
+    assert!(!h.has_element("row-colour-scheme"));
+    // With no search every gpui row is drawn.
+    set_query(&mut h, &v, "");
+    for p in [Page::Notifications, Page::Interface] {
+        h.update_entity(&v, move |v, w, cx| v.go(p, w, cx));
+        let recorded = h.read_entity(&v, |v| v.drawn().recorded.clone());
+        for label in extra_labels(p) {
+            assert!(recorded.contains(label), "{p:?} never draws {label:?}");
+        }
+    }
 }

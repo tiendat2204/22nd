@@ -4,6 +4,10 @@
 //! A narrow pane drops buttons in that order before its title is cut (core's [`header_fit`]);
 //! every button's tooltip names its shortcut ([`HeaderButton::spec`]). Placed right to left
 //! with egui's metrics, so both frontends cut the same title at the same width.
+//!
+//! Program status (G1): an unfocused pane whose program is blocked reads its message in place
+//! of `needs you` (in the subtitle colour `dim`, cut to [`MSG_MAX_W`] so the buttons stay); a
+//! Running program's progress is a static pie; the focused pane's mark stands still.
 
 use gpui::{
     div, px, AnyElement, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -34,7 +38,13 @@ use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::measure::font_for;
 use crate::kit::radius::RADIUS_SM;
+use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, status_mark};
+use crate::tab_status::pane_extras;
+
+/// The widest a blocked message may be in a header, in points, and as a share of the header.
+pub const MSG_MAX_W: f32 = 260.0;
+pub const MSG_MAX_SHARE: f32 = 0.4;
 
 /// One header button as placed.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +70,10 @@ pub struct HeaderPlan {
     /// The status text, its colour and right edge.
     pub status: Option<(String, Rgba, f32)>,
     pub mark: Option<(MarkKind, Rect)>,
+    /// A Running program's progress: the mark is the pie (G1).
+    pub progress: Option<u8>,
+    /// The mark stands still (the focused pane: no spinner frames).
+    pub still: bool,
     pub buttons: Vec<HeaderBtn>,
 }
 
@@ -77,11 +91,18 @@ pub fn plan_header(
     let info = core.infos.get(&session);
     let status = core.pane_header_status(session);
     let age = core.run_age(session, input.now, input.now_unix);
-    let status_text = pane_header_right(status, age);
     let mark = Option::<MarkKind>::from(status).filter(|_| status.shows_mark());
     let title = display_title(info, &core.shell);
     let title_style = TextStyle::Strong(HEADER_TITLE_SIZE);
     let status_style = TextStyle::Mono(HEADER_STATUS_SIZE);
+    let (msg, progress) = pane_extras(core, session, focused);
+    let status_text = match msg {
+        Some(msg) => {
+            let room = (head.width() * MSG_MAX_SHARE).clamp(0.0, MSG_MAX_W);
+            Some((fit_width(m, &msg, status_style, room), theme.dim))
+        }
+        None => pane_header_right(status, age),
+    };
     let title_w = m.width(&title, title_style);
     let status_w = status_text
         .as_ref()
@@ -148,6 +169,8 @@ pub fn plan_header(
         title_color: if focused { theme.fg } else { theme.dim },
         status,
         mark,
+        progress: progress.filter(|_| mark.is_some_and(|(k, _)| k == MarkKind::Running)),
+        still: focused,
         buttons,
     }
 }
@@ -231,7 +254,11 @@ pub fn header_element(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(status_mark(kind, theme, rec.phase))
+                .child(if plan.still {
+                    still_mark(kind, theme, plan.progress).into_any_element()
+                } else {
+                    status_mark(kind, theme, rec.phase, plan.progress).into_any_element()
+                })
                 .into_any_element(),
         );
     }

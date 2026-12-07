@@ -1,16 +1,22 @@
 //! The Activity list (V1 rows, G7 mode): ⌘. swaps the sidebar list for the panes that need
 //! you, blocked first. Off (`Features::activity`): the command does nothing.
 //!
-//! Scaffold (A0): the mode switch, a no-op; V1 / G7 fill it (acting only with the flag on).
+//! V1: the pure rows ([`activity_rows`]). G7: the mode ([`WorkspaceCore::toggle_activity`]),
+//! the items gathered from every worktree's panes ([`WorkspaceCore::activity_items`]: status
+//! and `since` from `attention`, so a Done is listed only while unseen), the highlight
+//! (↑ ↓) and Enter / click, which focus the pane and keep the mode on.
 
 use std::path::PathBuf;
 
 use twenty2nd_proto::SessionId;
 
 use crate::models::clock::age_short;
+use crate::models::tabs::tab_label;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::pane_status::PaneStatus;
 use crate::workspace::panes::PaneId;
+use crate::workspace::snapshot::tag_of;
+use crate::workspace::spawn::is_provisional;
 
 /// One pane that may need the user, as the shell gathers it from every worktree. `status` is
 /// the pane's folded state (the program view already surfaces a descendant blocked / error).
@@ -73,17 +79,156 @@ pub fn activity_rows(items: Vec<ActivityItem>, now: f64) -> Vec<ActivityRow> {
         .collect()
 }
 
-/// What the Activity mode keeps (G7 fills it).
+/// What the Activity mode keeps: whether it is on, the highlighted row (by session, with its
+/// last index for when that row leaves the list), and whether the mode shows a sidebar the
+/// user hid (⌘B): then `layout.sidebar_hidden` stays as the user left it (and is saved so),
+/// and leaving the mode hides it again.
 #[derive(Debug, Default)]
-pub struct ActivityState {}
+pub struct ActivityState {
+    on: bool,
+    highlight: Option<SessionId>,
+    index: usize,
+    shows_sidebar: bool,
+}
 
 impl WorkspaceCore {
-    /// ⌘.: enter or leave Activity mode.
-    pub fn toggle_activity(&mut self) {}
+    /// ⌘.: enter or leave Activity mode (only with `Features::activity`). Entering highlights
+    /// the top row and shows a sidebar hidden with ⌘B (for the mode only); ⌘. while in the
+    /// mode with the sidebar hidden shows it again instead of leaving.
+    pub fn toggle_activity(&mut self) {
+        if !self.features.activity {
+            return;
+        }
+        if self.activity.on {
+            if self.sidebar_hidden() {
+                self.activity.shows_sidebar = true;
+            } else {
+                self.leave_activity();
+            }
+            return;
+        }
+        self.activity = ActivityState {
+            on: true,
+            highlight: None,
+            index: 0,
+            shows_sidebar: self.layout.sidebar_hidden,
+        };
+    }
+
+    /// The Activity mode shows the sidebar although the user hid it.
+    pub(crate) fn activity_shows_sidebar(&self) -> bool {
+        self.activity_mode() && self.activity.shows_sidebar
+    }
+
+    /// ⌘B in the mode while it shows a hidden sidebar: hide it again (the user's choice
+    /// stands as saved). True when this was the case.
+    pub(crate) fn activity_hide_sidebar(&mut self) -> bool {
+        let shown = self.activity_shows_sidebar();
+        self.activity.shows_sidebar = false;
+        shown
+    }
 
     /// The sidebar shows the Activity list.
     pub fn activity_mode(&self) -> bool {
-        false
+        self.features.activity && self.activity.on
+    }
+
+    /// Esc: back to the worktree list (a sidebar the mode showed is hidden again).
+    pub fn leave_activity(&mut self) {
+        self.activity = ActivityState::default();
+    }
+
+    /// Every pane of every worktree with its status, blocked message and when it entered
+    /// that status (unordered; [`activity_rows`] orders and filters them). Provisional panes
+    /// (a shell still starting) are left out.
+    pub fn activity_items(&self) -> Vec<ActivityItem> {
+        let mut out = Vec::new();
+        for (path, wt) in &self.layout.worktrees {
+            let label = self.worktree_label(&tag_of(path));
+            for (i, tab) in wt.tabs().enumerate() {
+                for (pane, session) in tab.leaves() {
+                    if is_provisional(session) {
+                        continue;
+                    }
+                    let Some(att) = self.attention(session) else {
+                        continue;
+                    };
+                    out.push(ActivityItem {
+                        worktree: path.clone(),
+                        worktree_label: label.clone(),
+                        tab_label: tab_label(i, &self.name_of(session), false),
+                        pane,
+                        session,
+                        status: att.status,
+                        msg: att.msg.filter(|m| !m.is_empty()),
+                        since: att.since,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The Activity rows at `now` (the run clock, [`WorkspaceCore::clock`]).
+    pub fn activity_list(&self, now: f64) -> Vec<ActivityRow> {
+        activity_rows(self.activity_items(), now)
+    }
+
+    /// The highlighted row's index in `rows` (the list as just drawn): its session's row,
+    /// else the row now at its last place (clamped); `None` for an empty list.
+    pub fn activity_highlight_in(&self, rows: &[ActivityRow]) -> Option<usize> {
+        if rows.is_empty() {
+            return None;
+        }
+        let by_session = self
+            .activity
+            .highlight
+            .and_then(|h| rows.iter().position(|r| r.item.session == h));
+        Some(by_session.unwrap_or_else(|| self.activity.index.min(rows.len() - 1)))
+    }
+
+    /// The highlighted row's session.
+    pub fn activity_highlight(&self) -> Option<SessionId> {
+        let rows = self.activity_list(0.0);
+        self.activity_highlight_in(&rows)
+            .map(|i| rows[i].item.session)
+    }
+
+    /// ↑ (`-1`) / ↓ (`1`): move the highlight, clamped to the list.
+    pub fn activity_move(&mut self, dir: i8) {
+        let rows = self.activity_list(0.0);
+        let Some(at) = self.activity_highlight_in(&rows) else {
+            return;
+        };
+        let next = if dir < 0 {
+            at.saturating_sub(1)
+        } else {
+            (at + 1).min(rows.len() - 1)
+        };
+        self.activity.highlight = Some(rows[next].item.session);
+        self.activity.index = next;
+    }
+
+    /// Enter: focus the highlighted row's pane (Activity mode stays on).
+    pub fn activity_enter(&mut self) -> bool {
+        match self.activity_highlight() {
+            Some(s) => self.activity_open(s),
+            None => false,
+        }
+    }
+
+    /// A click on (or Enter at) session `id`'s row: select its worktree, group, tab and pane,
+    /// and highlight the row. Activity mode stays on. False for a session no pane shows.
+    pub fn activity_open(&mut self, id: SessionId) -> bool {
+        if !self.focus_session(id) {
+            return false;
+        }
+        let rows = self.activity_list(0.0);
+        if let Some(i) = rows.iter().position(|r| r.item.session == id) {
+            self.activity.index = i;
+        }
+        self.activity.highlight = Some(id);
+        true
     }
 }
 

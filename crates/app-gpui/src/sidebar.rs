@@ -18,6 +18,8 @@
 //! view while [`holds_running`] is true (the sidebar itself caches nothing).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -50,8 +52,10 @@ use crate::kit::measure::{font_for, GpuiMeasure};
 use crate::kit::popover::popover;
 use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::Spinner;
+use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, icon_button, logo::logo, status_mark};
 use crate::palette::Palette;
+use crate::tab_status::SideStill;
 
 /// The sidebar's width unless the host says otherwise (the frame's `LAYOUT_SIDEBAR_WIDTH`).
 pub const DEFAULT_WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
@@ -262,6 +266,9 @@ pub fn sidebar(
         theme: theme.clone(),
         on_action,
         fill: None,
+        list: None,
+        blocked: BTreeMap::new(),
+        still: SideStill::default(),
     }
 }
 
@@ -274,6 +281,13 @@ pub struct Sidebar {
     on_action: OnAction,
     /// Its background, when not [`SideColors::bg`] (G10: Glass's translucent chrome).
     fill: Option<Rgba>,
+    /// In place of the column captions and the worktree list (G7: the Activity list); the
+    /// head, the counts and the footer stay.
+    list: Option<AnyElement>,
+    /// Each worktree's blocked program messages: its row's tooltip (G1).
+    blocked: BTreeMap<PathBuf, Vec<String>>,
+    /// The marks that stand still (every Running session they count is the watched one).
+    still: SideStill,
 }
 
 impl Sidebar {
@@ -282,6 +296,30 @@ impl Sidebar {
         self.fill = Some(fill);
         self
     }
+
+    /// The worktrees' blocked messages (`tab_status::blocked_messages`): a row with any
+    /// lists them in its tooltip (G1).
+    pub fn blocked(mut self, blocked: BTreeMap<PathBuf, Vec<String>>) -> Sidebar {
+        self.blocked = blocked;
+        self
+    }
+
+    /// The marks that stand still (`tab_status::side_still`, G1).
+    pub fn still(mut self, still: SideStill) -> Sidebar {
+        self.still = still;
+        self
+    }
+
+    /// Show `list` in place of the column captions and the worktree list (G7).
+    pub fn list(mut self, list: AnyElement) -> Sidebar {
+        self.list = Some(list);
+        self
+    }
+}
+
+/// The line height of `size`-point sidebar text (shared with the Activity list).
+pub(crate) fn line_height(size: f32) -> f32 {
+    (size + 4.0).round()
 }
 
 /// One line of text in `style`, as wide as its text.
@@ -292,7 +330,7 @@ fn text(s: impl Into<SharedString>, style: TextStyle, color: Rgba) -> Div {
         .whitespace_nowrap()
         .font(font)
         .text_size(px(size))
-        .line_height(px((size + 4.0).round()))
+        .line_height(px(line_height(size)))
         .text_color(hsla(color))
         .child(s.into())
 }
@@ -321,6 +359,9 @@ struct Ctx<'a> {
     theme: &'a Theme,
     width: f32,
     phase: f32,
+    /// Each worktree's blocked messages (its row's tooltip).
+    blocked: &'a BTreeMap<PathBuf, Vec<String>>,
+    still: &'a SideStill,
     on_action: &'a OnAction,
     menu: &'a Rc<RefCell<Option<Menu>>>,
     /// The menu's focus handle.
@@ -375,6 +416,9 @@ impl RenderOnce for Sidebar {
             theme,
             on_action,
             fill,
+            list,
+            blocked,
+            still,
         } = self;
         if model.reveal_selected {
             let selected = list_layout(0.0, &model)
@@ -396,6 +440,8 @@ impl RenderOnce for Sidebar {
             theme: &theme,
             width,
             phase,
+            blocked: &blocked,
+            still: &still,
             on_action: &on_action,
             menu: &state.menu,
             focus: state
@@ -407,11 +453,15 @@ impl RenderOnce for Sidebar {
             scale: window.scale_factor(),
         };
         let c = ctx.c;
-        let rows: Vec<AnyElement> = list_layout(0.0, &model)
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (row, _))| list_row(&ctx, &model, ix, row))
-            .collect();
+        // The worktree rows, unless a list (G7) takes their place.
+        let rows: Vec<AnyElement> = match list {
+            Some(_) => Vec::new(),
+            None => list_layout(0.0, &model)
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (row, _))| list_row(&ctx, &model, ix, row))
+                .collect(),
+        };
         let menu = state
             .menu
             .borrow()
@@ -427,20 +477,22 @@ impl RenderOnce for Sidebar {
             .flex_col()
             .bg(hsla(fill.unwrap_or(c.bg)))
             .child(head(&ctx, &model))
-            .child(cols(&ctx))
-            .child(
-                div()
-                    .id("side-list")
-                    .debug_selector(|| "side-list".into())
-                    .flex_1()
-                    .flex_basis(px(0.))
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.scroll)
-                    .children(rows),
-            )
+            .map(|d| match list {
+                Some(list) => d.child(list),
+                None => d.child(cols(&ctx)).child(
+                    div()
+                        .id("side-list")
+                        .debug_selector(|| "side-list".into())
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&state.scroll)
+                        .children(rows),
+                ),
+            })
             .child(counts_block(&ctx, &model))
             .child(footer(&ctx, &model))
             .children(menu)
@@ -766,6 +818,7 @@ fn worktree_row(
     }
     let mark_kind = wt.mark;
     let phase = ctx.phase;
+    let mark_still = ctx.still.rows.contains(&wt.path);
     let theme = ctx.theme.clone();
     let mark_cell = div()
         .debug_selector(move || format!("wt-mark:{l4}"))
@@ -783,7 +836,11 @@ fn worktree_row(
                     .when(can_delete, |d| {
                         d.group_hover(group.clone(), |s| s.opacity(0.))
                     })
-                    .child(status_mark(kind, &theme, phase)),
+                    .child(if mark_still {
+                        still_mark(kind, &theme, None).into_any_element()
+                    } else {
+                        status_mark(kind, &theme, phase, None).into_any_element()
+                    }),
             )
         })
         .when_some(delete.filter(|_| can_delete), |d, action| {
@@ -827,6 +884,14 @@ fn worktree_row(
         .when(!items.is_empty(), |d| {
             d.on_mouse_down(MouseButton::Right, ctx.menu_on_right_click(items))
         })
+        // G1: the blocked programs' messages of this worktree.
+        .when_some(
+            ctx.blocked
+                .get(&wt.path)
+                .filter(|m| !m.is_empty())
+                .map(|m| SharedString::from(crate::tab_status::tooltip_text(m))),
+            |d, text| d.tooltip(move |_, cx| crate::shell::tip(text.clone(), cx)),
+        )
         .child(
             div()
                 .absolute()
@@ -948,7 +1013,11 @@ fn counts_block(ctx: &Ctx, model: &SidebarModel) -> Div {
                 .relative()
                 .flex_none()
                 .h(px(COUNT_ROW_H))
-                .child(column(PAD - 1.0, 14.0).child(status_mark(mark, ctx.theme, ctx.phase)))
+                .child(column(PAD - 1.0, 14.0).child(if ctx.still.counts {
+                    still_mark(mark, ctx.theme, None).into_any_element()
+                } else {
+                    status_mark(mark, ctx.theme, ctx.phase, None).into_any_element()
+                }))
                 .child(
                     column(PAD + 20.0, ctx.width - 2.0 * PAD - 20.0).child(
                         text(label, TextStyle::Side, c.count_label)

@@ -114,12 +114,13 @@ pub struct ShellServices {
 impl Global for ShellServices {}
 
 impl ShellServices {
-    /// The app's: accounts, `curl`, and the platform's notifier.
+    /// The app's: accounts, `curl`, and the platform's notifier (G3: `notify_mac`).
     pub fn production() -> ShellServices {
         ShellServices {
             accounts: true,
             updates: Arc::new(update_check::CurlSource::default()),
-            notify: Rc::new(NotifyGlue::start),
+            // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
+            notify: Rc::new(crate::notify_mac::start_glue),
         }
     }
 
@@ -317,6 +318,16 @@ pub struct Shell {
     glass_failed: bool,
     /// The tab being dragged and where it would land (G5b).
     pub(crate) dnd: dnd::DropState,
+    /// G7: the Activity list's keyboard focus, and whether the mode was on last frame (on
+    /// leaving, keys the list held go back to the focused pane).
+    activity_focus: FocusHandle,
+    activity_was: bool,
+    /// The list should take the keys on the first frame nothing else holds them (set on
+    /// entry, by ⌘. in the mode and by a press on the list; cleared when a pane takes them).
+    list_wants_keys: bool,
+    /// The rows' scroll, and the highlight it last scrolled to.
+    activity_scroll: gpui::ScrollHandle,
+    activity_scrolled: Option<usize>,
     _subs: Vec<Subscription>,
 }
 
@@ -497,6 +508,9 @@ impl Shell {
         // Rex adopt (G3): a notification click wakes the pump, which delivers it.
         let mut pump = Pump::default();
         pump.clicks = crate::notify_mac::Clicks::new(waker.clone());
+        // G3: the platform's notification clicks go to the bridge; sounds to the speaker.
+        crate::notify_mac::listen(&pump.clicks, cx);
+        pump.sounds = crate::sound::Player::for_app(cx);
         Shell {
             core,
             views: HashMap::new(),
@@ -526,6 +540,11 @@ impl Shell {
             icon: IconSync::default(),
             glass_failed: false,
             dnd: dnd::DropState::default(),
+            activity_focus: cx.focus_handle(),
+            activity_was: false,
+            list_wants_keys: false,
+            activity_scroll: gpui::ScrollHandle::new(),
+            activity_scrolled: None,
             _subs: subs,
         }
     }
@@ -656,6 +675,8 @@ impl Shell {
 
     /// A press in session `session`'s pane: it takes the focus (the view took the keyboard).
     fn pane_pressed(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        // G7: the pane took the keys; a pending hand-over to the Activity list is off.
+        self.list_wants_keys = false;
         let hit = self
             .last
             .panes
@@ -750,6 +771,47 @@ impl Shell {
         cx.notify();
     }
 
+    /// G7: an Activity list key or click. Enter and a click on a row jump to the row's pane
+    /// and hand it the keys (so a blocked prompt can be answered at once); the mode stays,
+    /// and ⌘. or a press on the list gives the list the keys back. Esc leaves the mode (the
+    /// next frame gives the keys back to the focused pane).
+    fn activity_act(
+        &mut self,
+        intent: crate::activity_view::ActivityIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::activity_view::ActivityIntent;
+        let jumped = self.core.with_mut(|core| match intent {
+            ActivityIntent::Move(dir) => {
+                core.activity_move(dir);
+                false
+            }
+            ActivityIntent::Enter => core.activity_enter(),
+            ActivityIntent::Open(id) => core.activity_open(id),
+            ActivityIntent::Leave => {
+                core.leave_activity();
+                false
+            }
+            ActivityIntent::Focus => false,
+        });
+        match intent {
+            ActivityIntent::Focus => {
+                self.list_wants_keys = true;
+            }
+            ActivityIntent::Enter | ActivityIntent::Open(_) if jumped => {
+                // The list lets go; `sync_focus` gives the pane the keys.
+                self.list_wants_keys = false;
+                self.keyboard = None;
+                if self.activity_focus.is_focused(window) {
+                    window.blur(cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     /// Open a narrow bar's `…` menu (it takes the keyboard, so Esc closes it) or close it
     /// (the keyboard goes back where it was).
     fn set_menu(&mut self, g: Option<GroupId>, window: &mut Window, cx: &mut Context<Self>) {
@@ -782,10 +844,23 @@ impl Shell {
             cx.propagate();
             return;
         }
+        // G7: ⌘. in Activity mode while a pane has the keys gives them to the list (it
+        // leaves the mode only from the list).
+        if command == Command::ToggleActivity {
+            let (on, hidden) = self.core.with(|c| (c.activity_mode(), c.sidebar_hidden()));
+            if on && !hidden && !self.activity_focus.is_focused(window) {
+                self.list_wants_keys = true;
+                cx.notify();
+                return;
+            }
+        }
         let fx = self.core.with_mut(|core| {
             (core.dialog.is_none() && !core.accounts_band_here())
                 .then(|| core.run_shortcut(command))
         });
+        if command == Command::ToggleActivity && self.core.with(|c| c.activity_mode()) {
+            self.list_wants_keys = true;
+        }
         if let Some(fx) = fx {
             effects::apply(self, fx, window, cx);
         }
@@ -901,14 +976,36 @@ impl Shell {
         if layout.sidebar_hidden && self.sidebar.menu_open() {
             self.sidebar.close_menu(window, cx);
         }
-        let keyboard = self.core.with(|core| {
-            core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none()
-        }) && {
-            !self.popover.read(cx).is_open()
-                && !self.sidebar.menu_open()
-                && self.ui.menu.is_none()
-                && self.changes.is_none()
-        };
+        let (free, activity) = self.core.with(|core| {
+            (
+                core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none(),
+                core.activity_mode() && !layout.sidebar_hidden,
+            )
+        });
+        // G7: entering Activity mode asks for the keys for the list; leaving it while the
+        // list held them gives them back to the focused pane.
+        if activity && !self.activity_was {
+            self.list_wants_keys = true;
+        }
+        if !activity {
+            self.list_wants_keys = false;
+            if self.activity_was && self.activity_focus.is_focused(window) {
+                self.keyboard = None;
+                window.blur(cx);
+            }
+        }
+        self.activity_was = activity;
+        let unclaimed = free
+            && !self.popover.read(cx).is_open()
+            && !self.sidebar.menu_open()
+            && self.ui.menu.is_none()
+            && self.changes.is_none();
+        // The list takes them on the first frame nothing else holds them.
+        if activity && self.list_wants_keys && unclaimed {
+            self.list_wants_keys = false;
+            window.focus(&self.activity_focus, cx);
+        }
+        let keyboard = unclaimed && !(activity && self.activity_focus.is_focused(window));
         let focused = layout
             .groups
             .iter()
@@ -944,8 +1041,8 @@ impl Shell {
     }
 
     /// The title cell, as Rex's (UX1): the traffic lights' room and the sidebar toggle centred
-    /// on their row; no wordmark, no version (Settings → General shows it). The rest drags
-    /// the window.
+    /// on their row; no wordmark, no version (Settings → General shows it); with the sidebar
+    /// shown, the eye / ⌘ / + at its right edge (G8). The rest drags the window.
     fn title_cell(
         &self,
         layout: &Layout,
@@ -965,10 +1062,18 @@ impl Shell {
         rec.button("sidebar-toggle", toggle, Some(&tip));
         rec.fill("title-cell", cell, chrome);
         let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(chrome)).into_any_element()];
-        // The drag areas around the toggle (never under it).
+        // The drag areas around the toggle and the eye / ⌘ / + (never under them).
+        let tools = layout.title_tools.as_ref().map(|tt| tt.span());
+        let after_toggle = tools.map_or(cell.max.x, |t| t.min.x);
         for r in [
             Rect::from_min_max(cell.min, pos2(toggle.min.x, cell.max.y)),
-            Rect::from_min_max(pos2(toggle.max.x, cell.min.y), cell.max),
+            Rect::from_min_max(
+                pos2(toggle.max.x, cell.min.y),
+                pos2(after_toggle, cell.max.y),
+            ),
+            tools.map_or(Rect::NOTHING, |t| {
+                Rect::from_min_max(pos2(t.max.x, cell.min.y), cell.max)
+            }),
         ] {
             if r.is_positive() {
                 rec.drag(r);
@@ -1066,7 +1171,8 @@ impl Shell {
 /// The Settings window's hooks over this core.
 fn install_hooks(core: &SharedCore, cx: &mut App) {
     use crate::settings_window::hooks::SettingsHooks;
-    let (c1, c2, c3, c4, c5, c6) = (
+    let (c1, c2, c3, c4, c5, c6, c7) = (
+        core.clone(),
         core.clone(),
         core.clone(),
         core.clone(),
@@ -1085,6 +1191,7 @@ fn install_hooks(core: &SharedCore, cx: &mut App) {
             })
         }),
         notify_chip: Box::new(move |_| c4.with(|c| c.notify.chip())),
+        notify_config: Box::new(move |_| c7.with(|c| c.notify.config().clone())),
         notify: Rc::new(move |edit, _| c5.with_mut(|c| c.notify.update_config(edit))),
         // Settings changed page or closed: a pump turn runs `settings_shown` at once.
         shown_changed: Rc::new(move |_| c6.with(|c| c.waker.wake())),
@@ -1143,24 +1250,34 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity) = self.core.with_mut(|core| {
-            core.refresh_prefs();
-            set_ui_text_size(core.prefs.ui_text_size);
-            let now = Instant::now();
-            let input = LayoutInput {
-                window: win,
-                platform,
-                measure: &GpuiMeasure(window),
-                now: core.clock(now),
-                now_unix: now_unix(),
-            };
-            let layout = groups::plan(core, &input, ui);
-            let model = core.sidebar_model();
-            core.take_reveal();
-            let (h, m, _) = twenty2nd_core::models::clock::local_time();
-            let status = core.status_line_model(&model, now_unix(), (h, m));
-            (layout, model, status, core.activity_mode())
-        });
+        let (layout, side_model, status_model, activity, (blocked, side_still)) =
+            self.core.with_mut(|core| {
+                core.refresh_prefs();
+                set_ui_text_size(core.prefs.ui_text_size);
+                let now = Instant::now();
+                let input = LayoutInput {
+                    window: win,
+                    platform,
+                    measure: &GpuiMeasure(window),
+                    now: core.clock(now),
+                    now_unix: now_unix(),
+                };
+                let layout = groups::plan(core, &input, ui);
+                let model = core.sidebar_model();
+                core.take_reveal();
+                let (h, m, _) = twenty2nd_core::models::clock::local_time();
+                let status = core.status_line_model(&model, now_unix(), (h, m));
+                // G1: the sidebar rows' tooltips (blocked messages per worktree).
+                let blocked = crate::tab_status::blocked_messages(core);
+                let still = crate::tab_status::side_still(core);
+                // G7: the Activity rows (aged on the run clock) and the highlighted one.
+                let activity = core.activity_mode().then(|| {
+                    let rows = core.activity_list(core.clock(now));
+                    let highlight = core.activity_highlight_in(&rows);
+                    (rows, highlight)
+                });
+                (layout, model, status, activity, (blocked, still))
+            });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
         let drawn = if changes_open {
@@ -1250,11 +1367,32 @@ impl Shell {
             };
             rec.fill("sidebar", side, fill);
             // Rex adopt (G7): ⌘. swaps the worktree list for the Activity list.
-            let body = if activity {
-                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill)
+            let body = if let Some((rows, highlight)) = activity {
+                // A highlight that moved is scrolled into view (once, so a wheel scroll stays).
+                if highlight != self.activity_scrolled {
+                    if let Some(ix) = highlight {
+                        self.activity_scroll.scroll_to_item(ix);
+                    }
+                    self.activity_scrolled = highlight;
+                }
+                let this = cx.entity().downgrade();
+                let list = crate::activity_view::ActivityList {
+                    rows,
+                    highlight,
+                    focus: self.activity_focus.clone(),
+                    on: Rc::new(move |intent, window, cx| {
+                        this.update(cx, |s, cx| s.activity_act(intent, window, cx))
+                            .ok();
+                    }),
+                    phase,
+                    scroll: self.activity_scroll.clone(),
+                };
+                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill, list)
             } else {
                 sidebar(&side_model, &self.sidebar, theme, on)
                     .fill(fill)
+                    .blocked(blocked)
+                    .still(side_still)
                     .into_any_element()
             };
             children.push(place(side).child(body).into_any_element());

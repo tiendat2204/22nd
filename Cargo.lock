@@ -3765,6 +3765,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "twenty2nd-ghostty-vt-sys"
+version = "0.1.0"
+
+[[package]]
 name = "twenty2nd-git"
 version = "0.1.0"
 dependencies = [

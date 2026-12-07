@@ -40,6 +40,9 @@ struct Seen {
     layout: LayoutFile,
     infos: Vec<SessionInfo>,
     statuses: Vec<(SessionId, PaneStatus)>,
+    /// G1: each session's program message and progress (a report that changes only these
+    /// still redraws the tab title, the header text or the pie).
+    program: Vec<(SessionId, Option<String>, Option<u8>)>,
     sidebar: SidebarModel,
     status: StatusModel,
     epoch_pending: bool,
@@ -67,12 +70,17 @@ impl Seen {
             core.status_line_model(&sidebar, if window_active { now_unix() } else { 0 }, (h, m));
         let mut statuses: Vec<_> = core.pane_statuses.iter().map(|(k, v)| (*k, *v)).collect();
         statuses.sort_by_key(|(k, _)| *k);
+        let program = statuses
+            .iter()
+            .filter_map(|(id, _)| core.attention(*id).map(|a| (*id, a.msg, a.progress)))
+            .collect();
         let mut terminals: Vec<_> = core.terminal_ids().collect();
         terminals.sort_unstable();
         Seen {
             layout: core.layout.clone(),
             infos: core.infos.values().cloned().collect(),
             statuses,
+            program,
             sidebar,
             status,
             epoch_pending: core.epoch_pending,

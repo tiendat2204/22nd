@@ -268,18 +268,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     pairs.extend(crate::glass::contrast_pairs(theme));
     // G5b: the dragged tab's ghost (a capsule on `card`).
     pairs.push(("tab ghost title", theme.fg, theme.card));
-    // Rex adopt (A0): the Error status on the pane header and the agent badge.
-    pairs.extend([
-        ("pane header error", theme.error, theme.pane),
-        (
-            "pane header error unfocused",
-            theme.error,
-            theme.pane_inactive,
-        ),
-        ("badge on error", theme.ink_on(theme.error), theme.error),
-    ]);
-    // Rex adopt: the tab status (G1), the palette rows (G6), the Activity list (G7) and the
-    // title-cell tools (G8).
+    // Rex adopt: the tab status (G1, also A0's Error pairs: the pane header's "error", the
+    // ERR badge), the palette rows (G6), the Activity list (G7) and the title-cell tools (G8).
     pairs.extend(crate::tab_status::contrast_pairs(theme));
     pairs.extend(crate::launcher::contrast_pairs(theme));
     pairs.extend(crate::activity_view::contrast_pairs(theme));

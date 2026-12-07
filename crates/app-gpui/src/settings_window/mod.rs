@@ -78,7 +78,8 @@ pub fn install(data_root: &Path, cx: &mut App) {
     cx.set_global(Host {
         handle: None,
         opening: false,
-        nav: Rc::default(),
+        // The search also finds the rows only this window draws (`extra_labels`).
+        nav: Rc::new(RefCell::new(Nav::with_extra_labels())),
         data_root: data_root.to_owned(),
     });
     if cx.try_global::<SettingsHooks>().is_none() {
@@ -359,6 +360,7 @@ impl SettingsView {
     /// A new page: open lists close, the page scrolls to its top.
     fn page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dropdowns.close_all(window, cx);
+        self.accounts_page.cancel_confirm();
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -371,7 +373,10 @@ impl SettingsView {
     /// first (its `Dropdown` context is deeper).
     pub fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         // An accounts band is the innermost thing (G9b).
-        if self.page() == Page::Accounts && pages::accounts::cancel_band(cx) {
+        // A band (over the page) first, then the Codex hook question (G9) in the page.
+        if self.page() == Page::Accounts
+            && (pages::accounts::cancel_band(cx) || self.accounts_page.cancel_confirm())
+        {
             cx.notify();
             return;
         }
@@ -403,6 +408,12 @@ impl SettingsView {
             }
             crate::app::request_quit(cx);
         });
+    }
+
+    /// Point the Accounts page's hook rows at `exe` (none: no hook rows); by default the
+    /// `22nd-daemon` beside the app. Tests use a stand-in under their temp dir.
+    pub fn set_hook_exe(&mut self, exe: Option<std::path::PathBuf>) {
+        self.accounts_page.set_hook_exe(exe);
     }
 
     /// What the Accounts page drew last (G9b).
