@@ -8,10 +8,16 @@
 //! - Error → `Error`;
 //! - Working → `Running` (with `progress`);
 //! - Done → `Done`, latched until the pane is focused, then `Idle` until the program reports
-//!   another state (as the detector's latch);
+//!   another state (as the detector's latch). A Done that is the first view seen for a session
+//!   (attach, app start, a reconnect or a new daemon epoch) counts as already seen, so the badge
+//!   does not fill up with old Dones after every restart. The trade-off: a program that finished
+//!   while the app was closed is not announced;
 //! - Idle → `Idle`.
 //!
 //! A session without a view keeps the detector's status.
+//!
+//! Reports are sampled once per tick: a Done → Working → Done cycle that happens between two
+//! ticks is seen as one Done (already seen, if it was), so that run is missed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,6 +37,8 @@ pub struct ProgramTrack {
     done_seen: HashSet<SessionId>,
     /// Each session's status and when it entered it (the run clock of `update_pane_statuses`).
     since: HashMap<SessionId, (PaneStatus, f64)>,
+    /// The daemon epoch the ids above belong to.
+    epoch: Option<u64>,
 }
 
 /// What a pane asks of the user, for the Activity list and notifications.
@@ -75,13 +83,24 @@ impl WorkspaceCore {
             .flat_map(|t| t.leaves())
             .map(|(p, s)| (s, p.0))
             .collect();
+        if self.program.epoch != self.epoch {
+            // Other ids from now on: nothing carries over.
+            self.program = ProgramTrack {
+                epoch: self.epoch,
+                ..ProgramTrack::default()
+            };
+        }
         let mut changed = false;
-        self.program.views.clear();
+        let had_view = std::mem::take(&mut self.program.views);
         for &id in self.infos.keys() {
             let Some(report) = self.scoped.report(id) else {
                 continue;
             };
             if let Some(view) = report.program {
+                // A Done first seen now finished before we looked: count it as seen.
+                if view.state == ProgramState::Done && !had_view.contains_key(&id) {
+                    self.program.done_seen.insert(id);
+                }
                 self.program.views.insert(id, view);
             }
             let (Some(cwd), Some(&pane)) = (report.cwd, pane_of.get(&id)) else {

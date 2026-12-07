@@ -169,6 +169,12 @@ fn done_latches_until_focused() {
     let (mut r, a, b) = two_panes();
     // `b` is the focused pane.
     assert_eq!(r.core.focused_session_now(), Some(b));
+    // Seen working first: a Done that is the first view seen counts as seen (below).
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    tick_away(&mut r);
     r.backend.set_report(b, program(view(ProgramState::Done)));
     r.backend.set_report(a, program(view(ProgramState::Done)));
     tick_away(&mut r);
@@ -328,6 +334,11 @@ fn phase_counts_match_panes() {
         ProgramState::Idle,
         ProgramState::Blocked,
     ];
+    for id in &all {
+        r.backend
+            .set_report(*id, program(view(ProgramState::Working)));
+    }
+    tick_away(&mut r);
     for (id, s) in all.iter().zip(states) {
         r.backend.set_report(*id, program(view(s)));
     }
@@ -345,4 +356,46 @@ fn phase_counts_match_panes() {
             by_status(PaneStatus::Running),
         ]
     );
+}
+
+/// Controller ruling: a Done that is the first view seen for a session (attach, app start,
+/// reconnect, a new daemon epoch) counts as seen, so a restart does not flood the badge.
+#[test]
+fn done_first_seen_at_attach_or_new_epoch_counts_as_seen() {
+    let (mut r, a, b) = two_panes();
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Idle);
+    assert_eq!(r.core.phase_counts(), [0; 4]);
+    // A run seen after that is announced as usual.
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Done);
+    assert_eq!(r.core.phase_counts(), [0, 0, 1, 0]);
+    // A new daemon epoch: its ids name other sessions, and a Done seen first there is seen,
+    // even under an id whose old session was a latched Done.
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    r.backend.restart_daemon();
+    r.tick();
+    r.backend.set_epoch(Some(2));
+    r.until(|c| c.epoch == Some(2) && !c.infos.is_empty());
+    r.settle();
+    let ids: Vec<SessionId> = r.core.infos.keys().copied().collect();
+    assert!(
+        ids.contains(&a) || ids.contains(&b),
+        "ids start over: {ids:?}"
+    );
+    for id in &ids {
+        r.backend.set_report(*id, program(view(ProgramState::Done)));
+    }
+    tick_away(&mut r);
+    for id in &ids {
+        assert_eq!(status(&r, *id), PaneStatus::Idle, "{id}");
+    }
+    assert_eq!(r.core.phase_counts()[2], 0);
 }
