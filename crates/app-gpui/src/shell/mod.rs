@@ -944,8 +944,8 @@ impl Shell {
     }
 
     /// The title cell, as Rex's (UX1): the traffic lights' room and the sidebar toggle centred
-    /// on their row; no wordmark, no version (Settings → General shows it). The rest drags
-    /// the window.
+    /// on their row; no wordmark, no version (Settings → General shows it); with the sidebar
+    /// shown, the eye / ⌘ / + at its right edge (G8). The rest drags the window.
     fn title_cell(
         &self,
         layout: &Layout,
@@ -965,10 +965,18 @@ impl Shell {
         rec.button("sidebar-toggle", toggle, Some(&tip));
         rec.fill("title-cell", cell, chrome);
         let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(chrome)).into_any_element()];
-        // The drag areas around the toggle (never under it).
+        // The drag areas around the toggle and the eye / ⌘ / + (never under them).
+        let tools = layout.title_tools.as_ref().map(|tt| tt.span());
+        let after_toggle = tools.map_or(cell.max.x, |t| t.min.x);
         for r in [
             Rect::from_min_max(cell.min, pos2(toggle.min.x, cell.max.y)),
-            Rect::from_min_max(pos2(toggle.max.x, cell.min.y), cell.max),
+            Rect::from_min_max(
+                pos2(toggle.max.x, cell.min.y),
+                pos2(after_toggle, cell.max.y),
+            ),
+            tools.map_or(Rect::NOTHING, |t| {
+                Rect::from_min_max(pos2(t.max.x, cell.min.y), cell.max)
+            }),
         ] {
             if r.is_positive() {
                 rec.drag(r);
