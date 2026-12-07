@@ -127,7 +127,10 @@ pub struct TermNotice {
 
 /// The records of one terminal: at most [`MAX_RECORDS`], each stored exactly as its last
 /// report said (`app` inheritance is resolved when folding, in [`view`](Self::view)).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// `Serialize` only: the store never crosses the wire inbound (clients get [`ProgramView`]s),
+/// so nothing can hand a terminal a store that breaks its own invariants.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Records {
     entries: Vec<Entry>,
     /// Any 7501 report (`Set` or `Clear`) was applied since the last reset: OSC 9;4 is no
@@ -137,7 +140,7 @@ pub struct Records {
     clock: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Entry {
     rec: Record,
     /// The caller's order, for the tie-break in `view`.
@@ -336,13 +339,18 @@ pub fn parse_report(body: &str) -> Result<Report, Reject> {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
+        // Key grammar first: a malformed "key" of any length is just a skipped pair.
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase()) {
+            continue;
+        }
         if key.len() > MAX_KEY {
             return Err(Reject::TooLong);
         }
-        if key.is_empty()
-            || !key.bytes().all(|b| b.is_ascii_lowercase())
-            || !value.bytes().all(is_value_byte)
-        {
+        if !value.bytes().all(is_value_byte) {
+            // A bad id must never fall back to the root record (or clear everything).
+            if key == "id" {
+                return Err(Reject::BadId);
+            }
             continue;
         }
         any_pair = true;
@@ -458,20 +466,32 @@ fn decode_text(v: &str, max_encoded: usize, max_decoded: usize) -> Result<Option
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        '\u{00AD}' // soft hyphen
+            | '\u{034F}' // combining grapheme joiner
+            | '\u{061C}'
+            | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' // Hangul fillers
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}' // interlinear annotation
+            | '\u{E0000}'..='\u{E007F}' // tag characters
     )
 }
 
+/// Characters refused like controls: C0, C1, DEL, and U+2028 / U+2029, which text layout
+/// breaks lines on (a "single line" value could otherwise fake a second line).
+fn is_refused(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Text from a report or notice, made safe to show: `None` when it holds a control character
-/// (C0, C1, DEL); otherwise the text with bidi overrides and invisible format characters
+/// (C0, C1, DEL) or a line / paragraph separator (U+2028 / U+2029); otherwise the text with bidi overrides and invisible format characters
 /// removed.
 pub fn sanitize(text: &str) -> Option<String> {
-    if text.chars().any(char::is_control) {
+    if text.chars().any(is_refused) {
         return None;
     }
     Some(text.chars().filter(|&c| !is_invisible(c)).collect())
@@ -635,6 +655,7 @@ mod tests {
             long.as_str(),
             "a,b",
             "a=b",
+            "a b",
             "",
         ] {
             assert!(
@@ -646,6 +667,10 @@ mod tests {
                 "{id}"
             );
         }
+        // A bad id never falls back to the root record or a clear of everything.
+        assert_eq!(parse_report("state=clear:id=a b"), Err(Reject::BadId));
+        assert_eq!(parse_report("state=done:id=a;b"), Err(Reject::BadId));
+        assert_eq!(parse_report("state=done:id=é"), Err(Reject::BadId));
         let ok32 = "a".repeat(32);
         let eight = ["a"; 8].join("/");
         for id in [ok32.as_str(), eight.as_str(), "A-z_0.9+"] {
@@ -678,7 +703,16 @@ mod tests {
 
     #[test]
     fn rejects_control_chars_after_decode() {
-        for text in ["a\u{7}b", "\u{9b}", "line\n", "tab\t", "\u{0}", "\u{7f}"] {
+        for text in [
+            "a\u{7}b",
+            "\u{9b}",
+            "line\n",
+            "tab\t",
+            "\u{0}",
+            "\u{7f}",
+            "fake\u{2028}second line",
+            "fake\u{2029}paragraph",
+        ] {
             assert_eq!(
                 parse_report(&format!("state=done:msg={}", b64(text))),
                 Err(Reject::BadValue),
@@ -712,6 +746,47 @@ mod tests {
             .as_deref(),
             Some("abcdefghijk")
         );
+        // Every further group of invisible formatting characters, each at both ends of its range.
+        let groups: &[(&str, &[char])] = &[
+            ("tags", &['\u{E0000}', '\u{E0041}', '\u{E007F}']),
+            ("deprecated format", &['\u{206A}', '\u{206F}']),
+            ("mongolian vowel separator", &['\u{180E}']),
+            ("soft hyphen", &['\u{00AD}']),
+            ("grapheme joiner", &['\u{034F}']),
+            (
+                "interlinear annotation",
+                &['\u{FFF9}', '\u{FFFA}', '\u{FFFB}'],
+            ),
+            (
+                "hangul fillers",
+                &['\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}'],
+            ),
+        ];
+        for (name, chars) in groups {
+            for &c in *chars {
+                let text = format!("x{c}y");
+                assert_eq!(sanitize(&text).as_deref(), Some("xy"), "{name} {c:?}");
+                assert_eq!(
+                    set(&format!("state=done:title={}", b64(&text)))
+                        .title
+                        .as_deref(),
+                    Some("xy"),
+                    "{name} {c:?}"
+                );
+            }
+        }
+        // Neighbours of the ranges are ordinary text.
+        for c in [
+            '\u{DFFFF}',
+            '\u{E0080}',
+            '\u{2070}',
+            '\u{FFF8}',
+            '\u{FFFC}',
+            '\u{3165}',
+        ] {
+            let text = format!("x{c}y");
+            assert_eq!(sanitize(&text), Some(text.clone()), "{c:?}");
+        }
         assert_eq!(
             sanitize("plain ünïcode 日本").as_deref(),
             Some("plain ünïcode 日本")
@@ -747,7 +822,14 @@ mod tests {
             parse_report(&format!("state=done:title={}", b64(&"é".repeat(97)))),
             Err(Reject::TooLong)
         );
-        // Other limits: key, app, whole body.
+        // Other limits: key, app, whole body. A long string that is not a key at all is a
+        // malformed pair (skipped), not a broken limit.
+        let r = set(&format!(
+            "state=idle:{}=1:{}=2",
+            "K".repeat(40),
+            "k-".repeat(20)
+        ));
+        assert_eq!(r.state, ProgramState::Idle);
         assert_eq!(
             parse_report(&format!("state=idle:{}=1", "k".repeat(17))),
             Err(Reject::TooLong)
@@ -1120,6 +1202,39 @@ mod tests {
             let _ = sanitize(&body);
         }
         assert!(accepted > 1000, "fuzz corpus too weak: {accepted}");
+
+        // Phase 2: no resets, ~400 distinct ids, some ~4 KB bodies: eviction must run and the
+        // cap must hold.
+        let mut records = Records::default();
+        let mut max_len = 0;
+        let big_msg = b64(&"m".repeat(2000));
+        for seq in 0..20_000u64 {
+            let id = format!("w{}/x{}", rng.below(20), rng.below(20));
+            let state = ["working", "blocked", "done", "idle", "error"][rng.below(5)];
+            let body = match rng.below(400) {
+                0..=39 => format!(
+                    "state={state}:id={id}:msg={big_msg}:pad={}",
+                    "p".repeat(1200)
+                ),
+                40 => format!("state=clear:id=w{}", rng.below(20)),
+                41..=80 => {
+                    let len = 3900 + rng.below(300);
+                    let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                _ => format!("state={state}:id={id}:app=a{}", rng.below(5)),
+            };
+            if let Ok(report) = parse_report(&body) {
+                records.apply(report, seq);
+            }
+            if rng.below(2000) == 0 {
+                records.on_prompt();
+            }
+            assert!(records.len() <= MAX_RECORDS);
+            max_len = max_len.max(records.len());
+            let _ = records.view();
+        }
+        assert_eq!(max_len, MAX_RECORDS, "eviction never ran");
     }
 
     #[test]
