@@ -33,6 +33,9 @@ pub struct SettingsHooks {
     /// Change the notification / keep-awake config (applied at once and saved to
     /// `notify.json` by the shell's `NotifyGlue`).
     pub notify: NotifyFn,
+    /// The window showed another page or closed (the shell then cancels an accounts band
+    /// left off its page at once).
+    pub shown_changed: Rc<dyn Fn(&mut App)>,
 }
 
 impl Global for SettingsHooks {}
@@ -58,6 +61,7 @@ impl Default for SettingsHooks {
                 }
             }),
             notify: Rc::new(|_, _| {}),
+            shown_changed: Rc::new(|_| {}),
         }
     }
 }
@@ -87,6 +91,13 @@ pub fn notify_chip(cx: &App) -> NotifyChip {
 pub fn check_updates_now(channel: UpdateChannel, cx: &mut App) {
     if let Some(f) = hooks(cx).map(|h| Rc::clone(&h.check_updates_now)) {
         f(channel, cx);
+    }
+}
+
+/// Settings showed another page or closed.
+pub fn shown_changed(cx: &mut App) {
+    if let Some(f) = hooks(cx).map(|h| Rc::clone(&h.shown_changed)) {
+        f(cx);
     }
 }
 

@@ -26,6 +26,8 @@ pub fn start(wiring: Wiring, paths: &Paths, window: &mut Window, cx: &mut App) -
     Running {
         view: shell.clone().into(),
         shell,
-        terminal_count: Box::new(move |cx| counted.read(cx).core().terminal_count()),
+        terminal_count: Box::new(move |cx| {
+            counted.read(cx).shared_core().with(|c| c.terminal_count())
+        }),
     }
 }

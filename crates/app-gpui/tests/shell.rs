@@ -430,3 +430,82 @@ fn idle_shell_renders_stay_flat() {
     assert_eq!(h.render_count(), renders, "no repaint while idle");
     assert_eq!(h.shell_renders(), shell);
 }
+
+/// Fix round 1: a setting changed at the daemon gate (no shell yet) is saved once the shell
+/// starts, through the core's debounce.
+#[test]
+fn a_setting_changed_at_the_gate_is_saved_when_the_shell_starts() {
+    use twenty2nd_core::prefs::settings::{Settings, TabBarPosition};
+    use twenty2nd_gpui::gate_view::RETRY;
+    let mut h = Harness::new();
+    let wiring = h.wiring_on(Harness::memory_ws());
+    h.open_gate_then(wiring);
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    let file = h.paths().root.join("settings.json");
+    assert!(!file.exists());
+    h.click_on(RETRY);
+    h.wait_until("the shell runs", |root, _| root.is_running());
+    h.wait_core("the core saved it", |_| file.exists());
+    assert_eq!(
+        Settings::load(&h.paths().root).tab_bar_position,
+        TabBarPosition::Left
+    );
+}
+
+/// Fix round 1: quitting from the daemon gate saves a setting changed there.
+#[test]
+fn quitting_from_the_gate_saves_a_changed_setting() {
+    use twenty2nd_core::prefs::settings::{Settings, TabBarPosition};
+    let mut h = Harness::new();
+    let wiring = h.wiring_on(Harness::memory_ws());
+    h.open_gate_then(wiring);
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Right);
+    let root = h.paths().root.clone();
+    assert!(!root.join("settings.json").exists());
+    h.shutdown();
+    assert_eq!(
+        Settings::load(&root).tab_bar_position,
+        TabBarPosition::Right
+    );
+}
+
+/// Fix round 1 (TODO(G7) / TODO(G8)): an open launcher or dialog draws nothing yet, so Esc
+/// closes it rather than leave every shortcut held.
+#[test]
+fn esc_closes_an_unseen_launcher_or_dialog() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::OpenLauncher);
+    assert!(h.core(|c| c.launcher.is_some()));
+    h.keys("escape");
+    assert!(h.core(|c| c.launcher.is_none()), "Esc closed the launcher");
+    h.command(Command::AddRepo);
+    assert!(h.core(|c| c.dialog.is_some()));
+    h.keys("escape");
+    assert!(h.core(|c| c.dialog.is_none()), "Esc cancelled the dialog");
+    // With nothing open, Esc goes to the terminal as before.
+    let before = writes(&h).len();
+    h.keys("escape");
+    let session = h.core(|c| c.focused_session_now()).unwrap();
+    assert_eq!(writes(&h)[before..], [(session, b"\x1b".to_vec())]);
+}
+
+/// Fix round 1: leaving the Accounts page cancels its band at once (the pump is woken).
+#[test]
+fn leaving_the_accounts_page_cancels_its_band_at_once() {
+    use twenty2nd_accounts::Tool;
+    use twenty2nd_core::settings_nav::Page;
+    let mut h = Harness::new();
+    h.open_rig();
+    h.app(|cx| twenty2nd_gpui::settings_window::open(cx, Some(Page::Accounts)));
+    h.core_mut(|c| c.accounts.view_mut().start_add(Tool::Claude));
+    let shell = h.shell();
+    let turns = h.read_entity(&shell, |s| s.pump_turns());
+    h.app(|cx| twenty2nd_gpui::settings_window::open(cx, Some(Page::General)));
+    // No clock moves: only the wake can run the pump.
+    assert!(h.read_entity(&shell, |s| s.pump_turns()) > turns);
+    assert!(
+        !h.core(|c| c.accounts.has_dialog()),
+        "cancelled without a timer"
+    );
+}

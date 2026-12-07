@@ -9,9 +9,10 @@ use twenty2nd_design::icons::Icon;
 use twenty2nd_design::logos::Logo;
 use twenty2nd_design::status::{AgentState, BadgeKind};
 use twenty2nd_design::theme::t;
+use twenty2nd_design::tokens::BADGE_SPACING;
 use twenty2nd_design::Rgba;
 
-use super::measure::ellipsize;
+use super::measure::{ellipsize, Measure, TextStyle};
 use crate::accounts::quota::{self, Bar, ProviderUsage};
 pub use crate::notify::{NotifyChip, StatusAction};
 
@@ -365,6 +366,57 @@ fn has_bars(u: &ProviderUsage) -> bool {
     drawable(&u.five_h).is_some() || drawable(&u.week).is_some()
 }
 
+/// Width of `s` in the status font.
+pub fn text_width(m: &dyn Measure, s: &str) -> f32 {
+    m.width(s, TextStyle::Status)
+}
+
+/// Width of one usage-group piece.
+pub fn item_width(m: &dyn Measure, i: &UItem) -> f32 {
+    match i {
+        UItem::Logo(_) => LOGO_PT,
+        UItem::Bar(_) => BAR_W,
+        UItem::Text(s, _) => text_width(m, s),
+        UItem::Gap(w) => *w,
+    }
+}
+
+/// Width of one part at `detail`; `badge` says how wide a badge is (frontends draw them in their
+/// own font).
+pub fn part_width(
+    m: &dyn Measure,
+    badge: &dyn Fn(&BadgeKind) -> f32,
+    p: &Part,
+    detail: Detail,
+    now: SystemTime,
+) -> f32 {
+    match p {
+        Part::Usage(u) => usage_items(u, detail, now)
+            .iter()
+            .map(|i| item_width(m, i))
+            .sum(),
+        Part::Badge(kind) => badge(kind),
+        Part::Text(s, _) | Part::Chip(s, _) => text_width(m, s),
+        Part::Icon(..) => ICON_W,
+    }
+}
+
+/// Width of a segment: its parts and the [`BADGE_SPACING`] between them.
+pub fn segment_width(
+    m: &dyn Measure,
+    badge: &dyn Fn(&BadgeKind) -> f32,
+    s: &Segment,
+    detail: Detail,
+    now: SystemTime,
+) -> f32 {
+    let n = s.parts.len() as f32;
+    s.parts
+        .iter()
+        .map(|p| part_width(m, badge, p, detail, now))
+        .sum::<f32>()
+        + BADGE_SPACING * (n - 1.0).max(0.0)
+}
+
 /// What a provider's group draws at `detail`.
 pub fn usage_items(u: &ProviderUsage, detail: Detail, now: SystemTime) -> Vec<UItem> {
     use twenty2nd_accounts::Tool;
@@ -667,6 +719,67 @@ mod tests {
         assert_eq!(choose(130.0), Some(Detail::NoReset), "reset texts go first");
         assert_eq!(choose(90.0), Some(Detail::FiveHOnly), "then the weekly bar");
         assert_eq!(choose(40.0), None, "then the group");
+    }
+
+    /// Every char 7 points wide; a badge 20.
+    struct Seven;
+
+    impl Measure for Seven {
+        fn width(&self, text: &str, _: TextStyle) -> f32 {
+            7.0 * text.chars().count() as f32
+        }
+    }
+
+    fn badge20(_: &BadgeKind) -> f32 {
+        20.0
+    }
+
+    #[test]
+    fn item_widths_by_kind() {
+        let c = Rgba::default();
+        assert_eq!(item_width(&Seven, &UItem::Logo(Logo::OpenAi)), LOGO_PT);
+        assert_eq!(item_width(&Seven, &UItem::Bar(50)), BAR_W);
+        assert_eq!(item_width(&Seven, &UItem::Gap(5.0)), 5.0);
+        assert_eq!(item_width(&Seven, &UItem::Text("42%".into(), c)), 21.0);
+        assert_eq!(item_width(&Seven, &UItem::Text("đây".into(), c)), 21.0);
+    }
+
+    #[test]
+    fn part_widths_by_kind() {
+        use twenty2nd_accounts::Tool;
+        let now = SystemTime::UNIX_EPOCH;
+        let c = Rgba::default();
+        let w = |p: &Part| part_width(&Seven, &badge20, p, Detail::Full, now);
+        assert_eq!(w(&Part::Badge(BadgeKind::Dirty(2))), 20.0);
+        assert_eq!(w(&Part::Text("abc".into(), c)), 21.0);
+        assert_eq!(w(&Part::Chip("日本".into(), c)), 14.0);
+        assert_eq!(w(&Part::Icon(Icon::BellDot, c)), ICON_W);
+        let u = usage(Tool::Claude, Some(42), None);
+        let want: f32 = usage_items(&u, Detail::Full, now)
+            .iter()
+            .map(|i| item_width(&Seven, i))
+            .sum();
+        assert!(want > 0.0);
+        assert_eq!(w(&Part::Usage(u)), want);
+    }
+
+    #[test]
+    fn segment_width_adds_spacing_between_parts() {
+        let now = SystemTime::UNIX_EPOCH;
+        let c = Rgba::default();
+        let seg = |parts| Segment {
+            priority: 0,
+            sep_before: false,
+            parts,
+        };
+        let w = |s: &Segment| segment_width(&Seven, &badge20, s, Detail::Full, now);
+        assert_eq!(w(&seg(vec![])), 0.0, "no parts, no spacing");
+        assert_eq!(w(&seg(vec![Part::Text("ab".into(), c)])), 14.0);
+        let two = seg(vec![
+            Part::Badge(BadgeKind::Ahead(1)),
+            Part::Text("ab".into(), c),
+        ]);
+        assert_eq!(w(&two), 20.0 + 14.0 + BADGE_SPACING);
     }
 
     #[test]

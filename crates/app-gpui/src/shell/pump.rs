@@ -10,8 +10,9 @@
 //! 2. the views of sessions the core dropped go, and the tick's effects are applied;
 //! 3. the window is asked to draw only when what it shows changed (a fingerprint of the
 //!    models it draws), so an idle workspace renders nothing;
-//! 4. one pending timer at the soonest of the tick's `repaint_after` and the spinner's next
-//!    frame (`Spinner::wants_frame`); never a periodic one.
+//! 4. one pending timer at the tick's `repaint_after`; never a periodic one. (A Running
+//!    mark's spinner asks its own frames; the brief's spinner deadline is left out on
+//!    review, so the core is not ticked every 50 ms while one shows.)
 //!
 //! Time is the executor's clock: the real one in the app, the fake one in tests.
 
@@ -29,7 +30,6 @@ use twenty2nd_core::workspace::WorkspaceCore;
 use twenty2nd_proto::{SessionId, SessionInfo};
 
 use super::Shell;
-use crate::kit::spinner::Spinner;
 
 /// What the window shows, as of a tick: when it changes the window draws again.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +48,9 @@ struct Seen {
 
 impl Seen {
     fn of(core: &WorkspaceCore, window_active: bool) -> Seen {
-        let sidebar = core.sidebar_model();
+        let mut sidebar = core.sidebar_model();
+        // The reveal is taken by the frame that draws it: not a change on its own.
+        sidebar.reveal_selected = false;
         // The clock moves only while someone can see it (as egui's minute repaint).
         let (h, m) = if window_active {
             let (h, m, _) = local_time();
@@ -106,14 +108,17 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let now = cx.background_executor().now();
     let active = window.is_window_active();
     let settings_page = crate::settings_window::shown_page(cx);
-    let (tick, seen, settings_now) = {
-        let mut core = shell.core.borrow_mut();
+    let (tick, removed, seen, settings_now) = shell.core.with_mut(|core| {
         core.refresh_prefs();
         // Settings is its own window here, never a sheet over this one.
         core.settings_shown(false, settings_page);
         let mut tick = core.tick(now, active);
+        let mut removed = std::mem::take(&mut tick.removed);
         if let Some(outcome) = core.poll_dialog() {
+            // A dialog's outcome can drop terminals too (a deleted worktree's).
+            let before: Vec<SessionId> = core.terminal_ids().collect();
             core.apply_dialog_outcome(outcome);
+            removed.extend(before.into_iter().filter(|id| core.terminal(*id).is_none()));
         }
         if core.changes.is_some() {
             if let Some(d) = core.changes_follow(now) {
@@ -124,12 +129,12 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
             core.want_diff(&sel, active);
         }
         let settings_now = (core.updates.state(), core.daemon_row());
-        (tick, Seen::of(&core, active), settings_now)
-    };
+        (tick, removed, Seen::of(core, active), settings_now)
+    });
     // The Dock icon follows a changed pick or scheme even while nothing is drawn.
     shell.sync_icon();
     // Views of sessions whose state the core dropped (this tick, or a dialog's outcome).
-    let removed = shell.drop_views();
+    let removed = shell.drop_views(&removed);
     let changed = shell.pump.seen.as_ref() != Some(&seen);
     shell.pump.seen = Some(seen);
     if shell.pump.settings_seen.as_ref() != Some(&settings_now) {
@@ -142,12 +147,10 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         super::effects::apply(shell, effects, window, cx);
         notify = true;
     }
-    let spinner = cx.try_global::<Spinner>().and_then(Spinner::wants_frame);
-    let next = match (tick.repaint_after, spinner) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    schedule(shell, next, now, window, cx);
+    // Only the core's deadline: a Running mark's spinner asks its own frames (kit::spinner),
+    // so the pump does not tick the core at 50 ms while one shows (a deviation from the
+    // brief, which named the spinner's `wants_frame` too).
+    schedule(shell, tick.repaint_after, now, window, cx);
     if notify {
         cx.notify();
     }

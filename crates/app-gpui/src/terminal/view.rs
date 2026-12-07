@@ -19,8 +19,6 @@
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
 
-use std::cell::{Ref, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,7 +41,6 @@ use twenty2nd_core::terminal::input::translate;
 use twenty2nd_core::terminal::selection::{Anchored, Point};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
-use twenty2nd_core::workspace::WorkspaceCore;
 use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::CURSOR_BLINK_MS;
 use twenty2nd_design::Rgba;
@@ -119,9 +116,7 @@ pub struct GridScene {
     pub colors: SceneColors,
 }
 
-/// The workspace core, shared by the shell and its terminal views (single-threaded; never
-/// borrowed across a view update).
-pub type SharedCore = Rc<RefCell<WorkspaceCore>>;
+pub use crate::shared_core::SharedCore;
 
 /// Where a view's [`TerminalState`] lives.
 enum Home {
@@ -131,12 +126,14 @@ enum Home {
     Core(SharedCore),
 }
 
-/// A read of the view's state: its own, or the core's.
+/// A read of the view's state: its own, or the core's (tests).
+#[cfg(any(test, feature = "test-support"))]
 pub enum StateRef<'a> {
     Own(&'a TerminalState),
-    Core(Ref<'a, TerminalState>),
+    Core(std::cell::Ref<'a, TerminalState>),
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl std::ops::Deref for StateRef<'_> {
     type Target = TerminalState;
     fn deref(&self) -> &TerminalState {
@@ -249,13 +246,24 @@ impl TerminalView {
         self.id
     }
 
-    /// The session's state (the core's in the workspace).
+    /// The session's state held for reading (tests; the view itself reads through
+    /// [`Self::read_state`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn state(&self) -> StateRef<'_> {
         match &self.home {
             Home::Own(Some(s)) => StateRef::Own(s),
             Home::Own(None) => StateRef::Own(&self.gone),
-            Home::Core(core) => Ref::filter_map(core.borrow(), |c| c.terminal(self.id))
+            Home::Core(core) => std::cell::Ref::filter_map(core.peek(), |c| c.terminal(self.id))
                 .map_or(StateRef::Own(&self.gone), StateRef::Core),
+        }
+    }
+
+    /// Read the session's state for one step (the stale `gone` one once the core dropped it).
+    pub fn read_state<R>(&self, f: impl FnOnce(&TerminalState) -> R) -> R {
+        match &self.home {
+            Home::Own(Some(s)) => f(s),
+            Home::Own(None) => f(&self.gone),
+            Home::Core(core) => core.with(|c| f(c.terminal(self.id).unwrap_or(&self.gone))),
         }
     }
 
@@ -272,10 +280,10 @@ impl TerminalView {
                 Some(r)
             }
             Home::Core(core) => {
-                let core = Rc::clone(core);
-                let mut c = core.borrow_mut();
-                let st = c.terminal_mut(self.id)?;
-                Some(f(self, st))
+                // The SharedCore rule: `f` never reaches the core or another view.
+                let core = core.clone();
+                let id = self.id;
+                core.with_mut(|c| c.terminal_mut(id).map(|st| f(self, st)))
             }
         }
     }
@@ -293,7 +301,7 @@ impl TerminalView {
 
     /// The find bar is open.
     pub fn has_find(&self) -> bool {
-        self.state().find.is_some()
+        self.read_state(|s| s.find.is_some())
     }
 
     /// The caller focused or unfocused this pane.
@@ -356,7 +364,7 @@ impl TerminalView {
     }
 
     fn blink_on(&self) -> bool {
-        self.blink_allowed(self.state().look.blink)
+        self.blink_allowed(self.read_state(|s| s.look.blink))
     }
 
     /// The cursor blinks: the setting, the caller's focus and a key window.
@@ -377,7 +385,7 @@ impl TerminalView {
     fn sync_blink(&mut self, cx: &mut Context<Self>) {
         if !self.blink_on() {
             self.blink = None;
-            if self.state().blink_since.is_some() {
+            if self.read_state(|s| s.blink_since.is_some()) {
                 self.with_state(|_, st| st.blink_since = None);
             }
         } else if self.blink.is_none() {
@@ -410,7 +418,7 @@ impl TerminalView {
 
     /// Time from now to the blink's next phase change (`None` while not blinking).
     fn until_next_phase(&self, cx: &App) -> Option<Duration> {
-        let since = self.state().blink_since?;
+        let since = self.read_state(|s| s.blink_since)?;
         let period = Self::period();
         let elapsed = ((self.clock(cx) - since).max(0.0) * 1000.0).round() as u64;
         Some(Duration::from_millis(period - elapsed % period))
@@ -435,7 +443,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Scene {
-        let font_size = self.state().look.font_size;
+        let font_size = self.read_state(|s| s.look.font_size);
         let fallback = Scene::Placeholder {
             text: PLACEHOLDER,
             font_size,
@@ -1001,7 +1009,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
         // The caller paints the pane's surface when it set one; else the terminal background.
-        if self.state().surface.is_none() {
+        if self.read_state(|s| s.surface.is_none()) {
             pane = pane.bg(hsla(t().term_bg));
         }
         pane.child(TerminalElement::new(cx.entity()))

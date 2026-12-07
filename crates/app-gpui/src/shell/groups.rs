@@ -5,6 +5,12 @@
 //! bodies, bars and pane areas), exactly what egui's `groups_ui` records. Geometry and texts
 //! only: [`super::Shell`]'s render turns the plan into elements.
 //!
+//! **The cache is written during `render`** (this pass is the layout: every rect comes from
+//! core geometry and elements are placed absolutely). It is only as fresh as the last render
+//! of the shell: if the shell, or a subtree that runs this pass, were ever drawn through
+//! `.cached()`, a reused frame would leave the cache stale. Keep the shell uncached, or move
+//! the writes to a prepaint that runs every frame.
+//!
 //! The group layout follows spike 4 (each group laid out by core geometry, absolutely placed);
 //! no Zed workspace code is used.
 
