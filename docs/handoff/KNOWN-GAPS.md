@@ -238,18 +238,13 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
   Set each to pass or fail after the run above.
 - **RSS and CPU budgets:** `scripts/measure-rss.sh --idle 60 --app gpui`.
 - **Screenshots:** `crates/app-gpui/scripts/shots.sh`.
-- **Ghostty engine** (`docs/superpowers/plans/2026-12-07-ghostty-engine.md`). Ghostty runs on macOS
-  only. Windows keeps alacritty. Each task's Ghostty gate runs on the Mac.
-  - GE5: `snapshot()` through the render state. Merged (e46958e), not verified: the Ghostty gate is
-    owed.
-  - GE6: history and the rows-scrolled pin. In progress. It must bump `scroll_epoch` when the pin is
-    lost. It also fixes G16 under Ghostty.
-  - GE7: state v2, an engine-tagged envelope. In progress.
-  - GE8: handoff 4, which still serves and takes v3.
-  - GE9: `TWENTY2ND_ENGINE` picks the engine of new sessions. It must not merge until GE5–GE7 have
-    removed every `todo!()` in `GhosttyEngine`.
-  - GE10: replies and OSC conformance on Ghostty.
-  - GE11: macOS defaults to Ghostty. Bundle and notices.
+- **Ghostty engine** (`docs/superpowers/plans/2026-12-07-ghostty-engine.md`). GE1–GE11 are all merged
+  (GE11 without the planned A/B, owner override) and none of the Ghostty half has run: the Ghostty gate
+  lines 1–3, `scripts/tests/bundle-test.sh` and `bundle-upgrade.sh` with the prefix, and the flip hand
+  checks are owed. The ordered list is in `docs/handoff/2026-12-07-session-handoff.md` ("Later the same
+  evening" and "Run on the Mac"); each task report names its tests.
+- **Branch-review fixes** (BR1, BR2a–c, `.superpowers/sdd/branch-review/`): the Ghostty hold and prompt-mark
+  tests and the four BR2b gpui tests run on the Mac.
 
 ## Windows (later, owner: macOS first)
 
