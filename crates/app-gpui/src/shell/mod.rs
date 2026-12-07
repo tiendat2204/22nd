@@ -1171,7 +1171,8 @@ impl Shell {
 /// The Settings window's hooks over this core.
 fn install_hooks(core: &SharedCore, cx: &mut App) {
     use crate::settings_window::hooks::SettingsHooks;
-    let (c1, c2, c3, c4, c5, c6) = (
+    let (c1, c2, c3, c4, c5, c6, c7) = (
+        core.clone(),
         core.clone(),
         core.clone(),
         core.clone(),
@@ -1190,6 +1191,7 @@ fn install_hooks(core: &SharedCore, cx: &mut App) {
             })
         }),
         notify_chip: Box::new(move |_| c4.with(|c| c.notify.chip())),
+        notify_config: Box::new(move |_| c7.with(|c| c.notify.config().clone())),
         notify: Rc::new(move |edit, _| c5.with_mut(|c| c.notify.update_config(edit))),
         // Settings changed page or closed: a pump turn runs `settings_shown` at once.
         shown_changed: Rc::new(move |_| c6.with(|c| c.waker.wake())),

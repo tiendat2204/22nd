@@ -2,10 +2,11 @@
 //! `settings_window/interface.rs`).
 
 use gpui::Context;
+use twenty2nd_core::commands::{hint, Command};
 use twenty2nd_core::prefs::settings::{
     InterfaceStyle, Outline, PaneStyle, Scheme, TabBarPosition, TabIcons, UiTextSize, Visibility,
 };
-use twenty2nd_core::settings_nav::dimming_options;
+use twenty2nd_core::settings_nav::{dimming_options, undo_close_options, UNDO_CLOSE};
 
 use super::{dropdown, owned, set, PageCx};
 use crate::settings_window::rows::{card, dropdown_row, section, segmented_row, toggle_row};
@@ -178,5 +179,27 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
     rex_rows(p, cx);
 }
 
-/// Rex adopt (G4): the "Undo close" dropdown. Scaffold (A2): no rows yet.
-fn rex_rows(_p: &mut PageCx, _cx: &mut Context<SettingsView>) {}
+/// Rex adopt (G4): the "Undo close" dropdown (`undo_close_secs`; the shell's core saves it
+/// after its debounce, as every row here).
+fn rex_rows(p: &mut PageCx, cx: &mut Context<SettingsView>) {
+    let secs = p.settings.undo_close_secs;
+    let store = p.store.clone();
+    let sub = match hint(p.platform, Command::UndoClose) {
+        "" => "How long a closed tab or pane can be reopened".to_owned(),
+        keys => format!("How long {keys} can reopen a closed tab or pane"),
+    };
+    let dropdowns = &mut *p.dropdowns;
+    card(p.rows, |rows, c| {
+        c.push(dropdown_row(rows, UNDO_CLOSE, Some(&sub), || {
+            dropdown(
+                dropdowns,
+                &store,
+                UNDO_CLOSE,
+                undo_close_options(secs),
+                &secs,
+                |st, v| st.undo_close_secs = v,
+                cx,
+            )
+        }));
+    });
+}

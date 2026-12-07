@@ -36,6 +36,8 @@ pub struct SettingsHooks {
     pub check_updates_now: CheckFn,
     /// The notification settings as they are.
     pub notify_chip: Box<dyn Fn(&App) -> NotifyChip>,
+    /// The whole notify config as it is (G4: the activity grid, terminal notifications).
+    pub notify_config: Box<dyn Fn(&App) -> NotifyConfig>,
     /// Change the notification / keep-awake config (applied at once and saved to
     /// `notify.json` by the shell's `NotifyGlue`).
     pub notify: NotifyFn,
@@ -69,6 +71,7 @@ impl Default for SettingsHooks {
                     codex: c.notify_codex,
                 }
             }),
+            notify_config: Box::new(|_| NotifyConfig::default()),
             notify: Rc::new(|_, _| {}),
             shown_changed: Rc::new(|_| {}),
             accounts: {
@@ -102,6 +105,13 @@ pub fn notify_chip(cx: &App) -> NotifyChip {
     }
 }
 
+pub fn notify_config(cx: &App) -> NotifyConfig {
+    match hooks(cx) {
+        Some(h) => (h.notify_config)(cx),
+        None => NotifyConfig::default(),
+    }
+}
+
 pub fn check_updates_now(channel: UpdateChannel, cx: &mut App) {
     if let Some(f) = hooks(cx).map(|h| Rc::clone(&h.check_updates_now)) {
         f(channel, cx);
@@ -117,11 +127,18 @@ pub fn shown_changed(cx: &mut App) {
 
 /// Set one notify config field (a Notifications or General switch).
 pub fn set_notify(field: StatusAction, on: bool, cx: &mut App) {
+    edit_notify(move |c| apply(c, field, on), cx);
+}
+
+/// Change the notify config with `edit` (applied at once, saved to `notify.json`), then
+/// redraw Settings. The redraw is deferred: a dropdown's pick arrives while the view is being
+/// updated.
+pub fn edit_notify(edit: impl FnOnce(&mut NotifyConfig) + 'static, cx: &mut App) {
     let Some(f) = hooks(cx).map(|h| Rc::clone(&h.notify)) else {
         return;
     };
-    f(Box::new(move |c| apply(c, field, on)), cx);
-    super::refresh(cx);
+    f(Box::new(edit), cx);
+    cx.defer(super::refresh);
 }
 
 /// `field` of `c` set to `on`.
