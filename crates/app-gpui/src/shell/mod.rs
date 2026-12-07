@@ -354,6 +354,8 @@ pub fn fires_once(c: Command) -> bool {
             | Command::UndoClose
             | Command::ToggleActivity
             | Command::CopyMode
+            // G5: a held ⌃⌘F would flip full screen in and out.
+            | Command::ToggleFullScreen
     )
 }
 
@@ -1035,6 +1037,7 @@ impl Shell {
                     // The header's COPY mark.
                     TerminalEvent::CopyMode => cx.notify(),
                     TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
+                    TerminalEvent::PasteRefused(why) => shell.warn(why.notice(), cx),
                 },
             );
             self.view_subs.insert(id, sub);

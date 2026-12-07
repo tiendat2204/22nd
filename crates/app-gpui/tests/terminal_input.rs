@@ -17,10 +17,12 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::terminal::input::dropped_paths_text;
+use twenty2nd_core::terminal::paste::PasteRefusal;
 use twenty2nd_gpui::keymap::Quit;
 use twenty2nd_gpui::terminal::view::{TerminalEvent, TerminalView};
 use twenty2nd_proto::SessionId;
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Exit, Screen, Size};
 
 fn session(h: &Harness) -> SessionId {
     let id = h.add_session();
@@ -224,6 +226,58 @@ fn paste_uses_bracketed_mode() {
     h.set_clipboard("x");
     h.keys("cmd-v");
     assert_eq!(written(&h, id), b"\x1b[200~x\x1b[201~");
+}
+
+/// G2: a Finder copy types its escaped paths (E4's escaping), not the pasteboard string.
+#[test]
+fn a_finder_copy_pastes_its_escaped_paths_not_the_names() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.set_clipboard_files(&["/Users/me/a b.png", r"/tmp/x\';open -a Calculator;#"]);
+    h.keys("cmd-v");
+    let typed = br"/Users/me/a\ b.png /tmp/x\\\'\;open\ -a\ Calculator\;\# ";
+    assert_eq!(
+        written(&h, id),
+        [&b"\x1b[200~"[..], typed, b"\x1b[201~"].concat()
+    );
+}
+
+/// G2: an image alone is saved in the paste dir and its escaped path typed; never for a
+/// session that has ended (review M3).
+#[test]
+fn a_pasted_image_types_its_temp_path_unless_the_session_ended() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("22nd-paste");
+    let d = dir.clone();
+    h.update_in(&view, move |v, _| v.set_paste_dir(d));
+
+    h.set_clipboard_png(b"\x89PNG shot");
+    h.keys("cmd-v");
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(
+        name.starts_with("paste-") && name.ends_with(".png"),
+        "{name}"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"\x89PNG shot");
+    assert_eq!(
+        written(&h, id),
+        dropped_paths_text(&files).text.into_bytes()
+    );
+
+    // The process ended: nothing typed, nothing saved.
+    lock(&h.backend().infos).get_mut(&id).unwrap().exit = Some(Exit { code: Some(0) });
+    let before = written(&h, id);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 #[test]
@@ -768,6 +822,38 @@ fn a_drop_beside_the_pane_or_of_refused_names_types_nothing() {
                 skipped: 1
             }
         ]
+    );
+}
+
+/// G2: a pasted name the drop rules refuse is not typed; the owner hears the count.
+#[test]
+fn a_pasted_refused_name_types_the_rest_and_tells_the_owner() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+
+    h.set_clipboard_files(&["/tmp/ok.png", "/tmp/bad\n"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
+    );
+
+    // Only refused names: nothing typed, still told.
+    events.borrow_mut().clear();
+    h.set_clipboard_files(&["/tmp/a\x1b[201~;id"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
     );
 }
 

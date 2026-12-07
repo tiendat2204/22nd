@@ -198,8 +198,8 @@ fn no_menu_chord_reaches_a_pty() {
         }
     }
     // Settings, Hide, Hide Others, Quit, Copy, Paste, Select All, Find, sidebar, text ±,
-    // Minimize.
-    assert_eq!(with_chord, 12);
+    // Reset Font Size (G5), Minimize.
+    assert_eq!(with_chord, 13);
     for (a, c) in chordless_actions() {
         assert_eq!(shown_chord(&mut h, a.as_ref()), None, "{c:?}");
     }
@@ -221,6 +221,7 @@ fn menu_chords_come_from_the_keymap() {
         ("Show or Hide Sidebar", "cmd-b"),
         ("Bigger Terminal Text", "cmd-="),
         ("Smaller Terminal Text", "cmd--"),
+        ("Reset Font Size", "cmd-0"),
         ("Minimize", "cmd-m"),
     ];
     for (name, action) in items() {

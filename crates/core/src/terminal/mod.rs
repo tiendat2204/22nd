@@ -5,6 +5,7 @@ pub mod copy_mode;
 pub mod find;
 pub mod glyphs;
 pub mod input;
+pub mod paste;
 pub mod selection;
 pub mod state;
 
