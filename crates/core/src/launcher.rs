@@ -27,6 +27,9 @@ pub const PER_SECTION: usize = 6;
 /// Quick-open rows rank a little under an open tab or worktree of the same name, so typing
 /// `claude` jumps to the open Claude tab rather than starting another.
 pub const QUICK_PENALTY: i32 = 4;
+/// Theme rows (G7) rank a little under the other settings of the same score, so a one-word
+/// `light` / `dark` picks "Colour scheme: …" even against an imported theme named "Light…".
+pub const THEME_PENALTY: i32 = 2;
 
 /// What a quick-open row starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +386,10 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
         let mut hits: Vec<Row> = entries
             .into_iter()
             .filter_map(|e| {
-                let score = score_entry(query, &e.label, &e.detail)? - penalty;
+                let theme = matches!(e.target, Target::Setting(SettingAction::Theme { .. }));
+                let score = score_entry(query, &e.label, &e.detail)?
+                    - penalty
+                    - if theme { THEME_PENALTY } else { 0 };
                 Some(Row {
                     section: s,
                     tool: tool_of(&e),
