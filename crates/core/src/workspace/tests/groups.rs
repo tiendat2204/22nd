@@ -507,3 +507,65 @@ fn split_refuses_a_pane_too_small_and_says_so() {
     assert_eq!(r.tab().leaves().len(), 1);
     assert_eq!(r.core.message.as_deref(), Some("pane too small to split"));
 }
+
+/// Review Focus 3: a notification click lands on exactly the pane whose session raised it.
+#[test]
+fn focus_session_selects_worktree_group_tab_pane() {
+    let mut r = Rig::two_groups();
+    let left = r.group_ids()[0];
+    // The left group's first tab gets two panes; the target is the unfocused one.
+    r.core.step_group(-1);
+    assert_eq!(r.wt().focused, left);
+    assert!(r.core.selected_tabs_mut().unwrap().select_tab(0));
+    r.command(Command::SplitRight);
+    let tab = r.tab();
+    let (pane, target) = tab.leaves()[0];
+    assert_ne!(tab.focused, pane);
+    r.core.active_tab_mut().unwrap().zoomed = Some(tab.focused);
+    // Look elsewhere: the other tab, the other group, the other worktree, CHANGES open.
+    assert!(r.core.selected_tabs_mut().unwrap().select_tab(1));
+    r.core.step_group(1);
+    r.select("/r/app");
+    r.run(Command::ToggleChanges);
+    assert!(r.core.changes.is_some());
+
+    assert!(r.core.focus_session(target));
+    assert_eq!(
+        r.core.layout.selected.as_deref(),
+        Some(Path::new("/r/app-x"))
+    );
+    assert_eq!(r.wt().focused, left);
+    let tab = r.tab();
+    assert_eq!(tab.focused, pane);
+    assert_eq!(tab.zoomed, None);
+    assert_eq!(r.core.focused_session_now(), Some(target));
+    assert!(r.core.changes.is_none());
+    assert!(r.core.attached.contains(&target));
+}
+
+#[test]
+fn focus_session_of_unknown_id_is_false() {
+    let mut r = Rig::two_groups();
+    let state = |r: &Rig| (r.core.layout.selected.clone(), r.wt().clone());
+    let before = state(&r);
+    let provisional = crate::workspace::core::PROVISIONAL_BASE + 1;
+    assert!(!r.core.focus_session(9_999));
+    assert!(!r.core.focus_session(provisional));
+    assert_eq!(state(&r), before);
+    // A closed pane's session (closed, or parked for Undo Close) is no longer in the layout.
+    let kept = r.core.focused_pane_session().unwrap();
+    r.command(Command::NewTab);
+    let gone = r.core.focused_pane_session().unwrap();
+    r.command(Command::ClosePane);
+    r.until(|c| {
+        c.layout
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs())
+            .all(|t| t.leaves().iter().all(|(_, s)| *s != gone))
+    });
+    let after_close = state(&r);
+    assert!(!r.core.focus_session(gone));
+    assert_eq!(state(&r), after_close);
+    assert!(r.core.focus_session(kept));
+}

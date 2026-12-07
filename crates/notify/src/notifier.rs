@@ -188,6 +188,7 @@ mod tests {
             title: title.into(),
             body: body.into(),
             reason: Reason::Waiting,
+            banner: true,
         }
     }
 

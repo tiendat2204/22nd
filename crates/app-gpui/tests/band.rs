@@ -36,6 +36,18 @@ fn make_agent(h: &mut Harness, id: SessionId) {
     });
 }
 
+/// Sessions closed: killed, or parked for Undo Close (on in gpui, R5).
+fn stopped(h: &Harness) -> Vec<SessionId> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Kill(id) | Call::Park(id, _) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
 fn kills(h: &Harness) -> Vec<SessionId> {
     h.backend()
         .calls()
@@ -175,12 +187,24 @@ fn close_band_keeps_its_target_when_tabs_shift() {
     h.core_mut(|c| c.forget_pane(ids[0]));
     assert_eq!(h.core(tab_sessions), vec![ids[1], ids[2]]);
     h.keys("enter");
-    h.wait_core("the close", |c| c.closing.is_empty());
+    h.wait_core("the close", |c| c.closing.is_empty() && !c.undo.busy());
     assert_eq!(
-        kills(&h),
+        stopped(&h),
         vec![ids[1]],
         "only the tab the band was opened for"
     );
+    // Undo Close is on in gpui: parked, not killed.
+    let parks: Vec<SessionId> = h
+        .backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Park(id, _) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parks, vec![ids[1]]);
+    assert!(kills(&h).is_empty());
 }
 
 #[test]
@@ -199,14 +223,16 @@ fn close_band_asks_again_when_more_agents_appeared() {
     h.keys("enter");
     h.settle();
     assert!(
-        kills(&h).is_empty(),
+        stopped(&h).is_empty(),
         "nothing stopped without a fresh confirmation"
     );
     assert!(h.core(|c| matches!(c.dialog, Some(Dialog::Close { agents: 2, .. }))));
     h.keys("enter");
-    h.wait_core("the close", |c| c.closing.is_empty() && c.dialog.is_none());
+    h.wait_core("the close", |c| {
+        c.closing.is_empty() && !c.undo.busy() && c.dialog.is_none()
+    });
     h.settle();
-    assert_eq!(kills(&h).len(), 2);
+    assert_eq!(stopped(&h).len(), 2);
 }
 
 #[test]

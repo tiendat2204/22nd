@@ -245,6 +245,26 @@ fn unknown_session_is_an_error() {
     assert!(client.info(4242).is_none());
 }
 
+/// `jump_prompt` is fire-and-forget: `true` once sent for a session the client knows, `false`
+/// for one it does not (nothing is sent). A jump with nowhere to go leaves the session as is.
+#[test]
+fn daemon_client_jump_prompt_is_sent_for_known_sessions() {
+    let (_dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let client = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(client.daemon_pid());
+    let id = client.spawn(cat(), SIZE).expect("spawn");
+    client.attach(id).expect("attach");
+    wait_until("first screen", TIMEOUT, || client.screen(id).is_some());
+    assert!(client.jump_prompt(id, -1));
+    assert!(client.jump_prompt(id, 1));
+    assert!(!client.jump_prompt(4242, -1));
+    assert_eq!(client.screen(id).unwrap().display_offset, 0);
+    assert_eq!(client.connection(), ConnectionState::Connected);
+    assert!(client.info(id).is_some(), "the session is untouched");
+    kill_sessions(&client);
+}
+
 #[test]
 fn reconnects_to_new_daemon() {
     let (_dir, paths) = temp_home();

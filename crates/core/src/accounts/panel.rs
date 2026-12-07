@@ -147,6 +147,9 @@ pub struct AccountsPanel {
     hooks: Option<JobHandle<Result<(), String>>>,
     #[cfg_attr(windows, allow(dead_code, reason = "no agent hooks before W3"))]
     hooks_started: bool,
+    /// The hook program, waiting for the shim install to succeed (dropped if it fails).
+    #[cfg_attr(windows, allow(dead_code, reason = "no agent hooks before W3"))]
+    hooks_pending: Option<PathBuf>,
 }
 
 /// The executable file `name` in one of the directories of `path`: the first one found.
@@ -233,6 +236,7 @@ impl AccountsPanel {
             problem: None,
             hooks: None,
             hooks_started: false,
+            hooks_pending: None,
         }
     }
 
@@ -607,20 +611,31 @@ impl AccountsPanel {
     }
 
     /// Write `<root>/agent-hooks/` for `hook_exe` (`22nd-daemon`) on the accounts job thread,
-    /// after install; once per run, nothing without accounts. Never touches the owner's config
-    /// (`twenty2nd_accounts::hooks::install_hooks`). A failure is one status-line message.
+    /// once the shims are installed (never when that install failed or is deferred: without
+    /// shims nothing reads the files); once per run, nothing without accounts. Never touches
+    /// the owner's config (`twenty2nd_accounts::hooks::install_hooks`). A failure is one
+    /// status-line message.
     #[cfg(unix)]
     pub fn install_agent_hooks(&mut self, hook_exe: PathBuf) {
-        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
-            return;
-        };
-        if self.hooks_started {
+        if self.hooks_started || self.jobs.is_none() || self.source.home().is_none() {
             return;
         }
         self.hooks_started = true;
-        let home = Arc::clone(home);
+        if self.install.is_some() {
+            self.hooks_pending = Some(hook_exe);
+        } else if self.source.installed_home().is_some() {
+            self.spawn_hooks(hook_exe);
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_hooks(&mut self, hook_exe: PathBuf) {
+        let (Some(jobs), Some(home)) = (&self.jobs, self.source.installed_home()) else {
+            return;
+        };
+        let layout = home.layout().clone();
         self.hooks = Some(jobs.spawn(move || {
-            twenty2nd_accounts::hooks::install_hooks(home.layout(), &hook_exe)
+            twenty2nd_accounts::hooks::install_hooks(&layout, &hook_exe)
                 .map_err(|e| format!("agent hooks: {e}"))
         }));
     }
@@ -660,6 +675,10 @@ impl AccountsPanel {
                 JobPoll::Ready(Ok(Installed::Yes)) => {
                     self.install = None;
                     self.after_install();
+                    #[cfg(unix)]
+                    if let Some(exe) = self.hooks_pending.take() {
+                        self.spawn_hooks(exe);
+                    }
                 }
                 JobPoll::Ready(Ok(Installed::Deferred(why))) => {
                     self.install = None;
@@ -675,6 +694,10 @@ impl AccountsPanel {
                     self.banner = Some(format!("{UNAVAILABLE}: install did not finish"));
                 }
             }
+        }
+        // An install that failed, was deferred or panicked drops a waiting hook install.
+        if self.install.is_none() {
+            self.hooks_pending = None;
         }
         if let Some(h) = &mut self.sync {
             match h.poll() {
@@ -1121,6 +1144,39 @@ mod tests {
         let mut off = AccountsPanel::disabled();
         off.install_agent_hooks(exe);
         assert!(off.hooks.is_none());
+    }
+
+    /// S9: no hook files when the shim install failed (nothing would read them), whether the
+    /// request came before the install finished or after.
+    #[cfg(unix)]
+    #[test]
+    fn install_agent_hooks_skipped_when_the_shim_install_failed() {
+        let failing = Startup {
+            install: |_| Err(AccountError::Io("disk full".into())),
+            sync: |_| panic!("no sync after a failed install"),
+        };
+        // Asked before the install finished.
+        let dir = crate::test_env::tempdir();
+        let root = dir.path().join("root");
+        let home = Arc::new(AccountsHome::new(
+            root.clone(),
+            SharedDirs::from_home(&dir.path().join("home")),
+        ));
+        let mut p = AccountsPanel::start_with(Waker::noop(), home, Arc::new(|| None), failing);
+        p.install_agent_hooks(dir.path().join("app/22nd-daemon"));
+        settle(&mut p);
+        for _ in 0..50 {
+            p.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(p.hooks.is_none() && p.hooks_pending.is_none());
+        assert!(!root.join("agent-hooks").exists());
+        // Asked after it failed.
+        let dir = crate::test_env::tempdir();
+        let mut p = plain_start(dir.path(), failing);
+        p.install_agent_hooks(dir.path().join("app/22nd-daemon"));
+        assert!(p.hooks.is_none());
+        assert!(!dir.path().join("root/agent-hooks").exists());
     }
 
     /// A real install error (not Windows' quiet `Unsupported`) shows the banner on every
