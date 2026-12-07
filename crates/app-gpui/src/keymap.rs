@@ -84,6 +84,9 @@ actions!(
         SplitBestFit,
         ReloadKeybindings,
         CopyDebugInfo,
+        // Palette-only (E2): Mute Tab, Mark as Unread.
+        MuteTab,
+        MarkTabUnread,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -171,6 +174,8 @@ command_table! {
     SplitBestFit => Command::SplitBestFit,
     ReloadKeybindings => Command::ReloadKeybindings,
     CopyDebugInfo => Command::CopyDebugInfo,
+    MuteTab => Command::MuteTab,
+    MarkTabUnread => Command::MarkTabUnread,
 }
 
 /// The view key `a` stands for, if any.

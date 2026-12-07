@@ -63,6 +63,11 @@ pub enum Command {
     /// Copy a plain-text debug report (versions, daemon, features, settings; no paths) to the
     /// clipboard (Rex `client.debug.copy`). Palette only: no chord.
     CopyDebugInfo,
+    /// Mute the focused tab's notifications, sounds and badge count, or unmute it (palette
+    /// only; the palette says "Unmute tab" while it is muted).
+    MuteTab,
+    /// Put the focused tab's latest seen Done back to unseen (palette only).
+    MarkTabUnread,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -116,6 +121,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::SplitBestFit,
     Command::ReloadKeybindings,
     Command::CopyDebugInfo,
+    Command::MuteTab,
+    Command::MarkTabUnread,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -153,7 +160,12 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::SplitBestFit, "Split pane best fit"),
     (Command::ReloadKeybindings, "Reload keybindings"),
     (Command::CopyDebugInfo, "Copy debug info"),
+    (Command::MuteTab, "Mute tab"),
+    (Command::MarkTabUnread, "Mark tab as unread"),
 ];
+
+/// The palette label of [`Command::MuteTab`] while the focused tab is muted.
+pub const UNMUTE_TAB: &str = "Unmute tab";
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
 pub fn hint(p: Platform, c: Command) -> &'static str {
@@ -191,7 +203,11 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
-            Command::BalanceSplits | Command::SplitBestFit | Command::CopyDebugInfo => "",
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::CopyDebugInfo
+            | Command::MuteTab
+            | Command::MarkTabUnread => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -229,7 +245,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
-            | Command::CopyDebugInfo => "",
+            | Command::CopyDebugInfo
+            | Command::MuteTab
+            | Command::MarkTabUnread => "",
         },
     }
 }
@@ -414,8 +432,8 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
 pub type Chord = (Key, Modifiers);
 
 /// The chord tests press for `c` on `p` (the first binding when there are two). `None` for
-/// commands without a shortcut (`NewTab`: the launcher lists it) and for the [`GPUI_ONLY`]
-/// commands on Windows.
+/// commands without a shortcut (`NewTab`: the launcher lists it; the palette-only `MuteTab`
+/// and `MarkTabUnread`) and for the [`GPUI_ONLY`] commands on Windows.
 pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     let cmd = Modifiers {
         mac_cmd: true,
@@ -476,7 +494,11 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
-            Command::BalanceSplits | Command::SplitBestFit | Command::CopyDebugInfo => return None,
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::CopyDebugInfo
+            | Command::MuteTab
+            | Command::MarkTabUnread => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -515,7 +537,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
-            | Command::CopyDebugInfo => return None,
+            | Command::CopyDebugInfo
+            | Command::MuteTab
+            | Command::MarkTabUnread => return None,
         },
     })
 }
@@ -1326,11 +1350,13 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 4] = [
+    const PALETTE_ONLY: [Command; 6] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
         Command::CopyDebugInfo,
+        Command::MuteTab,
+        Command::MarkTabUnread,
     ];
 
     #[test]

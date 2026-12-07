@@ -144,7 +144,9 @@ impl WorkspaceCore {
                 | Command::PrevPrompt
                 | Command::NextPrompt
                 | Command::ReloadKeybindings
-                | Command::CopyDebugInfo => {}
+                | Command::CopyDebugInfo
+                | Command::MuteTab
+                | Command::MarkTabUnread => {}
                 _ => self.close_changes(),
             }
         }
@@ -236,6 +238,8 @@ impl WorkspaceCore {
                 fx.repaint = true;
             }
             Command::CopyDebugInfo => fx.copy_text = Some(self.debug_info()),
+            Command::MuteTab => self.toggle_mute_tab(),
+            Command::MarkTabUnread => self.mark_tab_unread(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -371,11 +375,17 @@ impl WorkspaceCore {
         if !self.features.full_palette {
             return launcher::RowsOptions::default();
         }
+        let relabel = if self.focused_tab_muted() {
+            vec![(Command::MuteTab, crate::commands::UNMUTE_TAB)]
+        } else {
+            Vec::new()
+        };
         launcher::RowsOptions {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
             status_first: true,
             keymap: Some(Arc::clone(&self.keymap)),
+            relabel,
         }
     }
 

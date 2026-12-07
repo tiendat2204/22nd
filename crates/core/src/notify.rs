@@ -672,7 +672,11 @@ impl NotifyGlue {
                 },
                 ctx,
             );
-            if got.is_empty() && watched(f.id) && matches!(phase, Phase::Blocked | Phase::Error) {
+            if got.is_empty()
+                && watched(f.id)
+                && matches!(phase, Phase::Blocked | Phase::Error)
+                && !self.policy.is_silenced(f.id)
+            {
                 self.owed.insert(f.id);
             } else {
                 self.owed.remove(&f.id);
@@ -783,6 +787,20 @@ impl NotifyGlue {
         }
         own.insert(n.session, now);
         false
+    }
+
+    /// The sessions of muted tabs (`WorkspaceCore`'s Mute Tab): from now on nothing of
+    /// theirs is announced (phase, notice, detector, bell), sounded or marked unread. Their
+    /// states are still followed. Copied only when it changed. Nothing seen while muted is
+    /// owed: a session muted or unmuted here leaves `owed`, so focus leaving it later brings
+    /// no late banner.
+    pub fn set_silenced(&mut self, sessions: &HashSet<SessionId>) {
+        if self.policy.silenced() != sessions {
+            let old = self.policy.silenced();
+            self.owed
+                .retain(|id| !old.contains(id) && !sessions.contains(id));
+            self.policy.set_silenced(sessions.clone());
+        }
     }
 
     /// Drop the notifications still waiting for the delivery worker (the frontend, when the
@@ -2177,6 +2195,85 @@ mod tests {
             r.glue
                 .tick(at, &facts(AgentState::Waiting, false), None, None, false),
             None
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+    }
+
+    /// E2 Mute Tab: the silenced sessions (a muted tab's panes) get no banner, no sound and
+    /// no unread mark, from a phase, a notice, the detector or the bell; the others do.
+    #[test]
+    fn silenced_sessions_get_no_banner_sound_or_unread() {
+        use twenty2nd_notify::Reason as R;
+        let muted: HashSet<SessionId> = [7].into_iter().collect();
+        let mut r = osc_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.sound = true;
+            c.matrix.error.sound = true;
+        });
+        r.glue.set_silenced(&muted);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let step = |r: &mut Rig, s: u64, a: Phase, b: Phase| {
+            let f = [
+                fact(7, Some(a), Some("why")),
+                fact(8, Some(b), Some("boom")),
+            ];
+            r.glue.tick_phases(at(s), &f, None, false);
+        };
+        step(&mut r, 0, Phase::Working, Phase::Working);
+        step(&mut r, 1, Phase::Blocked, Phase::Working);
+        notice_at(&mut r, at(2), 7);
+        step(&mut r, 3, Phase::Error, Phase::Working);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty(), "{:?}", sent_reasons(&r));
+        assert!(r.glue.take_sounds().is_empty());
+        assert!(!r.glue.has_unread("/r/x"));
+        // The other session is told, with its sound.
+        step(&mut r, 4, Phase::Error, Phase::Error);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent_reasons(&r), [(8, R::Error)]);
+        assert_eq!(r.glue.take_sounds(), [Phase::Error]);
+        // The detector and the bell (no program reports: the policy as egui runs it).
+        let mut r = rig();
+        r.glue.set_silenced(&muted);
+        run_then_wait(&mut r, None, false);
+        let at = Instant::now() + Duration::from_secs(10);
+        r.glue
+            .tick(at, &facts(AgentState::Waiting, true), None, None, false);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+        assert!(!r.glue.has_unread("/r/x"));
+        // Unmuted: the next WAIT is told as usual.
+        r.glue.set_silenced(&HashSet::new());
+        run_then_wait(&mut r, None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
+    /// E2 M3: a Blocked seen while muted and watched is not owed: unmuted, focus leaving
+    /// does not bring a late banner for it.
+    #[test]
+    fn unmute_owes_nothing_seen_while_muted() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let muted: HashSet<SessionId> = [7].into_iter().collect();
+        r.glue.set_silenced(&muted);
+        r.glue
+            .tick_phases(at(0), &[fact(7, Some(Phase::Working), None)], Some(7), true);
+        r.glue.tick_phases(
+            at(1),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            Some(7),
+            true,
+        );
+        r.glue.set_silenced(&HashSet::new());
+        // Focus leaves while it is still Blocked.
+        r.glue.tick_phases(
+            at(2),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            None,
+            true,
         );
         std::thread::sleep(Duration::from_millis(200));
         assert!(sent(&r).is_empty());

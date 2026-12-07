@@ -76,6 +76,7 @@ impl Features {
             Command::BalanceSplits | Command::SplitBestFit => self.full_palette,
             Command::ReloadKeybindings => self.keybindings,
             Command::CopyDebugInfo => self.full_palette,
+            Command::MuteTab | Command::MarkTabUnread => self.program_status,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }

@@ -337,3 +337,22 @@ fn vertical_bar_shows_blocked_message() {
     assert_eq!(bar.tabs[0].full, "Allow edit?");
     assert_eq!(bar.tabs[0].mark, Some(MarkKind::Waiting));
 }
+
+/// E2: Mute Tab marks the active tab's capsule (only it), and its status still shows; the
+/// palette's second run unmutes it.
+#[test]
+fn muted_tab_capsule_is_marked_and_keeps_its_status() {
+    let mut h = Harness::new();
+    let s = two_tabs(&mut h);
+    h.command(Command::MuteTab);
+    tick(&mut h);
+    report(&mut h, s[1], ProgramState::Blocked, Some("Allow?"), None);
+    let c = cells(&mut h);
+    assert!(c[1].active && c[1].muted);
+    assert!(!c[0].muted);
+    assert_eq!(c[1].mark, Some(MarkKind::Waiting));
+    assert_eq!(c[1].full, "Allow?");
+    h.command(Command::MuteTab);
+    tick(&mut h);
+    assert!(!cells(&mut h)[1].muted);
+}
