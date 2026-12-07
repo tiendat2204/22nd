@@ -782,7 +782,7 @@ mod palette {
             .filter(|r| r.section == Section::Settings && r.entry.detail == "current")
             .map(|r| r.entry.label.clone())
             .collect();
-        assert_eq!(current, ["Dark theme: 22nd Dark"]);
+        assert_eq!(current, ["Theme: 22nd Dark (dark)"]);
         h.keys("escape");
         h.keys("cmd-k");
         h.type_text("dark theme moss");

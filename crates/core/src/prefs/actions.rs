@@ -6,8 +6,8 @@
 //! `settings_fields_are_covered` test (versions, theme ids, the last update check, unknown
 //! keys, and the sliders: font size, inactive dimming, quota warning level).
 //!
-//! G7 (Rex's "Change Theme…"): after them, "Dark theme: <name>" and "Light theme: <name>" for
-//! every theme in the registry (built-in and imported), as the Themes page lists them.
+//! G7 (Rex's "Change Theme…"): after them, "Theme: <name> (dark)" or "Theme: <name> (light)"
+//! for every theme in the registry (built-in and imported), as the Themes page lists them.
 
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::themes::{builtins, find, imported, ThemeDef};
@@ -298,10 +298,11 @@ pub enum SettingAction {
     Theme { dark: bool, id: String },
 }
 
-/// A theme row's label: "Dark theme: Moss", "Light theme: Paper".
+/// A theme row's label: "Theme: Moss (dark)", "Theme: Paper (light)". It does not start with
+/// the list, so a one-word `dark` / `light` still picks "Colour scheme: …" (review I1).
 fn theme_label(dark: bool, name: &str) -> String {
-    let list = if dark { "Dark" } else { "Light" };
-    format!("{list} theme: {name}")
+    let list = if dark { "dark" } else { "light" };
+    format!("Theme: {name} ({list})")
 }
 
 /// Every setting action as a launcher entry: the toggles ("Toggle status on tabs", empty
@@ -317,7 +318,7 @@ pub fn setting_entries(s: &Settings) -> Vec<Entry> {
 }
 
 /// G7: one row per theme of `themes` (the registry: built-ins, then imported themes by name),
-/// the Dark list's first: "Dark theme: <name>" or "Light theme: <name>", by the theme's own
+/// the Dark list's first: "Theme: <name> (dark)" or "Theme: <name> (light)", by the theme's own
 /// list. Detail "current" on the theme each list uses: the stored id when `themes` holds it in
 /// that list, else the list's default (22nd Dark, 22nd Light), as the theme pair falls back.
 pub fn theme_entries(s: &Settings, themes: &[ThemeDef]) -> Vec<Entry> {
@@ -420,7 +421,17 @@ impl WorkspaceCore {
             SettingAction::Set(EnumValue::UpdateChannel(c)) => Some(c),
             _ => None,
         };
-        apply(&mut lock_settings(&self.settings), a);
+        {
+            let mut s = lock_settings(&self.settings);
+            // A theme pick that changes nothing (the theme in use, or one refused) is neither
+            // saved nor redrawn (review M3).
+            let themes = |s: &Settings| (s.dark_theme.clone(), s.light_theme.clone());
+            let before = matches!(a, SettingAction::Theme { .. }).then(|| themes(&s));
+            apply(&mut s, a);
+            if before.is_some_and(|b| b == themes(&s)) {
+                return Effects::default();
+            }
+        }
         self.refresh_prefs();
         self.settings_changed();
         if let Some(channel) = channel {
@@ -719,7 +730,7 @@ mod tests {
         }
     }
 
-    /// G7: "Dark theme: <name>" for each dark theme and "Light theme: <name>" for each light
+    /// G7: "Theme: <name> (dark)" for each dark theme and "Theme: <name> (light)" for each light
     /// one, built-ins then imported; "current" on the one each list uses.
     #[test]
     fn theme_rows_list_every_theme_and_mark_current() {
@@ -733,8 +744,8 @@ mod tests {
         let rows = theme_entries(&s, &themes);
         assert_eq!(rows.len(), themes.len(), "one row per theme");
         for d in &themes {
-            let list = if d.theme.dark { "Dark" } else { "Light" };
-            let label = format!("{list} theme: {}", d.theme.name);
+            let list = if d.theme.dark { "dark" } else { "light" };
+            let label = format!("Theme: {} ({list})", d.theme.name);
             let row = rows
                 .iter()
                 .find(|e| e.label == label)
@@ -753,19 +764,19 @@ mod tests {
             .filter(|e| e.detail == "current")
             .map(|e| e.label.as_str())
             .collect();
-        assert_eq!(current, ["Dark theme: Moss", "Light theme: 22nd Light"]);
+        assert_eq!(current, ["Theme: Moss (dark)", "Theme: 22nd Light (light)"]);
         // Dark rows first, in the Themes page's order.
         let first_light = rows
             .iter()
-            .position(|e| e.label.starts_with("Light"))
+            .position(|e| e.label.ends_with("(light)"))
             .unwrap();
         assert!(rows[..first_light]
             .iter()
-            .all(|e| e.label.starts_with("Dark")));
+            .all(|e| e.label.ends_with("(dark)")));
         assert!(rows[first_light..]
             .iter()
-            .all(|e| e.label.starts_with("Light")));
-        assert_eq!(rows[0].label, "Dark theme: 22nd Dark");
+            .all(|e| e.label.ends_with("(light)")));
+        assert_eq!(rows[0].label, "Theme: 22nd Dark (dark)");
         // An imported theme in use is marked; a stored id from the other list, or one no
         // longer there, marks the list's default (as the theme pair reads it).
         let s = Settings {
@@ -778,7 +789,10 @@ mod tests {
             .filter(|e| e.detail == "current")
             .map(|e| e.label)
             .collect();
-        assert_eq!(current, ["Dark theme: 22nd Dark", "Light theme: G7 Day"]);
+        assert_eq!(
+            current,
+            ["Theme: 22nd Dark (dark)", "Theme: G7 Day (light)"]
+        );
         let s = Settings {
             light_theme: "imported-gone".to_owned(),
             ..Settings::default()
@@ -786,10 +800,10 @@ mod tests {
         assert_eq!(
             theme_entries(&s, &themes)
                 .iter()
-                .find(|e| e.detail == "current" && e.label.starts_with("Light"))
+                .find(|e| e.detail == "current" && e.label.ends_with("(light)"))
                 .unwrap()
                 .label,
-            "Light theme: 22nd Light"
+            "Theme: 22nd Light (light)"
         );
     }
 
@@ -873,9 +887,9 @@ mod tests {
                 .detail
                 .clone()
         };
-        assert_eq!(detail("Dark theme: Moss"), "current");
-        assert_eq!(detail("Light theme: Paper"), "current");
-        assert_eq!(detail("Dark theme: 22nd Dark"), "");
+        assert_eq!(detail("Theme: Moss (dark)"), "current");
+        assert_eq!(detail("Theme: Paper (light)"), "current");
+        assert_eq!(detail("Theme: 22nd Dark (dark)"), "");
     }
 
     /// An imported theme (registered by the theme store) is listed and can be chosen.
@@ -891,7 +905,7 @@ mod tests {
         let rows = setting_entries(&Settings::default());
         let row = rows
             .iter()
-            .find(|e| e.label == "Dark theme: Actions G7 Imported")
+            .find(|e| e.label == "Theme: Actions G7 Imported (dark)")
             .expect("the imported theme's row");
         assert_eq!(row.detail, "");
         let mut s = Settings::default();
@@ -900,7 +914,7 @@ mod tests {
         let rows = setting_entries(&s);
         assert_eq!(
             rows.iter()
-                .find(|e| e.label == "Dark theme: Actions G7 Imported")
+                .find(|e| e.label == "Theme: Actions G7 Imported (dark)")
                 .unwrap()
                 .detail,
             "current"
