@@ -124,7 +124,6 @@ impl<T> Parking<T> {
         self.items.remove(&id)
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self, id: SessionId) -> Option<&T> {
         self.items.get(&id).map(|(item, _)| item)
     }

@@ -104,7 +104,7 @@ pub(crate) fn announce(registry: &Registry, id: SessionId, entry: &Entry) {
         refresh(entry, &mut st) || st.current != SessionReport::default()
     };
     if send {
-        registry.broadcast(RegistryEvent::Report(id));
+        registry.broadcast_if_live(id, entry, vec![RegistryEvent::Report(id)]);
     }
 }
 
@@ -144,7 +144,8 @@ pub(crate) fn apply_hook(
         refresh(entry, &mut st)
     };
     if changed {
-        registry.broadcast(RegistryEvent::Report(id));
+        // A parked session is not live: its unpark sends the report.
+        registry.broadcast_if_live(id, entry, vec![RegistryEvent::Report(id)]);
     }
 }
 
@@ -192,16 +193,22 @@ pub(crate) fn on_tick(registry: &Registry, id: SessionId, entry: &Entry) {
         }
         (changed, st.announced)
     };
+    let mut events = Vec::new();
     if changed {
-        registry.broadcast(RegistryEvent::Report(id));
+        events.push(RegistryEvent::Report(id));
     }
     // Before the announce a notice would reach clients that do not know the session yet: it
     // stays queued in the session until the next tick.
     if announced {
-        for notice in session.take_notices() {
-            registry.broadcast(RegistryEvent::Notice(id, notice));
-        }
+        events.extend(
+            session
+                .take_notices()
+                .into_iter()
+                .map(|n| RegistryEvent::Notice(id, n)),
+        );
     }
+    // Parked or killed since this tick began: nothing may follow its `Removed`.
+    registry.broadcast_if_live(id, entry, events);
 }
 
 /// Scroll `session` to the previous (`dir < 0`) or next prompt mark. Scaffold: always refused.
@@ -224,6 +231,17 @@ mod tests {
     use crate::registry::MAX_QUEUED_NOTICES;
 
     const SIZE: Size = Size { cols: 80, rows: 24 };
+
+    /// The token of a live or parked session.
+    fn token_of_any(reg: &Registry, id: SessionId) -> HookToken {
+        let (_, e) = reg
+            .hook_entries()
+            .into_iter()
+            .find(|(i, _)| *i == id)
+            .unwrap();
+        let t = lock(&e.report).token.unwrap();
+        t
+    }
 
     fn state(reg: &Registry, id: SessionId) -> Option<ProgramState> {
         reg.report(id)?.program.map(|p| p.state)
@@ -408,6 +426,79 @@ mod tests {
                 .any(|e| matches!(e, RegistryEvent::Notice(..))),
             "a notice raised while parked was sent: {events:?}"
         );
+        reg.kill(id).unwrap();
+    }
+
+    /// A hook report sent while the session is parked is applied (not lost) but not sent
+    /// while parked; the unpark answer carries it.
+    #[test]
+    fn hook_report_while_parked_shows_after_unpark() {
+        let reg = hooked_registry();
+        let id = reg.spawn(spec("exec cat", true), SIZE).unwrap();
+        let t = token_of_any(&reg, id);
+        on_hook_report(&reg, t, body("state=working"), accept_stamp());
+        reg.park(id, Duration::from_secs(30)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        reg.subscribe(tx);
+        on_hook_report(
+            &reg,
+            t,
+            body("state=blocked:kind=permission"),
+            accept_stamp(),
+        );
+        reg.tick();
+        assert!(rx.try_iter().next().is_none(), "nothing sent while parked");
+        let reply = crate::park::unpark_reply(&reg, 1, id);
+        match &reply[1] {
+            twenty2nd_proto::DaemonMsg::Report { report, .. } => assert_eq!(
+                report.program.as_ref().map(|p| p.state),
+                Some(ProgramState::Blocked)
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state(&reg, id), Some(ProgramState::Blocked));
+        reg.kill(id).unwrap();
+    }
+
+    /// A tick that began before a park (it holds the entry) sends nothing after the park's
+    /// `Removed`: not the notices it took, not a report change.
+    #[test]
+    fn nothing_follows_removed_of_a_parked_session() {
+        let reg = hooked_registry();
+        let id = reg
+            .spawn(
+                spec(
+                    "read x; printf '\\033]9;late\\007'; \\
+                     printf '\\033]7501;state=working\\033\\\\'; echo done; exec cat",
+                    true,
+                ),
+                SIZE,
+            )
+            .unwrap();
+        let entry = reg.get(id).unwrap();
+        let (tx, rx) = mpsc::channel();
+        reg.subscribe(tx);
+        reg.park(id, Duration::from_secs(30)).unwrap();
+        entry.session.write(b"\n").unwrap();
+        wait("output while parked", || {
+            entry
+                .session
+                .screen()
+                .cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .contains("done")
+        });
+        // The racing tick, on the entry it took before the park.
+        on_tick(&reg, id, &entry);
+        // (Screen `Dirty` wakeups are R4's to filter: the writer skips parked sessions.)
+        let events: Vec<RegistryEvent> = rx
+            .try_iter()
+            .filter(|e| !matches!(e, RegistryEvent::Dirty(_)))
+            .collect();
+        assert_eq!(events, vec![RegistryEvent::Removed(id)]);
+        drop(entry);
         reg.kill(id).unwrap();
     }
 

@@ -105,7 +105,7 @@ pub(crate) fn on_hook_report(
     }
     // Compare with every live token, without stopping at a match.
     let mut found = None;
-    for (id, entry) in registry.entries() {
+    for (id, entry) in registry.hook_entries() {
         let hit = entry
             .report
             .lock()

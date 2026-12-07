@@ -365,6 +365,8 @@ impl Backend for InProcessBackend {
             anyhow::bail!("session {id} has exited; only a running session can be parked");
         }
         inner.sessions.remove(&id);
+        // As the daemon: notices not taken yet are dropped, never brought back by an unpark.
+        drop(e.session.take_notices());
         let seq = inner.park_seq;
         inner.park_seq += 1;
         let ttl = ttl.min(Duration::from_secs(
@@ -392,6 +394,8 @@ impl Backend for InProcessBackend {
         let mut inner = self.inner();
         match inner.parked.remove(&id) {
             Some((e, deadline, _)) if deadline > Instant::now() => {
+                // Notices raised while parked are dropped (the daemon contract).
+                drop(e.session.take_notices());
                 inner.sessions.insert(id, e);
                 drop(inner);
                 fire(&self.shared.wakeup);
@@ -617,6 +621,36 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "no output");
             std::thread::sleep(Duration::from_millis(20));
         }
+        b.kill(id).unwrap();
+    }
+
+    /// As the daemon: notices not taken before a park, or raised while parked, are dropped,
+    /// not delivered after the unpark.
+    #[test]
+    fn park_and_unpark_drop_pending_notices() {
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]9;before\\007'; echo ready; sleep 1; \\
+                    printf '\\033]9;while parked\\007'; echo later; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let text = |b: &InProcessBackend| -> String {
+            b.screen(id)
+                .map(|s| s.cells.iter().map(|c| c.ch).collect())
+                .unwrap_or_default()
+        };
+        let start = Instant::now();
+        while !text(&b).contains("ready") {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.park(id, Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        b.unpark(id).unwrap();
+        assert!(text(&b).contains("later"), "output while parked happened");
+        assert!(b.take_notices().is_empty(), "pending notices dropped");
         b.kill(id).unwrap();
     }
 

@@ -323,13 +323,46 @@ impl Registry {
         lock(&self.inner).sessions.get(&id).cloned()
     }
 
-    /// Every live session (not those being killed), by id.
-    pub(crate) fn entries(&self) -> Vec<(SessionId, Arc<Entry>)> {
-        lock(&self.inner)
+    /// Every session a hook report may be for: the live ones and the parked ones (a report
+    /// while parked is applied and shows once it is unparked).
+    pub(crate) fn hook_entries(&self) -> Vec<(SessionId, Arc<Entry>)> {
+        let inner = lock(&self.inner);
+        let mut all: Vec<(SessionId, Arc<Entry>)> = inner
             .sessions
             .iter()
             .map(|(id, e)| (*id, Arc::clone(e)))
-            .collect()
+            .collect();
+        for id in inner.parked.ids() {
+            if let Some(e) = inner.parked.get(id) {
+                all.push((id, Arc::clone(e)));
+            }
+        }
+        all
+    }
+
+    /// Broadcast `events` only while `entry` is still the live session `id` (checked under
+    /// the registry lock, under which park and kill broadcast `Removed`): nothing of a session
+    /// follows its `Removed`.
+    pub(crate) fn broadcast_if_live(
+        &self,
+        id: SessionId,
+        entry: &Entry,
+        events: Vec<RegistryEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let inner = lock(&self.inner);
+        let live = inner
+            .sessions
+            .get(&id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), entry));
+        if live {
+            for e in events {
+                self.broadcast(e);
+            }
+        }
+        drop(inner);
     }
 
     /// A parked session's entry (tests).
@@ -1023,7 +1056,6 @@ impl Registry {
         if entry.session.exited().is_some() {
             bail!("session {id} has exited; only a running session can be parked");
         }
-        crate::report::on_park(&entry);
         let evicted = {
             let mut inner = lock(&self.inner);
             if inner.draining {
@@ -1037,6 +1069,8 @@ impl Registry {
             {
                 bail!(twenty2nd_proto::no_such_session(id));
             }
+            // Only once the park is certain: a refused park keeps its notices.
+            crate::report::on_park(&entry);
             inner.sessions.remove(&id);
             let over = inner.parked.insert(id, entry, ttl, Instant::now());
             // Under the lock, so no `Info` of it (sent under the lock too) can follow.
@@ -1072,13 +1106,14 @@ impl Registry {
                 .parked
                 .take(id)
                 .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))?;
+            // Before it is live again: the ticker must not send notices raised while parked.
+            crate::report::on_unpark(&entry);
             inner.sessions.insert(id, Arc::clone(&entry));
             entry
         };
         // Outside the registry lock, as every other `info`.
         let info = entry.info(id);
         *lock(&entry.last_info) = Some(info.clone());
-        crate::report::on_unpark(&entry);
         {
             let inner = lock(&self.inner);
             // Parked or killed again meanwhile (another client): it is not back.
