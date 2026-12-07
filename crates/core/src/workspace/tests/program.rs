@@ -795,3 +795,260 @@ mod notices {
         );
     }
 }
+
+// E2: Mute Tab and Mark as Unread (palette-only, gpui; `Features::program_status`).
+
+mod mute_unread {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use twenty2nd_notify::{FakeNotifier, Reason};
+    use twenty2nd_proto::{ProgramState, SessionId};
+
+    use super::super::rig::Rig;
+    use super::{program, status, tick_away, two_panes, view};
+    use crate::commands::Command;
+    use crate::features::Features;
+    use crate::notify::fakes::{rig as glue_rig, wait_sent};
+    use crate::workspace::pane_status::PaneStatus;
+
+    fn claude(state: ProgramState) -> twenty2nd_proto::SessionReport {
+        let mut v = view(state);
+        v.app = Some("claude".into());
+        v.msg = Some("why".into());
+        program(v)
+    }
+
+    /// `/r/app`: tab 1 with panes `a`, `b` (muted), then tab 2 with pane `c` (active), the
+    /// fake notifier installed, program status and notices on.
+    fn muted_rig() -> (Rig, [SessionId; 3], Arc<FakeNotifier>) {
+        let mut r = Rig::new();
+        r.command(Command::SplitRight);
+        let s = r.tab_sessions();
+        let fake = glue_rig();
+        let notifier = Arc::clone(&fake.notifier);
+        r.core.set_notify(fake.glue);
+        r.core.set_features(Features {
+            program_status: true,
+            osc_notices: true,
+            full_palette: true,
+            ..Features::NONE
+        });
+        assert!(!r.core.focused_tab_muted());
+        r.command(Command::MuteTab);
+        assert!(r.core.focused_tab_muted());
+        r.command(Command::NewTab);
+        assert!(!r.core.focused_tab_muted());
+        let c = r.tab_sessions()[0];
+        (r, [s[0], s[1], c], notifier)
+    }
+
+    fn all(r: &mut Rig, ids: &[SessionId], state: ProgramState) {
+        for &id in ids {
+            r.backend.set_report(id, claude(state));
+        }
+    }
+
+    fn sent(n: &FakeNotifier) -> Vec<(SessionId, Reason)> {
+        n.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| (x.session, x.reason))
+            .collect()
+    }
+
+    #[test]
+    fn muted_tab_is_not_told_and_not_in_the_badge_but_keeps_its_status() {
+        let (mut r, [a, b, c], notifier) = muted_rig();
+        all(&mut r, &[a, b, c], ProgramState::Working);
+        tick_away(&mut r);
+        all(&mut r, &[a, b, c], ProgramState::Blocked);
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(sent(&notifier), [(c, Reason::Blocked)]);
+        // A notice of a muted pane is dropped too.
+        r.backend.push_notice(
+            a,
+            twenty2nd_proto::TermNotice {
+                title: None,
+                body: "hello".into(),
+            },
+        );
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        // The status still shows: the panes, attention and Activity.
+        assert_eq!(status(&r, a), PaneStatus::Waiting);
+        assert_eq!(status(&r, b), PaneStatus::Waiting);
+        assert_eq!(r.core.attention(a).unwrap().msg.as_deref(), Some("why"));
+        let listed: Vec<SessionId> = r
+            .core
+            .activity_items()
+            .into_iter()
+            .filter(|i| i.status == PaneStatus::Waiting)
+            .map(|i| i.session)
+            .collect();
+        assert!(listed.contains(&a) && listed.contains(&b) && listed.contains(&c));
+        // The Dock badge counts the unmuted pane only.
+        assert_eq!(r.core.phase_counts(), [1, 0, 0, 0]);
+        // Unmute (on tab 1): counted and told again from the next change.
+        r.command(Command::SelectTab(0));
+        assert!(r.core.focused_tab_muted());
+        r.command(Command::MuteTab);
+        assert!(!r.core.focused_tab_muted());
+        assert_eq!(r.core.phase_counts(), [3, 0, 0, 0]);
+        all(&mut r, &[a], ProgramState::Error);
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        assert_eq!(sent(&notifier)[1], (a, Reason::Error));
+    }
+
+    #[test]
+    fn mute_follows_the_tab_and_is_forgotten_on_a_new_epoch() {
+        let (mut r, [a, b, c], _) = muted_rig();
+        r.command(Command::SelectTab(0));
+        // A pane split into the muted tab is muted with it; the other tab is not.
+        r.command(Command::SplitDown);
+        let d = *r
+            .tab_sessions()
+            .iter()
+            .find(|s| ![a, b].contains(s))
+            .unwrap();
+        tick_away(&mut r);
+        let muted = &r.core.program.muted;
+        assert!(muted.contains(&a) && muted.contains(&b) && muted.contains(&d));
+        assert!(!muted.contains(&c));
+        // A new daemon epoch: other sessions, nothing muted.
+        r.backend.restart_daemon();
+        r.tick();
+        r.backend.set_epoch(Some(2));
+        r.until(|c| c.epoch == Some(2) && !c.infos.is_empty());
+        r.settle();
+        tick_away(&mut r);
+        assert!(r.core.program.muted.is_empty());
+        assert!(!r.core.focused_tab_muted());
+    }
+
+    #[test]
+    fn palette_label_shows_the_mute_state() {
+        let (mut r, _, _) = muted_rig();
+        let labels = |r: &mut Rig| {
+            r.core.launcher_set_query("mute tab");
+            r.core
+                .launcher_rows()
+                .into_iter()
+                .filter(|x| x.entry.target == crate::launcher::Target::Command(Command::MuteTab))
+                .map(|x| x.entry.label)
+                .collect::<Vec<_>>()
+        };
+        r.command(Command::OpenLauncher);
+        assert_eq!(labels(&mut r), ["Mute tab"]);
+        r.core.launcher = None;
+        r.command(Command::SelectTab(0));
+        r.command(Command::OpenLauncher);
+        assert_eq!(labels(&mut r), ["Unmute tab"]);
+    }
+
+    #[test]
+    fn egui_never_mutes_or_marks() {
+        let mut r = Rig::new();
+        r.command(Command::SplitRight);
+        r.command(Command::MuteTab);
+        assert!(r.core.program.muted.is_empty());
+        assert!(!r.core.focused_tab_muted());
+        let before = r.core.pane_statuses.clone();
+        r.command(Command::MarkTabUnread);
+        assert_eq!(r.core.pane_statuses, before);
+    }
+
+    /// Done seen by focus (Idle), then Mark as Unread: Done again, counted, listed; it stays
+    /// Done while the pane is still watched, and the next watch after it was not watched
+    /// (another pane, tab, worktree, or the window losing the focus) sees it.
+    #[test]
+    fn mark_unread_relatches_the_done_until_focus_leaves_and_returns() {
+        let (mut r, _, b) = two_panes();
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        r.backend.set_report(b, program(view(ProgramState::Working)));
+        tick_away(&mut r);
+        r.backend.set_report(b, program(view(ProgramState::Done)));
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        assert_eq!(r.core.phase_counts()[2], 0);
+        r.command(Command::MarkTabUnread);
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        for _ in 0..3 {
+            r.tick();
+            assert_eq!(status(&r, b), PaneStatus::Done, "watched, still unseen");
+        }
+        assert_eq!(r.core.phase_counts(), [0, 0, 1, 0]);
+        assert!(r
+            .core
+            .activity_items()
+            .iter()
+            .any(|i| i.session == b && i.status == PaneStatus::Done));
+        // Focus leaves (the other pane), then returns: seen.
+        r.command(Command::FocusPrevPane);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.command(Command::FocusNextPane);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        // The window losing the focus counts as leaving too.
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        tick_away(&mut r);
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+    }
+
+    #[test]
+    fn mark_unread_takes_the_latest_seen_done_only() {
+        let (mut r, a, b) = two_panes();
+        r.backend.set_report(a, program(view(ProgramState::Working)));
+        r.backend.set_report(b, program(view(ProgramState::Working)));
+        tick_away(&mut r);
+        // `a` finishes and is seen first, `b` later.
+        r.backend.set_report(a, program(view(ProgramState::Done)));
+        r.command(Command::FocusPrevPane);
+        r.tick();
+        assert_eq!(status(&r, a), PaneStatus::Idle);
+        std::thread::sleep(Duration::from_millis(5));
+        r.backend.set_report(b, program(view(ProgramState::Done)));
+        r.command(Command::FocusNextPane);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!((status(&r, a), status(&r, b)), (PaneStatus::Idle, PaneStatus::Done));
+        // A running pane, or one whose Done was never seen, is not marked.
+        let (mut r, a, b) = two_panes();
+        r.backend.set_report(a, program(view(ProgramState::Working)));
+        r.backend.set_report(b, program(view(ProgramState::Working)));
+        tick_away(&mut r);
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(r.core.phase_counts(), [0, 0, 0, 2]);
+    }
+
+    /// Without a program report the detector's latch is re-set the same way.
+    #[test]
+    fn mark_unread_relatches_a_detector_done() {
+        use twenty2nd_proto::AgentState;
+        let (mut r, _, b) = two_panes();
+        r.agent(b, AgentState::Running);
+        tick_away(&mut r);
+        r.agent(b, AgentState::Waiting);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle, "finished while watched");
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        tick_away(&mut r);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+    }
+}

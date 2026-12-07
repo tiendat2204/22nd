@@ -170,6 +170,9 @@ pub struct Policy {
     /// Sessions whose program reports for itself: their detector-derived announcements
     /// (Waiting, Bell, the Done of a run) are withheld; their tracks stay current.
     muted: HashSet<SessionId>,
+    /// Sessions of muted tabs (the user's Mute Tab): nothing of theirs is announced, sounded
+    /// or marked unread; their tracks stay current. Not the reporter mute above.
+    silenced: HashSet<SessionId>,
 }
 
 impl Policy {
@@ -198,6 +201,20 @@ impl Policy {
 
     pub fn is_muted(&self, session: SessionId) -> bool {
         self.muted.contains(&session)
+    }
+
+    /// The sessions whose announcements are all dropped (the muted tabs' panes), replacing
+    /// the previous set. A WAIT held for one of them is dropped at the next poll, not kept.
+    pub fn set_silenced(&mut self, sessions: HashSet<SessionId>) {
+        self.silenced = sessions;
+    }
+
+    pub fn is_silenced(&self, session: SessionId) -> bool {
+        self.silenced.contains(&session)
+    }
+
+    pub fn silenced(&self) -> &HashSet<SessionId> {
+        &self.silenced
     }
 
     /// Drop the session's held WAIT (a reported phase change now speaks for it).
@@ -373,6 +390,7 @@ impl Policy {
             OscNotify::All => true,
         };
         if !allowed
+            || self.silenced.contains(&session)
             || !self.config.notifications_enabled
             || kind.is_some_and(|k| !self.config.kind_enabled(k))
             || ctx.suppresses(session)
@@ -419,6 +437,9 @@ impl Policy {
         let Some(t) = self.tracks.get(&id) else {
             return Verdict::Drop;
         };
+        if self.silenced.contains(&id) {
+            return Verdict::Drop;
+        }
         let Some(kind) = t.kind else {
             return Verdict::Drop;
         };
@@ -1208,5 +1229,38 @@ mod tests {
         assert!(p.observe(t0, ph(3, Phase::Blocked, None), BG).is_empty());
         // Banner rows still carry one.
         assert!(p.observe(t0, ph(4, Phase::Error, None), BG)[0].banner);
+    }
+
+    /// E2 Mute Tab: a silenced session announces nothing (detector, bell, phase, notice), marks
+    /// nothing unread and spends no debounce; its track still follows the states, so it is
+    /// announced as usual from its next change after the mute ends. Others are untouched.
+    #[test]
+    fn silenced_session_announces_nothing_and_keeps_its_track() {
+        let (mut p, t0) = on();
+        p.set_silenced([1].into_iter().collect());
+        assert!(p.is_silenced(1) && !p.is_silenced(2));
+        p.observe(t0, st(1, Running), BG);
+        assert!(p.observe(t0 + ms(5000), st(1, Waiting), BG).is_empty());
+        assert!(p.poll(t0 + ms(7000), BG).is_empty());
+        assert!(p
+            .observe(t0 + ms(7100), bell(1, "/w", Some(AgentKind::Claude)), BG)
+            .is_empty());
+        assert!(p
+            .observe(t0 + ms(7200), ph(1, Phase::Error, Some("boom")), BG)
+            .is_empty());
+        assert!(p.observe(t0 + ms(7300), notice(1, None), BG).is_empty());
+        assert!(!p.has_unread("/w"));
+        // The held WAIT was dropped, not kept for later.
+        assert_eq!(p.next_deadline(BG), None);
+        // Another session is told as usual.
+        assert_eq!(
+            p.observe(t0 + ms(7400), ph(2, Phase::Error, None), BG).len(),
+            1
+        );
+        // Unmuted: the next change of session 1 is announced (no debounce was spent).
+        p.set_silenced(HashSet::new());
+        let n = p.observe(t0 + ms(7500), ph(1, Phase::Error, Some("again")), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, Reason::Error);
     }
 }

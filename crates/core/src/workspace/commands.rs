@@ -134,7 +134,9 @@ impl WorkspaceCore {
                 | Command::ToggleSidebar
                 | Command::ToggleActivity
                 | Command::PrevPrompt
-                | Command::NextPrompt => {}
+                | Command::NextPrompt
+                | Command::MuteTab
+                | Command::MarkTabUnread => {}
                 _ => self.close_changes(),
             }
         }
@@ -208,6 +210,8 @@ impl WorkspaceCore {
             Command::NextPrompt => self.prompt_jump(1),
             Command::NavigateBack => self.navigate(-1),
             Command::NavigateForward => self.navigate(1),
+            Command::MuteTab => self.toggle_mute_tab(),
+            Command::MarkTabUnread => self.mark_tab_unread(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -338,10 +342,16 @@ impl WorkspaceCore {
         if !self.features.full_palette {
             return launcher::RowsOptions::default();
         }
+        let relabel = if self.focused_tab_muted() {
+            vec![(Command::MuteTab, crate::commands::UNMUTE_TAB)]
+        } else {
+            Vec::new()
+        };
         launcher::RowsOptions {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
             status_first: true,
+            relabel,
         }
     }
 

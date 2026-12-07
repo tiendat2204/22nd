@@ -67,6 +67,7 @@ impl Features {
             Command::ToggleActivity => self.activity,
             Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
             Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            Command::MuteTab | Command::MarkTabUnread => self.program_status,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }

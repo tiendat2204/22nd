@@ -54,6 +54,11 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Mute the focused tab's notifications, sounds and badge count, or unmute it (palette
+    /// only; the palette says "Unmute tab" while it is muted).
+    MuteTab,
+    /// Put the focused tab's latest seen Done back to unseen (palette only).
+    MarkTabUnread,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -103,6 +108,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::MuteTab,
+    Command::MarkTabUnread,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -136,7 +143,12 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::MuteTab, "Mute tab"),
+    (Command::MarkTabUnread, "Mark tab as unread"),
 ];
+
+/// The palette label of [`Command::MuteTab`] while the focused tab is muted.
+pub const UNMUTE_TAB: &str = "Unmute tab";
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
 pub fn hint(p: Platform, c: Command) -> &'static str {
@@ -174,6 +186,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
+            Command::MuteTab | Command::MarkTabUnread => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -207,7 +220,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => "",
+            | Command::NavigateForward
+            | Command::MuteTab
+            | Command::MarkTabUnread => "",
         },
     }
 }
@@ -392,8 +407,8 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
 pub type Chord = (Key, Modifiers);
 
 /// The chord tests press for `c` on `p` (the first binding when there are two). `None` for
-/// commands without a shortcut (`NewTab`: the launcher lists it) and for the [`GPUI_ONLY`]
-/// commands on Windows.
+/// commands without a shortcut (`NewTab`: the launcher lists it; the palette-only `MuteTab`
+/// and `MarkTabUnread`) and for the [`GPUI_ONLY`] commands on Windows.
 pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     let cmd = Modifiers {
         mac_cmd: true,
@@ -454,6 +469,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
+            Command::MuteTab | Command::MarkTabUnread => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -488,7 +504,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => return None,
+            | Command::NavigateForward
+            | Command::MuteTab
+            | Command::MarkTabUnread => return None,
         },
     })
 }
@@ -1275,7 +1293,15 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        assert_eq!(want.len(), GPUI_ONLY.len());
+        // The rest are palette-only: no chord, no hint, on either platform.
+        for &c in GPUI_ONLY {
+            if !want.iter().any(|(w, _)| *w == c) {
+                assert_eq!((chord_for(M, c), chord_for(W, c)), (None, None), "{c:?}");
+                assert_eq!((hint(M, c), hint(W, c)), ("", ""), "{c:?}");
+            }
+        }
+        let palette_only = [Command::MuteTab, Command::MarkTabUnread];
+        assert_eq!(want.len() + palette_only.len(), GPUI_ONLY.len());
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");

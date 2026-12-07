@@ -509,6 +509,8 @@ impl WorkspaceCore {
                 .collect();
             self.notify.set_facts(key, facts);
         }
+        // Muted tabs (E2): their sessions are silenced from this tick on.
+        self.sync_muted();
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
         let deadline = self

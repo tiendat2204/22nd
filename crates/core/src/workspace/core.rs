@@ -550,6 +550,8 @@ impl WorkspaceCore {
         self.closing.clear();
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
+        // Nor may a muted tab (E2): a rebuilt layout comes back unmuted.
+        self.program.muted.clear();
         self.sessions_gen += 1;
         // Closed items of the old lineage cannot be reopened (R5).
         if self.features.undo_close {
