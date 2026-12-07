@@ -423,17 +423,18 @@ impl WorkspaceCore {
             .inspect_err(|_| {
                 failed.fetch_add(1, Ordering::Relaxed);
             })?;
-            let resume = resume.filter(|_| started_in == cwd);
-            Ok(match resume {
+            Ok(match resume.filter(|_| started_in == cwd) {
                 Some((line, tool, launched)) => Spawned {
                     id,
                     type_when_ready: Some(line),
                     launch: Some((tool, launched)),
+                    resume_cwd: Some(cwd),
                 },
                 None => Spawned {
                     id,
                     type_when_ready: None,
                     launch: None,
+                    resume_cwd: None,
                 },
             })
         })

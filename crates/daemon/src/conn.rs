@@ -558,11 +558,8 @@ fn write_loop(
                             session: id,
                             report,
                         });
-                        // The conversation rides with every report (F1).
-                        notices.push(DaemonMsg::Resume {
-                            session: id,
-                            resume: registry.resume(id),
-                        });
+                        // The conversation rides with every report (F1), once known.
+                        notices.extend(registry.resume_msg(id));
                     }
                 }
                 RegistryEvent::Notice(id, notice) => {

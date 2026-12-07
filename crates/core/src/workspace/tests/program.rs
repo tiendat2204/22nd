@@ -966,3 +966,49 @@ fn resume_records_follow_the_daemon() {
     tick_away(&mut r);
     assert!(r.core.layout.pane_resume.is_empty());
 }
+
+/// F1 (I3): after an app relaunch the running agent is adopted with an unknown account; its
+/// record keeps the account it was saved with while the conversation is the same, and loses it
+/// for another conversation.
+#[test]
+fn resume_record_keeps_its_account_across_an_unknown_launch() {
+    use crate::workspace::resume::{PaneResume, ResumeAccount};
+    use twenty2nd_accounts::AccountId;
+    use twenty2nd_proto::{AgentKind, ResumeId, ResumeRef};
+    const ID: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+    const OTHER: &str = "0190a8b2-1c3d-7e4f-8a9b-0c1d2e3f4a5b";
+    let (mut r, a, _) = two_panes();
+    let pa = pane_of(&r, a);
+    let dir = if cfg!(windows) { "C:/w/sub" } else { "/w/sub" };
+    r.backend.set_report(
+        a,
+        SessionReport {
+            program: None,
+            cwd: Some(dir.into()),
+        },
+    );
+    let work = ResumeAccount::Account(AccountId::parse("work").unwrap());
+    r.core.layout.pane_resume.insert(
+        pa,
+        PaneResume {
+            agent: AgentKind::Claude,
+            id: ResumeId::parse(ID).unwrap(),
+            cwd: dir.into(),
+            account: Some(work.clone()),
+        },
+    );
+    r.core
+        .agent_accounts
+        .adopt([(a, Some(twenty2nd_accounts::Tool::Claude))]);
+    let said = |id: &str| ResumeRef {
+        agent: AgentKind::Claude,
+        id: ResumeId::parse(id).unwrap(),
+    };
+    crate::fake_backend::lock(&r.backend.resumes).insert(a, Some(said(ID)));
+    tick_away(&mut r);
+    assert_eq!(r.core.layout.pane_resume[&pa].account, Some(work));
+    crate::fake_backend::lock(&r.backend.resumes).insert(a, Some(said(OTHER)));
+    tick_away(&mut r);
+    assert_eq!(r.core.layout.pane_resume[&pa].id.as_str(), OTHER);
+    assert_eq!(r.core.layout.pane_resume[&pa].account, None);
+}

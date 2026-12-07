@@ -8,21 +8,31 @@
 //! (`pane_cwd`, OSC 7) and the account the agent was launched with (`poll_program`).
 //!
 //! The rebuild (`rebuild.rs`) starts each such pane's shell and types the launcher's command
-//! for the agent plus [`resume_args`], once the shell shows its prompt, as the launcher does.
+//! for the agent plus [`resume_args`], only once that shell has reported (OSC 7, which 22nd's
+//! zsh integration sends from `precmd`, right before each prompt) that it sits at its prompt
+//! in exactly the recorded directory ([`WorkspaceCore::poll_resume_typing`]). If that has not
+//! happened within [`RESUME_WAIT`], nothing is typed: the pane stays a plain shell. So a
+//! `.zshrc` that `exec`s tmux, an rc prompt waiting for an answer, or a shell that never
+//! reports OSC 7 (bash, fish, or zsh without 22nd's shell marks: 22nd's integration covers zsh
+//! only) never gets a line typed; such panes simply never resume.
 //! Rex's safety rules, all enforced here:
 //! - **one attempt**: the record is consumed when the rebuild plans the pane, whatever comes
 //!   of it; only a fresh hook report from the resumed agent records it again;
 //! - **never as root** (`twenty2nd_agent::resume::running_as_root`);
 //! - **the directory**: the pane's shell must start in the recorded directory, which must
-//!   exist; a pane whose shell falls back to the worktree root gets no command;
+//!   exist; a pane whose shell falls back to the worktree root gets no command; and the line
+//!   is typed only once the shell reports that directory at its prompt (above);
 //! - **flags**: none of the agent's own flags are kept (22nd never reads argv); the command
 //!   is the launcher's plus the fixed [`resume_args`]: so `--dangerously-skip-permissions`
-//!   and every other flag are dropped by construction;
+//!   and every other flag are dropped by construction; a bare `claude` / `codex` (accounts
+//!   not loaded yet) is typed as `command claude`, so an alias or shell function of that name
+//!   (`alias claude='claude --dangerously-skip-permissions'`) cannot add flags;
 //! - **the id** is a canonical UUID (`ResumeId`), checked on the wire and when
 //!   `layout.json` is read: nothing a shell treats specially can reach the typed line.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use twenty2nd_accounts::{AccountId, Selection, Tool};
@@ -90,6 +100,31 @@ pub fn resume_args(agent: AgentKind, id: &ResumeId) -> [&str; 2] {
     }
 }
 
+/// How long a resumed pane's shell has to report its prompt in the recorded directory before
+/// the resume is dropped (32 shells may start at once after a reboot).
+pub const RESUME_WAIT: Duration = Duration::from_secs(10);
+
+/// A resume line waiting for its shell's prompt in `cwd` (OSC 7), until `deadline`.
+#[derive(Debug, Clone)]
+pub struct PendingResume {
+    pub id: SessionId,
+    pub bytes: Vec<u8>,
+    pub cwd: PathBuf,
+    pub deadline: Instant,
+    /// Recorded as the session's launch only when the line is typed.
+    pub launch: (Tool, Launched),
+}
+
+/// The launcher's command made safe from the user's aliases and functions: the shim form
+/// starts with an absolute path already; a bare tool name gets `command ` in front.
+pub fn alias_proof(command: &str, tool: Tool) -> String {
+    if command == tool.name() {
+        format!("command {command}")
+    } else {
+        command.to_owned()
+    }
+}
+
 /// The line typed into the resumed pane's shell: `command` (the launcher's command for the
 /// agent, without its `\r`) and [`resume_args`].
 pub fn resume_line(command: &str, agent: AgentKind, id: &ResumeId) -> String {
@@ -138,11 +173,20 @@ impl WorkspaceCore {
                 .cloned();
             match (said, cwd) {
                 (Some(r), Some(cwd)) => {
+                    // The same conversation keeps the account it was recorded with when the
+                    // launch is unknown now (an agent adopted after the app restarted).
+                    let kept = self
+                        .layout
+                        .pane_resume
+                        .get(&pane)
+                        .filter(|o| o.agent == r.agent && o.id == r.id)
+                        .and_then(|o| o.account.clone());
+                    let account = ResumeAccount::of(self.agent_accounts.get(id)).or(kept);
                     let rec = PaneResume {
                         agent: r.agent,
                         id: r.id,
                         cwd,
-                        account: ResumeAccount::of(self.agent_accounts.get(id)),
+                        account,
                     };
                     self.layout.pane_resume.insert(pane, rec);
                 }
@@ -171,8 +215,64 @@ impl WorkspaceCore {
             None => self.accounts.selection_of(tool),
         };
         let (command, launched) = self.agent_command(tool, chosen)?;
-        let line = resume_line(&command, rec.agent, &rec.id);
+        let line = resume_line(&alias_proof(&command, tool), rec.agent, &rec.id);
         Some((line.into_bytes(), tool, launched))
+    }
+
+    /// Queue a rebuilt pane's resume line for [`Self::poll_resume_typing`].
+    pub(crate) fn queue_resume(
+        &mut self,
+        id: SessionId,
+        bytes: Vec<u8>,
+        cwd: PathBuf,
+        launch: (Tool, Launched),
+    ) {
+        self.resume_typing.push(PendingResume {
+            id,
+            bytes,
+            cwd,
+            deadline: Instant::now() + RESUME_WAIT,
+            launch,
+        });
+    }
+
+    /// Type each waiting resume line once its shell's own report (OSC 7, sent at its prompt)
+    /// names exactly the recorded directory; drop it, typing nothing, once its pane is gone or
+    /// [`RESUME_WAIT`] has passed. The record was used up when the rebuild planned the pane,
+    /// so a dropped line is never tried again. Returns when to look again while one waits.
+    pub fn poll_resume_typing(&mut self) -> Option<Duration> {
+        if self.resume_typing.is_empty() || self.epoch_pending {
+            return None;
+        }
+        let now = Instant::now();
+        let shown: BTreeSet<SessionId> = self
+            .layout
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs().flat_map(|t| t.leaves()))
+            .map(|(_, s)| s)
+            .collect();
+        let mut ready = Vec::new();
+        let waiting = std::mem::take(&mut self.resume_typing);
+        for p in waiting {
+            if !shown.contains(&p.id) || now >= p.deadline {
+                continue;
+            }
+            let at = self.scoped.report(p.id).and_then(|r| r.cwd);
+            if at.is_some_and(|c| !c.is_empty() && Path::new(&c) == p.cwd) {
+                ready.push(p);
+            } else {
+                self.resume_typing.push(p);
+            }
+        }
+        for p in ready {
+            let (tool, launched) = p.launch;
+            self.agent_accounts.expect(p.id, tool, launched);
+            if let Err(e) = self.scoped.write(p.id, &p.bytes) {
+                self.message = Some(format!("could not resume the agent: {e:#}"));
+            }
+        }
+        (!self.resume_typing.is_empty()).then_some(Duration::from_millis(50))
     }
 }
 
@@ -217,6 +317,34 @@ mod tests {
         assert!(resume_args(AgentKind::Codex, &id())[1]
             .bytes()
             .all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    }
+
+    /// I2: a bare tool name is typed behind `command`, so an alias or a shell function named
+    /// `claude` cannot add `--dangerously-skip-permissions`; the shim form already starts
+    /// with an absolute path. The account reaches the line as the launcher writes it.
+    #[test]
+    fn typed_line_is_alias_proof_and_names_the_account() {
+        assert_eq!(alias_proof("claude", Tool::Claude), "command claude");
+        assert_eq!(alias_proof("codex", Tool::Codex), "command codex");
+        assert_eq!(
+            resume_line(
+                &alias_proof("claude", Tool::Claude),
+                AgentKind::Claude,
+                &id()
+            ),
+            format!("command claude --resume {ID}\r")
+        );
+        let shim = crate::workspace::tabs_ops::account_command(Tool::Claude, "work", "/h/claude");
+        assert_eq!(alias_proof(&shim, Tool::Claude), shim, "already absolute");
+        assert_eq!(
+            resume_line(&alias_proof(&shim, Tool::Claude), AgentKind::Claude, &id()),
+            format!("/usr/bin/env TWENTY2ND_CLAUDE_ACCOUNT='work' '/h/claude' --resume {ID}\r")
+        );
+        let codex = crate::workspace::tabs_ops::account_command(Tool::Codex, "system", "/h/codex");
+        assert_eq!(
+            resume_line(&codex, AgentKind::Codex, &id()),
+            format!("/usr/bin/env TWENTY2ND_CODEX_ACCOUNT='system' '/h/codex' resume {ID}\r")
+        );
     }
 
     #[test]

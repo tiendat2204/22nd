@@ -338,7 +338,9 @@ pub enum DaemonMsg {
     },
     /// The agent conversation the session runs (F1 program resume), from its agent hooks;
     /// `None` once the agent is gone. Sent right after each `Report` for the session (so on
-    /// attach and whenever the report or the conversation changes). Appended in 7.
+    /// attach and whenever the report or the conversation changes), but only once a hook has
+    /// spoken for the session since this daemon started: a daemon that took over says
+    /// nothing until then, so clients keep what they saved. Appended in 7.
     Resume {
         session: SessionId,
         resume: Option<crate::ResumeRef>,

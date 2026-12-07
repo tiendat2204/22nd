@@ -103,6 +103,13 @@ pub(crate) fn resume(entry: &Entry) -> Option<ResumeRef> {
     lock(&entry.report).resume.current().cloned()
 }
 
+/// What `DaemonMsg::Resume` says for the session: `None` until a hook has spoken for it since
+/// this daemon started (then no `Resume` is sent at all, so a takeover never tells clients
+/// "no conversation" for sessions whose records it did not inherit).
+pub(crate) fn resume_said(entry: &Entry) -> Option<Option<ResumeRef>> {
+    lock(&entry.report).resume.said().map(|r| r.cloned())
+}
+
 /// The session's `Info` has been broadcast: from now on its report changes go out too, and
 /// one goes out now if there is anything to report.
 pub(crate) fn announce(registry: &Registry, id: SessionId, entry: &Entry) {
@@ -134,9 +141,9 @@ pub(crate) fn on_unpark(entry: &Entry) {
 }
 
 /// Apply one hook report (already matched to the session by its token) that was accepted
-/// with `stamp`, and its conversation update (`resume`, F1). A report accepted before the last one applied is dropped: hook connections
-/// are served on their own threads, so a `PreToolUse` may otherwise land after the
-/// `PermissionRequest` that followed it.
+/// with `stamp`, and its conversation update (`resume`, F1). A report accepted before the
+/// last one applied is dropped: hook connections are served on their own threads, so a
+/// `PreToolUse` may otherwise land after the `PermissionRequest` that followed it.
 pub(crate) fn apply_hook(
     registry: &Registry,
     id: SessionId,

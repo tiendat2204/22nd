@@ -2,7 +2,7 @@
 //! lines typed into a new shell once its prompt shows.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub struct Spawned {
     /// An agent this view started on purpose and the account it was started with, so the
     /// status line shows that account whatever the picker says later.
     pub launch: Option<(Tool, Launched)>,
+    /// `type_when_ready` is a resume line (F1): it is typed only once the shell reports (OSC 7)
+    /// that it sits at its prompt in this directory, and dropped at the deadline instead.
+    pub resume_cwd: Option<PathBuf>,
 }
 
 /// Input waiting for a new shell's first output (its prompt), so it is neither echoed
@@ -99,6 +102,7 @@ pub fn login_in_new_tab(
         id,
         type_when_ready: Some(line.into_bytes()),
         launch: None,
+        resume_cwd: None,
     })
 }
 
@@ -140,11 +144,13 @@ impl WorkspaceCore {
                     id,
                     type_when_ready: Some(line),
                     launch: Some((tool, launched)),
+                    resume_cwd: None,
                 },
                 None => Spawned {
                     id,
                     type_when_ready: None,
                     launch: None,
+                    resume_cwd: None,
                 },
             })
         }))
@@ -221,6 +227,7 @@ impl WorkspaceCore {
                     id,
                     type_when_ready,
                     launch,
+                    resume_cwd,
                 }) if !cancelled && !stale => {
                     let shown = self
                         .layout
@@ -232,15 +239,24 @@ impl WorkspaceCore {
                         self.fresh_spawns.insert(id);
                         self.attach(id);
                         self.mark_changed();
-                        if let Some((tool, launched)) = launch {
-                            self.agent_accounts.expect(id, tool, launched);
-                        }
-                        if let Some(bytes) = type_when_ready {
-                            self.typing.push(PendingTyping {
-                                id,
-                                bytes,
-                                deadline: Instant::now() + self.type_wait,
-                            });
+                        match (resume_cwd, type_when_ready, launch) {
+                            // A resume line waits for its own gate (`poll_resume_typing`),
+                            // and its launch is recorded only if it is typed.
+                            (Some(cwd), Some(bytes), Some(launch)) => {
+                                self.queue_resume(id, bytes, cwd, launch);
+                            }
+                            (_, type_when_ready, launch) => {
+                                if let Some((tool, launched)) = launch {
+                                    self.agent_accounts.expect(id, tool, launched);
+                                }
+                                if let Some(bytes) = type_when_ready {
+                                    self.typing.push(PendingTyping {
+                                        id,
+                                        bytes,
+                                        deadline: Instant::now() + self.type_wait,
+                                    });
+                                }
+                            }
                         }
                     } else {
                         self.stop_session(id);

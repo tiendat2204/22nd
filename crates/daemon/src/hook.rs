@@ -303,6 +303,33 @@ pub(crate) mod tests {
         reg.kill(id).unwrap();
     }
 
+    /// F1 (review minor 4): a program printing an OSC 7501 report with a `sid` into its own
+    /// terminal never sets the session's conversation: only token-checked hook reports do.
+    /// The report itself is applied (so the scan did run), and nothing is said about resume.
+    #[test]
+    fn pty_scanned_sid_never_sets_the_conversation() {
+        let reg = hooked_registry();
+        let script = "printf '\\033]7501;state=working:app=claude:\
+                      sid=3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f\\007'; exec cat";
+        let id = reg.spawn(spec(script, true), SIZE).unwrap();
+        let start = Instant::now();
+        while state(&reg, id) != Some(ProgramState::Working) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "report never scanned"
+            );
+            reg.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        reg.tick();
+        assert_eq!(reg.resume(id), None);
+        assert!(
+            reg.resume_msg(id).is_none(),
+            "nothing said before a hook speaks"
+        );
+        reg.kill(id).unwrap();
+    }
+
     /// F1: a hook report's `sid` becomes the session's conversation; `state=clear` and the
     /// session's exit drop it; a bad sid or an unknown token sets nothing.
     #[test]
@@ -322,13 +349,26 @@ pub(crate) mod tests {
             accept_stamp(),
         );
         assert_eq!(reg.resume(a), None, "unknown token");
+        assert!(reg.resume_msg(a).is_none(), "no hook has spoken yet");
         on_hook_report(&reg, ta, sid(ID), accept_stamp());
         let r = reg.resume(a).expect("set");
+        assert!(matches!(
+            reg.resume_msg(a),
+            Some(twenty2nd_proto::DaemonMsg::Resume {
+                resume: Some(_),
+                ..
+            })
+        ));
+        assert!(reg.resume_msg(b).is_none());
         assert_eq!(r.agent, twenty2nd_proto::AgentKind::Claude);
         assert_eq!(r.id.as_str(), ID);
         assert_eq!(reg.resume(b), None);
         on_hook_report(&reg, ta, body("state=clear"), accept_stamp());
         assert_eq!(reg.resume(a), None, "SessionEnd clears it");
+        assert!(matches!(
+            reg.resume_msg(a),
+            Some(twenty2nd_proto::DaemonMsg::Resume { resume: None, .. })
+        ));
         on_hook_report(&reg, ta, sid(ID), accept_stamp());
         assert!(reg.resume(a).is_some());
         reg.write(a, b"\n").unwrap();

@@ -69,6 +69,8 @@ pub struct FakeBackend {
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
+    /// A spawn whose cwd is one of these fails (a directory that cannot be entered).
+    pub fail_spawn_in: Mutex<Vec<std::path::PathBuf>>,
 }
 
 impl FakeBackend {
@@ -163,6 +165,11 @@ pub fn blank_screen(size: Size) -> Screen {
 impl Backend for FakeBackend {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         self.stall();
+        if let Some(cwd) = &spec.command.cwd {
+            if lock(&self.fail_spawn_in).contains(cwd) {
+                anyhow::bail!("cannot enter {}", cwd.display());
+            }
+        }
         let id = {
             let mut next = lock(&self.next);
             *next += 1;

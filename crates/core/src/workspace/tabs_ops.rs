@@ -21,6 +21,13 @@ use crate::workspace::groups::{GroupId, Side};
 use crate::workspace::panes::{Dir, PaneId, Tab, DIVIDER};
 use crate::workspace::spawn::is_provisional;
 
+/// The launcher's command for `tool` with account `name` (an `AccountId` or `system`) through
+/// the shim at `shim` (both already checked to hold no quote, CR or LF): `env` takes the
+/// override as an argument, so csh-family and fish shells work as well as POSIX ones.
+pub fn account_command(tool: Tool, name: &str, shim: &str) -> String {
+    format!("/usr/bin/env {}='{}' '{}'", tool.override_env(), name, shim)
+}
+
 impl WorkspaceCore {
     pub fn selected_tabs_mut(&mut self) -> Option<&mut WorktreeTabs> {
         let sel = self.layout.selected.clone()?;
@@ -450,15 +457,7 @@ impl WorkspaceCore {
                     self.message = Some("the shim path cannot be typed safely".into());
                     return None;
                 }
-                (
-                    format!(
-                        "/usr/bin/env {}='{}' '{}'",
-                        tool.override_env(),
-                        name,
-                        shown
-                    ),
-                    sel.clone().into(),
-                )
+                (account_command(tool, name, &shown), sel.clone().into())
             }
             // Accounts not loaded yet: the shim reads the selection; the account is unknown.
             None => (tool.name().to_owned(), Launched::Unknown),

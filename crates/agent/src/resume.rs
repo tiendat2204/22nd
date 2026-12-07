@@ -64,11 +64,18 @@ pub fn update_of(report: &Report, body: &str) -> ResumeUpdate {
 }
 
 /// One session's resume record and the foreground process group it was seen with.
+///
+/// A slot starts *unknown*: nothing is said about the session's conversation until a hook
+/// has spoken for it (or the session exited). This keeps a daemon that took over from an
+/// older one (whose slots are not handed over) from telling clients "no conversation" for
+/// every session, which would wipe the records the app saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeSlot {
     current: Option<ResumeRef>,
     /// The terminal's foreground process group first seen with `current` (the agent's).
     fg: Option<i32>,
+    /// A hook has spoken for the session (or it exited): `current` is the daemon's word.
+    known: bool,
 }
 
 impl ResumeSlot {
@@ -77,11 +84,20 @@ impl ResumeSlot {
         self.current.as_ref()
     }
 
-    /// Apply a hook report's update. `true` when the record changed.
+    /// What clients are told: `None` while unknown, else the conversation or `Some(None)`.
+    pub fn said(&self) -> Option<Option<&ResumeRef>> {
+        self.known.then_some(self.current.as_ref())
+    }
+
+    /// Apply a hook report's update. `true` when what clients are told changed.
     pub fn apply(&mut self, update: ResumeUpdate) -> bool {
-        match update {
-            ResumeUpdate::Keep => false,
-            ResumeUpdate::Clear => self.clear(),
+        let was_known = std::mem::replace(&mut self.known, true);
+        let changed = match update {
+            ResumeUpdate::Keep => {
+                self.known = was_known;
+                false
+            }
+            ResumeUpdate::Clear => self.drop_record(),
             ResumeUpdate::Set(r) if self.current.as_ref() == Some(&r) => false,
             ResumeUpdate::Set(r) => {
                 // Another conversation (or agent): its foreground group is read afresh.
@@ -89,7 +105,8 @@ impl ResumeSlot {
                 self.fg = None;
                 true
             }
-        }
+        };
+        changed || was_known != self.known
     }
 
     /// The ticker's look at the terminal's foreground process group (`fg`): the first one seen
@@ -105,13 +122,18 @@ impl ResumeSlot {
                 self.fg = fg;
                 false
             }
-            Some(seen) if fg != Some(seen) => self.clear(),
+            Some(seen) if fg != Some(seen) => self.drop_record(),
             Some(_) => false,
         }
     }
 
-    /// Forget the record (the session exited). `true` when there was one.
+    /// The session exited: no conversation, said. `true` when what clients are told changed.
     pub fn clear(&mut self) -> bool {
+        let was_known = std::mem::replace(&mut self.known, true);
+        self.drop_record() || !was_known
+    }
+
+    fn drop_record(&mut self) -> bool {
         self.fg = None;
         self.current.take().is_some()
     }
@@ -188,6 +210,26 @@ mod tests {
             update(&format!("state=working:app=claude:sid={A}:sid={B}")),
             set(AgentKind::Claude, B)
         );
+    }
+
+    /// Unknown until a hook speaks: a fresh slot (a takeover's) says nothing, so clients keep
+    /// what they saved; a hook's word, even a clear, or the session's exit makes it known.
+    #[test]
+    fn slot_says_nothing_until_a_hook_speaks() {
+        let mut s = ResumeSlot::default();
+        assert_eq!(s.said(), None);
+        assert!(!s.on_tick(Some(3)));
+        assert!(!s.apply(ResumeUpdate::Keep));
+        assert_eq!(s.said(), None, "a report without a sid says nothing");
+        assert!(s.apply(ResumeUpdate::Clear), "now known: no conversation");
+        assert_eq!(s.said(), Some(None));
+        let mut s = ResumeSlot::default();
+        assert!(s.apply(set(AgentKind::Codex, A)));
+        assert_eq!(s.said().flatten().map(|r| r.id.as_str()), Some(A));
+        let mut s = ResumeSlot::default();
+        assert!(s.clear(), "an exit is said");
+        assert_eq!(s.said(), Some(None));
+        assert!(!s.clear());
     }
 
     #[test]
