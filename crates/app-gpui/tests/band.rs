@@ -432,3 +432,31 @@ fn a_band_over_changes_gives_the_keyboard_back_to_changes() {
     h.keys("escape");
     assert!(h.core(|c| c.changes.is_none()), "its Esc closes it");
 }
+
+/// G3: the Open link band (a `file://` / `mailto:` link ⌘-clicked with Links that open apps at
+/// Ask): Esc opens nothing; Enter opens the link once and closes the band.
+#[test]
+fn open_link_band_opens_on_enter_and_not_on_esc() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.core_mut(|c| c.ask_open_link("mailto:me@x.io".to_owned()));
+    h.settle();
+    assert!(h.has_element("band"));
+    h.keys("escape");
+    h.settle();
+    assert!(h.core(|c| c.dialog.is_none()));
+    assert_eq!(h.opened_url(), None);
+    h.core_mut(|c| c.ask_open_link("file:///tmp/a.txt".to_owned()));
+    h.settle();
+    assert!(h.core(
+        |c| matches!(&c.dialog, Some(Dialog::OpenLink { url }) if url == "file:///tmp/a.txt")
+    ));
+    h.keys("enter");
+    h.settle();
+    assert!(h.core(|c| c.dialog.is_none()));
+    assert_eq!(h.opened_url().as_deref(), Some("file:///tmp/a.txt"));
+    assert!(
+        h.core_mut(|c| c.take_link_to_open()).is_none(),
+        "handed over once"
+    );
+}

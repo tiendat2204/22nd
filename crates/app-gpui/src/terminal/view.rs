@@ -41,6 +41,15 @@
 //! an image alone (a screenshot copied with ⌃⇧⌘4) is saved under `$TMPDIR/22nd-paste` and its
 //! path typed; anything else pastes its text. A refused name or image: the owner hears
 //! `PasteRefused` and warns.
+//!
+//! Links (G3, Rex's clickable links; core's `links`): while ⌘ is held over an `http(s)://`,
+//! `file://` or `mailto:` link in the grid, the frame underlines it and the element shows the
+//! pointing-hand cursor over its cells. ⌘-click opens it (`cx.open_url`) for web links; a
+//! `file` or `mailto` link follows `links_open_apps`: Always opens, Ask has the owner show the
+//! dialog band (`AskOpenLink`), Never has it warn (`LinkRefused`). A ⌘-click on a link takes
+//! the keys like any press but starts no selection and sends nothing to the session; a plain
+//! click, or a ⌘-click off a link, selects as before. 22nd never reports the mouse to the
+//! program (no mouse-reporting modes in `Screen`), so a program's mouse mode changes nothing.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,7 +62,8 @@ use gpui::{
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollDelta,
-    ScrollEvent, Styled as _, Subscription, Task, UTF16Selection, Window,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UTF16Selection,
+    Window,
 };
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
@@ -65,10 +75,11 @@ use twenty2nd_core::terminal::copy_mode::{
 };
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
+use twenty2nd_core::terminal::links::{link_at, open_decision, Link, LinkOpen};
 use twenty2nd_core::terminal::paste::{
     paste_dir, paste_plan, resolve_paste, ClipEntry, PastePlan, PasteRefusal,
 };
-use twenty2nd_core::terminal::selection::{Anchored, Point, Unit};
+use twenty2nd_core::terminal::selection::{row_span, Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
 use twenty2nd_design::theme::t;
@@ -132,7 +143,7 @@ pub struct SceneColors {
 }
 
 /// What the view tells its owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     /// A mouse press in the pane (it took the keyboard focus; the owner focuses the pane).
     Pressed,
@@ -147,6 +158,12 @@ pub enum TerminalEvent {
     /// ⌘V typed less than the clipboard held (G2): refused file names, or an image too large
     /// or not saved. The owner warns (`PasteRefusal::notice`).
     PasteRefused(PasteRefusal),
+    /// G3: ⌘-click on a `file://` or `mailto:` link with `links_open_apps` at Ask: the owner
+    /// asks in the dialog band (`core.ask_open_link`) and opens it when confirmed.
+    AskOpenLink(String),
+    /// G3: the same with `links_open_apps` at Never: nothing opened; the owner warns
+    /// (`links::REFUSED_NOTICE`).
+    LinkRefused,
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -171,6 +188,9 @@ pub struct GridScene {
     /// The exit line and where its row starts.
     pub exit: Option<(String, gpui::Point<Pixels>)>,
     pub colors: SceneColors,
+    /// G3: the cells of the link under the pointer while ⌘ is held, as (row, start, end)
+    /// column ranges (end exclusive): the element shows the pointing hand over them.
+    pub link: Vec<(u16, u16, u16)>,
 }
 
 pub use crate::shared_core::SharedCore;
@@ -243,6 +263,11 @@ pub struct TerminalView {
     copy_timer: Option<Task<()>>,
     /// G2: where a pasted image is saved (`paste_dir()`; tests set a temp dir).
     paste_dir: PathBuf,
+    /// The pointer is over the pane (gpui's hover, so a band or popover over it counts as
+    /// off it).
+    hovered: bool,
+    /// G3: the link under the pointer while ⌘ is held, as the last frame drew it.
+    link: Option<Link>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -311,6 +336,8 @@ impl TerminalView {
             find_timer: None,
             copy_timer: None,
             paste_dir: paste_dir(),
+            hovered: false,
+            link: None,
         }
     }
 
@@ -619,6 +646,13 @@ impl TerminalView {
         if copying {
             self.copy_frame(st, &screen, counted, window, cx);
         }
+        // G3: the link under the pointer, read against this frame's screen (output may have
+        // moved it since the pointer last moved).
+        self.link = self.link_under(
+            window.mouse_position(),
+            window.modifiers().platform,
+            &screen,
+        );
         // The pane's own fill (or the terminal background) is what default-background text sits
         // on; a level of 1.0 leaves the text as it is.
         let dim = (st.surface.is_some() || st.text_level < 1.0).then(|| Dim {
@@ -640,7 +674,7 @@ impl TerminalView {
             Some(copy) => copy.selection_points(),
             None => st.selection.as_ref().and_then(Anchored::visible),
         };
-        let rows = plan_rows(
+        let mut rows = plan_rows(
             &screen,
             theme,
             &st.look,
@@ -649,6 +683,18 @@ impl TerminalView {
             find,
             &mut st.contrast,
         );
+        let mut link = Vec::new();
+        if let Some(l) = &self.link {
+            for row in l.start.1..=l.end.1 {
+                let Some(span) = row_span(l.start, l.end, row, screen.size.cols) else {
+                    continue;
+                };
+                if let Some(r) = rows.get_mut(row as usize) {
+                    r.underlines.push((span.start, span.end, theme.term_fg));
+                }
+                link.push((row, span.start, span.end));
+            }
+        }
         let composing = !st.preedit.is_empty();
         let active = self.focused && self.window_active;
         let blinking = st.look.blink && active;
@@ -687,6 +733,7 @@ impl TerminalView {
             preedit: composing.then(|| (st.preedit.clone(), at_cursor)),
             exit: exit.map(|e| (e, exit_at)),
             colors,
+            link,
         }))
     }
 
@@ -901,11 +948,13 @@ impl TerminalView {
     fn on_modifiers_changed(
         &mut self,
         ev: &ModifiersChangedEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         let held = modifiers(&ev.modifiers);
         self.with_state(|_, st| st.held = held);
+        // G3: pressing or releasing ⌘ over a link shows or hides its underline.
+        self.refresh_link(window.mouse_position(), ev.modifiers.platform, cx);
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -968,13 +1017,98 @@ impl TerminalView {
         ))
     }
 
+    /// G3: the viewport cell under `pos` (window coordinates), only inside the grid (no
+    /// clamping, so the padding is on no cell).
+    fn cell_exact(&self, pos: gpui::Point<Pixels>, screen: &Screen) -> Option<Point> {
+        let cell = self.cell()?;
+        if cell.w <= 0.0 || cell.h <= 0.0 {
+            return None;
+        }
+        let x = (f32::from(pos.x) - f32::from(self.origin.x)) / cell.w;
+        let y = (f32::from(pos.y) - f32::from(self.origin.y)) / cell.h;
+        let inside = x >= 0.0
+            && y >= 0.0
+            && x < f32::from(screen.size.cols)
+            && y < f32::from(screen.size.rows);
+        inside.then_some((x as u16, y as u16))
+    }
+
+    /// G3: the link under `pos` while ⌘ (`cmd`) is held and the pointer is over the pane;
+    /// none during a drag.
+    fn link_under(&self, pos: gpui::Point<Pixels>, cmd: bool, screen: &Screen) -> Option<Link> {
+        if !cmd || !self.hovered || self.press.is_some() {
+            return None;
+        }
+        link_at(screen, self.cell_exact(pos, screen)?)
+    }
+
+    /// G3: redraw when the link under the pointer changed (it appears, goes, or is another).
+    fn refresh_link(&mut self, pos: gpui::Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
+        let link = self
+            .backend
+            .screen(self.id)
+            .and_then(|s| self.link_under(pos, cmd, &s));
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+
+    /// The pointer moved over the pane (G3: the ⌘ underline follows it).
+    fn on_pointer_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_link(ev.position, ev.modifiers.platform, cx);
+    }
+
+    /// The pointer entered or left the pane (G3: leaving drops the underline).
+    fn on_pane_hover(&mut self, hovered: &bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered = *hovered;
+        self.refresh_link(window.mouse_position(), window.modifiers().platform, cx);
+    }
+
+    /// G3: open `url` as `links_open_apps` says: web links at once; a `file` or `mailto` link
+    /// at once (Always), after the owner's band (Ask), or not at all (Never).
+    fn open_link(&mut self, url: String, cx: &mut Context<Self>) {
+        let policy = self.read_state(|s| s.links_open_apps);
+        match open_decision(&url, policy) {
+            LinkOpen::Open => cx.open_url(&url),
+            LinkOpen::Ask => cx.emit(TerminalEvent::AskOpenLink(url)),
+            LinkOpen::Refuse => cx.emit(TerminalEvent::LinkRefused),
+        }
+    }
+
+    /// G3: `links_open_apps` for a view with its own state (the shell sets it from the
+    /// settings).
+    pub fn set_links_open_apps(&mut self, policy: twenty2nd_core::prefs::settings::LinksOpenApps) {
+        self.with_state(|_, st| st.links_open_apps = policy);
+    }
+
+    /// G3: the link the last frame underlined (tests).
+    pub fn hovered_link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
     /// A left press takes the keyboard, ends a composition and the selection; a drag from it
     /// selects (egui's press-drag-release). G4: a double-click selects the word under the
     /// pointer and a triple-click its line, and a drag from either extends by words or lines;
     /// Copy on selection copies it on release (`on_mouse_up`).
+    ///
+    /// G3: ⌘-click on a link takes the keys too, but selects nothing and opens the link
+    /// ([`Self::open_link`]; the first click of a multi-click only).
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.take_keys(window, cx);
         let screen = self.backend.screen(self.id);
+        let link = screen
+            .as_ref()
+            .filter(|_| ev.modifiers.platform)
+            .and_then(|s| link_at(s, self.cell_exact(ev.position, s)?));
+        self.take_keys(window, cx);
+        if let Some(link) = link {
+            self.press = None;
+            if ev.click_count <= 1 {
+                self.open_link(link.url, cx);
+            }
+            cx.notify();
+            return;
+        }
         let unit = match ev.click_count {
             2 => Some(Unit::Word),
             n if n >= 3 => Some(Unit::Line),
@@ -1640,6 +1774,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_find_next))
             .on_action(cx.listener(Self::on_find_prev))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_pointer_move))
+            .on_hover(cx.listener(Self::on_pane_hover))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_drop(cx.listener(Self::on_drop_paths));

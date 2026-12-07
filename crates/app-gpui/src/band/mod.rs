@@ -18,6 +18,7 @@ pub mod add_repo;
 pub mod close;
 pub mod delete;
 pub mod new_worktree;
+pub mod open_link;
 
 use std::rc::Rc;
 
@@ -81,6 +82,8 @@ pub enum Kind {
     NewWorktree,
     Delete,
     Close,
+    /// G3: ⌘-click on a `file://` or `mailto:` link asks first.
+    OpenLink,
 }
 
 impl Kind {
@@ -90,6 +93,7 @@ impl Kind {
             Dialog::NewWorktree { .. } => Kind::NewWorktree,
             Dialog::Delete { .. } => Kind::Delete,
             Dialog::Close { .. } => Kind::Close,
+            Dialog::OpenLink { .. } => Kind::OpenLink,
         }
     }
 }
@@ -149,7 +153,7 @@ fn ring_of(d: &Dialog, b: &Body) -> Vec<Stop> {
             vec![Stop::Field(Field::Name), Stop::Field(Field::Base)]
         }
         Dialog::NewWorktree { existing: true, .. } => vec![Stop::Field(Field::Filter)],
-        Dialog::Delete { .. } | Dialog::Close { .. } => Vec::new(),
+        Dialog::Delete { .. } | Dialog::Close { .. } | Dialog::OpenLink { .. } => Vec::new(),
     };
     if b.cancellable {
         out.push(Stop::Cancel);
@@ -185,6 +189,7 @@ pub fn identity(d: &Dialog) -> (Kind, String) {
         Dialog::NewWorktree { repo, .. } => repo.display().to_string(),
         Dialog::Delete { worktree, .. } => worktree.display().to_string(),
         Dialog::Close { panes, tab, .. } => format!("{panes:?} {tab}"),
+        Dialog::OpenLink { url } => url.clone(),
     };
     (Kind::of(d), target)
 }
@@ -243,6 +248,13 @@ pub fn spec_of(d: &Dialog) -> BandSpec {
             "destructive",
             "close",
             if *tab { "tab" } else { "pane" }.to_owned(),
+        ),
+        Dialog::OpenLink { .. } => (
+            Tone::Primary,
+            Icon::Link2,
+            "open",
+            "open link",
+            "in another app".to_owned(),
         ),
     };
     BandSpec {
@@ -326,6 +338,7 @@ pub fn body(d: &Dialog, theme: &Theme) -> Body {
         Dialog::NewWorktree { .. } => new_worktree::body(d, theme),
         Dialog::Delete { .. } => delete::body(d, theme),
         Dialog::Close { .. } => close::body(d, theme),
+        Dialog::OpenLink { .. } => open_link::body(d, theme),
     }
 }
 
@@ -461,7 +474,7 @@ pub fn sync(
             }
             first
         }
-        Kind::Delete | Kind::Close => None,
+        Kind::Delete | Kind::Close | Kind::OpenLink => None,
     };
     let handle = match (kind, first) {
         (_, Some(f)) => f.read(cx).focus_handle(),
@@ -564,7 +577,7 @@ pub fn band(
     content = match b.kind {
         Kind::AddRepo => content.children(fields.path.clone().map(field_row)),
         Kind::NewWorktree => new_worktree::fields(content, &b, fields, &on, theme),
-        Kind::Delete | Kind::Close => content,
+        Kind::Delete | Kind::Close | Kind::OpenLink => content,
     };
     for l in &b.lines {
         content = content.child(line(l));
@@ -881,6 +894,31 @@ mod tests {
         };
         assert_eq!(identity(&close(1)), identity(&close(1)));
         assert_ne!(identity(&close(1)), identity(&close(2)));
+    }
+
+    #[test]
+    fn an_open_link_band_asks_with_the_url_and_enter_opens() {
+        let th = dark();
+        let d = Dialog::OpenLink {
+            url: "file:///tmp/a.txt".to_owned(),
+        };
+        assert_eq!(Kind::of(&d), Kind::OpenLink);
+        let b = body(&d, th);
+        assert_eq!(b.lines.len(), 1);
+        assert_eq!(b.lines[0].text, "Open file:///tmp/a.txt in its app?");
+        assert_eq!(b.foot.outcome, DialogOutcome::OpenLinkConfirmed);
+        assert_eq!(
+            enter_outcome(&d, false, th),
+            Some(DialogOutcome::OpenLinkConfirmed)
+        );
+        assert_eq!(enter_outcome(&d, true, th), Some(DialogOutcome::Cancel));
+        assert_eq!(escape_outcome(&d), Some(DialogOutcome::Cancel));
+        assert_eq!(ring(&d, th), [Stop::Cancel, Stop::Action]);
+        assert_eq!(spec_of(&d).tone, Tone::Primary);
+        let other = Dialog::OpenLink {
+            url: "mailto:a@b.c".to_owned(),
+        };
+        assert_ne!(identity(&d), identity(&other));
     }
 
     #[test]
