@@ -287,6 +287,8 @@ pub fn file_target(url: &str) -> Option<(String, String)> {
         .filter(|p| p.eq_ignore_ascii_case("file://"))
         .map(|_| &url[7..])?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // A query or fragment is not part of the file NSWorkspace opens (Codex R2#2).
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
     let decoded: String = String::from_utf8_lossy(&percent_decode(path))
         .chars()
         .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
@@ -646,6 +648,17 @@ mod tests {
         assert_eq!(
             ask_message("file:///tmp/a%0Ab"),
             "Open /tmp/a\u{FFFD}b in its app? Link: file:///tmp/a%0Ab"
+        );
+        // A query or fragment is not part of the path NSWorkspace opens (Codex R2#2): the
+        // band names the path and still warns, and shows the exact link.
+        assert_eq!(
+            ask_message("file:///tmp/setup.command#notes.txt"),
+            "Open /tmp/setup.command in its app? \
+             Link: file:///tmp/setup.command#notes.txt It may run code."
+        );
+        assert_eq!(
+            file_target("file:///tmp/a%23b.sh?x=1.txt"),
+            Some((String::new(), "/tmp/a#b.sh".into()))
         );
         // Bad escapes stay as written.
         assert_eq!(
