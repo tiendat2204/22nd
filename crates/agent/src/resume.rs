@@ -66,9 +66,10 @@ pub fn update_of(report: &Report, body: &str) -> ResumeUpdate {
 /// One session's resume record and the foreground process group it was seen with.
 ///
 /// A slot starts *unknown*: nothing is said about the session's conversation until a hook
-/// has spoken for it (or the session exited). This keeps a daemon that took over from an
-/// older one (whose slots are not handed over) from telling clients "no conversation" for
-/// every session, which would wipe the records the app saved.
+/// has spoken for it, the session exited, or the foreground process group first seen changed.
+/// This keeps a daemon that took over from an older one (whose slots are not handed over)
+/// from telling clients "no conversation" for every session, which would wipe the records
+/// the app saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeSlot {
     current: Option<ResumeRef>,
@@ -109,11 +110,20 @@ impl ResumeSlot {
         changed || was_known != self.known
     }
 
+    /// Whether [`Self::on_tick`] needs the foreground group: a record to follow, or nothing
+    /// said yet.
+    pub fn watching(&self) -> bool {
+        self.current.is_some() || !self.known
+    }
+
     /// The ticker's look at the terminal's foreground process group (`fg`): the first one seen
     /// with a record is the agent's; once it changes the agent is gone and the record goes.
-    /// `true` when the record changed.
+    /// An unknown slot (a daemon that took over, whose slots are not handed over) takes the
+    /// same baseline: when it changes, whatever ran then is gone, so "none" is said and the
+    /// app drops the record it saved (Codex sends no end event, and a killed Claude neither).
+    /// `true` when what clients are told changed.
     pub fn on_tick(&mut self, fg: Option<i32>) -> bool {
-        if self.current.is_none() {
+        if !self.watching() {
             self.fg = None;
             return false;
         }
@@ -122,7 +132,7 @@ impl ResumeSlot {
                 self.fg = fg;
                 false
             }
-            Some(seen) if fg != Some(seen) => self.drop_record(),
+            Some(seen) if fg != Some(seen) => self.clear(),
             Some(_) => false,
         }
     }
@@ -230,6 +240,34 @@ mod tests {
         assert!(s.clear(), "an exit is said");
         assert_eq!(s.said(), Some(None));
         assert!(!s.clear());
+    }
+
+    /// Re-review minor 1: a slot a takeover left unknown still follows the foreground group,
+    /// so a Codex that quits (no end event) is said gone and its saved record goes.
+    #[test]
+    fn unknown_slot_says_none_once_the_foreground_changes() {
+        let mut s = ResumeSlot::default();
+        assert!(s.watching());
+        assert!(!s.on_tick(Some(7)), "the group running at takeover");
+        assert!(!s.on_tick(Some(7)));
+        assert_eq!(s.said(), None, "still nothing said");
+        assert!(s.on_tick(Some(5)), "it left the foreground");
+        assert_eq!(s.said(), Some(None));
+        assert!(!s.watching());
+        assert!(!s.on_tick(Some(9)), "known, nothing to follow");
+        assert_eq!(s.said(), Some(None));
+        // No group readable at first: the baseline is taken once there is one.
+        let mut s = ResumeSlot::default();
+        assert!(!s.on_tick(None));
+        assert!(!s.on_tick(Some(7)));
+        assert!(s.on_tick(Some(8)));
+        // A hook speaking first makes it a record like any other.
+        let mut s = ResumeSlot::default();
+        assert!(!s.on_tick(Some(7)));
+        assert!(s.apply(set(AgentKind::Codex, A)));
+        assert!(!s.on_tick(Some(7)), "the agent's group, read afresh");
+        assert!(s.on_tick(Some(5)));
+        assert_eq!(s.said(), Some(None));
     }
 
     #[test]

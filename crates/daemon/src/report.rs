@@ -172,7 +172,8 @@ pub(crate) fn apply_hook(
 /// - on the child's exit, forget the hook token and drop the live hook records and the agent
 ///   conversation (F1);
 /// - the conversation goes too once the foreground process group it was seen with changes
-///   (the agent quit; `ResumeSlot::on_tick`);
+///   (the agent quit; `ResumeSlot::on_tick`), and a slot a takeover left unknown says "none"
+///   once the group it first saw changes;
 /// - the foreground-exit rule: remember the PTY's foreground process group seen with the first
 ///   live record; when it changes (the program ended without a prompt mark, e.g. under a plain
 ///   zsh, or was suspended), drop the live records of both stores;
@@ -191,7 +192,7 @@ pub(crate) fn on_tick(registry: &Registry, id: SessionId, entry: &Entry) {
             let resumed = st.resume.clear() && st.announced;
             changed |= refresh(entry, &mut st) || resumed;
         }
-        if !st.exit_seen && st.resume.current().is_some() {
+        if !st.exit_seen && st.resume.watching() {
             let fg = session.foreground_pgid();
             changed |= st.resume.on_tick(fg) && st.announced;
         }

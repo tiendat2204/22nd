@@ -1158,7 +1158,7 @@ fn prompt_in(r: &Rig, id: SessionId, dir: &Path) {
     );
 }
 
-/// F1: the rebuild queues `command claude --resume <id>` for the pane recorded in its own
+/// F1: the rebuild queues `/usr/bin/env 'claude' --resume <id>` for the pane recorded in its own
 /// directory, nothing for the one whose shell starts elsewhere, and types it only once that
 /// shell reports its prompt in exactly the recorded directory. The records are consumed, so a
 /// second restart resumes nothing (one attempt).
@@ -1171,8 +1171,9 @@ fn rebuild_resumes_a_recorded_agent_once_in_its_directory() {
     restart(&mut r, 100, &[]);
     r.until(|c| c.pending_spawns.is_empty());
     let now = sessions_by_pane(&r);
-    // No alias or shell function named `claude` can rewrite the line: `command` skips them.
-    let line = format!("command claude --resume {RESUME_A}\r");
+    // No alias, function or abbreviation named `claude` can rewrite the line: it is an
+    // argument of `env`.
+    let line = format!("/usr/bin/env 'claude' --resume {RESUME_A}\r");
     assert_eq!(typed(&r), vec![(now[&a], line.clone())]);
     assert!(!typed(&r).iter().any(|(id, _)| *id == now[&b]));
     assert!(r.core.layout.pane_resume.is_empty(), "consumed");

@@ -115,11 +115,16 @@ pub struct PendingResume {
     pub launch: (Tool, Launched),
 }
 
-/// The launcher's command made safe from the user's aliases and functions: the shim form
-/// starts with an absolute path already; a bare tool name gets `command ` in front.
+/// The launcher's command made safe from the user's aliases, functions and abbreviations:
+/// the shim form starts with an absolute path already; a bare tool name is run as
+/// `/usr/bin/env '<name>'`, the shim form's shape. `command <name>` is not enough: fish
+/// treats `command` as a decoration, so `<name>` is still in command position and the typed
+/// space expands an abbreviation (`abbr -a claude 'claude --dangerously-skip-permissions'`),
+/// and a zsh global alias expands there too. With `env` in command position the name is a
+/// quoted argument, which no shell expands.
 pub fn alias_proof(command: &str, tool: Tool) -> String {
     if command == tool.name() {
-        format!("command {command}")
+        format!("/usr/bin/env '{command}'")
     } else {
         command.to_owned()
     }
@@ -319,20 +324,33 @@ mod tests {
             .all(|b| b.is_ascii_hexdigit() || b == b'-'));
     }
 
-    /// I2: a bare tool name is typed behind `command`, so an alias or a shell function named
-    /// `claude` cannot add `--dangerously-skip-permissions`; the shim form already starts
-    /// with an absolute path. The account reaches the line as the launcher writes it.
+    /// I2: no alias, shell function or abbreviation named `claude` can add
+    /// `--dangerously-skip-permissions`. A bare tool name is typed as `/usr/bin/env 'claude'`,
+    /// not `command claude`: in fish `command` is a decoration, so `claude` stays in command
+    /// position and the typed space expands an `abbr` (a zsh `alias -g` expands there too);
+    /// behind `env` it is a quoted argument, which no shell expands. The shim form already
+    /// starts with an absolute path. The account reaches the line as the launcher writes it.
     #[test]
     fn typed_line_is_alias_proof_and_names_the_account() {
-        assert_eq!(alias_proof("claude", Tool::Claude), "command claude");
-        assert_eq!(alias_proof("codex", Tool::Codex), "command codex");
+        assert_eq!(alias_proof("claude", Tool::Claude), "/usr/bin/env 'claude'");
+        assert_eq!(alias_proof("codex", Tool::Codex), "/usr/bin/env 'codex'");
+        for bare in [
+            alias_proof("claude", Tool::Claude),
+            alias_proof("codex", Tool::Codex),
+        ] {
+            assert!(!bare.starts_with("command"), "{bare}");
+        }
         assert_eq!(
             resume_line(
                 &alias_proof("claude", Tool::Claude),
                 AgentKind::Claude,
                 &id()
             ),
-            format!("command claude --resume {ID}\r")
+            format!("/usr/bin/env 'claude' --resume {ID}\r")
+        );
+        assert_eq!(
+            resume_line(&alias_proof("codex", Tool::Codex), AgentKind::Codex, &id()),
+            format!("/usr/bin/env 'codex' resume {ID}\r")
         );
         let shim = crate::workspace::tabs_ops::account_command(Tool::Claude, "work", "/h/claude");
         assert_eq!(alias_proof(&shim, Tool::Claude), shim, "already absolute");
