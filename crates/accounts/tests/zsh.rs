@@ -153,7 +153,7 @@ fn install_zsh_writes_wrapper_once() {
     let file = env.layout.zsh_dir().join(".zshenv");
     let text = fs::read_to_string(&file).unwrap();
     assert_eq!(text, zshenv_script());
-    assert!(text.starts_with("# 22nd zsh wrapper v1\n"));
+    assert!(text.starts_with("# 22nd zsh wrapper v2\n"));
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::metadata(&file).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o644);
@@ -163,4 +163,187 @@ fn install_zsh_writes_wrapper_once() {
         fs::metadata(&file).unwrap().modified().unwrap(),
         meta.modified().unwrap()
     );
+}
+
+fn have_zsh() -> bool {
+    let ok = std::path::Path::new("/bin/zsh").exists();
+    if !ok {
+        eprintln!("skipping: /bin/zsh missing");
+    }
+    ok
+}
+
+/// Raw bytes of an interactive zsh (under `script` for a PTY) fed `lines`, with the wrapper's
+/// ZDOTDIR and `HOME=env.home`; the marks variable is set when `marks`.
+fn run_interactive(env: &Env, marks: bool, lines: &[&str]) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut cmd = std::process::Command::new("/usr/bin/script");
+    cmd.args(["-q", "/dev/null", "/bin/zsh", "-i"])
+        .env_clear()
+        .env("HOME", &env.home)
+        .env("ZDOTDIR", env.layout.zsh_dir())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", env.layout.bin_dir().display()),
+        )
+        .env(SHIM_DIR_ENV, env.layout.bin_dir())
+        .current_dir(&env.home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if marks {
+        cmd.env("TWENTY2ND_SHELL_MARKS", "1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    for line in lines.iter().chain(&["exit"]) {
+        writeln!(stdin, "{line}").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    drop(stdin);
+    let _ = child.wait();
+    reader.join().unwrap()
+}
+
+fn marks_of(bytes: &[u8]) -> Vec<twenty2nd_term::ShellMark> {
+    let mut sc = twenty2nd_term::OscScanner::new();
+    let mut out = Vec::new();
+    sc.feed(bytes, &mut out);
+    out
+}
+
+#[test]
+fn zshenv_v1_behaviour_without_env() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "");
+    let out = run_interactive(
+        &env,
+        false,
+        &["print -r -- P=${path[1]}= X=${+functions[_twenty2nd_marks_precmd]}="],
+    );
+    assert!(
+        !out.contains(&0x1b) || marks_of(&out).is_empty(),
+        "marks without the variable"
+    );
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains(&format!("P={}=", env.layout.bin_dir().display())),
+        "{text}"
+    );
+    assert!(text.contains("X=0="), "{text}");
+    assert!(!text.contains("]133;") && !text.contains("]7;"), "{text:?}");
+}
+
+#[test]
+fn zshenv_emits_marks_with_env() {
+    if !have_zsh() {
+        return;
+    }
+    use twenty2nd_term::{ShellMark, ShellPhase, ShellState};
+    let env = setup();
+    env.home_file(".zshrc", "");
+    let out = run_interactive(&env, true, &["true; false"]);
+    let marks = marks_of(&out);
+    let mut st = ShellState::default();
+    let mut after_first_prompt = None;
+    for m in &marks {
+        st.apply(m);
+        if after_first_prompt.is_none() && st.phase == ShellPhase::Input {
+            after_first_prompt = Some(st.clone());
+        }
+    }
+    let first = after_first_prompt.expect("no prompt marks");
+    assert_eq!(
+        first.cwd.map(|c| fs::canonicalize(c).unwrap()),
+        Some(fs::canonicalize(&env.home).unwrap())
+    );
+    assert!(st.integrated);
+    assert!(marks.contains(&ShellMark::CommandExecuted));
+    assert!(
+        marks.contains(&ShellMark::CommandFinished(Some(1))),
+        "{marks:?}"
+    );
+    // no D before the very first prompt
+    assert_eq!(
+        marks
+            .iter()
+            .position(|m| matches!(m, ShellMark::CommandFinished(_)))
+            .map(|i| i > 1),
+        Some(true)
+    );
+}
+
+#[test]
+fn osc7_percent_encodes_spaces() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "");
+    let dir = env.home.join("my dir é%");
+    fs::create_dir_all(&dir).unwrap();
+    let out = run_interactive(&env, true, &["cd 'my dir é%'"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("my%20dir%20%C3%A9%25\u{7}"), "{text:?}");
+    assert!(text.contains("\u{1b}]7;file://localhost/"), "{text:?}");
+    let cwds: Vec<_> = marks_of(&out)
+        .into_iter()
+        .filter_map(|m| match m {
+            twenty2nd_term::ShellMark::Cwd(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let last = cwds.last().unwrap();
+    assert_eq!(
+        fs::canonicalize(last).unwrap(),
+        fs::canonicalize(&dir).unwrap()
+    );
+}
+
+#[test]
+fn owners_own_133_emitter_is_not_doubled() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(".zshrc", "PS1=$'%{\\e]133;A\\a%}> %{\\e]133;B\\a%}'\n");
+    let out = run_interactive(&env, true, &["true"]);
+    let text = String::from_utf8_lossy(&out);
+    // the owner's PS1 emits A and B itself; ours must add nothing
+    assert!(!text.contains("]133;D"), "{text:?}");
+    assert_eq!(
+        text.matches("]133;B").count(),
+        text.matches("]133;A").count(),
+        "{text:?}"
+    );
+    assert!(!text.contains("]7;file://"), "{text:?}");
+}
+
+#[test]
+fn owners_precmd_and_theme_prompt_survive() {
+    if !have_zsh() {
+        return;
+    }
+    let env = setup();
+    env.home_file(
+        ".zshrc",
+        "precmd() { PS1='THEME> '; print -r -- OWNERPRECMD }\npreexec() { print -r -- OWNERPREEXEC }\n",
+    );
+    let out = run_interactive(&env, true, &["true"]);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("OWNERPRECMD") && text.contains("OWNERPREEXEC"),
+        "{text:?}"
+    );
+    assert!(text.contains("THEME> \u{1b}]133;B\u{7}"), "{text:?}");
+    assert!(text.contains("]133;D;0"), "{text:?}");
 }

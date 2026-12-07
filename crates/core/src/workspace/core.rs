@@ -372,7 +372,11 @@ impl WorkspaceCore {
     /// `TWENTY2ND_SHELL_MARKS`, S9 `TWENTY2ND_AGENT_HOOKS` only: the hook socket and token are
     /// the shim's (plan ruling 2026-12-07, hook transport), never set here.
     pub fn feature_env(&self) -> Vec<(String, String)> {
-        Vec::new()
+        let mut env = Vec::new();
+        if self.features.shell_marks {
+            env.push(("TWENTY2ND_SHELL_MARKS".to_owned(), "1".to_owned()));
+        }
+        env
     }
 
     /// Terminals open in this view (live or starting): what quitting closes when they run
