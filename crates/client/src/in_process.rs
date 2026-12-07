@@ -573,7 +573,6 @@ mod tests {
     /// The moving case through the in-process backend: the viewport goes to the prompt above
     /// and the backend says so. Needs the term-side marks (P3).
     #[test]
-    #[ignore = "needs P3"]
     fn in_process_jump_prompt_moves_to_the_prompt_above() {
         let b = InProcessBackend::new();
         let id = b
