@@ -14,6 +14,7 @@ pub mod models;
 pub mod pane_status;
 pub mod panes;
 pub mod program;
+pub mod quick;
 pub mod rebuild;
 pub mod sessions;
 pub mod snapshot;

@@ -35,6 +35,9 @@ pub struct Features {
     /// The pane header shows the session's listening TCP ports as a chip that opens
     /// `http://localhost:<port>` (the daemon reports them; in process there are none).
     pub ports_chip: bool,
+    /// A global hotkey (`Settings::quick_terminal_hotkey`) or the palette shows a shell in
+    /// `$HOME` in a window pinned to the top of the screen (F5).
+    pub quick_terminal: bool,
 }
 
 impl Features {
@@ -53,6 +56,7 @@ impl Features {
         keybindings: false,
         sidebar_tabs: false,
         ports_chip: false,
+        quick_terminal: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -70,6 +74,7 @@ impl Features {
         keybindings: true,
         sidebar_tabs: true,
         ports_chip: true,
+        quick_terminal: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -87,6 +92,7 @@ impl Features {
             Command::CopyDebugInfo => self.full_palette,
             Command::MuteTab | Command::MarkTabUnread => self.program_status,
             Command::ToggleSidebarTabs => self.sidebar_tabs,
+            Command::ToggleQuickTerminal => self.quick_terminal,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -114,7 +120,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..13)
+        let singles: Vec<Features> = (0..14)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -131,6 +137,7 @@ mod tests {
                     &mut f.keybindings,
                     &mut f.sidebar_tabs,
                     &mut f.ports_chip,
+                    &mut f.quick_terminal,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

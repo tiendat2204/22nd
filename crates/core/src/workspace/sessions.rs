@@ -103,6 +103,8 @@ impl WorkspaceCore {
     /// Take `sessions` as the live list. Returns `AGENT_POLL` while any agent runs (agent
     /// state can change without output, running → waiting).
     pub fn apply_sessions(&mut self, sessions: Vec<SessionInfo>) -> Option<Duration> {
+        // F5: the Quick Terminal's session is never a tab, nor in `infos`.
+        let sessions = self.take_quick(sessions);
         let before = self.layout.clone();
         let starting: BTreeSet<SessionId> =
             self.pending_spawns.iter().map(|p| p.placeholder).collect();
@@ -126,9 +128,12 @@ impl WorkspaceCore {
             Instant::now(),
         );
         let infos = &self.infos;
-        self.terminals.retain(|id, _| infos.contains_key(id));
+        let quick = self.quick.session;
+        self.terminals
+            .retain(|id, _| infos.contains_key(id) || quick == Some(*id));
         self.details.retain(|id, _| infos.contains_key(id));
-        self.attached.retain(|id| infos.contains_key(id));
+        self.attached
+            .retain(|id| infos.contains_key(id) || quick == Some(*id));
         // Agent state can change without output (running → waiting), so poll while any runs.
         if self.infos.values().any(|i| i.status.agent.is_some()) {
             return Some(AGENT_POLL);

@@ -40,6 +40,7 @@ use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::program::ProgramTrack;
+use crate::workspace::quick::QuickState;
 use crate::workspace::rebuild::RebuildState;
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
@@ -253,6 +254,8 @@ pub struct WorkspaceCore {
     /// F4: the effective shortcuts (`keybindings.json` over the macOS table; the table alone
     /// until [`Self::load_keymap`] runs with `Features::keybindings`).
     pub keymap: Arc<Keymap>,
+    /// F5: the Quick Terminal's session (`workspace::quick`; never in `infos`).
+    pub quick: QuickState,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -356,6 +359,7 @@ impl WorkspaceCore {
             rebuild: RebuildState::default(),
             activity: ActivityState::default(),
             keymap: Arc::new(Keymap::default()),
+            quick: QuickState::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -402,7 +406,14 @@ impl WorkspaceCore {
             // takes them, may not have run: it needs `program_status` or `osc_notices`).
             self.scoped.take_notices();
         }
+        let quick_on = f.quick_terminal && !self.features.quick_terminal;
         self.features = f;
+        if quick_on {
+            // F5: a quick session already listed is never a tab (`take_quick`).
+            let infos = std::mem::take(&mut self.infos);
+            let rest = self.take_quick(infos.into_values().collect());
+            self.infos = rest.into_iter().map(|s| (s.id, s)).collect();
+        }
         // G7: the Activity mode ends with its feature.
         if !f.activity {
             self.leave_activity();
@@ -472,7 +483,7 @@ impl WorkspaceCore {
             .iter()
             .filter(|id| !self.infos.contains_key(id))
             .count();
-        listed + fresh + self.pending_spawns.len()
+        listed + fresh + self.pending_spawns.len() + self.quick_live()
     }
 
     /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
@@ -578,6 +589,8 @@ impl WorkspaceCore {
         self.notify.forget_sessions();
         // Nor may a muted tab (E2): a rebuilt layout comes back unmuted.
         self.program.muted.clear();
+        // Nor the Quick Terminal's session (F5): a fresh one starts when it shows.
+        self.forget_quick();
         self.sessions_gen += 1;
         // Closed items of the old lineage cannot be reopened (R5).
         if self.features.undo_close {
@@ -851,6 +864,8 @@ impl WorkspaceCore {
             tick.wait(Some(at.saturating_duration_since(now)));
         }
         self.maybe_start();
+        // F5: a shown Quick Terminal without a shell gets one.
+        self.tick_quick();
         self.sync_agent_counts();
         // Each Rex-adopt step runs only with its flag (S8 reports, N3 notices).
         if self.features.program_status || self.features.osc_notices {

@@ -18,6 +18,7 @@ pub mod launcher;
 pub mod models;
 pub mod notify;
 pub mod prefs;
+pub mod quick_terminal;
 pub mod settings_nav;
 pub mod terminal;
 #[cfg(any(test, feature = "test-util"))]

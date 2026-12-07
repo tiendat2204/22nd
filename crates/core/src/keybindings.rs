@@ -76,6 +76,7 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::MuteTab, "mute_tab"),
     (Command::MarkTabUnread, "mark_tab_unread"),
     (Command::ToggleSidebarTabs, "toggle_sidebar_tabs"),
+    (Command::ToggleQuickTerminal, "toggle_quick_terminal"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -552,6 +553,7 @@ mod tests {
             "mute_tab",
             "mark_tab_unread",
             "toggle_sidebar_tabs",
+            "toggle_quick_terminal",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

@@ -246,6 +246,13 @@ pub struct Settings {
     /// worktree lists its tabs under its row. On by default and not written while on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_tabs: bool,
+    /// Quick Terminal (gpui only, with `Features::quick_terminal`; Rex's Quick Terminal, F5):
+    /// the global hotkey that shows and hides it, in gpui keystroke syntax ("ctrl-" and the
+    /// backtick key is the suggested ⌃`).
+    /// Empty: off, the default, and not written while empty. `settings.json` only (the
+    /// Settings window has no chord field yet).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quick_terminal_hotkey: String,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -288,6 +295,7 @@ impl Default for Settings {
             codex_hook: false,
             copy_on_select: false,
             sidebar_tabs: true,
+            quick_terminal_hotkey: String::new(),
             unreadable: false,
             extra: Map::new(),
         }
@@ -430,6 +438,8 @@ impl Settings {
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
             copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
             sidebar_tabs: take_as(&mut m, "sidebar_tabs").unwrap_or(d.sidebar_tabs),
+            quick_terminal_hotkey: take_as(&mut m, "quick_terminal_hotkey")
+                .unwrap_or(d.quick_terminal_hotkey),
             unreadable: false,
             extra: Map::new(),
         };
@@ -1024,6 +1034,39 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("sidebar_tabs"), "{text}");
+    }
+
+    /// F5: the Quick Terminal's global hotkey. Empty (off) by default and not written while
+    /// empty; any string loads (the gpui app validates it when it registers the hotkey).
+    #[test]
+    fn quick_terminal_hotkey_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert_eq!(Settings::default().quick_terminal_hotkey, "");
+        assert_eq!(load(r#"{"version":1}"#).quick_terminal_hotkey, "");
+        let on = load(r#"{"quick_terminal_hotkey":"ctrl-`"}"#);
+        assert_eq!(on.quick_terminal_hotkey, "ctrl-`");
+        let s = load(r#"{"quick_terminal_hotkey":7,"later_key":1}"#);
+        assert_eq!(
+            s.quick_terminal_hotkey, "",
+            "a wrong type keeps the default"
+        );
+        assert_eq!(s.extra["later_key"], 1, "unknown keys are kept");
+        // Set is written and read back; empty is not written at all.
+        let dir = tempdir();
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(
+            text.contains("\"quick_terminal_hotkey\": \"ctrl-`\""),
+            "{text}"
+        );
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("quick_terminal_hotkey"), "{text}");
     }
 
     #[test]

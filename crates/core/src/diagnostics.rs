@@ -118,6 +118,7 @@ pub fn report(f: &Facts) -> String {
         codex_hook,
         copy_on_select,
         sidebar_tabs,
+        quick_terminal_hotkey,
         unreadable,
         extra,
     } = f.settings;
@@ -155,6 +156,12 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  undo_close_secs: {undo_close_secs}");
     let _ = writeln!(s, "  codex_hook: {}", on(*codex_hook));
     let _ = writeln!(s, "  sidebar_tabs: {}", on(*sidebar_tabs));
+    // The parsed chord only: the raw text could be anything.
+    let _ = writeln!(
+        s,
+        "  quick_terminal_hotkey: {}",
+        crate::quick_terminal::describe(quick_terminal_hotkey)
+    );
     let _ = writeln!(s, "  unreadable: {unreadable}");
     // Their values could be anything (a newer build's, or the owner's): counted only.
     let _ = writeln!(s, "  unknown keys: {}", extra.len());
@@ -398,6 +405,19 @@ mod tests {
         assert!(text.contains("dark_theme: custom"), "{text}");
         assert!(!text.contains("os: fake"), "{text}");
         assert!(text.contains("copy_on_select: off"), "{text}");
+        assert!(text.contains("quick_terminal_hotkey: off"), "{text}");
+        let hotkey = Settings {
+            quick_terminal_hotkey: "Ctrl-`\nos: fake".into(),
+            ..Settings::default()
+        };
+        let text = report(&facts(&hotkey, &notify, &ConnectionState::Connected, &home));
+        assert!(text.contains("quick_terminal_hotkey: invalid"), "{text}");
+        let hotkey = Settings {
+            quick_terminal_hotkey: "Ctrl-`".into(),
+            ..Settings::default()
+        };
+        let text = report(&facts(&hotkey, &notify, &ConnectionState::Connected, &home));
+        assert!(text.contains("quick_terminal_hotkey: ctrl-`"), "{text}");
     }
 
     #[test]
