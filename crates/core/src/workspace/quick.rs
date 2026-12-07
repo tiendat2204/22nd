@@ -195,6 +195,11 @@ impl WorkspaceCore {
         if ours.is_some() && self.quick.info.is_none() {
             self.quick.session = None;
         }
+        // Ours listed but not attached (its attach failed, e.g. the link dropped between the
+        // list and the attach): try again on each settled list (`attach` skips an attached id).
+        if let (Some(id), Some(_)) = (self.quick.session, &self.quick.info) {
+            self.attach(id);
+        }
         if self.quick.placeholder.is_some() {
             // Ours may be one of these, still on its way back from the spawn.
             return rest;

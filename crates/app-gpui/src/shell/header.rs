@@ -14,6 +14,10 @@
 //! a click opens `http://localhost:<port>` in the browser. It is the first thing to go in a
 //! narrow header: shown only while the title keeps its minimum width (core's
 //! [`ports_chip_fits`]).
+//!
+//! Copy mode (F3): while the pane is in copy mode a small `COPY` mark sits left of the status
+//! text (and of the ports chip), under the same rule: shown only while the title keeps its
+//! minimum width.
 
 use gpui::{
     div, px, AnyElement, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -48,6 +52,9 @@ use crate::kit::radius::RADIUS_SM;
 use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, status_mark};
 use crate::tab_status::pane_extras;
+
+/// The copy-mode mark's text (F3).
+pub const COPY_MARK: &str = "COPY";
 
 /// The widest a blocked message may be in a header, in points, and as a share of the header.
 pub const MSG_MAX_W: f32 = 260.0;
@@ -96,6 +103,8 @@ pub struct HeaderPlan {
     pub buttons: Vec<HeaderBtn>,
     /// The ports chip, when the session listens on a port and the header has room.
     pub ports: Option<PortsChip>,
+    /// The `COPY` mark, while the pane is in copy mode and the header has room (F3).
+    pub copy: Option<Rect>,
 }
 
 /// Plan the header of `session`'s pane in `head`.
@@ -199,6 +208,16 @@ pub fn plan_header(
             tip,
         })
     });
+    let copying = core.terminal(session).is_some_and(|t| t.copy.is_some());
+    let copy = copying
+        .then(|| m.width(COPY_MARK, status_style) + 2.0 * HEADER_CHIP_PAD_X)
+        .filter(|&w| ports_chip_fits(x - title_at, w, title_w))
+        .map(|w| {
+            let rect =
+                Rect::from_min_size(pos2(x - w, y - HEADER_CHIP_H / 2.0), vec2(w, HEADER_CHIP_H));
+            x = rect.min.x - HEADER_CHIP_GAP;
+            rect
+        });
     let room = x - title_at;
     let shown = if room > 0.0 {
         fit_width(m, &title, title_style, room)
@@ -219,6 +238,7 @@ pub fn plan_header(
         still: focused,
         buttons,
         ports,
+        copy,
     }
 }
 
@@ -338,6 +358,24 @@ pub fn header_element(
                 })
                 .tooltip(move |_, cx| super::tip(tip.clone(), cx))
                 .child(chip.text.clone())
+                .into_any_element(),
+        );
+    }
+    if let Some(r) = plan.copy {
+        let name = format!("hdr-{}-copy", pane.0);
+        out.push(
+            place(r)
+                .debug_selector(move || name.clone())
+                .rounded(px(RADIUS_SM))
+                .bg(hsla(theme.surface))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .font_family(MONO)
+                .text_size(px(HEADER_STATUS_SIZE))
+                .text_color(hsla(theme.fg))
+                .child(COPY_MARK)
                 .into_any_element(),
         );
     }

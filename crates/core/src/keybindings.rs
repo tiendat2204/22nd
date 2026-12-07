@@ -77,6 +77,7 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::MarkTabUnread, "mark_tab_unread"),
     (Command::ToggleSidebarTabs, "toggle_sidebar_tabs"),
     (Command::ToggleQuickTerminal, "toggle_quick_terminal"),
+    (Command::CopyMode, "copy_mode"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -455,6 +456,19 @@ impl Keymap {
         chord.map(mac_hint).unwrap_or_default()
     }
 
+    /// The command that `chord` runs (its effective chord or an alternative), if any.
+    pub fn command_on(&self, chord: Chord) -> Option<Command> {
+        self.bindings
+            .iter()
+            .find(|b| {
+                b.chord
+                    .iter()
+                    .chain(&b.alternatives)
+                    .any(|&c| same(c, chord))
+            })
+            .map(|b| b.command)
+    }
+
     /// What was wrong with the file, one item each.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -554,6 +568,7 @@ mod tests {
             "mark_tab_unread",
             "toggle_sidebar_tabs",
             "toggle_quick_terminal",
+            "copy_mode",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

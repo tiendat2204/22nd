@@ -12,8 +12,9 @@
 //! focused element, and only while that action is available there. So:
 //! - An item with a chord dispatches the very action the keymap binds that chord to (Copy,
 //!   Paste and Find are the terminal's own actions; Settings, the sidebar and the text size are
-//!   the commands), and every chord shown has ⌘: on macOS a ⌘ chord is never typed into a
-//!   PTY (`core::terminal::input::is_app_chord`), so no chord the terminal needs is taken.
+//!   the commands), and every chord shown has ⌘: on macOS a ⌘ chord is not typed into a
+//!   PTY (`core::terminal::input::is_app_chord`; G1's five text-editing chords are the
+//!   exception, and no menu item uses them), so no chord the terminal needs is taken.
 //! - The fire-once commands (`shell::fires_once`: Close Pane, Close Tab, Activity) dispatch
 //!   their own unbound actions ([`chordless_actions`]), which run the same command but show
 //!   no chord. With the window first this is caution, not need (the held-key interceptor

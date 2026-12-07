@@ -258,6 +258,10 @@ impl QuickView {
         let platform = Platform::CURRENT;
         let want = self.core.with_mut(|c| {
             let id = c.quick_session().filter(|_| !c.epoch_pending)?;
+            // A state and its view are made together (as the shell's panes): a state the core
+            // dropped (a new daemon lineage, where the same id may come back) never meets the
+            // older view, which holds the old lineage's backend.
+            let fresh = c.terminal(id).is_none();
             let prefs = c.prefs;
             let look = TermLook {
                 font_size: prefs.font_size,
@@ -269,12 +273,12 @@ impl QuickView {
             state.set_pane(t().pane, 1.0, pane_metrics(prefs.pane_style).pad);
             state.set_look(look);
             state.copy_on_select = prefs.copy_on_select;
-            Some((id, Arc::clone(&c.scoped)))
+            Some((id, Arc::clone(&c.scoped), fresh))
         });
         match want {
             None => self.term = None,
-            Some((id, _)) if self.session() == Some(id) => {}
-            Some((id, backend)) => {
+            Some((id, _, false)) if self.session() == Some(id) => {}
+            Some((id, backend, _)) => {
                 let core = self.core.clone();
                 let view = cx.new(|cx| TerminalView::in_core(core, backend, id, cx));
                 self.term = Some((id, view));
