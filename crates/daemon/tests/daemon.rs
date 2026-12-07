@@ -1816,3 +1816,31 @@ fn terminal_report_and_notices_reach_client_bounded() {
     // The session keeps at most 8, a connection queues at most 8.
     assert!((1..=8).contains(&notices), "{notices}");
 }
+
+/// F6: a port the session's shell listens on reaches an attached client as `Ports` (within a
+/// poll); a client attaching later gets the current set at once.
+#[cfg(target_os = "macos")]
+#[test]
+fn listening_port_reaches_attached_clients() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let d = Daemon::start();
+    let mut a = d.client();
+    let id = a.spawn(sh(&format!("nc -l 127.0.0.1 {port}; sleep 30")), SIZE);
+    a.attach(id);
+    a.wait_for("Ports with the listener", |m| match m {
+        DaemonMsg::Ports { session, ports } if *session == id && *ports == [port] => Some(()),
+        _ => None,
+    });
+    let mut b = d.client();
+    assert!(b.list().iter().any(|s| s.id == id));
+    b.attach(id);
+    let got = b.wait_for("Ports on attach", |m| match m {
+        DaemonMsg::Ports { session, ports } if *session == id => Some(ports.clone()),
+        _ => None,
+    });
+    assert_eq!(got, vec![port]);
+}

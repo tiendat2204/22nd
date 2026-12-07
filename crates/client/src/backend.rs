@@ -113,6 +113,11 @@ pub trait Backend: Send + Sync {
     fn report(&self, _id: SessionId) -> Option<SessionReport> {
         None
     }
+    /// The TCP ports the session's processes listen on, sorted, as last reported (the ports
+    /// chip). Empty when none, or when the backend does not track them (in process).
+    fn ports(&self, _id: SessionId) -> Vec<u16> {
+        Vec::new()
+    }
     /// Terminal notifications (OSC 9 / 777) received since the last call, oldest first.
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
         Vec::new()

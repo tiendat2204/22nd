@@ -32,6 +32,9 @@ pub struct Features {
     pub keybindings: bool,
     /// The selected worktree lists its tabs in the sidebar (F2; `Settings::sidebar_tabs`).
     pub sidebar_tabs: bool,
+    /// The pane header shows the session's listening TCP ports as a chip that opens
+    /// `http://localhost:<port>` (the daemon reports them; in process there are none).
+    pub ports_chip: bool,
 }
 
 impl Features {
@@ -49,6 +52,7 @@ impl Features {
         activity: false,
         keybindings: false,
         sidebar_tabs: false,
+        ports_chip: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -65,6 +69,7 @@ impl Features {
         activity: true,
         keybindings: true,
         sidebar_tabs: true,
+        ports_chip: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -109,7 +114,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..12)
+        let singles: Vec<Features> = (0..13)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -125,6 +130,7 @@ mod tests {
                     &mut f.activity,
                     &mut f.keybindings,
                     &mut f.sidebar_tabs,
+                    &mut f.ports_chip,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f
