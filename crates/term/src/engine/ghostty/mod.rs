@@ -167,6 +167,16 @@ impl GhosttyEngine {
             on_render_hold as *const c_void,
         )?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_RESET, on_reset as *const c_void)?;
+        // Replies a program gets back match alacritty's (engine/replies_tests.rs pins each one
+        // and the differences left).
+        self.set(
+            ffi::GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+            on_device_attributes as *const c_void,
+        )?;
+        self.set(
+            ffi::GHOSTTY_TERMINAL_OPT_XTVERSION,
+            on_xtversion as *const c_void,
+        )?;
 
         // Values go by pointer; the library copies them.
         let lines: usize = crate::scrollback_lines();
@@ -189,6 +199,9 @@ impl GhosttyEngine {
         let bg = color(palette::DEFAULT_BG);
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, ptr_of(&fg))?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, ptr_of(&bg))?;
+        // The cursor colour only answers OSC 12 (`Screen` carries none): alacritty's answer
+        // is the default foreground (`alacritty::default_color`).
+        self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, ptr_of(&fg))?;
 
         if fresh {
             // The limit below reaches "all initialized screens" (terminal.h), so make the
@@ -541,6 +554,48 @@ const _: ffi::GhosttyTerminalTitleChangedFn = Some(on_title);
 const _: ffi::GhosttyTerminalWritePtyFn = Some(on_write_pty);
 const _: ffi::GhosttyTerminalRenderHoldFn = Some(on_render_hold);
 const _: ffi::GhosttyTerminalResetFn = Some(on_reset);
+const _: ffi::GhosttyTerminalDeviceAttributesFn = Some(on_device_attributes);
+const _: ffi::GhosttyTerminalXtversionFn = Some(on_xtversion);
+
+/// DA2's firmware version: alacritty_terminal's own version as a number (0.26.0 is 2600,
+/// `version_number` in its term/mod.rs). replies_tests compares with a live alacritty reply,
+/// so an alacritty upgrade that changes it fails there.
+const DA2_FIRMWARE: u16 = 2600;
+
+/// What XTVERSION (`CSI > q`) reports. alacritty does not answer it, but libghostty-vt always
+/// does (an empty string reports "libghostty", terminal.h), so it names this app.
+const XTVERSION: &[u8] = b"22nd";
+
+/// DA1 and DA2 as alacritty_terminal 0.26 sends them (term/mod.rs `identify_terminal`):
+/// `CSI ? 6 c` (a VT102, no feature codes) and `CSI > 0 ; 2600 ; 1 c`. DA3 (`CSI = c`), which
+/// alacritty leaves unanswered, cannot be silenced here: it reports unit ID 0.
+unsafe extern "C" fn on_device_attributes(
+    _: ffi::GhosttyTerminal,
+    _: *mut c_void,
+    out: *mut ffi::GhosttyDeviceAttributes,
+) -> bool {
+    // SAFETY: the library passes its own (zeroed) struct, valid for this call.
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return false;
+    };
+    out.primary.conformance_level = ffi::GHOSTTY_DA_CONFORMANCE_VT102 as u16;
+    out.primary.num_features = 0;
+    out.secondary = ffi::GhosttyDeviceAttributesSecondary {
+        device_type: ffi::GHOSTTY_DA_DEVICE_TYPE_VT100 as u16,
+        firmware_version: DA2_FIRMWARE,
+        rom_cartridge: 1,
+    };
+    out.tertiary.unit_id = 0;
+    true
+}
+
+unsafe extern "C" fn on_xtversion(_: ffi::GhosttyTerminal, _: *mut c_void) -> ffi::GhosttyString {
+    // Static bytes: valid well past the callback's return, as the library requires.
+    ffi::GhosttyString {
+        ptr: XTVERSION.as_ptr(),
+        len: XTVERSION.len(),
+    }
+}
 
 /// Run `f` with the callback state, swallowing a panic.
 ///
