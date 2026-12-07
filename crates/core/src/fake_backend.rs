@@ -57,6 +57,8 @@ pub struct FakeBackend {
     pub detail_threads: Mutex<Vec<std::thread::ThreadId>>,
     /// What `report` answers per session (`set_report`).
     pub reports: Mutex<BTreeMap<SessionId, SessionReport>>,
+    /// What `ports` answers per session (`set_ports`).
+    pub ports: Mutex<BTreeMap<SessionId, Vec<u16>>>,
     /// Notices `take_notices` hands out next (`push_notice`).
     pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
     /// When set, `park` and `unpark` fail (after recording the call).
@@ -106,6 +108,11 @@ impl FakeBackend {
     /// Session `id`'s report from now on (as if the daemon sent it).
     pub fn set_report(&self, id: SessionId, report: SessionReport) {
         lock(&self.reports).insert(id, report);
+    }
+
+    /// Session `id`'s listening ports from now on (as if the daemon sent `Ports`).
+    pub fn set_ports(&self, id: SessionId, ports: Vec<u16>) {
+        lock(&self.ports).insert(id, ports);
     }
 
     /// Queue a notice from session `id` for the next `take_notices`.
@@ -256,6 +263,10 @@ impl Backend for FakeBackend {
         lock(&self.reports).get(&id).cloned()
     }
 
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        lock(&self.ports).get(&id).cloned().unwrap_or_default()
+    }
+
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
         std::mem::take(&mut *lock(&self.notices))
     }
@@ -372,6 +383,13 @@ impl Backend for ScopedFake {
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         self.check().ok()?;
         self.inner.report(id)
+    }
+
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        if self.check().is_err() {
+            return Vec::new();
+        }
+        self.inner.ports(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
