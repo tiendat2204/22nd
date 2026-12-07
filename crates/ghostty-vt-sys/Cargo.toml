@@ -1,0 +1,19 @@
+[package]
+name = "twenty2nd-ghostty-vt-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "FFI to libghostty-vt 1.0.2 (Ghostty, MIT): committed bindings, static link with `link`"
+publish = false
+links = "ghostty-vt"
+
+[lib]
+name = "twenty2nd_ghostty_vt_sys"
+
+[features]
+# Link the static libghostty-vt.a from GHOSTTY_VT_PREFIX (default ~/.cache/22nd-ghostty/vt-1.0.2),
+# made by scripts/ghostty/build-libghostty-vt.sh. Off by default: without it nothing needs Zig.
+link = []
+
+[lints]
+workspace = true
