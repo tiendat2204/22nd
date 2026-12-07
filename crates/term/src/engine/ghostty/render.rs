@@ -140,11 +140,11 @@ pub(super) fn remember(e: &GhosttyEngine) {
 
 /// Snapshots return the screen [`remember`] kept (a hold is active), not the live one.
 ///
-/// The hook for the history code (GE6): while this is true, `rows_scrolled` should report the
+/// The hook for the history code (GE6): while this is true, `shown_rows_scrolled` reports the
 /// count from when the hold began, so `screen_counted()` pairs the kept screen with its own
-/// count. Record that count in `GhosttyEngine::remember_released`, which runs right before
-/// every hold.
-#[cfg_attr(not(test), allow(dead_code))] // read by GE6's rows_scrolled
+/// count (`rows_scrolled` stays live). That count is recorded in
+/// `GhosttyEngine::remember_released`, which runs right before every hold.
+#[cfg_attr(not(test), allow(dead_code))] // read by GE6's shown_rows_scrolled
 pub(super) fn holding(e: &GhosttyEngine) -> bool {
     e.sync_deadline().is_some() && e.render.inner.borrow().released.is_some()
 }

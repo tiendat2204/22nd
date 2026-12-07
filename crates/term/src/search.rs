@@ -223,7 +223,9 @@ fn search_chunked_probe(
     cancelled: &dyn Fn() -> bool,
     copied: &dyn Fn(usize),
 ) -> Option<(Vec<Match>, u64)> {
-    // Read under the engine lock: the engine updates the count under it too.
+    // Read under the engine lock: the engine updates the count under it too. The live count,
+    // as the rows copied are live also during a hold (not the shown one, which goes with
+    // snapshots).
     let position = |engine: &dyn TermEngine| engine.rows_scrolled();
     let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
     if needle.is_empty() {
@@ -251,8 +253,9 @@ fn search_chunked_probe(
             // a margin so a kept match never ends on a cut chunk's last row.
             let overlap = (2 * needle.len()).div_ceil(cols) + 2;
             let rows = (chunk_cells / cols).max(overlap + 2);
-            // Rows pushed into history since the last chunk moved `end` up by as much.
-            let pushed = now.wrapping_sub(prev).min(i32::MAX as u64 / 2) as i32;
+            // Rows pushed into history since the last chunk moved `end` up by as much (a
+            // taller resize pulls rows back out: the count goes down and `end` moves down).
+            let pushed = rows_between(prev, now);
             let shift = |r: i32| r.saturating_sub(pushed);
             let e = if e == i32::MAX { e } else { shift(e) };
             let keep_above = cut.map(shift);
@@ -265,7 +268,7 @@ fn search_chunked_probe(
         end = chunk.next;
         cut = chunk.cut;
         // Into the first chunk's coordinates (rows pushed since then moved these up).
-        let delta = now.wrapping_sub(first).min(i32::MAX as u64 / 2) as i32;
+        let delta = rows_between(first, now);
         let mut found = Vec::new();
         for raw in &chunk.lines {
             match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
@@ -289,6 +292,13 @@ fn search_chunked_probe(
     Some((out, base.unwrap_or(prev)))
 }
 
+/// The rows-scrolled count's change from `from` to `to`, signed (a taller resize lowers the
+/// count) and clamped so shifting a line by it cannot overflow.
+fn rows_between(from: u64, to: u64) -> i32 {
+    let half = i64::from(i32::MAX) / 2;
+    (to as i64).wrapping_sub(from as i64).clamp(-half, half) as i32
+}
+
 /// `line`, live-relative when the rows-scrolled count was `base` (mod 2^32), relative to the
 /// live screen now that the count is `now`: the rows scrolled since moved it up as many lines.
 /// A `base` ahead of `now` (from a count that restarted, e.g. across a takeover) moves it down.
@@ -299,7 +309,8 @@ pub(crate) fn line_now(line: i32, base: u32, now: u64) -> i32 {
 
 /// The primary screen's viewport in absolute rows: row `n` is the `n`th row the screen ever
 /// had, counted with the engine's [`rows_scrolled`](TermEngine::rows_scrolled) count, so output does not
-/// move it. Keeps what callers need of the engine as plain numbers.
+/// move it. Keeps what callers need of the engine as plain numbers. All live (also during a
+/// hold): the count, history, offset and cursor go together.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Viewport {
@@ -827,6 +838,62 @@ mod tests {
                     });
                     assert!(r.is_none());
                     assert_eq!(checks.get(), 4, "asked before every chunk, stopped at once");
+                }
+
+                /// Branch review M3: a taller resize between two chunks pulls rows back out of
+                /// history, so the rows-scrolled count goes down. The search still finds every
+                /// older match, at lines that name the same text relative to its base.
+                #[test]
+                fn a_resize_that_lowers_the_count_between_chunks_keeps_older_matches() {
+                    let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let before = lock(&t).rows_scrolled();
+                    let chunks = std::cell::Cell::new(0);
+                    let (m, base) = search_chunked(&t, "foo", o(true), 10 * 40, &|| {
+                        chunks.set(chunks.get() + 1);
+                        if chunks.get() == 3 {
+                            lock(&t).resize(Size { cols: 40, rows: 30 });
+                        }
+                        false
+                    })
+                    .unwrap();
+                    let now = lock(&t).rows_scrolled();
+                    assert!(now < before, "the taller screen lowered the count");
+                    assert_eq!(base, before);
+                    let found: Vec<String> = m
+                        .iter()
+                        .map(|m| row_text(&**lock(&t), line_now(m.line, base as u32, now)))
+                        .collect();
+                    let want: Vec<String> = (0..300).map(|i| format!("foo {i}")).collect();
+                    assert_eq!(found, want);
+                    assert!(chunks.get() > 3, "the resize landed between chunks");
+                }
+
+                /// Branch review M1: a search while a synchronized update holds output back
+                /// reads the live rows, and its base is the live count that goes with them
+                /// (Ghostty parses held output at once; alacritty leaves it unparsed), so its
+                /// anchors still name the same text once the hold ends.
+                #[test]
+                fn a_search_during_a_hold_pairs_live_lines_with_the_live_count() {
+                    let text: String = (0..30).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let more: String = (0..15).map(|i| format!("bar {i}\r\n")).collect();
+                    lock(&t).write(format!("\x1b[?2026h{more}").as_bytes());
+                    assert!(lock(&t).sync_deadline().is_some(), "the hold is open");
+                    let (m, base) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
+                    {
+                        let e = lock(&t);
+                        assert_eq!(base, e.rows_scrolled(), "the base is the live count");
+                        assert!(e.history_size() as u64 <= e.rows_scrolled(), "live history");
+                    }
+                    lock(&t).end_sync();
+                    let now = lock(&t).rows_scrolled();
+                    let found: Vec<String> = m
+                        .iter()
+                        .map(|m| row_text(&**lock(&t), line_now(m.line, base as u32, now)))
+                        .collect();
+                    let want: Vec<String> = (0..30).map(|i| format!("foo {i}")).collect();
+                    assert_eq!(found, want);
                 }
 
                 #[test]

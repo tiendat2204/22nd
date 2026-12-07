@@ -143,7 +143,6 @@ fn hook_block(tool: Tool) -> String {
       _22_notify=
       IFS= read -r _22_notify < "$_22_f" || :
       if [ -n "$_22_notify" ]; then
-        _22_on=1
         set -- -c "notify=$_22_notify" "$@"
       fi
     fi

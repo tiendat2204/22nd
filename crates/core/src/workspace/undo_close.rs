@@ -1,8 +1,6 @@
 //! Undo Close (R1 pure part, R5 flow): a closed pane or tab whose session the daemon parked
 //! can be reopened with ⇧⌘T until its deadline (`Settings::undo_close_secs`). Off
 //! (`Features::undo_close`): closing kills as today.
-//!
-//! Scaffold (A0): the entry points, no-ops; R1 / R5 fill them (acting only with the flag on).
 
 use std::path::PathBuf;
 use std::sync::Arc;

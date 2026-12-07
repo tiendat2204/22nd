@@ -106,7 +106,19 @@ pub(crate) trait TermEngine: Send {
     /// [`resize`](Self::resize) keeps the cursor's row exact (rows a resize pushes into or
     /// pulls out of history are counted); a width change reflows rows, so lines well above the
     /// cursor may shift.
+    ///
+    /// Always the live count: it pairs with [`row`](Self::row), [`wraps`](Self::wraps),
+    /// [`history_size`](Self::history_size), [`cursor_line`](Self::cursor_line) and
+    /// [`display_offset`](Self::display_offset), also during a hold. Pair a
+    /// [`snapshot`](Self::snapshot) with [`shown_rows_scrolled`](Self::shown_rows_scrolled).
     fn rows_scrolled(&self) -> u64;
+    /// The count that pairs with [`snapshot`](Self::snapshot): during a hold on an engine
+    /// whose snapshot keeps the screen from before it (Ghostty), the count kept with that
+    /// screen; otherwise [`rows_scrolled`](Self::rows_scrolled). alacritty leaves held bytes
+    /// unparsed, so its live count is the shown one.
+    fn shown_rows_scrolled(&self) -> u64 {
+        self.rows_scrolled()
+    }
     /// Bumped when rows moved by an amount the engine could not count (alacritty: a resize on
     /// the alternate screen with the primary history at its cap): absolute rows taken from
     /// [`rows_scrolled`](Self::rows_scrolled) before name other rows now. Prompt marks are

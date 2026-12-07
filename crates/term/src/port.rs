@@ -302,9 +302,9 @@ impl<P: PtyPort> PortSession<P> {
         search::search_term_until(&self.term, query, opts, cancelled)
     }
 
-    /// Rows ever scrolled into history; see `Session::scrolled_rows`.
+    /// Rows ever scrolled into history, as the screen shows them; see `Session::scrolled_rows`.
     pub fn scrolled_rows(&self) -> u64 {
-        lock(&self.term).rows_scrolled()
+        lock(&self.term).shown_rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size).
@@ -321,7 +321,7 @@ impl<P: PtyPort> PortSession<P> {
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (term.snapshot(), term.rows_scrolled())
+        (term.snapshot(), term.shown_rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when

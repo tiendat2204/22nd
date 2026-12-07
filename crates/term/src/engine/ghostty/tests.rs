@@ -447,30 +447,41 @@ fn row_reads_a_cluster_as_one_wide_cell_from_history() {
     assert_eq!(row_text(&e, line - 1), "", "above history: nothing");
 }
 
-/// Controller note (GE5 review): during a synchronized-update hold the session shows the
-/// screen from before it, so the count stays where it was when the hold began (the library
-/// parses held output at once) and catches up when the hold ends.
+/// Controller note (GE5 review), branch review M1: during a synchronized-update hold the
+/// session shows the screen from before it, so the shown count stays where it was when the
+/// hold began and catches up when the hold ends. The library parses held output at once, so
+/// `rows_scrolled` is the live count, which goes with the live rows and history.
 #[test]
-fn rows_scrolled_holds_still_during_a_synchronized_update() {
+fn shown_count_holds_still_during_a_synchronized_update() {
     let cat = |parts: &[&[u8]]| parts.concat();
+    let counts = |e: &GhosttyEngine| (e.shown_rows_scrolled(), e.rows_scrolled());
     let mut e = make(20, 10);
     e.write(&lines(0..30));
-    assert_eq!(e.rows_scrolled(), 21);
+    assert_eq!(counts(&e), (21, 21));
     e.write(&cat(&[b"\x1b[?2026h", &lines(30..40)]));
     assert!(e.sync_deadline().is_some());
-    assert_eq!(e.rows_scrolled(), 21, "held: the count at the hold's start");
+    assert_eq!(
+        counts(&e),
+        (21, 31),
+        "held: shown at the hold's start, live parsed"
+    );
     e.write(&lines(40..45));
-    assert_eq!(e.rows_scrolled(), 21);
+    assert_eq!(counts(&e), (21, 36));
     assert_eq!(e.history_size(), 36, "parsed all the same");
+    assert_eq!(
+        e.rows_scrolled(),
+        e.history_size() as u64,
+        "live count, live history"
+    );
     e.end_sync();
-    assert_eq!(e.rows_scrolled(), 36, "released by the deadline");
+    assert_eq!(counts(&e), (36, 36), "released by the deadline");
     // Rows before the start in the same write count; released by the program.
     e.write(&cat(&[&lines(45..47), b"\x1b[?1;2026h", &lines(47..50)]));
     assert!(e.sync_deadline().is_some());
-    assert_eq!(e.rows_scrolled(), 38);
+    assert_eq!(counts(&e), (38, 41));
     e.write(b"\x1b[?2026l");
-    assert_eq!(e.rows_scrolled(), 41);
-    // Back-to-back frames in one write: frozen at the last start.
+    assert_eq!(counts(&e), (41, 41));
+    // Back-to-back frames in one write: the shown count is frozen at the last start.
     e.write(&cat(&[
         b"\x1b[?2026h",
         &lines(50..52),
@@ -479,14 +490,14 @@ fn rows_scrolled_holds_still_during_a_synchronized_update() {
         b"\x1b[?2026h",
         &lines(54..56),
     ]));
-    assert_eq!(e.rows_scrolled(), 45);
+    assert_eq!(counts(&e), (45, 47));
     e.end_sync();
-    assert_eq!(e.rows_scrolled(), 47);
+    assert_eq!(counts(&e), (47, 47));
     assert_eq!(e.scroll_epoch(), 0);
 }
 
-/// The hold start is found across writes (`SyncStart`), and the screen and count kept for the
-/// hold are taken at the same point: right before its final byte.
+/// The hold start is found across writes (`SyncStart`), and the screen and shown count kept
+/// for the hold are taken at the same point: right before its final byte.
 #[test]
 fn hold_start_across_writes_keeps_screen_and_count_together() {
     let cat = |parts: &[&[u8]]| parts.concat();
@@ -496,12 +507,17 @@ fn hold_start_across_writes_keeps_screen_and_count_together() {
     e.write(&cat(&[&lines(30..33), b"\x1b[?20"]));
     e.write(&cat(&[b"26h", &lines(33..40)]));
     assert!(e.sync_deadline().is_some());
-    assert_eq!(e.rows_scrolled(), 24, "the count right before the hold");
+    assert_eq!(
+        e.shown_rows_scrolled(),
+        24,
+        "the count right before the hold"
+    );
     let kept = e.snapshot();
     assert_eq!(text(&kept, 0), "line 24");
     assert_eq!(e.history_size(), 31, "parsed all the same");
+    assert_eq!(e.rows_scrolled(), 31, "the live count");
     e.end_sync();
-    assert_eq!(e.rows_scrolled(), 31);
+    assert_eq!((e.shown_rows_scrolled(), e.rows_scrolled()), (31, 31));
     assert_eq!(text(&e.snapshot(), 0), "line 31");
     assert_eq!(e.scroll_epoch(), 0);
 }
