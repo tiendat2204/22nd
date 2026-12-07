@@ -406,6 +406,11 @@ fn query_replies_match_alacritty() {
             b"\x1bc\x1b]4;1;?\x07".to_vec(),
             colour("4;1", palette::indexed(1), "\x07"),
         ),
+        (
+            "OSC 12 after RIS",
+            b"\x1bc\x1b]12;?\x07".to_vec(),
+            colour("12", fg, "\x07"),
+        ),
         // Queries neither answers:
         // ENQ: vte ansi.rs:1306 (unhandled); OPT_ENQUIRY unset (terminal.h:2061-2067).
         ("ENQ", b"\x05".to_vec(), Vec::new()),
@@ -421,9 +426,26 @@ fn query_replies_match_alacritty() {
         // Clipboard read: refused by alacritty's default `Osc52::OnlyCopy` (term/mod.rs:
         // 1726-1730, 369-380); OPT_CLIPBOARD_READ unset (terminal.h:2499-2507).
         ("OSC 52 read", b"\x1b]52;c;?\x07".to_vec(), Vec::new()),
-        // Requests of DCS: vte ansi.rs:1311-1326 (`hook` unhandled) — DECRQSS and XTGETTCAP
-        // are not pinned here: the 1.0.2 headers do not say what Ghostty answers (see the
-        // GE10 report).
+        // Kitty keyboard query: alacritty answers only with `kitty_keyboard` on
+        // (term/mod.rs:1275-1285), off in our config (default false, term/mod.rs:356-367).
+        // libghostty-vt implements the protocol with no option to turn it off (terminal.h
+        // only reads its flags, 2719-2723) and answers `CSI ? <flags> u`; `on_write_pty`
+        // drops that answer (`kitty_reply`), also after a push and among other replies.
+        ("CSI ? u", b"\x1b[?u".to_vec(), Vec::new()),
+        (
+            "CSI ? u after a push",
+            b"\x1b[>1u\x1b[?u".to_vec(),
+            Vec::new(),
+        ),
+        (
+            "CSI ? u among others",
+            b"\x1b[c\x1b[?u\x1b[5n".to_vec(),
+            b"\x1b[?6c\x1b[0n".to_vec(),
+        ),
+        // XTGETTCAP for `TN`: alacritty answers no DCS request (vte ansi.rs:1311-1326, `hook`
+        // unhandled); with OPT_TERMINFO_NAME unset Ghostty "[doesn't] report anything for an
+        // XTGETTCAP TN query" (terminal.h:2483-2496).
+        ("XTGETTCAP TN", b"\x1bP+q544E\x1b\\".to_vec(), Vec::new()),
     ];
     for (name, input, expected) in &cases {
         let (a, g) = both(input);
@@ -467,16 +489,6 @@ fn query_replies_match_alacritty() {
             b"\x1b[8;24;80t".to_vec(),
             Vec::new(),
         ),
-        // Kitty keyboard query: alacritty answers only with `kitty_keyboard` on
-        // (term/mod.rs:1275-1285), off in our config (default false, term/mod.rs:356-367).
-        // libghostty-vt implements the protocol with no option to turn it off (terminal.h
-        // only reads its flags, 2719-2723), so it reports flags 0.
-        (
-            "CSI ? u",
-            b"\x1b[?u".to_vec(),
-            Vec::new(),
-            b"\x1b[?0u".to_vec(),
-        ),
         // Mode 2027 (grapheme clusters): unknown to alacritty (term/mod.rs:2086, 0);
         // Ghostty implements it (modes.h:90, GE5), off by default (2).
         (
@@ -484,6 +496,19 @@ fn query_replies_match_alacritty() {
             b"\x1b[?2027$p".to_vec(),
             b"\x1b[?2027;0$y".to_vec(),
             b"\x1b[?2027;2$y".to_vec(),
+        ),
+        // Pinned on purpose: a program that sets ?2027h gets grapheme-cluster widths on
+        // Ghostty only. alacritty ignores the mode and lays the ZWJ family out as three wide
+        // characters (each ZWJ joins the cell before it, term/mod.rs:1069-1086), so the cursor
+        // ends at column 7; Ghostty puts the cluster in one wide cell (GE5's
+        // `mode_2027_cluster_is_one_wide_cell`), column 3.
+        (
+            "?2027h cluster width",
+            "\x1b[?2027h\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\x1b[6n"
+                .as_bytes()
+                .to_vec(),
+            b"\x1b[1;7R".to_vec(),
+            b"\x1b[1;3R".to_vec(),
         ),
         // Cursor report in origin mode: alacritty reports the absolute row (term/mod.rs:1339-1341
         // reads the grid cursor; `goto` added the region's top, 1161-1168). Ghostty reports
@@ -518,5 +543,21 @@ fn query_replies_match_alacritty() {
         let (a, g) = both(input);
         assert_eq!(show(&a), show(alacritty), "{name}: on alacritty");
         assert_eq!(show(&g), show(ghostty), "{name}: on ghostty");
+    }
+
+    // DECRQSS for SGR (`DCS $ q m ST`): alacritty answers no DCS request (vte
+    // ansi.rs:1311-1326). The 1.0.2 headers do not say what Ghostty answers (xterm's form
+    // would be `DCS 1 $ r 0 m ST`). CAPTURE ON THE MAC: this fails with Ghostty's actual
+    // bytes; pin them in DECRQSS_ON_GHOSTTY (or filter them, if they must match alacritty)
+    // and update the GE10 report. Last in the test, so every row above has run first.
+    const DECRQSS_ON_GHOSTTY: Option<&[u8]> = None;
+    let (a, g) = both(b"\x1bP$qm\x1b\\");
+    assert_eq!(show(&a), "", "DECRQSS on alacritty");
+    match DECRQSS_ON_GHOSTTY {
+        Some(want) => assert_eq!(show(&g), show(want), "DECRQSS on ghostty"),
+        None => panic!(
+            "DECRQSS on ghostty: capture on the Mac and pin in DECRQSS_ON_GHOSTTY: \"{}\"",
+            show(&g)
+        ),
     }
 }

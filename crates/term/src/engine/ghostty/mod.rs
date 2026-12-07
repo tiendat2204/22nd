@@ -651,8 +651,12 @@ unsafe extern "C" fn on_write_pty(
     // SAFETY: `ud` is our USERDATA; `data[..len]` is valid for this call and copied.
     unsafe {
         with_effects(ud, |fx| {
-            fx.sink
-                .pty_write(std::slice::from_raw_parts(data, len).to_vec())
+            let bytes = std::slice::from_raw_parts(data, len);
+            // alacritty does not announce the kitty keyboard protocol; neither do we here.
+            let kept = super::kitty_reply::drop_kitty_keyboard_reports(bytes);
+            if !kept.is_empty() {
+                fx.sink.pty_write(kept.into_owned())
+            }
         })
     }
 }
