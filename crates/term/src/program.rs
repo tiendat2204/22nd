@@ -138,6 +138,10 @@ pub struct Records {
     seen_7501: bool,
     /// Bumped on every update; the smallest `touched` is the least recently updated record.
     clock: u64,
+    /// `(seq, touched)` of the newest live root record a prompt or exit dropped. Without a
+    /// root, [`view`](Self::view) skips descendant Error records not newer than it: they were
+    /// already outranked by that root and must not resurface once it is gone.
+    dropped_root: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -171,8 +175,12 @@ impl Records {
 
     /// OSC 133;A: a prompt is back, so live records (idle, working, blocked) end.
     pub fn on_prompt(&mut self) {
-        self.entries
-            .retain(|e| matches!(e.rec.state, ProgramState::Done | ProgramState::Error));
+        let live = |e: &Entry| !matches!(e.rec.state, ProgramState::Done | ProgramState::Error);
+        if let Some(root) = self.entries.iter().find(|e| e.rec.id.is_none() && live(e)) {
+            let stamp = (root.seq, root.touched);
+            self.dropped_root = self.dropped_root.max(Some(stamp));
+        }
+        self.entries.retain(|e| !live(e));
     }
 
     /// The child exited: as [`on_prompt`](Self::on_prompt).
@@ -184,6 +192,7 @@ impl Records {
     pub fn reset(&mut self) {
         self.entries.clear();
         self.seen_7501 = false;
+        self.dropped_root = None;
     }
 
     /// OSC 9;4, mapped to the root record until any 7501 report was applied.
@@ -223,6 +232,8 @@ impl Records {
     /// always, one in error only when it reported after the root did. `on_prompt` / `on_exit`
     /// keep Error records, so an old child error must not outrank a root that has since moved
     /// on (e.g. reported working again). A shown descendant without a title takes the root's.
+    /// Without a root, a descendant error not newer than the live root the last prompt / exit
+    /// dropped stays hidden, for the same reason (X1a).
     pub fn view(&self) -> Option<ProgramView> {
         let key = |e: &Entry| (urgency(e.rec.state), e.seq, e.touched);
         let root = self.entries.iter().find(|e| e.rec.id.is_none());
@@ -239,7 +250,15 @@ impl Records {
                 .filter(|e| urgency(e.rec.state) > urgency(root.rec.state))
                 .max_by_key(|e| key(e))
                 .unwrap_or(root),
-            None => self.entries.iter().max_by_key(|e| key(e))?,
+            None => self
+                .entries
+                .iter()
+                .filter(|e| {
+                    !(e.rec.id.is_some()
+                        && e.rec.state == ProgramState::Error
+                        && Some((e.seq, e.touched)) <= self.dropped_root)
+                })
+                .max_by_key(|e| key(e))?,
         };
         let r = &e.rec;
         Some(ProgramView {
@@ -1184,6 +1203,61 @@ mod tests {
         let v = r.view().unwrap();
         assert_eq!(v.state, ProgramState::Blocked);
         assert_eq!(v.title.as_deref(), Some("question"));
+    }
+
+    #[test]
+    fn prompt_clears_stale_child_error() {
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 1);
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 2);
+        assert_eq!(r.view().unwrap().state, ProgramState::Working);
+        // The prompt drops the root; the child's Error is older than it, so it does not show
+        // (the record itself is kept, as the spec asks).
+        r.on_prompt();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.view(), None);
+        // Same on exit.
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 1);
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 2);
+        r.on_exit();
+        assert_eq!(r.view(), None);
+    }
+
+    #[test]
+    fn child_error_after_the_prompt_still_shows() {
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 1);
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 2);
+        r.on_prompt();
+        assert_eq!(r.view(), None);
+        // A child Error reported after the prompt shows.
+        let mut test = rec(Some("test"), ProgramState::Error);
+        test.msg = Some("failed".into());
+        r.apply(Report::Set(test), 3);
+        let v = r.view().unwrap();
+        assert_eq!(v.state, ProgramState::Error);
+        assert_eq!(v.msg.as_deref(), Some("failed"));
+        // The stale child reporting its Error again shows too.
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 1);
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 2);
+        r.on_prompt();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 3);
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
+        // A child Error newer than the dropped root was showing before the prompt and keeps
+        // showing after it.
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 1);
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 2);
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
+        r.on_prompt();
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
+        // Without a root at the prompt, a child Error is not stale.
+        let mut r = Records::default();
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 1);
+        r.on_prompt();
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
     }
 
     /// xorshift64*: deterministic, no extra dev-dependency.

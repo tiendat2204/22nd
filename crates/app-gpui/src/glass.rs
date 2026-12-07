@@ -4,8 +4,8 @@
 //! the other way round when it goes; a failure latches Glass off for the run and hides the
 //! Settings row). The platform side is [`MacVibrancy`] (spike 3: our own
 //! `NSVisualEffectView`, material Sidebar, under gpui's view, with gpui's `Transparent`
-//! window background); the shell takes it, and the Dock icon sink, from [`Desktop`], which
-//! tests replace with fakes.
+//! window background); the shell takes it, and the Dock icon and badge sinks, from [`Desktop`],
+//! which tests replace with fakes.
 //!
 //! Under Glass the chrome is the theme's `bg` at [`glass_alpha`] (168 in 22nd Dark, 140 in
 //! Light), the alpha at which every UI text colour still reads over every measured material
@@ -23,14 +23,18 @@ pub use twenty2nd_design::glass::{glass_alpha, glass_backdrop, glass_materials};
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::Rgba;
 
-use crate::app_icon::{DockIcon, NoIcon};
+use crate::app_icon::{BadgeSink, DockBadge, DockIcon, NoBadge, NoIcon};
 
-/// The platform pieces the shell drives: the blur under the window and the Dock icon.
+/// The platform pieces the shell drives: the blur under the window, the Dock icon and the
+/// Dock badge.
 #[derive(Clone)]
 pub struct Desktop {
     /// Makes the window's blur (one per shell).
     pub vibrancy: Rc<dyn Fn() -> Box<dyn Vibrancy<Surface = Window>>>,
     pub icon: Rc<RefCell<dyn IconSink<Ctx = ()>>>,
+    /// Rex adopt (G2, X1g): where the Dock badge's count goes; the shell attaches it to the
+    /// pump's [`crate::app_icon::Badge`] when it starts.
+    pub badge: Rc<RefCell<dyn BadgeSink>>,
 }
 
 impl Global for Desktop {}
@@ -41,14 +45,16 @@ impl Desktop {
         Desktop {
             vibrancy: Rc::new(|| Box::new(MacVibrancy)),
             icon: Rc::new(RefCell::new(DockIcon)),
+            badge: Rc::new(RefCell::new(DockBadge)),
         }
     }
 
-    /// Nothing reaches AppKit: the effect "applies" without a view, no icon is set.
+    /// Nothing reaches AppKit: the effect "applies" without a view, no icon or badge is set.
     pub fn inert() -> Desktop {
         Desktop {
             vibrancy: Rc::new(|| Box::new(InertVibrancy)),
             icon: Rc::new(RefCell::new(NoIcon)),
+            badge: Rc::new(RefCell::new(NoBadge)),
         }
     }
 

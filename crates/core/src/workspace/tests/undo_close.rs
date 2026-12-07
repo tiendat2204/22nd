@@ -14,6 +14,7 @@ use super::rig::Rig;
 use crate::commands::Command;
 use crate::fake_backend::{lock, Call};
 use crate::features::Features;
+use crate::models::status::Notice;
 use crate::workspace::commands::lock_settings;
 use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::panes::{Dir, Node};
@@ -208,6 +209,40 @@ fn undo_twice_walks_back() {
     assert_eq!(tabs(&r), all);
     r.run(Command::UndoClose);
     assert_eq!(r.message(), "Nothing to undo");
+}
+
+/// X1c: the undo notices ("Closed … — ⇧⌘T to undo", "Nothing to undo", "… is gone") are
+/// neutral Info in the status line; any other message (here "attach failed") stays a Warning.
+#[test]
+fn undo_notices_are_info_and_other_messages_stay_warnings() {
+    let mut r = rig();
+    let notices = |r: &Rig| {
+        let model = r.core.sidebar_model();
+        r.core.status_model(&model).notices
+    };
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    let closed = r.message().to_owned();
+    assert!(closed.starts_with("Closed "), "{closed}");
+    assert_eq!(notices(&r), vec![Notice::Info(closed)]);
+    r.undo();
+    r.run(Command::UndoClose);
+    assert_eq!(notices(&r), vec![Notice::Info("Nothing to undo".into())]);
+    // Any other writer of `message` replaces it, and is a Warning again.
+    r.core.message = Some("attach failed: boom".into());
+    assert_eq!(
+        notices(&r),
+        vec![Notice::Warning("attach failed: boom".into())]
+    );
+    // Expired: "… is gone" is Info too.
+    lock_settings(&r.core.settings).undo_close_secs = 1;
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    r.core.expire_undo(Instant::now() + Duration::from_secs(2));
+    r.run(Command::UndoClose);
+    let gone = r.message().to_owned();
+    assert!(gone.ends_with(" is gone"), "{gone}");
+    assert_eq!(notices(&r), vec![Notice::Info(gone)]);
 }
 
 #[test]

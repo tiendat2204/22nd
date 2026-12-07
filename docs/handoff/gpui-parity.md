@@ -4,16 +4,24 @@ The plan's parity checklist (`docs/superpowers/plans/2026-12-06-gpui-p2-app.md`,
 checklist") with a result for each row. It is the sign-off sheet for switching the macOS daily
 build from the egui `22nd` to `22nd-gpui`.
 
-- **T** rows were filled by G12a from the test runs on `gpui-port` at `e3754bf` (everything
+- **T** rows P1–P46 were filled by G12a from the test runs on `gpui-port` at `e3754bf` (everything
   through G10 merged): `crates/app-gpui/scripts/cargo.sh test --no-fail-fast` gave **341 passed,
   0 failed** across 22 test binaries, and `cargo test -p twenty2nd-core --features test-util`
-  gave **595 passed, 0 failed**. Every test named below is in one of those two runs and passed.
+  gave **595 passed, 0 failed**. Every test named in P1–P46 is in one of those two runs and passed.
   "(core)" marks a core test; the rest are app-gpui tests (`crates/app-gpui/tests/*.rs` or a
   unit test in `crates/app-gpui/src`).
+- **Rows P47–P58** (Rex adopt, `docs/superpowers/plans/2026-12-07-rex-adopt.md`) were added by
+  X1h on Windows at `39d9200`. Every test they name exists in the code at that commit, except
+  the five flow tests marked "(X1g, run on the Mac)", which X1g adds to `tests/flows.rs`. The
+  sixth X1g flow test, `idle_renders_stay_flat`, already exists, and X1g extends it. Nothing gpui or Unix-only runs on Windows,
+  so these rows read **Mac run** until X1's Mac gate (GPUI Gate and Main Gate) records the
+  result. Crate markers: (core), (term), (daemon), (client), (notify), (accounts), (agent),
+  (design); no marker means app-gpui, as above.
 - **H** rows are the owner's hand checks. Each names its steps in [Owner hand checks](#owner-hand-checks)
   below; the result stays **owner** until the owner records it.
 - Accepted differences from egui are listed in `crates/app-gpui/KNOWN-GAPS.md`; a row whose
-  behaviour differs on purpose says so.
+  behaviour differs on purpose says so. The Rex-adopt gaps (for example shell marks in zsh only,
+  Codex Blocked through the screen detector only) are in `docs/handoff/KNOWN-GAPS.md` (X1e).
 
 Not covered here: G11 (cross-flow tests, `measure-rss.sh --app gpui`, budgets) runs in
 parallel; P46's measurement is its result.
@@ -47,6 +55,10 @@ parallel; P46's measurement is its result.
     (`dim`, `faint` at 0) in the plain count type. egui keeps the filled CAPS badges.
 - **UX1 radii:** every rounded corner in gpui comes from `radius.*` (`tests/radii.rs`,
   `kit::radius` nests); see KNOWN-GAPS "Corner radii" for where gpui now differs from egui.
+- **P58 (Rex adopt G8) replaces the last sentence of "UX1 title cell":** with the sidebar shown,
+  the eye / ⌘ / `+` now sit at the right edge of the sidebar's title cell, as in Rex, and the
+  title-row tab bar keeps only its own `+` and close group. With the sidebar hidden, P23's
+  placement comes back.
 - **P20, P23, P28:** a few parts of these rows have no gpui test (the tab capsule's status mark
   and hover ×, the eye's changes dot, the empty-state card). They are marked **T + H** here
   and added to the owner's hand checks.
@@ -101,10 +113,24 @@ parallel; P46's measurement is its result.
 | P44 | New sessions use the selected account through shims; the login command is typed after the prompt | G5a | T (core) + H | `login_flow_spawns_shell_and_types_command` (core), `login_without_worktree_uses_home` (core), `a_missing_shim_cancels_the_launch_and_records_nothing` (core), `shell_spec_adds_shim_env` (core), `shells_get_shim_env_only_after_install` (core), `startup_installs_then_shells_get_shims` (core), `claude_account_submenu_spawns_with_that_account_and_records_it`, `log_in_on_the_screen_opens_a_login_tab` | T pass; H owner (H-P44, real `claude` / `codex`) |
 | P45 | Large UI text keeps the sidebar head; all text meets 4.5:1 in both themes | G4, all | T | `large_text_keeps_the_sidebar_head`, `contrast_pairs_meet_4_5`, `glass_text_meets_4_5_over_alpha`, `page_text_contrast`, `footer_accounts_fit_at_min_width` | pass |
 | P46 | Idle: no repaint loop; RSS and CPU budgets | G11 | T + measure | `idle_renders_stay_flat`, `idle_shell_renders_stay_flat`, `no_repaint_loop_while_open`, `a_settled_view_asks_for_no_repaint`, `spinner_wants_frames_only_while_active_and_visible`, `blink_off_requests_no_frames` | T pass; budgets (quiet re-measure, `measure-rss.sh --idle 60`): RSS and CPU **pass**, start time **gap**. egui, 9 repos / 3 terminals: 128.1 MB, CPU 0.96% / 0.10%, first shell 1564 ms. gpui, 3 terminals: 121.8 MB, CPU 0.70% / 0.11%, first shell 1393 ms (overlapping run; a single-terminal run gave 101.6 MB, 0.18% / 0.06%). First shell takes over 1 s in both: an existing egui gap, not a gpui regression |
+| P47 | OSC 7501 states and messages: a program's report (Idle / Working / Blocked with kind and message / Done / Error) sets the pane status in place of the screen detector; a blocked message becomes the tab title (ellipsised), the unfocused pane header's status text and a line in the sidebar row's tooltip; hostile input is dropped or cleaned, and the only bytes written back are the fixed feature reply | S1, S2, S6, S7, S8, G1 | T | `parses_spec_examples` (term), `query_is_query` (term), `rejects_control_chars_after_decode` (term), `strips_bidi_and_invisible` (term), `record_cap_evicts_least_recently_updated` (term), `view_prefers_root_then_urgency` (term), `osc7501_dispatches_to_parser` (term), `program_report_reaches_view` (term), `only_the_feature_reply_is_written_back` (term), `prompt_start_drops_working_keeps_done` (term), `exit_drops_blocked` (term), `client_sees_report_after_attach_and_change` (daemon), `terminal_report_and_notices_reach_client_bounded` (daemon), `report_overrides_detector_when_on` (core), `detector_used_when_off_or_no_report` (core), `blocked_carries_kind_and_msg` (core), `done_latches_until_focused` (core), `blocked_tab_shows_message_as_title`, `message_cleared_when_state_changes`, `vertical_bar_shows_blocked_message`, `unfocused_header_reads_blocked_message`, `sidebar_tooltip_lists_blocked_messages`, `tab_status_pairs_meet_4_5`, `blocked_report_reaches_tab_badge_and_notification` (X1g, run on the Mac) | Mac run |
+| P48 | Agent hooks: 22nd's own Claude hooks (`22nd-daemon hook`, passed by the shim as `--settings`) report Working, Blocked ("Allow …?") and Done to the session that started them; nothing outside the data root is written; Codex reports Done only with the owner's opt-in; Settings → Accounts shows "Status hooks" (Installed / Outdated / Missing / Not 22nd's) with Install / Repair | S5, S7, S9, G9 | T + H | `claude_events_map_to_states` (agent), `permission_message_is_base64_and_sanitized` (agent), `report_parses_back` (agent), `hook_subcommand_is_silent_and_exits_zero` (daemon), `hook_subcommand_reports_to_a_running_daemon` (daemon), `hook_report_reaches_only_the_session_with_its_token` (daemon), `token_and_socket_are_exported_only_when_hooks_are_asked_for` (daemon), `shim_hooks_reach_the_client_working_blocked_done` (daemon), `install_writes_only_under_data_root` (accounts), `shim_adds_settings_for_claude_with_env` (accounts), `shim_ignores_hooks_path_outside_root` (accounts), `shim_without_env_execs_unchanged` (accounts), `shim_skips_listed_subcommands` (accounts), `codex_hook_needs_opt_in` (accounts), `feature_env_names_hook_file_only_when_on` (core), `codex_hook_env_needs_feature_and_opt_in` (core), `hook_row_shows_status`, `repair_rewrites_outdated_file`, `codex_toggle_needs_confirmation` | T Mac run; H owner (H-P48, live Claude permission prompt) |
+| P49 | Error mark and progress pie: Error is a dot in the theme's error colour with a ring (ERR badge); a progress value (OSC 7501 `progress` or OSC 9;4) draws a static pie in the running colour instead of the spinner; neither asks for frames while idle | A0, S1, S2, S8, G1 | T | `error_maps_to_error_mark` (core), `error_status_and_urgency` (core), `error_badge_reads_err` (design), `progress94_maps_until_first_7501` (term), `osc9_4_states_and_clamp` (term), `progress_passed_through` (core), `error_mark_uses_error_colour`, `progress_draws_pie_not_spinner`, `progress_only_report_redraws`, `pie_starts_at_twelve_and_goes_clockwise`, `focused_tab_requests_no_spinner_frames`, `idle_renders_stay_flat` (X1g adds a Working record and a visible pie, run on the Mac) | Mac run |
+| P50 | Dock badge: the number of tabs in the states whose Dock switch is on (by default Blocked, Error and unseen Done), no badge at 0, set only when the number changes | S8, N2, G2 | T | `phase_counts_match_panes` (core), `badge_counts_only_enabled_phases` (core), `badge_set_only_on_change`, `badge_zero_clears`, `badge_follows_matrix`, `blocked_report_reaches_tab_badge_and_notification` (X1g, run on the Mac) | Mac run (X1g also fixes G15: a badge set before its sink is attached; the real Dock tile is seen in H-P51) |
+| P51 | Notification click (bundled build): the notification opens exactly the pane whose session raised it, in the current daemon epoch, and brings the window forward; a click from another epoch or for a closed pane only selects the worktree; a click never types into a terminal; an unbundled build keeps the `osascript` notifier | N2, G3 | T + H | `focus_session_selects_worktree_group_tab_pane` (core), `focus_session_of_unknown_id_is_false` (core), `unbundled_build_uses_osascript`, `bundled_notifier_posts_through_the_pump`, `click_focuses_pane_and_brings_window_front`, `click_from_other_epoch_only_selects_worktree`, `click_for_closed_pane_selects_worktree`, `click_with_a_foreign_tag_changes_nothing`, `epoch_change_drops_what_waits_for_delivery`, `epoch_changes_are_per_pump_and_keep_tagged_posts`, `worktree_fallback_closes_changes`, `blocked_report_reaches_tab_badge_and_notification` (X1g, run on the Mac) | T Mac run; H owner (H-P51, bundled) |
+| P52 | Notification matrix, terminal notifications and sounds: Settings → Notifications → "Program activity" (Working / Blocked / Error / Done × Tab / Notify / Dock / Sound) and "Terminal notifications" (Off / Agent tabs / All tabs, for OSC 9 and 777, rate-limited) write `notify.json`; sounds are off by default and play once per event: "Ping" (Blocked), "Basso" (Error), "Glass" (Done), none for Working | N1, N2, N3, G3, G4 | T + H | `matrix_off_keeps_todays_policy` (notify), `blocked_notifies_with_msg_body` (notify), `error_notifies_once_then_debounced` (notify), `done_respects_matrix_switch` (notify), `notice_agents_only_drops_shell_sessions` (notify), `notice_flood_is_rate_limited` (notify and core), `notify_matrix_loads_per_field` (notify), `osc9_text_is_notice` (term), `osc777_notify_title_body` (term), `notice_text_sanitized_and_cut` (term), `blocked_phase_notifies_with_msg` (core), `matrix_switches_respected` (core), `sounds_coalesce_and_default_off` (core), `suppressed_notification_plays_no_sound` (core), `notice_from_agent_session_notifies` (core), `notice_off_without_feature` (core), `matrix_grid_writes_notify_json`, `osc_dropdown_writes_notify_json`, `search_finds_program_activity_rows`, `each_phase_has_its_system_sound`, `sounds_coalesce_to_one_slot`, `blocked_plays_ping_once_when_matrix_on`, `no_sound_when_matrix_off` | T Mac run; H owner (H-P52, sounds) |
+| P53 | Undo Close ⇧⌘T: closing a live pane or tab parks its session for "Undo close" seconds (Settings → Interface, default 30 s, Off = kill as before); ⇧⌘T brings back the newest one in its place (beside its neighbour, or the whole tab at its index) with the same session; the status line says "Closed … — ⇧⌘T to undo", "Nothing to undo" or "… is gone"; parked sessions are capped and killed at their deadline, at takeover and on a worktree delete; ⇧⌘T is never typed into the terminal | R1, R4, R5, G4, G5 | T | `place_of_left_and_right_children` (core), `restore_beside_neighbour_same_dir_and_side` (core), `cap_pushes_out_oldest` (core), `pop_skips_expired_and_other_epoch` (core), `close_parks_instead_of_kill_when_on` (core), `close_kills_when_off_or_zero_secs` (core), `undo_restores_pane_beside_neighbour` (core), `undo_restores_whole_tab` (core), `undo_twice_walks_back` (core), `undo_after_ttl_reports_gone` (core), `worktree_delete_never_parks` (core), `park_failure_falls_back_to_kill` (core), `new_epoch_clears_undo` (core), `undo_close_secs_defaults_and_clamps` (core), `parked_session_killed_at_deadline` (daemon), `seventeenth_park_kills_oldest` (daemon), `list_hides_parked` (daemon), `unpark_restores_info_and_screen` (daemon), `unpark_after_expiry_is_no_such_session` (daemon), `takeover_kills_parked_first` (daemon), `undo_close_dropdown_writes_settings`, `cmd_shift_t_restores_closed_pane`, `cmd_shift_t_not_typed`, `undo_notice_shown_then_cleared`, `close_pane_then_cmd_shift_t_brings_it_back`, `undo_close_round_trip_keeps_session` (X1g, run on the Mac), `no_keys_reach_ptys_from_new_chords` (X1g, run on the Mac) | Mac run (the undo notices still show in the warning colour until X1c: KNOWN-GAPS G14) |
+| P54 | Rebuild after a daemon restart (`pkill 22nd-daemon`) or a reboot: groups, tabs and splits come back with a fresh shell in each pane's last directory (OSC 7), or the worktree root when that directory is gone; at most 32 terminals; the status line says "The daemon restarted: rebuilt N terminals (agents need restarting)" and names what it closed; old-epoch ids are never bound | R2, R6, S8 | T + H | `plan_covers_every_leaf_in_order` (core), `missing_cwd_falls_back_to_worktree` (core), `relative_or_missing_cwd_rejected` (core), `missing_worktree_skipped_and_listed` (core), `message_names_rebuilt_dropped_and_skipped` (core), `new_epoch_rebuilds_groups_tabs_and_splits` (core), `rebuild_uses_saved_cwd_or_worktree` (core), `rebuild_caps_and_reports` (core), `launch_with_foreign_epoch_rebuilds` (core), `rebuild_off_keeps_todays_behaviour` (core), `old_epoch_ids_never_bound` (core), `cwd_saved_per_pane_only_on_change` (core), `pane_cwd_pruned_to_live_leaves` (core), `rebuild_after_epoch_change_keeps_splits` (X1g, run on the Mac) | T Mac run; H owner (H-P54, `pkill 22nd-daemon` and a reboot) |
+| P55 | Palette (⌘T / ⌘K): a SETTINGS section lists the toggles ("Toggle status on tabs") and every value of the other settings ("Pane header: On hover", the current one marked); Enter applies and saves it; on open, tabs that need you (Waiting, Error, Done) come first with their blocked message; the six new commands are listed; ⌃J / ⌃N down, ⌃K / ⌃P up | P1, P2, G6 | T | `rows_default_equals_today` (core), `every_bool_and_enum_setting_has_entries` (core), `settings_fields_are_covered` (core), `apply_toggles_and_sets` (core), `empty_query_lists_needs_you_tabs_first` (core), `ties_break_by_status` (core), `palette_lists_gpui_only_commands` (core), `palette_lists_settings_and_gpui_commands_when_on` (core), `palette_off_equals_today` (core), `picking_a_setting_applies_and_saves` (core), `blocked_tab_row_shows_msg` (core), `typing_pane_header_lists_its_values`, `enter_on_setting_applies_it`, `needs_you_tabs_listed_first_on_open`, `ctrl_j_k_move_highlight`, `palette_pairs_meet_4_5`, `every_palette_command_has_an_action`, `palette_toggle_setting_then_activity_then_back` (X1g, run on the Mac) | Mac run |
+| P56 | Prompt jumps ⌘↑ / ⌘↓ (zsh shell marks, OSC 133) scroll the previous / next prompt to the top; back / forward ⌥⌘[ / ⌥⌘] walk the panes you focused, across worktrees, skipping closed ones; none of these chords reaches a terminal | S3, P3, P4, R3, R7 | T + H | `zshenv_emits_marks_with_env` (accounts), `unix_shell_state_tracks_osc7_and_133` (term), `prompt_marks_survive_scrolling` (term), `jump_prev_then_next` (term), `no_marks_returns_false` (term), `prompt_ring_caps_and_jump_math` (term), `jump_prompt_moves_viewport_end_to_end` (daemon), `jump_prompt_unknown_session_is_ignored` (daemon), `in_process_jump_prompt_moves_to_the_prompt_above` (client), `prompt_jump_sends_to_focused_session` (core), `back_and_forward_walk` (core), `visit_after_back_truncates_forward` (core), `dead_spots_skipped_and_pruned` (core), `navigation_does_not_record` (core), `navigate_back_returns_to_previous_pane_across_worktrees` (core), `navigate_skips_closed_panes` (core), `nothing_without_features` (core), `every_palette_command_has_an_action`, `palette_toggle_setting_then_activity_then_back` (X1g, run on the Mac), `no_keys_reach_ptys_from_new_chords` (X1g, run on the Mac) | T Mac run; H owner (H-P56, prompt jumps in zsh) |
+| P57 | Activity ⌘.: the sidebar list becomes the tabs that need you (Blocked, Error, Done, then Working; oldest first) with status mark, worktree / tab, message and age; click or Enter focuses the pane and stays in the mode; ↑ ↓ move; Esc leaves; "Nothing needs you" when empty; head and footer unchanged; no frames while idle | V1, G7 | T | `orders_blocked_error_done_working` (core), `idle_and_none_excluded` (core), `oldest_first_within_state` (core), `toggle_needs_the_feature` (core), `items_come_from_every_worktree_with_labels_msg_and_since` (core), `enter_focuses_the_pane_across_worktrees_and_stays` (core), `cmd_period_toggles_activity`, `rows_ordered_by_urgency`, `enter_focuses_pane_across_worktrees`, `esc_leaves_activity_mode`, `empty_state_text`, `activity_idle_renders_flat`, `watched_running_row_requests_no_spinner_frames`, `rows_are_neutral`, `activity_pairs_meet_4_5`, `palette_toggle_setting_then_activity_then_back` (X1g, run on the Mac) | Mac run |
+| P58 | Title tools: with the sidebar shown, the eye / ⌘ / `+` sit at the right edge of the sidebar's title cell (tooltips name their shortcut) and the tab bar drops its eye and ⌘; the drag region excludes them; with the sidebar hidden, P23's placement comes back | U1, G8 | T | `tools_sit_at_the_right_edge` (core), `tools_never_cover_the_toggle` (core), `hidden_sidebar_gives_none` (core), `tool_tips_name_shortcuts` (core), `title_tools_at_sidebar_right_edge`, `bar_loses_eye_and_launcher_when_title_has_them`, `hidden_sidebar_restores_bar_buttons`, `drag_region_excludes_title_tools`, `plus_opens_new_tab_in_focused_group`, `title_tools_pairs_meet_4_5` | Mac run |
 
-**Count:** 46 rows. All 46 have their automated part passing (P46's budgets: RSS and CPU pass, start time is a gap shared with egui).
-**13 rows wait on the owner:** P1, P8, P14, P20, P23, P28, P29, P30 (colour sign-off), P31
-(look), P40, P41, P43, P44, plus the cross-cutting checks H-X1–H-X4 below; P46's budgets are measured
+**Count:** 58 rows. P1–P46 have their automated part passing (P46's budgets: RSS and CPU pass, start time is a gap shared with egui).
+P47–P58 (Rex adopt) wait on the Mac run of their tests (X1 Step 3).
+**18 rows wait on the owner:** P1, P8, P14, P20, P23, P28, P29, P30 (colour sign-off), P31
+(look), P40, P41, P43, P44, P48 (hooks), P51 (notification click), P52 (sounds), P54 (rebuild),
+P56 (prompt jumps), plus the cross-cutting checks H-X1–H-X4 below; P46's budgets are measured
 (see its row).
 
 ## Owner hand checks
@@ -248,6 +274,65 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
    command is typed after the shell prompt appears. Settings stays open behind it.
 3. Remove: the band docks at the bottom of the Settings page; Esc closes the band, then
    Settings. Add: type a label (Telex too), Enter adds.
+
+### Rex-adopt hand checks (P47–P58)
+
+Use the bundle (`scripts/bundle.sh --install`, then open `/Applications/22nd.app`): the native
+notifications and their clicks (P51) need a bundled build. Before you open 22nd, quit every
+other Claude Code session and note the dates of `~/.claude/settings.json`, `~/.claude.json`
+and `~/.codex/config.toml` (`ls -l`).
+
+### H-P48 — agent hooks (S9, G9)
+1. Settings (⌘,) → Accounts: the Claude card ends with "Status hooks: Installed". If it says
+   Missing or Outdated, click Install or Repair; it then says Installed.
+2. Before you start any Claude session, compare the three dates with the ones you noted: all
+   three are unchanged, so 22nd wrote nothing outside its data root. Do it now, because Claude
+   Code rewrites `~/.claude.json` itself every time it starts.
+3. ⌘⌥T for a Claude tab. Ask Claude to do something that needs your permission (for example,
+   run a shell command it has no rule for). While it waits, the tab's title reads Claude's
+   question ("Allow …?") next to the Blocked mark. Click another pane: the waiting pane's header
+   shows the question, and hovering its sidebar row shows it in the tooltip.
+4. Approve it: the tab goes back to Working, then shows Done when Claude finishes.
+5. Codex (optional): the Codex card's opt-in asks for confirmation first. With it on, a finished
+   Codex turn shows Done. Codex Blocked comes only from the screen detector (KNOWN-GAPS).
+6. After the sessions, `~/.claude/settings.json` and `~/.codex/config.toml` still have their
+   noted dates. Skip `~/.claude.json` here: Claude updates it itself.
+
+### H-P51 — notification click and Dock badge (G2, G3)
+1. Start Claude in worktree A, then select worktree B (or bring another app to the front). Make
+   Claude ask for permission. macOS asks once whether 22nd may send notifications: Allow. One
+   notification arrives with the question, and the Dock icon shows a badge "1".
+2. Click the notification: 22nd comes to the front with worktree A, its group, tab and pane
+   focused. Nothing is typed into the terminal.
+3. Approve in Claude, go back to B and let Claude finish: the badge counts the finished tab until
+   you look at it, then it goes away (no badge at 0).
+4. `pkill 22nd-daemon` from a terminal outside 22nd, wait for the rebuild (H-P54), then click an
+   older notification: only its worktree is selected.
+
+### H-P52 — sounds (G3, G4)
+1. Settings → Notifications → Program activity: turn on Sound for Blocked, Error and Done.
+2. With the agent's tab not in front: a Blocked agent plays "Ping" once and a finished one
+   "Glass" once. For Error, run `sleep 3; printf '\e]7501;state=error:app=claude\e\\'` in a pane
+   and switch to another tab within 3 s: "Basso" plays once. Working never plays a sound.
+3. With the tab in front and focused, no notification and no sound.
+4. Turn the Sound switches off again: silence.
+
+### H-P54 — rebuild after a daemon restart and a reboot (R6)
+1. Open two worktrees with two groups, a few tabs and a split. In one zsh pane `cd` into a
+   subfolder.
+2. Run `pkill 22nd-daemon` from a terminal outside 22nd. 22nd reconnects to a fresh daemon; the
+   status line says "The daemon restarted: rebuilt N terminals (agents need restarting)". Every group,
+   tab and split is back, each pane with a fresh shell, and the zsh pane is in the subfolder.
+3. Delete that subfolder, `pkill 22nd-daemon` again: that pane comes back in its worktree root.
+4. Reboot the Mac (or log out and in), open 22nd: the same rebuild happens at launch.
+
+### H-P56 — prompt jumps in zsh (S3, P3)
+1. In a new tab's own zsh (not a nested shell) run `seq 1 200` three times. ⌘↑ scrolls so the
+   previous prompt sits at the top; press it again to go further up; ⌘↓ walks back down.
+   Nothing is typed into the shell.
+2. In a new tab run `bash` (or fish), then `seq 1 200` a few times: ⌘↑ skips every bash prompt
+   and can only reach the zsh prompt from before `bash` (no shell marks outside zsh:
+   KNOWN-GAPS).
 
 ### Cross-cutting checks
 - **H-X1 Settings window (G9a, G9b):** the look against Rex and the egui window; native close

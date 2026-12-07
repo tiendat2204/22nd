@@ -412,13 +412,16 @@ impl WorkspaceCore {
         if let ConnectionState::Lost(why) = self.backend.connection() {
             m.notices.push(Notice::Lost(why));
         }
-        for text in [
-            self.message.as_deref(),
-            self.banner.as_deref(),
-            self.accounts.banner(),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(text) = &self.message {
+            m.notices.push(if self.info_message.as_ref() == Some(text) {
+                Notice::Info(text.clone())
+            } else {
+                Notice::Warning(text.clone())
+            });
+        }
+        for text in [self.banner.as_deref(), self.accounts.banner()]
+            .into_iter()
+            .flatten()
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }

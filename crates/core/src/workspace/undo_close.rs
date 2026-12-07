@@ -669,7 +669,13 @@ impl WorkspaceCore {
             }
         }
         self.undo.expired = None;
-        self.message = Some(format!("Closed {last} — ⇧⌘T to undo"));
+        self.set_info(format!("Closed {last} — ⇧⌘T to undo"));
+    }
+
+    /// An Undo Close notice: the status line shows it as neutral `Notice::Info`.
+    fn set_info(&mut self, text: String) {
+        self.info_message = Some(text.clone());
+        self.message = Some(text);
     }
 
     /// The unpark of `closed` answered: put back what came back and focus it.
@@ -703,7 +709,7 @@ impl WorkspaceCore {
                     }
                     self.message = Some(format!("could not reopen {label}: {e:#}"));
                 }
-                _ => self.message = Some(format!("{label} is gone")),
+                _ => self.set_info(format!("{label} is gone")),
             }
             return;
         }
@@ -715,7 +721,7 @@ impl WorkspaceCore {
             for id in back {
                 self.stop_session(id);
             }
-            self.message = Some(format!("{label} is gone"));
+            self.set_info(format!("{label} is gone"));
             return;
         }
         let mut wt = self.layout.worktrees.remove(&worktree).unwrap_or_default();
@@ -785,10 +791,11 @@ impl WorkspaceCore {
         }
         let popped = self.epoch.and_then(|e| self.undo.stack.pop_entry(now, e));
         let Some((closed, deadline)) = popped else {
-            self.message = Some(match self.undo.expired.take() {
+            let text = match self.undo.expired.take() {
                 Some(label) => format!("{label} is gone"),
                 None => "Nothing to undo".to_owned(),
-            });
+            };
+            self.set_info(text);
             return fx;
         };
         let ids = closed.sessions();
