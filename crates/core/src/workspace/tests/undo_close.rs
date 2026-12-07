@@ -591,3 +591,80 @@ fn undo_prefers_the_close_still_parking() {
     assert!(!back.contains(&c));
     assert_eq!(r.core.undo.len(), 1, "the older one stays on the stack");
 }
+
+/// G33: the "⇧⌘T to undo" hint goes when the item it names expires; a newer item's hint and
+/// any other message stay.
+#[test]
+fn undo_hint_goes_when_its_item_expires() {
+    let mut r = rig();
+    let notices = |r: &Rig| {
+        let model = r.core.sidebar_model();
+        r.core.status_model(&model).notices
+    };
+    lock_settings(&r.core.settings).undo_close_secs = 1;
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    // Before the deadline it stays.
+    r.core.expire_undo(Instant::now());
+    assert!(r.message().ends_with(" — ⇧⌘T to undo"), "{}", r.message());
+    r.core.expire_undo(Instant::now() + Duration::from_secs(2));
+    assert_eq!(r.core.message, None);
+    assert_eq!(notices(&r), vec![]);
+    // ⇧⌘T still says it is gone.
+    r.run(Command::UndoClose);
+    assert!(r.message().ends_with(" is gone"), "{}", r.message());
+    // An older item expiring leaves the newer item's hint alone.
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    lock_settings(&r.core.settings).undo_close_secs = 30;
+    r.command(Command::SplitRight);
+    r.close_and_wait(|r| r.core.close_pane());
+    let hint = r.message().to_owned();
+    assert!(hint.ends_with(" — ⇧⌘T to undo"), "{hint}");
+    r.core.expire_undo(Instant::now() + Duration::from_secs(2));
+    assert_eq!(r.core.undo.len(), 1);
+    assert_eq!(r.message(), hint);
+    // Another message is never cleared by an expiry.
+    r.core.message = Some("attach failed: boom".into());
+    r.core.expire_undo(Instant::now() + Duration::from_secs(60));
+    assert_eq!(r.core.undo.len(), 0);
+    assert_eq!(r.message(), "attach failed: boom");
+}
+
+/// G34: ⇧⌘T while a park is on its way, and that park is refused: the close is gone, and the
+/// older item stays parked (it is not reopened in its place).
+#[test]
+fn undo_while_parking_a_refused_park_is_gone() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let [a, b, c] = r.tab_sessions()[..] else {
+        panic!("a | b | c")
+    };
+    // c is parked and stacked; b's park is refused, and ⇧⌘T comes before it answers.
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.core.undo.len(), 1);
+    *lock(&r.backend.fail_park) = true;
+    r.core.close_pane();
+    r.run(Command::UndoClose);
+    r.until(|c| !c.undo.busy() && c.closing.is_empty());
+    r.settle();
+    assert!(r.kills().contains(&b), "the refused park was killed");
+    assert!(
+        !r.backend
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Unpark(_))),
+        "the older item was not reopened"
+    );
+    assert_eq!(r.tab_sessions(), vec![a]);
+    assert!(!r.tab_sessions().contains(&c));
+    assert_eq!(r.core.undo.len(), 1, "the older item stays on the stack");
+    assert!(r.message().ends_with(" is gone"), "{}", r.message());
+    assert_eq!(
+        r.core.info_message.as_deref(),
+        Some(r.message()),
+        "Info, as the other undo notices"
+    );
+}
