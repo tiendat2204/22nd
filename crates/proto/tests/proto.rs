@@ -353,7 +353,7 @@ fn build_id_changes_with_mtime() {
 #[test]
 fn wire_layout_is_pinned() {
     assert_eq!(PROTOCOL_VERSION, 7);
-    // Appended in 7: ClientMsg variants 14–16, DaemonMsg variants 11–14.
+    // Appended in 7: ClientMsg variants 14–17, DaemonMsg variants 11–15.
     assert_eq!(
         payload(&ClientMsg::Park {
             req: 2,

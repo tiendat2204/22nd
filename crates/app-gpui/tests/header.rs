@@ -7,7 +7,7 @@ mod support;
 use support::Harness;
 use twenty2nd_core::commands::{hint, Command, Platform};
 use twenty2nd_core::prefs::settings::{Outline, PaneStyle, Visibility};
-use twenty2nd_core::workspace::models::{pane_metrics, HeaderButton};
+use twenty2nd_core::workspace::models::{pane_metrics, HeaderButton, HEADER_CHIP_GAP};
 use twenty2nd_design::theme::t;
 
 fn wait_sessions(h: &mut Harness, n: usize) {
@@ -248,4 +248,61 @@ fn unfocused_header_reads_blocked_message() {
         Some(twenty2nd_design::status::MarkKind::Running)
     );
     assert!(p.status.unwrap().0.starts_with("running"));
+}
+
+/// F6: a session listening on ports shows a chip with the first port and how many more; its
+/// tooltip names the URL a click opens; without ports, or in a header too narrow to keep the
+/// title, there is none. (The click itself calls `cx.open_url`: hand check on the Mac.)
+#[test]
+fn ports_chip_shows_first_port_and_count() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let frame = h.frame();
+    let away = frame.panes.iter().find(|p| !p.focused).unwrap().clone();
+    let here = frame.panes.iter().find(|p| p.focused).unwrap().clone();
+    assert!(
+        away.header.clone().unwrap().ports.is_none(),
+        "no ports, no chip"
+    );
+    h.backend().set_ports(away.session, vec![3000, 5173]);
+    h.backend().set_ports(here.session, vec![8080]);
+    h.settle();
+    let frame = h.frame();
+    let header = |pane| {
+        frame
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .and_then(|p| p.header.clone())
+            .unwrap()
+    };
+    let chip = header(away.pane).ports.expect("chip");
+    assert_eq!(chip.text, ":3000 +1");
+    assert_eq!(chip.url, "http://localhost:3000");
+    assert!(chip.tip.contains("3000, 5173"), "{}", chip.tip);
+    let tip = frame
+        .button(&format!("hdr-{}-ports", away.pane.0))
+        .and_then(|b| b.2.clone())
+        .unwrap();
+    assert_eq!(tip, chip.tip);
+    let h_away = header(away.pane);
+    assert!(
+        chip.rect.max.x <= h_away.buttons[0].rect.min.x,
+        "the chip sits left of the buttons"
+    );
+    assert_eq!(header(here.pane).ports.unwrap().text, ":8080");
+    // A narrow window: the chip goes before it would cover the title (core's
+    // `ports_chip_fits` holds the title's minimum; `ports_chip_fits_only_beside_a_whole_title`).
+    h.resize(520.0, 700.0);
+    for p in h.frame().panes {
+        let plan = p.header.unwrap();
+        if let Some(chip) = &plan.ports {
+            assert!(
+                chip.rect.min.x - HEADER_CHIP_GAP >= plan.title_at,
+                "{plan:?}"
+            );
+        }
+    }
 }

@@ -621,3 +621,55 @@ fn held_phase_is_not_released_on_the_tick_the_report_goes_idle() {
     step(&mut r, 12, P::Idle);
     assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
 }
+
+/// F6: the ports chip reads the first (lowest) port and how many more; it opens localhost.
+#[test]
+fn ports_chip_text_and_url() {
+    use crate::workspace::models::{port_url, ports_chip_text};
+    assert_eq!(ports_chip_text(&[]), None);
+    assert_eq!(ports_chip_text(&[5173]).as_deref(), Some(":5173"));
+    assert_eq!(ports_chip_text(&[3000, 5173]).as_deref(), Some(":3000 +1"));
+    assert_eq!(ports_chip_text(&[80, 443, 3000]).as_deref(), Some(":80 +2"));
+    assert_eq!(port_url(5173), "http://localhost:5173");
+}
+
+/// F6: the chip is shown only while the title keeps its minimum width (it goes before any
+/// button would).
+#[test]
+fn ports_chip_fits_only_beside_a_whole_title() {
+    use crate::workspace::models::{ports_chip_fits, HEADER_CHIP_GAP, HEADER_TITLE_MIN};
+    let chip = 50.0;
+    // A short title: room for the title, the gap and the chip.
+    assert!(ports_chip_fits(60.0 + HEADER_CHIP_GAP + chip, chip, 60.0));
+    assert!(!ports_chip_fits(
+        60.0 + HEADER_CHIP_GAP + chip - 1.0,
+        chip,
+        60.0
+    ));
+    // A long title is held to HEADER_TITLE_MIN, as the buttons' fit does.
+    assert!(ports_chip_fits(
+        HEADER_TITLE_MIN + HEADER_CHIP_GAP + chip,
+        chip,
+        5000.0
+    ));
+    assert!(!ports_chip_fits(HEADER_TITLE_MIN, chip, 5000.0));
+}
+
+/// F6: a pane's ports come from the backend (the daemon's `Ports`) only with
+/// `Features::ports_chip`; off (the egui app) there are none.
+#[test]
+fn pane_ports_need_the_feature() {
+    use crate::features::Features;
+    let mut r = Rig::new();
+    let id = r.tab_sessions()[0];
+    r.backend.set_ports(id, vec![3000, 5173]);
+    assert!(r.core.pane_ports(id).is_empty(), "off by default");
+    r.core.set_features(Features {
+        ports_chip: true,
+        ..Features::NONE
+    });
+    assert_eq!(r.core.pane_ports(id), vec![3000, 5173]);
+    assert!(r.core.pane_ports(id + 100).is_empty());
+    r.backend.set_ports(id, Vec::new());
+    assert!(r.core.pane_ports(id).is_empty());
+}

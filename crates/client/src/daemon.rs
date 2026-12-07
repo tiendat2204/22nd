@@ -523,6 +523,12 @@ impl Shared {
                     self.wake();
                 }
             }
+            DaemonMsg::Ports { session, ports } => {
+                if lock(&self.infos).contains_key(&session) {
+                    lock(&self.reports).set_ports(session, ports);
+                    self.wake();
+                }
+            }
             DaemonMsg::Removed { session } => {
                 lock(&self.reports).forget(session);
                 lock(&self.searches).remove(&session);
@@ -1284,6 +1290,10 @@ impl Backend for DaemonClient {
         lock(&self.shared.reports).get(id)
     }
 
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        lock(&self.shared.reports).ports(id)
+    }
+
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
         lock(&self.shared.reports).drain()
     }
@@ -1721,6 +1731,39 @@ mod tests {
         drop(client); // closes: the reader stops instead of reconnecting
         drop(daemon);
         reader.join().unwrap();
+    }
+
+    /// F6: `Ports` frames land in the cache for known sessions only, read through
+    /// `Backend::ports`; an empty set clears it and a removed session's ports are forgotten.
+    #[test]
+    fn daemon_client_keeps_ports_of_known_sessions() {
+        let (conn, _daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let client = DaemonClient {
+            shared: Arc::clone(&shared),
+        };
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: vec![3000, 5173],
+        });
+        shared.dispatch(DaemonMsg::Ports {
+            session: 9,
+            ports: vec![8080],
+        });
+        assert_eq!(client.ports(7), vec![3000, 5173]);
+        assert!(client.ports(9).is_empty(), "unknown session dropped");
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: Vec::new(),
+        });
+        assert!(client.ports(7).is_empty());
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: vec![80],
+        });
+        shared.dispatch(DaemonMsg::Removed { session: 7 });
+        assert!(client.ports(7).is_empty());
     }
 
     /// A1: `park` succeeds only on the daemon's `Parked` (then forgets the session), fails on

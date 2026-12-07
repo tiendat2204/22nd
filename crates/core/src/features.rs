@@ -30,6 +30,9 @@ pub struct Features {
     pub activity: bool,
     /// `keybindings.json` rebinds the shortcuts; the palette's Reload Keybindings reads it.
     pub keybindings: bool,
+    /// The pane header shows the session's listening TCP ports as a chip that opens
+    /// `http://localhost:<port>` (the daemon reports them; in process there are none).
+    pub ports_chip: bool,
 }
 
 impl Features {
@@ -46,6 +49,7 @@ impl Features {
         focus_history: false,
         activity: false,
         keybindings: false,
+        ports_chip: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -61,6 +65,7 @@ impl Features {
         focus_history: true,
         activity: true,
         keybindings: true,
+        ports_chip: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only

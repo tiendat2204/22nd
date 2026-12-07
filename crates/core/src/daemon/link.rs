@@ -328,6 +328,15 @@ impl Backend for ScopedLink {
         self.on_epoch(&client).then(|| client.report(id)).flatten()
     }
 
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        let client = self.link.inner.client();
+        if self.on_epoch(&client) {
+            client.ports(id)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Notices of this epoch only: another lineage's ids name other sessions, so they are
     /// left for nobody (the client drops them on an epoch change).
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
@@ -439,6 +448,10 @@ impl Backend for DaemonLink {
 
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         self.inner.client().report(id)
+    }
+
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        self.inner.client().ports(id)
     }
 
     fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
