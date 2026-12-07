@@ -12,7 +12,7 @@ use twenty2nd_core::fake_backend::Call;
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::group_geom::Drop;
 use twenty2nd_core::models::tabs::TabDrag;
-use twenty2nd_core::prefs::settings::TabBarPosition;
+use twenty2nd_core::prefs::settings::{TabBarPosition, Visibility};
 use twenty2nd_core::workspace::groups::{GroupId, Side, WorktreeTabs};
 use twenty2nd_core::workspace::WorkspaceCore;
 use twenty2nd_gpui::shell::dnd::DropState;
@@ -476,5 +476,62 @@ fn release_outside_window_clears_drop_state() {
     assert!(!dragging(&mut h));
     assert_eq!(drop_state(&mut h), DropState::default());
     assert_eq!(h.frame().drop, None, "no zone left behind");
+    assert_eq!(group_sessions(&mut h), before);
+}
+
+#[test]
+fn hover_only_bar_stays_shown_while_a_tab_is_dragged() {
+    let mut h = Harness::new();
+    h.open_rig();
+    for n in 2..=3 {
+        h.command(Command::NewTab);
+        wait_sessions(&mut h, n);
+    }
+    h.set_settings(|s| s.tab_bar_behaviour = Visibility::OnHover);
+    let gid = group_ids(&mut h)[0];
+    let before = group_sessions(&mut h)[0].clone();
+    // Hovered, the bar shows its tabs.
+    let bar = bar_of(&mut h, gid).rect;
+    h.hover(bar.center().x, bar.center().y);
+    let seen = bar_of(&mut h, gid).visible;
+    assert_eq!(seen.len(), 3, "the hovered bar shows its tabs");
+    // The first tab, held just left of the third one's centre: slot 2, marked there. The bar
+    // keeps its tabs although gpui reports no hover while a drag is live.
+    let from = seen[0].1.center();
+    let to = pos2(seen[2].1.center().x - 2.0, from.y);
+    h.drag_hold(from, to);
+    assert_eq!(bar_of(&mut h, gid).visible.len(), 3, "still shown mid-drag");
+    assert_eq!(
+        drop_state(&mut h).target,
+        Some(Drop::Insert {
+            group: gid,
+            slot: 2
+        })
+    );
+    let (mark, is_mark) = h.frame().drop.expect("an insertion mark");
+    assert!(is_mark);
+    assert_eq!(mark.min.x, seen[2].1.min.x, "the mark sits at slot 2");
+    h.release_at(to);
+    assert_eq!(
+        group_sessions(&mut h)[0],
+        vec![before[1], before[0], before[2]]
+    );
+}
+
+#[test]
+fn window_deactivation_stops_a_drag() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let before = group_sessions(&mut h);
+    let from = tab(&mut h, ids[0], 0).center();
+    let to = body_of(&mut h, ids[1]).center();
+    h.drag_hold(from, to);
+    assert!(dragging(&mut h));
+    h.set_window_active(false);
+    assert!(!dragging(&mut h));
+    assert_eq!(drop_state(&mut h), DropState::default());
+    assert_eq!(h.frame().drop, None);
+    h.release_at(to);
     assert_eq!(group_sessions(&mut h), before);
 }

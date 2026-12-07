@@ -261,6 +261,17 @@ impl Shell {
         cx.notify();
     }
 
+    /// The window lost activation (another app came forward): stop any tab drag.
+    pub(crate) fn drag_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            return;
+        }
+        let stopped = cx.stop_active_drag(window);
+        if self.dnd.clear() || stopped {
+            cx.notify();
+        }
+    }
+
     /// A drag that ended without a drop (released outside the window): forget it.
     pub(crate) fn sweep_drag(&mut self, cx: &App) {
         if !cx.has_active_drag() {

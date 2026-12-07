@@ -150,6 +150,8 @@ pub struct UiState {
     pub menu: Option<GroupId>,
     /// Last frame's groups (drop targeting, G5b).
     pub geoms: Vec<GroupGeom>,
+    /// A tab drag is live this frame (hover-only bars show, G5b).
+    pub tab_drag: bool,
 }
 
 impl UiState {
@@ -325,6 +327,8 @@ impl Shell {
 
         let popover = cx.new(QuotaPopover::new);
         let mut subs = vec![
+            // G5b: a drag never outlives the window's activation.
+            cx.observe_window_activation(window, Shell::drag_window_activation),
             // A setting changed (Settings, the store): saved after the core's debounce.
             cx.observe(&store, |shell: &mut Shell, store, cx| {
                 // The core owns the save from here on.
@@ -929,6 +933,7 @@ impl Render for Shell {
         });
         // The layout pass: the frame cache is written here, the sidebar's reveal taken once.
         let platform = self.platform;
+        self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
         let (layout, side_model, status_model) = self.core.with_mut(|core| {
             core.refresh_prefs();

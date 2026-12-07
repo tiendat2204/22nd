@@ -66,6 +66,8 @@ pub struct BarOpts {
     pub vertical: bool,
     /// The tabs show (Always, or OnHover while hovered); else only the title buttons.
     pub shown: bool,
+    /// Its tabs can be dragged (not while the epoch is unknown, as egui's `drag_source`).
+    pub tab_drag: bool,
 }
 
 /// One tab's capsule as drawn.
@@ -101,6 +103,8 @@ pub struct BarPlan {
     pub rect: Rect,
     pub vertical: bool,
     pub shown: bool,
+    /// Its tabs start drags ([`BarOpts::tab_drag`]).
+    pub tab_drag: bool,
     pub focus: BarFocus,
     pub viewport: Rect,
     pub tabs: Vec<TabCell>,
@@ -202,6 +206,7 @@ pub fn plan_bar(
         rect,
         vertical: opts.vertical,
         shown: opts.shown,
+        tab_drag: opts.tab_drag,
         focus: opts.focus,
         viewport: rect,
         tabs: Vec::new(),
@@ -545,6 +550,7 @@ fn capsule(
     c: &TabCell,
     strip: twenty2nd_core::geom::Pos2,
     g: GroupId,
+    tab_drag: bool,
     act: &Act,
     window: &Window,
     rec: &mut Recorder,
@@ -593,9 +599,11 @@ fn capsule(
             label: c.full.clone().into(),
             program: c.program,
         };
-        cap = cap.on_drag(payload, |tab: &DraggedTab, offset, _, cx| {
-            tab.ghost(offset, cx)
-        });
+        if tab_drag {
+            cap = cap.on_drag(payload, |tab: &DraggedTab, offset, _, cx| {
+                tab.ghost(offset, cx)
+            });
+        }
     }
     if c.title != c.full {
         let tip: SharedString = c.full.clone().into();
@@ -705,7 +713,7 @@ pub fn bar_element(plan: &BarPlan, act: &Act, window: &Window, rec: &mut Recorde
     let vp = plan.viewport;
     let mut strip = place(local(vp)).overflow_hidden();
     for c in &plan.tabs {
-        strip = strip.child(capsule(c, vp.min, g, act, window, rec));
+        strip = strip.child(capsule(c, vp.min, g, plan.tab_drag, act, window, rec));
     }
     children.push(strip.into_any_element());
     // Window-placed children: a layer offset back to the window's origin.

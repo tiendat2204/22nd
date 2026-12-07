@@ -207,8 +207,11 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 shown: match prefs.tab_bar_behaviour {
                     Visibility::Always => true,
                     Visibility::Hidden => false,
-                    Visibility::OnHover => ui.hover_bar == Some(id),
+                    // gpui reports no hover while a drag is live: a hover-only bar shows
+                    // during a tab drag (as egui with a `TabDrag` payload).
+                    Visibility::OnHover => ui.hover_bar == Some(id) || ui.tab_drag,
                 },
+                tab_drag: !core.epoch_pending,
             };
             plan_bar(bar, &infos, active, &opts, input.measure, ui.offset(id))
         });
