@@ -26,8 +26,9 @@ use crate::theme::t;
 
 pub use twenty2nd_core::models::clock::{local_time, now_unix};
 use twenty2nd_core::models::status::{
-    choose_usage_detail, keep_by_priority, prio, segments, usage_items, usage_tooltip, Detail,
-    Part, Segment, UItem, BAR_H, BAR_W, ICON_W, LOCATION_SHARE, LOGO_PT, NOTICE_SHARE,
+    self, choose_usage_detail, item_width, keep_by_priority, part_width, prio, segments,
+    usage_items, usage_tooltip, Detail, Part, Segment, UItem, BAR_H, BAR_W, ICON_W, LOCATION_SHARE,
+    LOGO_PT, NOTICE_SHARE,
 };
 #[cfg(test)]
 pub use twenty2nd_core::models::status::{clock_text, diff_text, uptime, Focus, Notice};
@@ -36,15 +37,6 @@ pub use twenty2nd_core::models::status::{NotifyChip, StatusAction, StatusModel};
 /// `s` cut with `…` so it is at most `max_w` wide in the status font.
 pub fn fit_text(painter: &Painter, s: &str, max_w: f32) -> String {
     fit_width(&PainterMeasure(painter), s, TextStyle::Status, max_w)
-}
-
-fn item_width(painter: &Painter, i: &UItem) -> f32 {
-    match i {
-        UItem::Logo(_) => LOGO_PT,
-        UItem::Bar(_) => BAR_W,
-        UItem::Text(s, _) => text_width(painter, s),
-        UItem::Gap(w) => *w,
-    }
 }
 
 /// A logo texture for 13 pt: 32 px on a 2x display, 16 px otherwise (the sizes the logo
@@ -66,31 +58,17 @@ struct Paint {
 }
 
 fn text_width(painter: &Painter, s: &str) -> f32 {
-    painter
-        .layout_no_wrap(s.to_owned(), fonts::status(), Color32::WHITE)
-        .size()
-        .x
-}
-
-fn part_width(painter: &Painter, p: &Part, paint: Paint) -> f32 {
-    match p {
-        Part::Usage(u) => usage_items(u, paint.detail, paint.now)
-            .iter()
-            .map(|i| item_width(painter, i))
-            .sum(),
-        Part::Badge(kind) => badge_width(painter, kind),
-        Part::Text(s, _) | Part::Chip(s, _) => text_width(painter, s),
-        Part::Icon(..) => ICON_W,
-    }
+    status::text_width(&PainterMeasure(painter), s)
 }
 
 fn segment_width(painter: &Painter, s: &Segment, paint: Paint) -> f32 {
-    let n = s.parts.len() as f32;
-    s.parts
-        .iter()
-        .map(|p| part_width(painter, p, paint))
-        .sum::<f32>()
-        + BADGE_SPACING * (n - 1.0)
+    status::segment_width(
+        &PainterMeasure(painter),
+        &|kind| badge_width(painter, kind),
+        s,
+        paint.detail,
+        paint.now,
+    )
 }
 
 /// Width of a `│` with its padding.
@@ -138,13 +116,14 @@ fn part(ui: &mut egui::Ui, p: &Part, paint: Paint) -> Option<egui::Response> {
 
 fn usage_part(ui: &mut egui::Ui, u: &ProviderUsage, paint: Paint) {
     let items = usage_items(u, paint.detail, paint.now);
-    let width: f32 = items.iter().map(|i| item_width(ui.painter(), i)).sum();
+    let m = PainterMeasure(ui.painter());
+    let width: f32 = items.iter().map(|i| item_width(&m, i)).sum();
     let height = fonts::status().size.max(LOGO_PT);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     let mut x = rect.min.x;
     for item in &items {
-        let w = item_width(&painter, item);
+        let w = item_width(&PainterMeasure(&painter), item);
         let cell = Rect::from_min_size(pos2(x, rect.min.y), egui::vec2(w, height));
         match item {
             UItem::Logo(logo) => {
@@ -205,12 +184,11 @@ pub fn status_line(ui: &mut egui::Ui, rect: Rect, m: &StatusModel) -> (bool, Vec
             .filter(|p| !matches!(p, Part::Text(..)))
             .map(|p| {
                 part_width(
-                    &painter,
+                    &PainterMeasure(&painter),
+                    &|kind| badge_width(&painter, kind),
                     p,
-                    Paint {
-                        detail: Detail::Full,
-                        now,
-                    },
+                    Detail::Full,
+                    now,
                 ) + BADGE_SPACING
             })
             .sum();

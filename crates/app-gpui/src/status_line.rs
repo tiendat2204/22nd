@@ -21,9 +21,9 @@ use twenty2nd_accounts::Tool;
 use twenty2nd_core::accounts::quota::{level_color, BAR_RADIUS};
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::status::{
-    choose_usage_detail, keep_by_priority, prio, segments, usage_items, usage_tooltip, Detail,
-    Part, Segment, StatusAction, StatusModel, UItem, BAR_H, BAR_W, ICON_W, LOCATION_SHARE, LOGO_PT,
-    NOTICE_SHARE,
+    self, choose_usage_detail, keep_by_priority, prio, segments, text_width, usage_items,
+    usage_tooltip, Detail, Part, Segment, StatusAction, StatusModel, UItem, BAR_H, BAR_W, ICON_W,
+    LOCATION_SHARE, LOGO_PT, NOTICE_SHARE,
 };
 use twenty2nd_design::status::BadgeKind;
 use twenty2nd_design::theme::Theme;
@@ -80,29 +80,8 @@ impl Plan<'_> {
     }
 }
 
-fn text_width(m: &dyn Measure, s: &str) -> f32 {
-    m.width(s, TextStyle::Status)
-}
-
-fn item_width(m: &dyn Measure, i: &UItem) -> f32 {
-    match i {
-        UItem::Logo(_) => LOGO_PT,
-        UItem::Bar(_) => BAR_W,
-        UItem::Text(s, _) => text_width(m, s),
-        UItem::Gap(w) => *w,
-    }
-}
-
 fn part_width(m: &dyn Measure, theme: &Theme, p: &Part, detail: Detail, now: SystemTime) -> f32 {
-    match p {
-        Part::Usage(u) => usage_items(u, detail, now)
-            .iter()
-            .map(|i| item_width(m, i))
-            .sum(),
-        Part::Badge(kind) => badge_width(m, theme, kind),
-        Part::Text(s, _) | Part::Chip(s, _) => text_width(m, s),
-        Part::Icon(..) => ICON_W,
-    }
+    status::part_width(m, &|kind| badge_width(m, theme, kind), p, detail, now)
 }
 
 fn segment_width(
@@ -112,12 +91,7 @@ fn segment_width(
     detail: Detail,
     now: SystemTime,
 ) -> f32 {
-    let n = s.parts.len() as f32;
-    s.parts
-        .iter()
-        .map(|p| part_width(m, theme, p, detail, now))
-        .sum::<f32>()
-        + BADGE_SPACING * (n - 1.0).max(0.0)
+    status::segment_width(m, &|kind| badge_width(m, theme, kind), s, detail, now)
 }
 
 /// Lay `m` out in `width` points (egui's `status_line` before it paints).

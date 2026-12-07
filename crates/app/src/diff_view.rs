@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key, Layout, Rect, Sense, UiBuilder};
 use twenty2nd_core::models::diff::{split_path, DiffState, Doc, Files};
+use twenty2nd_core::models::measure::fit_left_by;
 use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
@@ -197,7 +198,9 @@ impl DiffView {
             x = r.min.x - 14.0;
         }
         let room = x - (tx + title_w + 14.0);
-        let label = fit_left(&painter, self.state.label(), fonts::status(), room);
+        let label = fit_left_by(self.state.label(), room, |s| {
+            crate::draw::width(&painter, s, fonts::status())
+        });
         painter.text(
             pos2(x, head.center().y),
             Align2::RIGHT_CENTER,
@@ -287,29 +290,6 @@ impl DiffView {
             }
         }
     }
-}
-
-/// `text` with its start replaced by `…` until it fits `max_w`.
-fn fit_left(painter: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
-    let width = |s: &str| {
-        painter
-            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
-            .size()
-            .x
-    };
-    if width(text) <= max_w {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    for n in 1..chars.len() {
-        let s: String = std::iter::once('…')
-            .chain(chars[n..].iter().copied())
-            .collect();
-        if width(&s) <= max_w {
-            return s;
-        }
-    }
-    String::new()
 }
 
 fn centered(painter: &egui::Painter, area: Rect, text: &str) {
