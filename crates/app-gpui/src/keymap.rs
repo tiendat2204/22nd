@@ -8,14 +8,21 @@
 //!
 //! Rex adopt (A2): the gpui-only commands (`core::commands::GPUI_ONLY`: Undo Close, Activity,
 //! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
-//! (egui's path) never returns them, so their chords come from `chord_for` alone.
+//! (egui's path) never returns them, so their chords come from `chord_for` alone. The
+//! palette-only ones (Balance Splits, Split Best Fit, Reload Keybindings) have an action and
+//! no default binding (`keybindings.json` may bind them).
+//!
+//! F4: the command bindings come from core's [`Keymap`] (`keybindings.json` over the macOS
+//! table). [`install`] binds the defaults; [`apply`] swaps in another table, and
+//! [`effective_chord`] answers what a command is bound to now.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui::{actions, Action, App, KeyBinding};
+use gpui::{actions, Action, App, Global, KeyBinding};
 use twenty2nd_core::commands::{chord_for, Chord, Command, Platform, ViewKey};
-use twenty2nd_core::input::Key;
+pub use twenty2nd_core::keybindings::keystroke;
+use twenty2nd_core::keybindings::Keymap;
 
 /// The root view's key context.
 pub const WORKSPACE: &str = "Workspace";
@@ -71,6 +78,15 @@ actions!(
         NextPrompt,
         NavigateBack,
         NavigateForward,
+        // Palette-only (no chord): Balance Splits, Split Best Fit, Reload Keybindings (F4),
+        // Copy Debug Info (E6).
+        BalanceSplits,
+        SplitBestFit,
+        ReloadKeybindings,
+        CopyDebugInfo,
+        // Palette-only (E2): Mute Tab, Mark as Unread.
+        MuteTab,
+        MarkTabUnread,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -154,6 +170,12 @@ command_table! {
     NextPrompt => Command::NextPrompt,
     NavigateBack => Command::NavigateBack,
     NavigateForward => Command::NavigateForward,
+    BalanceSplits => Command::BalanceSplits,
+    SplitBestFit => Command::SplitBestFit,
+    ReloadKeybindings => Command::ReloadKeybindings,
+    CopyDebugInfo => Command::CopyDebugInfo,
+    MuteTab => Command::MuteTab,
+    MarkTabUnread => Command::MarkTabUnread,
 }
 
 /// The view key `a` stands for, if any.
@@ -174,68 +196,6 @@ pub fn view_key_of(a: &dyn Action) -> Option<ViewKey> {
     }
 }
 
-/// gpui's name for `key` in keystroke syntax.
-fn key_name(key: Key) -> String {
-    let named = match key {
-        Key::ArrowDown => "down",
-        Key::ArrowLeft => "left",
-        Key::ArrowRight => "right",
-        Key::ArrowUp => "up",
-        Key::Escape => "escape",
-        Key::Tab => "tab",
-        Key::Backspace => "backspace",
-        Key::Enter => "enter",
-        Key::Space => "space",
-        Key::Insert => "insert",
-        Key::Delete => "delete",
-        Key::Home => "home",
-        Key::End => "end",
-        Key::PageUp => "pageup",
-        Key::PageDown => "pagedown",
-        Key::Colon => ":",
-        Key::Comma => ",",
-        Key::Backslash => "\\",
-        Key::Slash => "/",
-        Key::Pipe => "|",
-        Key::Questionmark => "?",
-        Key::Exclamationmark => "!",
-        Key::OpenBracket => "[",
-        Key::CloseBracket => "]",
-        Key::OpenCurlyBracket => "{",
-        Key::CloseCurlyBracket => "}",
-        Key::Backtick => "`",
-        Key::Minus => "-",
-        Key::Period => ".",
-        Key::Plus => "+",
-        Key::Equals => "=",
-        Key::Semicolon => ";",
-        Key::Quote => "'",
-        // Letters, digits and F-keys: egui's name lowercased ("a", "1", "f3").
-        other => return other.name().to_ascii_lowercase(),
-    };
-    named.to_owned()
-}
-
-/// `c` in gpui keystroke syntax, modifiers first: `"cmd-shift-["`, `"cmd-alt-right"`.
-pub fn keystroke(c: Chord) -> String {
-    let (key, m) = c;
-    let mut s = String::new();
-    if m.mac_cmd || m.command {
-        s.push_str("cmd-");
-    }
-    if m.ctrl {
-        s.push_str("ctrl-");
-    }
-    if m.alt {
-        s.push_str("alt-");
-    }
-    if m.shift {
-        s.push_str("shift-");
-    }
-    s.push_str(&key_name(key));
-    s
-}
-
 /// `KeyBinding::new` takes `&'static str`; the chord strings form a small fixed set, kept once.
 fn intern(s: String) -> &'static str {
     static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
@@ -251,37 +211,28 @@ fn intern(s: String) -> &'static str {
     kept
 }
 
-/// Alternative keystrokes core also accepts for a command (shifted symbols the layout may
-/// report instead).
-fn alternatives(c: Command) -> &'static [&'static str] {
-    match c {
-        Command::NextTab => &["cmd-shift-}"],
-        Command::PrevTab => &["cmd-shift-{"],
-        Command::SplitGroupDown => &["cmd-shift-|"],
-        Command::TermFontBigger => &["cmd-+", "cmd-shift-="],
-        Command::OpenLauncher => &["cmd-k"],
-        _ => &[],
-    }
-}
-
-/// Every binding: each command with a macOS chord in `Workspace` (`OpenSettings` global, so it
-/// works from any window), `Quit` global, and the view keys in `Terminal` / `Find`.
-pub fn bindings() -> Vec<KeyBinding> {
+/// The command bindings of `keymap`: each command's chords (the effective one, then the
+/// shifted twins core also accepts) in `Workspace`, `OpenSettings` global so it works from any
+/// window.
+pub fn command_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
     let mut out = Vec::new();
     for c in all_commands() {
-        let Some(chord) = chord_for(Platform::Mac, c) else {
-            continue;
-        };
         let context = if c == Command::OpenSettings {
             None
         } else {
             Some(WORKSPACE)
         };
-        let primary = intern(keystroke(chord));
-        for ks in std::iter::once(primary).chain(alternatives(c).iter().copied()) {
-            out.push(binding(c, ks, context));
+        for chord in keymap.chords(c) {
+            out.push(binding(c, intern(keystroke(chord)), context));
         }
     }
+    out
+}
+
+/// Every binding of the default table: [`command_bindings`], `Quit` global, and the view
+/// keys in `Terminal` / `Find`.
+pub fn bindings() -> Vec<KeyBinding> {
+    let mut out = command_bindings(&Keymap::default());
     out.push(KeyBinding::new("cmd-q", Quit, None));
     for context in [TERMINAL, FIND] {
         out.push(KeyBinding::new("cmd-f", Find, Some(context)));
@@ -306,7 +257,48 @@ pub fn launcher_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+/// F4: the shortcut table the command bindings were built from.
+struct ActiveKeymap(Arc<Keymap>);
+
+impl Global for ActiveKeymap {}
+
+/// F4: the chord `c` runs from now (`keybindings.json` over the macOS table; `None`: unbound
+/// or no shortcut). The one place frontends ask: the menu bar, copy mode and the Quick
+/// Terminal read their chords here.
+pub fn effective_chord(cx: &App, c: Command) -> Option<Chord> {
+    match cx.try_global::<ActiveKeymap>() {
+        Some(active) => active.0.chord(c),
+        None => chord_for(Platform::Mac, c),
+    }
+}
+
+/// F4: bind `keymap`'s command chords in place of the current ones. Every other binding (view
+/// keys, the terminal's, the kit's, Settings') stays, in its order, after the commands as
+/// [`install`] put them. Nothing happens when `keymap` is already the active one.
+pub fn apply(keymap: Arc<Keymap>, cx: &mut App) {
+    if cx
+        .try_global::<ActiveKeymap>()
+        .is_some_and(|active| *active.0 == *keymap)
+    {
+        return;
+    }
+    let rest: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|b| command_of(b.action()).is_none())
+        .cloned()
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(command_bindings(&keymap));
+    cx.bind_keys(rest);
+    cx.set_global(ActiveKeymap(keymap));
+    // The menu's key equivalents are read when the menu is set: set it again.
+    crate::menu::install(cx);
+}
+
 pub fn install(cx: &mut App) {
+    cx.set_global(ActiveKeymap(Arc::new(Keymap::default())));
     cx.bind_keys(bindings());
     cx.bind_keys(launcher_bindings());
     crate::kit::bind_keys(cx);
@@ -322,7 +314,8 @@ pub fn install(cx: &mut App) {
 mod tests {
     use super::*;
     use twenty2nd_core::commands::LISTED;
-    use twenty2nd_core::input::Modifiers;
+    use twenty2nd_core::input::{Key, Modifiers};
+    use twenty2nd_core::keybindings::{key_name, IDS};
 
     fn parse(s: &str) -> gpui::Keystroke {
         gpui::Keystroke::parse_with_os(s, gpui::OperatingSystem::Mac).unwrap()
@@ -401,7 +394,7 @@ mod tests {
         }
     }
 
-    /// Every palette command (the listed ones and the gpui-only six) has an action that maps
+    /// Every palette command (the listed ones and the gpui-only ones) has an action that maps
     /// back to it, and each with a macOS chord is bound to that chord.
     #[test]
     fn every_palette_command_has_an_action() {
@@ -419,6 +412,54 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label}: no binding for {want:?}"));
             assert_eq!(command_of(b.action()), Some(c), "{label}");
         }
+    }
+
+    /// F4: every command with an action has a `keybindings.json` id, in the same order.
+    #[test]
+    fn every_action_command_has_an_id() {
+        let ids: Vec<Command> = IDS.iter().map(|&(c, _)| c).collect();
+        assert_eq!(all_commands(), ids);
+    }
+
+    /// F4: a keymap's bindings follow it: a rebound command loses its default chord and its
+    /// twins, an unbound one has none, the rest keep theirs; the defaults are `bindings()`.
+    #[test]
+    fn command_bindings_follow_the_keymap() {
+        let of = |bs: &[KeyBinding], c: Command| -> Vec<gpui::Keystroke> {
+            bs.iter()
+                .filter(|b| command_of(b.action()) == Some(c))
+                .map(|b| b.keystrokes()[0].inner().clone())
+                .collect()
+        };
+        let km = Keymap::from_json(
+            r#"[{ "command": "open_launcher", "keys": "cmd-p" },
+                { "command": "toggle_sidebar", "keys": null },
+                { "command": "reload_keybindings", "keys": "cmd-alt-r" }]"#,
+        );
+        let bs = command_bindings(&km);
+        assert_eq!(of(&bs, Command::OpenLauncher), vec![parse("cmd-p")]);
+        assert!(of(&bs, Command::ToggleSidebar).is_empty());
+        assert_eq!(
+            of(&bs, Command::ReloadKeybindings),
+            vec![parse("cmd-alt-r")]
+        );
+        assert_eq!(of(&bs, Command::SplitRight), vec![parse("cmd-d")]);
+        let defaults = command_bindings(&Keymap::default());
+        assert_eq!(
+            of(&defaults, Command::OpenLauncher),
+            vec![parse("cmd-t"), parse("cmd-k")]
+        );
+        assert_eq!(
+            of(&defaults, Command::TermFontBigger),
+            vec![parse("cmd-="), parse("cmd-+"), parse("cmd-shift-=")]
+        );
+        assert!(of(&defaults, Command::ReloadKeybindings).is_empty());
+        let all = bindings();
+        assert_eq!(
+            defaults.len() + 8,
+            all.len(),
+            "Quit and the view keys follow"
+        );
     }
 
     #[test]

@@ -569,3 +569,62 @@ fn focus_session_of_unknown_id_is_false() {
     assert_eq!(state(&r), after_close);
     assert!(r.core.focus_session(kept));
 }
+
+/// E3 (Rex parity): Split Best Fit cuts the focused pane across its longer side, its shell
+/// started exactly as ⌘D's; Balance Splits evens the ratios and keeps the panes and the focus.
+#[test]
+fn best_fit_split_and_balance_splits() {
+    use crate::features::Features;
+    use crate::workspace::panes::{Dir, Node};
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        full_palette: true,
+        ..Features::NONE
+    });
+    // The rig's pane area is 1000 x 736: side by side.
+    r.command(Command::SplitBestFit);
+    assert!(matches!(
+        r.tab().root,
+        Node::Split {
+            dir: Dir::Right,
+            ..
+        }
+    ));
+    // The focused right half is 496 wide, 736 tall: stacked.
+    r.command(Command::SplitBestFit);
+    let best = lock(&r.backend.specs).last().cloned().unwrap();
+    match &r.tab().root {
+        Node::Split { b, .. } => assert!(matches!(**b, Node::Split { dir: Dir::Down, .. })),
+        other => panic!("unexpected {other:?}"),
+    }
+    r.command(Command::SplitDown);
+    let plain = lock(&r.backend.specs).last().cloned().unwrap();
+    assert_eq!(best, plain, "the same shell, cwd and tag as a plain split");
+    // A | (B / (C / D)), skewed: Balance gives the column half the width and each of B, C and
+    // D a third of its height.
+    r.core.active_tab_mut().unwrap().set_ratio(&[], 0.8);
+    let leaves = r.tab().leaves();
+    let focused = r.tab().focused;
+    r.run(Command::BalanceSplits);
+    let tab = r.tab();
+    assert_eq!(tab.leaves(), leaves);
+    assert_eq!(tab.focused, focused);
+    let body = r.core.focused_body();
+    let rects = tab.rects(body);
+    assert!((rects[0].1.width() - rects[1].1.width()).abs() < 1.0);
+    let h: Vec<f32> = rects[1..].iter().map(|(_, r)| r.height()).collect();
+    for y in &h {
+        assert!(
+            (y - h[0]).abs() <= crate::workspace::panes::DIVIDER,
+            "{h:?}"
+        );
+    }
+    // Without the flag (the egui app) neither command does anything.
+    r.core.set_features(Features::NONE);
+    r.core.active_tab_mut().unwrap().set_ratio(&[], 0.8);
+    let before = r.tab();
+    r.run(Command::BalanceSplits);
+    r.run(Command::SplitBestFit);
+    r.settle();
+    assert_eq!(r.tab(), before);
+}

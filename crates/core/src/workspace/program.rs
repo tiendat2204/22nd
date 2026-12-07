@@ -23,6 +23,21 @@
 //! 777, `Backend::take_notices`) are taken every tick and handed to the notify glue, titled
 //! with the pane's name and its worktree's. Taken and dropped while the flag is off, so none
 //! is replayed when it comes on; notices of sessions this view does not know are dropped.
+//!
+//! Mute Tab and Mark as Unread (E2, gpui palette commands, `Features::program_status`):
+//! - a muted tab's sessions announce nothing (phase, notice, detector, bell: the notify policy
+//!   drops them), play no sound and leave the Dock badge (`phase_counts`); their status still
+//!   shows on the tab, the panes and in Activity. Mute is per tab: kept as the tab's sessions,
+//!   and a tab is muted while any of its panes is, so a pane split into it is muted too
+//!   (`sync_muted`, every notify tick); a pane moved into another tab (today: reopened by
+//!   Undo Close) takes that tab's state and carries none of its own (`mute_takes_tab`), and a
+//!   shell that was starting keeps its tab's mute (spawn). In memory only, forgotten on a new daemon epoch (the
+//!   ids name other sessions then; a rebuilt layout comes back unmuted);
+//! - Mark as Unread latches the focused tab's latest seen Done again (by when it was seen;
+//!   the focused pane on a tie). It stays Done while that pane is still watched; the first
+//!   update it is not watched (another pane, tab or worktree, or the window losing the focus)
+//!   ends the hold, and the next watch sees it as usual. An Error is never seen (it shows
+//!   until the program reports another state), so it has nothing to mark.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,6 +48,7 @@ use twenty2nd_proto::{AgentKind, BlockKind, ProgramState, ProgramView, SessionId
 use crate::notify::NoticeFact;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::pane_status::PaneStatus;
+use crate::workspace::panes::Tab;
 
 /// What program tracking keeps between ticks.
 #[derive(Debug, Default)]
@@ -45,6 +61,10 @@ pub struct ProgramTrack {
     since: HashMap<SessionId, (PaneStatus, f64)>,
     /// The daemon epoch the ids above belong to.
     epoch: Option<u64>,
+    /// The sessions of muted tabs (Mute Tab): every session of a tab with a muted pane.
+    pub muted: HashSet<SessionId>,
+    /// Dones marked unread while watched: not seen until an update finds them unwatched.
+    unread_hold: HashSet<SessionId>,
 }
 
 /// What a pane asks of the user, for the Activity list and notifications.
@@ -110,9 +130,11 @@ impl WorkspaceCore {
             .map(|(p, s)| (s, p.0))
             .collect();
         if self.program.epoch != self.epoch {
-            // Other ids from now on: nothing carries over.
+            // Other ids from now on: nothing carries over. (Mute is cleared by
+            // `on_new_epoch` itself, so a tab muted before the first report stays muted.)
             self.program = ProgramTrack {
                 epoch: self.epoch,
+                muted: std::mem::take(&mut self.program.muted),
                 ..ProgramTrack::default()
             };
         }
@@ -197,17 +219,21 @@ impl WorkspaceCore {
             return;
         }
         let track = &mut self.program;
-        track.done_seen.retain(|id| {
-            track
-                .views
-                .get(id)
-                .is_some_and(|v| v.state == ProgramState::Done)
-        });
+        let done = |views: &HashMap<SessionId, ProgramView>, id: &SessionId| {
+            views.get(id).is_some_and(|v| v.state == ProgramState::Done)
+        };
+        track.done_seen.retain(|id| done(&track.views, id));
+        track
+            .unread_hold
+            .retain(|id| focused == Some(*id) && done(&track.views, id));
         for (id, status) in next.iter_mut() {
             let Some(view) = track.views.get(id) else {
                 continue;
             };
-            if view.state == ProgramState::Done && focused == Some(*id) {
+            if view.state == ProgramState::Done
+                && focused == Some(*id)
+                && !track.unread_hold.contains(id)
+            {
                 track.done_seen.insert(*id);
             }
             *status = status_of_view(view, track.done_seen.contains(id));
@@ -254,12 +280,31 @@ impl WorkspaceCore {
         })
     }
 
-    /// Panes per program phase for the Dock badge and Activity, in the order of the notify
-    /// matrix rows: `[blocked, error, done-unseen, working]`. Not `status_counts`: that one is
-    /// the status line's `StatusCounts`, unchanged for egui.
+    /// The title session `id`'s program reported (OSC 7501 `title`, raw; with
+    /// `Features::program_status` only), while its folded view is live (idle, working,
+    /// blocked: what the prompt or exit drops). A Done or Error view keeps its mark but no
+    /// longer names the tab, so a finished tool's title does not stick and an old Error's
+    /// does not beat the agent's own title.
+    pub fn program_title(&self, id: SessionId) -> Option<&str> {
+        if !self.features.program_status {
+            return None;
+        }
+        let view = self.program.views.get(&id)?;
+        if matches!(view.state, ProgramState::Done | ProgramState::Error) {
+            return None;
+        }
+        view.title.as_deref()
+    }
+
+    /// Panes per program phase for the Dock badge, in the order of the notify matrix rows:
+    /// `[blocked, error, done-unseen, working]`; muted tabs' panes are left out. Not
+    /// `status_counts`: that one is the status line's `StatusCounts`, unchanged for egui.
     pub fn phase_counts(&self) -> [u32; 4] {
         let mut c = [0; 4];
-        for s in self.pane_statuses.values() {
+        for (id, s) in &self.pane_statuses {
+            if self.program.muted.contains(id) {
+                continue;
+            }
             match s {
                 PaneStatus::Waiting => c[0] += 1,
                 PaneStatus::Error => c[1] += 1,
@@ -269,5 +314,123 @@ impl WorkspaceCore {
             }
         }
         c
+    }
+
+    /// The selected worktree's focused tab (what the palette's tab commands act on).
+    fn focused_tab(&self) -> Option<&Tab> {
+        self.layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.active_tab())
+    }
+
+    /// Tab `tab` is muted (any of its panes is).
+    pub fn tab_muted(&self, tab: &Tab) -> bool {
+        !self.program.muted.is_empty()
+            && tab
+                .leaves()
+                .iter()
+                .any(|(_, s)| self.program.muted.contains(s))
+    }
+
+    /// The focused tab is muted (the palette then offers "Unmute tab").
+    pub fn focused_tab_muted(&self) -> bool {
+        self.focused_tab().is_some_and(|t| self.tab_muted(t))
+    }
+
+    /// Mute Tab: mute the focused tab's panes, or unmute them all when it is muted.
+    pub(crate) fn toggle_mute_tab(&mut self) {
+        let Some(tab) = self.focused_tab() else {
+            return;
+        };
+        let muted = self.tab_muted(tab);
+        let ids: Vec<SessionId> = tab.leaves().into_iter().map(|(_, s)| s).collect();
+        for id in ids {
+            if muted {
+                self.program.muted.remove(&id);
+            } else {
+                self.program.muted.insert(id);
+            }
+        }
+    }
+
+    /// Sessions `ids` were put into a tab they were not in (a pane moved, or reopened by
+    /// Undo Close): each takes that tab's mute, carrying none of its own. A tab muted when
+    /// one of its other panes is; a tab of only `ids` (a tab reopened whole) comes back
+    /// unmuted. Every path that moves an existing session into a tab calls this.
+    pub(crate) fn mute_takes_tab(&mut self, ids: &[SessionId]) {
+        for &id in ids {
+            let muted = self
+                .layout
+                .worktrees
+                .values()
+                .flat_map(|w| w.tabs())
+                .find(|t| t.leaves().iter().any(|(_, s)| *s == id))
+                .is_some_and(|t| {
+                    t.leaves()
+                        .iter()
+                        .any(|(_, s)| !ids.contains(s) && self.program.muted.contains(s))
+                });
+            if muted {
+                self.program.muted.insert(id);
+            } else {
+                self.program.muted.remove(&id);
+            }
+        }
+    }
+
+    /// The muted set as every session of each tab with a muted pane (a pane split into a
+    /// muted tab joins it; sessions in no tab drop out), handed to the notify glue.
+    pub(crate) fn sync_muted(&mut self) {
+        if !self.program.muted.is_empty() {
+            let mut all = HashSet::new();
+            for tab in self.layout.worktrees.values().flat_map(|w| w.tabs()) {
+                if self.tab_muted(tab) {
+                    all.extend(tab.leaves().into_iter().map(|(_, s)| s));
+                }
+            }
+            self.program.muted = all;
+        }
+        self.notify.set_silenced(&self.program.muted);
+    }
+
+    /// Session `id` has a Done the user has seen (Mark as Unread can latch it again): from
+    /// its program report when it has one, else from the detector.
+    fn seen_done(&self, id: SessionId) -> bool {
+        match self.program.views.get(&id) {
+            Some(v) => v.state == ProgramState::Done && self.program.done_seen.contains(&id),
+            None => self.pane_tracker.can_mark_unread(id),
+        }
+    }
+
+    /// Mark as Unread: the focused tab's latest seen Done (by when its pane went Idle; the
+    /// focused pane on a tie) is Done again, held while that pane stays watched.
+    pub(crate) fn mark_tab_unread(&mut self) {
+        let Some(tab) = self.focused_tab() else {
+            return;
+        };
+        let focused = tab.focused_session();
+        let when = |id: SessionId| self.program.since.get(&id).map_or(f64::MIN, |s| s.1);
+        let Some(id) = tab
+            .leaves()
+            .into_iter()
+            .map(|(_, s)| s)
+            .filter(|s| self.seen_done(*s))
+            .max_by(|a, b| {
+                when(*a)
+                    .total_cmp(&when(*b))
+                    .then((Some(*a) == focused).cmp(&(Some(*b) == focused)))
+            })
+        else {
+            return;
+        };
+        if self.program.views.contains_key(&id) {
+            self.program.done_seen.remove(&id);
+            self.program.unread_hold.insert(id);
+        } else {
+            self.pane_tracker.mark_unread(id);
+        }
+        self.pane_statuses.insert(id, PaneStatus::Done);
     }
 }

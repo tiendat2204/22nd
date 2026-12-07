@@ -74,7 +74,9 @@ pub fn has_output(screen: &twenty2nd_term::Screen) -> bool {
 /// with the line to type into it once its prompt shows, so the owner sees exactly what runs:
 /// `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login` or
 /// `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip): run
-/// it on a job thread. The caller shows the session as a new, focused tab.
+/// it on a job thread. The caller shows the session as a new, focused tab. `env` is what every
+/// new tab gets on top (`feature_env`, `codex_hook_env`).
+#[allow(clippy::too_many_arguments)]
 pub fn login_in_new_tab(
     backend: &dyn Backend,
     accounts: &AccountsHome,
@@ -83,9 +85,12 @@ pub fn login_in_new_tab(
     account: &AccountId,
     cwd: &Path,
     tag: &str,
+    env: Vec<(String, String)>,
 ) -> anyhow::Result<Spawned> {
+    let mut command = wiring::shell_spec(cwd, Some(accounts), user_path);
+    command.env.extend(env);
     let spec = SpawnSpec {
-        command: wiring::shell_spec(cwd, Some(accounts), user_path),
+        command,
         tag: tag.to_owned(),
     };
     let id = backend.spawn(spec, SPAWN_SIZE)?;
@@ -224,6 +229,10 @@ impl WorkspaceCore {
                         .flat_map(|w| w.tabs_mut())
                         .any(|t| t.replace_session(placeholder, id));
                     if shown {
+                        // A tab muted while its shell started stays muted (E2).
+                        if self.program.muted.remove(&placeholder) {
+                            self.program.muted.insert(id);
+                        }
                         self.fresh_spawns.insert(id);
                         self.attach(id);
                         self.mark_changed();

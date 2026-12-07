@@ -229,6 +229,10 @@ pub struct Settings {
     /// config while 22nd runs it. Not written while off, like `undo_close_secs`'s default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_hook: bool,
+    /// Copy on selection (gpui only; Rex's Terminal > Selection): finishing a mouse selection
+    /// copies it, as ⌘C does. Off by default and not written while off, like `codex_hook`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_on_select: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -269,6 +273,7 @@ impl Default for Settings {
             interface_style: InterfaceStyle::Classic,
             undo_close_secs: UNDO_CLOSE_DEFAULT,
             codex_hook: false,
+            copy_on_select: false,
             unreadable: false,
             extra: Map::new(),
         }
@@ -409,6 +414,7 @@ impl Settings {
                     v.round().clamp(0.0, f64::from(UNDO_CLOSE_MAX)) as u32
                 }),
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
+            copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
             unreadable: false,
             extra: Map::new(),
         };
@@ -470,6 +476,7 @@ impl Settings {
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
             app_icon: self.app_icon,
             interface_style: self.interface_style,
+            copy_on_select: self.copy_on_select,
         }
     }
 }
@@ -501,6 +508,8 @@ pub struct Prefs {
     pub themes: ThemePair,
     pub app_icon: AppIcon,
     pub interface_style: InterfaceStyle,
+    /// The terminal copies a finished mouse selection (gpui only).
+    pub copy_on_select: bool,
 }
 
 impl Prefs {
@@ -928,6 +937,41 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("codex_hook"), "{text}");
+    }
+
+    #[test]
+    fn copy_on_select_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(!Settings::default().copy_on_select);
+        assert!(!Settings::default().prefs(None).copy_on_select);
+        assert!(
+            !load(r#"{"version":1}"#).copy_on_select,
+            "older files load it off"
+        );
+        let on = load(r#"{"copy_on_select":true}"#);
+        assert!(on.copy_on_select);
+        assert!(on.prefs(None).copy_on_select, "the views read it in Prefs");
+        assert!(
+            !load(r#"{"copy_on_select":"yes"}"#).copy_on_select,
+            "a wrong type keeps the default"
+        );
+        // On is written and read back; off is not written at all.
+        let dir = tempdir();
+        let on = Settings {
+            copy_on_select: true,
+            ..Settings::default()
+        };
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"copy_on_select\": true"), "{text}");
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("copy_on_select"), "{text}");
     }
 
     #[test]

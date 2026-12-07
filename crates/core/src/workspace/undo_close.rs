@@ -712,8 +712,9 @@ impl WorkspaceCore {
         }
     }
 
-    /// An Undo Close notice: the status line shows it as neutral `Notice::Info`.
-    fn set_info(&mut self, text: String) {
+    /// A neutral notice (Undo Close's, Copy Debug Info's): the status line shows it as
+    /// `Notice::Info`.
+    pub fn set_info(&mut self, text: String) {
         self.info_message = Some(text.clone());
         self.message = Some(text);
     }
@@ -802,6 +803,8 @@ impl WorkspaceCore {
         for &id in &back {
             self.attach(id);
         }
+        // Back in a tab: each takes that tab's mute now (E2).
+        self.mute_takes_tab(&back);
         self.sessions_gen += 1;
         self.infos_at = None;
         self.reveal_selected = true;

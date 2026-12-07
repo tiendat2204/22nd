@@ -164,6 +164,12 @@ impl WorkspaceCore {
         tabs::session_name(self.infos.get(&id), &self.shell)
     }
 
+    /// The label of `id`'s pane header and of its tab (when focused): [`tabs::display_title`]
+    /// with its program's reported title, if any ([`program_title`](Self::program_title)).
+    pub fn pane_title(&self, id: SessionId) -> String {
+        tabs::display_title(self.infos.get(&id), self.program_title(id), &self.shell)
+    }
+
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
     /// Its title and program follow the focused session; its status is the most urgent of its
     /// sessions'.
@@ -171,9 +177,7 @@ impl WorkspaceCore {
         let focused = t.focused_session();
         let name = focused.map_or_else(String::new, |s| self.name_of(s));
         let focused_info = focused.and_then(|s| self.infos.get(&s));
-        let title = focused.map_or_else(String::new, |_| {
-            tabs::display_title(focused_info, &self.shell)
-        });
+        let title = focused.map_or_else(String::new, |s| self.pane_title(s));
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
@@ -425,6 +429,10 @@ impl WorkspaceCore {
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }
+        // F4: what was wrong with `keybindings.json` (empty unless the gpui app loaded one).
+        if let Some(text) = self.keymap.warning() {
+            m.notices.push(Notice::Warning(text));
+        }
         m
     }
 
@@ -509,16 +517,23 @@ impl WorkspaceCore {
                 .collect();
             self.notify.set_facts(key, facts);
         }
+        // Muted tabs (E2): their sessions are silenced from this tick on.
+        self.sync_muted();
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
+        // Program phases are read first: a report that changed drops the phase the debounce
+        // held before `tick` polls it out (G10).
+        let facts = self.features.program_status.then(|| self.phase_facts());
+        if let Some(facts) = &facts {
+            self.notify.settle_phases(facts);
+        }
         let deadline = self
             .notify
             .tick_cached(now, focused, selected.as_deref(), window_focused);
-        if !self.features.program_status {
+        let Some(facts) = facts else {
             return deadline;
-        }
+        };
         // Program phases: notifications by the matrix, and the sound queue.
-        let facts = self.phase_facts();
         let phases = self
             .notify
             .tick_phases(now, &facts, focused, window_focused);

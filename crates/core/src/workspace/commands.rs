@@ -67,6 +67,10 @@ pub struct Effects {
     /// The operation changed the shared settings (a palette setting pick): the frontend tells
     /// whatever watches them (gpui's `SettingsStore` observers: the Settings window, the theme).
     pub settings_touched: bool,
+    /// F4: `keybindings.json` was read again ([`WorkspaceCore::keymap`]): rebind the keys.
+    pub keybindings: bool,
+    /// Put this text on the clipboard and say so (Copy Debug Info).
+    pub copy_text: Option<String>,
 }
 
 impl Effects {
@@ -85,6 +89,10 @@ impl Effects {
         self.toggle_popover |= other.toggle_popover;
         self.focus_window |= other.focus_window;
         self.settings_touched |= other.settings_touched;
+        self.keybindings |= other.keybindings;
+        if other.copy_text.is_some() {
+            self.copy_text = other.copy_text;
+        }
     }
 }
 
@@ -134,7 +142,11 @@ impl WorkspaceCore {
                 | Command::ToggleSidebar
                 | Command::ToggleActivity
                 | Command::PrevPrompt
-                | Command::NextPrompt => {}
+                | Command::NextPrompt
+                | Command::ReloadKeybindings
+                | Command::CopyDebugInfo
+                | Command::MuteTab
+                | Command::MarkTabUnread => {}
                 _ => self.close_changes(),
             }
         }
@@ -150,6 +162,18 @@ impl WorkspaceCore {
             Command::ClosePane => self.request_close_pane(),
             Command::SplitRight => self.split(Dir::Right),
             Command::SplitDown => self.split(Dir::Down),
+            Command::SplitBestFit => {
+                let area = self.focused_body();
+                // A split while zoomed measures the restored layout, as `split` does.
+                if let Some(dir) = self.active_tab_mut().and_then(|t| t.best_fit_dir(area)) {
+                    self.split(dir);
+                }
+            }
+            Command::BalanceSplits => {
+                if self.active_tab_mut().is_some_and(|t| t.balance()) {
+                    self.mark_changed();
+                }
+            }
             Command::FocusNextPane | Command::FocusPrevPane => {
                 if let Some(tab) = self.active_tab_mut() {
                     if command == Command::FocusNextPane {
@@ -208,6 +232,14 @@ impl WorkspaceCore {
             Command::NextPrompt => self.prompt_jump(1),
             Command::NavigateBack => self.navigate(-1),
             Command::NavigateForward => self.navigate(1),
+            Command::ReloadKeybindings => {
+                self.load_keymap();
+                fx.keybindings = true;
+                fx.repaint = true;
+            }
+            Command::CopyDebugInfo => fx.copy_text = Some(self.debug_info()),
+            Command::MuteTab => self.toggle_mute_tab(),
+            Command::MarkTabUnread => self.mark_tab_unread(),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -234,10 +266,15 @@ impl WorkspaceCore {
     /// (only Settings and the font size name no session) or the launcher is open (it keeps
     /// the keys: ⌘T / ⌘K close it, the rest do nothing).
     pub fn run_shortcut(&mut self, command: Command) -> Effects {
-        // Settings and the font size name no session: they work while reconnecting.
+        // Settings, the font size and the debug report name no session: they work while
+        // reconnecting.
         let sessionless = matches!(
             command,
-            Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
+            Command::OpenSettings
+                | Command::TermFontBigger
+                | Command::TermFontSmaller
+                | Command::ReloadKeybindings
+                | Command::CopyDebugInfo
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();
@@ -338,10 +375,17 @@ impl WorkspaceCore {
         if !self.features.full_palette {
             return launcher::RowsOptions::default();
         }
+        let relabel = if self.focused_tab_muted() {
+            vec![(Command::MuteTab, crate::commands::UNMUTE_TAB)]
+        } else {
+            Vec::new()
+        };
         launcher::RowsOptions {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
             status_first: true,
+            keymap: Some(Arc::clone(&self.keymap)),
+            relabel,
         }
     }
 
@@ -608,11 +652,14 @@ impl WorkspaceCore {
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
         let dir = cwd.clone();
+        let mut env = self.feature_env();
+        env.extend(self.codex_hook_env());
         let placeholder = self.spawn_session(tag.clone(), move |backend| {
             let home = source
                 .installed_home()
                 .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
-            login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
+            let path = source.user_path();
+            login_in_new_tab(backend, home, path, tool, &id, &dir, &tag, env)
         });
         let pane = self.layout.alloc_pane();
         self.layout

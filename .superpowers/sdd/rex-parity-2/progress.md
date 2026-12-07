@@ -1,0 +1,31 @@
+# Rex parity batch 2 progress
+Owner 2026-12-07: "check còn task gì cho macOS để như Rex thì làm luôn; mai chỉ review + test".
+Survey: ../rex-parity-survey.md (top-10 all DONE; batch (b) chosen; (c) waits: program resume/OSC 7577, sidebar tabs,
+title-row dot, copy mode, rebindable keys, Quick Terminal, ports chip, Insert Path, bash/fish marks, daemon gaps,
+G07, menu bar, low-value visuals, kitty).
+Controller calls: new commands GPUI_ONLY palette-only (no chords; ⌘↩ best-fit = owner choice); stretch item 8 (themes
+in palette) skipped. Dispatched E1–E7 off gpui-port 9e9c6dd, each with implementer → reviewer → ≤5 fix rounds.
+Append-point conflict plan (Command/PALETTE): merge order E3 → E2 → E6; others any order.
+OWNER: also build the (c) big items now (program resume, sidebar tabs, copy mode, rebindable shortcuts, Quick Terminal, ports chip, menu bar); Mac tomorrow = test+review only. Designs/controller calls: f-batch.md. F1/F2/F4/F6 dispatched off 9e9c6dd now; F7, F3, F5 after F4 merges.
+OWNER: "chia lại sub agent tránh tràn ram" (RAM 1.9/15.7 GB free, 37 rust procs 6.4 GB). Stopped E1, E2, E4, E5, E6,
+F1, F2, F6 (state kept in worktrees; resume via SendMessage). Running cap = 3 agents, CARGO_BUILD_JOBS=4, cargo
+serial per agent. Running: E3, E7, F4. Queue (one in when one finishes): E4, E5, E6 (were at their gate) →
+E1, E2 → F2 → F1 → F6 → F7 → F3 → F5. Reviews count toward the cap (reviewers mostly read; cargo only if needed).
+E3 review Needs fixes (I1 no gpui test runs the palette-only commands) → fix round 1 2bbf1d3 controller-checked → merged 229f30a. NOTE for E2/E6/F*: no_keys_reach_ptys_from_new_chords asserts the chord-less skip list (BalanceSplits|SplitBestFit) — extend it for new palette-only commands. Owner Qs: ⌘↩ for best fit; M2 no fallback dir; M3 group splits.
+E7 review Needs fixes (I1 held phase dropped when detector kind None; minors M3/M5 asked; M4 owner; M6 variation-selector channel + M7 subdivision flags → gap) → round 1 sent.
+E4 review Needs fixes (C1 fish injection via single quotes → backslash-escape + refuse control chars; I1 drop leaves launcher/popover open but steals keys; I2 gpui internals undocumented) → round 1 sent.
+F4 review Needs fixes (I1 flows guard panics on ReloadKeybindings; M2 doc moved; M1 alt chord; M3 tests) → round 1 sent incl. merging gpui-port into rx-f4 per review's instructions.
+E7 re-review Ready → merged 05b371c. Gaps to log: E7 M1 (double banner windows), M2 (released banner old message), M4 (owner: kind.or(last)), M6 (variation selectors invisible channel), M7 (subdivision flags split); notify crate banner sanitize strips ZWJ.
+Codex stop-hook (round 2) on E7: #1 notify_tick polls held phases before tick_phases cancels on change — CONFIRMED; #2 held phase judged under now_kind not stored kind — CONFIRMED. → E7 fix round 2 on rx-e7b off gpui-port. F4 round 1 (cd96e51 merge + a61ff17) and E4 round 1 (49021b2) → re-reviews. E5 done a303405 → review queued.
+F4 re-review Ready → merged 1db53ea. F7/F3/F5 unblocked (effective_chord API: twenty2nd_gpui::keymap::effective_chord; new commands append to IDS end; menu::install re-run after rebind).
+E7 fix round 2 (Codex #1 settle_phases before poll; #2 stored kind at release) 8630571 controller-checked → merged fccf7dc.
+E5 review Ready → merged 13c85d6. Minors → gaps: no flows test for real panes (shell/mod.rs:933), mouse-up-outside untested, double/triple-click word/line select missing (Rex parity), toggle maybe below fold in test.
+E4 re-review Ready → merged 7946017. Gaps: N1 fish noncharacter markers U+FDD0.. (refuse cheaply later), N2 bidi chars, N3 legacy multibyte locale; popover/menu close untested; hand check fish/zsh/tcsh injection names. E5 merged.
+E6 merged gpui-port into rx-e6 (4eaadb8: CopyDebugInfo after ReloadKeybindings, IDS copy_debug_info, PALETTE_ONLY + flows guard) gate clean → review dispatched. E1 done 0b9a5b6 (OSC 7501 title names tab/header, flag program_status) → review dispatched. E2 resumed (merge gpui-port first, append after ReloadKeybindings/CopyDebugInfo).
+E6 review Ready (M1 theme ids leak file names, M2 copy_on_select missing, M3 reconnecting, M4 test) → fix round 1 0b65d11 controller-checked → merged (tree == rx-e6 outside .superpowers). NOTE F1/F2/F5: diagnostics.rs destructures Settings exhaustively — add new settings fields there.
+E1 review Ready (M1 Done title sticks → controller: title names tab only while record live; M3 flag-off test) → fix round 1 sent. Gaps: M2 blocked child title after root gone (needs proto), M4 ⌘K/Activity show session name not program title.
+E2 done (e3a829c, merge a52bdab, dde8791) → review dispatched.
+E1 fix round 1 96d130c (title only while record live; real flag-off test) → merged 978b175. Controller gate on 978b175: fmt OK, clippy OK, core 809 passed / 8 G30.
+F1, F2 worktrees were clean → fast-forwarded to 978b175; F2 resumed, F1 resumed (running: E2 review, F2, F1). F6 has an uncommitted proto test (30 lines) — resume after one finishes.
+E2 review Ready (M1 placeholder mute lost, M2 moved pane carries mute → controller: takes dest tab state, M3 late banner after unmute, M4 glyph Mac check, M5 tests) → fix round 1 (merge 48de5d5 of 978b175 + e7ffbeb) gate clean (core 824/8 G30, notify 66) → merged (tree == rx-e2). Order now …ReloadKeybindings, CopyDebugInfo, MuteTab, MarkTabUnread.
+F6 resumed (running: F2, F1, F6).

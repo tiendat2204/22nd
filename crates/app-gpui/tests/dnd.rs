@@ -535,3 +535,161 @@ fn window_deactivation_stops_a_drag() {
     h.release_at(to);
     assert_eq!(group_sessions(&mut h), before);
 }
+
+/// Bytes written to `id`'s PTY so far.
+fn written_to(h: &Harness, id: SessionId) -> Vec<u8> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Write(s, b) if s == id => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The session of group `g`'s active tab.
+fn active_session(h: &mut Harness, g: GroupId) -> SessionId {
+    h.core(|c| {
+        let group = wt(c).groups().into_iter().find(|x| x.id == g).unwrap();
+        group.tabs[group.active].leaves()[0].1
+    })
+}
+
+#[test]
+fn files_dropped_on_a_body_type_paths_and_move_no_tab() {
+    // E4: Finder files are `ExternalPaths`, never a `DraggedTab`.
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let before = group_sessions(&mut h);
+    let left = active_session(&mut h, ids[0]);
+    let right = active_session(&mut h, ids[1]);
+    let (left_before, right_before) = (written_to(&h, left), written_to(&h, right));
+    // While the files hover the left body: no tab-drop zone, no drop target.
+    let to = body_of(&mut h, ids[0]).center();
+    let at = gpui::point(gpui::px(to.x), gpui::px(to.y));
+    h.with_window(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
+                position: at,
+                paths: gpui::ExternalPaths(vec![std::path::PathBuf::from("/tmp/a b.png")].into()),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Pending { position: at }),
+            cx,
+        );
+    });
+    h.run_until_idle();
+    assert_eq!(drop_state(&mut h), DropState::default());
+    assert_eq!(h.frame().drop, None, "no tab-drop zone under a file drag");
+    h.with_window(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Submit { position: at }),
+            cx,
+        );
+    });
+    h.settle();
+    // Typed into the left pane (the right group was focused), which takes the keys.
+    let typed = written_to(&h, left)[left_before.len()..].to_vec();
+    assert!(
+        typed.windows(14).any(|w| w == br"/tmp/a\ b.png "),
+        "{:?}",
+        String::from_utf8_lossy(&typed)
+    );
+    assert_eq!(written_to(&h, right), right_before);
+    assert_eq!(focused_group(&mut h), ids[0]);
+    assert_eq!(group_sessions(&mut h), before, "no tab moved");
+    assert_eq!(drop_state(&mut h), DropState::default());
+    assert_eq!(h.frame().drop, None);
+    // On a tab bar: nothing typed, nothing moved.
+    let (l, r) = (written_to(&h, left), written_to(&h, right));
+    let on_tab = tab(&mut h, ids[1], 0).center();
+    h.drop_files(on_tab.x, on_tab.y, vec!["/tmp/c.png".into()]);
+    h.settle();
+    assert_eq!((written_to(&h, left), written_to(&h, right)), (l, r));
+    assert_eq!(group_sessions(&mut h), before);
+    assert!(!dragging(&mut h));
+}
+
+#[test]
+fn a_tab_dropped_on_a_body_moves_it_and_types_nothing() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let before = group_sessions(&mut h);
+    let right = active_session(&mut h, ids[1]);
+    let left = active_session(&mut h, ids[0]);
+    let (l, r) = (written_to(&h, left), written_to(&h, right));
+    let from = tab(&mut h, ids[0], 0).center();
+    let to = body_of(&mut h, ids[1]).center();
+    h.drag_pos(from, to);
+    h.settle();
+    // The pane's `ExternalPaths` drop neither ran nor stopped the shell's `DraggedTab` drop.
+    assert_eq!(
+        group_sessions(&mut h),
+        vec![vec![before[0][1]], vec![before[1][0], before[0][0]]]
+    );
+    assert_eq!((written_to(&h, left), written_to(&h, right)), (l, r));
+}
+
+#[test]
+fn a_drop_closes_the_launcher_as_an_outside_press() {
+    // Review I1: a drop has no mouse-down, so the shell closes what an outside press would.
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    h.command(Command::FocusPrevGroup);
+    assert_eq!(focused_group(&mut h), ids[0]);
+    let left = active_session(&mut h, ids[0]);
+    let right = active_session(&mut h, ids[1]);
+    h.keys("cmd-t");
+    assert!(h.core(|c| c.launcher.is_some()));
+    let (l, r0) = (written_to(&h, left), written_to(&h, right).len());
+    let to = body_of(&mut h, ids[1]).center();
+    h.drop_files(to.x, to.y, vec!["/tmp/a b.png".into()]);
+    h.settle();
+    assert!(
+        h.core(|c| c.launcher.is_none()),
+        "the drop closed the launcher"
+    );
+    assert_eq!(focused_group(&mut h), ids[1]);
+    let typed = written_to(&h, right)[r0..].to_vec();
+    assert!(
+        typed.windows(14).any(|w| w == br"/tmp/a\ b.png "),
+        "{:?}",
+        String::from_utf8_lossy(&typed)
+    );
+    // The keys are the drop pane's now, not a closed launcher's.
+    let n = written_to(&h, right).len();
+    h.type_text("x");
+    h.settle();
+    assert_eq!(&written_to(&h, right)[n..], b"x");
+    assert_eq!(written_to(&h, left), l);
+}
+
+#[test]
+fn a_refused_name_leaves_a_warning_and_types_nothing() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let right = active_session(&mut h, ids[1]);
+    let r = written_to(&h, right);
+    let to = body_of(&mut h, ids[1]).center();
+    h.drop_files(to.x, to.y, vec!["/tmp/two\nlines.png".into()]);
+    h.settle();
+    assert_eq!(written_to(&h, right), r);
+    assert_eq!(
+        h.core(|c| (c.message.clone(), c.info_message.clone())),
+        (
+            Some(
+                "Skipped 1 dropped file: its name has a control character or is not UTF-8."
+                    .to_owned()
+            ),
+            None
+        )
+    );
+}

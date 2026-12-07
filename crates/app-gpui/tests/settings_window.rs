@@ -509,6 +509,19 @@ fn dropdown_picks_from_its_list() {
     assert!(!settings(&mut h).improve_contrast);
 }
 
+/// Rex's Terminal > Selection: Copy on selection, off until turned on.
+#[test]
+fn copy_on_selection_toggle_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Terminal));
+    assert!(!settings(&mut h).copy_on_select);
+    h.click_on("copy-on-selection-toggle");
+    assert!(settings(&mut h).copy_on_select);
+    h.click_on("copy-on-selection-toggle");
+    assert!(!settings(&mut h).copy_on_select);
+}
+
 /// Hooks that record update checks.
 fn record_checks(h: &mut Harness) -> Rc<RefCell<Vec<UpdateChannel>>> {
     let log: Rc<RefCell<Vec<UpdateChannel>>> = Rc::default();

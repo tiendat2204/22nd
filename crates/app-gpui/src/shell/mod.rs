@@ -65,6 +65,7 @@ use twenty2nd_core::notify::{NotifyGlue, StatusAction};
 use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
+use twenty2nd_core::terminal::input::dropped_skip_notice;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -299,10 +300,8 @@ pub struct Shell {
     menu_focus: FocusHandle,
     menu_restore: Option<FocusHandle>,
     renders: u64,
-    /// G7: the launcher's view (mounted while `core.launcher` is live), and the chords that
-    /// must not fire again while held (see [`Shell::held_chord`]).
+    /// G7: the launcher's view (mounted while `core.launcher` is live).
     launcher: Entity<LauncherView>,
-    once_chords: Vec<(gpui::Keystroke, Command)>,
     /// The fire-once command whose chord is being dispatched right now (set by the
     /// keystroke interceptor, taken by `held_chord`).
     typed_chord: Rc<Cell<Option<Command>>>,
@@ -349,10 +348,13 @@ pub fn fires_once(c: Command) -> bool {
     )
 }
 
-/// The keystrokes bound to [`fires_once`] commands, with their command.
-fn once_chords() -> Vec<(gpui::Keystroke, Command)> {
-    crate::keymap::bindings()
-        .iter()
+/// The keystrokes bound now to [`fires_once`] commands, with their command. Read from the live
+/// bindings, so a chord rebound by `keybindings.json` (F4) fires once too.
+fn once_chords(cx: &App) -> Vec<(gpui::Keystroke, Command)> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    keymap
+        .bindings()
         .filter_map(|b| {
             let c = crate::keymap::command_of(b.action()).filter(|c| fires_once(*c))?;
             Some((b.keystrokes().first()?.inner().clone(), c))
@@ -400,6 +402,9 @@ impl Shell {
         // Rex adopt: every behaviour the egui app leaves off is on here.
         core.set_features(Features::GPUI);
         core.set_settings(settings, paths.root.clone());
+        // F4: `keybindings.json` in the home; its chords replace the default ones.
+        core.load_keymap();
+        crate::keymap::apply(Arc::clone(&core.keymap), cx);
         // A change made before the shell started (Settings at the daemon gate) is saved by the
         // core now.
         if store.update(cx, |s, _| s.take_unsaved()) {
@@ -487,13 +492,12 @@ impl Shell {
         // matched, and an action handler that propagates lets the key event go on to the key
         // listeners, the root's capture listener first. The note is cleared at the end of the
         // effect cycle, so it never outlives its key (a later menu command runs as usual).
-        let chords = once_chords();
         let typed: Rc<Cell<Option<Command>>> = Rc::default();
         let main = window.window_handle();
         {
-            let (chords, typed) = (chords.clone(), Rc::clone(&typed));
+            let typed = Rc::clone(&typed);
             subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
-                let c = chord_command(&chords, &ev.keystroke);
+                let c = chord_command(&once_chords(cx), &ev.keystroke);
                 typed.set(c.filter(|_| window.window_handle() == main));
                 let typed = Rc::clone(&typed);
                 cx.defer(move |_| typed.set(None));
@@ -532,7 +536,6 @@ impl Shell {
             menu_restore: None,
             renders: 0,
             launcher,
-            once_chords: chords,
             typed_chord: typed,
             band: crate::band::BandFields::new(cx),
             changes: None,
@@ -689,6 +692,33 @@ impl Shell {
             self.core.with_mut(|c| c.pane_clicked(group, pane, None));
             cx.notify();
         }
+    }
+
+    /// E4: files were dropped on a pane. When their paths went in (`typed`, after the pane's
+    /// `Pressed`), close what an outside press would: a drop has no mouse-down, so the
+    /// launcher's, the ⚙ popover's and the menus' `on_mouse_down_out` never ran, and they
+    /// would keep the keys from the pane that now has the focus. Refused names leave a
+    /// warning in the status line.
+    fn files_dropped(
+        &mut self,
+        typed: bool,
+        skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed {
+            self.launcher.update(cx, |l, cx| l.close(cx));
+            self.popover.update(cx, |p, _| p.close());
+            self.sidebar.close_menu(window, cx);
+            self.set_menu(None, window, cx);
+        }
+        if let Some(text) = dropped_skip_notice(skipped) {
+            self.core.with_mut(|c| {
+                c.info_message = None;
+                c.message = Some(text);
+            });
+        }
+        cx.notify();
     }
 
     /// Carry out `intent`.
@@ -875,7 +905,7 @@ impl Shell {
         let Some(command) = self.typed_chord.take() else {
             return;
         };
-        if chord_command(&self.once_chords, &ev.keystroke) != Some(command) {
+        if chord_command(&once_chords(cx), &ev.keystroke) != Some(command) {
             return;
         }
         cx.stop_propagation();
@@ -903,7 +933,12 @@ impl Shell {
     }
 
     /// Make sure every drawn session has its state and view, with the pane's look.
-    fn sync_views(&mut self, layout: &Layout, cx: &mut Context<Self>) -> HashSet<SessionId> {
+    fn sync_views(
+        &mut self,
+        layout: &Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HashSet<SessionId> {
         let mut drawn = HashSet::new();
         let mut make = Vec::new();
         let platform = self.platform;
@@ -930,6 +965,7 @@ impl Shell {
                     let state = core.terminal_or_insert(p.session, platform);
                     state.set_pane(p.fill, p.level, p.pad);
                     state.set_look(look);
+                    state.copy_on_select = prefs.copy_on_select;
                     drawn.insert(p.session);
                     if !views.contains_key(&p.session) {
                         make.push(p.session);
@@ -948,9 +984,16 @@ impl Shell {
             let core = self.core.clone();
             let backend = Arc::clone(&backend);
             let view = cx.new(|cx| TerminalView::in_core(core, backend, id, cx));
-            let sub = cx.subscribe(&view, move |shell: &mut Shell, _, ev, cx| match ev {
-                TerminalEvent::Pressed => shell.pane_pressed(id, cx),
-            });
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |shell: &mut Shell, _, ev, window, cx| match ev {
+                    TerminalEvent::Pressed => shell.pane_pressed(id, cx),
+                    TerminalEvent::Dropped { typed, skipped } => {
+                        shell.files_dropped(*typed, *skipped, window, cx)
+                    }
+                },
+            );
             self.view_subs.insert(id, sub);
             self.views.insert(id, view);
         }
@@ -1299,7 +1342,7 @@ impl Shell {
         let drawn = if changes_open {
             HashSet::new()
         } else {
-            self.sync_views(&layout, cx)
+            self.sync_views(&layout, window, cx)
         };
         self.drawn = drawn;
         self.sync_focus(&layout, window, cx);

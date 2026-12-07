@@ -915,3 +915,165 @@ fn codex_hook_env_needs_feature_and_opt_in() {
         assert_eq!(set, expect, "{features:?} opted_in={opted_in}");
     }
 }
+
+/// E6: Copy Debug Info (palette only, `full_palette`) hands the frontend the report to copy:
+/// versions and counts, never a worktree path, the layout's temp dir or the home dir; an open
+/// CHANGES stays open. Off (the egui app) it does nothing (`gpui_commands_do_nothing_...`).
+#[test]
+fn copy_debug_info_copies_a_report_without_paths() {
+    use crate::features::Features;
+    use twenty2nd_proto::{HANDOFF_VERSION, PROTOCOL_VERSION};
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        full_palette: true,
+        ..Features::NONE
+    });
+    let home = r.dir.path().join("home");
+    r.core.home = Some(home.clone());
+    // A theme id under the home dir: shown as `custom`, never as the path.
+    lock_settings(&r.core.settings).dark_theme =
+        home.join("themes").join("x").display().to_string();
+    r.run(Command::ToggleChanges);
+    let gen = r.core.changes_gen;
+    let fx = r.run(Command::CopyDebugInfo);
+    let text = fx.copy_text.expect("the report");
+    assert_eq!(
+        Effects {
+            copy_text: None,
+            ..fx
+        },
+        Effects::default(),
+        "nothing but the text"
+    );
+    for want in [
+        format!("protocol: {PROTOCOL_VERSION}"),
+        format!("handoff: {HANDOFF_VERSION}"),
+        "epoch: 1".to_owned(),
+        "repos: 1, worktrees: 2".to_owned(),
+        "full_palette: true".to_owned(),
+        "dark_theme: custom".to_owned(),
+    ] {
+        assert!(text.contains(&want), "{want:?} missing from:\n{text}");
+    }
+    let dir = r.dir.path().to_string_lossy().into_owned();
+    for bad in ["/r/app", "app-x", "main", dir.as_str()] {
+        assert!(!text.contains(bad), "{bad:?} leaked into:\n{text}");
+    }
+    assert_eq!(r.core.changes_gen, gen, "CHANGES untouched");
+    assert!(r.core.changes.is_some());
+    // It names no session, so it works while the daemon's epoch is unknown (reconnecting).
+    r.core.epoch_pending = true;
+    let text = r
+        .core
+        .run_shortcut(Command::CopyDebugInfo)
+        .copy_text
+        .expect("the report while reconnecting");
+    assert!(text.contains("daemon: reconnecting"), "{text}");
+}
+
+/// F4: `keybindings.json` in the settings root, read with `Features::keybindings` only.
+mod keybindings {
+    use super::*;
+    use crate::commands::{chord_for, hint, Platform};
+    use crate::features::Features;
+    use crate::input::{Key, Modifiers};
+    use crate::launcher::Section;
+    use crate::models::status::Notice;
+
+    const FILE: &str = r#"[{ "command": "split_right", "keys": "cmd-shift-y" },
+                          { "command": "nope", "keys": "cmd-y" }]"#;
+
+    fn write(r: &Rig, text: &str) {
+        std::fs::write(r.dir.path().join(crate::keybindings::FILE), text).unwrap();
+    }
+
+    fn warnings(r: &Rig) -> Vec<Notice> {
+        r.core
+            .status_model(&r.core.sidebar_model())
+            .notices
+            .into_iter()
+            .filter(|n| matches!(n, Notice::Warning(t) if t.starts_with("keybindings.json")))
+            .collect()
+    }
+
+    fn split_right_hint(r: &mut Rig) -> String {
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("split pane right");
+        let rows = r.core.launcher_rows();
+        let row = rows
+            .iter()
+            .find(|x| {
+                x.section == Section::Commands
+                    && x.entry.target == Target::Command(Command::SplitRight)
+            })
+            .expect("listed");
+        let h = row.entry.hint.clone();
+        r.core.launcher = None;
+        h
+    }
+
+    #[test]
+    fn egui_never_reads_the_file() {
+        let mut r = Rig::new();
+        write(&r, FILE);
+        assert!(!r.core.load_keymap());
+        assert_eq!(r.run(Command::ReloadKeybindings), Effects::default());
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        assert!(warnings(&r).is_empty());
+    }
+
+    #[test]
+    fn load_applies_the_file_and_warns_about_the_rest() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        let p = Platform::CURRENT;
+        assert_eq!(split_right_hint(&mut r), hint(p, Command::SplitRight));
+        write(&r, FILE);
+        assert!(r.core.load_keymap());
+        let cmd_shift = Modifiers {
+            mac_cmd: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitRight),
+            Some((Key::Y, cmd_shift))
+        );
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitDown),
+            chord_for(Platform::Mac, Command::SplitDown)
+        );
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        let w = warnings(&r);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            matches!(&w[0], Notice::Warning(t) if t.contains("unknown command \"nope\"")),
+            "{w:?}"
+        );
+        // The same file again changes nothing.
+        assert!(!r.core.load_keymap());
+    }
+
+    #[test]
+    fn reload_reads_the_file_again() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        r.core.load_keymap();
+        write(
+            &r,
+            r#"[{ "command": "split_right", "keys": "cmd-shift-y" }]"#,
+        );
+        let fx = r.run(Command::ReloadKeybindings);
+        assert!(fx.keybindings);
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        assert!(warnings(&r).is_empty());
+        // Fixed or removed, the warning and the change go.
+        std::fs::remove_file(r.dir.path().join(crate::keybindings::FILE)).unwrap();
+        assert!(r.run(Command::ReloadKeybindings).keybindings);
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        // Palette-only, so it works while the epoch is unknown too.
+        r.core.epoch_pending = true;
+        assert!(r.core.run_shortcut(Command::ReloadKeybindings).keybindings);
+    }
+}

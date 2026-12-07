@@ -438,6 +438,98 @@ fn new_epoch_with_reused_ids_and_no_gap_forgets_old_records() {
     assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(5.0));
 }
 
+/// Item 21: a program's 7501 `title` names its tab and pane header while its view carries it
+/// and is live (idle, working, blocked).
+#[test]
+fn program_title_names_the_tab_and_header() {
+    let (mut r, a, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("⠋ osc title".into());
+    tick_away(&mut r);
+    let osc = r.core.pane_title(b);
+    assert_eq!(osc, "osc title");
+    let mut v = view(ProgramState::Working);
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), "Fix the login bug");
+    // `b` is the tab's focused pane: the capsule says it too.
+    assert_eq!(r.core.tab_info(&r.tab()).title, "Fix the login bug");
+    // The other pane keeps its own.
+    assert_eq!(r.core.pane_title(a), r.core.name_of(a));
+    // A blank title is no title.
+    v.title = Some("  ".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+    // The view goes (its live root dropped at a prompt or exit): the title goes with it.
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    r.backend.set_report(
+        b,
+        SessionReport {
+            program: None,
+            cwd: None,
+        },
+    );
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+}
+
+/// Item 21, M1: a Done or Error view keeps its mark but its title no longer names the tab.
+#[test]
+fn program_title_ends_with_done_or_error() {
+    let (mut r, _, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("osc title".into());
+    let titled = |state| {
+        let mut v = view(state);
+        v.title = Some("Deploy staging".into());
+        program(v)
+    };
+    for state in [
+        ProgramState::Idle,
+        ProgramState::Working,
+        ProgramState::Blocked,
+    ] {
+        r.backend.set_report(b, titled(state));
+        tick_away(&mut r);
+        assert_eq!(r.core.pane_title(b), "Deploy staging", "{state:?}");
+    }
+    for (state, mark) in [
+        (ProgramState::Done, PaneStatus::Done),
+        (ProgramState::Error, PaneStatus::Error),
+    ] {
+        r.backend.set_report(b, titled(ProgramState::Working));
+        tick_away(&mut r);
+        r.backend.set_report(b, titled(state));
+        tick_away(&mut r);
+        assert_eq!(status(&r, b), mark, "{state:?}");
+        assert_eq!(r.core.pane_title(b), "osc title", "{state:?}");
+        assert_eq!(r.core.tab_info(&r.tab()).title, "osc title", "{state:?}");
+    }
+}
+
+/// Item 21, M3: with the flag off a stored titled view is never used (egui).
+#[test]
+fn program_title_unused_with_the_flag_off() {
+    let (mut r, _, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("osc title".into());
+    let mut v = view(ProgramState::Working);
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), "Fix the login bug");
+    // The view stays stored (`poll_program` stops reading, nothing clears it).
+    r.core.set_features(Features::NONE);
+    tick_away(&mut r);
+    assert_eq!(r.core.program_title(b), None);
+    assert_eq!(r.core.pane_title(b), "osc title");
+    assert_eq!(r.core.tab_info(&r.tab()).title, "osc title");
+}
+
 // N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
 
 mod notices {
@@ -516,6 +608,32 @@ mod notices {
             2,
             "the watched pane's notice is dropped"
         );
+    }
+
+    /// G43 fix round 1 (review M5): a new daemon epoch forgets the agent each session was last
+    /// known to run, even when the new lineage's sessions are back under the same ids before
+    /// the next notify tick: a shell there is not muted by the old session's Claude switch.
+    #[test]
+    fn a_new_epoch_forgets_the_last_known_agent() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        r.core.notify.update_config(|c| c.notify_claude = false);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Epoch 2 reuses the id for a plain shell, listed before any notify tick.
+        let mut shell = r.core.infos[&a].clone();
+        shell.status.agent = None;
+        shell.status.state = AgentState::NoAgent;
+        r.core.on_new_epoch();
+        r.core.infos.insert(a, shell.clone());
+        if let Some(i) = crate::fake_backend::lock(&r.backend.infos).get_mut(&a) {
+            i.status = shell.status;
+        }
+        r.backend.push_notice(a, notice(None, "from the new shell"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "from the new shell");
     }
 
     #[test]
@@ -792,6 +910,400 @@ mod notices {
             1,
             "one banner: {:?}",
             reasons(&notifier)
+        );
+    }
+}
+
+// E2: Mute Tab and Mark as Unread (palette-only, gpui; `Features::program_status`).
+
+mod mute_unread {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use twenty2nd_notify::{FakeNotifier, Reason};
+    use twenty2nd_proto::{ProgramState, SessionId};
+
+    use super::super::rig::Rig;
+    use super::{program, status, tick_away, two_panes, view};
+    use crate::commands::Command;
+    use crate::features::Features;
+    use crate::notify::fakes::{rig as glue_rig, wait_sent};
+    use crate::workspace::pane_status::PaneStatus;
+
+    fn claude(state: ProgramState) -> twenty2nd_proto::SessionReport {
+        let mut v = view(state);
+        v.app = Some("claude".into());
+        v.msg = Some("why".into());
+        program(v)
+    }
+
+    /// `/r/app`: tab 1 with panes `a`, `b` (muted), then tab 2 with pane `c` (active), the
+    /// fake notifier installed, program status and notices on.
+    fn muted_rig() -> (Rig, [SessionId; 3], Arc<FakeNotifier>) {
+        let mut r = Rig::new();
+        r.command(Command::SplitRight);
+        let s = r.tab_sessions();
+        let fake = glue_rig();
+        let notifier = Arc::clone(&fake.notifier);
+        r.core.set_notify(fake.glue);
+        r.core.set_features(Features {
+            program_status: true,
+            osc_notices: true,
+            full_palette: true,
+            ..Features::NONE
+        });
+        assert!(!r.core.focused_tab_muted());
+        r.command(Command::MuteTab);
+        assert!(r.core.focused_tab_muted());
+        r.command(Command::NewTab);
+        assert!(!r.core.focused_tab_muted());
+        let c = r.tab_sessions()[0];
+        (r, [s[0], s[1], c], notifier)
+    }
+
+    fn all(r: &mut Rig, ids: &[SessionId], state: ProgramState) {
+        for &id in ids {
+            r.backend.set_report(id, claude(state));
+        }
+    }
+
+    fn sent(n: &FakeNotifier) -> Vec<(SessionId, Reason)> {
+        n.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| (x.session, x.reason))
+            .collect()
+    }
+
+    #[test]
+    fn muted_tab_is_not_told_and_not_in_the_badge_but_keeps_its_status() {
+        let (mut r, [a, b, c], notifier) = muted_rig();
+        all(&mut r, &[a, b, c], ProgramState::Working);
+        tick_away(&mut r);
+        all(&mut r, &[a, b, c], ProgramState::Blocked);
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(sent(&notifier), [(c, Reason::Blocked)]);
+        // A notice of a muted pane is dropped too.
+        r.backend.push_notice(
+            a,
+            twenty2nd_proto::TermNotice {
+                title: None,
+                body: "hello".into(),
+            },
+        );
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        // The status still shows: the panes, attention and Activity.
+        assert_eq!(status(&r, a), PaneStatus::Waiting);
+        assert_eq!(status(&r, b), PaneStatus::Waiting);
+        assert_eq!(r.core.attention(a).unwrap().msg.as_deref(), Some("why"));
+        let listed: Vec<SessionId> = r
+            .core
+            .activity_items()
+            .into_iter()
+            .filter(|i| i.status == PaneStatus::Waiting)
+            .map(|i| i.session)
+            .collect();
+        assert!(listed.contains(&a) && listed.contains(&b) && listed.contains(&c));
+        // The Dock badge counts the unmuted pane only.
+        assert_eq!(r.core.phase_counts(), [1, 0, 0, 0]);
+        // Unmute (on tab 1): counted and told again from the next change.
+        r.command(Command::SelectTab(0));
+        assert!(r.core.focused_tab_muted());
+        r.command(Command::MuteTab);
+        assert!(!r.core.focused_tab_muted());
+        assert_eq!(r.core.phase_counts(), [3, 0, 0, 0]);
+        all(&mut r, &[a], ProgramState::Error);
+        tick_away(&mut r);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        assert_eq!(sent(&notifier)[1], (a, Reason::Error));
+    }
+
+    #[test]
+    fn mute_follows_the_tab_and_is_forgotten_on_a_new_epoch() {
+        let (mut r, [a, b, c], _) = muted_rig();
+        r.command(Command::SelectTab(0));
+        // A pane split into the muted tab is muted with it; the other tab is not.
+        r.command(Command::SplitDown);
+        let d = *r
+            .tab_sessions()
+            .iter()
+            .find(|s| ![a, b].contains(s))
+            .unwrap();
+        tick_away(&mut r);
+        let muted = &r.core.program.muted;
+        assert!(muted.contains(&a) && muted.contains(&b) && muted.contains(&d));
+        assert!(!muted.contains(&c));
+        // A new daemon epoch: other sessions, nothing muted.
+        r.backend.restart_daemon();
+        r.tick();
+        r.backend.set_epoch(Some(2));
+        r.until(|c| c.epoch == Some(2) && !c.infos.is_empty());
+        r.settle();
+        tick_away(&mut r);
+        assert!(r.core.program.muted.is_empty());
+        assert!(!r.core.focused_tab_muted());
+    }
+
+    #[test]
+    fn palette_label_shows_the_mute_state() {
+        let (mut r, _, _) = muted_rig();
+        let labels = |r: &mut Rig| {
+            r.core.launcher_set_query("mute tab");
+            r.core
+                .launcher_rows()
+                .into_iter()
+                .filter(|x| x.entry.target == crate::launcher::Target::Command(Command::MuteTab))
+                .map(|x| x.entry.label)
+                .collect::<Vec<_>>()
+        };
+        r.command(Command::OpenLauncher);
+        assert_eq!(labels(&mut r), ["Mute tab"]);
+        r.core.launcher = None;
+        r.command(Command::SelectTab(0));
+        r.command(Command::OpenLauncher);
+        assert_eq!(labels(&mut r), ["Unmute tab"]);
+    }
+
+    #[test]
+    fn egui_never_mutes_or_marks() {
+        let mut r = Rig::new();
+        r.command(Command::SplitRight);
+        r.command(Command::MuteTab);
+        assert!(r.core.program.muted.is_empty());
+        assert!(!r.core.focused_tab_muted());
+        let before = r.core.pane_statuses.clone();
+        r.command(Command::MarkTabUnread);
+        assert_eq!(r.core.pane_statuses, before);
+    }
+
+    /// Done seen by focus (Idle), then Mark as Unread: Done again, counted, listed; it stays
+    /// Done while the pane is still watched, and the next watch after it was not watched
+    /// (another pane, tab, worktree, or the window losing the focus) sees it.
+    #[test]
+    fn mark_unread_relatches_the_done_until_focus_leaves_and_returns() {
+        let (mut r, _, b) = two_panes();
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        r.backend
+            .set_report(b, program(view(ProgramState::Working)));
+        tick_away(&mut r);
+        r.backend.set_report(b, program(view(ProgramState::Done)));
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        assert_eq!(r.core.phase_counts()[2], 0);
+        r.command(Command::MarkTabUnread);
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        for _ in 0..3 {
+            r.tick();
+            assert_eq!(status(&r, b), PaneStatus::Done, "watched, still unseen");
+        }
+        assert_eq!(r.core.phase_counts(), [0, 0, 1, 0]);
+        assert!(r
+            .core
+            .activity_items()
+            .iter()
+            .any(|i| i.session == b && i.status == PaneStatus::Done));
+        // Focus leaves (the other pane), then returns: seen.
+        r.command(Command::FocusPrevPane);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.command(Command::FocusNextPane);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        // The window losing the focus counts as leaving too.
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        tick_away(&mut r);
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+    }
+
+    #[test]
+    fn mark_unread_takes_the_latest_seen_done_only() {
+        // Three panes `a`, `b`, `d`; the two Dones are in panes that are not focused when
+        // marking (`d` is), so the focused-pane tie-break cannot pick: only the time can.
+        // `b` is seen first and `a` later, against the leaf order.
+        let (mut r, a, b) = two_panes();
+        r.command(Command::SplitRight);
+        let d = *r
+            .tab_sessions()
+            .iter()
+            .find(|s| ![a, b].contains(s))
+            .unwrap();
+        let g = r.group_ids()[0];
+        let focus = |r: &mut Rig, id: SessionId| {
+            let p = crate::workspace::panes::PaneId(super::pane_of(r, id));
+            r.core.focus_pane(g, p);
+        };
+        for id in [a, b, d] {
+            r.backend
+                .set_report(id, program(view(ProgramState::Working)));
+        }
+        tick_away(&mut r);
+        r.backend.set_report(b, program(view(ProgramState::Done)));
+        focus(&mut r, b);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+        std::thread::sleep(Duration::from_millis(5));
+        r.backend.set_report(a, program(view(ProgramState::Done)));
+        focus(&mut r, a);
+        r.tick();
+        assert_eq!(status(&r, a), PaneStatus::Idle);
+        focus(&mut r, d);
+        r.tick();
+        assert_eq!(r.core.focused_session_now(), Some(d));
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(
+            (status(&r, a), status(&r, b), status(&r, d)),
+            (PaneStatus::Done, PaneStatus::Idle, PaneStatus::Running)
+        );
+        // A running pane, or one whose Done was never seen, is not marked.
+        let (mut r, a, b) = two_panes();
+        r.backend
+            .set_report(a, program(view(ProgramState::Working)));
+        r.backend
+            .set_report(b, program(view(ProgramState::Working)));
+        tick_away(&mut r);
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(r.core.phase_counts(), [0, 0, 0, 2]);
+    }
+
+    /// Without a program report the detector's latch is re-set the same way.
+    #[test]
+    fn mark_unread_relatches_a_detector_done() {
+        use twenty2nd_proto::AgentState;
+        let (mut r, _, b) = two_panes();
+        r.agent(b, AgentState::Running);
+        tick_away(&mut r);
+        r.agent(b, AgentState::Waiting);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle, "finished while watched");
+        r.command(Command::MarkTabUnread);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Done);
+        tick_away(&mut r);
+        r.tick();
+        assert_eq!(status(&r, b), PaneStatus::Idle);
+    }
+
+    /// M1: a tab muted while its shell is still starting keeps the mute when the real
+    /// session replaces the placeholder.
+    #[test]
+    fn mute_moves_from_the_placeholder_to_the_real_session() {
+        let (mut r, _, _) = muted_rig();
+        r.run(Command::NewTab);
+        let p = r.tab_sessions()[0];
+        assert!(crate::workspace::spawn::is_provisional(p), "still starting");
+        r.run(Command::MuteTab);
+        assert!(r.core.program.muted.contains(&p));
+        r.settle();
+        let id = r.tab_sessions()[0];
+        assert!(!crate::workspace::spawn::is_provisional(id));
+        tick_away(&mut r);
+        assert!(r.core.focused_tab_muted());
+        assert!(r.core.program.muted.contains(&id));
+        assert!(!r.core.program.muted.contains(&p));
+    }
+
+    /// M2 (controller): mute is the tab's. A pane moved into another tab takes that tab's
+    /// state and carries none of its own: out of a muted tab into an unmuted one, it is
+    /// unmuted and the destination stays unmuted; into a muted one, it is muted.
+    #[test]
+    fn a_moved_pane_takes_the_destination_tabs_mute() {
+        let (mut r, [a, b, c], _) = muted_rig();
+        // Move `b` (muted tab 1) into tab 2 beside `c`, as a pane move would.
+        let move_to = |r: &mut Rig, s: SessionId, to: usize| {
+            let wt = r.core.layout.selected.clone().unwrap();
+            let p = r.core.layout.alloc_pane();
+            let w = r.core.layout.worktrees.get_mut(&wt).unwrap();
+            for t in w.tabs_mut() {
+                if let Some((pane, _)) = t.leaves().into_iter().find(|(_, x)| *x == s) {
+                    t.close(pane);
+                }
+            }
+            let tab = w.tabs_mut().nth(to).unwrap();
+            let area = crate::geom::Rect::from_min_size(
+                crate::geom::pos2(0.0, 0.0),
+                crate::geom::vec2(2000.0, 1000.0),
+            );
+            assert!(tab.split(
+                crate::workspace::panes::Dir::Right,
+                p,
+                s,
+                area,
+                crate::geom::vec2(1.0, 1.0)
+            ));
+            r.core.mute_takes_tab(&[s]);
+            tick_away(r);
+        };
+        move_to(&mut r, b, 1);
+        let muted = r.core.program.muted.clone();
+        assert!(!muted.contains(&b) && !muted.contains(&c), "{muted:?}");
+        assert!(muted.contains(&a), "the source tab stays muted");
+        // And back into the muted tab: muted again.
+        move_to(&mut r, b, 0);
+        assert!(r.core.program.muted.contains(&b));
+        assert!(!r.core.program.muted.contains(&c));
+    }
+
+    /// M2 through the one move the app has today: a closed pane reopened (Undo Close) into
+    /// its tab takes that tab's state now, not the one it had when it closed.
+    #[test]
+    fn a_reopened_pane_takes_its_tabs_mute_now() {
+        let mut r = Rig::new();
+        r.core.set_features(Features {
+            program_status: true,
+            undo_close: true,
+            ..Features::NONE
+        });
+        r.command(Command::SplitRight);
+        let [a, b] = r.tab_sessions()[..] else {
+            panic!("two panes")
+        };
+        let undo = |r: &mut Rig| {
+            r.run(Command::UndoClose);
+            r.until(|c| !c.undo.busy());
+            r.settle();
+            tick_away(r);
+        };
+        // Closed from a muted tab, reopened after the tab was unmuted: unmuted.
+        r.command(Command::MuteTab);
+        r.core.close_pane();
+        r.until(|c| !c.undo.busy() && c.closing.is_empty());
+        r.command(Command::MuteTab);
+        undo(&mut r);
+        assert_eq!(r.tab_sessions(), vec![a, b]);
+        assert!(r.core.program.muted.is_empty());
+        // Closed from an unmuted tab, reopened after the tab was muted: muted.
+        r.core.close_pane();
+        r.until(|c| !c.undo.busy() && c.closing.is_empty());
+        r.command(Command::MuteTab);
+        undo(&mut r);
+        assert_eq!(r.tab_sessions(), vec![a, b]);
+        assert!(r.core.program.muted.contains(&a) && r.core.program.muted.contains(&b));
+    }
+
+    /// M5: closing a muted tab empties the muted set.
+    #[test]
+    fn closing_a_muted_tab_forgets_its_mute() {
+        let (mut r, [a, b, _], _) = muted_rig();
+        r.command(Command::SelectTab(0));
+        r.core.close_tab(None);
+        r.until(|c| c.closing.is_empty() && !c.infos.contains_key(&a));
+        tick_away(&mut r);
+        assert!(!r.tab_sessions().contains(&a) && !r.tab_sessions().contains(&b));
+        assert!(
+            r.core.program.muted.is_empty(),
+            "{:?}",
+            r.core.program.muted
         );
     }
 }
