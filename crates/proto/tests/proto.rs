@@ -577,7 +577,7 @@ fn wire_layout_is_pinned() {
         payload(&HandoffMsg::Refused { reason: "x".into() }),
         vec![4, 1, b'x']
     );
-    assert_eq!(HANDOFF_VERSION, 3);
+    assert_eq!(HANDOFF_VERSION, 4);
     assert_eq!(
         payload(&HandoffMsg::Begin {
             handoff_version: 3,
@@ -727,11 +727,12 @@ fn new_variants_are_appended() {
 }
 
 /// A protocol-7 client meets an older daemon (or the reverse) only through `Hello` / `Welcome`
-/// / `Error` and the takeover; nothing new crosses a takeover.
+/// / `Error` and the takeover. Handoff 4 changed only the state bytes (the engine-tagged
+/// envelope); a version 4 daemon still serves and takes 3.
 #[test]
-fn protocol_is_7_handoff_is_3() {
+fn protocol_is_7_handoff_is_4() {
     assert_eq!(PROTOCOL_VERSION, 7);
-    assert_eq!(HANDOFF_VERSION, 3);
+    assert_eq!(HANDOFF_VERSION, 4);
 }
 
 #[test]

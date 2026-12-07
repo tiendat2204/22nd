@@ -64,7 +64,9 @@ pub const PROTOCOL_VERSION: u32 = 7;
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
 /// 3: `HandoffMsg::Session` carries `leader_group_owned`.
-pub const HANDOFF_VERSION: u32 = 3;
+/// 4: frozen state is the engine-tagged envelope (state v2); a v4 daemon also serves and
+///    takes v3.
+pub const HANDOFF_VERSION: u32 = 4;
 
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;

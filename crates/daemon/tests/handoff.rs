@@ -20,7 +20,7 @@ use twenty2nd_proto::{
     apply, ClientMsg, DaemonMsg, HandoffMsg, SessionId, SessionInfo, SpawnSpec, HANDOFF_VERSION,
     PROTOCOL_VERSION,
 };
-use twenty2nd_term::{CommandSpec, Screen, Size};
+use twenty2nd_term::{CommandSpec, EngineKind, Screen, Size};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const SIZE: Size = Size { cols: 80, rows: 24 };
@@ -28,6 +28,10 @@ const SIZE: Size = Size { cols: 80, rows: 24 };
 const STEP_ENV: &str = "TWENTY2ND_HANDOFF_STEP_MS";
 /// How long the old daemon waits for a refused peer to hang up before killing it (ms).
 const GRACE_ENV: &str = "TWENTY2ND_HANDOFF_PEER_GRACE_MS";
+/// `3` makes a (debug) daemon speak handoff 3 only, on both sides: a previous release's.
+const ADVERTISE_HANDOFF_ENV: &str = "TWENTY2ND_ADVERTISE_HANDOFF";
+/// The engine of a daemon's new sessions (`alacritty` or `ghostty`); adopted ones keep theirs.
+const ENGINE_ENV: &str = "TWENTY2ND_ENGINE";
 
 fn daemon_exe() -> &'static str {
     env!("CARGO_BIN_EXE_22nd-daemon")
@@ -78,6 +82,7 @@ impl Home {
             .env_remove("TWENTY2ND_IDLE_EXIT_SECS")
             .env_remove(STEP_ENV)
             .env_remove(GRACE_ENV)
+            .env_remove(ADVERTISE_HANDOFF_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -107,9 +112,15 @@ impl Home {
 
     /// Start `22nd-daemon --takeover`. Returns its index in `daemons`.
     fn takeover(&mut self) -> usize {
+        self.takeover_with(&[])
+    }
+
+    /// [`takeover`](Self::takeover) with extra environment variables.
+    fn takeover_with(&mut self, env: &[(&str, &str)]) -> usize {
         let child = self
             .cmd(Path::new(daemon_exe()))
             .arg("--takeover")
+            .envs(env.iter().copied())
             .spawn()
             .expect("spawn takeover");
         self.daemons.push(child);
@@ -419,7 +430,12 @@ fn shell_quote(p: &Path) -> String {
 /// Run `--takeover` and wait for the old daemon (index `old`) to exit 0. Returns the new
 /// daemon's index.
 fn take_over(home: &mut Home, old: usize) -> usize {
-    let new = home.takeover();
+    take_over_with(home, old, &[])
+}
+
+/// [`take_over`] by a daemon with extra environment variables.
+fn take_over_with(home: &mut Home, old: usize, env: &[(&str, &str)]) -> usize {
+    let new = home.takeover_with(env);
     let status = home
         .wait_exit(old, TIMEOUT)
         .expect("old daemon did not exit within 5 s");
@@ -481,6 +497,7 @@ fn next_id_continues_after_takeover() {
     assert_eq!(next, b + 1, "ids are never reused across a takeover");
 }
 
+/// The version after this one is refused with the fixed text a newer daemon falls back on.
 #[test]
 fn takeover_refused_on_unknown_version() {
     let mut home = Home::new();
@@ -492,14 +509,17 @@ fn takeover_refused_on_unknown_version() {
     write_frame(
         &mut s,
         &ClientMsg::Takeover {
-            handoff_version: 99,
+            handoff_version: HANDOFF_VERSION + 1,
             build: "test".into(),
         },
     )
     .unwrap();
     s.set_read_timeout(Some(TIMEOUT)).unwrap();
     match read_frame::<HandoffMsg>(&mut s, MAX_FRAME).expect("reply") {
-        HandoffMsg::Refused { reason } => assert!(reason.contains("99"), "{reason}"),
+        HandoffMsg::Refused { reason } => {
+            assert_eq!(HANDOFF_VERSION + 1, 5);
+            assert!(reason.starts_with("handoff version 5 "), "{reason}");
+        }
         other => panic!("expected Refused, got {other:?}"),
     }
     drop(s);
@@ -1683,5 +1703,205 @@ fn takeover_kills_parked_first() {
             Some(_) => {}
             None => panic!("no answer to Unpark"),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// GE8: handoff 4 (engine-tagged state); a 4 daemon still serves and takes 3
+
+/// A session that answers each line it reads with `<line> from <its pid>`, so an answer
+/// proves the same process is still behind the PTY. It writes its pid to `f` first.
+fn pid_echo(f: &Path) -> SpawnSpec {
+    sh(&format!(
+        "echo $$ > {}; while read -r l; do echo \"$l from $$\"; done",
+        shell_quote(f)
+    ))
+}
+
+/// Spawn [`pid_echo`] through `c`, type `marker` into it and wait for the answer. Returns the
+/// session, the child's pid and the answer line.
+fn echo_session(
+    home: &mut Home,
+    c: &mut Client,
+    pid_file: &str,
+    marker: &str,
+) -> (SessionId, i32, String) {
+    let f = home.pid_file(pid_file);
+    let id = c.spawn(pid_echo(&f), SIZE);
+    let child = wait_pid(&f);
+    c.attach(id);
+    c.input(id, &format!("{marker}\r"));
+    let line = format!("{marker} from {child}");
+    c.wait_screen(id, &line, |s| has_line(s, &line));
+    (id, child, line)
+}
+
+/// The engine tag the last daemon to take session `id` over adopted it on (its log line).
+fn received_engine(home: &Home, id: SessionId) -> Option<String> {
+    let key = format!("takeover: received id={id} engine=");
+    home.log()
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once(&key).map(|(_, tag)| tag.trim().to_owned()))
+}
+
+/// After a takeover by daemon `new`: `id` is its only session, its screen shows `line` before
+/// anything is typed (restored from the handed-over state), and the child `pid` still answers.
+fn assert_kept(home: &Home, new: usize, id: SessionId, pid: i32, line: &str) {
+    let mut c = Client::connect(&home.paths());
+    assert_eq!(c.pid, home.pid(new), "connected to the new daemon");
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id]);
+    assert!(pid_alive(pid), "the child died in the takeover");
+    c.attach(id);
+    c.wait_screen(id, "the screen kept", |s| has_line(s, line));
+    c.input(id, "after\r");
+    let after = format!("after from {pid}");
+    c.wait_screen(id, "the same child answers", |s| has_line(s, &after));
+}
+
+/// Review Focus 1: the previous release's daemon (handoff 3) refuses 4 with its fixed text;
+/// this daemon asks again with 3, and every session keeps its screen and its child.
+#[test]
+fn takeover_from_v3_daemon_keeps_screens() {
+    let mut home = Home::new();
+    // A previous release: handoff 3, alacritty only.
+    let old = home.start_with(&[(ADVERTISE_HANDOFF_ENV, "3"), (ENGINE_ENV, "alacritty")]);
+    let mut c = Client::connect(&home.paths());
+    let (id, child, line) = echo_session(&mut home, &mut c, "F", "marker-v3");
+
+    let new = take_over(&mut home, old);
+    drop(c);
+
+    let log = home.log();
+    assert!(
+        log.contains("handoff version 4 is not supported (this daemon speaks 3)"),
+        "the old daemon did not refuse 4 with the v3 text:\n{log}"
+    );
+    assert!(!log.contains("not restored"), "{log}");
+    assert_eq!(
+        received_engine(&home, id).as_deref(),
+        Some(EngineKind::Alacritty.tag())
+    );
+    assert_kept(&home, new, id, child, &line);
+}
+
+/// The reverse: a daemon that speaks only handoff 3 takes over from this one, which sends it
+/// version 1 states (all a 3 daemon restores; it would log any other as not restored).
+#[test]
+fn v3_new_daemon_takes_over_from_v4() {
+    let mut home = Home::new();
+    let old = home.start_with(&[(ENGINE_ENV, "alacritty")]);
+    let mut c = Client::connect(&home.paths());
+    let (id, child, line) = echo_session(&mut home, &mut c, "F", "marker-v4");
+
+    let new = take_over_with(&mut home, old, &[(ADVERTISE_HANDOFF_ENV, "3")]);
+    drop(c);
+
+    let log = home.log();
+    assert!(!log.contains("not restored"), "{log}");
+    assert_eq!(
+        received_engine(&home, id).as_deref(),
+        Some(EngineKind::Alacritty.tag())
+    );
+    assert_kept(&home, new, id, child, &line);
+}
+
+/// Ghostty sessions across takeovers. They need a build with the engine (macOS with
+/// `--features twenty2nd-term/ghostty`) and skip themselves in any other.
+#[cfg(target_os = "macos")]
+mod ghostty {
+    use super::*;
+
+    fn has_ghostty() -> bool {
+        let has = EngineKind::Ghostty.available();
+        if !has {
+            eprintln!("skipped: this build has no ghostty engine");
+        }
+        has
+    }
+
+    /// An alacritty and a ghostty session in one daemon: a takeover keeps each on its own
+    /// engine with its screen, whatever engine the new daemon gives new sessions.
+    #[test]
+    fn mixed_engine_sessions_survive_takeover() {
+        if !has_ghostty() {
+            return;
+        }
+        let mut home = Home::new();
+        let first = home.start_with(&[(ENGINE_ENV, "alacritty")]);
+        let mut c = Client::connect(&home.paths());
+        let (a, a_pid, a_line) = echo_session(&mut home, &mut c, "A", "alpha");
+        // The second daemon runs new sessions on ghostty; `a` stays on alacritty.
+        let second = take_over_with(&mut home, first, &[(ENGINE_ENV, "ghostty")]);
+        drop(c);
+        let mut c = Client::connect(&home.paths());
+        assert_eq!(c.pid, home.pid(second));
+        let (b, b_pid, b_line) = echo_session(&mut home, &mut c, "B", "beta");
+        // The third runs new sessions on alacritty: only the states say what each runs on.
+        let third = take_over_with(&mut home, second, &[(ENGINE_ENV, "alacritty")]);
+        drop(c);
+
+        let log = home.log();
+        assert!(!log.contains("not restored"), "{log}");
+        assert_eq!(
+            received_engine(&home, a).as_deref(),
+            Some(EngineKind::Alacritty.tag())
+        );
+        assert_eq!(
+            received_engine(&home, b).as_deref(),
+            Some(EngineKind::Ghostty.tag())
+        );
+        let mut c = Client::connect(&home.paths());
+        assert_eq!(c.pid, home.pid(third));
+        let mut ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![a, b]);
+        for (id, pid, line, next) in [(a, a_pid, &a_line, "a2"), (b, b_pid, &b_line, "b2")] {
+            assert!(pid_alive(pid), "child of {id} died");
+            c.attach(id);
+            c.wait_screen(id, line, |s| has_line(s, line));
+            c.input(id, &format!("{next}\r"));
+            let want = format!("{next} from {pid}");
+            c.wait_screen(id, &want, |s| has_line(s, &want));
+        }
+    }
+
+    /// Handoff 3 carries only alacritty screens: a ghostty session handed to a daemon that
+    /// speaks only 3 comes back blank, on alacritty, with its child; not as a failed restore.
+    #[test]
+    fn ghostty_session_to_v3_daemon_comes_back_blank_and_alive() {
+        if !has_ghostty() {
+            return;
+        }
+        let mut home = Home::new();
+        let old = home.start_with(&[(ENGINE_ENV, "ghostty")]);
+        let mut c = Client::connect(&home.paths());
+        let (id, child, line) = echo_session(&mut home, &mut c, "F", "gamma");
+
+        let new = take_over_with(&mut home, old, &[(ADVERTISE_HANDOFF_ENV, "3")]);
+        drop(c);
+
+        let log = home.log();
+        assert!(!log.contains("not restored"), "{log}");
+        assert_eq!(
+            received_engine(&home, id).as_deref(),
+            Some(EngineKind::Alacritty.tag())
+        );
+        let mut c = Client::connect(&home.paths());
+        assert_eq!(c.pid, home.pid(new));
+        let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![id]);
+        assert!(pid_alive(child), "the child died in the takeover");
+        c.attach(id);
+        c.wait_screen(id, "a screen", |_| true);
+        assert!(
+            !has_line(c.screen(id).unwrap(), &line),
+            "a ghostty screen crossed handoff 3"
+        );
+        c.input(id, "back\r");
+        let back = format!("back from {child}");
+        c.wait_screen(id, &back, |s| has_line(s, &back));
+        assert!(!has_line(c.screen(id).unwrap(), &line));
     }
 }
