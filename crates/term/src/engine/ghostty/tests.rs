@@ -458,7 +458,7 @@ fn shown_count_holds_still_during_a_synchronized_update() {
     let mut e = make(20, 10);
     e.write(&lines(0..30));
     assert_eq!(counts(&e), (21, 21));
-    e.write(&cat(&[b"[?2026h", &lines(30..40)]));
+    e.write(&cat(&[b"\x1b[?2026h", &lines(30..40)]));
     assert!(e.sync_deadline().is_some());
     assert_eq!(
         counts(&e),
@@ -476,18 +476,18 @@ fn shown_count_holds_still_during_a_synchronized_update() {
     e.end_sync();
     assert_eq!(counts(&e), (36, 36), "released by the deadline");
     // Rows before the start in the same write count; released by the program.
-    e.write(&cat(&[&lines(45..47), b"[?1;2026h", &lines(47..50)]));
+    e.write(&cat(&[&lines(45..47), b"\x1b[?1;2026h", &lines(47..50)]));
     assert!(e.sync_deadline().is_some());
     assert_eq!(counts(&e), (38, 41));
-    e.write(b"[?2026l");
+    e.write(b"\x1b[?2026l");
     assert_eq!(counts(&e), (41, 41));
     // Back-to-back frames in one write: the shown count is frozen at the last start.
     e.write(&cat(&[
-        b"[?2026h",
+        b"\x1b[?2026h",
         &lines(50..52),
-        b"[?2026l",
+        b"\x1b[?2026l",
         &lines(52..54),
-        b"[?2026h",
+        b"\x1b[?2026h",
         &lines(54..56),
     ]));
     assert_eq!(counts(&e), (45, 47));
@@ -504,7 +504,7 @@ fn hold_start_across_writes_keeps_screen_and_count_together() {
     let mut e = make(20, 10);
     e.write(&lines(0..30));
     assert_eq!(e.rows_scrolled(), 21);
-    e.write(&cat(&[&lines(30..33), b"[?20"]));
+    e.write(&cat(&[&lines(30..33), b"\x1b[?20"]));
     e.write(&cat(&[b"26h", &lines(33..40)]));
     assert!(e.sync_deadline().is_some());
     assert_eq!(
