@@ -1,6 +1,8 @@
 //! Side scanner for OSC 7 / 133 / 9;9, which alacritty_terminal ignores, and the shell state
 //! derived from those marks. Pure code: no I/O.
 
+use crate::program::{Progress94, Report, TermNotice};
+
 /// One shell-integration mark found in the raw output stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellMark {
@@ -14,6 +16,21 @@ pub enum ShellMark {
     CommandExecuted,
     /// OSC 133;D[;code].
     CommandFinished(Option<i32>),
+}
+
+/// Something the side scanner found in the output stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanEvent {
+    /// OSC 7 / 133 / 9;9.
+    Shell(ShellMark),
+    /// OSC 7501 (rejected reports are dropped).
+    Program(Report),
+    /// OSC 9;4.
+    Progress(Progress94),
+    /// OSC 9 text / OSC 777 notify.
+    Notice(TermNotice),
+    /// RIS (`ESC c`) in ground state.
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,8 +109,21 @@ impl OscScanner {
         }
     }
 
+    /// Shell marks only (the Windows port's view of [`feed_events`](Self::feed_events)).
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<ShellMark>) {
-        for &b in bytes {
+        let mut events = Vec::new();
+        self.feed_events(bytes, &mut events);
+        out.extend(events.into_iter().filter_map(|(_, e)| match e {
+            ScanEvent::Shell(m) => Some(m),
+            _ => None,
+        }));
+    }
+
+    /// Every event in `bytes`, each with the offset just past its terminator in `bytes`, so a
+    /// caller can feed the terminal up to that point before applying it.
+    pub fn feed_events(&mut self, bytes: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
+        for (i, &b) in bytes.iter().enumerate() {
+            let end = i + 1;
             self.st = match (self.st, b) {
                 (St::Ground | St::Esc, ESC) => St::Esc,
                 (St::Esc, b']') => {
@@ -102,7 +132,7 @@ impl OscScanner {
                 }
                 (St::Ground | St::Esc, _) => St::Ground,
 
-                (St::Osc, BEL) => self.finish(out),
+                (St::Osc, BEL) => self.finish(end, out),
                 (St::Osc, ESC) => St::OscEsc,
                 // CAN / SUB abort the sequence.
                 (St::Osc, 0x18 | 0x1a) => St::Ground,
@@ -115,7 +145,7 @@ impl OscScanner {
                         St::Osc
                     }
                 }
-                (St::OscEsc, b'\\') => self.finish(out),
+                (St::OscEsc, b'\\') => self.finish(end, out),
                 (St::OscEsc, b']') => {
                     self.buf.clear();
                     St::Osc
@@ -141,16 +171,20 @@ impl OscScanner {
         }
     }
 
-    fn finish(&mut self, out: &mut Vec<ShellMark>) -> St {
-        if let Some(m) = parse_payload(&self.buf) {
-            out.push(m);
+    fn finish(&mut self, end: usize, out: &mut Vec<(usize, ScanEvent)>) -> St {
+        if let Some(e) = parse_payload(&self.buf) {
+            out.push((end, e));
         }
         self.buf.clear();
         St::Ground
     }
 }
 
-fn parse_payload(p: &[u8]) -> Option<ShellMark> {
+fn parse_payload(p: &[u8]) -> Option<ScanEvent> {
+    parse_shell_mark(p).map(ScanEvent::Shell)
+}
+
+fn parse_shell_mark(p: &[u8]) -> Option<ShellMark> {
     let s = std::str::from_utf8(p).ok()?;
     let (ps, rest) = s.split_once(';')?;
     match ps {
@@ -257,6 +291,81 @@ mod tests {
             s.feed(c, &mut out);
         }
         out
+    }
+
+    /// Every input the tests in this module feed the scanner, as chunks.
+    fn corpus() -> Vec<Vec<Vec<u8>>> {
+        let one = |b: &[u8]| vec![b.to_vec()];
+        let mut long = b"\x1b]7;file://localhost/".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 5000));
+        long.extend_from_slice(b"\x07\x1b]133;A\x07");
+        let mut cap = b"\x1b]7;file://localhost/".to_vec();
+        cap.extend(std::iter::repeat_n(b'a', MAX_PAYLOAD - 19));
+        cap.push(0x07);
+        let split = b"ab\x1b]7;file://localhost/C:/a\x1b\\cd\x1b]133;D;2\x07";
+        vec![
+            one(b"\x1b]9;9;\"C:\\Users\\x y\"\x07"),
+            one(b"\x1b]9;9;C:\\a\x07"),
+            one(b"\x1b]133;A\x07x\x1b]133;B\x1b\\\x1b]133;C\x07"),
+            one(b"\x1b]133;D\x07\x1b]133;D;1\x07\x1b]133;D;0\x1b\\"),
+            split.chunks(1).map(<[u8]>::to_vec).collect(),
+            vec![long],
+            vec![cap],
+            one(b"\x1b]0;title\x07\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\x1b]133;A\x07"),
+            one(b"\x1b]7;file://some.remote.example/home/x\x07"),
+            one(b"\x1b]7;file:///home/x\x07\x1b]7;file://LocalHost/y\x07"),
+            one(b"\x1b]133;D;4294967295\x07\x1b]133;D;99999999999999\x07"),
+            one(b"\x1b]7;file://localhost/x\x18\x1b]133;B\x07"),
+        ]
+    }
+
+    #[test]
+    fn feed_matches_feed_events_shell_marks() {
+        for chunks in corpus() {
+            let mut a = OscScanner::new();
+            let mut b = OscScanner::new();
+            let mut marks = Vec::new();
+            let mut events = Vec::new();
+            for c in &chunks {
+                a.feed(c, &mut marks);
+                b.feed_events(c, &mut events);
+            }
+            let from_events: Vec<ShellMark> = events
+                .into_iter()
+                .filter_map(|(_, e)| match e {
+                    ScanEvent::Shell(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(marks, from_events);
+        }
+    }
+
+    #[test]
+    fn feed_events_offsets_point_past_terminator() {
+        let data = b"ab\x1b]133;A\x07cd\x1b]133;B\x1b\\e";
+        let mut s = OscScanner::new();
+        let mut out = Vec::new();
+        s.feed_events(data, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (10, ScanEvent::Shell(ShellMark::PromptStart)),
+                (21, ScanEvent::Shell(ShellMark::CommandStart)),
+            ]
+        );
+        assert_eq!(data[9], 0x07);
+        assert_eq!(&data[19..21], b"\x1b\\");
+        // Split: the offset is within the chunk that holds the terminator.
+        let mut s = OscScanner::new();
+        let mut out = Vec::new();
+        s.feed_events(b"x\x1b]133;", &mut out);
+        assert!(out.is_empty());
+        s.feed_events(b"D;7\x07yy", &mut out);
+        assert_eq!(
+            out,
+            vec![(4, ScanEvent::Shell(ShellMark::CommandFinished(Some(7))))]
+        );
     }
 
     #[test]

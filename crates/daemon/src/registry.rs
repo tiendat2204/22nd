@@ -34,8 +34,8 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type Probe = Arc<Mutex<Box<dyn StatusProbe>>>;
 
-struct Entry {
-    session: Session,
+pub(crate) struct Entry {
+    pub(crate) session: Session,
     tag: String,
     size: Mutex<Size>,
     probe: Probe,
@@ -809,6 +809,7 @@ impl Registry {
         let Some(e) = self.get(id) else {
             return;
         };
+        crate::report::on_tick(&e);
         let info = e.info(id);
         if info.exit.is_some() {
             e.log_exit_once(id);

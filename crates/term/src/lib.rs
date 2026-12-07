@@ -5,6 +5,7 @@ pub mod kill;
 mod osc;
 #[cfg(any(windows, test))]
 mod port;
+pub mod program;
 mod screen;
 mod search;
 mod session;
@@ -12,7 +13,7 @@ pub mod shell;
 pub mod state;
 
 pub use input::{encode_key, encode_paste, encode_text, Key, Mods};
-pub use osc::{parse_osc7, OscScanner, ShellMark, ShellPhase, ShellState};
+pub use osc::{parse_osc7, OscScanner, ScanEvent, ShellMark, ShellPhase, ShellState};
 pub use screen::{palette, Cell, Rgb, Screen, Size};
 pub use search::{Match, SearchOpts};
 #[cfg(unix)]

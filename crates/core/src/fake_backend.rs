@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use twenty2nd_client::{Backend, ConnectionState, Wakeup};
-use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{
+    SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Screen, Size};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +18,9 @@ pub enum Call {
     Resize(SessionId, Size),
     Scroll(SessionId, i32),
     Kill(SessionId),
+    Park(SessionId, std::time::Duration),
+    Unpark(SessionId),
+    JumpPrompt(SessionId, i8),
     /// A call recorded by another fake sharing the log (e.g. a recording `Workspace`).
     Other(String),
 }
@@ -50,6 +55,14 @@ pub struct FakeBackend {
     pub details: Mutex<BTreeMap<SessionId, SessionDetail>>,
     /// The thread of every `detail` call, in order.
     pub detail_threads: Mutex<Vec<std::thread::ThreadId>>,
+    /// What `report` answers per session (`set_report`).
+    pub reports: Mutex<BTreeMap<SessionId, SessionReport>>,
+    /// Notices `take_notices` hands out next (`push_notice`).
+    pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
+    /// When set, `park` and `unpark` fail (after recording the call).
+    pub fail_park: Mutex<bool>,
+    /// What `jump_prompt` answers.
+    pub jump_moves: Mutex<bool>,
 }
 
 impl FakeBackend {
@@ -84,6 +97,16 @@ impl FakeBackend {
                 cell.ch = ch;
             }
         }
+    }
+
+    /// Session `id`'s report from now on (as if the daemon sent it).
+    pub fn set_report(&self, id: SessionId, report: SessionReport) {
+        lock(&self.reports).insert(id, report);
+    }
+
+    /// Queue a notice from session `id` for the next `take_notices`.
+    pub fn push_notice(&self, id: SessionId, notice: TermNotice) {
+        lock(&self.notices).push((id, notice));
     }
 
     pub fn set_epoch(&self, epoch: Option<u64>) {
@@ -220,6 +243,35 @@ impl Backend for FakeBackend {
         lock(&self.details).get(&id).cloned()
     }
 
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        lock(&self.reports).get(&id).cloned()
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        std::mem::take(&mut *lock(&self.notices))
+    }
+
+    fn park(&self, id: SessionId, ttl: std::time::Duration) -> anyhow::Result<()> {
+        self.record(Call::Park(id, ttl));
+        if *lock(&self.fail_park) {
+            anyhow::bail!("park {id}: refused");
+        }
+        Ok(())
+    }
+
+    fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
+        self.record(Call::Unpark(id));
+        if *lock(&self.fail_park) {
+            anyhow::bail!(twenty2nd_proto::no_such_session(id));
+        }
+        Ok(())
+    }
+
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        self.record(Call::JumpPrompt(id, dir));
+        *lock(&self.jump_moves)
+    }
+
     fn connection(&self) -> ConnectionState {
         ConnectionState::Connected
     }
@@ -304,6 +356,32 @@ impl Backend for ScopedFake {
     fn detail(&self, id: SessionId) -> Option<SessionDetail> {
         self.check().ok()?;
         self.inner.detail(id)
+    }
+
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        self.check().ok()?;
+        self.inner.report(id)
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        if self.check().is_err() {
+            return Vec::new();
+        }
+        self.inner.take_notices()
+    }
+
+    fn park(&self, id: SessionId, ttl: std::time::Duration) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.park(id, ttl)
+    }
+
+    fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
+        self.check()?;
+        self.inner.unpark(id)
+    }
+
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        self.check().is_ok() && self.inner.jump_prompt(id, dir)
     }
 
     fn connection(&self) -> ConnectionState {
