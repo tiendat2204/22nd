@@ -88,7 +88,7 @@ pub enum Reason {
 
 impl Reason {
     /// The matrix row this reason is announced by, when it has one.
-    fn phase(self) -> Option<Phase> {
+    pub fn phase(self) -> Option<Phase> {
         match self {
             Reason::Waiting | Reason::Bell | Reason::Blocked => Some(Phase::Blocked),
             Reason::Error => Some(Phase::Error),
@@ -119,6 +119,10 @@ pub struct Notification {
     pub title: String,
     pub body: String,
     pub reason: Reason,
+    /// False: the matrix row has `sound` on and `notify` off. The notification only stands
+    /// for its sound: no banner is posted and nothing is marked unread. Always true with the
+    /// matrix off.
+    pub banner: bool,
 }
 
 /// What the user is looking at right now.
@@ -147,7 +151,10 @@ struct Track {
 }
 
 enum Verdict {
-    Fire,
+    /// Announce it; `banner` false: a sound-only matrix row.
+    Fire {
+        banner: bool,
+    },
     /// Not now, but may become eligible later (debounce / focus).
     Defer,
     Drop,
@@ -160,6 +167,9 @@ pub struct Policy {
     unread: HashMap<String, HashSet<SessionId>>,
     matrix: bool,
     notice_global: VecDeque<Instant>,
+    /// Sessions whose program reports for itself: their detector-derived announcements
+    /// (Waiting, Bell, the Done of a run) are withheld; their tracks stay current.
+    muted: HashSet<SessionId>,
 }
 
 impl Policy {
@@ -173,6 +183,24 @@ impl Policy {
     /// Apply the per-state matrix (`config.matrix`); off keeps the rules that predate it.
     pub fn set_matrix(&mut self, on: bool) {
         self.matrix = on;
+    }
+
+    /// Withhold (`true`) or allow the detector-derived announcements of `session` (Waiting,
+    /// Bell, a run's Done). Its track keeps following the states, so a held WAIT still fires
+    /// once the session is no longer muted. Nothing is muted unless the caller says so.
+    pub fn set_muted(&mut self, session: SessionId, muted: bool) {
+        if muted {
+            self.muted.insert(session);
+        } else {
+            self.muted.remove(&session);
+        }
+    }
+
+    /// Drop the session's held WAIT (a reported phase change now speaks for it).
+    pub fn cancel_wait(&mut self, session: SessionId) {
+        if let Some(t) = self.tracks.get_mut(&session) {
+            t.pending_wait = None;
+        }
     }
 
     fn channels(&self, phase: Phase) -> Channels {
@@ -267,7 +295,7 @@ impl Policy {
                     }
                     AgentState::NoAgent => {
                         t.run_since = None;
-                        if was_running && ran_long {
+                        if was_running && ran_long && !self.muted.contains(&session) {
                             // The detector reports `NoAgent` with no kind once the agent has
                             // exited; Done is about the agent that just stopped.
                             let now_kind = std::mem::replace(&mut t.kind, prev_kind.or(kind));
@@ -288,6 +316,9 @@ impl Policy {
                 kind,
             } => {
                 self.touch(session, worktree, label, kind);
+                if self.muted.contains(&session) {
+                    return vec![];
+                }
                 self.fire(now, session, Reason::Bell, ctx, None)
             }
             Event::Phase {
@@ -376,6 +407,7 @@ impl Policy {
             title: cap(label, MAX_TITLE),
             body: cap(text, MAX_BODY),
             reason: Reason::Notice,
+            banner: true,
         }]
     }
 
@@ -389,12 +421,19 @@ impl Policy {
         if !self.config.notifications_enabled || !self.config.kind_enabled(kind) {
             return Verdict::Drop;
         }
+        let mut banner = true;
         if self.matrix {
             if let Some(p) = reason.phase() {
-                if !self.channels(p).notify {
+                let ch = self.channels(p);
+                if !ch.notify && !ch.sound {
                     return Verdict::Drop;
                 }
+                banner = ch.notify;
             }
+        }
+        if reason == Reason::Waiting && self.muted.contains(&id) {
+            // Kept: it fires if the session hands back to the detector while still waiting.
+            return Verdict::Defer;
         }
         if ctx.suppresses(id) {
             return Verdict::Defer;
@@ -402,7 +441,7 @@ impl Policy {
         if t.last_notified[reason.group()].is_some_and(|l| now.duration_since(l) < DEBOUNCE) {
             return Verdict::Defer;
         }
-        Verdict::Fire
+        Verdict::Fire { banner }
     }
 
     fn fire(
@@ -413,10 +452,10 @@ impl Policy {
         ctx: Context,
         msg: Option<String>,
     ) -> Vec<Notification> {
-        if !matches!(self.verdict(now, id, reason, ctx), Verdict::Fire) {
+        let Verdict::Fire { banner } = self.verdict(now, id, reason, ctx) else {
             return vec![];
-        }
-        let counts = reason.phase().is_none_or(|p| self.badge_counts(p));
+        };
+        let counts = banner && reason.phase().is_none_or(|p| self.badge_counts(p));
         let t = self.tracks.get_mut(&id).expect("verdict checked");
         let kind = t.kind.expect("verdict checked");
         t.last_notified[reason.group()] = Some(now);
@@ -448,6 +487,7 @@ impl Policy {
             title: cap(format!("{name} {what}"), MAX_TITLE),
             body,
             reason,
+            banner,
         }]
     }
 
@@ -468,7 +508,7 @@ impl Policy {
         let mut out = vec![];
         for id in due {
             match self.verdict(now, id, Reason::Waiting, ctx) {
-                Verdict::Fire => {
+                Verdict::Fire { .. } => {
                     self.tracks.get_mut(&id).expect("listed").pending_wait = None;
                     out.extend(self.fire(now, id, Reason::Waiting, ctx, None));
                 }
@@ -484,7 +524,7 @@ impl Policy {
     pub fn next_deadline(&self, ctx: Context) -> Option<Instant> {
         self.tracks
             .iter()
-            .filter(|(id, _)| !ctx.suppresses(**id))
+            .filter(|(id, _)| !ctx.suppresses(**id) && !self.muted.contains(*id))
             .filter_map(|(_, t)| {
                 let since = t.pending_wait?;
                 let hold = since + MIN_HOLD;
@@ -510,6 +550,7 @@ impl Policy {
     /// The session closed: drop its state and unread mark under every worktree key.
     pub fn forget(&mut self, session: SessionId) {
         self.tracks.remove(&session);
+        self.muted.remove(&session);
         self.unread.retain(|_, set| {
             set.remove(&session);
             !set.is_empty()
@@ -1095,5 +1136,72 @@ mod tests {
         let n = p.observe(t0, long, BG);
         assert_eq!(n[0].title.chars().count(), 128);
         assert_eq!(n[0].body.chars().count(), 256);
+    }
+
+    #[test]
+    fn muted_session_withholds_detector_and_keeps_its_wait() {
+        let (mut p, t0) = on();
+        p.set_muted(1, true);
+        p.observe(t0, st(1, Running), BG);
+        assert!(p.observe(t0 + ms(5000), st(1, Waiting), BG).is_empty());
+        // Held, with no deadline (no wake-ups while muted).
+        assert!(p.poll(t0 + ms(7000), BG).is_empty());
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p
+            .observe(t0 + ms(7100), bell(1, "/w", Some(AgentKind::Claude)), BG)
+            .is_empty());
+        // Handed back while still waiting: the WAIT fires.
+        p.set_muted(1, false);
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(6500)));
+        let n = p.poll(t0 + ms(7200), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, Reason::Waiting);
+        // A muted run's Done is withheld; the track still follows the states.
+        p.set_muted(2, true);
+        p.observe(t0, st(2, Running), BG);
+        assert!(p.observe(t0 + ms(5000), st(2, NoAgent), BG).is_empty());
+        p.set_muted(2, false);
+        assert!(p.observe(t0 + ms(5100), st(2, NoAgent), BG).is_empty());
+    }
+
+    #[test]
+    fn cancel_wait_drops_the_held_wait() {
+        let (mut p, t0) = on();
+        p.set_muted(1, true);
+        p.observe(t0, st(1, Running), BG);
+        p.observe(t0 + ms(5000), st(1, Waiting), BG);
+        p.cancel_wait(1);
+        p.set_muted(1, false);
+        assert!(p.poll(t0 + ms(9000), BG).is_empty());
+        assert_eq!(p.next_deadline(BG), None);
+    }
+
+    #[test]
+    fn sound_only_row_yields_without_banner() {
+        let (mut p, t0) = on();
+        p.config.matrix.blocked.notify = false;
+        p.config.matrix.blocked.sound = true;
+        let n = p.observe(t0, ph(1, Phase::Blocked, Some("why")), BG);
+        assert_eq!(n.len(), 1);
+        assert!(!n[0].banner);
+        assert!(p.wants_sound_for(&n[0]));
+        assert!(!p.has_unread("/w"));
+        // Debounced like a banner.
+        assert!(p
+            .observe(t0 + ms(1000), ph(1, Phase::Blocked, None), BG)
+            .is_empty());
+        // Focus suppresses it.
+        let watched = Context {
+            focused_session: Some(2),
+            window_focused: true,
+        };
+        assert!(p
+            .observe(t0, ph(2, Phase::Blocked, None), watched)
+            .is_empty());
+        // Both off: nothing.
+        p.config.matrix.blocked.sound = false;
+        assert!(p.observe(t0, ph(3, Phase::Blocked, None), BG).is_empty());
+        // Banner rows still carry one.
+        assert!(p.observe(t0, ph(4, Phase::Error, None), BG)[0].banner);
     }
 }

@@ -522,7 +522,7 @@ fn program_status() -> crate::features::Features {
 }
 
 #[test]
-fn phase_facts_come_from_attached_reports() {
+fn phase_facts_come_from_every_sessions_report() {
     use crate::notify::PhaseFact;
     use twenty2nd_notify::Phase;
     use twenty2nd_proto::ProgramState as P;
@@ -553,10 +553,19 @@ fn phase_facts_come_from_attached_reports() {
     r.backend
         .set_report(id, twenty2nd_proto::SessionReport::default());
     assert!(r.core.phase_facts().is_empty());
-    // A detached session (another worktree selected) is left to the detector.
+    // A detached session (another worktree selected) still has its fact: reports reach
+    // every subscriber.
     r.backend.set_report(id, program_report(P::Working, None));
     r.select("/r/app-x");
-    assert!(!r.core.phase_facts().iter().any(|f| f.id == id));
+    assert!(!r.core.attached.contains(&id));
+    assert_eq!(
+        r.core
+            .phase_facts()
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.phase),
+        Some(Some(Phase::Working))
+    );
 }
 
 /// End to end through `notify_tick`: a program that blocks in an unwatched window notifies

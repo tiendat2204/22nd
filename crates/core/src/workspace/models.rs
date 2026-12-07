@@ -524,21 +524,19 @@ impl WorkspaceCore {
         [deadline, phases].into_iter().flatten().min()
     }
 
-    /// The program phase of every attached session whose program reports (OSC 7501 / 9;4,
-    /// `Backend::report`), for the notify glue. Raw reports, not the pane status: a phase
-    /// change is what notifies, and the pane's Done latch is not one. Detached sessions (other
-    /// worktrees) are left to the detector: the daemon sends reports for attached sessions
-    /// only, so a detached session's last report may be stale. Empty without
+    /// The program phase of every session with a program report (OSC 7501 / 9;4,
+    /// `Backend::report`; the daemon broadcasts reports to every subscriber, attached or
+    /// not), for the notify glue. Raw reports, not the pane status: a phase change is what
+    /// notifies, and the pane's Done latch is not one. Empty without
     /// `Features::program_status`.
     pub fn phase_facts(&self) -> Vec<PhaseFact> {
         if !self.features.program_status {
             return Vec::new();
         }
-        self.attached
-            .iter()
-            .filter_map(|id| {
-                let info = self.infos.get(id)?;
-                let view = self.scoped.report(*id)?.program?;
+        self.infos
+            .values()
+            .filter_map(|info| {
+                let view = self.scoped.report(info.id)?.program?;
                 let phase = match view.state {
                     ProgramState::Idle => None,
                     ProgramState::Working => Some(Phase::Working),
@@ -552,7 +550,7 @@ impl WorkspaceCore {
                     _ => None,
                 });
                 Some(PhaseFact {
-                    id: *id,
+                    id: info.id,
                     worktree: info.tag.clone(),
                     label: self.worktree_label(&info.tag),
                     kind,
