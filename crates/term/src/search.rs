@@ -251,8 +251,9 @@ fn search_chunked_probe(
             // a margin so a kept match never ends on a cut chunk's last row.
             let overlap = (2 * needle.len()).div_ceil(cols) + 2;
             let rows = (chunk_cells / cols).max(overlap + 2);
-            // Rows pushed into history since the last chunk moved `end` up by as much.
-            let pushed = now.wrapping_sub(prev).min(i32::MAX as u64 / 2) as i32;
+            // Rows pushed into history since the last chunk moved `end` up by as much (a
+            // taller resize pulls rows back out: the count goes down and `end` moves down).
+            let pushed = rows_between(prev, now);
             let shift = |r: i32| r.saturating_sub(pushed);
             let e = if e == i32::MAX { e } else { shift(e) };
             let keep_above = cut.map(shift);
@@ -265,7 +266,7 @@ fn search_chunked_probe(
         end = chunk.next;
         cut = chunk.cut;
         // Into the first chunk's coordinates (rows pushed since then moved these up).
-        let delta = now.wrapping_sub(first).min(i32::MAX as u64 / 2) as i32;
+        let delta = rows_between(first, now);
         let mut found = Vec::new();
         for raw in &chunk.lines {
             match_line(&decompose(raw, opts.case_sensitive), &needle, &mut found);
@@ -287,6 +288,13 @@ fn search_chunked_probe(
     // Drop the oldest excess.
     out.drain(..out.len().saturating_sub(MAX_MATCHES));
     Some((out, base.unwrap_or(prev)))
+}
+
+/// The rows-scrolled count's change from `from` to `to`, signed (a taller resize lowers the
+/// count) and clamped so shifting a line by it cannot overflow.
+fn rows_between(from: u64, to: u64) -> i32 {
+    let half = i64::from(i32::MAX) / 2;
+    (to as i64).wrapping_sub(from as i64).clamp(-half, half) as i32
 }
 
 /// `line`, live-relative when the rows-scrolled count was `base` (mod 2^32), relative to the
@@ -827,6 +835,35 @@ mod tests {
                     });
                     assert!(r.is_none());
                     assert_eq!(checks.get(), 4, "asked before every chunk, stopped at once");
+                }
+
+                /// Branch review M3: a taller resize between two chunks pulls rows back out of
+                /// history, so the rows-scrolled count goes down. The search still finds every
+                /// older match, at lines that name the same text relative to its base.
+                #[test]
+                fn a_resize_that_lowers_the_count_between_chunks_keeps_older_matches() {
+                    let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let before = lock(&t).rows_scrolled();
+                    let chunks = std::cell::Cell::new(0);
+                    let (m, base) = search_chunked(&t, "foo", o(true), 10 * 40, &|| {
+                        chunks.set(chunks.get() + 1);
+                        if chunks.get() == 3 {
+                            lock(&t).resize(Size { cols: 40, rows: 30 });
+                        }
+                        false
+                    })
+                    .unwrap();
+                    let now = lock(&t).rows_scrolled();
+                    assert!(now < before, "the taller screen lowered the count");
+                    assert_eq!(base, before);
+                    let found: Vec<String> = m
+                        .iter()
+                        .map(|m| row_text(&**lock(&t), line_now(m.line, base as u32, now)))
+                        .collect();
+                    let want: Vec<String> = (0..300).map(|i| format!("foo {i}")).collect();
+                    assert_eq!(found, want);
+                    assert!(chunks.get() > 3, "the resize landed between chunks");
                 }
 
                 #[test]
