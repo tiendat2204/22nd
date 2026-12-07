@@ -54,16 +54,17 @@ case "$(uname -m)" in
   *) die "unsupported CPU: $(uname -m)" ;;
 esac
 
-# The prefix is replaced wholesale, so it must be empty, missing, or an earlier install of this
-# script (it holds our marker file or lib/libghostty-vt.a). Anything else is someone's directory.
+# The prefix is replaced wholesale, so it must be missing, empty, or an earlier install of this
+# script, which writes the marker file. A lib/libghostty-vt.a alone proves nothing (a --prefix of
+# /usr/local or /opt/homebrew could hold one), so anything without the marker is refused.
 marker=.22nd-ghostty-vt
 replaceable() {
   [ ! -e "$1" ] && return 0
   [ -d "$1" ] || return 1
-  [ -z "$(ls -A "$1")" ] || [ -f "$1/$marker" ] || [ -f "$1/lib/libghostty-vt.a" ]
+  [ -z "$(ls -A "$1")" ] || [ -f "$1/$marker" ]
 }
 replaceable "$prefix" ||
-  die "refusing to replace $prefix: it is not empty and not a libghostty-vt prefix (no $marker or lib/libghostty-vt.a)"
+  die "refusing to replace $prefix: it is not empty and has no $marker (not made by this script)"
 
 # Disk: Zig (~0.4 GB), sources and the build caches (~0.5 GB) peak around 1.4 GB.
 mkdir -p "$cache"

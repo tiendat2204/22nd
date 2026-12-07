@@ -127,8 +127,18 @@ grep -q "refusing" <<<"$ERR" || fail prefix_refuses_unrelated_dir "stderr: $ERR"
 [ -z "$(find "$C/cache" -name 'build.zig' 2>/dev/null)" ] || fail prefix_refuses_unrelated_dir "built before refusing"
 pass prefix_refuses_unrelated_dir
 
+# --- prefix_without_marker_refused_even_with_archive ----------------------------------------------
+C="$TMP/case-nomarker"; mkdir -p "$C/prefix/lib" "$C/prefix/bin"
+echo theirs >"$C/prefix/lib/libghostty-vt.a"; echo tool >"$C/prefix/bin/tool"
+run_case nomarker "$GOOD"
+[ "$RC" -ne 0 ] && grep -q "refusing" <<<"$ERR" || fail prefix_without_marker_refused_even_with_archive "rc=$RC $ERR"
+[ "$(cd "$C/prefix" && find . | sort | tr '\n' ' ')" = ". ./bin ./bin/tool ./lib ./lib/libghostty-vt.a " ] &&
+  grep -q theirs "$C/prefix/lib/libghostty-vt.a" || fail prefix_without_marker_refused_even_with_archive "prefix changed"
+pass prefix_without_marker_refused_even_with_archive
+
 # --- prefix_replaces_previous_install -------------------------------------------------------------
 C="$TMP/case-previous"; mkdir -p "$C/prefix/lib"; echo old >"$C/prefix/lib/libghostty-vt.a"; echo stale >"$C/prefix/stale"
+echo marker >"$C/prefix/.22nd-ghostty-vt"
 run_case previous "$GOOD"
 [ "$RC" -eq 0 ] || fail prefix_replaces_previous_install "exit $RC: $ERR"
 [ ! -e "$C/prefix/stale" ] && grep -q archive "$C/prefix/lib/libghostty-vt.a" || fail prefix_replaces_previous_install "old prefix kept"
