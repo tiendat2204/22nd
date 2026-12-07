@@ -368,6 +368,11 @@ impl WorkspaceCore {
 
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     pub fn set_features(&mut self, f: Features) {
+        if f.osc_notices && !self.features.osc_notices {
+            // Notices raised while they were off are not announced now (`poll_program`, which
+            // takes them, may not have run: it needs `program_status` or `osc_notices`).
+            self.scoped.take_notices();
+        }
         self.features = f;
         // The glue follows (N2: the per-state matrix with `program_status`).
         self.notify.set_features(&f);

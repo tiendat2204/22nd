@@ -16,8 +16,11 @@
 //!   same session in the same epoch replaces the older banner.)
 //! - A click comes back as that tag ([`listen`]): it is queued on the bridge and wakes the
 //!   pump, which routes it ([`route`]): same epoch → `focus_session` (the one entry point);
-//!   a closed pane or another epoch → its worktree is selected, nothing else. Then the app
-//!   and the window come to the front.
+//!   a closed pane or another epoch → CHANGES closes and its worktree is selected, nothing
+//!   else. Then the app and the window come to the front.
+//! - When the epoch changes, the posts and the glue's queued notifications are dropped
+//!   ([`deliver_clicks`]): raised in the old epoch, they would carry the new epoch's tag
+//!   with an old session id. (One the worker is delivering at that instant still can.)
 //!
 //! The bridge is one per process (as the notification center is): the delivery worker reaches
 //! it without a handle, and each shell's [`Clicks`] attaches its waker to it.
@@ -111,8 +114,14 @@ impl Bridge {
         self.epoch.load(Ordering::Acquire)
     }
 
-    pub fn set_epoch(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::Release);
+    /// The pump's epoch now; on a change, returns true and drops the queued posts: their
+    /// session ids belong to the old epoch (the caller drops the glue's queue too).
+    pub fn set_epoch(&self, epoch: u64) -> bool {
+        let changed = self.epoch.swap(epoch, Ordering::AcqRel) != epoch;
+        if changed {
+            lock(&self.posts).clear();
+        }
+        changed
     }
 
     /// Wake the pump that attached last (if any).
@@ -334,7 +343,8 @@ pub fn current_epoch(core: &WorkspaceCore) -> u64 {
 }
 
 /// Route `click`: in the current epoch, `focus_session`; otherwise (or when no pane shows the
-/// session) its worktree is selected if the workspace knows it. A click never types anything.
+/// session) CHANGES closes and its worktree is selected if the workspace knows it, as
+/// `focus_session` does. A click never types anything.
 pub fn route(core: &mut WorkspaceCore, click: &Click) -> Routed {
     let epoch = current_epoch(core);
     if click.epoch != 0 && click.epoch == epoch && core.focus_session(click.session) {
@@ -345,20 +355,27 @@ pub fn route(core: &mut WorkspaceCore, click: &Click) -> Routed {
     if !known {
         return Routed::Nothing;
     }
+    if core.changes.is_some() {
+        core.close_changes();
+    }
     core.select(path);
     Routed::Worktree
 }
 
-/// One pump turn's notification work: keep the bridge's epoch current, post what the
-/// notifier queued, then route the clicks that came in (the core in one step, then the app
-/// and window come forward). Returns whether a click changed anything (the pump redraws).
+/// One pump turn's notification work: keep the bridge's epoch current (a change drops what
+/// waits from the old epoch), post what the notifier queued, then route the clicks that came
+/// in (the core in one step, then the app and window come forward). Returns whether a click
+/// changed anything (the pump redraws).
 pub fn deliver_clicks(
     clicks: &mut Clicks,
     core: &SharedCore,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    clicks.bridge.set_epoch(core.with(current_epoch));
+    if clicks.bridge.set_epoch(core.with(current_epoch)) {
+        // What the core raised before the change is not posted with the new epoch's tag.
+        core.with(|c| c.notify.drop_queued());
+    }
     for p in clicks.bridge.take_posts() {
         cx.show_system_notification(SystemNotification {
             tag: p.tag.into(),
@@ -467,6 +484,28 @@ mod tests {
         assert_eq!(posts[0].tag, tag(9, 3, "/r/a:b"));
         assert_eq!(posts[0].title, "xy");
         assert_eq!(posts[0].body, "Allow Bash?");
+        assert!(bridge.take_posts().is_empty());
+    }
+
+    /// FU1: a post queued under one epoch is dropped when the epoch changes (its session id
+    /// may name another session now); the same epoch again keeps it.
+    #[test]
+    fn epoch_change_drops_queued_posts() {
+        let bridge = Bridge::default();
+        assert!(bridge.set_epoch(1), "0 to 1 is a change");
+        bridge.post(Post {
+            tag: tag(1, 3, "/w"),
+            title: String::new(),
+            body: String::new(),
+        });
+        assert!(!bridge.set_epoch(1));
+        assert_eq!(bridge.take_posts().len(), 1);
+        bridge.post(Post {
+            tag: tag(1, 3, "/w"),
+            title: String::new(),
+            body: String::new(),
+        });
+        assert!(bridge.set_epoch(2));
         assert!(bridge.take_posts().is_empty());
     }
 

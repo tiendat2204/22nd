@@ -585,4 +585,171 @@ mod notices {
             }
         }
     }
+
+    fn report(state: twenty2nd_proto::ProgramState) -> twenty2nd_proto::SessionReport {
+        twenty2nd_proto::SessionReport {
+            program: Some(twenty2nd_proto::ProgramView {
+                state,
+                kind: None,
+                progress: None,
+                app: Some("codex".into()),
+                title: None,
+                msg: Some("Allow Bash?".into()),
+            }),
+            cwd: None,
+        }
+    }
+
+    fn reasons(notifier: &FakeNotifier) -> Vec<(SessionId, Reason)> {
+        notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| (n.session, n.reason))
+            .collect()
+    }
+
+    /// FU1 (N3 follow-up 5): a notice whose text is only blanks says nothing.
+    #[test]
+    fn blank_notice_is_dropped() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend.push_notice(a, notice(None, "  \t "));
+        r.backend.push_notice(a, notice(Some("   "), " "));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        // A real one still comes through (the blank ones used no rate slot).
+        r.backend.push_notice(a, notice(Some("  "), "done"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "done");
+    }
+
+    /// FU1 (N3 follow-up 7): a notice of a session the workspace no longer has (closed, or
+    /// never known) is dropped.
+    #[test]
+    fn notice_of_a_session_not_in_infos_is_dropped() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        // `b` is a plain shell (closing it asks nothing); `All` would announce it.
+        r.core
+            .notify
+            .update_config(|c| c.osc_notify = OscNotify::All);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Close `b` (the focused pane).
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        r.command(Command::ClosePane);
+        r.until(|c| !c.infos.contains_key(&b));
+        r.backend.push_notice(b, notice(None, "from a closed pane"));
+        r.backend
+            .push_notice(a + 1000, notice(None, "from nowhere"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        r.backend.push_notice(a, notice(None, "from a"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(reasons(&notifier), [(a, Reason::Notice)]);
+    }
+
+    /// FU1 (N3 follow-up 6): notices raised while `osc_notices` was off (and program status
+    /// off too, so `poll_program` never ran) are not replayed when it comes on.
+    #[test]
+    fn turning_osc_on_never_replays_old_notices() {
+        let (mut r, ids, notifier) = panes(1, Features::NONE);
+        let a = ids[0];
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend.push_notice(a, notice(None, "old"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        r.core.set_features(osc_on());
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        r.backend.push_notice(a, notice(None, "new"));
+        r.core.tick(t0 + Duration::from_millis(300), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "new");
+    }
+
+    fn both() -> Features {
+        Features {
+            program_status: true,
+            osc_notices: true,
+            ..Features::NONE
+        }
+    }
+
+    /// FU1 (N3 follow-up 4): Codex sends OSC 9 when it asks for approval, and its report says
+    /// Blocked: one approval is one banner, whichever comes first. A notice more than 5 s
+    /// later is a new event.
+    #[test]
+    fn reported_block_and_its_notice_are_one_banner() {
+        use twenty2nd_proto::ProgramState as P;
+        let (mut r, ids, notifier) = panes(2, both());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        r.agent(b, AgentState::Running);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.backend.set_report(a, report(P::Working));
+        r.backend.set_report(b, report(P::Working));
+        r.core.tick(at(0), false);
+        // a: the report first, then the notice.
+        r.backend.set_report(a, report(P::Blocked));
+        r.core.tick(at(1_000), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        r.backend.push_notice(a, notice(None, "Approval requested"));
+        r.core.tick(at(3_000), false);
+        // b: the notice first, then the report.
+        r.backend.push_notice(b, notice(None, "Approval requested"));
+        r.core.tick(at(4_000), false);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        r.backend.set_report(b, report(P::Blocked));
+        r.core.tick(at(5_000), false);
+        assert_eq!(
+            wait_sent(&notifier, 2),
+            2,
+            "one banner per approval: {:?}",
+            reasons(&notifier)
+        );
+        assert_eq!(
+            reasons(&notifier),
+            [(a, Reason::Blocked), (b, Reason::Notice)]
+        );
+        // 20 s on (past the 5 s window and the notice's 10 s limit): a new notice of a is told.
+        r.backend.push_notice(a, notice(None, "Build finished"));
+        r.core.tick(at(21_000), false);
+        assert_eq!(wait_sent(&notifier, 3), 3);
+    }
+
+    /// FU1 (N3 follow-up 4): the detector's WAIT and the agent's own notice for it are one
+    /// banner.
+    #[test]
+    fn detector_wait_and_its_notice_are_one_banner() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.agent(a, AgentState::Running);
+        r.core.tick(at(0), false);
+        r.agent(a, AgentState::Waiting);
+        r.core.tick(at(3_000), false);
+        r.core.tick(at(5_000), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(reasons(&notifier), [(a, Reason::Waiting)]);
+        r.backend.push_notice(a, notice(None, "Approval requested"));
+        r.core.tick(at(6_000), false);
+        assert_eq!(
+            wait_sent(&notifier, 1),
+            1,
+            "one banner: {:?}",
+            reasons(&notifier)
+        );
+    }
 }

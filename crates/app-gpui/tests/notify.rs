@@ -18,7 +18,7 @@ use twenty2nd_core::notify::NotifyGlue;
 use twenty2nd_core::prefs::update_check::NoSource;
 use twenty2nd_gpui::notify_mac::{self, UnNotifier};
 use twenty2nd_gpui::shell::ShellServices;
-use twenty2nd_gpui::sound::{SoundOut, Sounds};
+use twenty2nd_gpui::sound::{Player, SoundOut, Sounds};
 use twenty2nd_notify::{FakeNotifier, Notification, Notifier, NotifyConfig, NullPower, Reason};
 use twenty2nd_proto::{ProgramState, ProgramView, SessionId, SessionReport};
 
@@ -261,4 +261,120 @@ fn blocked_plays_ping_once_when_matrix_on() {
     assert_eq!(fakes::wait_sent(&notifier, 1), 1);
     h.settle();
     assert_eq!(*heard.0.borrow(), ["Ping"]);
+}
+
+/// FU1: the shell's player, with no test speaker set, never reaches the system's sounds
+/// (the tests turn on `test-support`).
+#[test]
+fn shell_player_is_silent_without_a_test_speaker() {
+    let mut h = Harness::new();
+    let speaker = h.test_cx().update(|cx| Player::for_app(cx).speaker());
+    assert_eq!(speaker, "silent");
+}
+
+/// FU1: a click that only selects its worktree closes CHANGES, as `focus_session` does.
+#[test]
+fn worktree_fallback_closes_changes() {
+    let mut h = Harness::new();
+    let (_a, b) = two_panes_then_away(&mut h);
+    h.command(Command::ToggleChanges);
+    h.settle();
+    assert!(h.core(|c| c.changes.is_some()));
+    click(&mut h, notify_mac::tag(2, b, APP));
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    assert!(h.core(|c| c.changes.is_none()), "CHANGES closed");
+}
+
+/// Blocks its first notification until opened, then drops it (a delivery in flight); later
+/// ones go to the bundled notifier.
+struct Gated {
+    open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    inner: UnNotifier,
+}
+
+impl Notifier for Gated {
+    fn notify(&self, n: &Notification) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.entered.swap(true, Ordering::SeqCst) {
+            let (lock, cv) = &*self.open;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            return Ok(());
+        }
+        self.inner.notify(n)
+    }
+}
+
+/// FU1 (G3 follow-up 2): a notification the core raised before a daemon restart, still
+/// waiting for the delivery worker, is never posted with the new epoch (its session id may
+/// name another pane now): the epoch change drops it.
+#[test]
+fn epoch_change_drops_what_waits_for_delivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use twenty2nd_core::features::Features;
+    use twenty2nd_core::notify::NoticeFact;
+    let mut h = Harness::new();
+    let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let gated = Gated {
+        open: Arc::clone(&open),
+        entered: Arc::clone(&entered),
+        inner: UnNotifier::new(),
+    };
+    let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
+        NotifyConfig::default(),
+        None,
+        Box::new(gated),
+        Box::new(NullPower),
+    ))));
+    h.app(move |cx| {
+        cx.set_global(ShellServices {
+            accounts: false,
+            updates: Arc::new(NoSource),
+            notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+        });
+        cx.set_app_identity("app.22nd.test", "22nd");
+    });
+    let (a, b) = two_panes_then_away(&mut h);
+    let fact = |id: SessionId| NoticeFact {
+        id,
+        worktree: APP.into(),
+        label: "claude · app".into(),
+        kind: Some(twenty2nd_proto::AgentKind::Claude),
+        text: "Approval requested".into(),
+    };
+    let now = std::time::Instant::now();
+    h.core_mut(|c| {
+        c.notify.set_features(&Features {
+            osc_notices: true,
+            ..Features::NONE
+        });
+        c.notify.notices(now, vec![fact(a)], None, false);
+    });
+    // The worker holds `a`'s; `b`'s waits behind it.
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.core_mut(|c| c.notify.notices(now, vec![fact(b)], None, false));
+    // The daemon restarts: a new epoch.
+    let old = h.core(|c| c.epoch);
+    assert_eq!(old, Some(1));
+    h.backend().restart_daemon();
+    h.backend().set_epoch(Some(2));
+    h.wait_core("the new epoch", |c| c.epoch == Some(2) && !c.epoch_pending);
+    h.settle();
+    let (lock, cv) = &*open;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+    std::thread::sleep(Duration::from_millis(200));
+    h.settle();
+    let posted = h.test_cx().delivered_system_notifications();
+    assert!(
+        posted.is_empty(),
+        "nothing raised in epoch 1 is posted: {:?}",
+        posted.iter().map(|p| p.tag.to_string()).collect::<Vec<_>>()
+    );
 }

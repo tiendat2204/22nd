@@ -128,6 +128,11 @@ struct Reporting {
 /// (the hook and the screen detector see a turn start at slightly different times).
 pub const RUN_GRACE: Duration = Duration::from_secs(2);
 
+/// A terminal notice and a phase or state notification (detector WAIT, reported Blocked,
+/// Done...) of the same session this close together are one event (Codex sends OSC 9 when
+/// it asks for approval): the later one is dropped.
+pub const SAME_EVENT: Duration = Duration::from_secs(5);
+
 /// Most notifications waiting for the worker; more are dropped.
 const QUEUE_CAP: usize = 8;
 /// A notification older than this when the worker reaches it is dropped (stale).
@@ -232,6 +237,12 @@ impl Delivery {
         }
         drop(q);
         self.shared.wake.notify_one();
+    }
+
+    /// Drop everything waiting (not the one being delivered): the daemon epoch changed, so
+    /// their session ids may name other sessions now.
+    fn drop_queued(&self) {
+        Self::lock(&self.shared).items.clear();
     }
 
     /// New settings: queued items they now forbid are purged.
@@ -353,6 +364,10 @@ pub struct NotifyGlue {
     program: bool,
     /// `Features::osc_notices`: terminal notices are announced.
     osc: bool,
+    /// With `osc`: when each session's last notice, and last phase or state notification,
+    /// was released (see [`SAME_EVENT`]).
+    last_notice: HashMap<SessionId, Instant>,
+    last_state: HashMap<SessionId, Instant>,
 }
 
 impl NotifyGlue {
@@ -403,6 +418,8 @@ impl NotifyGlue {
             sounds: Vec::new(),
             program: false,
             osc: false,
+            last_notice: HashMap::new(),
+            last_state: HashMap::new(),
         }
     }
 
@@ -473,6 +490,10 @@ impl NotifyGlue {
     pub fn set_features(&mut self, f: &Features) {
         self.program = f.program_status;
         self.osc = f.osc_notices;
+        if !self.osc {
+            self.last_notice.clear();
+            self.last_state.clear();
+        }
         self.policy.set_matrix(f.program_status);
         if !f.program_status {
             let ids: Vec<SessionId> = self.phases.keys().copied().collect();
@@ -674,6 +695,9 @@ impl NotifyGlue {
     /// the policy held back.
     fn deliver(&mut self, now: Instant, out: Vec<Notification>) {
         for n in out {
+            if self.same_event(now, &n) {
+                continue;
+            }
             if self.policy.wants_sound_for(&n) {
                 let phase = n.reason.phase().unwrap_or(Phase::Blocked);
                 if !self.sounds.contains(&phase) {
@@ -685,6 +709,35 @@ impl NotifyGlue {
                 self.delivery.push(now, kind, n);
             }
         }
+    }
+
+    /// With `osc_notices`: whether `n` repeats an event of its session already announced by
+    /// the other path within [`SAME_EVENT`] (a notice after a phase or state notification,
+    /// or the other way round); otherwise it is recorded. Without `osc_notices` nothing is
+    /// recorded or dropped.
+    fn same_event(&mut self, now: Instant, n: &Notification) -> bool {
+        if !self.osc {
+            return false;
+        }
+        let recent = |t: &Instant| now.saturating_duration_since(*t) < SAME_EVENT;
+        self.last_notice.retain(|_, t| recent(t));
+        self.last_state.retain(|_, t| recent(t));
+        let (other, own) = match n.reason {
+            twenty2nd_notify::Reason::Notice => (&self.last_state, &mut self.last_notice),
+            twenty2nd_notify::Reason::Working => return false,
+            _ => (&self.last_notice, &mut self.last_state),
+        };
+        if other.contains_key(&n.session) {
+            return true;
+        }
+        own.insert(n.session, now);
+        false
+    }
+
+    /// Drop the notifications still waiting for the delivery worker (the frontend, when the
+    /// daemon epoch changes: their session ids may name other sessions in the new one).
+    pub fn drop_queued(&self) {
+        self.delivery.drop_queued();
     }
 
     /// The sounds owed since the last call, at most one per phase (the frontend plays them;
@@ -1249,6 +1302,24 @@ mod tests {
             .map(|n| n.body.clone())
             .collect();
         assert_eq!(bodies, ["blocker", "codex"]);
+    }
+
+    /// FU1 (G3 follow-up 2): what waits in the queue when the daemon epoch changes is
+    /// dropped (its session ids belong to the old epoch); the one being delivered is not.
+    #[test]
+    fn drop_queued_forgets_what_waits() {
+        let (open, sent, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
+        let now = Instant::now();
+        d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
+        wait_taken(&d);
+        d.push(now, Some(AgentKind::Claude), note(1, "old epoch"));
+        d.push(now, Some(AgentKind::Claude), note(2, "old epoch too"));
+        d.drop_queued();
+        release(&open);
+        assert_eq!(settle_sent(&sent, 1), 1);
+        d.push(Instant::now(), Some(AgentKind::Claude), note(3, "new"));
+        assert_eq!(settle_sent(&sent, 2), 2);
     }
 
     #[test]

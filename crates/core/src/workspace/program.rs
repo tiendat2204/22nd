@@ -71,7 +71,7 @@ fn agent_of_app(app: Option<&str>) -> Option<AgentKind> {
 
 /// A notice's text: OSC 777's title and body as "title: body", else whichever is there.
 fn notice_text(n: TermNotice) -> String {
-    match n.title.filter(|t| !t.is_empty()) {
+    match n.title.filter(|t| !t.trim().is_empty()) {
         Some(t) if n.body.is_empty() => t,
         Some(t) => format!("{t}: {}", n.body),
         None => n.body,
@@ -164,7 +164,7 @@ impl WorkspaceCore {
             .filter_map(|(id, n)| {
                 let info = self.infos.get(&id)?;
                 let text = notice_text(n);
-                if text.is_empty() {
+                if text.trim().is_empty() {
                     return None;
                 }
                 let kind = info.status.agent.or_else(|| {
