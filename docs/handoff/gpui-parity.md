@@ -96,9 +96,11 @@ waits on G11.
 Launch with `crates/app-gpui/scripts/run.sh` (temp `TWENTY2ND_HOME`, builds the release daemon
 and app; put a `repos.json` in the temp home, e.g.
 `{"version":1,"repos":[{"name":"x","root":"/path/to/repo","kind":"git"}]}`, or add one with ⌘O),
-or `scripts/run.sh --real-home` with the egui 22nd closed, or the bundle from
+or `crates/app-gpui/scripts/run.sh --real-home` with the egui 22nd closed, or the bundle from
 `scripts/bundle.sh --frontend gpui`. Record each result in the Result column above
-(`pass` / `fail: …`).
+(`pass` / `fail: …`). On this machine, export
+`GPUI_TARGET_DIR=/Users/admin/WebstormProjects/22nd-gpui-target` before bundling or running, so the
+build reuses the shared gpui target instead of a cold rebuild into `~/.cache`.
 
 ### H-P1 — window chrome (G1, G5a)
 1. Drag the empty title space: the window moves. Double-click it: the window zooms.
@@ -197,7 +199,6 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
 ### H-P41 — Dock icon (G10)
 1. Settings → General → App icon: each tile shows its PNG and changes the Dock icon.
 2. With Auto, switching the scheme flips Night ↔ Paper.
-3. Known: during the daemon gate the Dock shows the bundle icon (KNOWN-GAPS).
 
 ### H-P43 — notifications (G10)
 1. With 22nd in the background (another app in front), let an agent finish or wait: one macOS

@@ -144,7 +144,6 @@ would be the same kind of vendored `gpui_macos` patch calling
   mark is a 1 pt `fg` ring, not egui's `+` corner marks; the plate key hint has no key rule;
   the CHANGES label is cut with gpui's `text_ellipsis_start`; file paths are fitted at a fixed
   60 characters (directory start first) rather than to the measured cells.
-- The band's focus ring (Tab / Shift-Tab) does not skip disabled buttons.
 - `Changes` is an extra key context beside the plan's list.
 
 ### Settings window (G9a, G9b)
@@ -164,21 +163,44 @@ would be the same kind of vendored `gpui_macos` patch calling
 
 ### Glass, Dock icon (G10)
 
-- **The Dock shows the bundle icon during the daemon gate:** the chosen app icon is applied
-  once the shell runs (egui sets `startup_variant` at window creation).
-- The Glass effect view is removed when switching to Classic, not when a Glass window closes;
-  only the main window has Glass and its close quits the app.
+- The Dock icon is set at launch from `startup_variant`, before the daemon gate (FW3). The
+  `StartupIcon` global holds the same variant but nothing reads it, and the shell's `IconSync`
+  starts unseeded, so it sets the same icon once more. Carry: seed `IconSync` from
+  `StartupIcon`, or drop the global.
+- Glass and the effect view are released when a Glass window closes (FW3).
+- **No contrast pair for the program plate's glyph over the Glass backdrop** (G10 review
+  minor): `glass::contrast_pairs` checks the text, not the plate glyph.
+- The app-icon tile previews (256 px PNGs as gpui images) stay in memory once the General page
+  has drawn them; a small RSS cost (G11 measures).
 - Glass and the Dock icon are tested through fakes; the AppKit side relies on the Glass spike and the
   owner's hand check (P40, P41).
 - A binary built with the `test-support` feature has no Glass and no Dock icon (the shipping
   build does not enable it).
+
+### Status line, quota popover (G6, carried minors)
+
+- The quota popover's `Act` / `Refresh` events do nothing unless the owner subscribes to them
+  (documented on the module); the picker fold / unfold still mutates the panel during render.
+
+### Text fitting (FW3)
+
+- `core::models::measure::fit_width_by` is now the one fitting rule for both frontends
+  (egui's linear fit): when the last character is wider than "…" the result keeps one extra
+  character, and when not even "…" fits the result is empty. Carry: the comment in the test
+  `fit_width_tiny_rooms` (`crates/core/src/models/measure.rs`, around line 171) describes the
+  `…` case on the wrong assertion.
 
 ### Text field and kit (G1b)
 
 - `Strong(sz)` text is stepped by the text-size setting, as egui's `PainterMeasure` does.
 - The field's caret does not blink (so the field never repaints while idle).
 
-### App start (G1)
+### App start and scripts (G1)
 
+- A reader of the instance lock file that races its holder can see an empty holder (the
+  "already running" message then names no app). Cosmetic.
+- `crates/app-gpui/scripts/run.sh` stops its daemon with `pkill -f "^$run_dir/22nd-daemon"`,
+  which relies on the daemon's argv path; `--real-home` leaves its `run_dir` (the two binaries)
+  in `$TMPDIR`, since the daemon outlives the app.
 - The legacy-process check (a running egui build that predates the instance lock) runs only
   on the default data root, and a symlinked data root counts as non-default.
