@@ -877,6 +877,7 @@ mod tests {
             tab: true,
             epoch: Some(1),
             agents: 1,
+            undo_secs: 0,
         };
         assert_eq!(identity(&close(1)), identity(&close(1)));
         assert_ne!(identity(&close(1)), identity(&close(2)));

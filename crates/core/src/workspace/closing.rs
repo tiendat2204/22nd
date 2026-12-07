@@ -37,7 +37,8 @@ impl WorkspaceCore {
     /// Close the pane showing `id` and stop its session. Callers check `epoch_pending` first:
     /// with the epoch unknown an id may name another daemon's session. A shell still starting
     /// is cancelled and its pane goes at once; a running session is killed off the UI thread
-    /// and its pane goes only once the kill is confirmed (`poll_closing`).
+    /// and its pane goes only once the kill is confirmed (`poll_closing`). With Undo Close on
+    /// (gpui only) a live session is parked instead, when it can be (`try_park`).
     pub fn kill(&mut self, id: SessionId) {
         if is_provisional(id) {
             for p in self
@@ -49,6 +50,8 @@ impl WorkspaceCore {
             }
             self.forget_pane(id);
             self.sessions_gen += 1;
+        } else if self.features.undo_close && self.try_park(id) {
+            // Parked on `kill_jobs`; the pane goes once the park is confirmed (`poll_undo`).
         } else {
             self.stop_session(id);
         }
@@ -73,6 +76,9 @@ impl WorkspaceCore {
     /// Finish kills: a confirmed one drops the session's pane; a refused or unanswered one
     /// keeps it (the program may still be running) and says so.
     pub fn poll_closing(&mut self) {
+        if self.features.undo_close {
+            self.poll_undo();
+        }
         let mut done = Vec::new();
         self.closing.retain_mut(|c| match c.job.poll() {
             JobPoll::Pending => true,

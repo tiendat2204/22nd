@@ -15,7 +15,6 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::bail;
 use twenty2nd_proto::{HookToken, ProgramState, ProgramView, SessionId, SessionReport};
 use twenty2nd_term::program::{Records, Report};
 
@@ -211,9 +210,22 @@ pub(crate) fn on_tick(registry: &Registry, id: SessionId, entry: &Entry) {
     registry.broadcast_if_live(id, entry, events);
 }
 
-/// Scroll `session` to the previous (`dir < 0`) or next prompt mark. Scaffold: always refused.
-pub fn jump_prompt(_registry: &Registry, session: SessionId, _dir: i8) -> anyhow::Result<()> {
-    bail!("session {session}: prompt jumps are not supported by this daemon yet")
+/// Scroll `session` to the previous (`dir < 0`) or next prompt mark (OSC 133, kept by
+/// `Session`) and broadcast `Dirty` when the viewport moved, so every attached client gets
+/// the new screen as after a `Scroll`. `true` when it moved.
+///
+/// `JumpPrompt` has no answer: an unknown or parked session, or one with no mark in that
+/// direction, is ignored (nothing is broadcast, no `Error`).
+pub fn jump_prompt(registry: &Registry, session: SessionId, dir: i8) -> bool {
+    let Some(entry) = registry.get(session) else {
+        return false;
+    };
+    let moved = entry.session.jump_prompt(dir);
+    if moved {
+        // Parked or killed meanwhile: nothing may follow its `Removed`.
+        registry.broadcast_if_live(session, &entry, vec![RegistryEvent::Dirty(session)]);
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -557,6 +569,27 @@ mod tests {
             title: None,
             msg: None,
         }
+    }
+
+    /// A jump that does not move (no marks, unknown or parked session) is not an error and
+    /// broadcasts nothing; the moving case is `jump_prompt_moves_viewport_end_to_end`.
+    #[test]
+    fn jump_prompt_that_goes_nowhere_broadcasts_nothing() {
+        let reg = hooked_registry();
+        let id = reg.spawn(spec("sleep 1000", false), SIZE).unwrap();
+        let parked = reg.spawn(spec("sleep 1000", false), SIZE).unwrap();
+        reg.park(parked, Duration::from_secs(30)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        reg.subscribe(tx);
+        for dir in [-1, 1, 0, i8::MIN, i8::MAX] {
+            assert!(!jump_prompt(&reg, id, dir), "no marks: nothing to jump to");
+            assert!(!jump_prompt(&reg, 999, dir), "unknown session");
+            assert!(!jump_prompt(&reg, parked, dir), "parked session");
+        }
+        let events: Vec<RegistryEvent> = rx.try_iter().collect();
+        assert!(events.is_empty(), "{events:?}");
+        reg.kill(id).unwrap();
+        reg.kill(parked).unwrap();
     }
 
     #[test]
