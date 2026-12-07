@@ -92,6 +92,15 @@ actions!(
         ToggleQuickTerminal,
         // F3: copy mode on the focused terminal (⇧⌘X).
         CopyMode,
+        // G5: ⌘PgUp / ⌘PgDn / ⌘Home / ⌘End scroll, ⌘0 resets the text size, ⌃⌘F full
+        // screen; Select All in Pane is palette-only.
+        ScrollPageUp,
+        ScrollPageDown,
+        ScrollToTop,
+        ScrollToBottom,
+        ResetFontSize,
+        ToggleFullScreen,
+        SelectAllInPane,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -184,6 +193,13 @@ command_table! {
     ToggleSidebarTabs => Command::ToggleSidebarTabs,
     ToggleQuickTerminal => Command::ToggleQuickTerminal,
     CopyMode => Command::CopyMode,
+    ScrollPageUp => Command::ScrollPageUp,
+    ScrollPageDown => Command::ScrollPageDown,
+    ScrollToTop => Command::ScrollToTop,
+    ScrollToBottom => Command::ScrollToBottom,
+    ResetFontSize => Command::ResetFontSize,
+    ToggleFullScreen => Command::ToggleFullScreen,
+    SelectAllInPane => Command::SelectAllInPane,
 }
 
 /// The view key `a` stands for, if any.

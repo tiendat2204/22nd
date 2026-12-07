@@ -242,6 +242,19 @@ impl FindBar {
         self.platform
     }
 
+    /// The user moved the scrollback from outside the view (G5's scroll chords): the next
+    /// frames' offset change is theirs, not output, as for the wheel's
+    /// [`FindFrame::user_input`].
+    pub fn note_user_input(&mut self) {
+        self.recent_input = 3;
+    }
+
+    /// Frames left before a scrollback move counts as output again.
+    #[cfg(test)]
+    pub(crate) fn recent_input(&self) -> u8 {
+        self.recent_input
+    }
+
     /// Output seen while scrolled back, for other crates' tests that fake it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn output_rev_mut(&mut self) -> &mut u64 {
