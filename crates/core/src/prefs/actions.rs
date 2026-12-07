@@ -15,8 +15,12 @@ use crate::prefs::settings::{
     UiTextSize, Visibility,
 };
 use crate::prefs::update_check::UpdateChannel;
+use crate::settings_nav as nav;
 use crate::workspace::commands::Effects;
 use crate::workspace::core::WorkspaceCore;
+
+/// The Accounts page's quota toggle (`accounts::screen::LABELS`; a test keeps them equal).
+const SHOW_QUOTA_IN_STATUS_BAR: &str = "Show quota in status bar";
 
 /// A boolean setting the palette can flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,17 +45,28 @@ impl BoolKey {
         BoolKey::AutoUpdateCheck,
     ];
 
-    /// The row's label: "Toggle " and the setting, as the Settings window names it.
-    pub fn label(self) -> &'static str {
+    /// The setting's row label in the Settings window.
+    pub fn setting(self) -> &'static str {
         match self {
-            BoolKey::StatusOnTabs => "Toggle status on tabs",
-            BoolKey::ReopenOnLaunch => "Toggle reopen tabs and panes on launch",
-            BoolKey::ImproveContrast => "Toggle improve text contrast",
-            BoolKey::CursorBlink => "Toggle cursor blink",
-            BoolKey::ShowQuotaInStatusBar => "Toggle quota in status bar",
-            BoolKey::TintWithTheme => "Toggle tint with theme",
-            BoolKey::AutoUpdateCheck => "Toggle automatic update checks",
+            BoolKey::StatusOnTabs => nav::STATUS_ON_TABS,
+            BoolKey::ReopenOnLaunch => nav::REOPEN_ON_LAUNCH,
+            BoolKey::ImproveContrast => nav::IMPROVE_TEXT_CONTRAST,
+            BoolKey::CursorBlink => nav::CURSOR_BLINK,
+            BoolKey::ShowQuotaInStatusBar => SHOW_QUOTA_IN_STATUS_BAR,
+            BoolKey::TintWithTheme => nav::TINT_WITH_THEME,
+            BoolKey::AutoUpdateCheck => nav::CHECK_FOR_UPDATES,
         }
+    }
+
+    /// The palette row's label: "Toggle " and the Settings label, lowercased ("Toggle status on
+    /// tabs"). The Terminal page's "Blink" sits under its Cursor heading, so it reads "Toggle
+    /// cursor blink" here.
+    pub fn label(self) -> String {
+        let context = match self {
+            BoolKey::CursorBlink => "cursor ",
+            _ => "",
+        };
+        format!("Toggle {context}{}", self.setting().to_lowercase())
     }
 
     fn slot(self, s: &mut Settings) -> &mut bool {
@@ -78,6 +93,10 @@ impl BoolKey {
         }
     }
 }
+
+/// Undo Close's setting name. Its Settings row is G4's (`settings_nav::extra_labels`), so
+/// this is not yet in a page's labels.
+const UNDO_CLOSE: &str = "Undo close";
 
 /// The values Undo Close offers, in seconds (0 is off).
 pub const UNDO_CLOSE_CHOICES: [u32; 5] = [0, 10, 30, 60, 300];
@@ -156,19 +175,19 @@ impl EnumValue {
     /// The setting's name, as the Settings window shows it.
     pub fn setting(self) -> &'static str {
         match self {
-            EnumValue::Scheme(_) => "Colour scheme",
-            EnumValue::UiTextSize(_) => "UI text size",
-            EnumValue::TabBarPosition(_) => "Tab bar position",
-            EnumValue::TabBarBehaviour(_) => "Tab bar behaviour",
-            EnumValue::ColouredTabIcons(_) => "Coloured tab icons",
-            EnumValue::PaneStyle(_) => "Pane style",
-            EnumValue::PaneHeader(_) => "Pane header",
-            EnumValue::ActiveOutline(_) => "Active pane outline",
-            EnumValue::CursorStyle(_) => "Cursor style",
-            EnumValue::InterfaceStyle(_) => "Interface style",
-            EnumValue::AppIcon(_) => "App icon",
-            EnumValue::UpdateChannel(_) => "Update channel",
-            EnumValue::UndoCloseSecs(_) => "Undo close",
+            EnumValue::Scheme(_) => nav::COLOUR_SCHEME,
+            EnumValue::UiTextSize(_) => nav::UI_TEXT_SIZE,
+            EnumValue::TabBarPosition(_) => nav::TAB_BAR_POSITION,
+            EnumValue::TabBarBehaviour(_) => nav::TAB_BAR_BEHAVIOUR,
+            EnumValue::ColouredTabIcons(_) => nav::COLOURED_TAB_ICONS,
+            EnumValue::PaneStyle(_) => nav::PANE_STYLE,
+            EnumValue::PaneHeader(_) => nav::PANE_HEADER,
+            EnumValue::ActiveOutline(_) => nav::ACTIVE_PANE_OUTLINE,
+            EnumValue::CursorStyle(_) => nav::CURSOR_STYLE,
+            EnumValue::InterfaceStyle(_) => nav::INTERFACE_STYLE,
+            EnumValue::AppIcon(_) => nav::APP_ICON,
+            EnumValue::UpdateChannel(_) => nav::UPDATE_CHANNEL,
+            EnumValue::UndoCloseSecs(_) => UNDO_CLOSE,
         }
     }
 
@@ -262,10 +281,16 @@ pub enum SettingAction {
     Set(EnumValue),
 }
 
-/// Every setting action as a launcher entry: the toggles ("Toggle status on tabs", detail
-/// "currently on"), then each choice's values ("Pane header: On hover", detail "current" on
-/// the value `s` holds, else empty).
+/// Every setting action as a launcher entry: the toggles ("Toggle status on tabs", empty
+/// detail: the view may show the state as an unsearched hint), then each choice's values
+/// ("Pane header: On hover", detail "current" on the value `s` holds, else empty). The
+/// Interface style values are listed only where Glass is supported, as in the Settings window.
 pub fn setting_entries(s: &Settings) -> Vec<Entry> {
+    setting_entries_for(s, crate::glass::supported())
+}
+
+/// [`setting_entries`] with Glass support given (`glass`: list the Interface style values).
+pub fn setting_entries_for(s: &Settings, glass: bool) -> Vec<Entry> {
     let entry = |action, label: String, detail: &str| Entry {
         target: Target::Setting(action),
         icon: Icon::Settings,
@@ -274,22 +299,20 @@ pub fn setting_entries(s: &Settings) -> Vec<Entry> {
         hint: String::new(),
         state: None,
     };
-    let toggles = BoolKey::ALL.into_iter().map(|k| {
-        let detail = if k.get(s) {
-            "currently on"
-        } else {
-            "currently off"
-        };
-        entry(SettingAction::Toggle(k), k.label().to_owned(), detail)
-    });
-    let values = EnumValue::all().into_iter().map(|v| {
-        let detail = if v.is_current(s) { "current" } else { "" };
-        entry(
-            SettingAction::Set(v),
-            format!("{}: {}", v.setting(), v.value()),
-            detail,
-        )
-    });
+    let toggles = BoolKey::ALL
+        .into_iter()
+        .map(|k| entry(SettingAction::Toggle(k), k.label(), ""));
+    let values = EnumValue::all()
+        .into_iter()
+        .filter(|v| glass || !matches!(v, EnumValue::InterfaceStyle(_)))
+        .map(|v| {
+            let detail = if v.is_current(s) { "current" } else { "" };
+            entry(
+                SettingAction::Set(v),
+                format!("{}: {}", v.setting(), v.value()),
+                detail,
+            )
+        });
     toggles.chain(values).collect()
 }
 
@@ -394,7 +417,7 @@ mod tests {
             ("update_channel", 2),
             ("undo_close_secs", 5),
         ];
-        let entries = setting_entries(&Settings::default());
+        let entries = setting_entries_for(&Settings::default(), true);
         assert_eq!(
             entries.len(),
             table.iter().map(|(_, n)| n).sum::<usize>(),
@@ -416,7 +439,15 @@ mod tests {
             action(&toggle),
             SettingAction::Toggle(BoolKey::StatusOnTabs)
         );
-        assert_eq!(toggle.detail, "currently on");
+        // Toggles carry no searched detail, so "on" does not match every toggle.
+        assert!(entries
+            .iter()
+            .filter(|e| matches!(action(e), SettingAction::Toggle(_)))
+            .all(|e| e.detail.is_empty()));
+        assert_eq!(toggle.detail, "");
+        assert!(find("Toggle show quota in status bar").is_some());
+        assert!(find("Toggle check for updates automatically").is_some());
+        assert!(find("Toggle cursor blink").is_some());
         let hover = find("Pane header: On hover").expect("value row");
         assert_eq!(
             action(&hover),
@@ -440,8 +471,7 @@ mod tests {
     #[test]
     fn settings_fields_are_covered() {
         // Deliberately not in the palette: versions, theme ids (the Themes page), the last
-        // update check, unknown keys (`extra`, flattened, so never a key of its own), and the
-        // sliders.
+        // update check, unknown keys (`extra`, flattened into the top level), and the sliders.
         const LEFT_OUT: &[&str] = &[
             "version",
             "dark_theme",
@@ -451,15 +481,47 @@ mod tests {
             "inactive_dimming",
             "quota_warning_level",
         ];
-        // A non-default Undo Close so its (skipped-when-default) key is written.
+        // Every field named and off its default (a new field fails to compile here), so a
+        // `skip_serializing_if` default cannot hide a key.
+        let d = Settings::default();
         let s = Settings {
-            undo_close_secs: 10,
+            version: d.version + 1,
+            scheme: Scheme::Dark,
+            ui_text_size: UiTextSize::Large,
+            tab_bar_position: TabBarPosition::Left,
+            tab_bar_behaviour: Visibility::Hidden,
+            status_on_tabs: !d.status_on_tabs,
+            coloured_tab_icons: TabIcons::Never,
+            pane_style: PaneStyle::Compact,
+            pane_header: Visibility::OnHover,
+            active_outline: Outline::Off,
             inactive_dimming: Some(50),
-            ..Settings::default()
+            reopen_on_launch: !d.reopen_on_launch,
+            font_size: d.font_size + 2.0,
+            improve_contrast: !d.improve_contrast,
+            cursor_style: CursorStyle::Bar,
+            cursor_blink: !d.cursor_blink,
+            show_quota_in_status_bar: !d.show_quota_in_status_bar,
+            quota_warning_level: 60,
+            dark_theme: "other-dark".to_owned(),
+            light_theme: "other-light".to_owned(),
+            tint_with_theme: !d.tint_with_theme,
+            update_channel: UpdateChannel::Preview,
+            auto_update_check: !d.auto_update_check,
+            last_update_check: Some(crate::prefs::update_check::LastCheck {
+                at_unix: 1,
+                channel: UpdateChannel::Preview,
+                latest_tag: "v0".to_owned(),
+            }),
+            app_icon: AppIcon::Paper,
+            interface_style: InterfaceStyle::Glass,
+            undo_close_secs: 10,
+            unreadable: true,
+            extra: serde_json::Map::new(),
         };
         let json = serde_json::to_value(&s).unwrap();
         let fields: Vec<&String> = json.as_object().unwrap().keys().collect();
-        let covered: Vec<&str> = setting_entries(&s)
+        let covered: Vec<&str> = setting_entries_for(&s, true)
             .iter()
             .map(|e| key_of(action(e)))
             .collect();
@@ -471,6 +533,50 @@ mod tests {
         }
         for key in covered.iter().chain(LEFT_OUT) {
             assert!(fields.iter().any(|f| f == key), "{key} is not a field");
+        }
+    }
+
+    #[test]
+    fn interface_style_needs_glass() {
+        let s = Settings::default();
+        let style =
+            |e: &Entry| matches!(action(e), SettingAction::Set(EnumValue::InterfaceStyle(_)));
+        assert_eq!(
+            setting_entries_for(&s, true)
+                .iter()
+                .filter(|e| style(e))
+                .count(),
+            2
+        );
+        assert!(!setting_entries_for(&s, false).iter().any(style));
+        assert_eq!(
+            setting_entries_for(&s, false).len() + 2,
+            setting_entries_for(&s, true).len()
+        );
+        assert_eq!(
+            setting_entries(&s),
+            setting_entries_for(&s, crate::glass::supported())
+        );
+    }
+
+    #[test]
+    fn setting_names_are_the_settings_windows() {
+        use crate::settings_nav::{extra_labels, Page};
+        let drawn = |name: &str| {
+            Page::ALL
+                .iter()
+                .any(|&p| p.labels().contains(&name) || extra_labels(p).contains(&name))
+        };
+        for k in BoolKey::ALL {
+            assert!(drawn(k.setting()), "{k:?}: {}", k.setting());
+            assert!(k.label().ends_with(&k.setting().to_lowercase()), "{k:?}");
+        }
+        for v in EnumValue::all() {
+            // Undo Close's row arrives with G4 (`extra_labels`).
+            if matches!(v, EnumValue::UndoCloseSecs(_)) && !drawn(v.setting()) {
+                continue;
+            }
+            assert!(drawn(v.setting()), "{v:?}: {}", v.setting());
         }
     }
 

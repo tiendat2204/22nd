@@ -30,38 +30,58 @@ pub const THEMES_LABELS: &[&str] = &[THEMES_DARK, THEMES_LIGHT, THEMES_IMPORT];
 /// Every row label the Notifications page draws (the search index).
 pub const NOTIFICATIONS_LABELS: &[&str] = &["Notifications", "Claude", "Codex"];
 
+// Setting row labels other code names too (the full palette's setting actions).
+pub const UPDATE_CHANNEL: &str = "Update channel";
+pub const CHECK_FOR_UPDATES: &str = "Check for updates automatically";
+pub const APP_ICON: &str = "App icon";
+pub const REOPEN_ON_LAUNCH: &str = "Reopen tabs and panes on launch";
+pub const INTERFACE_STYLE: &str = "Interface style";
+pub const COLOUR_SCHEME: &str = "Colour scheme";
+pub const TINT_WITH_THEME: &str = "Tint with theme";
+pub const UI_TEXT_SIZE: &str = "UI text size";
+pub const TAB_BAR_POSITION: &str = "Tab bar position";
+pub const TAB_BAR_BEHAVIOUR: &str = "Tab bar behaviour";
+pub const STATUS_ON_TABS: &str = "Status on tabs";
+pub const COLOURED_TAB_ICONS: &str = "Coloured tab icons";
+pub const PANE_STYLE: &str = "Pane style";
+pub const PANE_HEADER: &str = "Pane header";
+pub const ACTIVE_PANE_OUTLINE: &str = "Active pane outline";
+pub const IMPROVE_TEXT_CONTRAST: &str = "Improve text contrast";
+pub const CURSOR_STYLE: &str = "Cursor style";
+pub const CURSOR_BLINK: &str = "Blink";
+
 pub const GENERAL_LABELS: &[&str] = &[
     "Updates",
-    "Update channel",
-    "Check for updates automatically",
-    "App icon",
-    "Reopen tabs and panes on launch",
+    UPDATE_CHANNEL,
+    CHECK_FOR_UPDATES,
+    APP_ICON,
+    REOPEN_ON_LAUNCH,
     "Keep the computer awake while agents run",
     "Data folder",
 ];
 
 pub const INTERFACE_LABELS: &[&str] = &[
-    "Interface style",
-    "Colour scheme",
-    "Tint with theme",
-    "UI text size",
-    "Tab bar position",
-    "Tab bar behaviour",
-    "Status on tabs",
-    "Coloured tab icons",
-    "Pane style",
-    "Pane header",
-    "Active pane outline",
+    INTERFACE_STYLE,
+    COLOUR_SCHEME,
+    TINT_WITH_THEME,
+    UI_TEXT_SIZE,
+    TAB_BAR_POSITION,
+    TAB_BAR_BEHAVIOUR,
+    STATUS_ON_TABS,
+    COLOURED_TAB_ICONS,
+    PANE_STYLE,
+    PANE_HEADER,
+    ACTIVE_PANE_OUTLINE,
     "Inactive pane dimming",
 ];
 
 pub const TERMINAL_LABELS: &[&str] = &[
     "Font size",
-    "Improve text contrast",
+    IMPROVE_TEXT_CONTRAST,
     "Font",
     "Cursor preview",
-    "Cursor style",
-    "Blink",
+    CURSOR_STYLE,
+    CURSOR_BLINK,
 ];
 
 pub const SHORTCUTS_LABELS: &[&str] = &[
