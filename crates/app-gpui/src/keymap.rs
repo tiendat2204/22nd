@@ -276,6 +276,9 @@ pub fn install(cx: &mut App) {
     cx.bind_keys(bindings());
     crate::kit::bind_keys(cx);
     crate::terminal::input::bind_keys(cx);
+    // G8: the dialog band and CHANGES.
+    crate::band::bind_keys(cx);
+    crate::diff_view::bind_keys(cx);
 }
 
 #[cfg(test)]

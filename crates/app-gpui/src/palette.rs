@@ -186,6 +186,9 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("empty state path", theme.dim, theme.pane),
         ("empty state hint", theme.dim, theme.pane),
     ]);
+    // G8: the dialog band (on `card`, its plates on their fills) and CHANGES (on `bg`).
+    pairs.extend(crate::band::contrast_pairs(theme));
+    pairs.extend(crate::diff_view::contrast_pairs(theme));
     pairs
 }
 

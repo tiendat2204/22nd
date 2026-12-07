@@ -28,6 +28,8 @@ twenty2nd-os = { path = "../os" }
 # Tool / Selection / AccountId in the accounts views (already in core's graph).
 twenty2nd-accounts = { path = "../accounts" }
 twenty2nd-notify = { path = "../notify" }
+# CHANGES: the changed files and diff lines core's `DiffState` holds (already in core's graph).
+twenty2nd-git = { path = "../git" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit"] }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ce8287d2db6a529656c58b26161187b499652caf", default-features = false, features = ["font-kit", "runtime_shaders"] }
 anyhow = "1"
