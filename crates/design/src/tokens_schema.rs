@@ -143,6 +143,10 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("layout.side_foot_row_height", SIZE),
     ("layout.status_pad", SIZE),
     ("cursor.blink_ms", SIZE),
+    ("radius.xs", SIZE),
+    ("radius.sm", SIZE),
+    ("radius.md", SIZE),
+    ("radius.lg", SIZE),
 ];
 
 /// A parsed token value. Colours are unmultiplied RGBA.

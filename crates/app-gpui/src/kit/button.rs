@@ -15,11 +15,12 @@ use twenty2nd_design::theme::t;
 use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::icon::icon;
+use crate::kit::radius::RADIUS_SM;
 
 /// The button's square, in points.
 pub const SIZE: f32 = 28.0;
 /// Its corner radius.
-pub const RADIUS: f32 = 6.0;
+pub const RADIUS: f32 = RADIUS_SM;
 /// The glyph size (egui's `ICON_GLYPH`).
 pub const GLYPH: f32 = 15.0;
 
@@ -80,7 +81,7 @@ impl Render for Tip {
         div()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(6.))
+            .rounded(px(RADIUS_SM))
             .bg(hsla(theme.card))
             .border_1()
             .border_color(hsla(theme.rule))

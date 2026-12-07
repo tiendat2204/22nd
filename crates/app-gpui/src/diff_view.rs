@@ -43,6 +43,7 @@ use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
 
 use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
+use crate::kit::radius::{RADIUS_SM, RADIUS_XS};
 
 actions!(
     changes,
@@ -315,7 +316,7 @@ impl DiffView {
                     .debug_selector(|| "changes-back".to_owned())
                     .px(px(8.))
                     .py(px(4.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_SM))
                     .text_size(status)
                     .text_color(hsla(theme.dim))
                     .cursor_pointer()
@@ -709,7 +710,7 @@ fn plate(status: &FileStatus, theme: &Theme) -> Div {
     div()
         .flex_none()
         .size(px(PLATE))
-        .rounded(px(3.))
+        .rounded(px(RADIUS_XS))
         .bg(hsla(status_fill(status, theme)))
         .flex()
         .items_center()

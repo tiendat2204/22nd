@@ -14,6 +14,7 @@ use twenty2nd_design::band::{BAND_ACCENT, BAND_BG, BAND_BUTTON, BAND_DETAIL, BAN
 use twenty2nd_design::theme::Theme;
 
 use crate::color::hsla;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 use crate::running::{TITLE_ROW, TRAFFIC_LIGHTS_INSET};
 use crate::title_drag::drag_area;
 
@@ -45,7 +46,7 @@ fn button(
         .debug_selector(|| id.to_owned())
         .h(px(26.))
         .px(px(12.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .bg(hsla(BAND_BUTTON))
@@ -100,7 +101,7 @@ pub fn render(gate: &DaemonGate, theme: &Theme, on: OnAction) -> Div {
                 .bg(hsla(BAND_BG))
                 .border_1()
                 .border_color(hsla(theme.surface))
-                .rounded(px(8.))
+                .rounded(px(RADIUS_MD))
                 .text_size(px(13.))
                 .child(div().text_color(hsla(BAND_ACCENT)).child(headline))
                 .child(div().text_color(hsla(BAND_TEXT)).child(body))

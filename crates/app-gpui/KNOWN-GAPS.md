@@ -86,6 +86,18 @@ would be the same kind of vendored `gpui_macos` patch calling
 
 ## Accepted differences from egui
 
+### Corner radii (UX1)
+
+- gpui draws every rounded corner from one scale (`design.tokens` `radius.*`: XS 4, SM 6,
+  MD 10, LG 14, plus the pill `rounded_full`), concentric where corners nest
+  (`kit::radius::NESTS`, `tests/radii.rs`). egui keeps its own radii, so the frontends now
+  differ: gpui panes are 10 (egui `layout.pane_radius` 11); Settings buttons, the dropdown
+  trigger and the search field 6 (were 7 / 8); popovers and dropdown menus 10; the tab
+  capsule's program plate and close plate, the sidebar's worktree rows (hover and selected),
+  add-repo row and trash plate are pills; status plates, badges and swatch pills 4; launcher
+  and find bar 10 (egui square); quota bars and Settings back / forward are pills.
+- The window's own corners are AppKit's (not drawn by the app), so no token sets them.
+
 ### Terminal (G2, G3)
 
 - **Unfocused cursor is hollow** (`faint` outline, P9); egui draws a flat `surface` plate.

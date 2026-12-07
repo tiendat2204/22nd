@@ -41,6 +41,7 @@ use twenty2nd_design::Rgba;
 use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
 use crate::kit::icon;
+use crate::kit::radius::{around, RADIUS_SM};
 use crate::kit::text_field::{FieldEvent, TextField};
 use crate::shell::Shell;
 
@@ -52,6 +53,10 @@ pub const CONTEXT: &str = "Band";
 pub const LABEL_W: f32 = 200.0;
 /// The coloured top rule.
 pub const TOP_RULE: f32 = 2.0;
+/// The focus ring's gap around a button, and its radius (concentric with the button's).
+pub const RING_PAD: f32 = 2.0;
+pub const RING_RADIUS: f32 = around(RADIUS_SM, RING_PAD);
+
 /// The Doto title in the label column.
 const TITLE_SIZE: f32 = 22.0;
 /// A field is never wider than this.
@@ -683,7 +688,7 @@ pub fn plate(
         .debug_selector(move || name.to_owned())
         .h(px(28.))
         .px(px(12.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .gap(px(8.))
@@ -704,8 +709,8 @@ pub fn plate(
     }
     div()
         .track_focus(focus)
-        .p(px(2.))
-        .rounded(px(8.))
+        .p(px(RING_PAD))
+        .rounded(px(RING_RADIUS))
         .border_1()
         .border_color(ring)
         .child(p)

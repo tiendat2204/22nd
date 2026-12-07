@@ -32,6 +32,8 @@ parallel; P46's measurement is its result.
   theme's ink, per-file +N `running` / −N `error`, header summary `dim`.
 - **P38:** no Tab between the Accounts bands' buttons (egui has it); "footer" is read as the
   Options card's last row.
+- **UX1 radii:** every rounded corner in gpui comes from `radius.*` (`tests/radii.rs`,
+  `kit::radius` nests); see KNOWN-GAPS "Corner radii" for where gpui now differs from egui.
 - **P20, P23, P28:** a few parts of these rows have no gpui test (the tab capsule's status mark
   and hover ×, the eye's changes dot, the empty-state card). They are marked **T + H** here
   and added to the owner's hand checks.
@@ -191,6 +193,12 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
    widths drops parts in priority order.
 4. CHANGES colours (UX1, as egui): coloured A / M / D / R / ? plates with dark ink, per-file
    +N green / −N red (zero too), the header's `n files +N −N` dim. Compare side by side with egui.
+
+### H-UX1-R — corner radii (UX1)
+1. Look over the window next to Rex: panes, popovers, dropdown menus, Settings cards, the
+   launcher and the find bar share one medium radius (10); buttons, icon buttons, fields and
+   menu rows one small radius (6); status plates and badges 4; capsules, the selected / hovered
+   sidebar row, toggles and bars are pills. Rows inside a menu look concentric with it.
 
 ### H-P40 — Glass (G10)
 1. Over a white desktop and over a black one: Settings → Interface → Interface style, switch

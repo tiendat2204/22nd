@@ -19,7 +19,7 @@ use gpui::{
 };
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::group_geom::{drop_target, drop_zone, Drop, GroupGeom};
-use twenty2nd_core::models::tabs::{Program, TabDrag, CAP_H, CAP_RADIUS, ICON_BOX, ICON_RADIUS};
+use twenty2nd_core::models::tabs::{Program, TabDrag, CAP_H, ICON_BOX};
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::{MARK_ARM, MARK_STROKE};
@@ -80,7 +80,7 @@ impl Render for Ghost {
                     .max_w(px(GHOST_MAX_W))
                     .pl(px(5.))
                     .pr(px(12.))
-                    .rounded(px(f32::from(CAP_RADIUS)))
+                    .rounded_full()
                     .bg(hsla(theme.card))
                     .shadow_md()
                     .font_family(MONO)
@@ -92,7 +92,7 @@ impl Render for Ghost {
                         div()
                             .flex_none()
                             .size(px(ICON_BOX))
-                            .rounded(px(f32::from(ICON_RADIUS)))
+                            .rounded_full()
                             .bg(hsla(p.plate))
                             .flex()
                             .items_center()

@@ -17,6 +17,7 @@ use twenty2nd_design::theme::t;
 use super::{set, PageCx};
 use crate::app_icon::tile_image;
 use crate::color::hsla;
+use crate::kit::radius::RADIUS_LG;
 use crate::settings_store::SettingsStore;
 use crate::settings_window::rows::{
     block, button_row, card, info_row, section, segmented_row, slug, toggle_row, ButtonKind,
@@ -167,7 +168,7 @@ fn tiles(value: AppIcon, store: &gpui::Entity<SettingsStore>) -> AnyElement {
             .child(
                 div()
                     .p(px(1.))
-                    .rounded(px(14.))
+                    .rounded(px(RADIUS_LG))
                     .border_2()
                     .border_color(if on {
                         hsla(theme.accent)

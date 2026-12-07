@@ -51,7 +51,6 @@ use twenty2nd_usage::{AccountRef, UsageTarget, LABEL_5H, LABEL_WEEK};
 use super::super::hooks::{act_accounts, with_accounts};
 use super::super::rows::{
     self, block, button_row, card, info_row, section, section_sub, toggle_row, ButtonKind,
-    BUTTON_RADIUS,
 };
 use super::super::SettingsView;
 use super::{dropdown, set, PageCx};
@@ -59,6 +58,7 @@ use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
 use crate::kit::icon;
 use crate::kit::logo::logo;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::text_field::{FieldEvent, TextField};
 use crate::settings_store::SettingsStore;
 
@@ -673,7 +673,7 @@ fn button(id: String, text: &str, theme: &Theme, f: OnClick) -> AnyElement {
         .flex_none()
         .h(px(BTN_H))
         .px(px(10.))
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .bg(hsla(theme.surface))
@@ -876,7 +876,7 @@ fn bar_line(b: &BarDrawn, theme: &Theme) -> AnyElement {
 fn bar_fill(pct: Option<u8>, theme: &Theme) -> AnyElement {
     let track = div()
         .size_full()
-        .rounded(px(BAR_H / 2.0))
+        .rounded_full()
         .bg(hsla(theme.surface))
         .flex();
     match pct {
@@ -886,7 +886,7 @@ fn bar_fill(pct: Option<u8>, theme: &Theme) -> AnyElement {
                     .h_full()
                     .min_w(px(BAR_H))
                     .w(gpui::relative(f32::from(p.min(100)) / 100.0))
-                    .rounded(px(BAR_H / 2.0))
+                    .rounded_full()
                     .bg(hsla(quota::level_color(p))),
             )
             .into_any_element(),
@@ -979,7 +979,7 @@ fn band(
                 .max_w(px(560.))
                 .h(px(28.))
                 .px(px(8.))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .bg(hsla(theme.bg))
                 .border_1()
                 .border_color(hsla(theme.rule))
@@ -1102,7 +1102,7 @@ fn band_button(
         .debug_selector(move || id.into())
         .h(px(26.))
         .px(px(12.))
-        .rounded(px(BUTTON_RADIUS))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .bg(hsla(fill))

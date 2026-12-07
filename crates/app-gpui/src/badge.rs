@@ -15,6 +15,7 @@ use twenty2nd_design::tokens::{
 use crate::color::hsla;
 use crate::kit::icon;
 use crate::kit::measure::font_for;
+use crate::kit::radius::RADIUS_XS;
 
 /// The measure style of a badge's label (egui: `fonts::strong(size)` or a plain monospace).
 pub fn label_style(font: &BadgeFont) -> TextStyle {
@@ -75,6 +76,7 @@ pub fn badge(kind: &BadgeKind, theme: &Theme, width: f32) -> Div {
         .items_center()
         .px(px(BADGE_PAD))
         .gap(px(BADGE_GAP))
+        .rounded(px(RADIUS_XS))
         .overflow_hidden()
         .font_family(font.family)
         .font_weight(weight)
@@ -89,11 +91,13 @@ pub fn badge(kind: &BadgeKind, theme: &Theme, width: f32) -> Div {
                 .bg(hsla(theme.hatch_base))
                 .border_1()
                 .border_color(hsla(theme.rule))
-                .child(div().absolute().inset_0().bg(pattern_slash(
-                    hsla(theme.hatch),
-                    1.0,
-                    HATCH_PITCH - 1.0,
-                )));
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(RADIUS_XS))
+                        .bg(pattern_slash(hsla(theme.hatch), 1.0, HATCH_PITCH - 1.0)),
+                );
         }
     }
     el.when_some(look.icon, |d, glyph| d.child(icon(glyph, BADGE_ICON, ink)))

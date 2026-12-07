@@ -49,6 +49,7 @@ use crate::kit::icon;
 use crate::kit::logo::logo;
 use crate::kit::measure::{font_for, GpuiMeasure};
 use crate::kit::popover::{popover, Dismiss};
+use crate::kit::radius::RADIUS_SM;
 use crate::status_line::bar;
 
 /// What the owner runs. The buttons close the popover first; Refresh and Act keep it open.
@@ -486,7 +487,7 @@ impl QuotaPopover {
                             .id("quota-refresh")
                             .debug_selector(|| "quota-refresh".into())
                             .size(px(22.))
-                            .rounded(px(4.))
+                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -550,7 +551,7 @@ fn button(
         .px(px(10.))
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .bg(hsla(theme.card))
         .border_1()
         .border_color(hsla(theme.rule))
@@ -582,7 +583,7 @@ fn update_row(text: &str, theme: &Theme, this: WeakEntity<QuotaPopover>) -> impl
                 .px(px(10.))
                 .flex()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .bg(hsla(theme.card))
                 .border_1()
                 .border_color(hsla(theme.rule))
@@ -652,7 +653,7 @@ fn section(
         .flex()
         .items_center()
         .gap(px(4.))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .child(mono(who, who_color));
     if s.pickable {
         let toggle = this.clone();

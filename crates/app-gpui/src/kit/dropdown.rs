@@ -19,6 +19,7 @@ use twenty2nd_design::theme::t;
 use crate::color::hsla;
 use crate::fonts::{ICON, MONO};
 use crate::kit::icon::icon;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 
 actions!(dropdown, [Close, Up, Down, Confirm]);
 
@@ -28,6 +29,9 @@ pub const CONTEXT: &str = "Dropdown";
 pub const TEXT_SIZE: f32 = 13.0;
 /// The trigger's and the entries' height.
 pub const ROW_H: f32 = 26.0;
+
+/// The menu's padding around its options (concentric with them).
+pub const MENU_PAD: f32 = 4.0;
 
 pub fn bind_keys(cx: &mut App) {
     let c = Some(CONTEXT);
@@ -171,8 +175,8 @@ impl<T: Clone + PartialEq + 'static> Dropdown<T> {
             .occlude()
             .min_w(px(170.))
             .mt(px(4.))
-            .p(px(4.))
-            .rounded(px(8.))
+            .p(px(MENU_PAD))
+            .rounded(px(RADIUS_MD))
             .bg(hsla(theme.card))
             .border_1()
             .border_color(hsla(theme.rule))
@@ -188,7 +192,7 @@ impl<T: Clone + PartialEq + 'static> Dropdown<T> {
                     .debug_selector(move || selector)
                     .h(px(ROW_H))
                     .px(px(8.))
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -226,7 +230,7 @@ impl<T: Clone + PartialEq + 'static> Render for Dropdown<T> {
             .relative()
             .h(px(ROW_H))
             .px(px(10.))
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .flex()
             .items_center()
             .gap(px(6.))

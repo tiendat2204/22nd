@@ -76,6 +76,7 @@ use crate::keymap::{action_for, all_commands};
 use crate::kit::button::Tip;
 use crate::kit::measure::GpuiMeasure;
 use crate::kit::popover::popover;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::Spinner;
 use crate::launcher::{LauncherEvent, LauncherView};
 use crate::popover::quota::{PopoverEvent, QuotaPopover};
@@ -981,7 +982,7 @@ impl Shell {
             place(toggle)
                 .id("sidebar-toggle")
                 .debug_selector(|| "sidebar-toggle".to_owned())
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1012,7 +1013,7 @@ impl Shell {
             .track_focus(&self.menu_focus)
             .flex()
             .flex_col()
-            .p(px(4.))
+            .p(px(crate::kit::popover::PAD))
             .min_w(px(220.));
         for tool in &bar.tools {
             let a = act.clone();
@@ -1025,7 +1026,7 @@ impl Shell {
                     .debug_selector(|| name.clone())
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_SM))
                     .font_family(MONO)
                     .text_size(px(12.5))
                     .text_color(hsla(theme.fg))

@@ -33,8 +33,8 @@ use twenty2nd_core::models::measure::{fit_left_by, fit_width, fit_width_by, Meas
 use twenty2nd_core::models::sidebar::{
     branch_max_x, counts_line, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells,
     ListRow, RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
-    COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, RADIUS,
-    ROW_INSET_X, ROW_PAD_L, SQUARE,
+    COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, ROW_INSET_X,
+    ROW_PAD_L, SQUARE,
 };
 use twenty2nd_core::models::sidebar::{COLS_H, HEAD_H};
 use twenty2nd_design::fonts::cap_text;
@@ -48,6 +48,7 @@ use twenty2nd_design::Rgba;
 use crate::color::hsla;
 use crate::kit::measure::{font_for, GpuiMeasure};
 use crate::kit::popover::popover;
+use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::Spinner;
 use crate::kit::{icon, icon_button, logo::logo, status_mark};
 use crate::palette::Palette;
@@ -589,7 +590,7 @@ fn repo_row(ctx: &Ctx, repo: &RepoRow, ix: usize) -> impl IntoElement {
                 div()
                     .debug_selector(move || format!("repo-plate:{n2}"))
                     .size(px(SQUARE))
-                    .rounded(px(RADIUS))
+                    .rounded(px(RADIUS_SM))
                     .bg(hsla(c.plate))
                     .flex()
                     .items_center()
@@ -738,7 +739,7 @@ fn worktree_row(
                     .top(px((row.height() - MARK_W) / 2.0))
                     .left_0()
                     .size(px(MARK_W))
-                    .rounded(px(RADIUS))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -774,7 +775,7 @@ fn worktree_row(
                 .top(px(fill.min.y))
                 .w(px(fill.width()))
                 .h(px(fill.height()))
-                .rounded(px(RADIUS))
+                .rounded_full()
                 .when(wt.selected, |d| d.bg(hsla(c.row_fill_selected)))
                 .when(!wt.selected, |d| {
                     d.group_hover(group.clone(), move |s| s.bg(hover_fill))
@@ -843,7 +844,7 @@ fn add_repo_row(ctx: &Ctx) -> impl IntoElement {
                 .bottom(px(2.))
                 .w(px((ctx.width - 40.0 - ROW_INSET_X).max(0.0)))
                 .px(px(PAD - ROW_INSET_X))
-                .rounded(px(RADIUS))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .gap(px(GAP))
@@ -932,7 +933,7 @@ fn footer(ctx: &Ctx, model: &SidebarModel) -> Div {
                 .left(px(gear.width() - 7.0 - BADGE / 2.0))
                 .top(px(7.0 - BADGE / 2.0))
                 .size(px(BADGE))
-                .rounded(px(BADGE / 2.0))
+                .rounded_full()
                 .bg(hsla(c.badge)),
         )
     });
@@ -1035,7 +1036,7 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
                 .debug_selector(move || format!("side-menu:{label}"))
                 .px(px(10.))
                 .py(px(5.))
-                .rounded(px(RADIUS))
+                .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .hover(move |s| s.bg(highlight))
                 .on_click(move |_, window, cx| {
@@ -1050,7 +1051,7 @@ fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
         anchor,
         div()
             .track_focus(&ctx.focus)
-            .p(px(4.))
+            .p(px(crate::kit::popover::PAD))
             .min_w(px(180.))
             .flex()
             .flex_col()

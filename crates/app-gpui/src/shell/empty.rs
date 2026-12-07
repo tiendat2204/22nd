@@ -7,11 +7,12 @@ use gpui::{
 };
 use twenty2nd_core::geom::Rect;
 use twenty2nd_design::theme::t;
-use twenty2nd_design::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y, LAYOUT_PANE_RADIUS};
+use twenty2nd_design::tokens::{LAYOUT_PANE_PAD_X, LAYOUT_PANE_PAD_Y};
 
 use super::{place, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
+use crate::kit::radius::RADIUS_MD;
 
 /// The text size of the prompt line.
 const SIZE: f32 = 13.0;
@@ -22,7 +23,7 @@ pub fn empty_card(card: Rect, hint: &'static str, rec: &mut Recorder) -> AnyElem
     rec.frame.empty.push((card, hint.to_owned()));
     place(card)
         .debug_selector(|| "empty-state".to_owned())
-        .rounded(px(LAYOUT_PANE_RADIUS))
+        .rounded(px(RADIUS_MD))
         .bg(hsla(theme.pane))
         .overflow_hidden()
         .child(

@@ -40,6 +40,7 @@ use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::icon;
 use crate::kit::measure::GpuiMeasure;
+use crate::kit::radius::RADIUS_MD;
 use crate::kit::text_field::{self, FieldEvent, NavKey, TextField};
 use crate::shared_core::SharedCore;
 
@@ -418,6 +419,7 @@ impl Render for LauncherView {
             .flex()
             .flex_col()
             .bg(hsla(theme.card))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(rule)
             .occlude()
@@ -493,6 +495,7 @@ impl Render for LauncherView {
                     .flex()
                     .flex_col()
                     .bg(hsla(theme.card))
+                    .rounded(px(RADIUS_MD))
                     .border_1()
                     .border_color(rule)
                     .occlude()

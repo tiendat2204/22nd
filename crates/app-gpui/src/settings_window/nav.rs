@@ -20,6 +20,7 @@ use super::rows::{normalize, slug, Rows};
 use super::{platform, DaemonRow, Page, SettingsView, NO_RESULTS};
 use crate::color::hsla;
 use crate::kit::icon;
+use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
 
 /// The left column's width.
 pub const LEFT_W: f32 = 220.0;
@@ -95,7 +96,7 @@ impl SettingsView {
                     .debug_selector(|| "settings-search".into())
                     .h(px(SEARCH_H))
                     .flex_none()
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(hsla(th.surface))
                     .flex()
                     .items_center()
@@ -171,7 +172,7 @@ impl SettingsView {
                 .debug_selector(move || selector)
                 .h(px(NAV_ROW_H))
                 .flex_none()
-                .rounded(px(7.))
+                .rounded(px(RADIUS_MD))
                 .px(px(8.))
                 .flex()
                 .items_center()
@@ -184,7 +185,7 @@ impl SettingsView {
                     div()
                         .size(px(PLATE))
                         .flex_none()
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_SM))
                         .bg(hsla(plate_fill))
                         .when_some(rule, |d, r| d.border_1().border_color(hsla(r)))
                         .flex()
@@ -251,7 +252,7 @@ impl SettingsView {
                     .w(px(60.))
                     .h(px(26.))
                     .flex_none()
-                    .rounded(px(16.))
+                    .rounded_full()
                     .bg(hsla(th.surface))
                     .flex()
                     .child(
