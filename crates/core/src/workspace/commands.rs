@@ -338,6 +338,10 @@ impl WorkspaceCore {
         let drawn_rows = st.as_ref().and_then(|t| t.last_size).map(|s| s.rows);
         if let Some(st) = st {
             st.copy = None;
+            // The find bar must not take this move for output (it would search again).
+            if let Some(find) = &mut st.find {
+                find.note_user_input();
+            }
         }
         let lines = match by {
             Scroll::Lines(n) => n,

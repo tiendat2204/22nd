@@ -335,8 +335,9 @@ impl Anchored {
             .chunks(cols)
             .rposition(|row| row.iter().any(|c| c.ch != ' ' || !c.zerowidth.is_empty()))
             .unwrap_or(0) as u16;
+        // The cursor counts only on the live screen (scrolled back, it is out of view).
         let last = last_text
-            .max(screen.cursor.1)
+            .max(live_cursor(screen).unwrap_or(0))
             .min(screen.size.rows.saturating_sub(1));
         let mut a = Anchored::start(screen, (0, 0));
         a.drag_to(screen, (screen.size.cols.saturating_sub(1), last));
@@ -602,6 +603,16 @@ two"
 
 two
 "
+        );
+        // Scrolled back, the cursor is out of view: its row does not count.
+        s.cursor = (0, 5);
+        s.display_offset = 2;
+        assert_eq!(Anchored::all(&s).visible(), Some(((0, 0), (5, 2))));
+        assert_eq!(
+            Anchored::all(&s).text(),
+            "one
+
+two"
         );
         // A blank screen: its first row (the cursor's).
         let s = screen(6, &["", ""]);

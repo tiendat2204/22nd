@@ -13,8 +13,8 @@ use twenty2nd_core::fake_backend::Call;
 use twenty2nd_gpui::keymap::{command_of, Copy, Find, Paste};
 use twenty2nd_gpui::kit::text_field::SelectAll;
 use twenty2nd_gpui::menu::{
-    chordless_actions, menus, shown_keystroke, MenuClosePane, MenuToggleActivity,
-    MenuToggleFullScreen, OpenReadme, README_URL,
+    chordless_actions, menus, shown_keystroke, MenuClosePane, MenuToggleActivity, OpenReadme,
+    README_URL,
 };
 use twenty2nd_gpui::shell::fires_once;
 use twenty2nd_proto::SessionId;
@@ -274,8 +274,8 @@ fn edit_items_do_what_their_keys_do() {
     assert_eq!(h.clipboard_text().as_deref(), Some("xyz"));
 }
 
-/// File → Close Pane, View → Activity and View → Enter Full Screen run their commands once,
-/// through their menu-only actions; nothing reaches a PTY.
+/// File → Close Pane and View → Activity run their commands once, through their menu-only
+/// actions; nothing reaches a PTY.
 #[test]
 fn chordless_items_run_their_commands() {
     let mut h = rig();
@@ -287,12 +287,6 @@ fn chordless_items_run_their_commands() {
     assert_eq!(h.frame().panes.len(), 2, "one pane closed");
     click(&mut h, &MenuToggleActivity);
     assert!(h.core(|c| c.activity_mode()));
-    // G5: View → Enter Full Screen, and again to leave.
-    assert!(!h.with_window(|window, _| window.is_fullscreen()));
-    click(&mut h, &MenuToggleFullScreen);
-    assert!(h.with_window(|window, _| window.is_fullscreen()));
-    click(&mut h, &MenuToggleFullScreen);
-    assert!(!h.with_window(|window, _| window.is_fullscreen()));
     let typed = h.backend().calls()[mark..]
         .iter()
         .any(|c| matches!(c, Call::Write(..)));

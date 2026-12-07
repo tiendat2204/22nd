@@ -1261,6 +1261,34 @@ mod standard_chords {
         }
     }
 
+    /// A scroll chord with the find bar open is the user's move, not output (no new search).
+    #[test]
+    fn scrolling_is_user_input_for_the_find_bar() {
+        use crate::terminal::find::FindBar;
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        for c in [
+            Command::ScrollPageUp,
+            Command::ScrollPageDown,
+            Command::ScrollToTop,
+            Command::ScrollToBottom,
+        ] {
+            r.core.terminal_mut(id).unwrap().find = Some(FindBar::new());
+            let input = |r: &Rig| {
+                r.core
+                    .terminal(id)
+                    .unwrap()
+                    .find
+                    .as_ref()
+                    .unwrap()
+                    .recent_input()
+            };
+            assert_eq!(input(&r), 0, "{c:?}");
+            r.run(c);
+            assert_eq!(input(&r), 3, "{c:?}");
+        }
+    }
+
     #[test]
     fn scrolling_waits_for_the_epoch() {
         let mut r = gpui();
@@ -1286,10 +1314,15 @@ mod standard_chords {
         assert_eq!(fx.font_step, Some(-2.0));
         assert_eq!(font(&r), Settings::default().font_size);
         assert!(r.core.settings_changed_at.is_some(), "the change is saved");
+        r.core.settings_changed_at = None;
         assert_eq!(
             r.run(Command::ResetFontSize).font_step,
             None,
             "already at the default"
+        );
+        assert!(
+            r.core.settings_changed_at.is_none(),
+            "a reset at the default saves nothing"
         );
         // Like the font steps, it names no session.
         r.run(Command::TermFontSmaller);
