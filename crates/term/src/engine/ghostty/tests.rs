@@ -360,7 +360,7 @@ fn bad_size_is_an_error_not_a_crash() {
 
 // --- history, rows scrolled and rows for search (GE6) ---------------------------------------
 
-use crate::engine::conformance::{lines, row_text};
+use crate::engine::conformance::{lines, row_text, text};
 
 #[test]
 fn clear_scan_stops_right_after_each_clear() {
@@ -482,5 +482,26 @@ fn rows_scrolled_holds_still_during_a_synchronized_update() {
     assert_eq!(e.rows_scrolled(), 45);
     e.end_sync();
     assert_eq!(e.rows_scrolled(), 47);
+    assert_eq!(e.scroll_epoch(), 0);
+}
+
+/// The hold start is found across writes (`SyncStart`), and the screen and count kept for the
+/// hold are taken at the same point: right before its final byte.
+#[test]
+fn hold_start_across_writes_keeps_screen_and_count_together() {
+    let cat = |parts: &[&[u8]]| parts.concat();
+    let mut e = make(20, 10);
+    e.write(&lines(0..30));
+    assert_eq!(e.rows_scrolled(), 21);
+    e.write(&cat(&[&lines(30..33), b"\x1b[?20"]));
+    e.write(&cat(&[b"26h", &lines(33..40)]));
+    assert!(e.sync_deadline().is_some());
+    assert_eq!(e.rows_scrolled(), 24, "the count right before the hold");
+    let kept = e.snapshot();
+    assert_eq!(text(&kept, 0), "line 24");
+    assert_eq!(e.history_size(), 31, "parsed all the same");
+    e.end_sync();
+    assert_eq!(e.rows_scrolled(), 31);
+    assert_eq!(text(&e.snapshot(), 0), "line 31");
     assert_eq!(e.scroll_epoch(), 0);
 }
