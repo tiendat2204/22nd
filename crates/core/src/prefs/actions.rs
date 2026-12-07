@@ -480,6 +480,8 @@ mod tests {
             "font_size",
             "inactive_dimming",
             "quota_warning_level",
+            // Codex hooks need a confirmation in Settings → Accounts (G9), not a palette toggle.
+            "codex_hook",
         ];
         // Every field named and off its default (a new field fails to compile here), so a
         // `skip_serializing_if` default cannot hide a key.
@@ -516,6 +518,7 @@ mod tests {
             app_icon: AppIcon::Paper,
             interface_style: InterfaceStyle::Glass,
             undo_close_secs: 10,
+            codex_hook: !d.codex_hook,
             unreadable: true,
             extra: serde_json::Map::new(),
         };
