@@ -55,8 +55,9 @@ pub(super) struct Count {
     top: ffi::GhosttyTrackedGridRef,
     /// Pinned to its last row.
     bottom: ffi::GhosttyTrackedGridRef,
-    /// The least history left right after a piece in which history was trimmed (`None`: none
-    /// seen yet). Sizes the pieces near the line limit.
+    /// The history left right after the latest piece in which history was trimmed (`None`:
+    /// none seen since the start, the last full reset, scrollback clear or lost pin). Sizes
+    /// the pieces near the line limit.
     trimmed_to: Option<usize>,
     /// [`rows_scrolled`] while a synchronized-update hold is active: the count at its start.
     held: u64,
@@ -95,8 +96,9 @@ pub(super) fn write_counted(e: &mut GhosttyEngine, bytes: &[u8]) {
                 // `rest[end - 1]` is the final byte of a `CSI 3 J`.
                 write_split(e, &rest[..end - 1]);
                 write_piece(e, &rest[end - 1..end], true);
-                // The history absolute rows lived in is gone.
+                // The history absolute rows lived in is gone; trims are measured afresh.
                 e.lose_count();
+                e.count.trimmed_to = None;
                 rest = &rest[end..];
             }
             None => {
@@ -220,12 +222,16 @@ fn count_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
     } else {
         None
     };
+    let reset = e.scroll_epoch() != epoch;
     match measured {
         Some(k) => {
             e.count.rows = e.count.rows.wrapping_add(k as u64);
-            // History shorter than the rows pushed onto it: the oldest pages were trimmed.
-            if primary && !erases && e.scroll_epoch() == epoch && after < before + k {
-                e.count.trimmed_to = Some(e.count.trimmed_to.map_or(after, |t| t.min(after)));
+            if reset {
+                // A full reset dropped history: trims are measured afresh.
+                e.count.trimmed_to = None;
+            } else if primary && !erases && after < before + k {
+                // History shorter than the rows pushed onto it: the oldest pages were trimmed.
+                e.count.trimmed_to = Some(after);
             }
         }
         None => {
@@ -236,10 +242,10 @@ fn count_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
                     .rows
                     .wrapping_add((after + usize::from(rows)) as u64);
             }
-            // Keep the next pieces short enough for the bottom pin.
-            e.count.trimmed_to = Some(0);
+            // Short pieces (the bottom pin's) until the next trim is seen.
+            e.count.trimmed_to = None;
             // Once per piece: a full reset in it moved the epoch already.
-            if e.scroll_epoch() == epoch {
+            if !reset {
                 e.lose_count();
             }
         }
@@ -307,7 +313,9 @@ fn pin(e: &mut GhosttyEngine, bottom: bool, y: u16) -> bool {
 /// Row of tracked ref `r` in the coordinate space `tag` (`None`: no ref, trimmed or erased,
 /// or not in that space).
 fn tracked_y(r: ffi::GhosttyTrackedGridRef, tag: ffi::GhosttyPointTag) -> Option<usize> {
-    if r.is_null() {
+    // SAFETY (both calls): `r` is NULL-checked and a live tracked ref; `c` is a valid out
+    // pointer. `has_value` is false once the pinned row was trimmed or erased.
+    if r.is_null() || !unsafe { ffi::ghostty_tracked_grid_ref_has_value(r) } {
         return None;
     }
     let mut c = ffi::GhosttyPointCoordinate { x: 0, y: 0 };
@@ -468,19 +476,36 @@ pub(super) fn wraps(e: &GhosttyEngine, line: i32) -> bool {
     }
 }
 
-/// `ghostty_cell_get` of a plain value; `init` when the library refuses.
-///
-/// # Safety
-/// `T` is the output type `screen.h` documents for `data`.
-unsafe fn cell_get<T: Copy>(cell: ffi::GhosttyCell, data: ffi::GhosttyCellData, init: T) -> T {
-    let mut v = init;
-    // SAFETY: per this fn's contract.
-    let r = unsafe { ffi::ghostty_cell_get(cell, data, (&mut v as *mut T).cast()) };
-    if r == ffi::GHOSTTY_SUCCESS {
-        v
-    } else {
-        init
-    }
+/// A cell's width, content tag and code point in one `ghostty_cell_get_multi` call. A key the
+/// library refuses (and every key after it) keeps its default: narrow, plain code point, 0.
+fn cell_fields(cell: ffi::GhosttyCell) -> (ffi::GhosttyCellWide, ffi::GhosttyCellContentTag, u32) {
+    let mut wide = ffi::GHOSTTY_CELL_WIDE_NARROW;
+    let mut content = ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
+    let mut cp = 0u32;
+    let keys = [
+        ffi::GHOSTTY_CELL_DATA_WIDE,
+        ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
+        ffi::GHOSTTY_CELL_DATA_CODEPOINT,
+    ];
+    let mut values: [*mut std::ffi::c_void; 3] = [
+        (&mut wide as *mut ffi::GhosttyCellWide).cast(),
+        (&mut content as *mut ffi::GhosttyCellContentTag).cast(),
+        (&mut cp as *mut u32).cast(),
+    ];
+    // SAFETY: 3 keys and 3 output pointers, each of the type screen.h documents for its key
+    // (WIDE a `GhosttyCellWide`, CONTENT_TAG a `GhosttyCellContentTag`, CODEPOINT a
+    // `uint32_t`); `out_written` may be NULL. Processing stops at a failing key, leaving the
+    // rest at their defaults.
+    let _ = unsafe {
+        ffi::ghostty_cell_get_multi(
+            cell,
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    (wide, content, cp)
 }
 
 /// Append row `line`'s cells to `out` (see [`TermEngine::row`]): a blank cell is `' '`, a
@@ -501,23 +526,7 @@ pub(super) fn row(e: &GhosttyEngine, line: i32, out: &mut Vec<Raw>) {
         if unsafe { ffi::ghostty_grid_ref_cell(&r, &mut cell) } != ffi::GHOSTTY_SUCCESS {
             continue;
         }
-        // SAFETY: WIDE outputs a `GhosttyCellWide`, CONTENT_TAG a `GhosttyCellContentTag`,
-        // CODEPOINT a `uint32_t`.
-        let (wide, content, cp) = unsafe {
-            (
-                cell_get(
-                    cell,
-                    ffi::GHOSTTY_CELL_DATA_WIDE,
-                    ffi::GHOSTTY_CELL_WIDE_NARROW,
-                ),
-                cell_get(
-                    cell,
-                    ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
-                    ffi::GHOSTTY_CELL_CONTENT_CODEPOINT,
-                ),
-                cell_get(cell, ffi::GHOSTTY_CELL_DATA_CODEPOINT, 0u32),
-            )
-        };
+        let (wide, content, cp) = cell_fields(cell);
         if wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD
         {
             continue;

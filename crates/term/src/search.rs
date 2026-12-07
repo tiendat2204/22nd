@@ -742,17 +742,18 @@ mod tests {
                 /// is full (Ghostty trims it by whole pages).
                 #[test]
                 fn anchors_are_stable_once_scrollback_is_full() {
-                    let rows: String = (0..6000).map(|i| format!("row{i}\r\n")).collect();
+                    // Past the 5,000-line limit by more than a page: Ghostty has trimmed.
+                    let rows: String = (0..12_000).map(|i| format!("row{i}\r\n")).collect();
                     let t = feed(&format!("{rows}DONE\r\n"), 40, 10);
                     {
                         let e = lock(&t);
                         assert!(e.rows_scrolled() > e.history_size() as u64, "history is full");
                     }
-                    let (m1, base1) = search_term_until(&t, "row5990", o(true), &|| false).unwrap();
+                    let (m1, base1) = search_term_until(&t, "row11990", o(true), &|| false).unwrap();
                     assert_eq!(m1.len(), 1);
                     let more: String = (0..300).map(|i| format!("more{i}\r\n")).collect();
                     lock(&t).write(format!("{more}FIN").as_bytes());
-                    let (m2, base2) = search_term_until(&t, "row5990", o(true), &|| false).unwrap();
+                    let (m2, base2) = search_term_until(&t, "row11990", o(true), &|| false).unwrap();
                     assert_eq!(m2.len(), 1);
                     assert!(m2[0].line < m1[0].line, "output moved the line up");
                     assert_eq!(
