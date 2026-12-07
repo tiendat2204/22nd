@@ -43,7 +43,7 @@ use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
-use twenty2nd_core::terminal::selection::{Anchored, Point};
+use twenty2nd_core::terminal::selection::{Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
 use twenty2nd_design::theme::t;
@@ -834,13 +834,23 @@ impl TerminalView {
     }
 
     /// A left press takes the keyboard, ends a composition and the selection; a drag from it
-    /// selects (egui's press-drag-release).
+    /// selects (egui's press-drag-release). G4: a double-click selects the word under the
+    /// pointer and a triple-click its line, and a drag from either extends by words or lines;
+    /// Copy on selection copies it on release (`on_mouse_up`).
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.take_keys(window, cx);
-        self.press = self
-            .backend
-            .screen(self.id)
-            .and_then(|s| self.cell_under(ev.position, &s));
+        let screen = self.backend.screen(self.id);
+        self.press = screen
+            .as_ref()
+            .and_then(|s| self.cell_under(ev.position, s));
+        let unit = match ev.click_count {
+            2 => Some(Unit::Word),
+            n if n >= 3 => Some(Unit::Line),
+            _ => None,
+        };
+        if let (Some(screen), Some(at), Some(unit)) = (screen, self.press, unit) {
+            self.with_state(|_, st| st.selection = Anchored::by_unit(&screen, at, unit));
+        }
         cx.notify();
     }
 
@@ -899,6 +909,8 @@ impl TerminalView {
     /// move here while [`dragging`](Self::dragging), so the selection keeps following outside
     /// the pane, clamped to the grid by `cell_at` (as egui). A drag that never leaves its press
     /// cell selects nothing (egui's click), so a one-cell selection cannot be made by mouse.
+    /// A double- or triple-click selection already exists here, and `drag_to` extends it by
+    /// words or lines.
     pub fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(press) = self.press else {
             return;
@@ -931,8 +943,8 @@ impl TerminalView {
     }
 
     /// The left button went up, in the pane or out of it: the drag ends. With Copy on
-    /// selection on, a drag that selected copies it as ⌘C does; the selection stays. A click
-    /// only cleared the selection (on press), so it copies nothing.
+    /// selection on, a drag, double-click or triple-click that selected copies it as ⌘C does;
+    /// the selection stays. A click only cleared the selection (on press), so it copies nothing.
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.press.take().is_none() {
             return;

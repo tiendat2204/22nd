@@ -103,6 +103,146 @@ pub fn lines_text<'a>(
     out
 }
 
+/// What a multi-click selects (double-click: a word, triple-click: a line), and the steps a
+/// drag from it then extends by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Word,
+    Line,
+}
+
+impl Unit {
+    /// The unit's cells around viewport cell `p` of `screen`, in reading order.
+    pub fn range(self, screen: &Screen, p: Point) -> Option<(Point, Point)> {
+        match self {
+            Unit::Word => word_at(screen, p),
+            Unit::Line => line_at(screen, p),
+        }
+    }
+}
+
+/// Characters a double-click keeps together besides letters and digits, so paths
+/// (`~/a-b_c.rs:12`), URLs (`https://x.io/a?b=1&c=%20#f`) and `user@host` select whole.
+const WORD_CHARS: &str = "-_./~:@%+=#?&";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Word,
+    Space,
+    /// Any other character: selected on its own.
+    Other,
+    /// The cell a wide character did not fit in at a row end (ghostty's spacer head): a
+    /// word runs over it onto the next row.
+    Skip,
+}
+
+/// The viewport cell at linear index `i` (`row * cols + col`) and its kind. The right half of
+/// a wide character is its left half's kind.
+fn class(screen: &Screen, i: usize) -> Class {
+    let cols = screen.size.cols as usize;
+    let cell = &screen.cells[i];
+    if cell.wide_spacer {
+        return if !i.is_multiple_of(cols) && screen.cells[i - 1].wide {
+            class(screen, i - 1)
+        } else {
+            Class::Skip
+        };
+    }
+    match cell.ch {
+        ' ' | '\0' => Class::Space,
+        c if c.is_alphanumeric() || WORD_CHARS.contains(c) => Class::Word,
+        _ => Class::Other,
+    }
+}
+
+/// The linear index (`row * cols + col`) of viewport cell `p`, when it is in the grid.
+fn index(screen: &Screen, p: Point) -> Option<usize> {
+    let Size { cols, rows } = screen.size;
+    (p.0 < cols && p.1 < rows && screen.cells.len() == cols as usize * rows as usize)
+        .then(|| p.1 as usize * cols as usize + p.0 as usize)
+}
+
+fn point(screen: &Screen, i: usize) -> Point {
+    let cols = screen.size.cols as usize;
+    ((i % cols) as u16, (i / cols) as u16)
+}
+
+fn wraps(screen: &Screen, row: usize) -> bool {
+    screen.wrapped.get(row).copied().unwrap_or(false)
+}
+
+/// The next cell of the same logical line after `i` (`forward`) or before it: across a row
+/// end only when the row soft-wraps.
+fn step(screen: &Screen, i: usize, forward: bool) -> Option<usize> {
+    let cols = screen.size.cols as usize;
+    if forward {
+        let next = i + 1;
+        (next < screen.cells.len() && (!next.is_multiple_of(cols) || wraps(screen, i / cols)))
+            .then_some(next)
+    } else {
+        (i > 0 && (!i.is_multiple_of(cols) || wraps(screen, i / cols - 1))).then(|| i - 1)
+    }
+}
+
+/// The last cell of `kind` going from `i` one way, stepping over spacer heads between cells
+/// of that kind.
+fn run_end(screen: &Screen, mut i: usize, kind: Class, forward: bool) -> usize {
+    let mut at = i;
+    while let Some(next) = step(screen, at, forward) {
+        match class(screen, next) {
+            Class::Skip => at = next,
+            k if k == kind => {
+                i = next;
+                at = next;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// What a double-click on viewport cell `p` selects, in reading order: the run of word
+/// characters (letters, digits and [`WORD_CHARS`]) or of spaces around it, or the one other
+/// character there. A wide character counts as both its cells; a word or blank run carries
+/// on across soft-wrapped rows. `None` when `p` is outside the grid.
+pub fn word_at(screen: &Screen, p: Point) -> Option<(Point, Point)> {
+    let mut i = index(screen, p)?;
+    let cols = screen.size.cols as usize;
+    if screen.cells[i].wide_spacer && !i.is_multiple_of(cols) && screen.cells[i - 1].wide {
+        i -= 1;
+    }
+    let (start, end) = match class(screen, i) {
+        Class::Other | Class::Skip => (i, i),
+        kind => (
+            run_end(screen, i, kind, false),
+            run_end(screen, i, kind, true),
+        ),
+    };
+    // A run ending on a wide character's left half takes its right half too.
+    let end = if screen.cells[end].wide && !(end + 1).is_multiple_of(cols) {
+        end + 1
+    } else {
+        end
+    };
+    Some((point(screen, start), point(screen, end)))
+}
+
+/// What a triple-click on viewport cell `p` selects: its logical line, from the first column
+/// of its first row to the last column of its last, soft-wrapped rows joined. `None` when `p`
+/// is outside the grid.
+pub fn line_at(screen: &Screen, p: Point) -> Option<(Point, Point)> {
+    index(screen, p)?;
+    let mut first = p.1 as usize;
+    while first > 0 && wraps(screen, first - 1) {
+        first -= 1;
+    }
+    let mut last = p.1 as usize;
+    while last + 1 < screen.size.rows as usize && wraps(screen, last) {
+        last += 1;
+    }
+    Some(((0, first as u16), (screen.size.cols - 1, last as u16)))
+}
+
 /// A cell position as `(col, absolute line)`: lines count from the top of the viewport when
 /// the selection started and keep naming the same text while the screen scrolls.
 pub type Pos = (u16, i64);
@@ -129,6 +269,9 @@ pub struct Anchored {
     hashes: Vec<u64>,
     /// Selected rows as last seen: cells and soft-wrap flag.
     cache: BTreeMap<i64, (Vec<Cell>, bool)>,
+    /// A multi-click selection: its unit and the first one it took (absolute positions,
+    /// reading order), which a drag keeps while extending by whole units.
+    unit: Option<(Unit, Pos, Pos)>,
 }
 
 fn row_hashes(screen: &Screen) -> Vec<u64> {
@@ -176,14 +319,38 @@ impl Anchored {
             cursor_row: live_cursor(screen),
             hashes: row_hashes(screen),
             cache: BTreeMap::new(),
+            unit: None,
         };
         a.remember(screen);
         a
     }
 
+    /// Select the `unit` (word or line) at viewport cell `at` of `screen`; dragging then
+    /// extends it by whole units. `None` when `at` is outside the grid.
+    pub fn by_unit(screen: &Screen, at: Point, unit: Unit) -> Option<Anchored> {
+        let (s, e) = unit.range(screen, at)?;
+        let mut a = Anchored::start(screen, s);
+        a.head = (e.0, e.1 as i64);
+        a.unit = Some((unit, a.anchor, a.head));
+        a.remember(screen);
+        Some(a)
+    }
+
     /// Move the free end to viewport cell `at` of the screen last passed to `follow`.
+    /// A word or line selection extends by whole units, always keeping its first one.
     pub fn drag_to(&mut self, screen: &Screen, at: Point) {
         self.head = (at.0, self.top + at.1 as i64);
+        if let Some((unit, first, last)) = self.unit {
+            if let Some((s, e)) = unit.range(screen, at) {
+                let (s, e) = ((s.0, self.top + s.1 as i64), (e.0, self.top + e.1 as i64));
+                let key = |p: Pos| (p.1, p.0);
+                if key(s) < key(first) {
+                    (self.anchor, self.head) = (last, s);
+                } else {
+                    (self.anchor, self.head) = (first, std::cmp::max_by_key(e, last, |p| key(*p)));
+                }
+            }
+        }
         self.remember(screen);
     }
 
@@ -337,13 +504,14 @@ mod tests {
         }
     }
 
-    /// A screen of `cols` x `rows.len()` holding `rows`, padded with spaces. `中` takes two cells.
+    /// A screen of `cols` x `rows.len()` holding `rows`, padded with spaces. `中`, `文`, `字`
+    /// and `😀` take two cells.
     fn screen(cols: u16, rows: &[&str]) -> Screen {
         let mut cells = Vec::new();
         for text in rows {
             let mut row = Vec::new();
             for ch in text.chars() {
-                if ch == '中' {
+                if matches!(ch, '中' | '文' | '字' | '😀') {
                     row.push(Cell {
                         wide: true,
                         ..cell(ch)
@@ -534,6 +702,180 @@ mod tests {
             lines_scrolled > SCROLLBACK_LINES && lines_scrolled <= SCROLLBACK_LINES + 2,
             "{lines_scrolled}"
         );
+    }
+
+    /// The text of `word_at` / `line_at`'s range, as a drag over the same cells copies it.
+    fn word(s: &Screen, p: Point) -> String {
+        let (a, b) = word_at(s, p).expect("in the grid");
+        selection_text(s, a, b)
+    }
+
+    #[test]
+    fn word_at_takes_paths_and_urls_whole() {
+        let s = screen(
+            80,
+            &["cat ~/src/a-b_c.rs:12 https://x.io/a?b=1&c=%20#f me@host +x=y"],
+        );
+        assert_eq!(word(&s, (4, 0)), "~/src/a-b_c.rs:12");
+        assert_eq!(word(&s, (12, 0)), "~/src/a-b_c.rs:12");
+        assert_eq!(word(&s, (20, 0)), "~/src/a-b_c.rs:12");
+        assert_eq!(word(&s, (30, 0)), "https://x.io/a?b=1&c=%20#f");
+        assert_eq!(word(&s, (50, 0)), "me@host");
+        assert_eq!(word(&s, (57, 0)), "+x=y");
+        assert_eq!(word(&s, (1, 0)), "cat");
+        assert_eq!(word_at(&s, (12, 0)), Some(((4, 0), (20, 0))));
+    }
+
+    #[test]
+    fn word_at_stops_at_brackets_quotes_and_commas() {
+        let s = screen(40, &["(src/main.rs:12),\"a,b\" [x] it's"]);
+        assert_eq!(word(&s, (3, 0)), "src/main.rs:12");
+        // A non-word character on its own is selected alone.
+        assert_eq!(word_at(&s, (0, 0)), Some(((0, 0), (0, 0))));
+        assert_eq!(word(&s, (15, 0)), ")");
+        assert_eq!(word(&s, (16, 0)), ",");
+        assert_eq!(word(&s, (18, 0)), "a");
+        assert_eq!(word(&s, (20, 0)), "b");
+        assert_eq!(word(&s, (24, 0)), "x");
+        assert_eq!(word(&s, (27, 0)), "it");
+    }
+
+    #[test]
+    fn word_at_on_spaces_takes_the_run_of_spaces() {
+        let s = screen(10, &["ab   cd"]);
+        assert_eq!(word_at(&s, (3, 0)), Some(((2, 0), (4, 0))));
+        // Past the text: the blank run to the row end (it copies as nothing).
+        assert_eq!(word_at(&s, (8, 0)), Some(((7, 0), (9, 0))));
+        assert_eq!(word(&s, (8, 0)), "");
+    }
+
+    #[test]
+    fn word_at_edges_of_the_grid() {
+        let s = screen(6, &["abc de", "fghijk"]);
+        assert_eq!(word_at(&s, (0, 0)), Some(((0, 0), (2, 0))));
+        assert_eq!(word_at(&s, (5, 0)), Some(((4, 0), (5, 0))));
+        // Not wrapped: the next row is another line.
+        assert_eq!(word_at(&s, (0, 1)), Some(((0, 1), (5, 1))));
+        assert_eq!(word_at(&s, (6, 0)), None);
+        assert_eq!(word_at(&s, (0, 2)), None);
+        assert_eq!(line_at(&s, (0, 2)), None);
+    }
+
+    #[test]
+    fn word_at_takes_wide_characters_as_cell_pairs() {
+        let s = screen(20, &["a 中文字 b😀c 中,x"]);
+        // 中 at 2-3, 文 4-5, 字 6-7: either half of any of them takes the run.
+        assert_eq!(word_at(&s, (2, 0)), Some(((2, 0), (7, 0))));
+        assert_eq!(word_at(&s, (5, 0)), Some(((2, 0), (7, 0))));
+        assert_eq!(word_at(&s, (7, 0)), Some(((2, 0), (7, 0))));
+        assert_eq!(word(&s, (5, 0)), "中文字");
+        // An emoji is not a word character: it is selected alone, both cells.
+        assert_eq!(word_at(&s, (11, 0)), Some(((10, 0), (11, 0))));
+        assert_eq!(word(&s, (11, 0)), "😀");
+        assert_eq!(word(&s, (9, 0)), "b");
+        assert_eq!(word(&s, (12, 0)), "c");
+        // A wide letter next to punctuation.
+        assert_eq!(word_at(&s, (15, 0)), Some(((14, 0), (15, 0))));
+        assert_eq!(word(&s, (16, 0)), ",");
+    }
+
+    #[test]
+    fn word_at_joins_soft_wrapped_rows() {
+        let mut s = screen(10, &["$ https://", "example.co", "m/a b", "next"]);
+        s.wrapped = vec![true, true, false, false];
+        let url = Some(((2, 0), (2, 2)));
+        assert_eq!(word_at(&s, (4, 0)), url);
+        assert_eq!(word_at(&s, (5, 1)), url);
+        assert_eq!(word_at(&s, (1, 2)), url);
+        assert_eq!(word(&s, (5, 1)), "https://example.com/a");
+        // A hard line end stops the word.
+        assert_eq!(word_at(&s, (0, 3)), Some(((0, 3), (3, 3))));
+    }
+
+    #[test]
+    fn word_at_crosses_a_wide_character_pushed_to_the_next_row() {
+        // ghostty marks the cell a wide character did not fit in (SPACER_HEAD) as a spacer.
+        let mut s = screen(10, &["012345678", "中x y"]);
+        s.cells[9].wide_spacer = true;
+        s.wrapped = vec![true, false];
+        assert_eq!(word_at(&s, (0, 0)), Some(((0, 0), (2, 1))));
+        assert_eq!(word_at(&s, (1, 1)), Some(((0, 0), (2, 1))));
+        assert_eq!(word(&s, (1, 1)), "012345678中x");
+    }
+
+    #[test]
+    fn line_at_takes_the_logical_line() {
+        let mut s = screen(10, &["first", "one two th", "ree 中", "next", ""]);
+        s.wrapped = vec![false, true, false, false, false];
+        assert_eq!(line_at(&s, (3, 2)), Some(((0, 1), (9, 2))));
+        assert_eq!(line_at(&s, (0, 1)), Some(((0, 1), (9, 2))));
+        let (a, b) = line_at(&s, (9, 1)).unwrap();
+        assert_eq!(selection_text(&s, a, b), "one two three 中");
+        assert_eq!(line_at(&s, (2, 0)), Some(((0, 0), (9, 0))));
+        assert_eq!(line_at(&s, (2, 3)), Some(((0, 3), (9, 3))));
+        // A blank line selects the row and copies as nothing.
+        let (a, b) = line_at(&s, (4, 4)).unwrap();
+        assert_eq!((a, b), ((0, 4), (9, 4)));
+        assert_eq!(selection_text(&s, a, b), "");
+    }
+
+    #[test]
+    fn word_selection_copies_what_a_drag_over_it_copies() {
+        let s = live(&["ls a.txt", "$ "]);
+        let sel = Anchored::by_unit(&s, (4, 0), Unit::Word).unwrap();
+        // ⌘C and Copy on selection both copy `Anchored::text`.
+        assert_eq!(sel.text(), "a.txt");
+        let (a, b) = sel.visible().unwrap();
+        assert_eq!((a, b), ((3, 0), (7, 0)));
+        let mut drag = Anchored::start(&s, a);
+        drag.drag_to(&s, b);
+        assert_eq!(sel.text(), drag.text());
+        let sel = Anchored::by_unit(&s, (6, 1), Unit::Line).unwrap();
+        assert_eq!(sel.visible(), Some(((0, 1), (7, 1))));
+        assert_eq!(sel.text(), "$");
+    }
+
+    #[test]
+    fn word_selection_extends_by_words() {
+        let s = screen(30, &["alpha beta gamma", "delta epsilon"]);
+        let mut sel = Anchored::by_unit(&s, (7, 0), Unit::Word).unwrap();
+        assert_eq!(sel.text(), "beta");
+        // Forward into the middle of a later word: through its end.
+        sel.drag_to(&s, (12, 0));
+        assert_eq!(sel.text(), "beta gamma");
+        sel.drag_to(&s, (2, 1));
+        assert_eq!(sel.text(), "beta gamma\ndelta");
+        // Backward: from the start of the earlier word to the end of the first one.
+        sel.drag_to(&s, (1, 0));
+        assert_eq!(sel.text(), "alpha beta");
+        assert_eq!(sel.visible(), Some(((0, 0), (9, 0))));
+        // Back inside the first word: just it.
+        sel.drag_to(&s, (8, 0));
+        assert_eq!(sel.text(), "beta");
+    }
+
+    #[test]
+    fn line_selection_extends_by_lines() {
+        let mut s = screen(6, &["one", "two th", "ree", "four"]);
+        s.wrapped = vec![false, true, false, false];
+        let mut sel = Anchored::by_unit(&s, (1, 2), Unit::Line).unwrap();
+        assert_eq!(sel.text(), "two three");
+        sel.drag_to(&s, (0, 3));
+        assert_eq!(sel.text(), "two three\nfour");
+        sel.drag_to(&s, (2, 0));
+        assert_eq!(sel.text(), "one\ntwo three");
+        assert_eq!(sel.visible(), Some(((0, 0), (5, 2))));
+    }
+
+    #[test]
+    fn word_selection_extends_after_new_output() {
+        let s0 = live(&["a1 b1", "a2 b2", "$ "]);
+        let mut sel = Anchored::by_unit(&s0, (3, 0), Unit::Word).unwrap();
+        // One line of output scrolls everything up by one.
+        let s1 = live(&["a2 b2", "o1 o2", "$ "]);
+        assert!(sel.follow(&s1));
+        sel.drag_to(&s1, (0, 0));
+        assert_eq!(sel.text(), "b1\na2");
     }
 
     #[test]
