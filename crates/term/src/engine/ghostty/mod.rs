@@ -27,7 +27,7 @@ use crate::session::EventProxy;
 
 mod history;
 mod render;
-mod state;
+pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
@@ -115,14 +115,29 @@ impl GhosttyEngine {
                 size.rows
             );
         }
+        // SAFETY: `t` was just created and is used by nothing else.
+        let mut engine = unsafe { GhosttyEngine::wrap(t, sink) };
+        // From here on Drop frees both, also when an option below fails.
+        engine.configure(true)?;
+        // A program may start with a hold before any snapshot: keep the empty screen.
+        engine.remember_released();
+        Ok(engine)
+    }
+
+    /// Take ownership of the terminal `t` (a new one, or one a snapshot decoder restored),
+    /// with no options set yet: [`configure`](Self::configure) gives it those and the
+    /// callbacks. Dropping the engine frees `t`.
+    ///
+    /// # Safety
+    /// `t` is a live terminal that nothing else frees or uses while the engine does.
+    unsafe fn wrap(t: ffi::GhosttyTerminal, sink: EventProxy) -> GhosttyEngine {
         let fx = Box::into_raw(Box::new(Effects {
             sink,
             hold: Cell::new(None),
             epoch: Cell::new(0),
             reset: Cell::new(false),
         }));
-        // From here on Drop frees both, also when an option below fails.
-        let mut engine = GhosttyEngine {
+        GhosttyEngine {
             t,
             fx,
             clears: ClearScan::default(),
@@ -130,15 +145,12 @@ impl GhosttyEngine {
             render: render::Render::default(),
             syncs: SyncStart::default(),
             on_alt: false,
-        };
-        engine.configure()?;
-        // A program may start with a hold before any snapshot: keep the empty screen.
-        engine.remember_released();
-        Ok(engine)
+        }
     }
 
-    /// The options every terminal gets (plan, Global Constraints) and the callbacks.
-    fn configure(&self) -> anyhow::Result<()> {
+    /// The options every terminal gets (plan, Global Constraints) and the callbacks. `fresh`:
+    /// a new terminal (nothing written yet), not one a snapshot decoder restored.
+    fn configure(&self, fresh: bool) -> anyhow::Result<()> {
         // USERDATA and callbacks take the pointer value itself.
         self.set(ffi::GHOSTTY_TERMINAL_OPT_USERDATA, self.fx as *const c_void)?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_BELL, on_bell as *const c_void)?;
@@ -178,14 +190,33 @@ impl GhosttyEngine {
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, ptr_of(&fg))?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, ptr_of(&bg))?;
 
-        // The limit below reaches "all initialized screens" (terminal.h), so make the
-        // alternate screen now: mode 47 switches screens without clearing or touching the saved
-        // cursor, and nothing has been written yet. `write` applies it again after a RIS or on
-        // entering the alternate screen, in case either one makes a fresh screen.
-        let alt = b"\x1b[?47h\x1b[?47l";
-        // SAFETY: live handle, valid slice, parser at ground; no callback fires for this.
-        unsafe { ffi::ghostty_terminal_vt_write(self.t, alt.as_ptr(), alt.len()) }
-        self.images_off()
+        if fresh {
+            // The limit below reaches "all initialized screens" (terminal.h), so make the
+            // alternate screen now: mode 47 switches screens without clearing or touching the
+            // saved cursor, and nothing has been written yet. `write` applies it again after a
+            // RIS or on entering the alternate screen, in case either one makes a fresh screen.
+            // Not on a restored terminal: it may be on the alternate screen (`?47l` would
+            // leave it) or inside an unfinished sequence the bytes would land in. The decoder
+            // applied a zero image limit to every screen it restored, and `write` covers a
+            // screen made later.
+            let alt = b"\x1b[?47h\x1b[?47l";
+            // SAFETY: live handle, valid slice, parser at ground; no callback fires for this.
+            unsafe { ffi::ghostty_terminal_vt_write(self.t, alt.as_ptr(), alt.len()) }
+        }
+        self.images_off()?;
+        // A snapshot (state.rs) of a terminal whose last write stopped inside a sequence needs
+        // that sequence's bytes, which are kept only while tracking is on. A restored terminal
+        // already tracks with this limit (the decoder retains its continuation); setting it
+        // again might drop the restored one, so only a terminal without it sets it.
+        let keep = state::CONTINUATION_MAX_BYTES;
+        // SAFETY: CONTINUATION_MAX_BYTES outputs a `size_t`.
+        if unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES, 0usize) } != keep {
+            self.set(
+                ffi::GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                ptr_of(&keep),
+            )?;
+        }
+        Ok(())
     }
 
     /// No kitty graphics: `Screen` carries no images and alacritty never answers `a=q`. A zero

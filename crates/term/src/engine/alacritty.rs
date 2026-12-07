@@ -270,11 +270,11 @@ impl TermEngine for AlacrittyEngine {
         title: Option<&str>,
         budget: Option<usize>,
     ) -> anyhow::Result<(Vec<u8>, bool)> {
-        state::export_within(&mut self.term, title, budget)
+        state::export_v1_within(&mut self.term, title, budget)
     }
 
     fn export_whole(&mut self, title: Option<&str>, cap: usize) -> anyhow::Result<Option<Vec<u8>>> {
-        state::export_whole(&mut self.term, title, cap)
+        state::export_v1_whole(&mut self.term, title, cap)
     }
 }
 
@@ -656,7 +656,7 @@ mod tests {
         e.write(&lines(0..30));
         let (bytes, trimmed) = e.export_within(Some("t"), None).unwrap();
         assert!(!trimmed);
-        let (term, title) = state::import(&bytes, test_sink()).unwrap();
+        let (term, title) = state::import_v1(&bytes, test_sink()).unwrap();
         assert_eq!(title.as_deref(), Some("t"));
         let history = term.grid().history_size() as u64;
         assert_eq!(history, 21);

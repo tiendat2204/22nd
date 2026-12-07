@@ -266,10 +266,13 @@ fn hand_over(
         let mut frame = encode_frame(&msg)?;
         if frame.len() - 4 > MAX_FRAME as usize {
             // Better a blank screen than a failed upgrade. Kept as a last resort only (ruling
-            // B2): `state::export_within` trims history, then drops cell extras (an OSC 8 link copied
-            // into every linked cell could exceed any frame with no history at all), so what
-            // remains is bounded by the grid caps: plain cells of two screens at the largest
-            // size `clamp_size` allows (1000 columns, 500,000 cells each).
+            // B2): `state::export_within` trims history to `MAX_STATE_BYTES`. On alacritty it
+            // then drops cell extras (an OSC 8 link copied into every linked cell could exceed
+            // any frame with no history at all), so what remains is bounded by the grid caps:
+            // plain cells of two screens at the largest size `clamp_size` allows (1000 columns,
+            // 500,000 cells each). On Ghostty nothing is dropped past the history: a snapshot
+            // with no history left goes out as it is (both screens, their cells' extras and up
+            // to 1 MiB of unfinished input), so this check is its only backstop.
             log(format_args!(
                 "takeover: screen of id={} too large ({} bytes), handing over a blank one",
                 info.id,
@@ -578,6 +581,7 @@ fn receive_sessions(
             pid,
             state,
             local_state: None,
+            state_error: None,
             exit: info.exit,
             leader_group_owned,
         })

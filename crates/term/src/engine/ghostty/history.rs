@@ -389,8 +389,20 @@ fn scroll(
     let _ = unsafe { ffi::ghostty_terminal_scroll_viewport(e.raw(), behavior) };
 }
 
+/// Start the count of a terminal a snapshot decoder restored at `rows`, the history it came
+/// back with (plan D3: "on import at the restored history size", as alacritty's import does),
+/// so rows pulled back out of history by a later resize are subtracted from it as on alacritty.
+/// The held count goes with it (`GhosttyEngine::remember_released` keeps the screen next). The
+/// pins are re-made against the restored screen by the next piece (`pin` sets both before every
+/// piece); no trim has been seen on this terminal yet.
+pub(super) fn seed(e: &mut GhosttyEngine, rows: u64) {
+    e.count.rows = rows;
+    e.count.held = rows;
+    e.count.trimmed_to = None;
+}
+
 /// The count (plan D3); while a hold keeps the screen (`render::holding`), the count kept with
-/// it (module docs). Starts at 0: an import adds the restored history on top (GE7).
+/// it (module docs). Starts at 0, or where [`seed`] put it for an imported terminal (GE7).
 pub(super) fn rows_scrolled(e: &GhosttyEngine) -> u64 {
     if render::holding(e) {
         e.count.held
