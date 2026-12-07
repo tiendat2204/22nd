@@ -293,16 +293,39 @@ fn ports_chip_shows_first_port_and_count() {
         "the chip sits left of the buttons"
     );
     assert_eq!(header(here.pane).ports.unwrap().text, ":8080");
-    // A narrow window: the chip goes before it would cover the title (core's
-    // `ports_chip_fits` holds the title's minimum; `ports_chip_fits_only_beside_a_whole_title`).
-    h.resize(520.0, 700.0);
-    for p in h.frame().panes {
-        let plan = p.header.unwrap();
-        if let Some(chip) = &plan.ports {
-            assert!(
-                chip.rect.min.x - HEADER_CHIP_GAP >= plan.title_at,
-                "{plan:?}"
-            );
+    // Narrow panes: long titles make the buttons give way (as in
+    // `narrow_pane_drops_buttons_in_order`). The chip goes first: a header that dropped a
+    // button had less than the title's minimum plus one button (28 pt) of room, and the chip
+    // needs that minimum plus its own width (over 28 pt), so it has no chip. Wide headers keep
+    // it.
+    for info in twenty2nd_core::fake_backend::lock(&h.backend().infos).values_mut() {
+        info.title = Some(format!("~/work/long-directory-{}", info.id));
+    }
+    h.wait_core("the titles", |c| {
+        c.infos.values().all(|i| i.title.is_some())
+    });
+    h.settle();
+    let (mut dropped, mut kept) = (0, 0);
+    for w in [1400.0, 1000.0, 900.0, 820.0] {
+        h.resize(w, 700.0);
+        for p in h.frame().panes {
+            let plan = p.header.unwrap();
+            // A tab of two panes: split right, split down, maximize, close.
+            if plan.fit.buttons.len() < 4 {
+                assert!(plan.ports.is_none(), "width {}: {plan:?}", p.rect.width());
+                dropped += 1;
+            } else if let Some(chip) = &plan.ports {
+                assert!(
+                    chip.rect.min.x - HEADER_CHIP_GAP >= plan.title_at,
+                    "{plan:?}"
+                );
+                kept += 1;
+            }
         }
     }
+    assert!(
+        dropped > 0,
+        "some header was narrow enough to lose its chip"
+    );
+    assert!(kept > 0, "a wide header keeps its chip");
 }

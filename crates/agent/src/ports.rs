@@ -29,6 +29,29 @@ pub fn port_from_lport(lport: i32) -> u16 {
     u16::from_be(lport as u16)
 }
 
+/// Most socket-info lookups (`proc_pidfdinfo`) in one poll, over every session: a session
+/// running servers with thousands of sockets must not hold up the daemon's ticker. Sockets past
+/// it are not looked at in that poll.
+pub const MAX_SOCKET_LOOKUPS: usize = 2000;
+
+/// Look up `sockets` in order with `probe` (a listening port or `None`) while `budget` lasts,
+/// each lookup costing one; the ports found, unsorted.
+pub fn scan_sockets(
+    sockets: impl IntoIterator<Item = i32>,
+    budget: &mut usize,
+    mut probe: impl FnMut(i32) -> Option<u16>,
+) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for fd in sockets {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        ports.extend(probe(fd));
+    }
+    ports
+}
+
 /// The listening TCP ports of each session in `leaders` (session leader pids, whose session id
 /// is their pid), keyed by leader. A session with none is absent.
 pub fn listening_ports(leaders: &[i32]) -> HashMap<i32, Vec<u16>> {
@@ -152,6 +175,16 @@ mod xnu {
         pub psi: SocketInfo,
     }
 
+    /// The port a `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` answer listens on: `n` (the call's
+    /// result) must be the whole struct, the socket TCP (IPv4 or IPv6) and in LISTEN.
+    pub fn listen_port(info: &SocketFdInfo, n: i32) -> Option<u16> {
+        if n != std::mem::size_of::<SocketFdInfo>() as i32 || info.psi.soi_kind != SOCKINFO_TCP {
+            return None;
+        }
+        let tcp = &info.psi.soi_proto.pri_tcp;
+        (tcp.tcpsi_state == TSI_S_LISTEN).then(|| super::port_from_lport(tcp.tcpsi_ini.insi_lport))
+    }
+
     /// `proc_pidfdinfo` flavor.
     pub const PROC_PIDFDSOCKETINFO: i32 = 3;
     /// `soi_kind` of a TCP socket (IPv4 or IPv6).
@@ -176,8 +209,8 @@ mod imp {
     use std::collections::HashMap;
     use std::mem::size_of;
 
-    use super::xnu::{SocketFdInfo, PROC_PIDFDSOCKETINFO, SOCKINFO_TCP, TSI_S_LISTEN};
-    use super::{normalize, port_from_lport};
+    use super::xnu::{listen_port, SocketFdInfo, PROC_PIDFDSOCKETINFO};
+    use super::{normalize, scan_sockets, MAX_SOCKET_LOOKUPS};
 
     /// Most fds looked at per process (a busy server's thousands of sockets are skipped past it).
     const MAX_FDS: usize = 4096;
@@ -197,9 +230,9 @@ mod imp {
         pids
     }
 
-    /// The TCP ports `pid` listens on (unsorted, may repeat). Empty when it is gone or not
-    /// readable.
-    pub(super) fn pid_listen_ports(pid: i32) -> Vec<u16> {
+    /// The TCP ports `pid` listens on (unsorted, may repeat), spending `budget` (one per
+    /// socket looked up). Empty when it is gone or not readable.
+    pub(super) fn pid_listen_ports(pid: i32, budget: &mut usize) -> Vec<u16> {
         let rec = size_of::<libc::proc_fdinfo>();
         // SAFETY: a null buffer asks for the size the fd list needs (with some slack).
         let need =
@@ -229,11 +262,11 @@ mod imp {
             return Vec::new();
         }
         fds.truncate(got as usize / rec);
-        let mut ports = Vec::new();
-        for fd in fds {
-            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
-                continue;
-            }
+        let sockets = fds
+            .into_iter()
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .map(|fd| fd.proc_fd);
+        scan_sockets(sockets, budget, |fd| {
             // SAFETY: plain data; all-zero is a valid value.
             let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
             let size = size_of::<SocketFdInfo>() as libc::c_int;
@@ -241,21 +274,14 @@ mod imp {
             let n = unsafe {
                 libc::proc_pidfdinfo(
                     pid,
-                    fd.proc_fd,
+                    fd,
                     PROC_PIDFDSOCKETINFO,
                     std::ptr::addr_of_mut!(info).cast(),
                     size,
                 )
             };
-            if n != size || info.psi.soi_kind != SOCKINFO_TCP {
-                continue;
-            }
-            let tcp = &info.psi.soi_proto.pri_tcp;
-            if tcp.tcpsi_state == TSI_S_LISTEN {
-                ports.push(port_from_lport(tcp.tcpsi_ini.insi_lport));
-            }
-        }
-        ports
+            listen_port(&info, n)
+        })
     }
 
     pub(super) fn listening_ports(leaders: &[i32]) -> HashMap<i32, Vec<u16>> {
@@ -263,6 +289,7 @@ mod imp {
         if leaders.is_empty() {
             return found;
         }
+        let mut budget = MAX_SOCKET_LOOKUPS;
         for pid in all_pids() {
             if pid <= 1 {
                 continue;
@@ -272,7 +299,7 @@ mod imp {
             if sid <= 1 || !leaders.contains(&sid) {
                 continue;
             }
-            let ports = pid_listen_ports(pid);
+            let ports = pid_listen_ports(pid, &mut budget);
             if !ports.is_empty() {
                 found.entry(sid).or_default().extend(ports);
             }
@@ -316,6 +343,71 @@ mod tests {
         }
     }
 
+    /// What the kernel stores in `insi_lport` for `port`: the in_port_t's bytes (big endian).
+    fn lport(port: u16) -> i32 {
+        i32::from(u16::from_ne_bytes(port.to_be_bytes()))
+    }
+
+    /// A `socket_fdinfo` as the kernel fills it: raw bytes at the offsets XNU uses.
+    fn fixture(kind: i32, vflag: u8, state: i32, port: u16) -> xnu::SocketFdInfo {
+        let mut bytes = [0u8; 792];
+        let mut put = |at: usize, v: &[u8]| bytes[at..at + v.len()].copy_from_slice(v);
+        // psi (24) + soi_kind (232).
+        put(256, &kind.to_ne_bytes());
+        // soi_proto (264): insi_lport (+4), insi_vflag (+24), tcpsi_state (+80).
+        put(268, &lport(port).to_ne_bytes());
+        put(288, &[vflag]);
+        put(344, &state.to_ne_bytes());
+        // SAFETY: the struct is plain data of exactly 792 bytes (asserted in `xnu`), and every
+        // bit pattern is a valid value of it.
+        unsafe { std::mem::transmute::<[u8; 792], xnu::SocketFdInfo>(bytes) }
+    }
+
+    #[test]
+    fn socket_info_fixture_reads_listeners_only() {
+        use xnu::listen_port;
+        const FULL: i32 = 792;
+        const IPV4: u8 = 1;
+        const IPV6: u8 = 2;
+        const TCP: i32 = 2;
+        const IN: i32 = 1;
+        const LISTEN: i32 = 1;
+        const ESTABLISHED: i32 = 4;
+        let tcp4 = fixture(TCP, IPV4, LISTEN, 5173);
+        assert_eq!(listen_port(&tcp4, FULL), Some(5173));
+        let tcp6 = fixture(TCP, IPV6, LISTEN, 8080);
+        assert_eq!(listen_port(&tcp6, FULL), Some(8080));
+        // Byte order: a port whose two bytes differ reads back whole, not swapped.
+        assert_eq!(
+            listen_port(&fixture(TCP, IPV4, LISTEN, 0x1234), FULL),
+            Some(0x1234)
+        );
+        let open = fixture(TCP, IPV4, ESTABLISHED, 5173);
+        assert_eq!(listen_port(&open, FULL), None, "not listening");
+        let udp = fixture(IN, IPV4, LISTEN, 5173);
+        assert_eq!(listen_port(&udp, FULL), None, "not TCP");
+        assert_eq!(listen_port(&tcp4, FULL - 8), None, "short answer");
+        assert_eq!(listen_port(&tcp4, -1), None, "failed call");
+    }
+
+    #[test]
+    fn socket_lookups_stop_at_the_budget() {
+        let mut calls = Vec::new();
+        let mut budget = 3;
+        let ports = scan_sockets(10..20, &mut budget, |fd| {
+            calls.push(fd);
+            (fd % 2 == 0).then_some(fd as u16)
+        });
+        assert_eq!(calls, vec![10, 11, 12]);
+        assert_eq!(ports, vec![10, 12]);
+        assert_eq!(budget, 0);
+        // Spent: a later process gets no lookups in this poll.
+        assert!(scan_sockets(0..5, &mut budget, |_| panic!("looked up")).is_empty());
+        let mut budget = MAX_SOCKET_LOOKUPS;
+        assert!(scan_sockets(0..5, &mut budget, |_| None).is_empty());
+        assert_eq!(budget, MAX_SOCKET_LOOKUPS - 5);
+    }
+
     #[test]
     fn no_leaders_no_ports() {
         assert!(listening_ports(&[]).is_empty());
@@ -331,7 +423,7 @@ mod tests {
         let out = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let out_port = out.local_addr().unwrap().port();
         let me = std::process::id() as i32;
-        let mine = imp::pid_listen_ports(me);
+        let mine = imp::pid_listen_ports(me, &mut { MAX_SOCKET_LOOKUPS });
         assert!(mine.contains(&port), "{mine:?} lacks {port}");
         assert!(!mine.contains(&out_port), "{mine:?} has {out_port}");
         // SAFETY: plain syscall.
@@ -342,6 +434,6 @@ mod tests {
             "{by_session:?} lacks {port}"
         );
         drop(listener);
-        assert!(!imp::pid_listen_ports(me).contains(&port));
+        assert!(!imp::pid_listen_ports(me, &mut { MAX_SOCKET_LOOKUPS }).contains(&port));
     }
 }

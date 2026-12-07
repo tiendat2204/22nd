@@ -250,6 +250,36 @@ where
     }
 }
 
+/// F6 fix 1: a frame whose payload does not decode (a variant appended after this build) is a
+/// `Decode` error read whole: the next frame still reads. `read_payload` hands back the bytes.
+#[test]
+fn undecodable_frame_leaves_the_stream_framed() {
+    let unknown: &[u8] = &[200, 1, 7, 7, 7];
+    let mut buf = encode_frame(&DaemonMsg::Removed { session: 3 }).unwrap();
+    buf.extend((unknown.len() as u32).to_le_bytes());
+    buf.extend(unknown);
+    buf.extend(encode_frame(&DaemonMsg::Removed { session: 4 }).unwrap());
+    buf.extend(encode_frame(&DaemonMsg::Removed { session: 5 }).unwrap());
+    let mut r = buf.as_slice();
+    let first: DaemonMsg = read_frame(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(first, DaemonMsg::Removed { session: 3 });
+    assert!(matches!(
+        read_frame::<DaemonMsg>(&mut r, MAX_FRAME),
+        Err(FrameError::Decode(_))
+    ));
+    let next: DaemonMsg = read_frame(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(next, DaemonMsg::Removed { session: 4 });
+    let raw = twenty2nd_proto::frame::read_payload(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(
+        decode_payload::<DaemonMsg>(&raw).unwrap(),
+        DaemonMsg::Removed { session: 5 }
+    );
+    assert!(matches!(
+        twenty2nd_proto::frame::read_payload(&mut r, MAX_FRAME),
+        Err(FrameError::Closed)
+    ));
+}
+
 #[test]
 fn frame_round_trip() {
     round_trip(client_msgs());
