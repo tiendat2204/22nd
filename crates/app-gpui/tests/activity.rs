@@ -393,3 +393,37 @@ fn activity_pairs_meet_4_5() {
         }
     }
 }
+
+/// In Activity mode the watched pane's Running row (and the Running count) stand still: no
+/// spinner frames while it is the only Running pane. Another Running pane's row spins.
+#[test]
+fn watched_running_row_requests_no_spinner_frames() {
+    use twenty2nd_gpui::kit::spinner::Spinner;
+    let mut h = rig();
+    let (_, a) = focused(&mut h);
+    select(&mut h, "/r/app-x");
+    let (_, b) = focused(&mut h);
+    set(&mut h, b, ProgramState::Working, None);
+    wait_status(&mut h, b, PaneStatus::Running);
+    h.keys("cmd-.");
+    assert!(h.has_element(row(b)));
+    // The 10 s session refresh is drained first; one redraw is allowed for a pump turn.
+    h.settle();
+    h.advance_synced(Duration::from_secs(11));
+    h.settle();
+    assert_eq!(h.read_global(|s: &Spinner| s.wants_frame()), None);
+    let n = h.render_count();
+    h.advance(Duration::from_secs(2));
+    let quiet = h.render_count() - n;
+    assert!(quiet <= 1, "no spinner frames for 2 s: {quiet} renders");
+    // A Running pane in the other worktree is not watched: its row spins.
+    set(&mut h, a, ProgramState::Working, None);
+    wait_status(&mut h, a, PaneStatus::Running);
+    let n = h.render_count();
+    h.advance(Duration::from_millis(500));
+    assert!(
+        h.render_count() - n >= 5,
+        "the unwatched row's spinner turns: {}",
+        h.render_count() - n
+    );
+}

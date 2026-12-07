@@ -15,7 +15,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     actions, div, px, AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement as _, KeyBinding, MouseButton, ParentElement as _, ScrollHandle, SharedString,
+    IntoElement as _, KeyBinding, ParentElement as _, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_core::models::activity::ActivityRow;
@@ -33,8 +33,9 @@ use crate::color::hsla;
 use crate::keymap::ACTIVITY;
 use crate::kit::measure::font_for;
 use crate::kit::radius::RADIUS_SM;
-use crate::kit::status_mark;
+use crate::kit::status_mark::{status_mark, still_mark};
 use crate::sidebar::{line_height, sidebar, OnAction, SideColors, SidebarState};
+use crate::tab_status::SideStill;
 
 actions!(activity, [Up, Down, Open, Leave]);
 
@@ -87,6 +88,11 @@ pub struct ActivityList {
     pub on: OnActivity,
     /// The spinner's phase this frame (a Running row's mark).
     pub phase: f32,
+    /// The watched session (`focused_session_now`): its row's mark stands still, as its tab's
+    /// does (G1).
+    pub watched: Option<SessionId>,
+    /// The sidebar's still marks (G1): the Running count does not spin for the watched pane.
+    pub still: SideStill,
     /// The rows' scroll (the shell scrolls the highlighted row into view).
     pub scroll: ScrollHandle,
 }
@@ -132,11 +138,13 @@ pub fn render(
     theme: &Theme,
     on_action: OnAction,
     fill: Rgba,
-    list: ActivityList,
+    mut list: ActivityList,
 ) -> AnyElement {
     let width = state.width;
+    let still = std::mem::take(&mut list.still);
     sidebar(model, state, theme, on_action)
         .fill(fill)
+        .still(still)
         .list(list_element(list, theme, width))
         .into_any_element()
 }
@@ -165,6 +173,8 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         focus,
         on,
         phase,
+        watched,
+        still: _,
         scroll,
     } = list;
     let cap = font_for(TextStyle::Cap).1;
@@ -193,7 +203,10 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
     } else {
         rows.iter()
             .enumerate()
-            .map(|(ix, r)| row(r, ix, highlight == Some(ix), theme, width, phase, &on))
+            .map(|(ix, r)| {
+                let phase = (Some(r.item.session) != watched).then_some(phase);
+                row(r, ix, highlight == Some(ix), theme, width, phase, &on)
+            })
             .collect()
     };
     let (up, down, open, leave, take) = (on.clone(), on.clone(), on.clone(), on.clone(), on);
@@ -206,11 +219,9 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         .on_action(move |_: &Down, window, cx| down(ActivityIntent::Move(1), window, cx))
         .on_action(move |_: &Open, window, cx| open(ActivityIntent::Enter, window, cx))
         .on_action(move |_: &Leave, window, cx| leave(ActivityIntent::Leave, window, cx))
-        // A press anywhere on the list gives it the keys (a row's click then hands them on to
-        // its pane).
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            take(ActivityIntent::Focus, window, cx)
-        })
+        // A click anywhere on the list but a row gives it the keys (a row's click hands them
+        // to its pane and stops there: one frame either way).
+        .on_click(move |_, window, cx| take(ActivityIntent::Focus, window, cx))
         .flex_1()
         .flex_basis(px(0.))
         .min_h_0()
@@ -240,7 +251,7 @@ fn row(
     highlighted: bool,
     theme: &Theme,
     width: f32,
-    phase: f32,
+    phase: Option<f32>,
     on: &OnActivity,
 ) -> AnyElement {
     let c = ActivityColors::of(theme);
@@ -267,7 +278,10 @@ fn row(
         .flex_none()
         .h(px(h))
         .cursor_pointer()
-        .on_click(move |_, window, cx| on(ActivityIntent::Open(id), window, cx))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on(ActivityIntent::Open(id), window, cx)
+        })
         .child(
             div()
                 .absolute()
@@ -289,7 +303,13 @@ fn row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when_some(kind, |d, k| d.child(status_mark(k, theme, phase, None))),
+                .when_some(kind, |d, k| {
+                    d.child(match phase {
+                        Some(p) => status_mark(k, theme, p, None).into_any_element(),
+                        // The watched pane's mark: no spinner frames for it.
+                        None => still_mark(k, theme, None).into_any_element(),
+                    })
+                }),
         )
         .child(
             div()
