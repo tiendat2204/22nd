@@ -207,6 +207,10 @@ would be the same kind of vendored `gpui_macos` patch calling
 
 ### Text fitting (FW3)
 
+- UX1 bug B: `fit_width_by` / `fit_left_by` allow `FIT_SLACK` (0.01 pt). A room computed as
+  `right − left` in window points came out a few ulps under the text it was sized for, so
+  some tab capsules cut `zsh` to `z…` with room to spare (`short_titles_in_a_wide_bar_are_whole`,
+  `a_room_rounded_under_its_text_still_fits`). egui fits through the same functions.
 - `core::models::measure::fit_width_by` is now the one fitting rule for both frontends
   (egui's linear fit): when the last character is wider than "…" the result keeps one extra
   character, and when not even "…" fits the result is empty. Carry: the comment in the test

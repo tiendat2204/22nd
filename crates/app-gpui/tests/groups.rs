@@ -391,6 +391,30 @@ fn drag_region_excludes_buttons_in_every_position() {
     }
 }
 
+/// UX1 bug B: a short title in a wide bar is never cut (the base screenshot showed `z…`).
+#[test]
+fn short_titles_in_a_wide_bar_are_whole() {
+    let mut h = Harness::new();
+    h.open_rig();
+    for n in 2..=3 {
+        h.command(Command::NewTab);
+        wait_sessions(&mut h, n);
+    }
+    for info in lock(&h.backend().infos).values_mut() {
+        info.title = Some("zsh".into());
+    }
+    h.wait_core("the titles", |c| {
+        c.infos.values().all(|i| i.title.is_some())
+    });
+    h.settle();
+    let bar = h.layout().groups[0].bar.clone().unwrap();
+    assert_eq!(bar.count, 3);
+    for c in &bar.tabs {
+        assert_eq!(c.title, c.full, "tab {} (active {}) cut", c.index, c.active);
+        assert!(!c.title.ends_with('…'), "{}", c.title);
+    }
+}
+
 #[test]
 fn many_tabs_shrink_to_min_without_overlap() {
     let mut h = Harness::new();
