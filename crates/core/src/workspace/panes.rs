@@ -313,7 +313,8 @@ impl Tab {
 
     /// Balance Splits: within each run of same-direction splits every pane (or cross-direction
     /// block) gets an equal share of the space minus the dividers. Panes keep their order, the
-    /// focus and the zoom. True when a ratio changed.
+    /// focus and the zoom. True when a ratio changed. Not clamped to the drag range: a run of
+    /// more than 10 panes gets an outer ratio under 0.1, and its first drag snaps to 0.1.
     pub fn balance(&mut self) -> bool {
         self.root.balance()
     }
