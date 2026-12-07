@@ -321,7 +321,8 @@ pub struct Shell {
 }
 
 /// Commands a held key must not repeat (egui's `take_commands`): closing pane after pane,
-/// opening and closing the launcher, starting agent after agent. Only a fresh press counts.
+/// opening and closing the launcher, starting agent after agent, undoing close after close,
+/// toggling Activity. Only a fresh press counts.
 pub fn fires_once(c: Command) -> bool {
     matches!(
         c,
@@ -330,6 +331,10 @@ pub fn fires_once(c: Command) -> bool {
             | Command::OpenLauncher
             | Command::NewClaudeTab
             | Command::NewCodexTab
+            // Rex adopt: a held ⇧⌘T would reopen pane after pane, a held ⌘. flicker the
+            // sidebar.
+            | Command::UndoClose
+            | Command::ToggleActivity
     )
 }
 
@@ -489,10 +494,13 @@ impl Shell {
             this.update_in(cx, pump::turn).ok();
         })
         .detach();
+        // Rex adopt (G3): a notification click wakes the pump, which delivers it.
+        let mut pump = Pump::default();
+        pump.clicks = crate::notify_mac::Clicks::new(waker.clone());
         Shell {
             core,
             views: HashMap::new(),
-            pump: Pump::default(),
+            pump,
             pending_launcher: false,
             pending_changes: false,
             sidebar: SidebarState::default(),
