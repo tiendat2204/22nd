@@ -65,7 +65,7 @@ use twenty2nd_core::notify::{NotifyGlue, StatusAction};
 use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
-use twenty2nd_core::terminal::copy_mode::incomplete_notice;
+use twenty2nd_core::terminal::copy_mode::cancel_notice;
 use twenty2nd_core::terminal::input::dropped_skip_notice;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
@@ -1006,9 +1006,7 @@ impl Shell {
                     }
                     // The header's COPY mark.
                     TerminalEvent::CopyMode => cx.notify(),
-                    TerminalEvent::CopyIncomplete { missing } => {
-                        shell.warn(incomplete_notice(*missing), cx)
-                    }
+                    TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
                 },
             );
             self.view_subs.insert(id, sub);

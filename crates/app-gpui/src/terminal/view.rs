@@ -27,7 +27,8 @@
 //! pane, the pane losing the focus, a resize or the session ending leaves it; `/` and `?`
 //! leave it for the find bar. The owner hears `CopyMode` and redraws the pane header's mark.
 //! A yank that could not read every line under its selection copies nothing: the owner hears
-//! `CopyIncomplete` and warns.
+//! `CopyCancelled` and warns. A frame skipped (the count moved while the screen was read)
+//! still gives copy mode the clock, so a yank's wait runs out under any output.
 //!
 //! Files or folders dropped from Finder (E4, Rex's Insert File) type their backslash-escaped
 //! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
@@ -51,7 +52,9 @@ use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::{vec2, Pos2};
 use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
-use twenty2nd_core::terminal::copy_mode::{CopyFrame, CopyKey, CopyMode, CopyOut, ViewScroll};
+use twenty2nd_core::terminal::copy_mode::{
+    Cancelled, CopyFrame, CopyKey, CopyMode, CopyOut, ViewScroll,
+};
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
 use twenty2nd_core::terminal::selection::{Anchored, Point};
@@ -115,9 +118,9 @@ pub enum TerminalEvent {
     Dropped { typed: bool, skipped: usize },
     /// Copy mode began or ended in this pane (F3): the owner redraws the header's mark.
     CopyMode,
-    /// A copy-mode yank was cancelled with `missing` lines unread (F3): the clipboard is
-    /// untouched; the owner warns (`copy_mode::incomplete_notice`).
-    CopyIncomplete { missing: usize },
+    /// A copy-mode yank was cancelled (F3): the clipboard is untouched; the owner warns
+    /// (`copy_mode::cancel_notice`).
+    CopyCancelled(Cancelled),
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -1097,6 +1100,12 @@ impl TerminalView {
         st.preedit.clear();
         let view = cx.entity_id();
         if self.backend.scrolled_rows(self.id) != before {
+            // Skipped; the clock still runs (a yank's wait).
+            let now = self.clock(cx);
+            if let Some(copy) = st.copy.as_mut() {
+                let out = copy.tick(now);
+                self.copy_apply(st, out, cx);
+            }
             window.on_next_frame(move |_, cx| cx.notify(view));
             return;
         }
@@ -1136,10 +1145,8 @@ impl TerminalView {
         if let Some(text) = out.yank.filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        if out.missing > 0 {
-            cx.emit(TerminalEvent::CopyIncomplete {
-                missing: out.missing,
-            });
+        if let Some(why) = out.cancelled {
+            cx.emit(TerminalEvent::CopyCancelled(why));
         }
         if let Some(after) = out.repaint_after {
             self.copy_timer = find_bar::repaint_timer(Some(Duration::from_secs_f64(after)), cx);

@@ -13,6 +13,7 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::{Command, Platform};
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::terminal::copy_mode::{cancel_notice, Cancelled};
 use twenty2nd_gpui::terminal::view::TerminalView;
 use twenty2nd_proto::SessionId;
 use twenty2nd_term::{Exit, Screen, Size};
@@ -304,7 +305,8 @@ fn typed_since(h: &Harness, mark: usize) -> bool {
 }
 
 /// A yank over lines it cannot read (the fake backend never scrolls) gives up after its wait:
-/// the clipboard keeps what it had, copy mode ends, and a Warning says how many lines.
+/// the clipboard keeps what it had, copy mode ends, and a Warning says so (not how many:
+/// those lines may well exist).
 #[test]
 fn a_yank_it_cannot_finish_copies_nothing_and_warns() {
     let (mut h, id) = workspace(&["live"], (0, 0));
@@ -325,7 +327,7 @@ fn a_yank_it_cannot_finish_copies_nothing_and_warns() {
     assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
     assert_eq!(
         h.core(|c| c.message.clone()).as_deref(),
-        Some(twenty2nd_core::terminal::copy_mode::incomplete_notice(16).as_str())
+        Some(cancel_notice(Cancelled::NotShown).as_str())
     );
     assert_eq!(h.core(|c| c.info_message.clone()), None, "a warning");
     assert!(!typed_since(&h, mark));
