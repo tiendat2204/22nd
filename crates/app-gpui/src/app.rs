@@ -213,7 +213,7 @@ pub fn start(boot: Boot, cx: &mut App) {
     let settings = Settings::load(&paths.root);
     let scheme = scheme_override().unwrap_or(settings.scheme);
     cx.set_global(StartupIcon(startup_variant(settings.app_icon, scheme)));
-    SettingsStore::install(Arc::new(Mutex::new(settings)), cx);
+    SettingsStore::install(Arc::new(Mutex::new(settings)), paths.root.clone(), cx);
     // ⌘, / the menu open it; it saves `settings.json` after a change.
     crate::settings_window::install(&paths.root, cx);
     let begin = begin(&args, &paths);

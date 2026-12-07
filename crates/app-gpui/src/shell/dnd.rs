@@ -214,10 +214,9 @@ impl Shell {
 
     /// Target `drag` at `pos` (nothing while the epoch is unknown).
     fn retarget(&mut self, drag: &TabDrag, pos: Pos2) -> bool {
-        let (from, pending) = {
-            let core = self.core.borrow();
-            (core.drag_source_group(drag), core.epoch_pending)
-        };
+        let (from, pending) = self
+            .core
+            .with(|core| (core.drag_source_group(drag), core.epoch_pending));
         let geoms: &[GroupGeom] = if pending { &[] } else { &self.ui.geoms };
         self.dnd.moved(drag, pos, geoms, from)
     }
@@ -234,12 +233,13 @@ impl Shell {
         let target = self.dnd.target;
         self.dnd.clear();
         if let Some(target) = target {
-            let mut core = self.core.borrow_mut();
-            if !core.epoch_pending {
-                core.drop_tab(&tab.drag, target);
-                // A pump turn schedules the layout save (none when nothing moved).
-                core.waker.wake();
-            }
+            self.core.with_mut(|core| {
+                if !core.epoch_pending {
+                    core.drop_tab(&tab.drag, target);
+                    // A pump turn schedules the layout save (none when nothing moved).
+                    core.waker.wake();
+                }
+            });
         }
         cx.notify();
     }

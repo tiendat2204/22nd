@@ -197,6 +197,7 @@ fn forget(cx: &mut App) {
         let host = cx.global_mut::<Host>();
         host.handle = None;
         host.nav.borrow_mut().set_query("");
+        hooks::shown_changed(cx);
     }
 }
 
@@ -236,6 +237,8 @@ pub struct SettingsView {
     data_root: PathBuf,
     system_dark: bool,
     drawn: Drawn,
+    /// The page the last frame showed (a change tells the shell: `hooks::shown_changed`).
+    shown: Option<Page>,
     _subs: Vec<Subscription>,
 }
 
@@ -278,6 +281,7 @@ impl SettingsView {
             data_root,
             system_dark: appearance_is_dark(window.appearance()),
             drawn: Drawn::default(),
+            shown: None,
             _subs: subs,
         }
     }
@@ -395,6 +399,11 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.nav.borrow().page();
+        if self.shown != Some(page) {
+            self.shown = Some(page);
+            cx.defer(hooks::shown_changed);
+        }
         let theme = self.theme(cx);
         set_current(theme);
         let daemon = hooks::daemon_row(cx);

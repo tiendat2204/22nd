@@ -851,3 +851,25 @@ impl Harness {
         self.run_until_idle();
     }
 }
+
+/// G5a fix round 1.
+impl Harness {
+    /// Quit the app now (its quit handlers run, as on ⌘Q). The test keeps the Harness for
+    /// reading files; nothing else should be driven afterwards.
+    pub fn shutdown(&mut self) {
+        self.window = None;
+        self.cx.quit();
+    }
+
+    /// Open the whole app behind the daemon gate; a retry hands over `wiring`.
+    pub fn open_gate_then(&mut self, wiring: Wiring) {
+        let slot = Arc::new(Mutex::new(Some(wiring)));
+        let retry: ConnectFn = Arc::new(move |_, _| {
+            lock(&slot).take().ok_or_else(|| DaemonFailure {
+                kind: FailureKind::Unreachable,
+                message: "one retry only".into(),
+            })
+        });
+        self.open_gate(FailureKind::Unreachable, retry);
+    }
+}

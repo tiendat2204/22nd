@@ -504,3 +504,48 @@ fn program_plate_is_neutral_and_glyph_follows_tab_icons() {
         }
     }
 }
+
+/// Fix round 1: the `…` menu takes the keyboard, Esc closes it, and the keyboard goes back
+/// to the pane.
+#[test]
+fn bar_menu_takes_the_keyboard_and_esc_closes_it() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::SplitGroupRight);
+    wait_sessions(&mut h, 3);
+    h.resize(820.0, 600.0);
+    let narrow = h
+        .layout()
+        .groups
+        .iter()
+        .filter_map(|g| g.bar.clone())
+        .find(|b| b.mode == Some(ToolsMode::Overflow))
+        .expect("a narrow bar");
+    let session = h.core(|c| c.focused_session_now()).unwrap();
+    h.click_rect(narrow.more.unwrap());
+    assert!(h.has_element(support::sel(format!(
+        "bar-menu-{}-close-group",
+        narrow.group.0
+    ))));
+    let shell = h.shell();
+    assert_eq!(
+        h.read_entity(&shell, |s| s.keyboard_session()),
+        None,
+        "the menu has it"
+    );
+    h.keys("escape");
+    assert_eq!(
+        h.read_entity(&shell, |s| s.ui().menu),
+        None,
+        "Esc closed it"
+    );
+    assert!(!h.has_element(support::sel(format!(
+        "bar-menu-{}-close-group",
+        narrow.group.0
+    ))));
+    let before = h.backend().calls().len();
+    h.type_text("k");
+    let focused = h.core(|c| c.focused_session_now()).unwrap();
+    assert_eq!(focused, session);
+    assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
+}

@@ -16,6 +16,7 @@ pub mod popover;
 pub mod running;
 pub mod settings_store;
 pub mod settings_window;
+pub mod shared_core;
 pub mod shell;
 pub mod sidebar;
 pub mod stage;
