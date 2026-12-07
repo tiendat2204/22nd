@@ -33,7 +33,7 @@ use twenty2nd_design::icons::Icon;
 use twenty2nd_design::logos::Logo;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::t;
-use twenty2nd_design::tokens::PLATE_ICON_ONLY;
+use twenty2nd_design::tokens::{COLOR_DESTRUCTIVE, PLATE_ICON_ONLY};
 use twenty2nd_design::Rgba;
 
 use super::dnd::DraggedTab;
@@ -505,7 +505,7 @@ fn plate_button(
     let _ = rec;
     let (variant, glyph, _) = spec(action);
     let hover_bg = if variant == Variant::IconOnlyDanger {
-        hsla(twenty2nd_design::Rgba::from_rgb(0x7f, 0x1d, 0x1d))
+        hsla(COLOR_DESTRUCTIVE)
     } else {
         hsla(theme.surface)
     };

@@ -100,12 +100,12 @@ parallel; P46's measurement is its result.
 | P43 | Notifications only while the window or tab is not in front; bell; keep-awake while agents run | G10 | T + H | `focused_window_is_never_notified`, `pump_ticks_and_notifies_without_render`, `notification_focus_is_the_focused_groups_pane` (core), `chip_menu_toggles_keep_awake_and_notifications`, `keep_awake_row_writes_notify_json` | T pass; H owner (H-P43) |
 | P44 | New sessions use the selected account through shims; the login command is typed after the prompt | G5a | T (core) + H | `login_flow_spawns_shell_and_types_command` (core), `login_without_worktree_uses_home` (core), `a_missing_shim_cancels_the_launch_and_records_nothing` (core), `shell_spec_adds_shim_env` (core), `shells_get_shim_env_only_after_install` (core), `startup_installs_then_shells_get_shims` (core), `claude_account_submenu_spawns_with_that_account_and_records_it`, `log_in_on_the_screen_opens_a_login_tab` | T pass; H owner (H-P44, real `claude` / `codex`) |
 | P45 | Large UI text keeps the sidebar head; all text meets 4.5:1 in both themes | G4, all | T | `large_text_keeps_the_sidebar_head`, `contrast_pairs_meet_4_5`, `glass_text_meets_4_5_over_alpha`, `page_text_contrast`, `footer_accounts_fit_at_min_width` | pass |
-| P46 | Idle: no repaint loop; RSS and CPU budgets | G11 | T + measure | `idle_renders_stay_flat`, `idle_shell_renders_stay_flat`, `no_repaint_loop_while_open`, `a_settled_view_asks_for_no_repaint`, `spinner_wants_frames_only_while_active_and_visible`, `blink_off_requests_no_frames` | T pass; budgets: G11 (`measure-rss.sh --idle 60 --app gpui`), pending |
+| P46 | Idle: no repaint loop; RSS and CPU budgets | G11 | T + measure | `idle_renders_stay_flat`, `idle_shell_renders_stay_flat`, `no_repaint_loop_while_open`, `a_settled_view_asks_for_no_repaint`, `spinner_wants_frames_only_while_active_and_visible`, `blink_off_requests_no_frames` | T pass; budgets (quiet re-measure, `measure-rss.sh --idle 60`): RSS and CPU **pass**, start time **gap**. egui, 9 repos / 3 terminals: 128.1 MB, CPU 0.96% / 0.10%, first shell 1564 ms. gpui, 3 terminals: 121.8 MB, CPU 0.70% / 0.11%, first shell 1393 ms (overlapping run; a single-terminal run gave 101.6 MB, 0.18% / 0.06%). First shell takes over 1 s in both: an existing egui gap, not a gpui regression |
 
-**Count:** 46 rows. All 46 have their automated part passing (P46's budget measurement is G11's).
+**Count:** 46 rows. All 46 have their automated part passing (P46's budgets: RSS and CPU pass, start time is a gap shared with egui).
 **13 rows wait on the owner:** P1, P8, P14, P20, P23, P28, P29, P30 (colour sign-off), P31
-(look), P40, P41, P43, P44, plus the cross-cutting checks H-X1–H-X4 below; P46's measurement
-waits on G11.
+(look), P40, P41, P43, P44, plus the cross-cutting checks H-X1–H-X4 below; P46's budgets are measured
+(see its row).
 
 ## Owner hand checks
 

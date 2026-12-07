@@ -364,6 +364,13 @@ pub fn chosen(stored: &str, dark: bool) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::test_env::tempdir;
+    use twenty2nd_design::theme::{contrast, dark, light};
+    use twenty2nd_design::theme_import::MAX_BYTES;
+    use twenty2nd_design::themes::{find, pair, unregister_imported};
+    use twenty2nd_design::Rgba;
+
     #[test]
     fn chosen_falls_back_like_pair() {
         assert_eq!(chosen("moss", true), "moss");
@@ -399,14 +406,11 @@ mod tests {
                 ImportStatus::Done
             )
         );
+        // Imports register process-wide: don't leave this one behind for other tests.
+        assert!(find("imported-store-helper-dark").is_some());
+        unregister_imported("imported-store-helper-dark");
+        assert!(find("imported-store-helper-dark").is_none());
     }
-
-    use super::*;
-    use crate::test_env::tempdir;
-    use twenty2nd_design::theme::{contrast, dark, light};
-    use twenty2nd_design::theme_import::MAX_BYTES;
-    use twenty2nd_design::themes::{find, pair};
-    use twenty2nd_design::Rgba;
 
     fn hex(v: u32) -> Rgba {
         Rgba::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)

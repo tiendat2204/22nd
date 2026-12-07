@@ -355,6 +355,14 @@ pub fn register_imported(id: &str, theme: Theme) -> &'static Theme {
     theme
 }
 
+/// Drop the imported theme `id` (a no-op when there is none). The leaked theme stays leaked.
+pub fn unregister_imported(id: &str) {
+    imported_list()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|d| d.id != id);
+}
+
 /// The imported themes, sorted by name.
 pub fn imported() -> Vec<ThemeDef> {
     let mut list = imported_list()
