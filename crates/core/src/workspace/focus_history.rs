@@ -188,6 +188,7 @@ impl WorkspaceCore {
         let Some(spot) = target else {
             return;
         };
+        // TODO(N2): swap this select + focus_pane block for `focus_session` when N2 lands.
         self.select(&spot.worktree);
         if let Some(wt) = self.layout.worktrees.get_mut(&spot.worktree) {
             if let Some((group, tab)) = wt.locate_pane(spot.pane) {
@@ -204,9 +205,10 @@ impl WorkspaceCore {
     }
 
     /// Scroll the focused terminal to the previous (`-1`) or next (`1`) prompt. Send-only:
-    /// the new screen arrives as usual. Nothing while CHANGES covers the terminals.
+    /// the new screen arrives as usual. Nothing while CHANGES covers the terminals
+    /// or while the epoch is pending (session ids are stale).
     pub fn prompt_jump(&mut self, dir: i8) {
-        if !self.features.prompt_jumps || dir == 0 {
+        if !self.features.prompt_jumps || dir == 0 || self.epoch_pending {
             return;
         }
         if let Some(id) = self.focused_session_now() {

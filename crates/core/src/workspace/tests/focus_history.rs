@@ -156,3 +156,35 @@ fn nothing_without_features() {
     r.core.prompt_jump(-1);
     assert!(jumps(&r).is_empty());
 }
+
+fn jumps_on() -> Rig {
+    on(Features {
+        prompt_jumps: true,
+        ..Features::NONE
+    })
+}
+
+#[test]
+fn prompt_jump_through_run_leaves_changes_open_and_sends_nothing() {
+    for c in [Command::PrevPrompt, Command::NextPrompt] {
+        let mut r = jumps_on();
+        r.core.open_changes();
+        assert!(r.core.changes.is_some());
+        r.run(c);
+        assert!(r.core.changes.is_some(), "{c:?} closed CHANGES");
+        assert!(jumps(&r).is_empty(), "{c:?} sent a jump");
+    }
+}
+
+#[test]
+fn prompt_jump_is_a_noop_without_a_focused_session_or_while_epoch_pending() {
+    let mut r = jumps_on();
+    r.core.epoch_pending = true;
+    r.core.prompt_jump(-1);
+    assert!(jumps(&r).is_empty());
+    r.core.epoch_pending = false;
+    r.core.layout.selected = None;
+    assert!(r.core.focused_session_now().is_none());
+    r.core.prompt_jump(1);
+    assert!(jumps(&r).is_empty());
+}
