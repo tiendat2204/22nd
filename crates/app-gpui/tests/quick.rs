@@ -114,6 +114,45 @@ fn keys_typed_there_reach_the_quick_shell_only() {
     assert_eq!(writes, vec![(id, b"x".to_vec())]);
 }
 
+/// Codex review: after a daemon restart the quick session may come back under the same id;
+/// the window then gets a new terminal view (the old one holds the old lineage's backend),
+/// and keys reach the new session.
+#[test]
+fn a_new_daemon_lineage_gets_a_new_terminal_view() {
+    let hotkeys = Rc::default();
+    let mut h = rig(&hotkeys);
+    h.command(Command::ToggleQuickTerminal);
+    shown_session(&mut h);
+    let v = view(&mut h).unwrap();
+    let old = h.read_entity(&v, |v| v.terminal().cloned()).unwrap();
+    h.backend().restart_daemon();
+    h.backend().set_epoch(Some(2));
+    h.wait_core("the new lineage", |c| {
+        c.epoch == Some(2) && !c.epoch_pending
+    });
+    let id = shown_session(&mut h);
+    let new = h.read_entity(&v, |v| v.terminal().cloned()).unwrap();
+    assert_ne!(
+        old.entity_id(),
+        new.entity_id(),
+        "a new view for the new lineage"
+    );
+    let quick = h.shell();
+    let window = h.app(|cx| quick.read(cx).quick_window()).unwrap();
+    let mark = h.backend().calls().len();
+    h.use_window(window);
+    h.type_text("x");
+    h.settle();
+    let writes: Vec<_> = h.backend().calls()[mark..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Write(s, b) => Some((*s, b.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, vec![(id, b"x".to_vec())]);
+}
+
 #[test]
 fn focus_loss_hides_it_and_the_next_toggle_shows_it() {
     let hotkeys = Rc::default();
