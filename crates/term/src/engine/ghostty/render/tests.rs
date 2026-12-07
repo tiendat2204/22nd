@@ -93,7 +93,8 @@ fn corpus() -> Vec<Case> {
             cols: 24,
             rows: 8,
             steps: vec![
-                ("text", b("漢字 \x1b[31m中文\x1b[0m mixed\r\n\tTab\tstop")),
+                // No tabs here: see `tab_cells_differ_only_in_the_tab_char`.
+                ("text", b("漢字 \x1b[31m中文\x1b[0m mixed\r\n   No  tab")),
                 ("more", b("\r\n한국어 かな カナ")),
             ],
         },
@@ -304,10 +305,13 @@ fn snapshot_during_a_hold_is_the_last_released_screen() {
     let before = e.snapshot();
     assert_eq!(text(&before, 0), "a");
 
+    assert!(!super::holding(&e));
     e.write(b"\x1b[?2026hb\r\nhalf");
     assert!(e.sync_deadline().is_some());
+    assert!(super::holding(&e), "the GE6 hook sees the hold");
     assert_eq!(e.snapshot(), before);
     e.end_sync();
+    assert!(!super::holding(&e));
     let s = e.snapshot();
     assert_eq!((text(&s, 0).as_str(), text(&s, 1).as_str()), ("ab", "half"));
 
@@ -325,6 +329,80 @@ fn snapshot_during_a_hold_is_the_last_released_screen() {
     let s = e.snapshot();
     assert_eq!(s.size, Size { cols: 30, rows: 3 });
     assert_eq!(text(&s, 1), "half!?");
+}
+
+/// The kept screen is exact without any snapshot before the hold: a program that opens with a
+/// hold, output before the hold in the same write or a hold split across writes, a resize just
+/// before a hold, and 2026 set together with other modes.
+#[test]
+fn hold_screen_is_exact_without_a_snapshot_before_it() {
+    // A TUI whose first bytes start a hold never shows its half frame.
+    let mut e = make(20, 3);
+    e.write(b"\x1b[?2026h\x1b[2J\x1b[Hhalf frame");
+    let s = e.snapshot();
+    assert_eq!((text(&s, 0).as_str(), s.cursor), ("", (0, 0)));
+    assert_eq!(s.size, Size { cols: 20, rows: 3 });
+    e.end_sync();
+    assert_eq!(text(&e.snapshot(), 0), "half frame");
+
+    // Output before the hold in the same write is shown; the held part is not.
+    let mut e = make(20, 3);
+    e.write(b"pre");
+    e.write(b"more\x1b[?2026hhalf");
+    let s = e.snapshot();
+    assert_eq!((text(&s, 0).as_str(), s.cursor), ("premore", (7, 0)));
+    e.end_sync();
+    assert_eq!(text(&e.snapshot(), 0), "premorehalf");
+
+    // The sequence split across writes.
+    let mut e = make(20, 3);
+    e.write(b"x\x1b[?20");
+    e.write(b"26hheld");
+    assert!(e.sync_deadline().is_some());
+    assert_eq!(text(&e.snapshot(), 0), "x");
+
+    // A resize with no snapshot after it, then a hold: the kept screen has the new size.
+    let mut e = make(20, 3);
+    e.write(b"abc");
+    e.resize(Size { cols: 30, rows: 4 });
+    e.write(b"\x1b[?2026hX");
+    let s = e.snapshot();
+    assert_eq!(s.size, Size { cols: 30, rows: 4 });
+    assert_eq!(text(&s, 0), "abc");
+
+    // 2026 among other modes; a repeated set inside the hold keeps the first screen.
+    let mut e = make(20, 3);
+    e.write(b"one\x1b[?25;2026htwo\x1b[?2026hthree");
+    assert_eq!(text(&e.snapshot(), 0), "one");
+    e.end_sync();
+    assert_eq!(text(&e.snapshot(), 0), "onetwothree");
+}
+
+/// alacritty 0.26's `put_tab` stores `'\t'` in the blank cell where a tab starts and its
+/// snapshot copies it, where Ghostty leaves a blank. That is the only difference, so tabs stay
+/// out of the corpus; this pins it.
+#[test]
+fn tab_cells_differ_only_in_the_tab_char() {
+    let bytes = b"\tTab\tstop\r\nab\tc";
+    let mut g = make(24, 3);
+    let mut a = alacritty(24, 3);
+    g.write(bytes);
+    a.write(bytes);
+    let (gs, al) = (g.snapshot(), a.snapshot());
+    let tabs: Vec<usize> = al
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.ch == '\t')
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(tabs, [0, 11, 24 + 2]);
+    let mut patched = gs.clone();
+    for &i in &tabs {
+        assert_eq!(gs.cells[i].ch, ' ');
+        patched.cells[i].ch = '\t';
+    }
+    assert_same("tabs", &patched, &al);
 }
 
 /// The kitty image storage limit of the active screen; 0 (off) for a build without kitty
@@ -364,6 +442,19 @@ fn kitty_graphics_query_gets_no_reply() {
     e.write(b"\x1b[?1049h");
     assert!(e.alt_screen());
     assert_eq!(kitty_limit(&e), 0, "alternate screen");
+    e.write(QUERY);
+    e.write(DSR);
+    assert_eq!(p.replies(), [AT_HOME.to_vec()]);
+
+    // A full reset (RIS) leaves it off on both screens.
+    e.write(b"\x1bc");
+    assert!(!e.alt_screen());
+    assert_eq!(kitty_limit(&e), 0, "primary screen after RIS");
+    e.write(QUERY);
+    e.write(DSR);
+    assert_eq!(p.replies(), [AT_HOME.to_vec()]);
+    e.write(b"\x1b[?1049h");
+    assert_eq!(kitty_limit(&e), 0, "alternate screen after RIS");
     e.write(QUERY);
     e.write(DSR);
     assert_eq!(p.replies(), [AT_HOME.to_vec()]);

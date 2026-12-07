@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use twenty2nd_ghostty_vt_sys as ffi;
 
+use super::sync_scan::SyncStart;
 use super::{EngineKind, Raw, TermEngine};
 use crate::screen::{palette, Rgb, Screen, Size};
 use crate::session::EventProxy;
@@ -49,6 +50,9 @@ struct Effects {
     hold: Cell<Option<Instant>>,
     /// [`TermEngine::scroll_epoch`].
     epoch: Cell<u64>,
+    /// A full reset (RIS) ran since the write path last looked: options it may have reset
+    /// are applied again.
+    reset: Cell<bool>,
 }
 
 /// A libghostty-vt terminal and its callback state.
@@ -59,6 +63,10 @@ pub(crate) struct GhosttyEngine {
     clears: ClearScan,
     /// The render state `snapshot` reads through, and the screen kept during a hold.
     render: render::Render,
+    /// Spots `CSI ? 2026 h` (a hold starts), so the screen before it can be kept.
+    syncs: SyncStart,
+    /// The alternate screen was active after the last write piece.
+    on_alt: bool,
 }
 
 // SAFETY: the handle has no thread affinity: libghostty-vt creates no threads, runs callbacks
@@ -108,6 +116,7 @@ impl GhosttyEngine {
             sink,
             hold: Cell::new(None),
             epoch: Cell::new(0),
+            reset: Cell::new(false),
         }));
         // From here on Drop frees both, also when an option below fails.
         let engine = GhosttyEngine {
@@ -115,8 +124,12 @@ impl GhosttyEngine {
             fx,
             clears: ClearScan::default(),
             render: render::Render::default(),
+            syncs: SyncStart::default(),
+            on_alt: false,
         };
         engine.configure()?;
+        // A program may start with a hold before any snapshot: keep the empty screen.
+        engine.remember_released();
         Ok(engine)
     }
 
@@ -159,9 +172,20 @@ impl GhosttyEngine {
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, ptr_of(&fg))?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, ptr_of(&bg))?;
 
-        // No kitty graphics: `Screen` carries no images and alacritty never answers `a=q`. A
-        // zero storage limit turns the protocol off on both screens (no replies, no image
-        // memory). A build without kitty graphics refuses the option: off all the same.
+        // The limit below reaches "all initialized screens" (terminal.h), so make the
+        // alternate screen now: mode 47 switches screens without clearing or touching the saved
+        // cursor, and nothing has been written yet. `write` applies it again after a RIS or on
+        // entering the alternate screen, in case either one makes a fresh screen.
+        let alt = b"\x1b[?47h\x1b[?47l";
+        // SAFETY: live handle, valid slice, parser at ground; no callback fires for this.
+        unsafe { ffi::ghostty_terminal_vt_write(self.t, alt.as_ptr(), alt.len()) }
+        self.images_off()
+    }
+
+    /// No kitty graphics: `Screen` carries no images and alacritty never answers `a=q`. A zero
+    /// storage limit turns the protocol off on every initialized screen (no replies, no image
+    /// memory). A build without kitty graphics refuses the option: off all the same.
+    fn images_off(&self) -> anyhow::Result<()> {
         let images: u64 = 0;
         // SAFETY: live handle; KITTY_IMAGE_STORAGE_LIMIT takes a `uint64_t*`, read in the call.
         let r = unsafe {
@@ -176,6 +200,38 @@ impl GhosttyEngine {
             "libghostty-vt: turning kitty graphics off failed ({r})"
         );
         Ok(())
+    }
+
+    /// Keep the screen as it is now for snapshots during the next hold (`render.rs`). Runs
+    /// while no hold is active: at creation, after a resize, and right before each hold.
+    ///
+    /// GE6 hook: record the rows-scrolled count here too, and have `rows_scrolled` return it
+    /// while `render::holding(self)` is true, so `screen_counted()` pairs the kept screen with
+    /// the count it was taken at.
+    fn remember_released(&self) {
+        render::remember(self);
+    }
+
+    /// Parse one piece of output. `write` cuts the pieces so that a hold can only start at a
+    /// piece's last byte.
+    fn vt_write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // SAFETY: live handle, valid slice; callbacks only queue (module docs).
+        unsafe { ffi::ghostty_terminal_vt_write(self.t, bytes.as_ptr(), bytes.len()) }
+        if self.clears.feed(bytes) {
+            // The history the count's rows lived in is gone.
+            self.lose_count();
+        }
+        let alt = self.alt_screen();
+        if self.effects().reset.take() || (alt && !self.on_alt) {
+            // A RIS may have reset the option or dropped the alternate screen, and a screen
+            // made after `configure` may carry the library's default limit. Failure is
+            // impossible here (the option was accepted at creation); kitty stays off either way.
+            let _ = self.images_off();
+        }
+        self.on_alt = alt;
     }
 
     fn set(&self, option: ffi::GhosttyTerminalOption, value: *const c_void) -> anyhow::Result<()> {
@@ -239,16 +295,20 @@ impl TermEngine for GhosttyEngine {
         EngineKind::Ghostty
     }
 
+    /// Split at each `CSI ? 2026 h`: everything before its final byte is output from before
+    /// the hold, so the screen is kept there (when no hold is active yet) and the rest follows.
+    /// The parser sits inside that CSI while the screen is read, which changes nothing on it.
     fn write(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
+        let mut rest = bytes;
+        while let Some(i) = self.syncs.find(rest) {
+            self.vt_write(&rest[..i]);
+            if self.effects().hold.get().is_none() {
+                self.remember_released();
+            }
+            self.vt_write(&rest[i..=i]);
+            rest = &rest[i + 1..];
         }
-        // SAFETY: live handle, valid slice; callbacks only queue (module docs).
-        unsafe { ffi::ghostty_terminal_vt_write(self.t, bytes.as_ptr(), bytes.len()) }
-        if self.clears.feed(bytes) {
-            // The history the count's rows lived in is gone.
-            self.lose_count();
-        }
+        self.vt_write(rest);
     }
 
     /// libghostty-vt parses held output right away (the hold is only a hint to a renderer),
@@ -281,6 +341,10 @@ impl TermEngine for GhosttyEngine {
         if moved && alt {
             // The hidden primary screen reflowed out of sight: its rows cannot be counted.
             self.lose_count();
+        }
+        // A resize ends a hold; the kept screen must have the new size if one starts next.
+        if self.effects().hold.get().is_none() {
+            self.remember_released();
         }
     }
 
@@ -530,6 +594,8 @@ unsafe extern "C" fn on_reset(_: ffi::GhosttyTerminal, ud: *mut c_void) {
             // History is gone: absolute rows from before name nothing now. The title is left
             // to the session, as alacritty sends no event on RIS.
             fx.epoch.set(fx.epoch.get().wrapping_add(1));
+            // Options are applied again by the write path (a callback must not set them).
+            fx.reset.set(true);
         })
     }
 }

@@ -4,6 +4,9 @@
 //! the row and cell iterators then read that copy. The render state and its iterators are made
 //! on the first snapshot and kept, so later updates copy only the rows that changed (this
 //! engine is the terminal's only render-state reader, which incremental updates rely on).
+//! Every row is read with `ghostty_render_state_row_iterator_next`, never `next_dirty`, so the
+//! render state's own dirty flags do not matter and it is never cleaned
+//! (`ghostty_render_state_clean`).
 //!
 //! Mapping (spike section 2), equal to alacritty's snapshot on the GE5 corpus:
 //! - text: the cell's code point (none: `' '`); a grapheme's further code points go to
@@ -19,9 +22,11 @@
 //! - `app_cursor` and `bracketed_paste` from `DATA_MODE`, `alt_screen` from
 //!   `DATA_ACTIVE_SCREEN`, `display_offset` from `DATA_SCROLLBAR`.
 //!
-//! During a synchronized-update hold the snapshot is the last one taken outside it: the library
-//! parses held output at once, and an on-demand read (scroll, attach, jump) must not show a
-//! half-drawn frame either.
+//! During a synchronized-update hold the snapshot is the screen as it was when the hold began:
+//! the library parses held output at once, and an on-demand read (scroll, attach, jump) must
+//! not show a half-drawn frame either. The engine calls [`remember`] at creation, after a
+//! resize and just before each hold starts (it splits writes at `CSI ? 2026 h`), so that screen
+//! is exact; [`holding`] tells the history code (GE6) when snapshots return it.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -37,8 +42,8 @@ use crate::screen::{palette, Cell, Rgb, Screen, Size};
 /// through a reused buffer.
 const GRAPHEME_STACK: usize = 16;
 
-/// What snapshots keep between calls: the render state and the last screen shown outside a
-/// hold. Single-threaded like the engine that owns it.
+/// What snapshots keep between calls: the render state and the screen for a hold.
+/// Single-threaded like the engine that owns it.
 #[derive(Default)]
 pub(super) struct Render {
     inner: RefCell<Inner>,
@@ -48,7 +53,7 @@ pub(super) struct Render {
 struct Inner {
     /// Made on the first snapshot; `None` again after a failed allocation (retried next time).
     handles: Option<Handles>,
-    /// The last snapshot taken while no hold was active.
+    /// The screen when [`remember`] last ran (outside a hold), returned during a hold.
     released: Option<Screen>,
 }
 
@@ -91,7 +96,7 @@ impl Drop for Handles {
     }
 }
 
-/// The colours a snapshot resolves against, from the render state.
+/// The colours a snapshot resolves against, from the terminal's `DATA_COLOR_*`.
 struct Colors {
     fg: Rgb,
     bg: Rgb,
@@ -116,18 +121,32 @@ impl Colors {
 }
 
 pub(super) fn snapshot(e: &GhosttyEngine) -> Screen {
-    let held = e.sync_deadline().is_some();
-    let mut inner = e.render.inner.borrow_mut();
-    if held {
-        if let Some(s) = &inner.released {
+    if e.sync_deadline().is_some() {
+        if let Some(s) = &e.render.inner.borrow().released {
             return s.clone();
         }
     }
+    let mut inner = e.render.inner.borrow_mut();
+    capture(&mut inner.handles, e)
+}
+
+/// Keep the screen as it is now for snapshots during the next hold. Called while no hold is
+/// active: at creation, after a resize, and just before a hold starts.
+pub(super) fn remember(e: &GhosttyEngine) {
+    let mut inner = e.render.inner.borrow_mut();
     let s = capture(&mut inner.handles, e);
-    if !held {
-        inner.released = Some(s.clone());
-    }
-    s
+    inner.released = Some(s);
+}
+
+/// Snapshots return the screen [`remember`] kept (a hold is active), not the live one.
+///
+/// The hook for the history code (GE6): while this is true, `rows_scrolled` should report the
+/// count from when the hold began, so `screen_counted()` pairs the kept screen with its own
+/// count. Record that count in `GhosttyEngine::remember_released`, which runs right before
+/// every hold.
+#[cfg_attr(not(test), allow(dead_code))] // read by GE6's rows_scrolled
+pub(super) fn holding(e: &GhosttyEngine) -> bool {
+    e.sync_deadline().is_some() && e.render.inner.borrow().released.is_some()
 }
 
 /// A fresh snapshot: the grid from the render state, the rest from the terminal.
