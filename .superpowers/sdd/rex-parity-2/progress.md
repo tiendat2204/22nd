@@ -42,3 +42,5 @@ F7 done 17084bd → review dispatched. F3 dispatched (rx-f3 off 0576e5f).
 F7 review Ready (key: window handles ⌘ chords before NSMenu in pinned gpui; M1 menu could show ⌘W/⇧⌘W/⌘. → Mac hand check; M2/M3 tests; M4 reserve ⌘H/⌥⌘H/⌘M) → fix round 1 26b60db + merge 7801660 → merged (tree == rx-f7).
 F1 merge fa06f5d (Resume 16) → re-review Needs fixes (I: fish abbr expands after `command` → `/usr/bin/env 'claude'`; minors: takeover baseline, OSC 133 tie, symlink, account lost) → fix round 2 sent.
 F5 dispatched (rx-f5 off gpui-port after F7).
+F1 fix round 2 58e5448 (`/usr/bin/env 'claude'`; takeover baseline for unknown slots) → merged (clean with F7). Controller gate: fmt, clippy, core 851/8 G30, proto/agent/client ok, gpui + daemon/client/agent mac cross-clippy clean.
+Docs agent dispatched: KNOWN-GAPS + handoff Mac run list for batch E + F1/F2/F4/F6/F7 (F3/F5 appended after they merge).
