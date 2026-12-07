@@ -176,7 +176,9 @@ fn stale_click_for_a_worktree_with_no_tabs_opens_one_shell() {
     };
     let before = spawns(&h);
     // Tagged with the current epoch and a session no pane shows any more.
-    click(&mut h, notify_mac::tag(1, b, APP));
+    let epoch = h.core(notify_mac::current_epoch);
+    assert_ne!(epoch, 0, "the epoch is known");
+    click(&mut h, notify_mac::tag(epoch, b, APP));
     h.wait_core("app's new shell", |c| {
         c.pending_spawns.is_empty()
             && c.layout

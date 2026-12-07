@@ -370,7 +370,8 @@ pub fn current_epoch(core: &WorkspaceCore) -> u64 {
 ///
 /// A stale click (another epoch, or its pane is gone) acts like a sidebar click on that
 /// worktree: `select` runs as it does there, so a worktree with no tabs left gets a new shell
-/// (owner decision C3, 2026-12-07).
+/// (owner decision C3, 2026-12-07). As with a sidebar click, no shell opens when that worktree
+/// is already the selected one: `select` returns early.
 pub fn route(core: &mut WorkspaceCore, click: &Click) -> Routed {
     let epoch = current_epoch(core);
     if click.epoch != 0 && click.epoch == epoch && core.focus_session(click.session) {
