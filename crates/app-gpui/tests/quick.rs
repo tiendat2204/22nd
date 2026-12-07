@@ -2,7 +2,7 @@
 //! holds the core's quick session (made on the first show, then hidden and shown); it takes
 //! the keys while shown, hides when it loses them, and its session lives on while hidden. The
 //! hotkey is registered from `quick_terminal_hotkey` again whenever the setting changes.
-//! (The test platform has no AppKit: `quick_mac::present` / `hide` fall back to gpui's
+//! (The test platform has no AppKit window: `QuickView::present` falls back to gpui's
 //! activation, and the view's `is_visible` stands for the window being on screen.)
 
 mod support;

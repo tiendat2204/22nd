@@ -286,7 +286,7 @@ fn a_live_one_from_an_earlier_run_is_taken_back_not_shown_as_a_tab() {
 }
 
 #[test]
-fn a_stray_or_exited_one_is_stopped() {
+fn an_exited_one_is_stopped_and_a_second_live_one_is_kept_for_later() {
     let mut r = Rig::started(rig_featured(
         memory_ws(),
         None,
@@ -300,18 +300,69 @@ fn a_stray_or_exited_one_is_stopped() {
             backend.add_session(quick_info(4));
         },
     ));
-    // The first live one is taken back; the exited one and the other live one are stopped.
+    // The oldest live one is taken back; the exited one is stopped; the other live one is
+    // never killed, and is no tab either.
     r.until(|c| c.quick_session() == Some(4));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !(r.kills().contains(&5) && r.kills().contains(&6)) && Instant::now() < deadline {
+    while !r.kills().contains(&5) && Instant::now() < deadline {
         ticks(&mut r, 1);
     }
-    assert!(
-        r.kills().contains(&5) && r.kills().contains(&6),
-        "{:?}",
-        r.kills()
-    );
-    assert!(!r.kills().contains(&4));
+    ticks(&mut r, 20);
+    assert_eq!(r.kills(), vec![5]);
+    assert!(!in_layout(&r, 6));
+    assert!(!r.core.infos.contains_key(&6));
+    // Once the first one exits, the next toggle shows the kept one, not a new shell.
+    lock(&r.backend.infos).get_mut(&4).unwrap().exit = Some(Exit { code: Some(0) });
+    r.until(|c| c.quick.info.as_ref().is_some_and(|i| i.exit.is_some()));
+    assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Show));
+    assert_eq!(r.core.quick_session(), Some(6));
+    ticks(&mut r, 20);
+    assert_eq!(r.core.quick_session(), Some(6));
+    assert!(!r.kills().contains(&6));
+    assert_eq!(quick_spawns(&r), 0);
+}
+
+/// Review I1: a toggle right after launch, before the first sessions list, must neither
+/// start a second shell nor stop the earlier run's (its `vim`, its job).
+#[test]
+fn a_toggle_before_the_first_list_takes_back_the_earlier_one_and_starts_none() {
+    let mut r = rig_featured(memory_ws(), None, Features::GPUI, |_, backend| {
+        *lock(&backend.next) = 5;
+        backend.add_session(quick_info(5));
+    });
+    r.core.home = Some(r.dir.path().join("home"));
+    assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Show));
+    assert_eq!(quick_spawns(&r), 0, "no shell before the list");
+    r.until(|c| c.started);
+    r.until(|c| c.quick_session().is_some());
+    ticks(&mut r, 30);
+    assert_eq!(r.core.quick_session(), Some(5));
+    assert!(r.core.quick_shown());
+    assert!(!r.kills().contains(&5), "{:?}", r.kills());
+    assert_eq!(quick_spawns(&r), 0);
+}
+
+/// Review minor 4: a shell that cannot start is not retried on every tick, only on the
+/// next toggle.
+#[test]
+fn a_failed_start_waits_for_the_next_toggle() {
+    let mut r = quick_rig();
+    let home = r.dir.path().join("home");
+    lock(&r.backend.fail_spawn_in).push(home.clone());
+    assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Show));
+    r.until(|c| c.quick.placeholder.is_none());
+    let message = r.core.message.clone().unwrap_or_default();
+    assert!(message.contains("could not start"), "{message}");
+    for _ in 0..30 {
+        ticks(&mut r, 1);
+        assert!(r.core.quick.placeholder.is_none(), "retried on a tick");
+    }
+    assert_eq!(r.core.quick_session(), None);
+    // The next toggle tries again (shown, no shell: it does not hide).
+    lock(&r.backend.fail_spawn_in).clear();
+    assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Show));
+    r.until(|c| c.quick_session().is_some());
+    assert_eq!(quick_spawns(&r), 1);
 }
 
 /// The egui app (`Features::NONE`) is unchanged: such a session is a tab like any other there,

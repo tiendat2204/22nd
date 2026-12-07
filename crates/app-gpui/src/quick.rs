@@ -5,7 +5,7 @@
 //! **The window** is a gpui `WindowKind::PopUp` with no title bar: on macOS an `NSPanel` that
 //! gpui makes non-activating, at the pop-up level, on every Space and over full-screen apps.
 //! It is opened once, on the first show, and then only hidden and shown again
-//! (`quick_mac::hide` / `present`), so the terminal keeps its scroll and selection. Each show
+//! (`quick_mac::NativeWindow`), so the terminal keeps its scroll and selection. Each show
 //! pins it to the top of the screen under the mouse: full width, 40 % of the usable height.
 //! It holds one [`TerminalView`] of the core's quick session (state in `core.terminal(id)` like
 //! any pane's), focused while shown; "starting…" until the shell is up. It hides itself when it
@@ -182,26 +182,43 @@ impl QuickView {
     }
 
     /// Place it at the top of the screen under the mouse, show it, and give the terminal the
-    /// keys.
+    /// keys. The AppKit part runs from a task after this update (`quick_mac::NativeWindow`),
+    /// so gpui learns the new size; if the panel is not on screen after all, the core hears
+    /// it is hidden (the next press shows it again).
     pub fn present(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         self.sync(window, cx);
         #[cfg(target_os = "macos")]
-        let placed = crate::quick_mac::present(window);
-        #[cfg(not(target_os = "macos"))]
-        let placed = false;
-        if !placed {
-            window.activate_window();
+        match crate::quick_mac::native(window) {
+            Some(native) => cx
+                .spawn(async move |this, cx| {
+                    if !native.present() {
+                        this.update(cx, |v, cx| {
+                            v.visible = false;
+                            v.core.with_mut(|c| c.quick_hidden());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+                .detach(),
+            None => window.activate_window(),
         }
+        #[cfg(not(target_os = "macos"))]
+        window.activate_window();
         self.focus_terminal(window, cx);
         cx.notify();
     }
 
-    /// Take it off screen (its session lives on).
+    /// Take it off screen (its session lives on), from a task after this update.
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = false;
         #[cfg(target_os = "macos")]
-        crate::quick_mac::hide(window);
+        if let Some(native) = crate::quick_mac::native(window) {
+            cx.foreground_executor()
+                .spawn(async move { native.hide() })
+                .detach();
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = window;
         if let Some((_, t)) = &self.term {

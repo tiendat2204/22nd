@@ -186,12 +186,13 @@ pub fn register(cx: &mut App) {
     cx.on_action(|_: &BringAllToFront, cx| cx.defer(bring_all_to_front));
 }
 
-/// Every window of the app in front, the active one last (so it stays key).
+/// Every window of the app in front, the active one last (so it stays key). Not the Quick
+/// Terminal (F5): only its toggle shows it, and a hidden one brought up here would stay up.
 fn bring_all_to_front(cx: &mut App) {
     cx.activate(true);
     let active = cx.active_window();
     let mut windows = cx.windows();
-    windows.retain(|w| Some(*w) != active);
+    windows.retain(|w| Some(*w) != active && w.downcast::<crate::quick::QuickView>().is_none());
     windows.extend(active);
     for w in windows {
         w.update(cx, |_, window, _| window.activate_window()).ok();
