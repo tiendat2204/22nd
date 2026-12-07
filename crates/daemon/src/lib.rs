@@ -11,6 +11,8 @@ pub mod fdpass;
 #[cfg(unix)]
 pub mod handoff;
 #[cfg(unix)]
+pub mod hook;
+#[cfg(unix)]
 pub mod kill;
 #[cfg(unix)]
 pub mod lockfile;

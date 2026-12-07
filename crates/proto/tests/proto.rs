@@ -132,6 +132,10 @@ fn client_msgs() -> Vec<ClientMsg> {
             session: 1,
             dir: -1,
         },
+        ClientMsg::HookReport {
+            token: HookToken::from_bytes([0xa5; 16]),
+            report: HookReportBody::new("state=working:app=claude").unwrap(),
+        },
     ]
 }
 
@@ -363,6 +367,21 @@ fn wire_layout_is_pinned() {
             dir: -1
         }),
         vec![16, 0xac, 0x02, 0xff]
+    );
+    // ClientMsg variant 17: 16 raw token bytes (no length), then a postcard string.
+    let mut token = [0u8; 16];
+    for (i, b) in token.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut want = vec![17];
+    want.extend(0u8..16);
+    want.extend([3, b'x', b'=', b'y']);
+    assert_eq!(
+        payload(&ClientMsg::HookReport {
+            token: HookToken::from_bytes(token),
+            report: HookReportBody::new("x=y").unwrap(),
+        }),
+        want
     );
     assert_eq!(
         payload(&DaemonMsg::Report {
@@ -665,6 +684,13 @@ fn new_variants_are_appended() {
         16
     );
     assert_eq!(
+        index(payload(&ClientMsg::HookReport {
+            token: HookToken::from_bytes([0; 16]),
+            report: HookReportBody::new("").unwrap(),
+        })),
+        17
+    );
+    assert_eq!(
         index(payload(&DaemonMsg::Matches {
             req: 1,
             session: 1,
@@ -734,5 +760,58 @@ fn debug_redacts_report_text() {
     ] {
         assert!(!s.contains("secret"), "{s}");
         assert!(s.contains("6 bytes"), "length missing: {s}");
+    }
+}
+
+/// A `HookReport` whose report is over `MAX_HOOK_REPORT` bytes does not decode, even inside
+/// a frame that is within `MAX_FRAME`; one at the cap does.
+#[test]
+fn oversized_hook_report_is_rejected() {
+    use twenty2nd_proto::hook::MAX_HOOK_REPORT;
+    let frame_with = |len: usize| {
+        // Build the payload by hand: `HookReportBody::new` refuses an oversized body.
+        let mut p = vec![17];
+        p.extend([9u8; 16]);
+        let mut n = len;
+        while n >= 0x80 {
+            p.push((n as u8) | 0x80);
+            n >>= 7;
+        }
+        p.push(n as u8);
+        p.extend(std::iter::repeat_n(b'a', len));
+        p
+    };
+    let ok = decode_payload::<ClientMsg>(&frame_with(MAX_HOOK_REPORT)).expect("at the cap");
+    match ok {
+        ClientMsg::HookReport { report, .. } => assert_eq!(report.len(), MAX_HOOK_REPORT),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        decode_payload::<ClientMsg>(&frame_with(MAX_HOOK_REPORT + 1)),
+        Err(FrameError::Decode(_))
+    ));
+    let big = frame_with(MAX_HOOK_REPORT + 1);
+    let mut framed = (big.len() as u32).to_le_bytes().to_vec();
+    framed.extend(big);
+    assert!(matches!(
+        read_frame::<ClientMsg>(&mut framed.as_slice(), MAX_FRAME),
+        Err(FrameError::Decode(_))
+    ));
+}
+
+#[test]
+fn debug_redacts_hook_token() {
+    let token = HookToken::from_hex("deadbeefdeadbeefdeadbeefdeadbeef").unwrap();
+    let msg = ClientMsg::HookReport {
+        token,
+        report: HookReportBody::new("state=blocked:msg=c2VjcmV0").unwrap(),
+    };
+    for s in [format!("{msg:?}"), format!("{msg:#?}")] {
+        assert!(!s.contains("dead"), "{s}");
+        assert!(!s.contains("222"), "token bytes leaked: {s}"); // 0xde
+        assert!(!s.contains("blocked"), "{s}");
+        assert!(!s.contains("c2VjcmV0"), "{s}");
+        assert!(s.contains("26 bytes"), "length missing: {s}");
+        assert!(s.contains("HookReport"), "{s}");
     }
 }

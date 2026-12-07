@@ -953,3 +953,59 @@ fn status_change_sent_once() {
         .collect();
     assert!(infos.is_empty(), "duplicate Info frames: {infos:?}");
 }
+
+/// A connection whose first frame is `HookReport` (sent by the client helper the hook uses) is
+/// accepted on `daemon.sock`, gets nothing back and is closed; it never becomes a client, and
+/// the daemon goes on serving. A raw `HookReport` reads back as a clean close with no bytes.
+#[test]
+fn hello_less_hook_frame_is_accepted_only_as_first_frame() {
+    use twenty2nd_proto::{HookReportBody, HookToken};
+    let d = Daemon::start();
+    let token = HookToken::from_bytes([1; 16]);
+    twenty2nd_client::hook::send_report(
+        &d.paths().socket(),
+        &token,
+        "state=working",
+        Duration::from_secs(1),
+    )
+    .expect("hook report sent");
+
+    let mut s = UnixStream::connect(d.paths().socket()).expect("connect");
+    write_frame(
+        &mut s,
+        &ClientMsg::HookReport {
+            token,
+            report: HookReportBody::new("state=done").unwrap(),
+        },
+    )
+    .expect("hook frame");
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert!(
+        matches!(
+            read_frame::<DaemonMsg>(&mut s, MAX_FRAME),
+            Err(twenty2nd_proto::frame::FrameError::Closed)
+        ),
+        "no Welcome, no reply, then closed"
+    );
+
+    // Any other first frame is still refused.
+    let mut s = UnixStream::connect(d.paths().socket()).expect("connect");
+    write_frame(&mut s, &ClientMsg::List { req: 1 }).expect("list");
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    match read_frame::<DaemonMsg>(&mut s, MAX_FRAME).expect("error frame") {
+        DaemonMsg::Error { req: None, message } => assert_eq!(message, "expected Hello"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    // After `Hello`, a `HookReport` is refused and the client connection stays usable.
+    let mut c = d.client();
+    c.send(ClientMsg::HookReport {
+        token,
+        report: HookReportBody::new("state=done").unwrap(),
+    });
+    c.wait_for("hook refusal", |m| match m {
+        DaemonMsg::Error { req: None, message } if message.contains("first frame") => Some(()),
+        _ => None,
+    });
+    assert!(c.list().is_empty());
+}
