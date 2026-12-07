@@ -2,7 +2,8 @@
 //! (`core::prefs::app_icon::effective`, Auto: Night dark, Paper light) and set as the Dock
 //! icon once per change. The PNGs are core's (`prefs::app_icon::png`), shared with egui; the
 //! bundle's Finder icon stays the default. The Dock badge (Rex adopt, G2) is [`set_badge`], set
-//! once per change of [`badge_count`] by the pump ([`sync_badge`]).
+//! once per change of [`badge_count`] by the pump ([`sync_badge`]) through the sink the shell
+//! attaches from [`crate::glass::Desktop`] (X1g: nothing is shown before it is attached).
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -142,39 +143,55 @@ impl BadgeSink for NoBadge {
     fn set(&mut self, _: u32) {}
 }
 
-/// Rex adopt (G2): the Dock badge between pump turns: the count shown and where it goes. The
-/// sink is told only when the count changes; the Dock starts with no badge (0).
-pub struct Badge {
-    shown: u32,
-    sink: Box<dyn BadgeSink>,
+/// A shared sink ([`crate::glass::Desktop`]'s, which tests replace with a fake).
+impl<S: BadgeSink + ?Sized> BadgeSink for std::rc::Rc<RefCell<S>> {
+    fn set(&mut self, count: u32) {
+        self.borrow_mut().set(count);
+    }
 }
 
-impl Default for Badge {
-    /// The Dock in the app; nothing under tests and `test-support`.
-    fn default() -> Self {
-        if cfg!(any(test, feature = "test-support")) {
-            Badge::with_sink(Box::new(NoBadge))
-        } else {
-            Badge::with_sink(Box::new(DockBadge))
-        }
-    }
+/// Rex adopt (G2): the Dock badge between pump turns: the count the core wants, and the sink
+/// with the count it was last told. Nothing counts as shown until a sink is attached (X1g,
+/// G15): a count wanted before then is replayed once when it is. The sink is told only when
+/// the count changes; a newly attached sink starts with no badge (0), as the Dock does.
+#[derive(Default)]
+pub struct Badge {
+    /// The count of the last [`Badge::show`].
+    want: u32,
+    /// The sink and the count it was last told.
+    sink: Option<(Box<dyn BadgeSink>, u32)>,
 }
 
 impl Badge {
+    /// A badge with `sink` attached from the start.
     pub fn with_sink(sink: Box<dyn BadgeSink>) -> Badge {
-        Badge { shown: 0, sink }
+        let mut b = Badge::default();
+        b.attach(sink);
+        b
     }
 
-    /// The count the sink was last told (0: no badge).
+    /// Attach `sink` (the shell attaches its [`crate::glass::Desktop`]'s): it is told the
+    /// count wanted so far, unless that is 0 (it starts with no badge).
+    pub fn attach(&mut self, mut sink: Box<dyn BadgeSink>) {
+        if self.want != 0 {
+            sink.set(self.want);
+        }
+        self.sink = Some((sink, self.want));
+    }
+
+    /// The count the sink was last told (0: no badge, or no sink yet).
     pub fn shown(&self) -> u32 {
-        self.shown
+        self.sink.as_ref().map_or(0, |(_, told)| *told)
     }
 
-    /// Show `count`, telling the sink only when it changed.
+    /// Show `count`: kept, and told to the sink (if one is attached) only when it changed.
     pub fn show(&mut self, count: u32) {
-        if count != self.shown {
-            self.shown = count;
-            self.sink.set(count);
+        self.want = count;
+        if let Some((sink, told)) = self.sink.as_mut() {
+            if *told != count {
+                *told = count;
+                sink.set(count);
+            }
         }
     }
 }
@@ -319,6 +336,89 @@ mod tests {
         sync_badge(&mut b, &core);
         sync_badge(&mut b, &core);
         assert_eq!(*seen.0.borrow(), [3, 1, 2]);
+    }
+
+    /// X1g (G15): a count wanted before the sink is attached is not counted as shown; the sink
+    /// gets it once, on attach, and then only changes.
+    #[test]
+    fn badge_waits_for_its_sink() {
+        let mut b = Badge::default();
+        b.show(2);
+        b.show(3);
+        assert_eq!(b.shown(), 0, "nothing is shown without a sink");
+        let seen = Badges::default();
+        b.attach(Box::new(seen.clone()));
+        assert_eq!(*seen.0.borrow(), [3], "the wanted count, replayed once");
+        assert_eq!(b.shown(), 3);
+        b.show(3);
+        b.show(0);
+        assert_eq!(*seen.0.borrow(), [3, 0]);
+        // Nothing wanted yet: attaching tells the sink nothing (it starts with no badge).
+        let mut quiet = Badge::default();
+        let none = Badges::default();
+        quiet.attach(Box::new(none.clone()));
+        quiet.show(0);
+        assert!(none.0.borrow().is_empty());
+        quiet.show(1);
+        assert_eq!(*none.0.borrow(), [1]);
+    }
+
+    /// A shared sink (the `Desktop`'s) is told through its `Rc<RefCell<…>>`.
+    #[test]
+    fn badge_reaches_a_shared_sink() {
+        let shared = std::rc::Rc::new(RefCell::new(Badges::default()));
+        let sink: std::rc::Rc<RefCell<dyn BadgeSink>> = shared.clone();
+        let mut b = Badge::default();
+        b.show(5);
+        b.attach(Box::new(sink));
+        b.show(6);
+        assert_eq!(*shared.borrow().0.borrow(), [5, 6]);
+    }
+
+    /// X1g (G15): the Error and Done rows' `badge` switches. With the defaults a blocked, an
+    /// errored and two done-unseen panes count (working does not); each row switched off
+    /// drops its own panes only.
+    #[test]
+    fn badge_follows_error_and_done_rows() {
+        use twenty2nd_core::features::Features;
+        use twenty2nd_core::workspace::pane_status::PaneStatus;
+        use twenty2nd_core::workspace::WorkspaceCore;
+        twenty2nd_core::test_env::isolate_git();
+        let dir = twenty2nd_core::test_env::tempdir();
+        let backend: Arc<dyn twenty2nd_client::Backend> =
+            Arc::new(twenty2nd_core::fake_backend::FakeBackend::default());
+        let ws: Arc<dyn twenty2nd_client::Workspace> =
+            Arc::new(twenty2nd_client::MemoryWorkspace::new(Vec::new()));
+        let mut core = WorkspaceCore::new(
+            backend,
+            ws,
+            dir.path().join("layout.json"),
+            false,
+            twenty2nd_core::waker::Waker::noop(),
+        );
+        core.set_features(Features::GPUI);
+        for (id, s) in [
+            (1, PaneStatus::Waiting),
+            (2, PaneStatus::Error),
+            (3, PaneStatus::Done),
+            (4, PaneStatus::Done),
+            (5, PaneStatus::Running),
+        ] {
+            core.pane_statuses.insert(id, s);
+        }
+        let core = crate::shell::SharedCore::new(core);
+        let (mut b, seen) = badge();
+        sync_badge(&mut b, &core);
+        assert_eq!(b.shown(), 4, "1 blocked + 1 error + 2 done; working off");
+        core.with_mut(|c| c.notify.update_config(|m| m.matrix.error.badge = false));
+        sync_badge(&mut b, &core);
+        assert_eq!(b.shown(), 3, "error switched off");
+        core.with_mut(|c| c.notify.update_config(|m| m.matrix.done.badge = false));
+        sync_badge(&mut b, &core);
+        assert_eq!(b.shown(), 1, "done switched off too");
+        core.with_mut(|c| c.notify.update_config(|m| m.matrix.error.badge = true));
+        sync_badge(&mut b, &core);
+        assert_eq!(*seen.0.borrow(), [4, 3, 1, 2]);
     }
 
     #[test]

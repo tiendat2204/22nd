@@ -17,6 +17,7 @@ pub(crate) mod alacritty;
 pub(crate) mod conformance;
 #[cfg(all(feature = "ghostty", target_os = "macos"))]
 pub(crate) mod ghostty;
+pub(crate) mod sync_scan;
 
 /// Which emulator runs a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +67,13 @@ pub(crate) trait TermEngine: Send {
     fn write(&mut self, bytes: &[u8]);
     /// While a synchronized update (DEC 2026) holds output back: when the hold must end.
     ///
-    /// What a snapshot shows during a hold is engine-defined (alacritty buffers the held
-    /// bytes, so it shows the screen from before the hold). Clients never see a held screen
-    /// either way: the session skips the wakeup while a hold is active and runs it after
+    /// A snapshot during a hold does not show held output: alacritty buffers the held bytes,
+    /// so it shows the screen from before the hold; Ghostty parses them at once and returns
+    /// the screen as it was when the hold began. So on Ghostty a viewport scroll
+    /// ([`scroll_display`](Self::scroll_display)) during a hold shows only once the hold ends
+    /// (until then snapshots keep the pre-hold viewport); alacritty shows it at once. Woken
+    /// clients never see a held screen:
+    /// the session skips the wakeup while a hold is active and runs it after
     /// [`end_sync`](Self::end_sync) (GE4).
     fn sync_deadline(&self) -> Option<Instant>;
     /// The hold's deadline passed: show what it held (nothing when no hold is active).

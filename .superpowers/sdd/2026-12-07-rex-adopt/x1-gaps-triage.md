@@ -49,3 +49,25 @@ Controller verdicts. None was fixed in X1.
 - C2 `term/src/session/mod.rs:674`: two OSC 133;A marks inside one ?2026 batch read the same early cursor. This is G26.
 - C3 `app-gpui/src/notify_mac.rs:383`: the fallback branch of a notification click calls `select`, which opens a shell when the worktree has no tabs (`sessions.rs:205`). The owner decides whether a stale click may open a shell, as a sidebar click does.
 - C4 `term/src/session/mod.rs:229`: alacritty replies are now dropped past the 64 KiB pending budget. By design (S6 review, progress:50/56).
+
+## G30 (Windows, later per owner): core lib tests that fail on Windows at base 95ced4c
+
+Found by X1d (reviewer-confirmed; none is a flake). Not touched now (macOS first).
+
+| Test | Cause |
+|---|---|
+| `prefs::settings::tests::settings_fixture_round_trips_bytes` | CRLF fixture (`core.autocrlf=true`, no `.gitattributes`) |
+| `workspace::layout::tests::layout_fixture_round_trips_bytes` | CRLF fixture |
+| `workspace::layout::tests::layout_pane_cwd_is_optional` | CRLF fixture |
+| `daemon::bundle_paths::tests::daemon_exe_is_sibling` | `.exe` name |
+| `daemon::wiring::tests::shell_spec_adds_shim_env` | Unix-only zsh ZDOTDIR path |
+| `accounts::panel::tests::a_tool_on_the_login_path_counts_as_installed_without_its_config_dir` | Unix-only login-path lookup |
+| `workspace::rebuild::tests::plan_covers_every_leaf_in_order` | `/a` paths not absolute on Windows |
+| `instance::tests::lock_refuses_second_holder` | Windows lock blocks reads from other handles (always fails, not a flake) |
+
+Likely cheap fix for the three CRLF ones: a `.gitattributes` with `eol=lf` for fixtures.
+
+Also failing on Windows at base (found by X1c, same at 95ced4c):
+| `twenty2nd` (egui app) `whole_app_audit_at_scales` | `Unsupported("accounts on Windows arrive in W3")` (visual_check.rs:138) |
+| `twenty2nd` `typing_filters_tabs_worktrees_and_commands_across_worktrees` | launcher filter count 2 vs 1 (launcher_tests.rs:230), cause unknown |
+| `twenty2nd-ui` `tests/fonts.rs` `fallback_covers_vietnamese` | font fallback on this Windows host |

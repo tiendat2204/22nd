@@ -666,11 +666,10 @@ crate::engine::conformance::engine_conformance!(
     zero_scrollback: [#[ignore = "alacritty does not count rows scrolled with no scrollback"]]
 );
 
-// Snapshot comes with GE5.
 #[cfg(all(feature = "ghostty", target_os = "macos"))]
 engine_conformance!(
     ghostty,
     |s| Box::new(crate::engine::ghostty::GhosttyEngine::new(s, test_sink()).expect("ghostty")),
-    snapshot: [#[ignore = "GE5"]],
+    snapshot: [],
     history: []
 );

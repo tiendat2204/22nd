@@ -33,17 +33,18 @@
 //! cursor's row change, as alacritty's does.
 //!
 //! **Synchronized updates.** The library parses held output at once, but the session shows the
-//! screen from before the hold until it ends (GE4 holds the wakeup, GE5 the snapshot). So while
-//! a hold is active [`rows_scrolled`] returns the count at the hold's start, and the live count
-//! again once it ends. Writes are also cut right before each `CSI ? 2026 h`, so that value is
-//! exact. Contract for the snapshot side: the screen kept during a hold should be the one at
-//! [`hold_begins`] (the merge point named there), so screen and count pair up as D3 says.
+//! screen from before the hold until it ends (GE4 holds the wakeup, GE5 the snapshot). Writes
+//! are cut right before the final byte of each `CSI ? 2026 h` (`SyncStart`, which follows the
+//! sequence across writes); there, when no hold is active yet, the engine keeps the screen
+//! (`render::remember`) and the count ([`hold_count`]) in one step. While `render::holding` is
+//! true [`rows_scrolled`] returns that kept count, so screen and count pair up as D3 says; the
+//! live count again once the hold ends.
 
 use std::ptr;
 
 use twenty2nd_ghostty_vt_sys as ffi;
 
-use super::GhosttyEngine;
+use super::{render, GhosttyEngine};
 use crate::engine::alacritty::AltSwitchSplit;
 use crate::engine::{Raw, TermEngine};
 
@@ -95,7 +96,11 @@ pub(super) fn write_counted(e: &mut GhosttyEngine, bytes: &[u8]) {
             Some(end) => {
                 // `rest[end - 1]` is the final byte of a `CSI 3 J`.
                 write_split(e, &rest[..end - 1]);
-                write_piece(e, &rest[end - 1..end], true);
+                let clear = &rest[end - 1..end];
+                // Keeps the hold scanner in step; a `J` never starts a hold.
+                let hit = e.syncs.find(clear);
+                debug_assert!(hit.is_none());
+                write_piece(e, clear, true);
                 // The history absolute rows lived in is gone; trims are measured afresh.
                 e.lose_count();
                 e.count.trimmed_to = None;
@@ -109,68 +114,38 @@ pub(super) fn write_counted(e: &mut GhosttyEngine, bytes: &[u8]) {
     }
 }
 
-/// `bytes` in pieces: each alternate-screen switch on its own, a cut before each hold start,
-/// the rest sized by [`piece_len`].
+/// `bytes` in pieces: each alternate-screen switch on its own, a cut before the final byte of
+/// each hold start (the screen and count are kept there), the rest sized by [`piece_len`].
 fn write_split(e: &mut GhosttyEngine, bytes: &[u8]) {
-    for segment in AltSwitchSplit(bytes).flat_map(HoldStarts) {
+    for segment in AltSwitchSplit(bytes) {
         let mut rest = segment;
-        while !rest.is_empty() {
-            let n = piece_len(e).clamp(1, rest.len());
-            write_piece(e, &rest[..n], false);
-            rest = &rest[n..];
-        }
-    }
-}
-
-/// Splits bytes before each synchronized-update start (`CSI ? 2026 h`, possibly among other
-/// modes), so a hold starts at the beginning of a piece. A start cut across writes is not
-/// seen: its hold is then frozen at the start of the piece it completes in.
-struct HoldStarts<'a>(&'a [u8]);
-
-impl<'a> Iterator for HoldStarts<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        let bytes = self.0;
-        if bytes.is_empty() {
-            return None;
-        }
-        // From 1: a part that starts with the hold start is not cut again.
-        let mut at = 1;
-        while let Some(i) = bytes.get(at..)?.iter().position(|&b| b == 0x1b) {
-            let start = at + i;
-            if is_hold_start(&bytes[start..]) {
-                self.0 = &bytes[start..];
-                return Some(&bytes[..start]);
+        while let Some(i) = e.syncs.find(rest) {
+            write_sized(e, &rest[..i]);
+            if e.sync_deadline().is_none() {
+                // Everything before the final byte is output from before the hold.
+                e.remember_released();
             }
-            at = start + 1;
+            write_piece(e, &rest[i..=i], false);
+            rest = &rest[i + 1..];
         }
-        self.0 = &[];
-        Some(bytes)
+        write_sized(e, rest);
     }
 }
 
-/// `bytes` starts with a DEC private mode set that includes 2026.
-fn is_hold_start(bytes: &[u8]) -> bool {
-    let Some(params) = bytes.strip_prefix(b"\x1b[?") else {
-        return false;
-    };
-    let Some(end) = params
-        .iter()
-        .take(32)
-        .position(|b| !(b.is_ascii_digit() || *b == b';'))
-    else {
-        return false;
-    };
-    params[end] == b'h' && params[..end].split(|&b| b == b';').any(|p| p == b"2026")
+/// `bytes` in pieces of at most [`piece_len`].
+fn write_sized(e: &mut GhosttyEngine, bytes: &[u8]) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = piece_len(e).clamp(1, rest.len());
+        write_piece(e, &rest[..n], false);
+        rest = &rest[n..];
+    }
 }
 
-/// A synchronized-update hold just began, before any of its output: `rows` is the count at its
-/// start, which [`rows_scrolled`] returns until the hold ends. Merge point for GE5: the screen
-/// it keeps during the hold should be taken here too (it is now the last one taken outside a
-/// hold, which can be older).
-fn hold_begins(e: &mut GhosttyEngine, rows: u64) {
-    e.count.held = rows;
+/// Keep the count as it is now for [`rows_scrolled`] during the next hold. Part of
+/// `GhosttyEngine::remember_released`, which keeps the screen with it.
+pub(super) fn hold_count(e: &mut GhosttyEngine) {
+    e.count.held = e.count.rows;
 }
 
 /// The most bytes the next piece may hold for its rows to be counted exactly (see the module
@@ -191,14 +166,16 @@ fn piece_len(e: &GhosttyEngine) -> usize {
     short.max(room).max(after_trim)
 }
 
-/// Parse one piece and add the rows it pushed into history (see [`count_piece`]); note a hold
-/// it starts.
+/// Parse one piece and add the rows it pushed into history (see [`count_piece`]).
 fn write_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
     let held = e.sync_deadline().is_some();
     let rows = e.count.rows;
     count_piece(e, piece, erases);
     if !held && e.sync_deadline().is_some() {
-        hold_begins(e, rows);
+        // A hold the scanner missed (it is cut at its final byte otherwise, with the count kept
+        // right before): keep the count from before this piece at least. The kept screen is
+        // then the last one taken, which can be older.
+        e.count.held = rows;
     }
 }
 
@@ -336,6 +313,7 @@ fn vt_write(e: &mut GhosttyEngine, bytes: &[u8]) {
     }
     // SAFETY: live handle, valid slice; callbacks only queue (module docs of `ghostty`).
     unsafe { ffi::ghostty_terminal_vt_write(e.raw(), bytes.as_ptr(), bytes.len()) }
+    e.after_piece();
 }
 
 /// A resize on the primary screen moved the cursor from live row `line_before`: rows pushed
@@ -411,10 +389,10 @@ fn scroll(
     let _ = unsafe { ffi::ghostty_terminal_scroll_viewport(e.raw(), behavior) };
 }
 
-/// The count (plan D3); while a synchronized-update hold is active, the count at its start
-/// (module docs). Starts at 0: an import adds the restored history on top (GE7).
+/// The count (plan D3); while a hold keeps the screen (`render::holding`), the count kept with
+/// it (module docs). Starts at 0: an import adds the restored history on top (GE7).
 pub(super) fn rows_scrolled(e: &GhosttyEngine) -> u64 {
-    if e.sync_deadline().is_some() {
+    if render::holding(e) {
         e.count.held
     } else {
         e.count.rows

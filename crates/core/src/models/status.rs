@@ -25,6 +25,8 @@ pub enum Notice {
     Lost(String),
     /// A degraded state or the last error worth showing (yellow).
     Warning(String),
+    /// Neutral information, such as an Undo Close notice (dim text, no icon).
+    Info(String),
 }
 
 /// What the app knows about the focused pane. Absent facts are not shown.
@@ -246,6 +248,7 @@ pub fn segments(m: &StatusModel) -> Vec<Segment<'_>> {
                 Part::Icon(Icon::TriangleAlert, t().waiting),
                 Part::Text(ellipsize(text, NOTICE_MAX).into(), t().waiting),
             ],
+            Notice::Info(text) => vec![Part::Text(ellipsize(text, NOTICE_MAX).into(), t().dim)],
         };
         out.push(seg(prio::NOTICE, true, parts));
     }
@@ -548,6 +551,32 @@ mod tests {
     fn status_right_text_mockup() {
         let m = mockup();
         assert_eq!(flat(&segments(&m)), "│ [3] [3] [6] │ pty 14 │ 09:44");
+    }
+
+    /// X1c: an Info notice (Undo Close) is plain dim text; a Warning keeps the triangle and
+    /// the warning colour.
+    #[test]
+    fn info_notice_is_dim_text_without_icon() {
+        let mut m = mockup();
+        m.notices = vec![
+            Notice::Info("Nothing to undo".into()),
+            Notice::Warning("attach failed".into()),
+        ];
+        let segs = segments(&m);
+        let notices: Vec<_> = segs.iter().filter(|s| s.priority == prio::NOTICE).collect();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(
+            notices[0].parts,
+            vec![Part::Text("Nothing to undo".into(), t().dim)]
+        );
+        assert!(notices[0].sep_before);
+        assert_eq!(
+            notices[1].parts,
+            vec![
+                Part::Icon(Icon::TriangleAlert, t().waiting),
+                Part::Text("attach failed".into(), t().waiting),
+            ]
+        );
     }
 
     #[test]
