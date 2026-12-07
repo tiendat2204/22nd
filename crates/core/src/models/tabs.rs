@@ -4,6 +4,7 @@
 //! [`TabBarRects`] from the frame they drew, and report clicks as [`TabAction`]s.
 
 use twenty2nd_design::icons::Icon;
+use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::tokens::{LAYOUT_TITLE_HEIGHT, PLATE_ICON_ONLY, PLATE_SM_ICON_ONLY};
 use twenty2nd_design::Rgba;
@@ -128,6 +129,13 @@ pub struct TabInfo {
     pub status: PaneStatus,
     /// Closing it stops a running agent: the close plate hovers red.
     pub agent_running: bool,
+}
+
+/// The status mark a tab shows for its (most urgent) `status`: Running, Waiting, Error or
+/// Done, while "Status on tabs" (`show_status`) is on. The capsule and the sidebar's tab rows
+/// (F2) read it here, so they never disagree.
+pub fn capsule_mark(status: PaneStatus, show_status: bool) -> Option<MarkKind> {
+    Option::<MarkKind>::from(status).filter(|_| show_status && status.shows_mark())
 }
 
 /// The tab's icon (launcher rows): a bot for an agent, a terminal otherwise.
@@ -613,6 +621,23 @@ mod tests {
     use super::*;
     use twenty2nd_proto::AgentStatus;
     use twenty2nd_term::Size;
+
+    #[test]
+    fn capsule_mark_is_the_status_while_status_on_tabs() {
+        use PaneStatus as P;
+        let cases = [
+            (P::None, None),
+            (P::Idle, None),
+            (P::Running, Some(MarkKind::Running)),
+            (P::Waiting, Some(MarkKind::Waiting)),
+            (P::Done, Some(MarkKind::Done)),
+            (P::Error, Some(MarkKind::Error)),
+        ];
+        for (status, want) in cases {
+            assert_eq!(capsule_mark(status, true), want, "{status:?}");
+            assert_eq!(capsule_mark(status, false), None, "{status:?} off");
+        }
+    }
 
     fn info(title: Option<&str>, agent: Option<AgentKind>) -> SessionInfo {
         SessionInfo {

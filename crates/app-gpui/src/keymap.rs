@@ -79,11 +79,12 @@ actions!(
         NavigateBack,
         NavigateForward,
         // Palette-only (no chord): Balance Splits, Split Best Fit, Reload Keybindings (F4),
-        // Copy Debug Info (E6).
+        // Copy Debug Info (E6), Show or Hide Tabs in Sidebar (F2).
         BalanceSplits,
         SplitBestFit,
         ReloadKeybindings,
         CopyDebugInfo,
+        ToggleSidebarTabs,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -171,6 +172,7 @@ command_table! {
     SplitBestFit => Command::SplitBestFit,
     ReloadKeybindings => Command::ReloadKeybindings,
     CopyDebugInfo => Command::CopyDebugInfo,
+    ToggleSidebarTabs => Command::ToggleSidebarTabs,
 }
 
 /// The view key `a` stands for, if any.

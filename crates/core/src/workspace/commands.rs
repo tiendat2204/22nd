@@ -144,7 +144,8 @@ impl WorkspaceCore {
                 | Command::PrevPrompt
                 | Command::NextPrompt
                 | Command::ReloadKeybindings
-                | Command::CopyDebugInfo => {}
+                | Command::CopyDebugInfo
+                | Command::ToggleSidebarTabs => {}
                 _ => self.close_changes(),
             }
         }
@@ -236,6 +237,7 @@ impl WorkspaceCore {
                 fx.repaint = true;
             }
             Command::CopyDebugInfo => fx.copy_text = Some(self.debug_info()),
+            Command::ToggleSidebarTabs => fx.merge(self.toggle_sidebar_tabs()),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -271,6 +273,7 @@ impl WorkspaceCore {
                 | Command::TermFontSmaller
                 | Command::ReloadKeybindings
                 | Command::CopyDebugInfo
+                | Command::ToggleSidebarTabs
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();
@@ -518,6 +521,11 @@ impl WorkspaceCore {
         let mut fx = Effects::default();
         match action {
             SidebarAction::Select(path) => self.select(&path),
+            // F2: as the launcher's tab rows, the tab is shown (CHANGES closes).
+            SidebarAction::SelectTab { worktree, pane } => {
+                self.close_changes();
+                self.focus_tab(&worktree, pane);
+            }
             SidebarAction::ToggleCollapse(root) => {
                 if let Some(i) = self.layout.collapsed.iter().position(|p| *p == root) {
                     self.layout.collapsed.remove(i);

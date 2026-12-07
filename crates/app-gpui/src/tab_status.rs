@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use twenty2nd_core::models::sidebar::TabRow;
 use twenty2nd_core::workspace::pane_status::PaneStatus;
 use twenty2nd_core::workspace::panes::Tab;
 use twenty2nd_core::workspace::WorkspaceCore;
@@ -103,6 +104,29 @@ pub fn blocked_messages(core: &WorkspaceCore) -> BTreeMap<PathBuf, Vec<String>> 
             (path.clone(), msgs)
         })
         .filter(|(_, v): &(PathBuf, Vec<String>)| !v.is_empty())
+        .collect()
+}
+
+/// The sidebar's tab rows' extras (F2), in `rows` order: what each tab's capsule shows beyond
+/// core's row (the progress pie, the still mark, the blocked message), by the same
+/// [`tab_status`]. A row whose tab is gone gets none.
+pub fn side_tabs(core: &WorkspaceCore, rows: &[TabRow]) -> Vec<TabStatus> {
+    let Some(wt) = core
+        .layout
+        .selected
+        .as_ref()
+        .and_then(|s| core.layout.worktrees.get(s))
+    else {
+        return vec![TabStatus::default(); rows.len()];
+    };
+    let watched = core.focused_session_now();
+    rows.iter()
+        .map(|row| {
+            wt.tabs()
+                .find(|t| t.leaves().first().map(|l| l.0) == Some(row.pane))
+                .map(|t| tab_status(core, t, core.tab_info(t).status, watched))
+                .unwrap_or_default()
+        })
         .collect()
 }
 

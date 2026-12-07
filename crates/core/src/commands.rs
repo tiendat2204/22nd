@@ -63,6 +63,9 @@ pub enum Command {
     /// Copy a plain-text debug report (versions, daemon, features, settings; no paths) to the
     /// clipboard (Rex `client.debug.copy`). Palette only: no chord.
     CopyDebugInfo,
+    /// Show or hide the selected worktree's tabs in the sidebar (F2, Rex B2; the
+    /// `sidebar_tabs` setting). Palette only: no chord.
+    ToggleSidebarTabs,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -116,6 +119,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::SplitBestFit,
     Command::ReloadKeybindings,
     Command::CopyDebugInfo,
+    Command::ToggleSidebarTabs,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -153,6 +157,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::SplitBestFit, "Split pane best fit"),
     (Command::ReloadKeybindings, "Reload keybindings"),
     (Command::CopyDebugInfo, "Copy debug info"),
+    (Command::ToggleSidebarTabs, "Show or hide tabs in sidebar"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
@@ -191,7 +196,10 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
-            Command::BalanceSplits | Command::SplitBestFit | Command::CopyDebugInfo => "",
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::CopyDebugInfo
+            | Command::ToggleSidebarTabs => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -229,7 +237,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
-            | Command::CopyDebugInfo => "",
+            | Command::CopyDebugInfo
+            | Command::ToggleSidebarTabs => "",
         },
     }
 }
@@ -476,7 +485,10 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
-            Command::BalanceSplits | Command::SplitBestFit | Command::CopyDebugInfo => return None,
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::CopyDebugInfo
+            | Command::ToggleSidebarTabs => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -515,7 +527,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
-            | Command::CopyDebugInfo => return None,
+            | Command::CopyDebugInfo
+            | Command::ToggleSidebarTabs => return None,
         },
     })
 }
@@ -1326,11 +1339,12 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 4] = [
+    const PALETTE_ONLY: [Command; 5] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
         Command::CopyDebugInfo,
+        Command::ToggleSidebarTabs,
     ];
 
     #[test]

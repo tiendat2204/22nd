@@ -21,7 +21,7 @@ use crate::accounts::session_accounts::Launched;
 use crate::commands::{hint, Command, Platform};
 use crate::jobs::REFRESH_INTERVAL;
 use crate::launcher;
-use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
+use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, TabRow, WorktreeRow};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
 use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
@@ -157,7 +157,41 @@ impl WorkspaceCore {
                 || self.accounts.needs_attention()
                 || self.updates.update_available(),
             quota,
+            tabs: self.sidebar_tabs(),
         }
+    }
+
+    /// The selected worktree's tabs as sidebar rows (F2), group by group: each with the
+    /// capsule's title and status mark; the focused group's active tab is the selected one.
+    /// Empty unless `Features::sidebar_tabs` and the `sidebar_tabs` setting are both on.
+    pub fn sidebar_tabs(&self) -> Vec<TabRow> {
+        if !(self.features.sidebar_tabs && self.prefs.sidebar_tabs) {
+            return Vec::new();
+        }
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        else {
+            return Vec::new();
+        };
+        let active = wt
+            .active_tab()
+            .and_then(|t| t.leaves().first().map(|l| l.0));
+        wt.tabs()
+            .filter_map(|tab| {
+                let pane = tab.leaves().first()?.0;
+                let info = self.tab_info(tab);
+                Some(TabRow {
+                    pane,
+                    icon: tabs::tab_icon(&info),
+                    mark: tabs::capsule_mark(info.status, self.prefs.status_on_tabs),
+                    selected: active == Some(pane),
+                    label: info.title,
+                })
+            })
+            .collect()
     }
 
     pub fn name_of(&self, id: SessionId) -> String {

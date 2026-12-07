@@ -117,6 +117,7 @@ pub fn report(f: &Facts) -> String {
         undo_close_secs,
         codex_hook,
         copy_on_select,
+        sidebar_tabs,
         unreadable,
         extra,
     } = f.settings;
@@ -153,6 +154,7 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  app_icon: {app_icon:?}");
     let _ = writeln!(s, "  undo_close_secs: {undo_close_secs}");
     let _ = writeln!(s, "  codex_hook: {}", on(*codex_hook));
+    let _ = writeln!(s, "  sidebar_tabs: {}", on(*sidebar_tabs));
     let _ = writeln!(s, "  unreadable: {unreadable}");
     // Their values could be anything (a newer build's, or the owner's): counted only.
     let _ = writeln!(s, "  unknown keys: {}", extra.len());

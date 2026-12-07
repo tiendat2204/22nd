@@ -375,6 +375,24 @@ impl WorkspaceCore {
             ..Effects::default()
         }
     }
+
+    /// Show or hide the selected worktree's tabs in the sidebar (F2, palette only): flips
+    /// `Settings::sidebar_tabs` with the Settings window's side effects (a save is scheduled,
+    /// the frontend hears of it).
+    pub fn toggle_sidebar_tabs(&mut self) -> Effects {
+        {
+            let mut s = lock_settings(&self.settings);
+            s.sidebar_tabs = !s.sidebar_tabs;
+        }
+        self.refresh_prefs();
+        self.settings_changed();
+        self.waker.wake();
+        Effects {
+            repaint: true,
+            settings_touched: true,
+            ..Effects::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +529,8 @@ mod tests {
             "quota_warning_level",
             // Codex hooks need a confirmation in Settings → Accounts (G9), not a palette toggle.
             "codex_hook",
+            // Tabs in the sidebar: the palette's "Show or hide tabs in sidebar" command (F2).
+            "sidebar_tabs",
         ];
         // Every field named and off its default (a new field fails to compile here), so a
         // `skip_serializing_if` default cannot hide a key.
@@ -549,6 +569,7 @@ mod tests {
             undo_close_secs: 10,
             codex_hook: !d.codex_hook,
             copy_on_select: !d.copy_on_select,
+            sidebar_tabs: !d.sidebar_tabs,
             unreadable: true,
             extra: serde_json::Map::new(),
         };

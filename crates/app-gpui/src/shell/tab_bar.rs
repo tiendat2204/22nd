@@ -28,9 +28,9 @@ use twenty2nd_core::models::controls::{
 };
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{
-    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabDrag,
-    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CELL_PAD, DOT_D, DOT_INSET, MIN_TAB_W,
-    OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
+    capsule_mark, natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program,
+    TabAction, TabDrag, TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CELL_PAD, DOT_D,
+    DOT_INSET, MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
 };
 use twenty2nd_core::prefs::settings::{TabIcons, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
@@ -194,8 +194,7 @@ fn cell(
     status: &TabStatus,
 ) -> TabCell {
     let theme = t();
-    let mark = Option::<MarkKind>::from(info.status)
-        .filter(|_| opts.show_status && info.status.shows_mark());
+    let mark = capsule_mark(info.status, opts.show_status);
     let layout = CapsuleLayout::new(tab, mark.is_some());
     let full = shown_title(info, status);
     let title = fit_width(m, &measured(full), TextStyle::Body, layout.title.width());

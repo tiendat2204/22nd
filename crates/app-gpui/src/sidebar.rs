@@ -7,6 +7,12 @@
 //! and the rows are [`list_layout`]'s, in order and height. Inside a worktree row the Δ and mark
 //! cells are [`worktree_cells`]; text is cut with core's [`fit_width`] through [`GpuiMeasure`].
 //!
+//! **Tabs in the sidebar** (F2, Rex B2; the `sidebar_tabs` setting): the selected worktree's
+//! row is followed by one row per tab (`SidebarModel::tabs`, `ListRow::Tab`): the program
+//! glyph under the branch text, the capsule's title, and the capsule's status mark (with its
+//! pie and still frame from [`crate::tab_status::side_tabs`]) in the marks' column; the active
+//! tab has the selected fill. A click reports `SidebarAction::SelectTab`.
+//!
 //! Colour only where it carries meaning (design decision 11): repo plates are the neutral
 //! [`Palette::plate`] with a `dim` glyph, Δ is `dim` (`faint` at zero), names are `fg` / `dim`.
 //! Colour is left to the status marks and counts, the selected row's `selection` fill, the
@@ -33,10 +39,10 @@ use twenty2nd_accounts::Tool;
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{fit_left_by, fit_width, fit_width_by, Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
-    branch_max_x, fit_widths, footer_buttons, list_layout, row_fill, worktree_cells, ListRow,
-    RepoRow, SidebarAction, SidebarModel, WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP,
-    COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H, FOOT_PAD, GAP, GLYPH, MARK_W, PAD, ROW_INSET_X,
-    ROW_PAD_L, SQUARE,
+    branch_max_x, fit_widths, footer_buttons, list_layout, row_fill, tab_cells, tab_fill,
+    tabs_worktree, worktree_cells, ListRow, RepoRow, SidebarAction, SidebarModel, TabRow,
+    WorktreeRow, ACCT_GAP, ACCT_LOGO, ACCT_LOGO_GAP, COUNTS_H, COUNT_ROW_H, FOOT_BTN, FOOT_H,
+    FOOT_PAD, GAP, GLYPH, MARK_W, PAD, ROW_INSET_X, ROW_PAD_L, SQUARE,
 };
 use twenty2nd_core::models::sidebar::{CALM_HEAD_H, COLS_H};
 use twenty2nd_design::fonts::cap_text;
@@ -55,7 +61,7 @@ use crate::kit::spinner::Spinner;
 use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, icon_button, logo::logo, status_mark};
 use crate::palette::Palette;
-use crate::tab_status::SideStill;
+use crate::tab_status::{SideStill, TabStatus};
 
 /// The sidebar's width unless the host says otherwise (the frame's `LAYOUT_SIDEBAR_WIDTH`).
 pub const DEFAULT_WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
@@ -269,6 +275,7 @@ pub fn sidebar(
         list: None,
         blocked: BTreeMap::new(),
         still: SideStill::default(),
+        tab_status: Vec::new(),
     }
 }
 
@@ -288,6 +295,8 @@ pub struct Sidebar {
     blocked: BTreeMap<PathBuf, Vec<String>>,
     /// The marks that stand still (every Running session they count is the watched one).
     still: SideStill,
+    /// The tab rows' extras (F2), in `model.tabs` order (`tab_status::side_tabs`).
+    tab_status: Vec<TabStatus>,
 }
 
 impl Sidebar {
@@ -307,6 +316,12 @@ impl Sidebar {
     /// The marks that stand still (`tab_status::side_still`, G1).
     pub fn still(mut self, still: SideStill) -> Sidebar {
         self.still = still;
+        self
+    }
+
+    /// The tab rows' progress, still marks and blocked messages (`tab_status::side_tabs`, F2).
+    pub fn tab_status(mut self, tab_status: Vec<TabStatus>) -> Sidebar {
+        self.tab_status = tab_status;
         self
     }
 
@@ -362,6 +377,8 @@ struct Ctx<'a> {
     /// Each worktree's blocked messages (its row's tooltip).
     blocked: &'a BTreeMap<PathBuf, Vec<String>>,
     still: &'a SideStill,
+    /// The tab rows' extras (F2).
+    tab_status: &'a [TabStatus],
     on_action: &'a OnAction,
     menu: &'a Rc<RefCell<Option<Menu>>>,
     /// The menu's focus handle.
@@ -419,6 +436,7 @@ impl RenderOnce for Sidebar {
             list,
             blocked,
             still,
+            tab_status,
         } = self;
         if model.reveal_selected {
             let selected = list_layout(0.0, &model)
@@ -442,6 +460,7 @@ impl RenderOnce for Sidebar {
             phase,
             blocked: &blocked,
             still: &still,
+            tab_status: &tab_status,
             on_action: &on_action,
             menu: &state.menu,
             focus: state
@@ -646,7 +665,104 @@ fn list_row(ctx: &Ctx, model: &SidebarModel, ix: usize, row: ListRow) -> AnyElem
             .into_any_element(),
         ListRow::Other(j) => worktree_row(ctx, &model.other[j], None, ix).into_any_element(),
         ListRow::AddRepo => add_repo_row(ctx).into_any_element(),
+        ListRow::Tab(k) => tab_row(ctx, model, k, ix).into_any_element(),
     }
+}
+
+/// Tab `k` of the selected worktree (F2): its program glyph under the branch text, its title
+/// cut to fit, and the capsule's status mark in the marks' column; the active tab has the
+/// selected fill. A click focuses the tab.
+fn tab_row(ctx: &Ctx, model: &SidebarModel, k: usize, ix: usize) -> impl IntoElement {
+    static NONE: TabStatus = TabStatus {
+        msg: None,
+        progress: None,
+        still: false,
+    };
+    let c = ctx.c;
+    let tab: &TabRow = &model.tabs[k];
+    let status = ctx.tab_status.get(k).unwrap_or(&NONE);
+    let group: SharedString = format!("side-tab-{ix}").into();
+    let row = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(ctx.width, twenty2nd_core::models::sidebar::TAB_H),
+    );
+    let fill = tab_fill(row);
+    let (glyph, label, mark) = tab_cells(row);
+    let shown = fit_width(ctx.m, &tab.label, TextStyle::Side, label.width());
+    let text_color = if tab.selected {
+        c.row_text_selected
+    } else {
+        c.row_text
+    };
+    // The capsule's tooltip: a blocked program's message, else the whole title when cut.
+    let tip: Option<SharedString> = match &status.msg {
+        Some(m) => Some(crate::tab_status::tooltip_text(std::slice::from_ref(m)).into()),
+        None => (shown != tab.label).then(|| tab.label.clone().into()),
+    };
+    let select = tabs_worktree(model).map(|wt| {
+        ctx.emit(SidebarAction::SelectTab {
+            worktree: wt.to_owned(),
+            pane: tab.pane,
+        })
+    });
+    let hover_fill = hsla(c.row_fill_hover);
+    let theme = ctx.theme.clone();
+    let phase = ctx.phase;
+    let still = status.still;
+    let progress = status
+        .progress
+        .filter(|_| tab.mark == Some(MarkKind::Running));
+    div()
+        .id(ElementId::NamedInteger("side-tab".into(), ix as u64))
+        .debug_selector(move || format!("side-tab:{k}"))
+        .group(group.clone())
+        .relative()
+        .flex_none()
+        .h(px(row.height()))
+        .cursor_pointer()
+        .when_some(select, |d, select| {
+            d.on_click(move |_, window, cx| select(window, cx))
+        })
+        .when_some(tip, |d, text| {
+            d.tooltip(move |_, cx| crate::shell::tip(text.clone(), cx))
+        })
+        .child(
+            div()
+                .debug_selector(move || format!("side-tab-fill:{k}"))
+                .absolute()
+                .left(px(fill.min.x))
+                .top(px(fill.min.y))
+                .w(px(fill.width()))
+                .h(px(fill.height()))
+                .rounded_full()
+                .when(tab.selected, |d| d.bg(hsla(c.row_fill_selected)))
+                .when(!tab.selected, |d| {
+                    d.group_hover(group.clone(), move |s| s.bg(hover_fill))
+                }),
+        )
+        .child(column(glyph.min.x, glyph.width()).child(icon(
+            tab.icon,
+            GLYPH,
+            hsla(c.branch_glyph),
+        )))
+        .child(
+            column(label.min.x, label.width()).overflow_hidden().child(
+                text(shown, TextStyle::Side, text_color)
+                    .debug_selector(move || format!("side-tab-label:{k}")),
+            ),
+        )
+        .when_some(tab.mark, |d, kind| {
+            d.child(
+                column(mark.min.x, mark.width())
+                    .debug_selector(move || format!("side-tab-mark:{k}"))
+                    .justify_center()
+                    .child(if still {
+                        still_mark(kind, &theme, progress).into_any_element()
+                    } else {
+                        status_mark(kind, &theme, phase, progress).into_any_element()
+                    }),
+            )
+        })
 }
 
 fn repo_row(ctx: &Ctx, repo: &RepoRow, ix: usize) -> impl IntoElement {
