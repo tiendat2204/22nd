@@ -21,11 +21,10 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
         cx.defer(move |cx| crate::settings_window::open(cx, page));
     }
     if fx.font_step.is_some() {
-        let size = {
-            let mut core = shell.core.borrow_mut();
+        let size = shell.core.with_mut(|core| {
             core.refresh_prefs();
             core.prefs.font_size
-        };
+        });
         for view in shell.views.values() {
             view.update(cx, |v, cx| {
                 v.set_font_size(size);
@@ -49,7 +48,7 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
         let anchor = shell.gear_anchor();
         let opened = shell.popover.update(cx, |p, _| p.toggle(anchor));
         if opened {
-            shell.core.borrow_mut().popover_opened();
+            shell.core.with_mut(|c| c.popover_opened());
         }
     }
     if fx.focus_window {
