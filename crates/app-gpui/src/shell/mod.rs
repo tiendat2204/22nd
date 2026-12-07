@@ -19,6 +19,7 @@
 //! `effective(app_icon, scheme)`, set once per change.
 
 pub mod dividers;
+pub mod dnd;
 pub mod effects;
 pub mod empty;
 pub mod groups;
@@ -157,6 +158,8 @@ pub struct UiState {
     pub menu: Option<GroupId>,
     /// Last frame's groups (drop targeting, G5b).
     pub geoms: Vec<GroupGeom>,
+    /// A tab drag is live this frame (hover-only bars show, G5b).
+    pub tab_drag: bool,
 }
 
 impl UiState {
@@ -195,6 +198,8 @@ pub struct ShellFrame {
     pub panes: Vec<PaneFrame>,
     pub dividers: Vec<(String, Rect)>,
     pub empty: Vec<(Rect, String)>,
+    /// The tab drop overlay: its zone and whether it is the insertion mark (G5b).
+    pub drop: Option<(Rect, bool)>,
 }
 
 impl ShellFrame {
@@ -284,6 +289,8 @@ pub struct Shell {
     icon: IconSync,
     /// Glass failed this run and Settings was told (its row hides).
     glass_failed: bool,
+    /// The tab being dragged and where it would land (G5b).
+    pub(crate) dnd: dnd::DropState,
     _subs: Vec<Subscription>,
 }
 
@@ -353,6 +360,8 @@ impl Shell {
 
         let popover = cx.new(QuotaPopover::new);
         let mut subs = vec![
+            // G5b: a drag never outlives the window's activation.
+            cx.observe_window_activation(window, Shell::drag_window_activation),
             // A setting changed (Settings, the store): saved after the core's debounce.
             cx.observe(&store, |shell: &mut Shell, store, cx| {
                 // The core owns the save from here on.
@@ -411,6 +420,7 @@ impl Shell {
             desktop,
             icon: IconSync::default(),
             glass_failed: false,
+            dnd: dnd::DropState::default(),
             _subs: subs,
         }
     }
@@ -993,6 +1003,7 @@ impl Render for Shell {
         });
         // The layout pass: the frame cache is written here, the sidebar's reveal taken once.
         let platform = self.platform;
+        self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
         let (layout, side_model, status_model) = self.core.with_mut(|core| {
             core.refresh_prefs();
@@ -1114,6 +1125,12 @@ impl Render for Shell {
         }
         // G7 mounts the launcher here (`pending_launcher`), G8 the dialog band and CHANGES
         // (`pending_changes`).
+        // G5b: the tab drop overlay, above the panes (a drag released outside the window
+        // ended without a drop: forget it).
+        self.sweep_drag(cx);
+        if let Some(el) = dnd::overlay(&self.dnd, &self.ui.geoms, &mut rec) {
+            children.push(el);
+        }
         if let Some(menu) = self.bar_menu(&layout, &act) {
             children.push(menu);
         }
@@ -1150,6 +1167,9 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_key_down(cx.listener(Shell::escape_unseen))
             .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
+            .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))
+            .capture_key_down(cx.listener(Shell::drag_key))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.ui.divider = None),

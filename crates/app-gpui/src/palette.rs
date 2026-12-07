@@ -189,6 +189,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     // G10: the sidebar's and title row's text over the Glass backdrop (the tint at
     // `glass_alpha` over each measured material).
     pairs.extend(crate::glass::contrast_pairs(theme));
+    // G5b: the dragged tab's ghost (a capsule on `card`).
+    pairs.push(("tab ghost title", theme.fg, theme.card));
     pairs
 }
 
