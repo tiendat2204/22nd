@@ -1,0 +1,624 @@
+//! The quick-open launcher (⌘T, ⌘K, a group's `+`), gpui side: a square popup hung under the
+//! focused group's `+` (or the top of its panes) with one search field, the ranked rows (QUICK
+//! OPEN, TABS, WORKTREES, COMMANDS) and, beside an agent row, the account submenu. The model is
+//! `twenty2nd_core::launcher`, kept by the workspace core as `core.launcher`; every step goes
+//! through the core's commands, which rank before they act:
+//! - typing → `WorkspaceCore::launcher_set_query`;
+//! - ↑ ↓ Tab, → at the caret's end, ← (and → / ← while the submenu is open), Esc →
+//!   `launcher_key`;
+//! - Enter → `launcher_accept`; a click → `launcher_outcome`.
+//!
+//! What they return ([`Effects`]) goes to the shell ([`LauncherEvent`]), which applies it.
+//! The shell mounts this view only while `WorkspaceCore::launcher_live` (a dialog or an
+//! accounts band closes it), and focuses its field on `Effects::open_launcher`. An outside
+//! click (not on the `+` it hangs under: that is the button's own toggle) and the window
+//! losing the keyboard close it. Keys never reach a terminal: the field has them.
+//!
+//! Look (decision 11): `card` with `rule` hairlines; the selected row is `selection` with a
+//! 2 pt `fg` edge; hints, details and the footer `faint`; colour only in the agent badges and
+//! an account's status in the submenu.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+};
+use twenty2nd_accounts::Tool;
+use twenty2nd_core::accounts::view::picker_rows;
+use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
+use twenty2nd_core::launcher::{pick_of, LauncherKey, Outcome, Row, Section, WIDTH};
+use twenty2nd_core::workspace::Effects;
+use twenty2nd_design::fonts::{cap_text, chrome_size, ui_text_size};
+use twenty2nd_design::icons::Icon;
+use twenty2nd_design::status::BadgeKind;
+use twenty2nd_design::theme::t;
+use twenty2nd_design::tokens::{FONT_BODY_SIZE, FONT_CAP_SIZE, FONT_CAP_TRACKING};
+
+use crate::badge::{badge, badge_width};
+use crate::color::hsla;
+use crate::fonts::MONO;
+use crate::kit::icon;
+use crate::kit::measure::GpuiMeasure;
+use crate::kit::text_field::{self, FieldEvent, NavKey, TextField};
+use crate::shared_core::SharedCore;
+
+/// The account submenu's width.
+pub const SUB_WIDTH: f32 = 248.0;
+const PAD: f32 = 12.0;
+pub const ROW_H: f32 = 26.0;
+pub const HEAD_H: f32 = 24.0;
+const FIELD_H: f32 = 22.0;
+/// The list scrolls past this height.
+const LIST_MAX_H: f32 = 312.0;
+/// A click this close to an agent row's right edge is on its `›`.
+const CHEVRON_ZONE: f32 = 36.0;
+pub const PLACEHOLDER: &str = "Search tabs, worktrees, commands";
+
+/// The key context of the popup.
+pub const CONTEXT: &str = "Launcher";
+
+/// What the launcher asks of the shell: apply these effects (a pick ran, or it closed).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LauncherEvent {
+    Applied(Effects),
+}
+
+pub struct LauncherView {
+    core: SharedCore,
+    field: Entity<TextField>,
+    scroll: ScrollHandle,
+    /// The popup and the submenu as last drawn (window coordinates).
+    popup: Rect,
+    sub: Rect,
+    /// Closes the launcher when the window loses the keyboard (made on the first render).
+    activation: Option<Subscription>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<LauncherEvent> for LauncherView {}
+
+/// One element of the list: a section caption or row `i`.
+enum Item {
+    Head(Section),
+    Row(usize),
+}
+
+impl LauncherView {
+    pub fn new(core: SharedCore, cx: &mut Context<Self>) -> Self {
+        let field = cx.new(|cx| TextField::new(cx, PLACEHOLDER));
+        let sub = cx.subscribe(&field, |this: &mut Self, field, ev: &FieldEvent, cx| {
+            let caret_at_end = field.read(cx).caret_at_end();
+            this.field_event(ev, caret_at_end, cx);
+        });
+        LauncherView {
+            core,
+            field,
+            scroll: ScrollHandle::new(),
+            popup: Rect::NOTHING,
+            sub: Rect::NOTHING,
+            activation: None,
+            _subs: vec![sub],
+        }
+    }
+
+    /// The search field (tests type into it; the shell focuses it).
+    pub fn field(&self) -> &Entity<TextField> {
+        &self.field
+    }
+
+    /// The popup and the submenu as last drawn (`Rect::NOTHING` when not shown).
+    pub fn rects(&self) -> (Rect, Rect) {
+        (self.popup, self.sub)
+    }
+
+    /// The core opened (or moved) the launcher: an empty query, the field has the keyboard.
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| f.set_text("", cx));
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        let handle = self.field.read(cx).focus_handle();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn applied(&mut self, fx: Effects, cx: &mut Context<Self>) {
+        cx.emit(LauncherEvent::Applied(fx));
+        cx.notify();
+    }
+
+    fn key(&mut self, key: LauncherKey, caret_at_end: bool, cx: &mut Context<Self>) {
+        let fx = self.core.with_mut(|c| c.launcher_key(key, caret_at_end));
+        self.applied(fx, cx);
+    }
+
+    fn field_event(&mut self, ev: &FieldEvent, caret_at_end: bool, cx: &mut Context<Self>) {
+        match ev {
+            FieldEvent::Changed(q) => {
+                self.core.with_mut(|c| c.launcher_set_query(q));
+                cx.notify();
+            }
+            // Enter acts on what is listed now: the core ranks for the typed query first.
+            FieldEvent::Submitted { .. } => {
+                let fx = self.core.with_mut(|c| c.launcher_accept());
+                self.applied(fx, cx);
+            }
+            FieldEvent::Escaped => self.key(LauncherKey::Escape, true, cx),
+            FieldEvent::Nav(k) => {
+                let key = match k {
+                    NavKey::Up => LauncherKey::Up,
+                    NavKey::Down => LauncherKey::Down,
+                    NavKey::Left => LauncherKey::Left,
+                    NavKey::Right => LauncherKey::Right,
+                    NavKey::Tab => LauncherKey::Tab,
+                };
+                self.key(key, caret_at_end, cx);
+            }
+        }
+    }
+
+    /// While the submenu is open ← and → are the launcher's, wherever the caret is.
+    fn sub_arrow(&mut self, key: LauncherKey, cx: &mut Context<Self>) -> bool {
+        let open = self
+            .core
+            .with(|c| c.launcher.as_ref().is_some_and(|l| l.submenu_open()));
+        if open {
+            self.key(key, true, cx);
+        }
+        open
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        let open = self.core.with(|c| c.launcher.is_some());
+        if open {
+            self.key(LauncherKey::Escape, true, cx);
+        }
+    }
+
+    /// A press outside the popup and the submenu closes it, except on the `+` it hangs
+    /// under (that button toggles it itself).
+    fn pressed_outside(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let p = Pos2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        let anchor = self.core.with(|c| c.launcher.as_ref().map(|l| l.anchor()));
+        let Some(anchor) = anchor else {
+            return;
+        };
+        if self.popup.contains(p) || self.sub.contains(p) || anchor.contains(p) {
+            return;
+        }
+        self.close(cx);
+    }
+
+    /// The pointer moved onto row `i`: it is selected, and an agent row opens its submenu.
+    fn hover_row(&mut self, i: usize, cx: &mut Context<Self>) {
+        let changed = self.core.with_mut(|c| {
+            let rows = c.launcher_rows();
+            let input = c.launcher_input();
+            let l = c.launcher.as_mut()?;
+            let before = (l.selected(), l.sub_row());
+            l.select(i);
+            match rows.get(i).and_then(|r| r.tool) {
+                Some(_) if l.sub_row() != Some(i) => l.open_sub(i, &rows, &input),
+                Some(_) => {}
+                None => l.close_sub(),
+            }
+            Some(before != (l.selected(), l.sub_row()))
+        });
+        if changed == Some(true) {
+            cx.notify();
+        }
+    }
+
+    fn click_row(&mut self, i: usize, on_chevron: bool, cx: &mut Context<Self>) {
+        let fx = self.core.with_mut(|c| {
+            let rows = c.launcher_rows();
+            let input = c.launcher_input();
+            let row = rows.get(i)?;
+            if on_chevron && row.tool.is_some() {
+                let l = c.launcher.as_mut()?;
+                l.select(i);
+                l.open_sub(i, &rows, &input);
+                return Some(Effects::default());
+            }
+            let pick = pick_of(row);
+            Some(c.launcher_outcome(Some(Outcome::Pick(pick))))
+        });
+        if let Some(fx) = fx {
+            self.applied(fx, cx);
+        }
+    }
+
+    fn hover_sub(&mut self, i: usize, cx: &mut Context<Self>) {
+        let changed = self.core.with_mut(|c| {
+            let l = c.launcher.as_mut()?;
+            (l.sub_selected().map(|s| s.1) != Some(i)).then(|| l.set_sub_selected(i))
+        });
+        if changed.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn click_sub(&mut self, i: usize, cx: &mut Context<Self>) {
+        let fx = self.core.with_mut(|c| {
+            let input = c.launcher_input();
+            let pick = c.launcher.as_ref()?.pick_sub(i, &input)?;
+            Some(c.launcher_outcome(Some(Outcome::Pick(pick))))
+        });
+        if let Some(fx) = fx {
+            self.applied(fx, cx);
+        }
+    }
+}
+
+/// A caption (section title, submenu title): `cap` letters, tracked, `dim`.
+fn caption(text: &str, width: f32) -> gpui::Div {
+    let theme = t();
+    let tracking = FONT_CAP_TRACKING;
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(HEAD_H))
+        .px(px(PAD))
+        .flex()
+        .items_center()
+        .font_family(MONO)
+        .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
+        .text_color(hsla(theme.dim))
+        .children(
+            cap_text(text)
+                .chars()
+                .map(move |c| div().mr(px(tracking)).child(c.to_string())),
+        )
+}
+
+/// A row's background: the active row is `selection` with a 2 pt `fg` edge.
+fn row_bg(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let theme = t();
+    let surface = hsla(theme.surface);
+    if active {
+        d.bg(hsla(theme.selection)).child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(2.))
+                .h_full()
+                .bg(hsla(theme.fg)),
+        )
+    } else {
+        d.hover(move |s| s.bg(surface))
+    }
+}
+
+fn body_size() -> f32 {
+    chrome_size(FONT_BODY_SIZE, ui_text_size())
+}
+
+impl Render for LauncherView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = t();
+        if self.activation.is_none() {
+            self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.close(cx);
+                }
+            }));
+        }
+        let viewport = window.viewport_size();
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(f32::from(viewport.width), f32::from(viewport.height)),
+        );
+        let state = self.core.with_mut(|c| {
+            let rows = c.launcher_rows();
+            let input = c.launcher_input();
+            let l = c.launcher.as_mut()?;
+            let reveal = l.reveal_take();
+            Some((
+                l.anchor(),
+                l.selected(),
+                l.sub_row(),
+                l.sub_selected(),
+                reveal,
+                rows,
+                input,
+            ))
+        });
+        let Some((anchor, selected, sub_row, sub_selected, reveal, rows, input)) = state else {
+            self.popup = Rect::NOTHING;
+            self.sub = Rect::NOTHING;
+            return div().into_any_element();
+        };
+        // Typing never leaves the field while the launcher is open.
+        let handle = self.field.read(cx).focus_handle();
+        if !handle.is_focused(window) && window.is_window_active() {
+            window.focus(&handle, cx);
+        }
+
+        let width = WIDTH.min(screen.width() - 16.0);
+        let x = anchor
+            .min
+            .x
+            .min(screen.max.x - width - 8.0)
+            .max(screen.min.x + 8.0);
+        let y = anchor.max.y + 2.0;
+        let list_h = LIST_MAX_H.min((screen.max.y - y - 110.0).max(ROW_H * 3.0));
+
+        // The list: captions and rows, with each row's offset in it.
+        let mut items = Vec::new();
+        let mut offsets = Vec::new();
+        let mut content_h = 0.0;
+        let mut last = None;
+        for (i, row) in rows.iter().enumerate() {
+            if last != Some(row.section) {
+                last = Some(row.section);
+                items.push(Item::Head(row.section));
+                content_h += HEAD_H;
+            }
+            offsets.push((items.len(), content_h));
+            items.push(Item::Row(i));
+            content_h += ROW_H;
+        }
+        if rows.is_empty() {
+            content_h = ROW_H;
+        }
+        if reveal && sub_row.is_none() {
+            if let Some((item, _)) = offsets.get(selected) {
+                self.scroll.scroll_to_item(*item);
+            }
+        }
+        let list_top = y + PAD + FIELD_H + (PAD - 2.0) + 1.0;
+        let shown_h = content_h.min(list_h);
+        let popup_h = list_top - y + shown_h + 1.0 + ROW_H;
+        self.popup = Rect::from_min_size(pos2(x, y), vec2(width, popup_h));
+
+        let measure = GpuiMeasure(window);
+        let mut list = div()
+            .id("launcher-list")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .max_h(px(list_h))
+            .w(px(width));
+        for item in &items {
+            match item {
+                Item::Head(s) => list = list.child(caption(s.title(), width)),
+                Item::Row(i) => {
+                    let active = selected == *i || sub_row == Some(*i);
+                    list = list.child(self.row(*i, &rows[*i], width, active, &measure, cx));
+                }
+            }
+        }
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .h(px(ROW_H))
+                    .px(px(PAD))
+                    .flex()
+                    .items_center()
+                    .text_size(px(body_size()))
+                    .text_color(hsla(theme.faint))
+                    .child("No match"),
+            );
+        }
+        let footer = if sub_row.is_some() {
+            "↑↓ move   ↵ run with account   ← back   esc close"
+        } else {
+            "↑↓ move   ↵ open   → account   esc close"
+        };
+        let rule = hsla(theme.rule);
+        let popup = div()
+            .id("launcher")
+            .debug_selector(|| "launcher".to_owned())
+            .key_context(CONTEXT)
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.card))
+            .border_1()
+            .border_color(rule)
+            .occlude()
+            .font_family(MONO)
+            .capture_action(cx.listener(|this, _: &text_field::Left, _, cx| {
+                if this.sub_arrow(LauncherKey::Left, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_field::Right, _, cx| {
+                if this.sub_arrow(LauncherKey::Right, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down_out(cx.listener(Self::pressed_outside))
+            .child(
+                div()
+                    .debug_selector(|| "launcher-field".to_owned())
+                    .mt(px(PAD))
+                    .mx(px(PAD))
+                    .h(px(FIELD_H))
+                    .flex()
+                    .items_center()
+                    .child(self.field.clone()),
+            )
+            .child(div().h(px(PAD - 2.0)))
+            .child(div().h(px(1.)).bg(rule))
+            .child(list)
+            .child(div().h(px(1.)).bg(rule))
+            .child(
+                div()
+                    .h(px(ROW_H))
+                    .px(px(PAD))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
+                    .text_color(hsla(theme.faint))
+                    .child(footer),
+            );
+
+        let mut out = div().absolute().top_0().left_0().size_full().child(popup);
+        self.sub = Rect::NOTHING;
+        if let (Some((tool, sub_sel)), Some(row)) = (sub_selected, sub_row) {
+            if let Some(state) = input.tools.iter().find(|s| s.tool == tool) {
+                let choices = picker_rows(state);
+                let row_y = offsets.get(row).map_or(y, |(_, off)| {
+                    list_top + off + f32::from(self.scroll.offset().y)
+                });
+                let right = self.popup.max.x + 2.0;
+                let sx = if right + SUB_WIDTH <= screen.max.x - 4.0 {
+                    right
+                } else {
+                    (self.popup.min.x - 2.0 - SUB_WIDTH).max(screen.min.x + 4.0)
+                };
+                let sub_h = HEAD_H + ROW_H * choices.len() as f32;
+                let sy = (row_y - 1.0)
+                    .min(screen.max.y - sub_h - 4.0)
+                    .max(screen.min.y + 4.0);
+                self.sub = Rect::from_min_size(pos2(sx, sy), vec2(SUB_WIDTH, sub_h));
+                let title = match tool {
+                    Tool::Claude => "CLAUDE ACCOUNT",
+                    Tool::Codex => "CODEX ACCOUNT",
+                };
+                let mut sub = div()
+                    .id("launcher-sub")
+                    .debug_selector(|| "launcher-sub".to_owned())
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .w(px(SUB_WIDTH))
+                    .flex()
+                    .flex_col()
+                    .bg(hsla(theme.card))
+                    .border_1()
+                    .border_color(rule)
+                    .occlude()
+                    .font_family(MONO)
+                    .child(caption(title, SUB_WIDTH));
+                for (i, choice) in choices.iter().enumerate() {
+                    let name = format!("launcher-sub-{i}");
+                    let d = div()
+                        .id(SharedString::from(name.clone()))
+                        .debug_selector(move || name.clone())
+                        .relative()
+                        .h(px(ROW_H))
+                        .px(px(PAD))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(body_size()))
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_sub(i, cx)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.click_sub(i, cx)))
+                        .child(div().w(px(14.)).when(choice.selected, |d| {
+                            d.child(icon(Icon::Check, 13.0, hsla(theme.fg)))
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(hsla(theme.fg))
+                                .child(choice.text.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(SUB_WIDTH * 0.4))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(hsla(choice.detail_color))
+                                .child(choice.detail.clone()),
+                        );
+                    sub = sub.child(row_bg(d, sub_sel == i));
+                }
+                out = out.child(sub);
+            }
+        }
+        out.into_any_element()
+    }
+}
+
+impl LauncherView {
+    /// One list row: icon, label, detail, badge, shortcut hint and (agent rows) the `›`.
+    fn row(
+        &self,
+        i: usize,
+        row: &Row,
+        width: f32,
+        active: bool,
+        measure: &GpuiMeasure,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = t();
+        let ink = hsla(if active { theme.fg } else { theme.dim });
+        let name = format!("launcher-row-{i}");
+        let tool = row.tool.is_some();
+        let faint = hsla(theme.faint);
+        let mut d = div()
+            .id(SharedString::from(name.clone()))
+            .debug_selector(move || name.clone())
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(ROW_H))
+            .px(px(PAD))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .text_size(px(body_size()))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_row(i, cx)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                let right = this.popup.max.x - 1.0;
+                let at = f32::from(ev.position().x);
+                this.click_row(i, tool && at > right - CHEVRON_ZONE, cx);
+            }))
+            .child(div().w(px(14.)).child(icon(row.entry.icon, 13.0, ink)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(hsla(theme.fg))
+                    .child(row.entry.label.clone()),
+            );
+        if !row.entry.detail.is_empty() {
+            d = d.child(
+                div()
+                    .flex_none()
+                    .max_w(px(width * 0.4))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(faint)
+                    .child(row.entry.detail.clone()),
+            );
+        }
+        if let Some(state) = row.entry.state {
+            let kind = BadgeKind::Agent(state);
+            let w = badge_width(measure, theme, &kind);
+            d = d.child(badge(&kind, theme, w).flex_none());
+        }
+        if !row.entry.hint.is_empty() {
+            d = d.child(
+                div()
+                    .flex_none()
+                    .text_color(faint)
+                    .child(row.entry.hint.clone()),
+            );
+        }
+        if tool {
+            d = d.child(icon(Icon::ChevronRight, 13.0, ink));
+        }
+        row_bg(d, active).into_any_element()
+    }
+}

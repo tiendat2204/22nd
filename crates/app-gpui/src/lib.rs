@@ -5,11 +5,13 @@
 pub mod app;
 pub mod badge;
 pub mod color;
+pub mod find_bar;
 pub mod fonts;
 pub mod gate_view;
 pub mod ime_probe;
 pub mod keymap;
 pub mod kit;
+pub mod launcher;
 pub mod menu;
 pub mod palette;
 pub mod popover;
