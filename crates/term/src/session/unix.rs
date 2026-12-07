@@ -657,7 +657,7 @@ impl Session {
     /// `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        lock(&self.term).resize(Dims::from(size));
+        search::resize_counted(&mut lock(&self.term), &self.scrolled, Dims::from(size));
         set_winsize(self.master_fd(), size).context("resize pty")?;
         Ok(())
     }
@@ -1325,6 +1325,77 @@ mod tests {
             assert!(!s.jump_prompt(1));
             assert_eq!(offset(&s), 0);
             assert!(s.prompt_lines().is_empty());
+        }
+
+        fn size(rows: u16) -> Size {
+            Size { cols: 80, rows }
+        }
+
+        /// A shorter screen pushes rows into history (the cursor is at the bottom): marks keep
+        /// their rows, and jumps still land on them.
+        #[test]
+        fn resize_shrink_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(10)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+            assert!(s.jump_prompt(1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A taller screen pulls rows back from history.
+        #[test]
+        fn resize_grow_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(40)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn repeated_resizes_do_not_drift() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            for _ in 0..5 {
+                s.resize(size(10)).unwrap();
+                s.resize(size(37)).unwrap();
+                s.resize(size(3)).unwrap();
+                s.resize(size(24)).unwrap();
+            }
+            assert_eq!(s.prompt_lines(), vec![-129, -28, 23]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A shell redraws its prompt (and sends 133;A again) after a resize: the earlier marks
+        /// stay.
+        #[test]
+        fn resize_and_resent_mark_keep_earlier_marks() {
+            let s = sh(
+                r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; while read -r x; do printf '\r\033]133;A\007P3b '; done",
+            );
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(5)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the redrawn prompt", || {
+                s.screen()
+                    .cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .contains("P3b")
+            });
+            assert_eq!(s.prompt_lines(), vec![-148, -47, 4]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
         }
 
         /// The scrollback size is read once per process: the body runs in a child test process

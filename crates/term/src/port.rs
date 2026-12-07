@@ -275,7 +275,7 @@ impl<P: PtyPort> PortSession<P> {
     /// Resize both the emulator grid and the pseudoconsole. `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        lock(&self.term).resize(Dims::from(size));
+        search::resize_counted(&mut lock(&self.term), &self.scrolled, Dims::from(size));
         self.port.resize(size).context("resize pty")
     }
 
