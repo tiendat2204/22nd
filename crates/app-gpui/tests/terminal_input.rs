@@ -459,6 +459,112 @@ fn drag_copies_the_selection_with_copy_on_select() {
     assert_eq!(written(&h, id), b"");
 }
 
+/// G4: a double-click selects the word under the pointer (a path whole), ⌘C copies it, and
+/// with Copy on selection the release copies it; no bytes reach the session.
+#[test]
+fn double_click_selects_a_word() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["cat ~/src/a-b.rs:12 (https://x.io/a?b=1)"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 9, 0);
+    h.multi_click(x, y, 2);
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text().as_deref(), Some("~/src/a-b.rs:12"));
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 25, 0);
+    h.multi_click(x, y, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    // A single click still clears it and copies nothing.
+    h.set_clipboard("kept");
+    h.multi_click(x, y, 1);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a triple-click selects the logical line, soft-wrapped rows joined.
+#[test]
+fn triple_click_selects_the_line() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let long = "x".repeat(80);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["before", &long, "tail end", "after"], 0);
+        s.wrapped[1] = true;
+    });
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 2, 2);
+    h.multi_click(x, y, 3);
+    assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    // A fourth click (AppKit keeps counting) still selects the line.
+    h.set_clipboard("kept");
+    h.multi_click(x, y, 4);
+    assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a word selection dropped mid-drag (here the program switched to the alternate
+/// screen, which no selection survives) comes back by words from the press cell as the
+/// drag goes on, not as a character selection.
+#[test]
+fn a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let rows = ["alpha beta gamma", "delta epsilon"];
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&rows, 0));
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 7, 0);
+    h.multi_click(x, y, 1);
+    h.press(x, y, 2);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&rows, 0);
+        s.alt_screen = true;
+    });
+    let (tx, ty) = cell_center(&mut h, &view, 8, 1);
+    h.move_pressed(tx, ty);
+    h.release(tx, ty, 2);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some(
+            "beta gamma
+delta epsilon"
+        )
+    );
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a drag from a double-click extends by whole words, from a triple-click by lines.
+#[test]
+fn drag_after_a_double_click_extends_by_words() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["alpha beta gamma", "delta epsilon"], 0)
+    });
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let from = cell_center(&mut h, &view, 7, 0);
+    let to = cell_center(&mut h, &view, 8, 1);
+    h.drag_after_clicks(from, to, 2);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some("beta gamma\ndelta epsilon")
+    );
+    let to = cell_center(&mut h, &view, 1, 0);
+    h.drag_after_clicks(from, to, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("alpha beta"));
+    let to = cell_center(&mut h, &view, 0, 1);
+    h.drag_after_clicks(from, to, 3);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some("alpha beta gamma\ndelta epsilon")
+    );
+}
+
 #[test]
 fn copy_after_scrolling_takes_the_selected_text() {
     let mut h = Harness::new();

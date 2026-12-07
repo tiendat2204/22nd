@@ -171,6 +171,24 @@ fn a_click_in_the_pane_leaves() {
     assert!(!copying(&mut h, &view));
 }
 
+/// G4 with F3: the first click of a double-click leaves copy mode, and the second selects
+/// the word as the mouse selection (drawn, since copy mode no longer owns the overlay).
+#[test]
+fn a_double_click_in_copy_mode_leaves_it_and_selects_the_word() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h, &["hello world"], (0, 0));
+    let (origin, cell) = h.read_entity(&view, |v| (v.origin(), v.cell().expect("measured")));
+    h.multi_click(
+        f32::from(origin.x) + cell.w * 7.5,
+        f32::from(origin.y) + cell.h * 0.5,
+        2,
+    );
+    assert!(!copying(&mut h, &view));
+    let text = h.read_entity(&view, |v| v.state().selection.as_ref().map(|s| s.text()));
+    assert_eq!(text.as_deref(), Some("world"));
+    assert_eq!(written(&h, id), b"");
+}
+
 #[test]
 fn losing_the_focus_leaves() {
     let mut h = Harness::new();
