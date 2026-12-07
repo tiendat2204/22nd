@@ -79,35 +79,53 @@ pub fn activity_rows(items: Vec<ActivityItem>, now: f64) -> Vec<ActivityRow> {
         .collect()
 }
 
-/// What the Activity mode keeps: whether it is on and the highlighted row (by session, with
-/// its last index for when that row leaves the list).
+/// What the Activity mode keeps: whether it is on, the highlighted row (by session, with its
+/// last index for when that row leaves the list), and whether the mode shows a sidebar the
+/// user hid (⌘B): then `layout.sidebar_hidden` stays as the user left it (and is saved so),
+/// and leaving the mode hides it again.
 #[derive(Debug, Default)]
 pub struct ActivityState {
     on: bool,
     highlight: Option<SessionId>,
     index: usize,
+    shows_sidebar: bool,
 }
 
 impl WorkspaceCore {
-    /// ⌘.: enter or leave Activity mode (only with `Features::activity`). Entering shows a
-    /// hidden sidebar (the list lives there) and highlights the top row.
+    /// ⌘.: enter or leave Activity mode (only with `Features::activity`). Entering highlights
+    /// the top row and shows a sidebar hidden with ⌘B (for the mode only); ⌘. while in the
+    /// mode with the sidebar hidden shows it again instead of leaving.
     pub fn toggle_activity(&mut self) {
         if !self.features.activity {
             return;
         }
         if self.activity.on {
-            self.leave_activity();
+            if self.sidebar_hidden() {
+                self.activity.shows_sidebar = true;
+            } else {
+                self.leave_activity();
+            }
             return;
         }
         self.activity = ActivityState {
             on: true,
             highlight: None,
             index: 0,
+            shows_sidebar: self.layout.sidebar_hidden,
         };
-        if self.layout.sidebar_hidden {
-            self.layout.sidebar_hidden = false;
-            self.mark_changed();
-        }
+    }
+
+    /// The Activity mode shows the sidebar although the user hid it.
+    pub(crate) fn activity_shows_sidebar(&self) -> bool {
+        self.activity_mode() && self.activity.shows_sidebar
+    }
+
+    /// ⌘B in the mode while it shows a hidden sidebar: hide it again (the user's choice
+    /// stands as saved). True when this was the case.
+    pub(crate) fn activity_hide_sidebar(&mut self) -> bool {
+        let shown = self.activity_shows_sidebar();
+        self.activity.shows_sidebar = false;
+        shown
     }
 
     /// The sidebar shows the Activity list.
@@ -115,7 +133,7 @@ impl WorkspaceCore {
         self.features.activity && self.activity.on
     }
 
-    /// Esc: back to the worktree list.
+    /// Esc: back to the worktree list (a sidebar the mode showed is hidden again).
     pub fn leave_activity(&mut self) {
         self.activity = ActivityState::default();
     }
@@ -202,7 +220,7 @@ impl WorkspaceCore {
     /// A click on (or Enter at) session `id`'s row: select its worktree, group, tab and pane,
     /// and highlight the row. Activity mode stays on. False for a session no pane shows.
     pub fn activity_open(&mut self, id: SessionId) -> bool {
-        if !self.focus_session_pane(id) {
+        if !self.focus_session(id) {
             return false;
         }
         let rows = self.activity_list(0.0);
@@ -210,40 +228,6 @@ impl WorkspaceCore {
             self.activity.index = i;
         }
         self.activity.highlight = Some(id);
-        true
-    }
-
-    /// Focus the pane showing session `id`, in whatever worktree.
-    // TODO(N2): replace with `focus_session` (the one entry point) once N2 merges.
-    fn focus_session_pane(&mut self, id: SessionId) -> bool {
-        if is_provisional(id) {
-            return false;
-        }
-        let found = self.layout.worktrees.iter().find_map(|(path, wt)| {
-            wt.groups().into_iter().find_map(|g| {
-                g.tabs.iter().enumerate().find_map(|(i, t)| {
-                    t.leaves()
-                        .into_iter()
-                        .find(|(_, s)| *s == id)
-                        .map(|(pane, _)| (path.clone(), g.id, i, pane))
-                })
-            })
-        });
-        let Some((path, group, tab, pane)) = found else {
-            return false;
-        };
-        if self.changes.is_some() {
-            self.close_changes();
-        }
-        self.select(&path);
-        if let Some(wt) = self.layout.worktrees.get_mut(&path) {
-            wt.focused = group;
-            if let Some(g) = wt.group_mut(group) {
-                g.active = tab;
-            }
-        }
-        self.focus_pane(group, pane);
-        self.mark_changed();
         true
     }
 }

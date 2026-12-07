@@ -142,6 +142,45 @@ fn rows_ordered_by_urgency() {
     assert_eq!(order, [a, e, b]);
 }
 
+/// Wait (real time, ≤ 15 s) until the PTYs have seen at least one write; all of them.
+fn wait_writes(h: &mut Harness) -> Vec<Vec<u8>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while writes(h).is_empty() && std::time::Instant::now() < deadline {
+        h.advance_synced(Duration::from_millis(5));
+    }
+    writes(h)
+}
+
+/// Writes to `id`'s PTY so far.
+fn writes_to(h: &Harness, id: SessionId) -> Vec<u8> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Write(s, b) if s == id => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Type `s` and wait until `id`'s PTY has it.
+fn type_into(h: &mut Harness, s: &str, id: SessionId) {
+    let before = writes_to(h, id).len();
+    h.type_text(s);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while writes_to(h, id).len() < before + s.len() && std::time::Instant::now() < deadline {
+        h.advance_synced(Duration::from_millis(5));
+    }
+    assert!(
+        writes_to(h, id).ends_with(s.as_bytes()),
+        "{s:?} typed into session {id}"
+    );
+}
+
+/// Enter (and a click on a row) jumps to the pane in whatever worktree and hands it the
+/// keys, so a blocked prompt can be answered at once; the mode stays; ⌘. or a press on the
+/// list gives the list the keys back.
 #[test]
 fn enter_focuses_pane_across_worktrees() {
     let (mut h, a, b) = two_worktrees();
@@ -151,20 +190,27 @@ fn enter_focuses_pane_across_worktrees() {
     h.keys("enter");
     assert_eq!(focused(&mut h), (PathBuf::from("/r/app"), a));
     assert!(mode(&mut h), "still in Activity");
+    assert!(writes(&h).is_empty(), "Enter itself reached no terminal");
+    type_into(&mut h, "y", a);
+    // ⌘. in the mode gives the list the keys back (it does not leave).
+    h.keys("cmd-.");
+    assert!(mode(&mut h));
     h.keys("down");
     assert_eq!(h.core(|c| c.activity_highlight()), Some(b));
     h.keys("enter");
     assert_eq!(focused(&mut h), (PathBuf::from("/r/app-x"), b));
-    h.keys("up");
-    assert_eq!(h.core(|c| c.activity_highlight()), Some(a));
-    // A click on a row does the same.
+    type_into(&mut h, "x", b);
+    // A click on a row does the same as Enter.
     h.click_on(row(a));
     assert_eq!(focused(&mut h), (PathBuf::from("/r/app"), a));
     assert!(mode(&mut h));
-    // The keys stay with the list after a click.
+    type_into(&mut h, "z", a);
+    // A press on the list (not a row) gives it the keys.
+    h.click_on("activity-head");
     h.keys("down");
     assert_eq!(h.core(|c| c.activity_highlight()), Some(b));
-    assert!(writes(&h).is_empty(), "no key reached a terminal");
+    assert_eq!(writes_to(&h, a), b"yz");
+    assert_eq!(writes_to(&h, b), b"x");
 }
 
 #[test]
@@ -178,13 +224,108 @@ fn esc_leaves_activity_mode() {
     assert!(writes(&h).is_empty(), "that Esc never reached a terminal");
     // The keyboard is back on the focused pane: typing goes to it.
     h.type_text("x");
-    h.wait_core("the typed key", |_| true);
-    let w = writes(&h);
+    let w = wait_writes(&mut h);
     assert_eq!(w.concat(), b"x", "typed into the pane");
     assert_eq!(focused(&mut h).1, b);
     // A second Esc does nothing more to the shell (the mode stays off).
     h.keys("escape");
     assert!(!mode(&mut h));
+}
+
+/// In the mode, a click on a terminal gives it the keys: Esc then goes to its program and
+/// the mode stays.
+#[test]
+fn esc_reaches_the_terminal_after_a_terminal_click() {
+    let (mut h, _a, b) = two_worktrees();
+    h.keys("cmd-.");
+    let pane = h
+        .frame()
+        .panes
+        .iter()
+        .find(|p| p.session == b)
+        .expect("b is drawn")
+        .body;
+    h.click_rect(pane);
+    h.keys("escape");
+    let w = wait_writes(&mut h);
+    assert_eq!(w.concat(), b"\x1b", "Esc went to the terminal");
+    assert!(mode(&mut h), "the mode stays");
+}
+
+/// ⌘. while the launcher has the keys: the mode is on but the list waits; once the launcher
+/// closes the list has them.
+#[test]
+fn list_takes_the_keys_once_the_launcher_closes() {
+    let (mut h, a, b) = two_worktrees();
+    h.keys("cmd-t");
+    assert!(h.core(|c| c.launcher.is_some()));
+    // The palette's "Show or hide activity" (the chord is held while the launcher is open).
+    h.core_mut(|c| c.toggle_activity());
+    assert!(mode(&mut h));
+    h.keys("escape");
+    assert!(h.core(|c| c.launcher.is_none()), "Esc closed the launcher");
+    assert_eq!(h.core(|c| c.activity_highlight()), Some(a));
+    h.keys("down");
+    assert_eq!(
+        h.core(|c| c.activity_highlight()),
+        Some(b),
+        "the list has the keys"
+    );
+    assert!(writes(&h).is_empty());
+}
+
+/// ⌘B hides the sidebar in the mode; ⌘. shows it again instead of leaving. Leaving hides a
+/// sidebar the mode showed; the user's ⌘B choice is what the layout keeps.
+#[test]
+fn cmd_period_unhides_a_sidebar_hidden_in_the_mode() {
+    use twenty2nd_core::commands::Command;
+    let mut h = rig();
+    h.command(Command::ToggleSidebar);
+    assert!(h.core(|c| c.sidebar_hidden()));
+    h.keys("cmd-.");
+    assert!(mode(&mut h));
+    assert!(h.has_element("activity"), "shown for the mode");
+    assert!(h.core(|c| c.layout.sidebar_hidden), "not saved as shown");
+    h.command(Command::ToggleSidebar);
+    assert!(!h.has_element("activity"));
+    h.keys("cmd-.");
+    assert!(mode(&mut h), "⌘. shows it, not leaves");
+    assert!(h.has_element("activity"));
+    h.keys("escape");
+    assert!(!mode(&mut h));
+    assert!(h.core(|c| c.sidebar_hidden()), "hidden again");
+}
+
+/// ↓ through a list taller than the sidebar keeps the highlight on screen.
+#[test]
+fn highlight_scrolls_into_view() {
+    use twenty2nd_core::commands::Command;
+    let mut h = rig();
+    h.resize(1280.0, 420.0);
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        h.command(Command::NewTab);
+        h.wait_core("the tab's shell", |c| c.pending_spawns.is_empty());
+        h.settle();
+        ids.push(focused(&mut h).1);
+    }
+    for id in &ids {
+        set(&mut h, *id, ProgramState::Blocked, Some("Allow?"));
+    }
+    let last = *ids.last().unwrap();
+    wait_status(&mut h, last, PaneStatus::Waiting);
+    h.keys("cmd-.");
+    for _ in 0..ids.len() {
+        h.keys("down");
+    }
+    let hl = h.core(|c| c.activity_highlight()).unwrap();
+    let list = h.bounds_of("activity-list");
+    let r = h.bounds_of(row(hl));
+    assert!(
+        r.origin.y >= list.origin.y
+            && r.origin.y + r.size.height <= list.origin.y + list.size.height + gpui::px(0.5),
+        "highlighted row {r:?} inside the list {list:?}"
+    );
 }
 
 #[test]
@@ -227,7 +368,25 @@ fn activity_pairs_meet_4_5() {
     use twenty2nd_design::theme::{contrast, dark, light};
     for theme in [dark(), light()] {
         let pairs = twenty2nd_gpui::activity_view::contrast_pairs(theme);
-        assert!(pairs.len() >= 6, "every Activity text pair is listed");
+        let names: Vec<&str> = pairs.iter().map(|p| p.0).collect();
+        assert_eq!(
+            names,
+            [
+                "activity caption",
+                "activity esc hint",
+                "activity place",
+                "activity place hovered",
+                "activity place highlighted",
+                "activity message",
+                "activity message hovered",
+                "activity message highlighted",
+                "activity age",
+                "activity age hovered",
+                "activity age highlighted",
+                "activity empty",
+            ],
+            "every Activity text pair is listed"
+        );
         for (name, text, bg) in pairs {
             let ratio = contrast(text, bg);
             assert!(ratio >= 4.5, "{} {name}: {ratio:.2}", theme.name);

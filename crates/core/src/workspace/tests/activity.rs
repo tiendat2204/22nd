@@ -95,20 +95,49 @@ fn toggle_needs_the_feature() {
     r.core.toggle_activity();
     r.core.leave_activity();
     assert!(!r.core.activity_mode());
-    // Turning the feature off leaves the mode too.
+    // Turning the feature off leaves the mode too (it does not come back with it).
     r.core.toggle_activity();
     r.core.set_features(Features::NONE);
+    assert!(!r.core.activity_mode());
+    r.core.set_features(Features::GPUI);
     assert!(!r.core.activity_mode());
 }
 
 #[test]
-fn entering_shows_a_hidden_sidebar() {
+fn entering_shows_a_hidden_sidebar_for_the_mode_only() {
     let mut r = Rig::new();
     r.core.set_features(Features::GPUI);
     r.run(Command::ToggleSidebar);
-    assert!(r.core.layout.sidebar_hidden);
+    assert!(r.core.sidebar_hidden());
     r.core.toggle_activity();
-    assert!(!r.core.layout.sidebar_hidden);
+    assert!(!r.core.sidebar_hidden(), "the mode shows it");
+    assert!(
+        r.core.layout.sidebar_hidden,
+        "the user's ⌘B choice is what is saved"
+    );
+    r.core.leave_activity();
+    assert!(r.core.sidebar_hidden(), "hidden again on leaving");
+    // ⌘B in the mode hides it; ⌘. then shows it again and stays in the mode.
+    r.core.toggle_activity();
+    r.run(Command::ToggleSidebar);
+    assert!(r.core.sidebar_hidden());
+    assert!(r.core.layout.sidebar_hidden);
+    r.run(Command::ToggleActivity);
+    assert!(
+        r.core.activity_mode(),
+        "⌘. shows the sidebar instead of leaving"
+    );
+    assert!(!r.core.sidebar_hidden());
+    r.run(Command::ToggleActivity);
+    assert!(!r.core.activity_mode());
+    assert!(r.core.sidebar_hidden());
+    // A sidebar the user shows (⌘B) while in the mode stays shown after it.
+    r.run(Command::ToggleSidebar);
+    r.core.toggle_activity();
+    r.run(Command::ToggleSidebar);
+    r.run(Command::ToggleSidebar);
+    r.core.leave_activity();
+    assert!(!r.core.sidebar_hidden());
 }
 
 #[test]

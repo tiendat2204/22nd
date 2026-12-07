@@ -318,9 +318,15 @@ pub struct Shell {
     /// The tab being dragged and where it would land (G5b).
     pub(crate) dnd: dnd::DropState,
     /// G7: the Activity list's keyboard focus, and whether the mode was on last frame (on
-    /// entry the list takes the keys; on leaving they go back to the focused pane).
+    /// leaving, keys the list held go back to the focused pane).
     activity_focus: FocusHandle,
     activity_was: bool,
+    /// The list should take the keys on the first frame nothing else holds them (set on
+    /// entry, by ⌘. in the mode and by a press on the list; cleared when a pane takes them).
+    list_wants_keys: bool,
+    /// The rows' scroll, and the highlight it last scrolled to.
+    activity_scroll: gpui::ScrollHandle,
+    activity_scrolled: Option<usize>,
     _subs: Vec<Subscription>,
 }
 
@@ -532,6 +538,9 @@ impl Shell {
             dnd: dnd::DropState::default(),
             activity_focus: cx.focus_handle(),
             activity_was: false,
+            list_wants_keys: false,
+            activity_scroll: gpui::ScrollHandle::new(),
+            activity_scrolled: None,
             _subs: subs,
         }
     }
@@ -662,6 +671,8 @@ impl Shell {
 
     /// A press in session `session`'s pane: it takes the focus (the view took the keyboard).
     fn pane_pressed(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        // G7: the pane took the keys; a pending hand-over to the Activity list is off.
+        self.list_wants_keys = false;
         let hit = self
             .last
             .panes
@@ -756,8 +767,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// G7: an Activity list key or click. Enter and a click focus the row's pane (the mode
-    /// stays, and so do the keys: a click gives them to the list); Esc leaves the mode (the
+    /// G7: an Activity list key or click. Enter and a click on a row jump to the row's pane
+    /// and hand it the keys (so a blocked prompt can be answered at once); the mode stays,
+    /// and ⌘. or a press on the list gives the list the keys back. Esc leaves the mode (the
     /// next frame gives the keys back to the focused pane).
     fn activity_act(
         &mut self,
@@ -766,18 +778,32 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::activity_view::ActivityIntent;
-        self.core.with_mut(|core| match intent {
-            ActivityIntent::Move(dir) => core.activity_move(dir),
-            ActivityIntent::Enter => {
-                core.activity_enter();
+        let jumped = self.core.with_mut(|core| match intent {
+            ActivityIntent::Move(dir) => {
+                core.activity_move(dir);
+                false
             }
-            ActivityIntent::Open(id) => {
-                core.activity_open(id);
+            ActivityIntent::Enter => core.activity_enter(),
+            ActivityIntent::Open(id) => core.activity_open(id),
+            ActivityIntent::Leave => {
+                core.leave_activity();
+                false
             }
-            ActivityIntent::Leave => core.leave_activity(),
+            ActivityIntent::Focus => false,
         });
-        if matches!(intent, ActivityIntent::Open(_)) {
-            window.focus(&self.activity_focus, cx);
+        match intent {
+            ActivityIntent::Focus => {
+                self.list_wants_keys = true;
+            }
+            ActivityIntent::Enter | ActivityIntent::Open(_) if jumped => {
+                // The list lets go; `sync_focus` gives the pane the keys.
+                self.list_wants_keys = false;
+                self.keyboard = None;
+                if self.activity_focus.is_focused(window) {
+                    window.blur(cx);
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -814,10 +840,23 @@ impl Shell {
             cx.propagate();
             return;
         }
+        // G7: ⌘. in Activity mode while a pane has the keys gives them to the list (it
+        // leaves the mode only from the list).
+        if command == Command::ToggleActivity {
+            let (on, hidden) = self.core.with(|c| (c.activity_mode(), c.sidebar_hidden()));
+            if on && !hidden && !self.activity_focus.is_focused(window) {
+                self.list_wants_keys = true;
+                cx.notify();
+                return;
+            }
+        }
         let fx = self.core.with_mut(|core| {
             (core.dialog.is_none() && !core.accounts_band_here())
                 .then(|| core.run_shortcut(command))
         });
+        if command == Command::ToggleActivity && self.core.with(|c| c.activity_mode()) {
+            self.list_wants_keys = true;
+        }
         if let Some(fx) = fx {
             effects::apply(self, fx, window, cx);
         }
@@ -939,22 +978,30 @@ impl Shell {
                 core.activity_mode() && !layout.sidebar_hidden,
             )
         });
-        // G7: entering Activity mode gives the list the keys; leaving it while the list
-        // held them gives them back to the focused pane.
-        if activity && !self.activity_was && free {
-            window.focus(&self.activity_focus, cx);
+        // G7: entering Activity mode asks for the keys for the list; leaving it while the
+        // list held them gives them back to the focused pane.
+        if activity && !self.activity_was {
+            self.list_wants_keys = true;
         }
-        if !activity && self.activity_was && self.activity_focus.is_focused(window) {
-            self.keyboard = None;
-            window.blur(cx);
+        if !activity {
+            self.list_wants_keys = false;
+            if self.activity_was && self.activity_focus.is_focused(window) {
+                self.keyboard = None;
+                window.blur(cx);
+            }
         }
         self.activity_was = activity;
-        let keyboard = free && !(activity && self.activity_focus.is_focused(window)) && {
-            !self.popover.read(cx).is_open()
-                && !self.sidebar.menu_open()
-                && self.ui.menu.is_none()
-                && self.changes.is_none()
-        };
+        let unclaimed = free
+            && !self.popover.read(cx).is_open()
+            && !self.sidebar.menu_open()
+            && self.ui.menu.is_none()
+            && self.changes.is_none();
+        // The list takes them on the first frame nothing else holds them.
+        if activity && self.list_wants_keys && unclaimed {
+            self.list_wants_keys = false;
+            window.focus(&self.activity_focus, cx);
+        }
+        let keyboard = unclaimed && !(activity && self.activity_focus.is_focused(window));
         let focused = layout
             .groups
             .iter()
@@ -1303,6 +1350,13 @@ impl Shell {
             rec.fill("sidebar", side, fill);
             // Rex adopt (G7): ⌘. swaps the worktree list for the Activity list.
             let body = if let Some((rows, highlight)) = activity {
+                // A highlight that moved is scrolled into view (once, so a wheel scroll stays).
+                if highlight != self.activity_scrolled {
+                    if let Some(ix) = highlight {
+                        self.activity_scroll.scroll_to_item(ix);
+                    }
+                    self.activity_scrolled = highlight;
+                }
                 let this = cx.entity().downgrade();
                 let list = crate::activity_view::ActivityList {
                     rows,
@@ -1313,6 +1367,7 @@ impl Shell {
                             .ok();
                     }),
                     phase,
+                    scroll: self.activity_scroll.clone(),
                 };
                 crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill, list)
             } else {

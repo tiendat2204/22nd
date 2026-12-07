@@ -190,10 +190,13 @@ impl WorkspaceCore {
                 }
             }
             Command::ToggleSidebar => {
-                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                // G7: a sidebar shown only for Activity mode hides without a layout change.
+                if !self.activity_hide_sidebar() {
+                    self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                    self.mark_changed();
+                }
                 // The ⚙ popover hangs off the sidebar's footer.
                 fx.close_popover = true;
-                self.mark_changed();
             }
             Command::UndoClose => fx.merge(self.undo_close()),
             Command::ToggleActivity => self.toggle_activity(),
@@ -620,9 +623,9 @@ impl WorkspaceCore {
         Ok(())
     }
 
-    /// The sidebar is hidden (saved in `layout.json`).
+    /// The sidebar is hidden (saved in `layout.json`), unless Activity mode shows it (G7).
     pub fn sidebar_hidden(&self) -> bool {
-        self.layout.sidebar_hidden
+        self.layout.sidebar_hidden && !self.activity_shows_sidebar()
     }
 
     /// Use `settings` (loaded from `root/settings.json`) from the next frame on.

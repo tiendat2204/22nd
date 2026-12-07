@@ -294,6 +294,11 @@ impl Sidebar {
     }
 }
 
+/// The line height of `size`-point sidebar text (shared with the Activity list).
+pub(crate) fn line_height(size: f32) -> f32 {
+    (size + 4.0).round()
+}
+
 /// One line of text in `style`, as wide as its text.
 fn text(s: impl Into<SharedString>, style: TextStyle, color: Rgba) -> Div {
     let (font, size) = font_for(style);
@@ -302,7 +307,7 @@ fn text(s: impl Into<SharedString>, style: TextStyle, color: Rgba) -> Div {
         .whitespace_nowrap()
         .font(font)
         .text_size(px(size))
-        .line_height(px((size + 4.0).round()))
+        .line_height(px(line_height(size)))
         .text_color(hsla(color))
         .child(s.into())
 }

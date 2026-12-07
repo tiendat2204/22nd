@@ -15,7 +15,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     actions, div, px, AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement as _, KeyBinding, ParentElement as _, SharedString,
+    IntoElement as _, KeyBinding, MouseButton, ParentElement as _, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use twenty2nd_core::models::activity::ActivityRow;
@@ -34,7 +34,7 @@ use crate::keymap::ACTIVITY;
 use crate::kit::measure::font_for;
 use crate::kit::radius::RADIUS_SM;
 use crate::kit::status_mark;
-use crate::sidebar::{sidebar, OnAction, SideColors, SidebarState};
+use crate::sidebar::{line_height, sidebar, OnAction, SideColors, SidebarState};
 
 actions!(activity, [Up, Down, Open, Leave]);
 
@@ -69,6 +69,8 @@ pub enum ActivityIntent {
     Enter,
     /// A click on a row.
     Open(SessionId),
+    /// A click elsewhere on the list: it takes the keys back.
+    Focus,
     /// Esc.
     Leave,
 }
@@ -85,6 +87,8 @@ pub struct ActivityList {
     pub on: OnActivity,
     /// The spinner's phase this frame (a Running row's mark).
     pub phase: f32,
+    /// The rows' scroll (the shell scrolls the highlighted row into view).
+    pub scroll: ScrollHandle,
 }
 
 /// The Activity colours in `theme` (what the view paints and the contrast pairs read).
@@ -147,7 +151,7 @@ fn line(s: impl Into<SharedString>, style: TextStyle, color: Rgba) -> Div {
         .text_ellipsis()
         .font(font)
         .text_size(px(size))
-        .line_height(px((size + 4.0).round()))
+        .line_height(px(line_height(size)))
         .text_color(hsla(color))
         .child(s.into())
 }
@@ -161,6 +165,7 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         focus,
         on,
         phase,
+        scroll,
     } = list;
     let cap = font_for(TextStyle::Cap).1;
     let head = div()
@@ -191,7 +196,7 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
             .map(|(ix, r)| row(r, ix, highlight == Some(ix), theme, width, phase, &on))
             .collect()
     };
-    let (up, down, open, leave) = (on.clone(), on.clone(), on.clone(), on);
+    let (up, down, open, leave, take) = (on.clone(), on.clone(), on.clone(), on.clone(), on);
     div()
         .id("activity")
         .debug_selector(|| "activity".into())
@@ -201,6 +206,11 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         .on_action(move |_: &Down, window, cx| down(ActivityIntent::Move(1), window, cx))
         .on_action(move |_: &Open, window, cx| open(ActivityIntent::Enter, window, cx))
         .on_action(move |_: &Leave, window, cx| leave(ActivityIntent::Leave, window, cx))
+        // A press anywhere on the list gives it the keys (a row's click then hands them on to
+        // its pane).
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            take(ActivityIntent::Focus, window, cx)
+        })
         .flex_1()
         .flex_basis(px(0.))
         .min_h_0()
@@ -210,6 +220,8 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         .child(
             div()
                 .id("activity-list")
+                .debug_selector(|| "activity-list".into())
+                .track_scroll(&scroll)
                 .flex_1()
                 .flex_basis(px(0.))
                 .min_h_0()
