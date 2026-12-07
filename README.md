@@ -102,7 +102,7 @@ scripts/bundle.sh --install          # also copies it to /Applications (replaces
 
 Because the bundle is not notarised, a downloaded copy needs right-click, Open the first time. Options for `bundle.sh`: `--frontend egui|gpui`, `--out DIR`, `--install-dir DIR`, `--no-sign`, `--bin-dir DIR`, `--icon FILE`.
 
-### The gpui frontend (macOS, in testing)
+### The gpui frontend (macOS daily build)
 
 `crates/app-gpui` is a second macOS frontend, `22nd-gpui`, drawn with [gpui](https://github.com/zed-industries/zed) over the same core, data root and daemon. It is its own Cargo workspace (egui and gpui cannot share a build), so build it through its wrapper, which puts every gpui build in one shared target directory (`$GPUI_TARGET_DIR`, default `~/.cache/22nd-gpui-target`):
 
@@ -110,10 +110,11 @@ Because the bundle is not notarised, a downloaded copy needs right-click, Open t
 crates/app-gpui/scripts/cargo.sh build --release   # builds 22nd-gpui
 crates/app-gpui/scripts/run.sh                     # builds and runs it with its daemon on a temp data root
 crates/app-gpui/scripts/run.sh --real-home         # the real data root (quit the egui 22nd first)
-scripts/bundle.sh --frontend gpui                  # target/bundle/22nd.app running 22nd-gpui
+scripts/bundle.sh                                  # target/bundle/22nd.app running 22nd-gpui (the default)
+scripts/bundle.sh --frontend egui                  # the egui build instead
 ```
 
-The gpui bundle has the same bundle id, daemon, icon, licences and signing as the egui one; only `Contents/MacOS/22nd-gpui` (and `CFBundleExecutable`) differ. The default stays `egui` until the owner signs off the parity check. Only one frontend runs at a time on a data root: each refuses to start while the other is open. Known gaps (VoiceOver, Option-as-Meta, Windows and the accepted differences from egui) are in [`crates/app-gpui/KNOWN-GAPS.md`](crates/app-gpui/KNOWN-GAPS.md); the parity record is [`docs/handoff/gpui-parity.md`](docs/handoff/gpui-parity.md).
+The gpui bundle has the same bundle id, daemon, icon, licences and signing as the egui one; only `Contents/MacOS/22nd-gpui` (and `CFBundleExecutable`) differ. Since 2026-12-07 the macOS default is `gpui` (owner decision); the egui crates stay for Windows until its gpui port, and `--frontend egui` still builds the egui app. Only one frontend runs at a time on a data root: each refuses to start while the other is open. Known gaps (VoiceOver, Option-as-Meta, Windows and the accepted differences from egui) are in [`crates/app-gpui/KNOWN-GAPS.md`](crates/app-gpui/KNOWN-GAPS.md); the parity record is [`docs/handoff/gpui-parity.md`](docs/handoff/gpui-parity.md).
 
 The build produces two binaries:
 

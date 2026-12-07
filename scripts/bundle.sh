@@ -2,7 +2,8 @@
 # Assemble (and optionally sign/install) 22nd.app.
 # usage: scripts/bundle.sh [--frontend egui|gpui] [--bin-dir DIR] [--out DIR] [--icon FILE]
 #                          [--no-sign] [--install] [--install-dir DIR]
-# --frontend picks the app binary: egui (default) bundles `22nd`, gpui bundles `22nd-gpui`
+# --frontend picks the app binary: gpui (default, the macOS daily build) bundles `22nd-gpui`,
+# egui bundles `22nd` (kept for Windows until its gpui port)
 # (crates/app-gpui, its own workspace, built through crates/app-gpui/scripts/cargo.sh into
 # ${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}). Same bundle id, daemon, icon, licences
 # and signing either way. --bin-dir DIR takes both binaries from DIR instead of building.
@@ -12,7 +13,7 @@ command -v cargo >/dev/null 2>&1 || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.car
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR=""
-FRONTEND="egui"
+FRONTEND="gpui"
 OUT="$ROOT/target/bundle"
 ICON="$ROOT/crates/app/assets/icon/22nd.icns"
 SIGN=1

@@ -15,7 +15,7 @@ sips -z 16 16 -s format png /System/Library/CoreServices/DefaultDesktop.heic --o
 sips -s format icns "$TMP/icon.png" --out "$TMP/22nd.icns" >/dev/null
 ICON="$TMP/22nd.icns"
 OUT="$TMP/out"
-run() { "$BUNDLE" --bin-dir "$BIN" --icon "$ICON" "$@"; }
+run() { "$BUNDLE" --frontend egui --bin-dir "$BIN" --icon "$ICON" "$@"; }
 
 APP="$(run --out "$OUT" --no-sign | tail -n1)"
 [ "$APP" = "$OUT/22nd.app" ] || fail setup "last line was '$APP'"
@@ -67,7 +67,7 @@ SAPP="$(run --out "$SP" --no-sign | tail -n1)"
 [ -x "$SAPP/Contents/MacOS/22nd" ] || fail out_dir_with_spaces "not built"
 pass out_dir_with_spaces
 
-if "$BUNDLE" --bin-dir "$BIN" --icon "$TMP/nope.icns" --out "$TMP/o2" --no-sign >/dev/null 2>"$TMP/err"; then
+if "$BUNDLE" --frontend egui --bin-dir "$BIN" --icon "$TMP/nope.icns" --out "$TMP/o2" --no-sign >/dev/null 2>"$TMP/err"; then
   fail missing_icon_fails "exit 0"
 fi
 grep -q "$TMP/nope.icns" "$TMP/err" || fail missing_icon_fails "path not named"
@@ -121,13 +121,13 @@ pass no_install_without_flag
 
 # --- fix round 1 ---
 for mode in "" "--no-sign"; do
-  o="$("$BUNDLE" --bin-dir "$BIN" --icon "$ICON" --out "$TMP/one-line" $mode 2>/dev/null)"
+  o="$("$BUNDLE" --frontend egui --bin-dir "$BIN" --icon "$ICON" --out "$TMP/one-line" $mode 2>/dev/null)"
   [ "$o" = "$TMP/one-line/22nd.app" ] || fail stdout_is_only_bundle_path "mode '$mode': $o"
 done
 pass stdout_is_only_bundle_path
 
 mkdir -p "$TMP/nobin"; cp /bin/echo "$TMP/nobin/22nd"
-if "$BUNDLE" --bin-dir "$TMP/nobin" --icon "$ICON" --out "$TMP/o3" --no-sign >/dev/null 2>"$TMP/err"; then
+if "$BUNDLE" --frontend egui --bin-dir "$TMP/nobin" --icon "$ICON" --out "$TMP/o3" --no-sign >/dev/null 2>"$TMP/err"; then
   fail missing_binary_fails "exit 0"
 fi
 grep -q "$TMP/nobin/22nd-daemon" "$TMP/err" || fail missing_binary_fails "path not named"
@@ -169,3 +169,9 @@ fi
 grep -q "unknown frontend: qt" "$TMP/err" || fail unknown_frontend_fails "message: $(cat "$TMP/err")"
 [ ! -e "$TMP/o5" ] || fail unknown_frontend_fails "wrote output"
 pass unknown_frontend_fails
+
+# the macOS daily build is gpui: no --frontend bundles 22nd-gpui
+DAPP="$("$BUNDLE" --bin-dir "$GBIN" --icon "$ICON" --out "$TMP/o6" --no-sign | tail -n1)" || true
+[ "$(plutil -extract CFBundleExecutable raw "$DAPP/Contents/Info.plist")" = 22nd-gpui ] \
+  || fail default_frontend_is_gpui "CFBundleExecutable $(plutil -extract CFBundleExecutable raw "$DAPP/Contents/Info.plist" 2>&1)"
+pass default_frontend_is_gpui

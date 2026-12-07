@@ -16,9 +16,9 @@ ICON="$ROOT/crates/app/assets/icon/22nd.icns"
 [ -f "$ICON" ] || { echo "missing icon: $ICON" >&2; exit 1; }
 
 A_OUT="$TMP/a"
-scripts/bundle.sh --bin-dir "$ROOT/target/release" --out "$A_OUT" >/dev/null
+scripts/bundle.sh --frontend egui --bin-dir "$ROOT/target/release" --out "$A_OUT" >/dev/null
 
-scripts/bundle.sh --bin-dir "$ROOT/target/release" --out "$TMP/b" >/dev/null
+scripts/bundle.sh --frontend egui --bin-dir "$ROOT/target/release" --out "$TMP/b" >/dev/null
 # bundle.sh stamps the daemon with the copy time, so both bundles may share a build id (version,
 # size, mtime seconds). Make B's 2 minutes newer, the way a later build would be.
 touch -t "$(date -v+2M +%Y%m%d%H%M.%S)" "$TMP/b/22nd.app/Contents/MacOS/22nd-daemon"

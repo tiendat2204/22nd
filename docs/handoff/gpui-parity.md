@@ -281,4 +281,4 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
 |---|---|
 | All H rows above | owner |
 | A day of daily use | owner |
-| OK to flip `scripts/bundle.sh`'s default to `gpui` (G12 Step 6, second commit) | owner |
+| OK to flip `scripts/bundle.sh`'s default to `gpui` (G12 Step 6, second commit) | OK 2026-12-07: "macOS dùng gpui ngay"; remaining H rows are checked during daily use |
