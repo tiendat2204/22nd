@@ -445,6 +445,22 @@ impl Registry {
         }
     }
 
+    /// The agent conversation the session runs, from its hooks (F1); `None` for none or an
+    /// unknown session.
+    pub fn resume(&self, id: SessionId) -> Option<twenty2nd_proto::ResumeRef> {
+        self.get(id).and_then(|e| crate::report::resume(&e))
+    }
+
+    /// The `DaemonMsg::Resume` to send after the session's `Report`, if any: none until a hook
+    /// has spoken for the session since this daemon started (`ResumeSlot::said`).
+    pub fn resume_msg(&self, id: SessionId) -> Option<twenty2nd_proto::DaemonMsg> {
+        let resume = crate::report::resume_said(&*self.get(id)?)?;
+        Some(twenty2nd_proto::DaemonMsg::Resume {
+            session: id,
+            resume,
+        })
+    }
+
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
         self.get(id)
             .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))

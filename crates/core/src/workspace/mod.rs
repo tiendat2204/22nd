@@ -15,6 +15,7 @@ pub mod pane_status;
 pub mod panes;
 pub mod program;
 pub mod rebuild;
+pub mod resume;
 pub mod sessions;
 pub mod snapshot;
 pub mod spawn;

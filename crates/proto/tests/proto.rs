@@ -11,7 +11,7 @@ use twenty2nd_proto::frame::{
 };
 use twenty2nd_proto::msg::*;
 use twenty2nd_proto::paths::Paths;
-use twenty2nd_proto::ScreenUpdate;
+use twenty2nd_proto::{ResumeId, ResumeRef, ScreenUpdate};
 use twenty2nd_term::{palette, Cell, CommandSpec, Exit, Match, Size};
 
 fn tmp() -> tempfile::TempDir {
@@ -208,8 +208,21 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
             session: 9,
             ports: Vec::new(),
         },
+        DaemonMsg::Resume {
+            session: 9,
+            resume: Some(ResumeRef {
+                agent: AgentKind::Claude,
+                id: ResumeId::parse(RESUME_ID).unwrap(),
+            }),
+        },
+        DaemonMsg::Resume {
+            session: 9,
+            resume: None,
+        },
     ]
 }
+
+const RESUME_ID: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
 
 fn handoff_msgs() -> Vec<HandoffMsg> {
     vec![
@@ -473,6 +486,26 @@ fn wire_layout_is_pinned() {
             ports: Vec::new()
         }),
         vec![15, 0xac, 0x02, 0]
+    );
+    // Appended in 7 (F1): DaemonMsg variant 16, an optional agent and a postcard string.
+    let mut want = vec![16, 0xac, 0x02, 1, 1, 36];
+    want.extend_from_slice(RESUME_ID.as_bytes());
+    assert_eq!(
+        payload(&DaemonMsg::Resume {
+            session: 300,
+            resume: Some(ResumeRef {
+                agent: AgentKind::Codex,
+                id: ResumeId::parse(RESUME_ID).unwrap(),
+            }),
+        }),
+        want
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Resume {
+            session: 300,
+            resume: None
+        }),
+        vec![16, 0xac, 0x02, 0]
     );
     // Every state and kind keeps its index.
     for (i, state) in [
@@ -783,6 +816,13 @@ fn new_variants_are_appended() {
             ports: Vec::new()
         })),
         15
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Resume {
+            session: 1,
+            resume: None
+        })),
+        16
     );
 }
 

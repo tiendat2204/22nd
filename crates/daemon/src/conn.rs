@@ -560,6 +560,8 @@ fn write_loop(
                             session: id,
                             report,
                         });
+                        // The conversation rides with every report (F1), once known.
+                        notices.extend(registry.resume_msg(id));
                     }
                 }
                 RegistryEvent::Ports(id) => {
