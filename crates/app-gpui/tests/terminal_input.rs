@@ -901,6 +901,8 @@ fn cmd_hover_marks_a_link_only_while_cmd_is_held() {
     let (x, y) = cell_center(&mut h, &view, 8, 0);
     h.hover(x, y);
     assert_eq!(hovered_url(&mut h, &view), None, "no ⌘: no underline");
+    // Review M1: typing (the pointer still) must not end the hover.
+    h.type_text("x");
     h.modifiers_change(Modifiers::command());
     assert_eq!(
         hovered_url(&mut h, &view).as_deref(),
@@ -926,7 +928,7 @@ fn cmd_hover_marks_a_link_only_while_cmd_is_held() {
         hovered_url(&mut h, &view).as_deref(),
         Some("https://x.io/a")
     );
-    assert_eq!(written(&h, id), b"");
+    assert_eq!(written(&h, id), b"x", "only the typed key");
 }
 
 /// G3: ⌘-click opens a web link, selects nothing and sends nothing; a plain click and a
@@ -943,21 +945,50 @@ fn cmd_click_opens_a_web_link_and_a_plain_click_still_selects() {
     assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
     assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
     assert!(!h.read_entity(&view, |v| v.dragging()), "no drag began");
-    // The second click of a ⌘ double-click opens nothing more and selects nothing.
+    // The second click of a ⌘ double-click (the last press opened a link) opens nothing more
+    // and selects nothing.
     let (zx, zy) = cell_center(&mut h, &view, 32, 0);
     h.click_with(zx, zy, Modifiers::command(), 2);
     assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
     assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    // Review M4: a plain click, then a ⌘-click AppKit counts as its double-click: it opens.
+    let (px0, py0) = cell_center(&mut h, &view, 24, 0);
+    h.multi_click(px0, py0, 1);
+    h.click_with(zx, zy, Modifiers::command(), 2);
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
     // Plain clicks: a double-click selects the word, nothing opens.
     h.update_in(&view, |v, _| v.set_copy_on_select(true));
-    h.multi_click(zx, zy, 2);
-    assert_eq!(h.clipboard_text().as_deref(), Some("http://y.io/z"));
-    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    h.multi_click(x, y, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("https://x.io/a?b=1"));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
     // ⌘-click off a link acts as a plain click (clears the selection).
-    let (px0, py0) = cell_center(&mut h, &view, 24, 0);
     h.click_with(px0, py0, Modifiers::command(), 1);
     assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
-    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// Review M2: ⌘-click opens the link the last frame underlined when it covers the clicked
+/// cell, even if output moved the text under the pointer since that frame.
+#[test]
+fn cmd_click_opens_the_underlined_link_not_a_newer_screens() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["see https://seen.io/a now", "and https://next.io/b"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 8, 0);
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://seen.io/a")
+    );
+    // Output scrolls one row with no frame in between: row 0 now holds the other link.
+    if let Some(s) = lock(&h.backend().screens).get_mut(&id) {
+        *s = text_screen(&["and https://next.io/b", ""], 0);
+    }
+    h.press_release_here(x, y, Modifiers::command());
+    assert_eq!(h.opened_url().as_deref(), Some("https://seen.io/a"));
     assert_eq!(written(&h, id), b"");
 }
 

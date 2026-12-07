@@ -160,21 +160,27 @@ fn find_urls(text: &[char]) -> Vec<(usize, usize)> {
         while end < text.len() && url_char(text[end]) {
             end += 1;
         }
-        // Trim what ends a sentence or a bracket the URL did not open.
+        // Trim what ends a sentence or a bracket the URL did not open. The brackets are
+        // counted once and the counts follow the trim, so this stays linear.
+        let count = |c: char| text[i..end].iter().filter(|&&x| x == c).count();
+        let mut parens = (count('('), count(')'));
+        let mut brackets = (count('['), count(']'));
         while end > i + prefix {
-            let last = text[end - 1];
-            let unbalanced = |open: char, close: char| {
-                last == close && {
-                    let url = &text[i..end];
-                    url.iter().filter(|&&c| c == close).count()
-                        > url.iter().filter(|&&c| c == open).count()
+            let trim = match text[end - 1] {
+                ')' if parens.1 > parens.0 => {
+                    parens.1 -= 1;
+                    true
                 }
+                ']' if brackets.1 > brackets.0 => {
+                    brackets.1 -= 1;
+                    true
+                }
+                c => TRAILING.contains(c),
             };
-            if TRAILING.contains(last) || unbalanced('(', ')') || unbalanced('[', ']') {
-                end -= 1;
-            } else {
+            if !trim {
                 break;
             }
+            end -= 1;
         }
         if end > i + prefix {
             out.push((i, end - 1));
@@ -252,14 +258,65 @@ pub fn link_at(screen: &Screen, p: Point) -> Option<Link> {
 pub const REFUSED_NOTICE: &str =
     "Did not open the link: Links that open apps is set to Never (Settings > Terminal).";
 
-/// The Ask band's line for `url` (a `file://` or `mailto:` link).
-pub fn ask_message(url: &str) -> String {
-    let lower = url.get(..7).unwrap_or(url).to_ascii_lowercase();
-    if lower == "mailto:" {
-        format!("Open {url} in your mail app?")
-    } else {
-        format!("Open {url} in its app?")
+/// Bytes of `s` with each `%XX` escape decoded (a `%` not followed by two hex digits is kept).
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
     }
+    out
+}
+
+/// What a `file://` link opens: its host (empty or `localhost` for this Mac) and its path
+/// percent-decoded, as NSWorkspace reads it. Control characters show as U+FFFD, so the band
+/// is never given a line break. `None` for any other scheme.
+pub fn file_target(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let decoded: String = String::from_utf8_lossy(&percent_decode(path))
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    Some((host.to_owned(), decoded))
+}
+
+/// File types that run code when opened (an app, a script Terminal runs).
+const RUNS_CODE: [&str; 5] = [".app", ".command", ".terminal", ".tool", ".sh"];
+
+/// The Ask band's line for `url` (a `file://` or `mailto:` link). A file link names the
+/// decoded path it opens (`setup%2Ecommand` shows as `setup.command`), then the exact link
+/// when that reads differently (escapes, a host), and warns when the target runs code.
+pub fn ask_message(url: &str) -> String {
+    let Some((host, path)) = file_target(url) else {
+        return format!("Open {url} in your mail app?");
+    };
+    let shown = if path.is_empty() { "/" } else { path.as_str() };
+    let mut out = format!("Open {shown} in its app?");
+    let raw_path = &url[7 + host.len()..];
+    let local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+    if !local || raw_path != shown {
+        out.push_str(" Link: ");
+        out.push_str(url);
+    }
+    let lower = shown.trim_end_matches('/').to_ascii_lowercase();
+    if RUNS_CODE.iter().any(|ext| lower.ends_with(ext)) {
+        out.push_str(" It may run code.");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -562,6 +619,64 @@ mod tests {
         }
     }
 
+    /// Review M3: the band names what NSWorkspace opens (the percent-decoded path), keeps the
+    /// exact link when it reads differently, and warns about targets that run code.
+    #[test]
+    fn ask_message_shows_the_decoded_file_path() {
+        assert_eq!(
+            ask_message("file:///Users/me/repo/setup%2Ecommand"),
+            "Open /Users/me/repo/setup.command in its app? \
+             Link: file:///Users/me/repo/setup%2Ecommand It may run code."
+        );
+        assert_eq!(
+            ask_message("file:///Users/me/My%20Notes/a%C3%A9.txt"),
+            "Open /Users/me/My Notes/aé.txt in its app? \
+             Link: file:///Users/me/My%20Notes/a%C3%A9.txt"
+        );
+        assert_eq!(
+            ask_message("file:///Applications/Calculator.app/"),
+            "Open /Applications/Calculator.app/ in its app? It may run code."
+        );
+        // A host other than this Mac: the link is shown too.
+        assert_eq!(
+            ask_message("file://server/share/a"),
+            "Open /share/a in its app? Link: file://server/share/a"
+        );
+        // A decoded control character never reaches the band as a line break.
+        assert_eq!(
+            ask_message("file:///tmp/a%0Ab"),
+            "Open /tmp/a\u{FFFD}b in its app? Link: file:///tmp/a%0Ab"
+        );
+        // Bad escapes stay as written.
+        assert_eq!(
+            file_target("file:///a%zz%4"),
+            Some((String::new(), "/a%zz%4".into()))
+        );
+        assert_eq!(file_target("file://"), Some((String::new(), String::new())));
+        assert_eq!(file_target("mailto:a@b.c"), None);
+        assert_eq!(file_target("https://x.io/a%20b"), None);
+    }
+
+    /// Review M6: a URL followed by a long run of closing parens is trimmed in linear time.
+    #[test]
+    fn trimming_a_long_run_of_parens_is_linear() {
+        let chars: Vec<char> = format!("https://x.io/a{}", ")".repeat(50_000))
+            .chars()
+            .collect();
+        let started = std::time::Instant::now();
+        assert_eq!(find_urls(&chars), [(0, 13)]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // Balanced runs are still kept, the extra closers trimmed.
+        let chars: Vec<char> = format!("https://x.io/{}{}", "(".repeat(50), ")".repeat(60))
+            .chars()
+            .collect();
+        assert_eq!(find_urls(&chars), [(0, 12 + 100)]);
+    }
+
     #[test]
     fn refused_notice_names_the_setting() {
         assert!(REFUSED_NOTICE.contains(crate::settings_nav::LINKS_OPEN_APPS));
@@ -572,7 +687,11 @@ mod tests {
     fn ask_message_names_the_url_and_the_app_kind() {
         assert_eq!(
             ask_message("file:///Users/me/a.txt"),
-            "Open file:///Users/me/a.txt in its app?"
+            "Open /Users/me/a.txt in its app?"
+        );
+        assert_eq!(
+            ask_message("FILE://localhost/tmp/a"),
+            "Open /tmp/a in its app?"
         );
         assert_eq!(
             ask_message("mailto:me@example.com"),

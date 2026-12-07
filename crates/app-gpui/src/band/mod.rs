@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(Kind::of(&d), Kind::OpenLink);
         let b = body(&d, th);
         assert_eq!(b.lines.len(), 1);
-        assert_eq!(b.lines[0].text, "Open file:///tmp/a.txt in its app?");
+        assert_eq!(b.lines[0].text, "Open /tmp/a.txt in its app?");
         assert_eq!(b.foot.outcome, DialogOutcome::OpenLinkConfirmed);
         assert_eq!(
             enter_outcome(&d, false, th),

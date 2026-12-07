@@ -492,6 +492,27 @@ impl Harness {
         self.run_until_idle();
     }
 
+    /// G3: a left press and release at (x, y) with `modifiers` held, with no pointer move
+    /// first (the pointer is already there).
+    pub fn press_release_here(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+
     /// G3: the last URL the app asked the platform to open (`cx.open_url`).
     pub fn opened_url(&mut self) -> Option<String> {
         self.test_cx().opened_url()

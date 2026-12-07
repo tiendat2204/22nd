@@ -59,7 +59,7 @@ use std::ops::Range;
 
 use gpui::{
     point, px, size, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
-    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, HoverListenerMode,
     InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollDelta,
     ScrollEvent, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UTF16Selection,
@@ -268,6 +268,8 @@ pub struct TerminalView {
     hovered: bool,
     /// G3: the link under the pointer while ⌘ is held, as the last frame drew it.
     link: Option<Link>,
+    /// G3: the last press was a ⌘-click on a link (its double-click opens nothing more).
+    link_opened: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -338,6 +340,7 @@ impl TerminalView {
             paste_dir: paste_dir(),
             hovered: false,
             link: None,
+            link_opened: false,
         }
     }
 
@@ -1043,11 +1046,17 @@ impl TerminalView {
     }
 
     /// G3: redraw when the link under the pointer changed (it appears, goes, or is another).
-    fn refresh_link(&mut self, pos: gpui::Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
-        let link = self
-            .backend
-            .screen(self.id)
-            .and_then(|s| self.link_under(pos, cmd, &s));
+    /// Without ⌘, off the pane or during a drag nothing is looked up: no screen is fetched
+    /// (review M5: this runs on every pointer move over every pane). The shell calls it on
+    /// every modifiers change too, since a key event reaches only the focused pane.
+    pub fn refresh_link(&mut self, pos: gpui::Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
+        let link = if !cmd || !self.hovered || self.press.is_some() {
+            None
+        } else {
+            self.backend
+                .screen(self.id)
+                .and_then(|s| self.link_under(pos, cmd, &s))
+        };
         if link != self.link {
             self.link = link;
             cx.notify();
@@ -1063,6 +1072,16 @@ impl TerminalView {
     fn on_pane_hover(&mut self, hovered: &bool, window: &mut Window, cx: &mut Context<Self>) {
         self.hovered = *hovered;
         self.refresh_link(window.mouse_position(), window.modifiers().platform, cx);
+    }
+
+    /// G3: the link a ⌘-click on cell `at` opens: the underlined one when it covers `at`
+    /// (what the user saw, even if output moved since the frame; review M2), none when
+    /// another link is underlined, else a fresh lookup on `screen`.
+    fn link_to_click(&self, screen: &Screen, at: Point) -> Option<Link> {
+        match &self.link {
+            Some(l) => l.contains(at).then(|| l.clone()),
+            None => link_at(screen, at),
+        }
     }
 
     /// G3: open `url` as `links_open_apps` says: web links at once; a `file` or `mailto` link
@@ -1099,13 +1118,18 @@ impl TerminalView {
         let link = screen
             .as_ref()
             .filter(|_| ev.modifiers.platform)
-            .and_then(|s| link_at(s, self.cell_exact(ev.position, s)?));
+            .and_then(|s| self.link_to_click(s, self.cell_exact(ev.position, s)?));
+        let opened_before = std::mem::take(&mut self.link_opened);
         self.take_keys(window, cx);
         if let Some(link) = link {
             self.press = None;
-            if ev.click_count <= 1 {
+            // A second click on the link just opened (AppKit counts a ⌘ double-click) opens
+            // nothing more; a ⌘-click AppKit counts as a double-click after a plain click
+            // still opens (review M4).
+            if ev.click_count <= 1 || !opened_before {
                 self.open_link(link.url, cx);
             }
+            self.link_opened = true;
             cx.notify();
             return;
         }
@@ -1776,6 +1800,9 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_pointer_move))
             .on_hover(cx.listener(Self::on_pane_hover))
+            // Typing must not end the hover (gpui's default does until the mouse moves), or ⌘
+            // after a command shows no underline over the link it printed (review M1).
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_drop(cx.listener(Self::on_drop_paths));
