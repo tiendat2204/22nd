@@ -681,12 +681,7 @@ impl TerminalView {
             st.preedit = preedit;
         }
         if input.copy {
-            if let Some(sel) = &st.selection {
-                let text = sel.text();
-                if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }
+            copy_selection(st, cx);
             // Windows Terminal dismisses the selection on copy (egui does the same there).
             if st.platform == Platform::Windows {
                 st.selection = None;
@@ -885,8 +880,34 @@ impl TerminalView {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.press = None;
+    /// The left button went up, in the pane or out of it: the drag ends. With Copy on
+    /// selection on, a drag that selected copies it as ⌘C does; the selection stays. A click
+    /// only cleared the selection (on press), so it copies nothing.
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.press.take().is_none() {
+            return;
+        }
+        self.with_state(|_, st| {
+            if st.copy_on_select {
+                copy_selection(st, cx);
+            }
+        });
+    }
+
+    /// Copy on selection for a view with its own state (the shell sets it from the settings).
+    pub fn set_copy_on_select(&mut self, on: bool) {
+        self.with_state(|_, st| st.copy_on_select = on);
+    }
+}
+
+/// Put the selection's text on the clipboard (⌘C, and Copy on selection); nothing when there
+/// is no selection or its text is empty.
+fn copy_selection(st: &TerminalState, cx: &mut App) {
+    if let Some(sel) = &st.selection {
+        let text = sel.text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 }
 

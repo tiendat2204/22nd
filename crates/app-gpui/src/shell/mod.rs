@@ -930,6 +930,7 @@ impl Shell {
                     let state = core.terminal_or_insert(p.session, platform);
                     state.set_pane(p.fill, p.level, p.pad);
                     state.set_look(look);
+                    state.copy_on_select = prefs.copy_on_select;
                     drawn.insert(p.session);
                     if !views.contains_key(&p.session) {
                         make.push(p.session);
