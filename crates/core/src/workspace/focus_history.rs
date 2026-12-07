@@ -2,6 +2,15 @@
 //! before, ⌘↑ / ⌘↓ scroll the focused terminal to the previous / next shell prompt. Off
 //! (`Features::focus_history`, `Features::prompt_jumps`): the commands do nothing.
 //!
+//! Call-order contract for R7 (the wiring), all of it behind `Features::focus_history`:
+//! - `track_focus`, every tick: `visit(actual spot)`; idempotent on the current spot.
+//! - `navigate(dir)`: (1) build `alive`; (2) call `back` / `forward`; (3) on `Some(s)` focus `s`
+//!   synchronously, including any worktree switch, then `visit(actual focus)` at once, with no
+//!   `track_focus` in between; (4) on `None` do nothing.
+//! - `prune`: call on pane / worktree close or on a slow tick; correctness does not need it.
+//! - Hazard: if focus lands somewhere other than `s`, visiting the actual spot records it and
+//!   truncates the forward history. This is accepted behaviour.
+//!
 //! Scaffold (A0): the entry points, no-ops; R3 / R7 fill them (acting only with the flags on).
 
 use std::path::PathBuf;
@@ -25,8 +34,6 @@ pub struct FocusHistory {
     spots: Vec<FocusSpot>,
     /// Index of the current spot in `spots` (meaningless when empty).
     cursor: usize,
-    /// Set by `back` / `forward`: the focus change they cause must not be recorded.
-    navigating: bool,
 }
 
 impl FocusHistory {
@@ -46,15 +53,10 @@ impl FocusHistory {
         self.spots.get(self.cursor)
     }
 
-    /// Record that focus is now on `s`. Repeats collapse; a visit after `back` drops the
-    /// forward part. The spot a `back` / `forward` just landed on is not re-recorded.
+    /// Record that focus is now on `s`. Repeats collapse (visiting the current spot is a
+    /// no-op, which is what keeps the forward history after `back`); a visit of a different
+    /// spot drops the forward part.
     pub fn visit(&mut self, s: FocusSpot) {
-        if self.navigating {
-            if self.current() == Some(&s) {
-                return;
-            }
-            self.navigating = false;
-        }
         if self.current() == Some(&s) {
             return;
         }
@@ -84,7 +86,6 @@ impl FocusHistory {
 
     fn land(&mut self, i: usize) -> Option<FocusSpot> {
         self.cursor = i;
-        self.navigating = true;
         Some(self.spots[i].clone())
     }
 
@@ -217,14 +218,66 @@ mod tests {
     #[test]
     fn navigation_does_not_record() {
         let mut h = hist(&[1, 2, 3]);
-        h.back(&all);
+        assert_eq!(h.back(&all), Some(spot(2)));
         h.visit(spot(2)); // the focus change back caused
         h.visit(spot(2));
         assert_eq!(h.len(), 3);
         assert_eq!(h.forward(&all), Some(spot(3)));
-        // Latch clears on a different spot; going back to a spot then records normally.
-        h.visit(spot(5));
-        h.visit(spot(3));
-        assert_eq!(h.len(), 5);
+    }
+
+    #[test]
+    fn prune_with_cursor_in_the_middle() {
+        let mut h = hist(&[1, 2, 3, 4, 5]);
+        h.back(&all);
+        h.back(&all); // cursor on 3
+        h.prune(&|s: &FocusSpot| s.pane == PaneId(1) || s.pane == PaneId(3) || s.pane == PaneId(5));
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.current(), Some(&spot(3)));
+        assert_eq!(h.back(&all), Some(spot(1)));
+        assert_eq!(h.forward(&all), Some(spot(3)));
+        assert_eq!(h.forward(&all), Some(spot(5)));
+    }
+
+    #[test]
+    fn visit_after_prune() {
+        let mut h = hist(&[1, 2, 3]);
+        h.back(&all);
+        h.prune(&|s: &FocusSpot| s.pane != PaneId(1));
+        h.visit(spot(7));
+        // [2, 3] with the cursor on 2; the visit truncates 3: [2, 7].
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.forward(&all), None);
+        assert_eq!(h.back(&all), Some(spot(2)));
+    }
+
+    #[test]
+    fn back_when_current_is_dead() {
+        let mut h = hist(&[1, 2, 3]);
+        let alive = |s: &FocusSpot| s.pane != PaneId(3);
+        assert_eq!(h.back(&alive), Some(spot(2)));
+        assert_eq!(h.forward(&alive), None);
+        assert_eq!(h.current(), Some(&spot(2)));
+    }
+
+    #[test]
+    fn cap_with_truncation() {
+        let mut h = FocusHistory::new();
+        for n in 0..HISTORY_CAP as u64 {
+            h.visit(spot(n));
+        }
+        h.back(&all);
+        h.back(&all);
+        h.visit(spot(100)); // truncates 2 forward spots, appends: still 49 + 1
+        assert_eq!(h.len(), HISTORY_CAP - 1);
+        for n in 200..205 {
+            h.visit(spot(n));
+        }
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h.current(), Some(&spot(204)));
+        let mut last = None;
+        while let Some(s) = h.back(&all) {
+            last = Some(s);
+        }
+        assert_eq!(last, Some(spot(4)));
     }
 }
