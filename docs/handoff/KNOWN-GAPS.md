@@ -1,13 +1,15 @@
 # Known gaps after Rex-adopt X1
 
-This file lists the gaps we accepted in the Rex-adopt and Ghostty engine work after the Windows part of
-X1, and the hand checks the owner still has to do. X1 is not finished: see "Started, not finished" and
-"Left for the Mac". It was written on 2026-12-07 for `gpui-port`, on `rx-x1e` at base 95ced4c,
-from `.superpowers/sdd/2026-12-07-rex-adopt/x1-gaps-triage.md` (IDs G01–G29 and the Codex notes
-C1–C4), the X1 brief and the session handoff (`docs/handoff/2026-12-07-session-handoff.md`).
+This file lists the gaps we accepted in the Rex-adopt and Ghostty engine work after X1, and the hand
+checks the owner still has to do. X1's shared term and core fixes (X1a–X1d) are merged. Its gpui
+and Ghostty parts are written but still owe a run on the Mac: see "Left for the Mac". It was written
+on 2026-12-07 for `gpui-port`, on `rx-x1e` (base 95ced4c, then gpui-port merged in at 6632a84), from
+`.superpowers/sdd/2026-12-07-rex-adopt/x1-gaps-triage.md` (IDs G01–G30 and the Codex notes C1–C4),
+the X1 brief, the X1a–X1h task reports and the session handoff
+(`docs/handoff/2026-12-07-session-handoff.md`).
 
-- `file:line` references point at the code at 95ced4c. Each one also names its function, so you can
-  still find it when lines move.
+- `file:line` references point at the code at gpui-port 6632a84. Each one also names its function,
+  so you can still find it when lines move.
 - The gaps of the gpui frontend itself (accessibility, IME, gpui limits) are in
   `crates/app-gpui/KNOWN-GAPS.md`.
 - The task reports cited here (`task-<ID>-report.md`) are in `.superpowers/sdd/2026-12-07-rex-adopt/`.
@@ -16,48 +18,41 @@ C1–C4), the X1 brief and the session handoff (`docs/handoff/2026-12-07-session
   `zsh` modules (`crates/accounts/src/lib.rs`). On Windows the app runs sessions in-process, and
   `PortSession::foreground_pgid()` is always `None` (`crates/term/src/port.rs:344`).
 
-## Started, not finished
+## Fixed in X1
 
-The owner stopped these four tasks partway through (macOS first). None of the four gaps is fixed yet.
-Each task's worktree has uncommitted work on base 95ced4c. The briefs are
-`.superpowers/sdd/2026-12-07-rex-adopt/task-X1<letter>-brief.md`.
+The core and term tests for X1a–X1d ran on Windows. The gpui side (how X1c's notice looks in the
+status line) and X1g are checked on the Mac.
 
-- **G02, task X1b: a bare `OSC 9;4;4` gives `Paused(0)`.** ConEmu and Ghostty keep the previous
-  percentage. Where: `progress94`'s `"4"` arm, `crates/term/src/osc.rs:238`, and the test
-  `osc9_4_pause_without_pr_is_paused_0` (`osc.rs:917-929`). Approach (brief): the scanner remembers the
-  last 9;4 percentage it emitted. A bare `9;4;4` gives `Paused(last)`, or `Paused(0)` when nothing came
-  before. `9;4;0` and RIS clear the remembered value. The progress type in `program.rs` stays the same,
-  because proto puts it on the wire. Status: stopped on Windows, uncommitted WIP in worktree
-  `../22nd-rx-x1b`, finish and review on the Mac.
-- **G03, task X1a: an old child Error shows after a prompt.** `on_prompt` drops the live root record but
-  keeps the child Error records (`crates/term/src/program.rs:173-176`). With no root, `view()` shows the
-  old child Error until the root reports again (`program.rs:242`). Approach (brief): after a prompt, a
-  child Error that is not newer than the dropped root no longer shows; a child Error that arrives after
-  the prompt still shows. Either drop such records in `on_prompt`, or ignore them in `view()`'s no-root
-  branch. Status: stopped on Windows, uncommitted WIP in worktree `../22nd-rx-x1a`, finish and review on
-  the Mac.
-- **G04, task X1d: the epoch-reset test passes without the reset.** The test
-  `done_first_seen_at_attach_or_new_epoch_counts_as_seen` (`crates/core/src/workspace/tests/program.rs:364`)
-  still passes with the reset in `ProgramTrack` turned off (`crates/core/src/workspace/program.rs:112`),
-  because the rig's gap tick hides it. Approach (brief): a test where session ids come back in the new
-  epoch with no gap tick between, so the old epoch's program records must not show on the new
-  sessions. Prove it by turning the reset off and seeing the test fail. No production change. Status:
-  stopped on Windows, uncommitted WIP in worktree `../22nd-rx-x1d`, finish and review on the Mac.
-- **G14, task X1c: undo notices look like warnings.** "Closed … — ⇧⌘T to undo", "Nothing to undo" and
-  "… is gone" (`crates/core/src/workspace/undo_close.rs:672`, `788-791`) show in the warning colour with
-  the triangle icon, because every core `message` becomes `Notice::Warning`
-  (`crates/core/src/workspace/models.rs:415-423`). Approach (brief, owner OK): add a `Notice::Info`
-  variant, appended last, drawn in the dim text colour with no icon. Carry the kind with the message, so
-  only undo messages become Info. egui never sees Info, because undo is gated on
-  `features.undo_close`. app-gpui needs the macOS gate. Status: stopped on Windows, uncommitted WIP in
-  worktree `../22nd-rx-x1c`, finish and review on the Mac.
+- **G02** (X1b, c300d61): a bare `OSC 9;4;4` now keeps the last percentage. The scanner remembers the
+  last 9;4 percentage it emitted (`OscScanner::last_pr`, `crates/term/src/osc.rs:101`). A bare `9;4;4`
+  gives `Paused(last)`, or `Paused(0)` when nothing came before (`parse_progress94`, `osc.rs:253`).
+  `9;4;0` and RIS clear the remembered value. An explicit `9;4;4;N` is unchanged.
+- **G03** (X1a, ca65339): a prompt hides a stale child Error. `on_prompt` (and so `on_exit`) remembers
+  the `(seq, touched)` of the live root record it drops (`Records::dropped_root`,
+  `crates/term/src/program.rs:144`, `177-183`). With no root, `view()` skips child Error records not
+  newer than that mark (`program.rs:253-261`). The records are kept, only the fold changes. A child
+  Error reported after the prompt still shows. `reset()` clears the mark.
+- **G04** (X1d, 9ae8a62): test only. `new_epoch_with_reused_ids_and_no_gap_forgets_old_records`
+  (`crates/core/src/workspace/tests/program.rs:415`) fails when the epoch reset in `ProgramTrack`
+  (`crates/core/src/workspace/program.rs:112`) is turned off.
+- **G14** (X1c, a3450d1): undo notices are `Notice::Info`, drawn as dim text with no icon
+  (`crates/core/src/models/status.rs:29`, `251`). Undo Close writes its notices through `set_info`
+  (`crates/core/src/workspace/undo_close.rs:676`), which also stores the text in `info_message`
+  (`crates/core/src/workspace/core.rs:127`). The status model shows `message` as Info only while it
+  equals `info_message` (`crates/core/src/workspace/models.rs:416`). Every other message stays a
+  Warning, including "could not reopen …".
+- **G15** (X1g, c6fdfa2, merged a6ce966; **not verified until the Mac run**): the Dock badge waits for
+  its sink. `Badge::show` records the wanted count and tells the sink only once one is attached;
+  `Badge::attach` replays a non-zero count (`crates/app-gpui/src/app_icon.rs:158-195`). `Shell::new`
+  attaches the `Desktop` sink (`crates/app-gpui/src/shell/mod.rs:515`). The new test
+  `badge_follows_error_and_done_rows` (`app_icon.rs:382`) covers the Error and Done rows.
 
 ## Open gaps
 
 ### Terminal and OSC
 
 - **G01: emoji ZWJ sequences split in titles and messages.** `sanitize` strips U+200D (ZERO WIDTH
-  JOINER) along with other invisible characters (`is_invisible`, `crates/term/src/program.rs:490`). This
+  JOINER) along with other invisible characters (`is_invisible`, `crates/term/src/program.rs:509`). This
   is by design: it keeps hidden text out of tab titles and notifications. As a result, a family emoji
   shows as its separate people. Fix: keep U+200D when it sits between two emoji.
 - **G16: prompt marks after a resize.** Two cases.
@@ -130,7 +125,6 @@ Each task's worktree has uncommitted work on base 95ced4c. The briefs are
 
   Both are safe. Session ids from an old epoch may name other sessions. See C3 below for the owner's
   decision.
-- **G15** (Dock badge) is left for the Mac. See below.
 
 ### Rebuild and handoff
 
@@ -154,38 +148,76 @@ Each task's worktree has uncommitted work on base 95ced4c. The briefs are
   there. On Windows no shell gets marks. Fix: bash (`PROMPT_COMMAND` / `PS0`) and fish
   (`fish_prompt` events) integrations.
 
+### Minors left by the X1 reviews
+
+- **A bare `OSC 9;4;2` gives `Error(None)`** (`parse_progress94`, `crates/term/src/osc.rs:251`). ConEmu
+  keeps the previous percentage for the error state. Today nothing reads the percentage of an Error,
+  so nothing shows. Fix if a consumer ever does: `Error(Some(last_pr))`, as X1b did for Paused.
+- **No test that "could not reopen …" stays a Warning** (`crates/core/src/workspace/undo_close.rs:710`).
+  The X1c test checks a non-undo message ("attach failed") but not this undo-path failure. Fix: one
+  assertion in `undo_notices_are_info_and_other_messages_stay_warnings`
+  (`crates/core/src/workspace/tests/undo_close.rs:217`).
+
 ## Left for the Mac
 
-These need `crates/app-gpui` or the `ghostty` feature, which do not build on Windows.
+These need `crates/app-gpui`, the `ghostty` feature or the Unix-only daemon, which do not build or run on
+Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.md`.
 
-- **G15: Dock badge.** The G2 review noted that `Badge` counts a value as shown before its sink is
-  attached (`Badge::show`, `crates/app-gpui/src/app_icon.rs:174-179`). The test `badge_follows_matrix`
-  covers the Blocked and Working rows only. A test for the Error and Done rows is missing.
-- **G29: the app-gpui part of X1.**
-  - Six flow tests in `crates/app-gpui/tests/flows.rs`: `blocked_report_reaches_tab_badge_and_notification`,
+- **X1g: GPUI gate and 9 tests** (task-X1g-report, "Run on the Mac"). In `crates/app-gpui`:
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. The new or changed
+  tests:
+  - `app_icon::tests::badge_waits_for_its_sink`, `badge_reaches_a_shared_sink`,
+    `badge_follows_error_and_done_rows`;
+  - in `tests/flows.rs`: `blocked_report_reaches_tab_badge_and_notification`,
     `undo_close_round_trip_keeps_session`, `rebuild_after_epoch_change_keeps_splits`,
-    `palette_toggle_setting_then_activity_then_back`, `no_keys_reach_ptys_from_new_chords`,
-    `idle_renders_stay_flat` (with a Working record and a progress pie visible).
-  - Parity rows P47–P58 in `docs/handoff/gpui-parity.md` (T = test, H = hand check): OSC 7501 states and
-    messages, hooks (H: a live Claude permission prompt shows "Allow …?" on the tab), Error mark,
-    progress pie, Dock badge, notification click (H, bundled), notify matrix, sounds (H), Undo Close,
-    rebuild after `pkill 22nd-daemon` (H) and after a reboot (H), palette, prompt jumps (H, in zsh),
-    back and forward, Activity, title tools.
-  - RSS and CPU budgets: `scripts/measure-rss.sh --idle 60 --app gpui`.
-  - Screenshots: `crates/app-gpui/scripts/shots.sh`.
-  - The README features list (named in the X1 brief).
-- **Ghostty engine GE5–GE11** (`docs/superpowers/plans/2026-12-07-ghostty-engine.md`). Ghostty runs on
-  macOS only. Windows keeps alacritty.
-  - GE5: `snapshot()` through the render state. The brief has controller amendments: kitty graphics
-    off, cache the held screen, fix the CELL_PX comment.
-  - GE6: history and the rows-scrolled pin. It must bump `scroll_epoch` when the pin is lost. It also
-    fixes G16 under Ghostty.
-  - GE7: state v2, an engine-tagged envelope.
+    `palette_toggle_setting_then_activity_then_back`, `no_keys_reach_ptys_from_new_chords`, and
+    `idle_renders_stay_flat` (changed: a Working record and a progress pie are visible).
+
+  The `glass` test binary changed too (its `Desktop` literal) and should still pass.
+- **X1c: look of the undo notice.** Close a pane in the gpui app: "Closed … — ⇧⌘T to undo" shows in
+  dim text with no triangle. app-gpui only had a cross-target clippy on Windows.
+- **Main gate on macOS.** The daemon also calls `Records::on_exit` on its hook records, so X1a's rule
+  reaches them. The daemon and the Unix-only term tests did not run on Windows.
+- **Parity rows P47–P58** (X1h, `docs/handoff/gpui-parity.md`). Their Result column says "Mac run".
+  Set each to pass or fail after the run above.
+- **RSS and CPU budgets:** `scripts/measure-rss.sh --idle 60 --app gpui`.
+- **Screenshots:** `crates/app-gpui/scripts/shots.sh`.
+- **Ghostty engine** (`docs/superpowers/plans/2026-12-07-ghostty-engine.md`). Ghostty runs on macOS
+  only. Windows keeps alacritty. Each task's Ghostty gate runs on the Mac.
+  - GE5: `snapshot()` through the render state. Merged (e46958e), not verified: the Ghostty gate is
+    owed.
+  - GE6: history and the rows-scrolled pin. In progress. It must bump `scroll_epoch` when the pin is
+    lost. It also fixes G16 under Ghostty.
+  - GE7: state v2, an engine-tagged envelope. In progress.
   - GE8: handoff 4, which still serves and takes v3.
   - GE9: `TWENTY2ND_ENGINE` picks the engine of new sessions. It must not merge until GE5–GE7 have
     removed every `todo!()` in `GhosttyEngine`.
   - GE10: replies and OSC conformance on Ghostty.
   - GE11: macOS defaults to Ghostty. Bundle and notices.
+
+## Windows (later, owner: macOS first)
+
+- **G30: tests that fail on Windows** (x1-gaps-triage.md, G30). They fail at base 95ced4c too, and none
+  is a flake.
+
+  | Test | Cause |
+  |---|---|
+  | core `prefs::settings::tests::settings_fixture_round_trips_bytes` | CRLF fixture (see below) |
+  | core `workspace::layout::tests::layout_fixture_round_trips_bytes` | CRLF fixture |
+  | core `workspace::layout::tests::layout_pane_cwd_is_optional` | CRLF fixture |
+  | core `daemon::bundle_paths::tests::daemon_exe_is_sibling` | the daemon file has an `.exe` name |
+  | core `daemon::wiring::tests::shell_spec_adds_shim_env` | Unix-only zsh `ZDOTDIR` path |
+  | core `accounts::panel::tests::a_tool_on_the_login_path_counts_as_installed_without_its_config_dir` | Unix-only login-path lookup |
+  | core `workspace::rebuild::tests::plan_covers_every_leaf_in_order` | `/a` paths are not absolute on Windows |
+  | core `instance::tests::lock_refuses_second_holder` | the Windows lock blocks reads from other handles (always fails here) |
+  | `twenty2nd` (egui) `visual_check::whole_app_audit_at_scales` | `Unsupported("accounts on Windows arrive in W3")` from `home.install()` (`crates/app/src/visual_check.rs:138`) |
+  | `twenty2nd` `launcher_tests::typing_filters_tabs_worktrees_and_commands_across_worktrees` | launcher filter count 2 vs 1 (`crates/app/src/launcher_tests.rs:230`), cause unknown |
+  | `twenty2nd-ui` `tests/fonts.rs` `fallback_covers_vietnamese` | font fallback on this Windows host |
+
+- **CRLF checkouts.** The Windows machine has `core.autocrlf=true`, and the repo has no `.gitattributes`.
+  Text files check out with CRLF, so byte-exact fixture tests fail (the three above). Commits are
+  normalised to LF, so nothing wrong is committed. Fix: a `.gitattributes` with `eol=lf`, at least for
+  the fixtures.
 
 ## Owner hand checks
 
@@ -244,7 +276,8 @@ Notifications
 - [ ] Settings → Notifications grid: columns line up; Blocked with Notify off and Sound on gives a Ping
       and no banner (task-G4-report).
 - [ ] Dock badge: one blocked pane shows "1", two show "2", seeing a Done pane lowers it, no "0" badge,
-      and the Blocked badge switch removes blocked panes (task-G2-report).
+      and the Blocked badge switch removes blocked panes (task-G2-report). Relaunch with a blocked pane
+      already there: the badge appears once the shell starts (G15, task-X1g-report).
 
 Undo close and rebuild
 - [ ] Close a split pane, then ⇧⌘T: the pane comes back with its screen, and the status line shows
