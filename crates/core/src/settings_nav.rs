@@ -434,6 +434,21 @@ impl Page {
     }
 }
 
+/// Row labels only the gpui Settings window draws on `page` (the Rex-adopt rows: program
+/// activity, terminal notifications, Undo Close); its search uses [`Page::labels`] plus
+/// these. The egui window searches `labels` alone. Empty until G4 fills it.
+pub fn extra_labels(page: Page) -> &'static [&'static str] {
+    match page {
+        Page::Accounts
+        | Page::General
+        | Page::Interface
+        | Page::Themes
+        | Page::Terminal
+        | Page::Shortcuts
+        | Page::Notifications => &[],
+    }
+}
+
 /// Where the terminals live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonState {

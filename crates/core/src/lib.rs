@@ -6,6 +6,7 @@ pub mod commands;
 pub mod daemon;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake_backend;
+pub mod features;
 pub mod geom;
 pub mod glass;
 pub mod input;

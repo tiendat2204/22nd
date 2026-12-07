@@ -109,13 +109,13 @@ impl WorkspaceCore {
             return None;
         }
         let source = self.accounts.source().clone();
+        let feature_env = self.feature_env();
         let cwd = wt.to_owned();
         let tag = tag_of(wt);
         Some(self.spawn_session(tag.clone(), move |backend| {
-            let spec = SpawnSpec {
-                command: source.spec(&cwd),
-                tag,
-            };
+            let mut command = source.spec(&cwd);
+            command.env.extend(feature_env);
+            let spec = SpawnSpec { command, tag };
             let id = backend.spawn(spec, SPAWN_SIZE)?;
             Ok(match typed {
                 Some((line, tool, launched)) => Spawned {

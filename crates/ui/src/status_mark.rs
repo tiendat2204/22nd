@@ -52,7 +52,8 @@ pub fn status_mark(painter: &Painter, center: Pos2, kind: MarkKind, time: f64, t
                 painter.ctx().request_repaint_after(SPINNER_FRAME);
             }
         }
-        MarkKind::Waiting => {
+        // `Error`: unreachable in egui: Features::NONE.
+        MarkKind::Waiting | MarkKind::Error => {
             painter.circle_filled(
                 center,
                 DOT_RADIUS + HALO,

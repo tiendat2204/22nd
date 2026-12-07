@@ -1,0 +1,90 @@
+//! Which Rex-adopt behaviours are on. Only the gpui app turns any on (`set_features`); the
+//! egui app never does, so with [`Features::NONE`] every shared path behaves exactly as
+//! before the plan.
+
+use crate::commands::Command;
+
+/// One switch per Rex-adopt behaviour. `Default` is [`Features::NONE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Features {
+    /// Pane status from program reports (OSC 7501 / 9;4), Error included.
+    pub program_status: bool,
+    /// 22nd-owned agent hooks reach Claude (and Codex when opted in) through the shim.
+    pub agent_hooks: bool,
+    /// The zsh wrapper emits OSC 133 prompt marks and OSC 7 directories.
+    pub shell_marks: bool,
+    /// OSC 9 / 777 terminal notices become notifications.
+    pub osc_notices: bool,
+    /// Closing a pane or tab parks its session for ⇧⌘T.
+    pub undo_close: bool,
+    /// A daemon restart or a reboot rebuilds the saved layout with fresh shells.
+    pub rebuild_layout: bool,
+    /// The launcher lists settings and every command.
+    pub full_palette: bool,
+    /// ⌘↑ / ⌘↓ jump between shell prompts.
+    pub prompt_jumps: bool,
+    /// ⌥⌘[ / ⌥⌘] walk the focus history.
+    pub focus_history: bool,
+    /// ⌘. shows the Activity list in the sidebar.
+    pub activity: bool,
+}
+
+impl Features {
+    /// Everything off: today's behaviour (the egui app).
+    pub const NONE: Features = Features {
+        program_status: false,
+        agent_hooks: false,
+        shell_marks: false,
+        osc_notices: false,
+        undo_close: false,
+        rebuild_layout: false,
+        full_palette: false,
+        prompt_jumps: false,
+        focus_history: false,
+        activity: false,
+    };
+
+    /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
+    pub const GPUI: Features = Features {
+        program_status: true,
+        agent_hooks: true,
+        shell_marks: true,
+        osc_notices: true,
+        undo_close: true,
+        rebuild_layout: true,
+        full_palette: true,
+        prompt_jumps: true,
+        focus_history: true,
+        activity: true,
+    };
+
+    /// Whether `c` may act: every command but the gpui-only ones always may; those only
+    /// with their switch on.
+    pub fn enables(self, c: Command) -> bool {
+        match c {
+            Command::UndoClose => self.undo_close,
+            Command::ToggleActivity => self.activity,
+            Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
+            Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{GPUI_ONLY, LISTED};
+
+    #[test]
+    fn default_features_are_none() {
+        assert_eq!(Features::default(), Features::NONE);
+        for &c in GPUI_ONLY {
+            assert!(!Features::NONE.enables(c), "{c:?}");
+            assert!(Features::GPUI.enables(c), "{c:?}");
+        }
+        for &(c, _) in LISTED {
+            assert!(Features::NONE.enables(c), "{c:?}");
+        }
+    }
+}

@@ -43,6 +43,17 @@ pub enum Command {
     /// Terminal text one point bigger / smaller, within the font size range (⌘+ / ⌘−).
     TermFontBigger,
     TermFontSmaller,
+    // gpui only (`GPUI_ONLY`): chords in `chord_for` / `hint`, never from `command_for_on`.
+    /// Reopen the last closed pane or tab while its session is still parked (⇧⌘T).
+    UndoClose,
+    /// Swap the sidebar list for the Activity list (⌘.).
+    ToggleActivity,
+    /// Scroll the focused terminal to the previous / next shell prompt (⌘↑ / ⌘↓).
+    PrevPrompt,
+    NextPrompt,
+    /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
+    NavigateBack,
+    NavigateForward,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -83,6 +94,50 @@ pub const LISTED: &[(Command, &str)] = &[
     (Command::TermFontSmaller, "Smaller terminal text"),
 ];
 
+/// Commands only the gpui app binds and runs: `command_for_on` (the egui app's path) never
+/// returns them, and they do nothing unless their `Features` flag is on.
+pub const GPUI_ONLY: &[Command] = &[
+    Command::UndoClose,
+    Command::ToggleActivity,
+    Command::PrevPrompt,
+    Command::NextPrompt,
+    Command::NavigateBack,
+    Command::NavigateForward,
+];
+
+/// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
+pub const PALETTE: &[(Command, &str)] = &[
+    (Command::NewTab, "New terminal tab"),
+    (Command::CloseTab, "Close tab"),
+    (Command::ClosePane, "Close pane"),
+    (Command::SplitRight, "Split pane right"),
+    (Command::SplitDown, "Split pane down"),
+    (Command::SplitGroupRight, "Split group right"),
+    (Command::SplitGroupDown, "Split group down"),
+    (Command::FocusNextGroup, "Focus next group"),
+    (Command::FocusPrevGroup, "Focus previous group"),
+    (Command::FocusNextPane, "Focus next pane"),
+    (Command::FocusPrevPane, "Focus previous pane"),
+    (Command::NextTab, "Next tab"),
+    (Command::PrevTab, "Previous tab"),
+    (Command::NextWorktree, "Next worktree"),
+    (Command::PrevWorktree, "Previous worktree"),
+    (Command::AddRepo, "Add repo"),
+    (Command::NewWorktree, "New worktree"),
+    (Command::ToggleChanges, "Show or hide changes"),
+    (Command::OpenSettings, "Open settings"),
+    (Command::ZoomPane, "Zoom pane"),
+    (Command::ToggleSidebar, "Show or hide sidebar"),
+    (Command::TermFontBigger, "Bigger terminal text"),
+    (Command::TermFontSmaller, "Smaller terminal text"),
+    (Command::UndoClose, "Undo close"),
+    (Command::ToggleActivity, "Show or hide activity"),
+    (Command::PrevPrompt, "Previous prompt"),
+    (Command::NextPrompt, "Next prompt"),
+    (Command::NavigateBack, "Navigate back"),
+    (Command::NavigateForward, "Navigate forward"),
+];
+
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
 pub fn hint(p: Platform, c: Command) -> &'static str {
     match p {
@@ -113,6 +168,12 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::ToggleSidebar => "⌘B",
             Command::TermFontBigger => "⌘+",
             Command::TermFontSmaller => "⌘−",
+            Command::UndoClose => "⇧⌘T",
+            Command::ToggleActivity => "⌘.",
+            Command::PrevPrompt => "⌘↑",
+            Command::NextPrompt => "⌘↓",
+            Command::NavigateBack => "⌥⌘[",
+            Command::NavigateForward => "⌥⌘]",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -141,6 +202,12 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::ToggleSidebar => "Ctrl+Shift+B",
             Command::TermFontBigger => "Ctrl+=",
             Command::TermFontSmaller => "Ctrl+-",
+            Command::UndoClose
+            | Command::ToggleActivity
+            | Command::PrevPrompt
+            | Command::NextPrompt
+            | Command::NavigateBack
+            | Command::NavigateForward => "",
         },
     }
 }
@@ -325,7 +392,8 @@ pub fn view_key_on(p: Platform, key: Key, m: Modifiers) -> Option<ViewKey> {
 pub type Chord = (Key, Modifiers);
 
 /// The chord tests press for `c` on `p` (the first binding when there are two). `None` for
-/// commands without a shortcut (`NewTab`: the launcher lists it).
+/// commands without a shortcut (`NewTab`: the launcher lists it) and for the [`GPUI_ONLY`]
+/// commands on Windows.
 pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     let cmd = Modifiers {
         mac_cmd: true,
@@ -380,6 +448,12 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::ToggleSidebar => (Key::B, cmd),
             Command::TermFontBigger => (Key::Equals, cmd),
             Command::TermFontSmaller => (Key::Minus, cmd),
+            Command::UndoClose => (Key::T, with(cmd, false, true)),
+            Command::ToggleActivity => (Key::Period, cmd),
+            Command::PrevPrompt => (Key::ArrowUp, cmd),
+            Command::NextPrompt => (Key::ArrowDown, cmd),
+            Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
+            Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -409,6 +483,12 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::ToggleSidebar => (Key::B, with(ctrl, false, true)),
             Command::TermFontBigger => (Key::Equals, ctrl),
             Command::TermFontSmaller => (Key::Minus, ctrl),
+            Command::UndoClose
+            | Command::ToggleActivity
+            | Command::PrevPrompt
+            | Command::NextPrompt
+            | Command::NavigateBack
+            | Command::NavigateForward => return None,
         },
     })
 }
@@ -1052,5 +1132,179 @@ mod tests {
             .map(|&(c, _)| hint(Platform::Mac, c))
             .collect();
         assert_eq!(got, want);
+    }
+}
+
+/// Rex-adopt scaffold (A0): the gpui-only commands leave the egui chord tables untouched.
+#[cfg(test)]
+mod gpui_only_tests {
+    use super::*;
+
+    const M: Platform = Platform::Mac;
+    const W: Platform = Platform::Windows;
+
+    /// Bits: 1 alt, 2 ctrl, 4 shift, 8 mac_cmd (`command` follows ctrl or mac_cmd).
+    fn mods(bits: u8) -> Modifiers {
+        Modifiers {
+            alt: bits & 1 != 0,
+            ctrl: bits & 2 != 0,
+            shift: bits & 4 != 0,
+            mac_cmd: bits & 8 != 0,
+            command: bits & 10 != 0,
+        }
+    }
+
+    /// Every chord `command_for_on` answered before the gpui-only commands existed (captured
+    /// from `mac_command` / `windows_command` at 408fac1).
+    const BEFORE: &[(Platform, Key, u8, Command)] = &[
+        (M, Key::ArrowDown, 9, Command::NextWorktree),
+        (M, Key::ArrowLeft, 9, Command::FocusPrevGroup),
+        (M, Key::ArrowRight, 9, Command::FocusNextGroup),
+        (M, Key::ArrowUp, 9, Command::PrevWorktree),
+        (M, Key::Enter, 12, Command::ZoomPane),
+        (M, Key::Comma, 8, Command::OpenSettings),
+        (M, Key::Minus, 8, Command::TermFontSmaller),
+        (M, Key::Plus, 8, Command::TermFontBigger),
+        (M, Key::Plus, 12, Command::TermFontBigger),
+        (M, Key::Equals, 8, Command::TermFontBigger),
+        (M, Key::Equals, 12, Command::TermFontBigger),
+        (M, Key::OpenBracket, 8, Command::FocusPrevPane),
+        (M, Key::OpenBracket, 12, Command::PrevTab),
+        (M, Key::CloseBracket, 8, Command::FocusNextPane),
+        (M, Key::CloseBracket, 12, Command::NextTab),
+        (M, Key::OpenCurlyBracket, 12, Command::PrevTab),
+        (M, Key::CloseCurlyBracket, 12, Command::NextTab),
+        (M, Key::Backslash, 8, Command::SplitGroupRight),
+        (M, Key::Backslash, 12, Command::SplitGroupDown),
+        (M, Key::Pipe, 12, Command::SplitGroupDown),
+        (M, Key::Num1, 8, Command::SelectTab(0)),
+        (M, Key::Num2, 8, Command::SelectTab(1)),
+        (M, Key::Num3, 8, Command::SelectTab(2)),
+        (M, Key::Num4, 8, Command::SelectTab(3)),
+        (M, Key::Num5, 8, Command::SelectTab(4)),
+        (M, Key::Num6, 8, Command::SelectTab(5)),
+        (M, Key::Num7, 8, Command::SelectTab(6)),
+        (M, Key::Num8, 8, Command::SelectTab(7)),
+        (M, Key::Num9, 8, Command::SelectTab(8)),
+        (M, Key::B, 8, Command::ToggleSidebar),
+        (M, Key::C, 9, Command::NewCodexTab),
+        (M, Key::C, 12, Command::ToggleChanges),
+        (M, Key::D, 8, Command::SplitRight),
+        (M, Key::D, 12, Command::SplitDown),
+        (M, Key::K, 8, Command::OpenLauncher),
+        (M, Key::N, 8, Command::NewWorktree),
+        (M, Key::O, 8, Command::AddRepo),
+        (M, Key::T, 8, Command::OpenLauncher),
+        (M, Key::T, 9, Command::NewClaudeTab),
+        (M, Key::W, 8, Command::ClosePane),
+        (M, Key::W, 12, Command::CloseTab),
+        (W, Key::ArrowDown, 6, Command::NextWorktree),
+        (W, Key::ArrowUp, 6, Command::PrevWorktree),
+        (W, Key::Tab, 2, Command::NextTab),
+        (W, Key::Tab, 6, Command::PrevTab),
+        (W, Key::Enter, 6, Command::ZoomPane),
+        (W, Key::PageUp, 6, Command::FocusPrevGroup),
+        (W, Key::PageDown, 6, Command::FocusNextGroup),
+        (W, Key::Comma, 2, Command::OpenSettings),
+        (W, Key::Minus, 2, Command::TermFontSmaller),
+        (W, Key::Minus, 5, Command::SplitDown),
+        (W, Key::Minus, 7, Command::SplitGroupDown),
+        (W, Key::Plus, 5, Command::SplitRight),
+        (W, Key::Plus, 7, Command::SplitGroupRight),
+        (W, Key::Equals, 2, Command::TermFontBigger),
+        (W, Key::Equals, 5, Command::SplitRight),
+        (W, Key::Equals, 7, Command::SplitGroupRight),
+        (W, Key::OpenBracket, 6, Command::FocusPrevPane),
+        (W, Key::CloseBracket, 6, Command::FocusNextPane),
+        (W, Key::OpenCurlyBracket, 6, Command::FocusPrevPane),
+        (W, Key::CloseCurlyBracket, 6, Command::FocusNextPane),
+        (W, Key::Num1, 3, Command::SelectTab(0)),
+        (W, Key::Num2, 3, Command::SelectTab(1)),
+        (W, Key::Num3, 3, Command::SelectTab(2)),
+        (W, Key::Num4, 3, Command::SelectTab(3)),
+        (W, Key::Num5, 3, Command::SelectTab(4)),
+        (W, Key::Num6, 3, Command::SelectTab(5)),
+        (W, Key::Num7, 3, Command::SelectTab(6)),
+        (W, Key::Num8, 3, Command::SelectTab(7)),
+        (W, Key::Num9, 3, Command::SelectTab(8)),
+        (W, Key::B, 6, Command::ToggleSidebar),
+        (W, Key::C, 3, Command::NewCodexTab),
+        (W, Key::G, 6, Command::ToggleChanges),
+        (W, Key::K, 6, Command::OpenLauncher),
+        (W, Key::N, 6, Command::NewWorktree),
+        (W, Key::O, 6, Command::AddRepo),
+        (W, Key::T, 3, Command::NewClaudeTab),
+        (W, Key::T, 6, Command::OpenLauncher),
+        (W, Key::W, 6, Command::ClosePane),
+        (W, Key::F4, 2, Command::CloseTab),
+    ];
+
+    #[test]
+    fn egui_chords_unchanged() {
+        for p in [M, W] {
+            for &k in Key::ALL {
+                for bits in 0..16u8 {
+                    let got = command_for_on(p, k, mods(bits));
+                    if let Some(c) = got {
+                        assert!(!GPUI_ONLY.contains(&c), "{p:?} {k:?} {bits}: {c:?}");
+                    }
+                    let want = BEFORE
+                        .iter()
+                        .find(|&&(bp, bk, bb, _)| bp == p && bk == k && bb == bits)
+                        .map(|&(_, _, _, c)| c);
+                    assert_eq!(got, want, "{p:?} {k:?} bits {bits}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpui_only_commands_have_mac_chords() {
+        let cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        let cmd_alt = Modifiers { alt: true, ..cmd };
+        let want = [
+            (Command::UndoClose, (Key::T, cmd_shift)),
+            (Command::ToggleActivity, (Key::Period, cmd)),
+            (Command::PrevPrompt, (Key::ArrowUp, cmd)),
+            (Command::NextPrompt, (Key::ArrowDown, cmd)),
+            (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
+            (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
+        ];
+        assert_eq!(want.len(), GPUI_ONLY.len());
+        for (c, chord) in want {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            assert_eq!(chord_for(M, c), Some(chord), "{c:?}");
+            assert_eq!(chord_for(W, c), None, "{c:?}");
+            assert_eq!(hint(W, c), "", "{c:?}");
+            assert!(!hint(M, c).is_empty(), "{c:?}");
+            // No egui command shares the chord.
+            assert_eq!(command_for_on(M, chord.0, chord.1), None, "{c:?}");
+            assert_eq!(view_key_on(M, chord.0, chord.1), None, "{c:?}");
+        }
+        assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
+    }
+
+    #[test]
+    fn listed_is_unchanged() {
+        assert_eq!(LISTED.len(), 23);
+        for &(c, _) in LISTED {
+            assert!(!GPUI_ONLY.contains(&c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn palette_is_listed_plus_gpui_only() {
+        let (head, tail) = PALETTE.split_at(LISTED.len());
+        assert_eq!(head, LISTED);
+        let tail: Vec<Command> = tail.iter().map(|&(c, _)| c).collect();
+        assert_eq!(tail, GPUI_ONLY);
+        for &(c, label) in PALETTE {
+            assert!(!label.is_empty(), "{c:?}");
+        }
     }
 }

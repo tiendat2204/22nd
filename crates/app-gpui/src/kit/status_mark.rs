@@ -42,6 +42,7 @@ pub fn status_mark(kind: MarkKind, theme: &Theme, phase: f32) -> impl IntoElemen
     let running = hsla(theme.running);
     let waiting = hsla(theme.waiting);
     let faint = hsla(theme.faint);
+    let error = hsla(theme.error);
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -64,6 +65,9 @@ pub fn status_mark(kind: MarkKind, theme: &Theme, phase: f32) -> impl IntoElemen
                 }
                 MarkKind::Done => dot(window, c, DOT_RADIUS, running),
                 MarkKind::Idle => dot(window, c, DOT_RADIUS, with_alpha(faint, IDLE_ALPHA)),
+                // Scaffold (A0): a plain dot until G1 draws the ring; only reachable with
+                // `Features::program_status` on.
+                MarkKind::Error => dot(window, c, DOT_RADIUS, error),
             }
         },
     )

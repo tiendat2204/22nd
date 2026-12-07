@@ -12,7 +12,9 @@ use anyhow::bail;
 use twenty2nd_client::daemon::DaemonClient;
 use twenty2nd_client::{Backend, ConnectionState, SearchPoll, Wakeup};
 use twenty2nd_proto::paths::Paths;
-use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{
+    SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Screen, SearchOpts, Size};
 
 /// First wait before reaching the daemon again after the client gave up; doubles per failed
@@ -321,6 +323,44 @@ impl Backend for ScopedLink {
             .flatten()
     }
 
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        let client = self.link.inner.client();
+        self.on_epoch(&client).then(|| client.report(id)).flatten()
+    }
+
+    /// Notices of this epoch only: another lineage's ids name other sessions, so they are
+    /// left for nobody (the client drops them on an epoch change).
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        let client = self.link.inner.client();
+        if self.on_epoch(&client) {
+            client.take_notices()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Once parked, the session is no longer attached: a rebuilt client must not re-attach it.
+    fn park(&self, id: SessionId, ttl: Duration) -> anyhow::Result<()> {
+        self.link.inner.client().scoped(self.epoch).park(id, ttl)?;
+        let mut attached = lock(&self.link.inner.attached);
+        if attached.epoch == Some(self.epoch) {
+            attached.ids.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
+        self.link.inner.client().scoped(self.epoch).unpark(id)
+    }
+
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        self.link
+            .inner
+            .client()
+            .scoped(self.epoch)
+            .jump_prompt(id, dir)
+    }
+
     fn connection(&self) -> ConnectionState {
         self.link.connection()
     }
@@ -397,6 +437,28 @@ impl Backend for DaemonLink {
         self.inner.client().scrolled_rows(id)
     }
 
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        self.inner.client().report(id)
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        self.inner.client().take_notices()
+    }
+
+    fn park(&self, id: SessionId, ttl: Duration) -> anyhow::Result<()> {
+        self.inner.client().park(id, ttl)?;
+        lock(&self.inner.attached).ids.remove(&id);
+        Ok(())
+    }
+
+    fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
+        self.inner.client().unpark(id)
+    }
+
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        self.inner.client().jump_prompt(id, dir)
+    }
+
     fn connection(&self) -> ConnectionState {
         match self.inner.client().connection() {
             ConnectionState::Lost(why) => {
@@ -417,6 +479,7 @@ impl Backend for DaemonLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twenty2nd_proto::ClientMsg;
 
     #[test]
     fn retry_backs_off_to_thirty_seconds() {
@@ -448,6 +511,137 @@ mod tests {
         // Unknown: nothing is safe to re-attach.
         assert!(a.after_rebuild(None).is_empty());
         assert!(a.ids.is_empty());
+    }
+
+    /// A fake daemon on a temp socket: the handshake, a list with session 7, then it answers
+    /// `Park` / `Unpark` and records what arrives until the unpark.
+    fn fake_daemon(paths: &Paths, epoch: u64) -> std::thread::JoinHandle<Vec<ClientMsg>> {
+        use std::os::unix::net::UnixListener;
+        use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
+        use twenty2nd_proto::{AgentStatus, DaemonMsg, PROTOCOL_VERSION};
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let hello: ClientMsg = read_frame(&mut s, MAX_FRAME).unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
+            let welcome = DaemonMsg::Welcome {
+                protocol: PROTOCOL_VERSION,
+                build: "test".into(),
+                pid: 1,
+            };
+            write_frame(&mut s, &welcome).unwrap();
+            write_frame(&mut s, &DaemonMsg::Epoch { epoch }).unwrap();
+            let info = SessionInfo {
+                id: 7,
+                tag: "/w".into(),
+                title: None,
+                size: Size { cols: 80, rows: 24 },
+                exit: None,
+                status: AgentStatus::default(),
+            };
+            while let Ok(msg) = read_frame::<ClientMsg>(&mut s, MAX_FRAME) {
+                let reply = match &msg {
+                    ClientMsg::List { req } => Some(DaemonMsg::Sessions {
+                        req: *req,
+                        sessions: vec![info.clone()],
+                    }),
+                    ClientMsg::Park { req, session, .. } => Some(DaemonMsg::Parked {
+                        req: *req,
+                        session: *session,
+                    }),
+                    ClientMsg::Unpark { req, session } => Some(DaemonMsg::Unparked {
+                        req: *req,
+                        session: *session,
+                    }),
+                    _ => None,
+                };
+                let done = matches!(msg, ClientMsg::Unpark { .. });
+                seen.push(msg);
+                if let Some(reply) = reply {
+                    write_frame(&mut s, &reply).unwrap();
+                }
+                if done {
+                    break;
+                }
+            }
+            seen
+        })
+    }
+
+    /// The scoped link hands the protocol-7 calls to the daemon client (not the trait's
+    /// "unsupported" defaults): park, unpark and prompt jump reach the daemon; a park clears
+    /// the attachment; off its epoch it reports and sends nothing.
+    #[test]
+    fn scoped_link_forwards_park_unpark_and_prompt_jump() {
+        let dir = crate::test_env::tempdir();
+        let paths = Paths {
+            root: dir.path().join("d"),
+        };
+        let daemon = fake_daemon(&paths, 9);
+        let link = link_to(&paths, 9);
+        let scoped = link.scoped(9);
+        scoped.attach(7).unwrap();
+        assert!(lock(&link.inner.attached).ids.contains(&7));
+        // Off its epoch the link reports nothing, takes no notices and sends nothing.
+        let other = link.scoped(10);
+        assert_eq!(other.report(7), None);
+        assert!(other.take_notices().is_empty());
+        assert!(!other.jump_prompt(7, 1), "refused for another epoch");
+        // Prompt jump first: a parked session is forgotten by the client until the daemon
+        // sends its `Info` again (before `Unparked`).
+        assert!(scoped.jump_prompt(7, -1));
+        scoped.park(7, Duration::from_secs(30)).unwrap();
+        assert!(
+            !lock(&link.inner.attached).ids.contains(&7),
+            "a parked session is not re-attached by a rebuilt client"
+        );
+        scoped.unpark(7).unwrap();
+        let seen = daemon.join().unwrap();
+        assert!(seen.iter().any(|m| matches!(
+            m,
+            ClientMsg::Park {
+                session: 7,
+                ttl_secs: 30,
+                ..
+            }
+        )));
+        assert!(seen
+            .iter()
+            .any(|m| matches!(m, ClientMsg::Unpark { session: 7, .. })));
+        assert!(seen.iter().any(|m| matches!(
+            m,
+            ClientMsg::JumpPrompt {
+                session: 7,
+                dir: -1
+            }
+        )));
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, ClientMsg::JumpPrompt { dir: 1, .. })),
+            "nothing sent for another epoch"
+        );
+    }
+
+    /// A link over a client connected to the daemon at `paths` (no launch, no upgrade).
+    fn link_to(paths: &Paths, epoch: u64) -> DaemonLink {
+        let client = DaemonClient::connect(paths).unwrap();
+        DaemonLink {
+            inner: Arc::new(Inner {
+                paths: paths.clone(),
+                exe: PathBuf::from("/nonexistent"),
+                client: RwLock::new(Arc::new(client)),
+                wakeup: Mutex::new(None),
+                attached: Mutex::new(Attachments {
+                    epoch: Some(epoch),
+                    ..Attachments::default()
+                }),
+                retrying: AtomicBool::new(false),
+                last_error: Mutex::new(None),
+            }),
+        }
     }
 
     #[test]
