@@ -43,6 +43,11 @@ jobs:
       # Ghostty Gate lines 1-2 (plan): the sys crate, term and daemon with the ghostty engine.
       - run: cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets -- -D warnings
       - run: cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast
+      # Ghostty Gate line 3 (GE9): the same tests with new sessions (and the daemons they
+      # start) on the ghostty engine.
+      - run: cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast
+        env:
+          TWENTY2ND_ENGINE: ghostty
   gpui:
     runs-on: macos-latest
     env:

@@ -117,6 +117,16 @@ fn file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
     dir.path().join(name)
 }
 
+/// Rows a full history holds at least: alacritty keeps exactly `scrollback_lines()`, Ghostty
+/// trims whole pages (spike: a 5000-line limit kept 4813 lines).
+fn full_history(s: &Session) -> usize {
+    let lines = twenty2nd_term::scrollback_lines();
+    match s.engine() {
+        EngineKind::Alacritty => lines,
+        EngineKind::Ghostty => lines * 4 / 5,
+    }
+}
+
 fn handoff(s: Session) -> Session {
     let frozen = s.freeze().expect("freeze");
     Session::adopt(frozen).expect("adopt")
@@ -356,19 +366,23 @@ fn empty_envelope_starts_blank_on_its_engine() {
     }
 }
 
-/// The state a freeze hands over is a v2 envelope naming the session's engine.
+/// The state a freeze hands over is a v2 envelope naming the session's engine (the one
+/// `TWENTY2ND_ENGINE` picked for new sessions), and the adopter runs that engine again.
 #[test]
 fn frozen_state_is_an_engine_tagged_envelope() {
     let c = start("echo $$ > F; read x");
+    let engine = c.session.engine();
+    assert_eq!(engine, twenty2nd_term::engine_for_new_sessions());
     let frozen = c.session.freeze().expect("freeze");
     let (version, _) = postcard::take_from_bytes::<u32>(&frozen.state).expect("version");
     assert_eq!(version, 2);
     assert_eq!(
         twenty2nd_term::state::engine_of(&frozen.state),
-        Some(EngineKind::Alacritty)
+        Some(engine)
     );
     let s = Session::adopt(frozen).expect("adopt");
     assert_eq!(s.state_restore_error(), None);
+    assert_eq!(s.engine(), engine);
 }
 
 #[test]
@@ -509,10 +523,7 @@ fn local_readopt_keeps_history_the_wire_state_trimmed() {
         Duration::from_secs(60),
     );
     let history = session.history_size();
-    assert!(
-        history >= twenty2nd_term::scrollback_lines(),
-        "history {history}"
-    );
+    assert!(history >= full_history(&session), "history {history}");
     let frozen = session.freeze().expect("freeze");
     assert!(
         frozen.state.len() <= twenty2nd_term::state::MAX_STATE_BYTES,
@@ -548,7 +559,7 @@ fn rollback_copy_of_a_huge_linked_scrollback_is_bounded() {
         |scr| screen_text(scr).lines().any(|l| l.trim_end() == "done"),
         Duration::from_secs(60),
     );
-    assert!(session.history_size() >= twenty2nd_term::scrollback_lines());
+    assert!(session.history_size() >= full_history(&session));
     let frozen = session.freeze().expect("freeze");
     let max = twenty2nd_term::state::MAX_STATE_BYTES;
     assert!(frozen.state.len() <= max, "{} bytes", frozen.state.len());

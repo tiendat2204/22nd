@@ -521,6 +521,9 @@ fn mirror_follows_the_scrolled_count_while_the_cells_stay() {
     let mut child = Command::new(exe())
         .env("TWENTY2ND_HOME", &paths.root)
         .env("TWENTY2ND_SCROLLBACK_LINES", "100")
+        // Needs a history trimmed to exactly 100 rows (alacritty); Ghostty trims whole pages.
+        // Its count past a full history is GE6's `rows_scrolled_counts_past_full_history`.
+        .env("TWENTY2ND_ENGINE", "alacritty")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

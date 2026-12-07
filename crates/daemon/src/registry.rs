@@ -437,7 +437,10 @@ impl Registry {
                 return Err(e);
             }
         };
-        log(format_args!("spawn id={id} program={program}"));
+        log(format_args!(
+            "spawn id={id} program={program} engine={}",
+            session.engine().tag()
+        ));
         let entry = self.entry_for(id, session, spec.tag, size);
         crate::hook::set_token(&entry, token);
         let info = entry.info(id);
