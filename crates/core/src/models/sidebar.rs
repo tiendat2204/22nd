@@ -274,8 +274,9 @@ pub fn side_regions(area: Rect) -> SideRegions {
     side_regions_with(area, HEAD_H)
 }
 
-/// The calm one-row head (gpui, UX1 after Rex): a small `Worktrees` label and the counts.
-pub const CALM_HEAD_H: f32 = 34.0;
+/// The calm head (gpui, UX1 after Rex): a small `Worktrees` label over one small line of the
+/// counts and the root.
+pub const CALM_HEAD_H: f32 = 50.0;
 
 /// [`side_regions`] with a head `head_h` tall.
 pub fn side_regions_with(area: Rect, head_h: f32) -> SideRegions {

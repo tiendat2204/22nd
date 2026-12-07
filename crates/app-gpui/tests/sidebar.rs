@@ -23,7 +23,7 @@ use twenty2nd_design::fonts::{set_ui_text_size, UiTextSize};
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::t;
 use twenty2nd_gpui::kit::measure::GpuiMeasure;
-use twenty2nd_gpui::sidebar::{self, calm_counts, SidebarState};
+use twenty2nd_gpui::sidebar::{self, calm_counts, head_meta, SidebarState};
 
 type Log = Rc<RefCell<Vec<SidebarAction>>>;
 
@@ -573,10 +573,10 @@ fn esc_closes_row_menu_and_sends_nothing() {
     );
 }
 
-/// UX1 C: a calm head at Rex's scale: one short row, a small `Worktrees` label and the counts
-/// in plain lower case, not the 26 pt Doto title over a CAPS line.
+/// UX1 C: a calm head at Rex's scale: a small `Worktrees` label over one small line of the
+/// counts and the root, not the 26 pt Doto title over a CAPS line.
 #[test]
-fn head_is_one_calm_row() {
+fn head_is_calm() {
     let mut h = Harness::new();
     let (_, _) = mount(&mut h, small());
     let head = rect_of(h.bounds_of("side-head"));
@@ -584,6 +584,34 @@ fn head_is_one_calm_row() {
     let title = rect_of(h.bounds_of("side-title"));
     assert!(title.height() <= 18.0, "{title:?}");
     let meta = rect_of(h.bounds_of("side-meta"));
-    assert!((title.center().y - meta.center().y).abs() < 1.0, "one row");
+    assert!(
+        meta.min.y >= title.max.y,
+        "the meta line sits under the label"
+    );
+    assert!(head.contains_rect(meta) && head.contains_rect(title));
     assert_eq!(calm_counts(3, 1), "3 repos · 1 tree");
+}
+
+/// Fix round 1: at the default width the root keeps at least its last path component (Plex
+/// Mono 11 advances 6.6 pt).
+#[test]
+fn head_meta_keeps_the_roots_last_component() {
+    let w = |s: &str| s.chars().count() as f32 * 6.6;
+    let room = sidebar::DEFAULT_WIDTH - 2.0 * twenty2nd_core::models::sidebar::PAD;
+    let counts = calm_counts(3, 3);
+    let long = "~/Library/Mobile Documents/com~apple~CloudDocs/work/clients/2026/repos";
+    let m = head_meta(&counts, Some(long), room, w);
+    assert!(w(&m) <= room + 0.01, "{m}");
+    assert!(m.starts_with(&counts) && m.ends_with("/repos"), "{m}");
+    let short = "~/code";
+    assert_eq!(
+        head_meta(&counts, Some(short), room, w),
+        format!("{counts} · ~/code")
+    );
+    // A last component too long to sit beside the counts: the root's tail alone.
+    let huge = "~/work/a-very-long-directory-name-that-fills-the-line-alone";
+    let m = head_meta(&counts, Some(huge), room, w);
+    assert!(w(&m) <= room + 0.01, "{m}");
+    assert!(m.ends_with("fills-the-line-alone"), "{m}");
+    assert_eq!(head_meta(&counts, None, room, w), counts);
 }

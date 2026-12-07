@@ -1,5 +1,5 @@
 //! The repo → worktree sidebar over core's sidebar model (`core::models::sidebar`): the calm
-//! one-row head (UX1: a small `Worktrees` label and the counts), the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
+//! head (UX1: a small `Worktrees` label over a line of counts and root), the column captions, the scrolling list (repo rows, worktree rows, the `other` group, the
 //! add-repo row), the Running / Waiting / Done counts and the footer (⚙ with its badge, ?, the
 //! active account per provider). Clicks are reported as [`SidebarAction`]s.
 //!
@@ -57,10 +57,13 @@ use crate::palette::Palette;
 pub const DEFAULT_WIDTH: f32 = LAYOUT_SIDEBAR_WIDTH;
 /// The head's refresh button and the repo row's `+` (egui's 22 pt row buttons).
 const ROW_BUTTON: f32 = 22.0;
-/// The head's label, its size (Rex's small grey group labels) and the gap after it.
+/// The head's label and its size (Rex's small grey group labels), the meta line's size, and
+/// the two lines' centres from the head's top.
 const HEAD_LABEL: &str = "Worktrees";
 const HEAD_LABEL_SIZE: f32 = 12.0;
-const HEAD_GAP: f32 = 8.0;
+const HEAD_META_SIZE: f32 = 11.0;
+const HEAD_TITLE_Y: f32 = 17.0;
+const HEAD_META_Y: f32 = 36.0;
 /// The gear badge dot's diameter.
 const BADGE: f32 = 6.0;
 /// The unread dot's side.
@@ -430,31 +433,50 @@ pub fn calm_counts(repos: usize, trees: usize) -> String {
     format!("{} · {}", plural(repos, "repo"), plural(trees, "tree"))
 }
 
-/// The head, at Rex's scale (UX1): one `CALM_HEAD_H` row with a small `Worktrees` label, the
-/// counts and the root after it in `faint`, and the refresh button at the right. egui keeps
-/// the Doto WORKTREES over a CAPS meta line.
+/// The head's meta line in `room` (measured by `w`): `counts · root`, the root cut from the
+/// left; the root keeps at least `…/` and its last path component, the counts give way first.
+pub fn head_meta(counts: &str, root: Option<&str>, room: f32, w: impl Fn(&str) -> f32) -> String {
+    let Some(root) = root else {
+        return fit_width_by(counts, room, &w);
+    };
+    let whole = format!("{counts} · {root}");
+    if w(&whole) <= room {
+        return whole;
+    }
+    let last = root
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(root);
+    let tail = if last.len() < root.len() {
+        format!("…/{last}")
+    } else {
+        last.to_owned()
+    };
+    let lead = format!("{counts} · ");
+    let rest = room - w(&lead);
+    if rest >= w(&tail) {
+        format!("{lead}{}", fit_left_by(root, rest, &w))
+    } else {
+        // No room for the counts beside the root's last component: the root alone.
+        fit_left_by(&tail, room, &w)
+    }
+}
+
+/// The head, at Rex's scale (UX1): a small `Worktrees` label with the refresh button, and under
+/// it one small `faint` line of the counts and the root (the full root in its tooltip). egui
+/// keeps the Doto WORKTREES over a CAPS meta line.
 fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     let c = ctx.c;
     let totals = model.totals();
     let counts = calm_counts(totals.repos, totals.trees);
     let title_style = TextStyle::Strong(HEAD_LABEL_SIZE);
-    let meta_style = TextStyle::Mono(HEAD_LABEL_SIZE);
-    let w = |s: &str| ctx.m.width(s, meta_style);
-    let title_w = ctx.m.width(HEAD_LABEL, title_style);
-    let room = (ctx.width - 2.0 * PAD - (ROW_BUTTON + 4.0) - title_w - HEAD_GAP).max(0.0);
-    let meta = match &model.root_label {
-        Some(root) => {
-            let with_root = format!("{counts} · {root}");
-            if w(&with_root) <= room {
-                with_root
-            } else {
-                let rest = room - w(&format!("{counts} · "));
-                format!("{counts} · {}", fit_left_by(root, rest.max(0.0), w))
-            }
-        }
-        None => counts,
-    };
-    let meta = fit_width_by(&meta, room, w);
+    let meta_style = TextStyle::Mono(HEAD_META_SIZE);
+    let room = (ctx.width - 2.0 * PAD).max(0.0);
+    let meta = head_meta(&counts, model.root_label.as_deref(), room, |s: &str| {
+        ctx.m.width(s, meta_style)
+    });
+    let full: Option<SharedString> = model.root_label.clone().map(Into::into);
     let refresh = icon_button(
         "side-refresh",
         Icon::RefreshCw,
@@ -465,20 +487,36 @@ fn head(ctx: &Ctx, model: &SidebarModel) -> Div {
     .absolute()
     .size(px(ROW_BUTTON))
     .left(px(ctx.width - PAD - ROW_BUTTON))
-    .top(px((CALM_HEAD_H - ROW_BUTTON) / 2.0));
+    .top(px(HEAD_TITLE_Y - ROW_BUTTON / 2.0));
+    let line = |y: f32, h: f32| {
+        div()
+            .absolute()
+            .left(px(PAD))
+            .top(px(y - h / 2.0))
+            .h(px(h))
+            .flex()
+            .items_center()
+    };
+    let meta_el = text(meta, meta_style, c.lang)
+        .id("side-meta")
+        .debug_selector(|| "side-meta".into())
+        .when_some(full, |d, root| {
+            d.tooltip(move |_, cx| {
+                use gpui::AppContext as _;
+                cx.new(|_| crate::kit::button::Tip(root.clone())).into()
+            })
+        });
     div()
         .debug_selector(|| "side-head".into())
         .relative()
         .flex_none()
         .h(px(CALM_HEAD_H))
         .child(
-            column(PAD, (ctx.width - 2.0 * PAD - ROW_BUTTON - 4.0).max(0.0))
-                .gap(px(HEAD_GAP))
-                .child(
-                    text(HEAD_LABEL, title_style, c.caption).debug_selector(|| "side-title".into()),
-                )
-                .child(text(meta, meta_style, c.lang).debug_selector(|| "side-meta".into())),
+            line(HEAD_TITLE_Y, ROW_BUTTON).child(
+                text(HEAD_LABEL, title_style, c.caption).debug_selector(|| "side-title".into()),
+            ),
         )
+        .child(line(HEAD_META_Y, HEAD_META_SIZE + 4.0).child(meta_el))
         .child(refresh)
 }
 

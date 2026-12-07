@@ -110,9 +110,11 @@ would be the same kind of vendored `gpui_macos` patch calling
 
 ### Sidebar head and status counts (UX1 C)
 
-- The sidebar head is one calm 34 pt row (`core::models::sidebar::CALM_HEAD_H`, regions from
-  `side_regions_with`): `Worktrees` and `n repos · n trees · root` in plain words, where egui
-  draws the Doto WORKTREES and the CAPS meta line in a 78 pt head.
+- The sidebar head is a calm 50 pt block (`core::models::sidebar::CALM_HEAD_H`, regions from
+  `side_regions_with`): `Worktrees` (12) over one 11 pt line `n repos · n trees · root` in
+  plain words; the root is cut from the left but keeps `…/` and its last component (the counts
+  give way first), the full root in the line's tooltip. egui draws the Doto WORKTREES and the
+  CAPS meta line in a 78 pt head.
 - The status line's agent counts are a coloured glyph and a neutral number without a block
   (`badge::look_of`); egui fills them green / amber. Every other badge keeps egui's table.
 
