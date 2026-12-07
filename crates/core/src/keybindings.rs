@@ -454,6 +454,19 @@ impl Keymap {
         chord.map(mac_hint).unwrap_or_default()
     }
 
+    /// The command that `chord` runs (its effective chord or an alternative), if any.
+    pub fn command_on(&self, chord: Chord) -> Option<Command> {
+        self.bindings
+            .iter()
+            .find(|b| {
+                b.chord
+                    .iter()
+                    .chain(&b.alternatives)
+                    .any(|&c| same(c, chord))
+            })
+            .map(|b| b.command)
+    }
+
     /// What was wrong with the file, one item each.
     pub fn warnings(&self) -> &[String] {
         &self.warnings

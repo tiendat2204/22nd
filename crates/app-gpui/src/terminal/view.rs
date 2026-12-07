@@ -13,8 +13,9 @@
 //!
 //! Input (G3): key presses ([`super::input::key_events`]), the input handler's text and
 //! composition ([`super::ime`]), the clipboard actions and the wheel become core
-//! `InputEvent`s; each batch goes through core's `translate` and its bytes to `backend.write`.
-//! Only the caller's focused pane types; the wheel scrolls any hovered pane. A composition ends
+//! `InputEvent`s; each batch goes through core's `translate_with` (G1: with the state's
+//! text-editing keys) and its bytes to `backend.write`. Only the caller's focused pane types;
+//! the wheel scrolls any hovered pane. A composition ends
 //! (committed where it was typed) on blur, on window deactivation, when the pane loses the
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
@@ -42,7 +43,7 @@ use twenty2nd_core::geom::{vec2, Pos2};
 use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
 use twenty2nd_core::terminal::find::{spans, FindBar};
-use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
+use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
 use twenty2nd_core::terminal::selection::{Anchored, Point};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
@@ -681,8 +682,9 @@ impl TerminalView {
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
-        let input = translate(
+        let input = translate_with(
             st.platform,
+            &st.edit_keys,
             events,
             st.held,
             &screen,
@@ -762,8 +764,12 @@ impl TerminalView {
         let Some(screen) = self.backend.screen(self.id) else {
             return;
         };
-        let probe = translate(
+        // G1: the text-editing chords (⌘← ⌘→ ⌘⌫ ⌥← ⌥→) type here when free; a chord bound to
+        // a command never arrives (its action stops the key first). A mode that owns the keys
+        // (copy mode, F3) must take them above this point, before any `translate_with`.
+        let probe = translate_with(
             st.platform,
+            &st.edit_keys,
             &events,
             st.held,
             &screen,

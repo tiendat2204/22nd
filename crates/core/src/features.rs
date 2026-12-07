@@ -35,6 +35,9 @@ pub struct Features {
     /// The pane header shows the session's listening TCP ports as a chip that opens
     /// `http://localhost:<port>` (the daemon reports them; in process there are none).
     pub ports_chip: bool,
+    /// The terminal types macOS's text-editing keys (G1, Rex's Send Key defaults): ⌘← ^A,
+    /// ⌘→ ^E, ⌘⌫ ^U, ⌥← ESC b, ⌥→ ESC f, unless a command holds the chord.
+    pub text_edit_keys: bool,
 }
 
 impl Features {
@@ -53,6 +56,7 @@ impl Features {
         keybindings: false,
         sidebar_tabs: false,
         ports_chip: false,
+        text_edit_keys: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -70,6 +74,7 @@ impl Features {
         keybindings: true,
         sidebar_tabs: true,
         ports_chip: true,
+        text_edit_keys: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -114,7 +119,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..13)
+        let singles: Vec<Features> = (0..14)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -131,6 +136,7 @@ mod tests {
                     &mut f.keybindings,
                     &mut f.sidebar_tabs,
                     &mut f.ports_chip,
+                    &mut f.text_edit_keys,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

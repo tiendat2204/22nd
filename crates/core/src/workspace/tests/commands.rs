@@ -1076,4 +1076,33 @@ mod keybindings {
         r.core.epoch_pending = true;
         assert!(r.core.run_shortcut(Command::ReloadKeybindings).keybindings);
     }
+
+    /// G1: every terminal state carries the text-editing keys the effective table leaves
+    /// free; a reload or a feature change updates states made before it. egui: none.
+    #[test]
+    fn terminals_follow_the_text_edit_keys() {
+        use crate::keybindings::Keymap;
+        use crate::terminal::input::EditKeys;
+        let mut r = Rig::new();
+        let egui = r
+            .core
+            .terminal_or_insert(7, Platform::Mac)
+            .edit_keys
+            .clone();
+        assert_eq!(egui, EditKeys::NONE);
+        r.core.set_features(Features::GPUI);
+        let all = EditKeys::effective(Features::GPUI, &Keymap::default());
+        assert_eq!(all.len(), 5);
+        assert_eq!(r.core.terminal(7).unwrap().edit_keys, all);
+        assert_eq!(r.core.terminal_or_insert(8, Platform::Mac).edit_keys, all);
+        write(&r, r#"[{ "command": "split_right", "keys": "cmd-left" }]"#);
+        r.run(Command::ReloadKeybindings);
+        for id in [7, 8] {
+            let keys = &r.core.terminal(id).unwrap().edit_keys;
+            assert_eq!(keys.len(), 4, "session {id}");
+            assert_eq!(*keys, EditKeys::effective(Features::GPUI, &r.core.keymap));
+        }
+        r.core.set_features(Features::NONE);
+        assert_eq!(r.core.terminal(7).unwrap().edit_keys, EditKeys::NONE);
+    }
 }
