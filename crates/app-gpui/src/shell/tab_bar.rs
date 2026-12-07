@@ -113,6 +113,22 @@ pub struct TabCell {
     pub close: Option<Action>,
 }
 
+impl TabCell {
+    /// The capsule's tooltip: the whole title when it is cut; a blocked message (up to 2048
+    /// characters) is cut by `tab_status::tooltip_text`, like the sidebar's.
+    pub fn tip(&self) -> Option<String> {
+        if self.title == self.full {
+            None
+        } else if self.blocked {
+            Some(crate::tab_status::tooltip_text(std::slice::from_ref(
+                &self.full,
+            )))
+        } else {
+            Some(self.full.clone())
+        }
+    }
+}
+
 /// A bar's plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarPlan {
@@ -182,7 +198,7 @@ fn cell(
         .filter(|_| opts.show_status && info.status.shows_mark());
     let layout = CapsuleLayout::new(tab, mark.is_some());
     let full = shown_title(info, status);
-    let title = fit_width(m, full, TextStyle::Body, layout.title.width());
+    let title = fit_width(m, &measured(full), TextStyle::Body, layout.title.width());
     let (fill, text, raised) = if active {
         (theme.card, theme.fg, opts.focus != BarFocus::Unfocused)
     } else {
@@ -219,6 +235,18 @@ fn cell(
 /// What a capsule's title says: the blocked message, else the tab's title (G1).
 fn shown_title<'a>(info: &'a TabInfo, status: &'a TabStatus) -> &'a str {
     status.msg.as_deref().unwrap_or(&info.title)
+}
+
+/// The longest blocked message measured or cut for a capsule, in characters: a message can be
+/// 2048, and the capsule shows a few dozen at most (`MAX_CAP_W`).
+pub const MSG_MEASURE_MAX: usize = 200;
+
+/// `title` cut to [`MSG_MEASURE_MAX`] characters before it is measured.
+fn measured(title: &str) -> std::borrow::Cow<'_, str> {
+    match title.char_indices().nth(MSG_MEASURE_MAX) {
+        Some((at, _)) => std::borrow::Cow::Owned(format!("{}…", &title[..at])),
+        None => std::borrow::Cow::Borrowed(title),
+    }
 }
 
 /// Tab `i`'s status extras (none when the caller has fewer).
@@ -294,7 +322,10 @@ pub fn plan_bar(
         .enumerate()
         .map(|(i, t)| {
             natural_w(
-                m.width(shown_title(t, status_of(status, i)), TextStyle::Body),
+                m.width(
+                    &measured(shown_title(t, status_of(status, i))),
+                    TextStyle::Body,
+                ),
                 opts.show_status && t.status.shows_mark(),
             )
         })
@@ -676,13 +707,8 @@ fn capsule(
             });
         }
     }
-    if c.title != c.full {
-        // A blocked message can be 2048 characters: its tooltip is cut like the sidebar's.
-        let tip: SharedString = if c.blocked {
-            crate::tab_status::tooltip_text(std::slice::from_ref(&c.full)).into()
-        } else {
-            c.full.clone().into()
-        };
+    if let Some(tip) = c.tip() {
+        let tip: SharedString = tip.into();
         cap = cap.tooltip(move |_, cx| crate::shell::tip(tip.clone(), cx));
     }
     let icon_r = local(l.icon);

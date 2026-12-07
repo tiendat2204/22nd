@@ -3,7 +3,7 @@
 //! mark for the pane being watched. Read from core's [`WorkspaceCore::attention`] (S8) inside
 //! the shell's layout step, so it follows the SharedCore rule like the rest of the layout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use twenty2nd_core::workspace::pane_status::PaneStatus;
@@ -21,7 +21,9 @@ pub struct TabStatus {
     pub msg: Option<String>,
     /// A Running tab's progress (0–100): its mark is the pie.
     pub progress: Option<u8>,
-    /// The tab holds the pane being watched: its mark stands still.
+    /// The tab holds the pane being watched (any of its leaves, not only its focused one):
+    /// its mark stands still. A tab of several panes whose watched pane is quiet while another
+    /// leaf runs also stands still: the user is looking at that tab.
     pub still: bool,
 }
 
@@ -106,6 +108,52 @@ pub fn blocked_messages(core: &WorkspaceCore) -> BTreeMap<PathBuf, Vec<String>> 
 
 /// The longest line of a worktree row's tooltip, in characters (a message is up to 2048).
 pub const TIP_LINE_MAX: usize = 100;
+
+/// Which sidebar marks stand still: those whose every Running session is the watched one
+/// (the same rule as the tabs; nothing spins for the pane being looked at).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SideStill {
+    /// The Running count's mark.
+    pub counts: bool,
+    /// The worktree rows whose mark is still.
+    pub rows: BTreeSet<PathBuf>,
+}
+
+/// Whether the Running sessions `running` are all the watched one (and there is one).
+fn only_watched(running: &[SessionId], watched: Option<SessionId>) -> bool {
+    watched.is_some_and(|w| !running.is_empty() && running.iter().all(|s| *s == w))
+}
+
+/// The sidebar's still marks for the session being watched ([`WorkspaceCore::focused_session_now`]).
+pub fn side_still(core: &WorkspaceCore) -> SideStill {
+    let watched = core.focused_session_now();
+    let running = |s: &SessionId| core.pane_statuses.get(s) == Some(&PaneStatus::Running);
+    let all: Vec<SessionId> = core
+        .pane_statuses
+        .keys()
+        .copied()
+        .filter(|s| running(s))
+        .collect();
+    let rows = core
+        .layout
+        .worktrees
+        .iter()
+        .filter(|(_, wt)| {
+            let ids: Vec<SessionId> = wt
+                .tabs()
+                .flat_map(|t| t.leaves())
+                .map(|(_, s)| s)
+                .filter(|s| running(s))
+                .collect();
+            only_watched(&ids, watched)
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
+    SideStill {
+        counts: only_watched(&all, watched),
+        rows,
+    }
+}
 
 /// The tooltip of a worktree row with blocked `msgs`: one per line, each cut to
 /// [`TIP_LINE_MAX`] characters.

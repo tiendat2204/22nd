@@ -224,4 +224,28 @@ fn unfocused_header_reads_blocked_message() {
     // The mark of the focused pane stands still; the other's is drawn as usual.
     assert!(header(here.pane).still);
     assert!(!header(away.pane).still);
+    // A working program with progress: the header's mark is the pie.
+    let mut working = blocked("");
+    if let Some(v) = working.program.as_mut() {
+        v.state = ProgramState::Working;
+        v.msg = None;
+        v.progress = Some(70);
+    }
+    h.backend().set_report(away.session, working);
+    h.core_mut(|c| {
+        c.tick(std::time::Instant::now(), true);
+    });
+    let frame = h.frame();
+    let p = frame
+        .panes
+        .iter()
+        .find(|p| p.pane == away.pane)
+        .and_then(|p| p.header.clone())
+        .unwrap();
+    assert_eq!(p.progress, Some(70));
+    assert_eq!(
+        p.mark.map(|m| m.0),
+        Some(twenty2nd_design::status::MarkKind::Running)
+    );
+    assert!(p.status.unwrap().0.starts_with("running"));
 }

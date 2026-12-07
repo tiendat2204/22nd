@@ -64,6 +64,14 @@ fn tab_sessions(h: &mut Harness) -> Vec<SessionId> {
     })
 }
 
+/// Let the periodic session refresh (every 10 s) land, so a short window after it measures
+/// only what the marks ask for.
+fn drain_refresh(h: &mut Harness) {
+    h.settle();
+    h.advance_synced(Duration::from_secs(11));
+    h.settle();
+}
+
 fn cells(h: &mut Harness) -> Vec<TabCell> {
     h.layout().groups[0].bar.clone().expect("a bar").tabs
 }
@@ -106,6 +114,15 @@ fn blocked_tab_shows_message_as_title() {
     assert_eq!(c[0].full, long);
     assert!(c[0].title.ends_with('…'), "{:?}", c[0].title);
     assert!(c[0].title.chars().count() < long.chars().count());
+    let tip = c[0].tip().expect("a cut title has a tooltip");
+    assert_eq!(
+        tip,
+        twenty2nd_gpui::tab_status::tooltip_text(std::slice::from_ref(&long))
+    );
+    assert_eq!(
+        tip.chars().count(),
+        twenty2nd_gpui::tab_status::TIP_LINE_MAX
+    );
 
     // The active tab shows its message too, in the subtitle colour.
     report(&mut h, s[1], ProgramState::Blocked, Some("Pick one"), None);
@@ -202,7 +219,8 @@ fn error_mark_uses_error_colour() {
 fn progress_draws_pie_not_spinner() {
     let mut h = Harness::new();
     let s = two_tabs(&mut h);
-    // The sidebar's Running count would spin on its own.
+    // The pie is on an unwatched tab, so the sidebar's Running count (which has no pie)
+    // rightly spins: hidden here so the pie alone is measured.
     h.command(Command::ToggleSidebar);
     report(&mut h, s[0], ProgramState::Working, None, Some(40));
     let c = cells(&mut h);
@@ -221,10 +239,10 @@ fn progress_draws_pie_not_spinner() {
         "no spinner arc"
     );
     // A static pie asks for no frames.
-    h.settle();
+    drain_refresh(&mut h);
     assert_eq!(h.read_global(|s: &Spinner| s.wants_frame()), None);
     let n = h.shell_renders();
-    h.advance(Duration::from_secs(1));
+    h.advance(Duration::from_secs(2));
     assert!(h.shell_renders() - n <= 1, "a pie is still");
     // Without progress: the spinner again.
     report(&mut h, s[0], ProgramState::Working, None, None);
@@ -238,20 +256,21 @@ fn progress_draws_pie_not_spinner() {
 fn focused_tab_requests_no_spinner_frames() {
     let mut h = Harness::new();
     let s = two_tabs(&mut h);
-    h.command(Command::ToggleSidebar);
+    // The sidebar shows: its row and Running count stand still too (their only Running
+    // session is the watched one).
     // The focused pane (the active tab's) works: its tab and header marks stand still.
     report(&mut h, s[1], ProgramState::Working, None, None);
     let c = cells(&mut h);
     assert_eq!(c[1].mark, Some(MarkKind::Running));
     assert!(c[1].still, "the watched tab's mark is static");
-    h.settle();
+    drain_refresh(&mut h);
     assert_eq!(h.read_global(|s: &Spinner| s.wants_frame()), None);
-    // A spinner would ask for a frame every 50 ms (40 in 2 s); allow the odd unrelated
-    // redraw (a periodic session refresh can land in the window).
+    // A spinner would ask for a frame every 50 ms (40 in 2 s). The 10 s session refresh is
+    // drained first; one redraw is allowed for a pump turn landing in the window.
     let n = h.render_count();
     h.advance(Duration::from_secs(2));
     let quiet = h.render_count() - n;
-    assert!(quiet <= 2, "no spinner frames for 2 s: {quiet} renders");
+    assert!(quiet <= 1, "no spinner frames for 2 s: {quiet} renders");
     assert_eq!(h.read_global(|s: &Spinner| s.wants_frame()), None);
     // An unfocused tab that works spins.
     report(&mut h, s[0], ProgramState::Working, None, None);
@@ -264,4 +283,57 @@ fn focused_tab_requests_no_spinner_frames() {
         "the unfocused tab's spinner turns: {}",
         h.render_count() - n
     );
+}
+
+#[test]
+fn progress_only_report_redraws() {
+    let mut h = Harness::new();
+    let s = two_tabs(&mut h);
+    h.command(Command::ToggleSidebar);
+    report(&mut h, s[0], ProgramState::Working, None, Some(40));
+    drain_refresh(&mut h);
+    assert_eq!(cells(&mut h)[0].progress, Some(40));
+    let n = h.shell_renders();
+    // Only the progress moves: the pump's own turn must see it (no core_mut nudge here).
+    h.backend().set_report(
+        s[0],
+        SessionReport {
+            program: Some(ProgramView {
+                state: ProgramState::Working,
+                kind: None,
+                progress: Some(50),
+                app: None,
+                title: None,
+                msg: None,
+            }),
+            cwd: None,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while cells(&mut h)[0].progress != Some(50) {
+        assert!(Instant::now() < deadline, "the pie never moved to 50 %");
+        h.advance_synced(Duration::from_millis(200));
+    }
+    assert!(h.shell_renders() > n, "a progress-only report redraws");
+}
+
+#[test]
+fn vertical_bar_shows_blocked_message() {
+    let mut h = Harness::new();
+    let s = two_tabs(&mut h);
+    h.set_settings(|st| {
+        st.tab_bar_position = twenty2nd_core::prefs::settings::TabBarPosition::Left
+    });
+    report(
+        &mut h,
+        s[0],
+        ProgramState::Blocked,
+        Some("Allow edit?"),
+        None,
+    );
+    let bar = h.layout().groups[0].bar.clone().expect("a bar");
+    assert!(bar.vertical);
+    assert!(bar.tabs[0].blocked);
+    assert_eq!(bar.tabs[0].full, "Allow edit?");
+    assert_eq!(bar.tabs[0].mark, Some(MarkKind::Waiting));
 }
