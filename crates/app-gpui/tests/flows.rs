@@ -469,11 +469,10 @@ impl BadgeSink for Badges {
     }
 }
 
-/// A blocked report in a background worktree, with the window in the background: its tab
-/// shows the message as its title, the Dock badge reads 1 and exactly one notification goes
-/// out (the fake notifier and a recording badge sink stand in for the system's).
-#[test]
-fn blocked_report_reaches_tab_badge_and_notification() {
+/// `/r/app`'s first tab's agent reports blocked (`msg`) while the user is in `/r/app-x` and the
+/// window is in the background; the fake notifier and a recording badge sink stand in for the
+/// system's. Returns them and the blocked session.
+fn blocked_away(msg: &str) -> (Harness, Arc<FakeNotifier>, Rc<RefCell<Badges>>, SessionId) {
     let mut h = Harness::new();
     let notifier = Arc::new(FakeNotifier::default());
     let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
@@ -512,7 +511,6 @@ fn blocked_report_reaches_tab_badge_and_notification() {
     wait_selected(&mut h, "/r/app-x");
     h.set_window_active(false);
     h.settle();
-    let msg = "Allow Bash?";
     h.backend().set_report(
         id,
         report(ProgramState::Blocked, Some(msg), None, Some("claude")),
@@ -521,6 +519,16 @@ fn blocked_report_reaches_tab_badge_and_notification() {
         std::thread::sleep(Duration::from_millis(10));
         h.advance_synced(Duration::from_millis(500));
     }
+    (h, notifier, badges, id)
+}
+
+/// A blocked report in a background worktree, with the window in the background: its tab
+/// shows the message as its title, the Dock badge reads 1 and exactly one notification goes
+/// out (the fake notifier and a recording badge sink stand in for the system's).
+#[test]
+fn blocked_report_reaches_tab_badge_and_notification() {
+    let msg = "Allow Bash?";
+    let (mut h, notifier, badges, id) = blocked_away(msg);
     assert_eq!(fakes::wait_sent(&notifier, 1), 1, "one notification");
     {
         let sent = notifier.sent.lock().unwrap();
@@ -541,6 +549,29 @@ fn blocked_report_reaches_tab_badge_and_notification() {
     // Nothing more went out, and the badge stayed.
     assert_eq!(notifier.sent.lock().unwrap().len(), 1);
     assert_eq!(badges.borrow().0, [1]);
+}
+
+/// G35: turning Blocked × Dock off (Settings → Notifications) takes the badge off at once,
+/// and on again puts it back: the hook wakes the pump, no 10 s refresh is waited for.
+#[test]
+fn dock_badge_follows_a_matrix_change_at_once() {
+    let (mut h, notifier, badges, _id) = blocked_away("Allow Bash?");
+    assert_eq!(fakes::wait_sent(&notifier, 1), 1);
+    assert_eq!(badges.borrow().0, [1]);
+    let set_dock = |h: &mut Harness, on: bool| {
+        h.app(move |cx| {
+            let notify = cx.global::<sw::SettingsHooks>().notify.clone();
+            notify(
+                Box::new(move |c: &mut NotifyConfig| c.matrix.blocked.badge = on),
+                cx,
+            );
+        });
+    };
+    // No time passes: only the hook's wake runs a pump turn.
+    set_dock(&mut h, false);
+    assert_eq!(badges.borrow().0, [1, 0], "the badge went at once");
+    set_dock(&mut h, true);
+    assert_eq!(badges.borrow().0, [1, 0, 1], "and came back at once");
 }
 
 /// The active tab's panes, in reading order.

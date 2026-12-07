@@ -427,3 +427,111 @@ fn watched_running_row_requests_no_spinner_frames() {
         h.render_count() - n
     );
 }
+
+/// G36: ⌘. in the mode while CHANGES holds the keys leaves the mode (the list cannot take
+/// them now); once CHANGES closes, the keys go back to the pane, not to the list.
+#[test]
+fn cmd_period_leaves_the_mode_while_changes_holds_the_keys() {
+    use twenty2nd_core::commands::Command;
+    let (mut h, _a, b) = two_worktrees();
+    h.keys("cmd-.");
+    assert!(mode(&mut h));
+    h.command(Command::ToggleChanges);
+    assert!(h.core(|c| c.changes.is_some()), "CHANGES is open");
+    h.keys("cmd-.");
+    assert!(!mode(&mut h), "⌘. leaves the mode under CHANGES");
+    assert!(h.has_element("side-list"));
+    assert!(h.core(|c| c.changes.is_some()), "CHANGES stays");
+    h.keys("escape");
+    assert!(h.core(|c| c.changes.is_none()), "Esc closed CHANGES");
+    assert!(!mode(&mut h));
+    // The keyboard is back on the focused pane: typing goes to it.
+    type_into(&mut h, "x", b);
+}
+
+/// The Activity list alone, its spinner driven like the root view's.
+struct ListHost {
+    rows: Vec<twenty2nd_core::models::activity::ActivityRow>,
+    focus: gpui::FocusHandle,
+}
+
+impl gpui::Render for ListHost {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use twenty2nd_gpui::kit::spinner::{self, Spinner};
+        spinner::drive(cx);
+        let phase = cx
+            .default_global::<Spinner>()
+            .phase(std::time::Instant::now());
+        let theme = twenty2nd_design::theme::t();
+        twenty2nd_gpui::activity_view::render(
+            &twenty2nd_core::models::sidebar::SidebarModel::default(),
+            &twenty2nd_gpui::sidebar::SidebarState::default(),
+            theme,
+            std::rc::Rc::new(|_, _, _| {}),
+            theme.bg,
+            twenty2nd_gpui::activity_view::ActivityList {
+                rows: self.rows.clone(),
+                highlight: None,
+                focus: self.focus.clone(),
+                on: std::rc::Rc::new(|_, _, _| {}),
+                phase,
+                watched: None,
+                still: Default::default(),
+                scroll: gpui::ScrollHandle::new(),
+            },
+        )
+    }
+}
+
+/// G37: a Running row whose program reports progress draws the static pie (no spinner
+/// frames), as its tab does; without progress it spins.
+#[test]
+fn running_row_with_progress_draws_the_pie() {
+    use gpui::AppContext as _;
+    use twenty2nd_core::models::activity::{ActivityItem, ActivityRow};
+    use twenty2nd_core::workspace::panes::PaneId;
+    use twenty2nd_gpui::kit::spinner::Spinner;
+    let row = |progress| ActivityRow {
+        item: ActivityItem {
+            worktree: PathBuf::from("/r/app"),
+            worktree_label: "main".into(),
+            tab_label: "1:zsh".into(),
+            pane: PaneId(1),
+            session: 7,
+            status: PaneStatus::Running,
+            msg: None,
+            since: None,
+            progress,
+        },
+        age: String::new(),
+    };
+    let mut h = Harness::new();
+    let host = h.mount(move |_, cx| {
+        cx.new(|cx| ListHost {
+            rows: vec![row(Some(40))],
+            focus: cx.focus_handle(),
+        })
+    });
+    h.activate_window();
+    assert!(h.has_element(sel("activity-row:7".to_owned())));
+    assert_eq!(
+        h.read_global(|s: &Spinner| s.wants_frame()),
+        None,
+        "the pie asks for no frames"
+    );
+    // Without progress: the spinner.
+    h.update_entity(&host, |v, _, cx| {
+        v.rows = vec![row(None)];
+        cx.notify();
+    });
+    h.advance(Duration::from_millis(60));
+    assert_eq!(
+        h.read_global(|s: &Spinner| s.wants_frame()),
+        Some(Duration::from_millis(50)),
+        "a Running row without progress spins"
+    );
+}

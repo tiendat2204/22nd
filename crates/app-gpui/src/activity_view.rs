@@ -8,7 +8,8 @@
 //!
 //! Colour (decision 11): the rows are neutral (the highlight is the `selection` plate, hover
 //! the `surface` one); only the status marks carry colour. A Running row's mark animates like
-//! the worktree rows' do; every other mark is static, so an idle Activity list draws nothing.
+//! the worktree rows' do (a static pie while its program reports progress); every other mark
+//! is static, so an idle Activity list draws nothing.
 
 use std::rc::Rc;
 
@@ -304,10 +305,12 @@ fn row(
                 .items_center()
                 .justify_center()
                 .when_some(kind, |d, k| {
+                    // A Running program's progress makes the mark a pie (G37), as its tab's.
+                    let pct = item.progress;
                     d.child(match phase {
-                        Some(p) => status_mark(k, theme, p, None).into_any_element(),
+                        Some(p) => status_mark(k, theme, p, pct).into_any_element(),
                         // The watched pane's mark: no spinner frames for it.
-                        None => still_mark(k, theme, None).into_any_element(),
+                        None => still_mark(k, theme, pct).into_any_element(),
                     })
                 }),
         )

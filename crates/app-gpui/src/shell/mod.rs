@@ -847,10 +847,11 @@ impl Shell {
             return;
         }
         // G7: ⌘. in Activity mode while a pane has the keys gives them to the list (it
-        // leaves the mode only from the list).
+        // leaves the mode only from the list). G36: only while the list can take them now;
+        // with CHANGES, the ⚙ popover or a menu holding them, ⌘. leaves the mode.
         if command == Command::ToggleActivity {
             let (on, hidden) = self.core.with(|c| (c.activity_mode(), c.sidebar_hidden()));
-            if on && !hidden && !self.activity_focus.is_focused(window) {
+            if on && !hidden && !self.activity_focus.is_focused(window) && self.keys_unclaimed(cx) {
                 self.list_wants_keys = true;
                 cx.notify();
                 return;
@@ -978,12 +979,9 @@ impl Shell {
         if layout.sidebar_hidden && self.sidebar.menu_open() {
             self.sidebar.close_menu(window, cx);
         }
-        let (free, activity) = self.core.with(|core| {
-            (
-                core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none(),
-                core.activity_mode() && !layout.sidebar_hidden,
-            )
-        });
+        let activity = self
+            .core
+            .with(|core| core.activity_mode() && !layout.sidebar_hidden);
         // G7: entering Activity mode asks for the keys for the list; leaving it while the
         // list held them gives them back to the focused pane.
         if activity && !self.activity_was {
@@ -999,11 +997,7 @@ impl Shell {
             }
         }
         self.activity_was = activity;
-        let unclaimed = free
-            && !self.popover.read(cx).is_open()
-            && !self.sidebar.menu_open()
-            && self.ui.menu.is_none()
-            && self.changes.is_none();
+        let unclaimed = self.keys_unclaimed(cx);
         // The list takes them on the first frame nothing else holds them.
         if activity && self.list_wants_keys && unclaimed {
             self.list_wants_keys = false;
@@ -1042,6 +1036,18 @@ impl Shell {
             }
         }
         self.keyboard = focused;
+    }
+
+    /// Nothing but a pane or the Activity list wants the keys: no dialog, accounts band,
+    /// launcher, ⚙ popover, menu or CHANGES holds them.
+    fn keys_unclaimed(&self, cx: &App) -> bool {
+        let free = self.core.with(|core| {
+            core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none()
+        });
+        free && !self.popover.read(cx).is_open()
+            && !self.sidebar.menu_open()
+            && self.ui.menu.is_none()
+            && self.changes.is_none()
     }
 
     /// The title cell, as Rex's (UX1): the traffic lights' room and the sidebar toggle centred
@@ -1196,7 +1202,13 @@ fn install_hooks(core: &SharedCore, cx: &mut App) {
         }),
         notify_chip: Box::new(move |_| c4.with(|c| c.notify.chip())),
         notify_config: Box::new(move |_| c7.with(|c| c.notify.config().clone())),
-        notify: Rc::new(move |edit, _| c5.with_mut(|c| c.notify.update_config(edit))),
+        // G35: a pump turn at once, so the Dock badge follows a changed matrix now.
+        notify: Rc::new(move |edit, _| {
+            c5.with_mut(|c| {
+                c.notify.update_config(edit);
+                c.waker.wake();
+            })
+        }),
         // Settings changed page or closed: a pump turn runs `settings_shown` at once.
         shown_changed: Rc::new(move |_| c6.with(|c| c.waker.wake())),
         accounts: accounts_hook(core),
