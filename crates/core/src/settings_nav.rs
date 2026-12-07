@@ -513,7 +513,9 @@ pub fn extra_labels(page: Page) -> &'static [&'static str] {
         // G4: the activity grid and terminal notifications; Undo close.
         Page::Notifications => NOTIFICATIONS_EXTRA_LABELS,
         Page::Interface => INTERFACE_EXTRA_LABELS,
-        Page::Accounts | Page::General | Page::Themes | Page::Terminal | Page::Shortcuts => &[],
+        // G9: each tool's "Status hooks" row and Codex's hook opt-in.
+        Page::Accounts => crate::accounts::screen::HOOK_LABELS,
+        Page::General | Page::Themes | Page::Terminal | Page::Shortcuts => &[],
     }
 }
 
