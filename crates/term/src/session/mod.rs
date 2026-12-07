@@ -3,6 +3,8 @@
 //! The platform-neutral pieces live here; the PTY and process handling is in `unix`, and on
 //! Windows in the port session (`crate::port`) over ConPTY.
 
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -18,6 +20,10 @@ use anyhow::Context;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+use crate::osc::{OscScanner, ScanEvent, ShellMark, ShellState};
+#[cfg(unix)]
+use crate::program::{ProgramView, Records, Report, TermNotice, QUERY_REPLY};
 use crate::screen::{self, Size};
 use crate::search;
 use crate::state;
@@ -303,28 +309,48 @@ impl Parts {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn parse_loop(
-    chunks: Receiver<Vec<u8>>,
-    term: Arc<Mutex<Term<EventProxy>>>,
-    wakeup: Arc<Mutex<Option<Wakeup>>>,
-    scrolled: Arc<AtomicU64>,
-) {
-    parse_loop_with(chunks, term, wakeup, scrolled, |_| {});
+/// What the parse loop shows a chunk of output to, besides the `Term`.
+pub(crate) trait Scan {
+    type Event;
+    /// Find the events in `chunk`, each with the offset just past its last byte in `chunk`
+    /// (ascending). Runs before the `Term` sees the chunk, outside the `Term` lock.
+    fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, Self::Event)>);
+    /// Apply one event. The `Term` has parsed every byte of the chunk before the event's
+    /// offset and none after it; runs under the `Term` lock, so it must not block.
+    fn apply(&mut self, event: Self::Event, term: &Term<EventProxy>, scrolled: &AtomicU64);
+    /// The chunk was parsed whole (before the wakeup runs).
+    fn chunk_done(&mut self) {}
+    /// Output ended (all of it parsed; before the last wakeup).
+    fn ended(&mut self) {}
 }
 
-/// [`parse_loop`] that shows every chunk to `on_chunk` before the `Term` parses it (outside
-/// the `Term` lock), so state derived from it is current when the wakeup runs.
-pub(crate) fn parse_loop_with(
+/// A [`Scan`] that only looks at each chunk before it is parsed, with no events.
+#[cfg(any(windows, test))]
+pub(crate) struct PreScan<F>(pub(crate) F);
+
+#[cfg(any(windows, test))]
+impl<F: FnMut(&[u8])> Scan for PreScan<F> {
+    type Event = ();
+    fn scan(&mut self, chunk: &[u8], _: &mut Vec<(usize, ())>) {
+        (self.0)(chunk)
+    }
+    fn apply(&mut self, _: (), _: &Term<EventProxy>, _: &AtomicU64) {}
+}
+
+/// Feeds `chunks` into `term`, showing each one to `scan` first: the `Term` parses a chunk up
+/// to each event's offset, then the event is applied, so it sees the screen as the program
+/// left it at that point. The wakeup runs after every chunk, so derived state is current then.
+pub(crate) fn parse_loop_with<S: Scan>(
     chunks: Receiver<Vec<u8>>,
     term: Arc<Mutex<Term<EventProxy>>>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
     scrolled: Arc<AtomicU64>,
-    mut on_chunk: impl FnMut(&[u8]),
+    mut scan: S,
 ) {
     // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
     let piece = crate::scrollback_lines().clamp(64, 4096);
     let mut parser: Processor = Processor::new();
+    let mut events = Vec::new();
     let notify = || {
         if let Some(f) = lock(&wakeup).as_ref() {
             f();
@@ -346,8 +372,24 @@ pub(crate) fn parse_loop_with(
         };
         match next {
             Ok(chunk) => {
-                on_chunk(&chunk);
-                search::advance_counted(&mut parser, &mut lock(&term), &chunk, &scrolled, piece)
+                scan.scan(&chunk, &mut events);
+                let mut term = lock(&term);
+                let mut done = 0;
+                for (end, event) in events.drain(..) {
+                    let end = end.clamp(done, chunk.len());
+                    search::advance_counted(
+                        &mut parser,
+                        &mut term,
+                        &chunk[done..end],
+                        &scrolled,
+                        piece,
+                    );
+                    done = end;
+                    scan.apply(event, &term, &scrolled);
+                }
+                search::advance_counted(&mut parser, &mut term, &chunk[done..], &scrolled, piece);
+                drop(term);
+                scan.chunk_done();
             }
             Err(RecvTimeoutError::Timeout) => {
                 search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t))
@@ -356,11 +398,155 @@ pub(crate) fn parse_loop_with(
                 if parser.sync_timeout().sync_timeout().is_some() {
                     search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t));
                 }
+                scan.ended();
                 notify();
                 return;
             }
         }
         notify();
+    }
+}
+
+/// Notices a session keeps until they are taken; when full, the oldest is dropped.
+#[cfg(unix)]
+pub(crate) const MAX_SESSION_NOTICES: usize = 8;
+
+/// What a session derives from the OSC sequences in its output: shell integration (OSC 7 /
+/// 133), program records (OSC 7501 / 9;4) and notices (OSC 9 / 777). Everything here comes
+/// from untrusted output: it is bounded (records by [`MAX_RECORDS`](crate::program::MAX_RECORDS),
+/// notices by [`MAX_SESSION_NOTICES`]) and never logged.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub(crate) struct Tracked {
+    pub(crate) shell: ShellState,
+    records: Records,
+    notices: VecDeque<TermNotice>,
+    /// Orders record updates (see [`Records::apply`]).
+    seq: u64,
+    /// Bumped whenever `view` or the reported cwd changes.
+    gen: u64,
+    /// `records.view()` as of the last [`settle`](Self::settle).
+    view: Option<ProgramView>,
+    /// The cwd as of the last [`settle`](Self::settle).
+    cwd: Option<String>,
+    /// Records may have changed since the last settle.
+    dirty: bool,
+    /// The child exited: live records reported after that (output still in flight) end too.
+    exited: bool,
+}
+
+#[cfg(unix)]
+impl Tracked {
+    /// Apply one event; returns the bytes to write back to the program (only ever the fixed
+    /// feature reply, and only for the feature query).
+    pub(crate) fn apply(&mut self, event: ScanEvent) -> Option<&'static [u8]> {
+        self.seq += 1;
+        match event {
+            ScanEvent::Shell(mark) => {
+                if mark == ShellMark::PromptStart {
+                    self.records.on_prompt();
+                    self.dirty = true;
+                }
+                self.shell.apply(&mark);
+            }
+            ScanEvent::Program(Report::Query) => return Some(QUERY_REPLY),
+            ScanEvent::Program(r) => {
+                self.records.apply(r, self.seq);
+                self.dirty = true;
+            }
+            ScanEvent::Progress(p) => {
+                self.records.apply_progress94(p, self.seq);
+                self.dirty = true;
+            }
+            ScanEvent::Notice(n) => {
+                if self.notices.len() >= MAX_SESSION_NOTICES {
+                    self.notices.pop_front();
+                }
+                self.notices.push_back(n);
+            }
+            ScanEvent::Reset => {
+                self.records.reset();
+                self.dirty = true;
+            }
+        }
+        None
+    }
+
+    /// Fold the records into the view and bump the generation if it or the cwd changed.
+    pub(crate) fn settle(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            if self.exited {
+                self.records.on_exit();
+            }
+            let view = self.records.view();
+            if view != self.view {
+                self.view = view;
+                self.gen += 1;
+            }
+        }
+        if self.shell.cwd != self.cwd {
+            self.cwd.clone_from(&self.shell.cwd);
+            self.gen += 1;
+        }
+    }
+
+    /// The child exited: live records end, now and for any report still in flight.
+    pub(crate) fn on_exit(&mut self) {
+        self.exited = true;
+        self.drop_live();
+    }
+
+    /// Live records end, as on exit (a foreground program ended without a prompt mark).
+    pub(crate) fn drop_live(&mut self) {
+        self.records.on_exit();
+        self.dirty = true;
+        self.settle();
+    }
+
+    pub(crate) fn view(&self) -> Option<ProgramView> {
+        self.view.clone()
+    }
+
+    pub(crate) fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    pub(crate) fn take_notices(&mut self) -> Vec<TermNotice> {
+        self.notices.drain(..).collect()
+    }
+}
+
+/// The [`Scan`] of a Unix session: OSC events folded into its [`Tracked`] state, the feature
+/// reply queued for the writer.
+#[cfg(unix)]
+pub(crate) struct OscTracking {
+    pub(crate) scanner: OscScanner,
+    pub(crate) tracked: Arc<Mutex<Tracked>>,
+    pub(crate) input: Sender<WriterMsg>,
+}
+
+#[cfg(unix)]
+impl Scan for OscTracking {
+    type Event = ScanEvent;
+
+    fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
+        self.scanner.feed_events(chunk, out);
+    }
+
+    fn apply(&mut self, event: ScanEvent, _: &Term<EventProxy>, _: &AtomicU64) {
+        if let Some(reply) = lock(&self.tracked).apply(event) {
+            // After the replies the `Term` queued for the bytes before the query.
+            let _ = self.input.send(WriterMsg::Bytes(reply.to_vec()));
+        }
+    }
+
+    fn chunk_done(&mut self) {
+        lock(&self.tracked).settle();
+    }
+
+    fn ended(&mut self) {
+        lock(&self.tracked).on_exit();
     }
 }
 
@@ -398,6 +584,145 @@ mod tests {
         assert_eq!(b.get_env("HOME"), None);
         // No LANG of our own (Windows): whatever the base environment had is kept.
         assert_eq!(b.get_env("LANG"), std::env::var_os("LANG").as_deref());
+    }
+
+    /// Records where the cursor was when each event was applied.
+    #[cfg(unix)]
+    struct CursorAt {
+        scanner: OscScanner,
+        seen: Vec<(ScanEvent, usize)>,
+    }
+
+    #[cfg(unix)]
+    impl Scan for CursorAt {
+        type Event = ScanEvent;
+        fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
+            self.scanner.feed_events(chunk, out);
+        }
+        fn apply(&mut self, e: ScanEvent, term: &Term<EventProxy>, _: &AtomicU64) {
+            self.seen.push((e, term.grid().cursor.point.column.0));
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_loop<S: Scan>(chunks: &[&[u8]], scan: S) -> Parts {
+        let parts = Parts::new(|proxy| {
+            let size = Size { cols: 80, rows: 24 };
+            Ok((
+                Term::new(crate::term_config(), &Dims::from(size), proxy),
+                None,
+            ))
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(chunks.len().max(1));
+        for c in chunks {
+            tx.send(c.to_vec()).unwrap();
+        }
+        drop(tx);
+        parse_loop_with(
+            rx,
+            Arc::clone(&parts.term),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicU64::new(0)),
+            scan,
+        );
+        parts
+    }
+
+    /// Each event is applied once the `Term` has parsed exactly the bytes before it, also
+    /// when its sequence was cut across chunks.
+    #[cfg(unix)]
+    #[test]
+    fn events_apply_after_the_bytes_before_them() {
+        let mut seen = Vec::new();
+        let chunks: [&[u8]; 3] = [b"ab\x1b]133;A\x07cd\x1b]13", b"3;B\x07e", b"f\x1bcg"];
+        let scan = CursorAt {
+            scanner: OscScanner::new(),
+            seen: Vec::new(),
+        };
+        // `run_loop` takes the scanner by value: read what it saw through a wrapper.
+        struct Out<'a>(CursorAt, &'a mut Vec<(ScanEvent, usize)>);
+        impl Scan for Out<'_> {
+            type Event = ScanEvent;
+            fn scan(&mut self, c: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
+                self.0.scan(c, out)
+            }
+            fn apply(&mut self, e: ScanEvent, t: &Term<EventProxy>, s: &AtomicU64) {
+                self.0.apply(e, t, s);
+                self.1.extend(self.0.seen.drain(..));
+            }
+        }
+        run_loop(&chunks, Out(scan, &mut seen));
+        assert_eq!(
+            seen,
+            [
+                (ScanEvent::Shell(ShellMark::PromptStart), 2),
+                (ScanEvent::Shell(ShellMark::CommandStart), 4),
+                // RIS homes the cursor; "ef" was printed before it.
+                (ScanEvent::Reset, 0),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn feature_query_queues_only_the_fixed_reply() {
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
+        let (input, replies) = mpsc::channel();
+        let scan = OscTracking {
+            scanner: OscScanner::new(),
+            tracked: Arc::clone(&tracked),
+            input,
+        };
+        run_loop(
+            &[b"\x1b]7501;?\x07\x1b]7501;state=working:msg=G1s2bg==\x07\x1b]7501;?\x1b\\"],
+            scan,
+        );
+        let replies: Vec<Vec<u8>> = replies
+            .try_iter()
+            .filter_map(|m| match m {
+                WriterMsg::Bytes(b) => Some(b),
+                WriterMsg::Stop => None,
+            })
+            .collect();
+        assert_eq!(replies, [QUERY_REPLY.to_vec(), QUERY_REPLY.to_vec()]);
+        let mut t = lock(&tracked);
+        assert_eq!(t.view(), None, "a report with a control char is dropped");
+        assert!(t.take_notices().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_gen_counts_changes_only() {
+        let mut t = Tracked::default();
+        let working = || ScanEvent::Program(crate::program::parse_report("state=working").unwrap());
+        assert_eq!(t.apply(working()), None);
+        t.settle();
+        assert_eq!(t.gen(), 1);
+        t.apply(working());
+        t.apply(ScanEvent::Program(Report::Query));
+        t.apply(ScanEvent::Shell(ShellMark::CommandStart));
+        t.settle();
+        assert_eq!(t.gen(), 1, "same view");
+        t.apply(ScanEvent::Shell(ShellMark::Cwd("/a".into())));
+        t.settle();
+        t.settle();
+        assert_eq!(t.gen(), 2, "cwd changed once");
+        t.apply(ScanEvent::Shell(ShellMark::Cwd("/a".into())));
+        t.settle();
+        assert_eq!(t.gen(), 2);
+        t.apply(ScanEvent::Reset);
+        t.settle();
+        assert_eq!((t.gen(), t.view()), (3, None));
+        // After exit, live records still in flight end at once.
+        t.on_exit();
+        t.apply(working());
+        t.settle();
+        assert_eq!((t.gen(), t.view()), (3, None));
+        assert_eq!(
+            t.apply(ScanEvent::Program(Report::Query)),
+            Some(QUERY_REPLY)
+        );
     }
 
     #[test]
