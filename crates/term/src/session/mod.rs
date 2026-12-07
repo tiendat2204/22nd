@@ -729,7 +729,7 @@ mod tests {
             }
             fn apply(&mut self, e: ScanEvent, t: &Term<EventProxy>, s: &AtomicU64) {
                 self.0.apply(e, t, s);
-                self.1.extend(self.0.seen.drain(..));
+                self.1.append(&mut self.0.seen);
             }
         }
         run_loop(&chunks, Out(scan, &mut seen));

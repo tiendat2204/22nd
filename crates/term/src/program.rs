@@ -218,23 +218,39 @@ impl Records {
 
     /// The folded status, `None` when there is nothing to show: the root record when present,
     /// else the most urgent one (blocked, error, working, done, idle), the newest on a tie.
+    ///
+    /// Over a calmer root (S8), a descendant still shows when it needs the user: a blocked one
+    /// always, one in error only when it reported after the root did. `on_prompt` / `on_exit`
+    /// keep Error records, so an old child error must not outrank a root that has since moved
+    /// on (e.g. reported working again). A shown descendant without a title takes the root's.
     pub fn view(&self) -> Option<ProgramView> {
-        let e = self
-            .entries
-            .iter()
-            .find(|e| e.rec.id.is_none())
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .max_by_key(|e| (urgency(e.rec.state), e.seq, e.touched))
-            })?;
+        let key = |e: &Entry| (urgency(e.rec.state), e.seq, e.touched);
+        let root = self.entries.iter().find(|e| e.rec.id.is_none());
+        let e = match root {
+            Some(root) => self
+                .entries
+                .iter()
+                .filter(|e| e.rec.id.is_some())
+                .filter(|e| match e.rec.state {
+                    ProgramState::Blocked => true,
+                    ProgramState::Error => (e.seq, e.touched) > (root.seq, root.touched),
+                    _ => false,
+                })
+                .filter(|e| urgency(e.rec.state) > urgency(root.rec.state))
+                .max_by_key(|e| key(e))
+                .unwrap_or(root),
+            None => self.entries.iter().max_by_key(|e| key(e))?,
+        };
         let r = &e.rec;
         Some(ProgramView {
             state: r.state,
             kind: r.kind,
             progress: r.progress,
             app: self.app_for(r.id.as_deref()),
-            title: r.title.clone(),
+            title: r
+                .title
+                .clone()
+                .or_else(|| root.and_then(|root| root.rec.title.clone())),
             msg: r.msg.clone(),
         })
     }
@@ -1102,11 +1118,72 @@ mod tests {
         r.apply(Report::Set(b3), 0);
         assert_eq!(r.view().unwrap().msg.as_deref(), Some("newer"));
 
-        // The root record wins whenever present, even when idle.
+        // A root record does not hide a blocked descendant (S8)...
         r.apply(Report::Set(rec(None, ProgramState::Idle)), 7);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("newer"));
+        for id in ["b", "b2", "b3"] {
+            r.apply(
+                Report::Clear {
+                    id: Some(id.into()),
+                },
+                8,
+            );
+        }
+        // The descendant error "e" is older than the root: the root wins.
         assert_eq!(r.view().unwrap().state, ProgramState::Idle);
-        r.apply(Report::Clear { id: None }, 8);
+        // A newer one shows.
+        r.apply(Report::Set(rec(Some("e"), ProgramState::Error)), 8);
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
+        // ... but a root as urgent wins (the root in error over the descendant "e")...
+        let mut root_err = rec(None, ProgramState::Error);
+        root_err.msg = Some("root".into());
+        r.apply(Report::Set(root_err), 9);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("root"));
+        // ... and a blocked descendant still shows over a root in error.
+        let mut sub = rec(Some("e/ask"), ProgramState::Blocked);
+        sub.msg = Some("ask".into());
+        r.apply(Report::Set(sub), 10);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("ask"));
+        r.apply(
+            Report::Clear {
+                id: Some("e".into()),
+            },
+            10,
+        );
+        // Otherwise the root record wins, even when idle.
+        r.apply(Report::Set(rec(None, ProgramState::Idle)), 11);
+        assert_eq!(r.view().unwrap().state, ProgramState::Idle);
+        r.apply(Report::Clear { id: None }, 12);
         assert_eq!(r.view(), None);
+    }
+
+    #[test]
+    fn old_child_error_does_not_outrank_a_newer_root() {
+        let mut r = Records::default();
+        let mut root = rec(None, ProgramState::Working);
+        root.title = Some("build".into());
+        r.apply(Report::Set(root.clone()), 1);
+        r.apply(Report::Set(rec(Some("lint"), ProgramState::Error)), 2);
+        // The child's error is newer than the root: it shows, with the root's title.
+        let v = r.view().unwrap();
+        assert_eq!(v.state, ProgramState::Error);
+        assert_eq!(v.title.as_deref(), Some("build"));
+        // The root reports working again after it: the root wins, and keeps winning after a
+        // prompt (which keeps the child's Error record).
+        r.apply(Report::Set(root), 3);
+        assert_eq!(r.view().unwrap().state, ProgramState::Working);
+        r.on_prompt();
+        r.apply(Report::Set(rec(None, ProgramState::Idle)), 4);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.view().unwrap().state, ProgramState::Idle);
+        // A blocked child shows over the root however old it is, with its own title.
+        let mut ask = rec(Some("ask"), ProgramState::Blocked);
+        ask.title = Some("question".into());
+        r.apply(Report::Set(ask), 0);
+        r.apply(Report::Set(rec(None, ProgramState::Working)), 5);
+        let v = r.view().unwrap();
+        assert_eq!(v.state, ProgramState::Blocked);
+        assert_eq!(v.title.as_deref(), Some("question"));
     }
 
     /// xorshift64*: deterministic, no extra dev-dependency.
