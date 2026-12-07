@@ -88,6 +88,8 @@ actions!(
         MuteTab,
         MarkTabUnread,
         ToggleSidebarTabs,
+        // Palette-only (F5): Show or Hide Quick Terminal (its global hotkey is Carbon's).
+        ToggleQuickTerminal,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -178,6 +180,7 @@ command_table! {
     MuteTab => Command::MuteTab,
     MarkTabUnread => Command::MarkTabUnread,
     ToggleSidebarTabs => Command::ToggleSidebarTabs,
+    ToggleQuickTerminal => Command::ToggleQuickTerminal,
 }
 
 /// The view key `a` stands for, if any.

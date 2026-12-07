@@ -488,6 +488,7 @@ fn blocked_away(msg: &str) -> (Harness, Arc<FakeNotifier>, Rc<RefCell<Badges>>, 
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         });
         cx.set_global(Desktop {
             badge: sink,
@@ -919,6 +920,7 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::MuteTab
                         | Command::MarkTabUnread
                         | Command::ToggleSidebarTabs
+                        | Command::ToggleQuickTerminal
                 ),
                 "{c:?} lost its Mac chord"
             );

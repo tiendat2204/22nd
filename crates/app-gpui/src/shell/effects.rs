@@ -11,6 +11,7 @@
 //! - `focus_window` → the main window comes forward;
 //! - `keybindings` → the core's keymap is bound in place of the old one (F4);
 //! - `copy_text` → the clipboard, and an Info notice (Copy Debug Info);
+//! - `quick` → the Quick Terminal's window shows or hides (F5);
 //! - `repaint` → draw again.
 
 use gpui::{Bounds, ClipboardItem, Context, Window};
@@ -75,6 +76,10 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
         shell
             .core
             .with_mut(|c| c.set_info("Debug info copied".to_owned()));
+    }
+    if let Some(toggle) = fx.quick {
+        let core = shell.core.clone();
+        shell.quick.apply(toggle, &core, cx);
     }
     // G7's `pending_launcher` is taken above; G8's `pending_changes` is taken by the
     // shell's render (`sync_changes`), which follows `core.changes_gen`.

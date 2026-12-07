@@ -291,6 +291,7 @@ fn blocked_in_background(config: NotifyConfig) -> (Harness, Arc<FakeNotifier>, R
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         });
         cx.set_global(Sounds(out));
     });
@@ -407,6 +408,7 @@ fn epoch_change_drops_what_waits_for_delivery() {
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         });
         cx.set_app_identity("app.22nd.test", "22nd");
         cx.set_global(notify_mac::AppBridge(bridge));
