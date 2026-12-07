@@ -130,6 +130,29 @@ impl Node {
         }
     }
 
+    /// How many slots this node fills along `dir`: a split in `dir` adds up its halves,
+    /// anything else (a pane, a split the other way) is one.
+    fn span(&self, dir: Dir) -> usize {
+        match self {
+            Node::Split { dir: d, a, b, .. } if *d == dir => a.span(dir) + b.span(dir),
+            _ => 1,
+        }
+    }
+
+    /// Give every slot of each same-direction run an equal share; true when a ratio changed.
+    fn balance(&mut self) -> bool {
+        let Node::Split { dir, ratio, a, b } = self else {
+            return false;
+        };
+        let (na, nb) = (a.span(*dir), b.span(*dir));
+        let even = na as f32 / (na + nb) as f32;
+        let changed = *ratio != even;
+        *ratio = even;
+        let ca = a.balance();
+        let cb = b.balance();
+        changed || ca || cb
+    }
+
     /// Replace the leaf `pane` with `with(leaf)`; true when found.
     fn replace_leaf(&mut self, pane: PaneId, with: &mut dyn FnMut(Node) -> Node) -> bool {
         match self {
@@ -286,6 +309,25 @@ impl Tab {
             None if self.leaves().len() > 1 => Some(self.focused),
             _ => None,
         };
+    }
+
+    /// Balance Splits: within each run of same-direction splits every pane (or cross-direction
+    /// block) gets an equal share of the space minus the dividers. Panes keep their order, the
+    /// focus and the zoom. True when a ratio changed.
+    pub fn balance(&mut self) -> bool {
+        self.root.balance()
+    }
+
+    /// Split Best Fit: the direction that cuts the focused pane across its longer side in
+    /// `area` (side by side when it is at least as wide as tall), measured on the restored
+    /// layout as [`Tab::split`] does. `None` when the tab has no focused pane.
+    pub fn best_fit_dir(&self, area: Rect) -> Option<Dir> {
+        let rect = self.rect_of(self.focused, area)?;
+        Some(if rect.width() >= rect.height() {
+            Dir::Right
+        } else {
+            Dir::Down
+        })
     }
 
     fn rect_of(&self, pane: PaneId, area: Rect) -> Option<Rect> {
@@ -651,5 +693,185 @@ mod tests {
         let json = serde_json::to_string(&t).unwrap();
         let back: Tab = serde_json::from_str(&json).unwrap();
         assert_eq!(back, t);
+    }
+
+    fn leaf(p: u64) -> Node {
+        Node::Leaf {
+            pane: PaneId(p),
+            session: p * 10,
+        }
+    }
+
+    fn sp(dir: Dir, ratio: f32, a: Node, b: Node) -> Node {
+        Node::Split {
+            dir,
+            ratio,
+            a: Box::new(a),
+            b: Box::new(b),
+        }
+    }
+
+    fn tab_of(root: Node, focused: u64) -> Tab {
+        Tab {
+            root,
+            focused: PaneId(focused),
+            zoomed: None,
+        }
+    }
+
+    fn ratio_at(t: &Tab, path: &[bool]) -> f32 {
+        let mut node = &t.root;
+        for &side in path {
+            match node {
+                Node::Split { a, b, .. } => node = if side { b } else { a },
+                Node::Leaf { .. } => panic!("no split at {path:?}"),
+            }
+        }
+        match node {
+            Node::Split { ratio, .. } => *ratio,
+            Node::Leaf { .. } => panic!("no split at {path:?}"),
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn balance_one_pane_is_a_no_op() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(!t.balance());
+        assert_eq!(t, Tab::new(PaneId(1), 10));
+        // Already balanced: nothing changes either.
+        let mut two = tab_of(sp(Dir::Right, 0.5, leaf(1), leaf(2)), 2);
+        let before = two.clone();
+        assert!(!two.balance());
+        assert_eq!(two, before);
+    }
+
+    /// A | B | (C / D / E) | F, built with skewed ratios and a chain nested on both sides:
+    /// the four columns share the width, C, D and E share their column's height, and a
+    /// cross-direction split counts as one slot of its parent's run.
+    #[test]
+    fn balance_nested_mixed_directions() {
+        let column = sp(
+            Dir::Down,
+            0.8,
+            leaf(3),
+            sp(Dir::Down, 0.2, leaf(4), leaf(5)),
+        );
+        let root = sp(
+            Dir::Right,
+            0.7,
+            sp(Dir::Right, 0.1, leaf(1), leaf(2)),
+            sp(Dir::Right, 0.9, column, leaf(6)),
+        );
+        let mut t = tab_of(root, 4);
+        t.zoomed = Some(PaneId(4));
+        let leaves = t.leaves();
+        assert!(t.balance());
+        assert_eq!(t.leaves(), leaves, "panes keep their order");
+        assert_eq!(t.focused, PaneId(4), "and the focus");
+        assert_eq!(t.zoomed, Some(PaneId(4)));
+        // Root: 2 columns of 4 on the left.
+        assert!(near(ratio_at(&t, &[]), 0.5), "{}", ratio_at(&t, &[]));
+        assert!(near(ratio_at(&t, &[false]), 0.5));
+        assert!(near(ratio_at(&t, &[true]), 0.5));
+        // The column: C over (D / E), so C gets a third.
+        assert!(near(ratio_at(&t, &[true, false]), 1.0 / 3.0));
+        assert!(near(ratio_at(&t, &[true, false, true]), 0.5));
+        let r = t.rects(area());
+        let w: Vec<f32> = [0, 1, 2, 5].iter().map(|&i| r[i].1.width()).collect();
+        let h: Vec<f32> = [2, 3, 4].iter().map(|&i| r[i].1.height()).collect();
+        for x in &w {
+            assert!((x - w[0]).abs() <= DIVIDER, "columns {w:?}");
+        }
+        for y in &h {
+            assert!((y - h[0]).abs() <= DIVIDER, "rows {h:?}");
+        }
+        // The A | B pair is a chain of its own direction: weights 1 : 3 would be wrong.
+        let mut lopsided = tab_of(
+            sp(
+                Dir::Right,
+                0.5,
+                leaf(1),
+                sp(
+                    Dir::Down,
+                    0.5,
+                    leaf(2),
+                    sp(Dir::Down, 0.5, leaf(3), leaf(4)),
+                ),
+            ),
+            1,
+        );
+        lopsided.balance();
+        assert!(
+            near(ratio_at(&lopsided, &[]), 0.5),
+            "a Down run is one column"
+        );
+        assert!(near(ratio_at(&lopsided, &[true]), 1.0 / 3.0));
+    }
+
+    /// Splitting the newest pane again and again nests a chain in `b`; splitting the first
+    /// pane nests it in `a`. Balanced, every pane of the chain gets the same width.
+    #[test]
+    fn balance_deep_chain() {
+        let wide = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(4000.0, 600.0));
+        for first in [false, true] {
+            let mut t = Tab::new(PaneId(1), 10);
+            for p in 2..=7 {
+                if first {
+                    t.focused = PaneId(1);
+                }
+                assert!(t.split(Dir::Right, PaneId(p), p * 10, wide, MIN));
+            }
+            let focused = t.focused;
+            let leaves = t.leaves();
+            assert!(t.balance());
+            assert_eq!(t.leaves(), leaves);
+            assert_eq!(t.focused, focused);
+            let widths: Vec<f32> = t.rects(wide).iter().map(|(_, r)| r.width()).collect();
+            assert_eq!(widths.len(), 7);
+            for x in &widths {
+                assert!(
+                    (x - widths[0]).abs() <= 2.0 * DIVIDER,
+                    "first={first}: {widths:?}"
+                );
+            }
+            // A second balance changes nothing.
+            assert!(!t.balance());
+        }
+    }
+
+    #[test]
+    fn balanced_ratios_persist() {
+        let mut t = three();
+        t.set_ratio(&[], 0.8);
+        t.balance();
+        let json = serde_json::to_string(&t).unwrap();
+        let back: Tab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, t);
+    }
+
+    #[test]
+    fn best_fit_follows_the_focused_panes_longer_side() {
+        // One pane over the whole 800 x 600 area: wider than tall.
+        let mut t = Tab::new(PaneId(1), 10);
+        assert_eq!(t.best_fit_dir(area()), Some(Dir::Right));
+        // Side by side: each half is 396 x 600.
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        assert_eq!(t.best_fit_dir(area()), Some(Dir::Down));
+        // A square splits side by side.
+        let square = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(300.0, 300.0));
+        assert_eq!(
+            Tab::new(PaneId(1), 10).best_fit_dir(square),
+            Some(Dir::Right)
+        );
+        // Zoomed: the restored layout counts, as for a split.
+        t.toggle_zoom();
+        assert_eq!(t.best_fit_dir(area()), Some(Dir::Down));
+        // A focus on a pane the tree does not hold: no answer.
+        t.focused = PaneId(9);
+        assert_eq!(t.best_fit_dir(area()), None);
     }
 }

@@ -8,7 +8,8 @@
 //!
 //! Rex adopt (A2): the gpui-only commands (`core::commands::GPUI_ONLY`: Undo Close, Activity,
 //! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
-//! (egui's path) never returns them, so their chords come from `chord_for` alone.
+//! (egui's path) never returns them, so their chords come from `chord_for` alone. The
+//! palette-only ones (Balance Splits, Split Best Fit) have an action and no binding.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -71,6 +72,9 @@ actions!(
         NextPrompt,
         NavigateBack,
         NavigateForward,
+        // Palette-only (no chord): Balance Splits, Split Best Fit.
+        BalanceSplits,
+        SplitBestFit,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -154,6 +158,8 @@ command_table! {
     NextPrompt => Command::NextPrompt,
     NavigateBack => Command::NavigateBack,
     NavigateForward => Command::NavigateForward,
+    BalanceSplits => Command::BalanceSplits,
+    SplitBestFit => Command::SplitBestFit,
 }
 
 /// The view key `a` stands for, if any.
@@ -401,7 +407,7 @@ mod tests {
         }
     }
 
-    /// Every palette command (the listed ones and the gpui-only six) has an action that maps
+    /// Every palette command (the listed ones and the gpui-only ones) has an action that maps
     /// back to it, and each with a macOS chord is bound to that chord.
     #[test]
     fn every_palette_command_has_an_action() {

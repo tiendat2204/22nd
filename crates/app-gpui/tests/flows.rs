@@ -848,7 +848,10 @@ fn no_keys_reach_ptys_from_new_chords() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
-        let chord = chord_for(Platform::Mac, *c).expect("a Mac chord");
+        // The palette-only commands (Balance Splits, Split Best Fit) have no chord.
+        let Some(chord) = chord_for(Platform::Mac, *c) else {
+            continue;
+        };
         let ks = twenty2nd_gpui::keymap::keystroke(chord);
         h.keys(&ks);
         match c {
