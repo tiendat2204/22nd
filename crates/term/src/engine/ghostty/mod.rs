@@ -34,9 +34,10 @@ mod tests;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Cell size in pixels passed to `ghostty_terminal_resize`. The daemon does not know the
-/// client's font, and `terminal.h` does not document 0 as "unknown", so this is 1: every
-/// pixel figure the library derives (XTWINOPS and in-band size reports, kitty image
-/// placement) stays non-zero.
+/// client's font, and `terminal.h` does not document 0 as "unknown", so this is 1. No pixel
+/// figure reaches a program: the `OPT_SIZE` callback is unset, so XTWINOPS size queries
+/// (`CSI 14/16/18/19 t`) and mode 2048 in-band size reports get no reply, and kitty graphics,
+/// which place images in pixels, are off (`OPT_KITTY_IMAGE_STORAGE_LIMIT` = 0).
 const CELL_PX: u32 = 1;
 
 /// What the callbacks reach through `OPT_USERDATA`. Owned by the engine (a `Box` turned into a
@@ -56,13 +57,16 @@ pub(crate) struct GhosttyEngine {
     fx: *mut Effects,
     /// Spots `CSI 3 J` (clear the scrollback), which no callback reports.
     clears: ClearScan,
+    /// The render state `snapshot` reads through, and the screen kept during a hold.
+    render: render::Render,
 }
 
 // SAFETY: the handle has no thread affinity: libghostty-vt creates no threads, runs callbacks
 // on the calling thread, and only requires that calls on one handle never overlap. The engine
 // is not `Sync` and every use goes through `&self`/`&mut self` behind the session's `Mutex`,
 // so they cannot. `Effects` holds an `EventProxy` (`Send`) and `Cell`s (`Send`), reached only
-// from the thread currently using the engine.
+// from the thread currently using the engine. The render state (`render`) is plain memory the
+// library allocated, likewise used only by the thread holding the engine.
 unsafe impl Send for GhosttyEngine {}
 
 impl GhosttyEngine {
@@ -110,6 +114,7 @@ impl GhosttyEngine {
             t,
             fx,
             clears: ClearScan::default(),
+            render: render::Render::default(),
         };
         engine.configure()?;
         Ok(engine)
@@ -153,6 +158,23 @@ impl GhosttyEngine {
         let bg = color(palette::DEFAULT_BG);
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, ptr_of(&fg))?;
         self.set(ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, ptr_of(&bg))?;
+
+        // No kitty graphics: `Screen` carries no images and alacritty never answers `a=q`. A
+        // zero storage limit turns the protocol off on both screens (no replies, no image
+        // memory). A build without kitty graphics refuses the option: off all the same.
+        let images: u64 = 0;
+        // SAFETY: live handle; KITTY_IMAGE_STORAGE_LIMIT takes a `uint64_t*`, read in the call.
+        let r = unsafe {
+            ffi::ghostty_terminal_set(
+                self.t,
+                ffi::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                ptr_of(&images),
+            )
+        };
+        anyhow::ensure!(
+            r == ffi::GHOSTTY_SUCCESS || r == ffi::GHOSTTY_UNSUPPORTED,
+            "libghostty-vt: turning kitty graphics off failed ({r})"
+        );
         Ok(())
     }
 
@@ -169,7 +191,6 @@ impl GhosttyEngine {
 
     /// The terminal handle, for the submodules. Valid while `self` is; calls on it must not
     /// overlap with other calls on this engine.
-    #[cfg_attr(not(test), allow(dead_code))] // read by render/history/state (GE5-GE7)
     pub(crate) fn raw(&self) -> ffi::GhosttyTerminal {
         self.t
     }
@@ -231,7 +252,8 @@ impl TermEngine for GhosttyEngine {
     }
 
     /// libghostty-vt parses held output right away (the hold is only a hint to a renderer),
-    /// so a snapshot during a hold shows it; the session holds the wakeup instead.
+    /// so a snapshot during a hold returns the last one taken outside it (`render.rs`); the
+    /// session holds the wakeup too.
     fn sync_deadline(&self) -> Option<Instant> {
         self.effects().hold.get()
     }

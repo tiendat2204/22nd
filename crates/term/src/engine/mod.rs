@@ -66,10 +66,11 @@ pub(crate) trait TermEngine: Send {
     fn write(&mut self, bytes: &[u8]);
     /// While a synchronized update (DEC 2026) holds output back: when the hold must end.
     ///
-    /// What a snapshot shows during a hold is engine-defined (alacritty buffers the held
-    /// bytes, so it shows the screen from before the hold). Clients never see a held screen
-    /// either way: the session skips the wakeup while a hold is active and runs it after
-    /// [`end_sync`](Self::end_sync) (GE4).
+    /// A snapshot during a hold does not show held output: alacritty buffers the held bytes,
+    /// so it shows the screen from before the hold; Ghostty parses them at once and returns
+    /// its last snapshot taken outside a hold (a fresh one only if it never took one). Woken
+    /// clients never see a held screen either way: the session skips the wakeup while a hold
+    /// is active and runs it after [`end_sync`](Self::end_sync) (GE4).
     fn sync_deadline(&self) -> Option<Instant>;
     /// The hold's deadline passed: show what it held (nothing when no hold is active).
     fn end_sync(&mut self);

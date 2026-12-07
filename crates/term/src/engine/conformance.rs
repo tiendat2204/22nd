@@ -421,11 +421,11 @@ engine_conformance!(alacritty, |s| Box::new(
     crate::engine::alacritty::AlacrittyEngine::new(s, test_sink())
 ));
 
-// Snapshot comes with GE5, history (viewport, rows scrolled, rows for search) with GE6.
+// History (viewport, rows scrolled, rows for search) comes with GE6.
 #[cfg(all(feature = "ghostty", target_os = "macos"))]
 engine_conformance!(
     ghostty,
     |s| Box::new(crate::engine::ghostty::GhosttyEngine::new(s, test_sink()).expect("ghostty")),
-    snapshot: [#[ignore = "GE5"]],
+    snapshot: [],
     history: [#[ignore = "GE6"]]
 );
