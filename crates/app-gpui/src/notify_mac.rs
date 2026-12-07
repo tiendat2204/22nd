@@ -16,8 +16,13 @@
 //!   same session in the same epoch replaces the older banner.)
 //! - A click comes back as that tag ([`listen`]): it is queued on the bridge and wakes the
 //!   pump, which routes it ([`route`]): same epoch → `focus_session` (the one entry point);
-//!   a closed pane or another epoch → its worktree is selected, nothing else. Then the app
-//!   and the window come to the front.
+//!   a closed pane or another epoch → CHANGES closes and its worktree is selected, nothing
+//!   else. Then the app and the window come to the front.
+//! - When the epoch changes, the glue's queued notifications are dropped ([`deliver_clicks`]):
+//!   raised in the old epoch, they would carry the new epoch's tag with an old session id.
+//!   (One the worker is delivering at that instant still can. Rarely, one raised in the same
+//!   tick for a new-epoch session is dropped too.) Posts on the bridge are already tagged
+//!   and kept.
 //!
 //! The bridge is one per process (as the notification center is): the delivery worker reaches
 //! it without a handle, and each shell's [`Clicks`] attaches its waker to it.
@@ -111,6 +116,7 @@ impl Bridge {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// The epoch the notifier stamps from now on. Posts already queued keep their tags.
     pub fn set_epoch(&self, epoch: u64) {
         self.epoch.store(epoch, Ordering::Release);
     }
@@ -269,7 +275,15 @@ pub fn start_glue(root: &Path) -> NotifyGlue {
 pub struct Clicks {
     bridge: Arc<Bridge>,
     waker: Option<Waker>,
+    /// The epoch this pump last saw (its own: other shells on the bridge do not count).
+    seen: Option<u64>,
 }
+
+/// The bridge a shell uses instead of the process's (tests: each Harness its own, so
+/// parallel tests never share epochs or queues).
+pub struct AppBridge(pub Arc<Bridge>);
+
+impl gpui::Global for AppBridge {}
 
 impl Default for Clicks {
     /// A bridge of its own, no waker (a pump no shell made).
@@ -277,6 +291,7 @@ impl Default for Clicks {
         Clicks {
             bridge: Arc::new(Bridge::default()),
             waker: None,
+            seen: None,
         }
     }
 }
@@ -293,7 +308,23 @@ impl Clicks {
         Clicks {
             bridge,
             waker: Some(waker),
+            seen: None,
         }
+    }
+
+    /// The shell's clicks: on the app's [`AppBridge`] when set, else the process's bridge.
+    pub fn for_app(waker: Waker, cx: &App) -> Clicks {
+        match cx.try_global::<AppBridge>() {
+            Some(b) => Clicks::on(Arc::clone(&b.0), waker),
+            None => Clicks::new(waker),
+        }
+    }
+
+    /// Tell the bridge `epoch` (what the notifier stamps); true when it is not the epoch this
+    /// pump saw last turn (also on its first turn).
+    pub fn epoch_changed(&mut self, epoch: u64) -> bool {
+        self.bridge.set_epoch(epoch);
+        self.seen.replace(epoch) != Some(epoch)
     }
 
     /// The pump's waker (`None` only in a `Default` pump that no shell made).
@@ -334,7 +365,8 @@ pub fn current_epoch(core: &WorkspaceCore) -> u64 {
 }
 
 /// Route `click`: in the current epoch, `focus_session`; otherwise (or when no pane shows the
-/// session) its worktree is selected if the workspace knows it. A click never types anything.
+/// session) CHANGES closes and its worktree is selected if the workspace knows it, as
+/// `focus_session` does. A click never types anything.
 pub fn route(core: &mut WorkspaceCore, click: &Click) -> Routed {
     let epoch = current_epoch(core);
     if click.epoch != 0 && click.epoch == epoch && core.focus_session(click.session) {
@@ -345,20 +377,28 @@ pub fn route(core: &mut WorkspaceCore, click: &Click) -> Routed {
     if !known {
         return Routed::Nothing;
     }
+    if core.changes.is_some() {
+        core.close_changes();
+    }
     core.select(path);
     Routed::Worktree
 }
 
-/// One pump turn's notification work: keep the bridge's epoch current, post what the
-/// notifier queued, then route the clicks that came in (the core in one step, then the app
-/// and window come forward). Returns whether a click changed anything (the pump redraws).
+/// One pump turn's notification work: keep the bridge's epoch current (a change drops what
+/// waits from the old epoch), post what the notifier queued, then route the clicks that came
+/// in (the core in one step, then the app and window come forward). Returns whether a click
+/// changed anything (the pump redraws).
 pub fn deliver_clicks(
     clicks: &mut Clicks,
     core: &SharedCore,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    clicks.bridge.set_epoch(core.with(current_epoch));
+    if clicks.epoch_changed(core.with(current_epoch)) {
+        // What the core raised before the change is not posted with the new epoch's tag.
+        // (Rare: one raised in this same tick for a new-epoch session is dropped too.)
+        core.with(|c| c.notify.drop_queued());
+    }
     for p in clicks.bridge.take_posts() {
         cx.show_system_notification(SystemNotification {
             tag: p.tag.into(),
@@ -468,6 +508,27 @@ mod tests {
         assert_eq!(posts[0].title, "xy");
         assert_eq!(posts[0].body, "Allow Bash?");
         assert!(bridge.take_posts().is_empty());
+    }
+
+    /// FU1: each pump sees its own epoch changes (another shell on the same bridge does
+    /// not make one), and the bridge's posts, already tagged, are kept across a change.
+    #[test]
+    fn epoch_changes_are_per_pump_and_keep_tagged_posts() {
+        let bridge = Arc::new(Bridge::default());
+        let (_n, w) = counter();
+        let mut a = Clicks::on(Arc::clone(&bridge), w.clone());
+        let mut b = Clicks::on(Arc::clone(&bridge), w);
+        assert!(a.epoch_changed(1), "a's first turn");
+        assert!(b.epoch_changed(2), "b's first turn");
+        assert!(!a.epoch_changed(1), "b's epoch is not a's change");
+        assert_eq!(bridge.epoch(), 1);
+        bridge.post(Post {
+            tag: tag(1, 3, "/w"),
+            title: String::new(),
+            body: String::new(),
+        });
+        assert!(a.epoch_changed(2));
+        assert_eq!(bridge.take_posts().len(), 1, "tagged posts are kept");
     }
 
     #[test]

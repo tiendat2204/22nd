@@ -507,7 +507,7 @@ impl Shell {
         .detach();
         // Rex adopt (G3): a notification click wakes the pump, which delivers it.
         let mut pump = Pump::default();
-        pump.clicks = crate::notify_mac::Clicks::new(waker.clone());
+        pump.clicks = crate::notify_mac::Clicks::for_app(waker.clone(), cx);
         // G3: the platform's notification clicks go to the bridge; sounds to the speaker.
         crate::notify_mac::listen(&pump.clicks, cx);
         pump.sounds = crate::sound::Player::for_app(cx);

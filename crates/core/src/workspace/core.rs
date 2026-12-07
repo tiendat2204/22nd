@@ -368,6 +368,11 @@ impl WorkspaceCore {
 
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     pub fn set_features(&mut self, f: Features) {
+        if f.osc_notices && !self.features.osc_notices {
+            // Notices raised while they were off are not announced now (`poll_program`, which
+            // takes them, may not have run: it needs `program_status` or `osc_notices`).
+            self.scoped.take_notices();
+        }
         self.features = f;
         // G7: the Activity mode ends with its feature.
         if !f.activity {

@@ -17,9 +17,15 @@ use crate::shell::SharedCore;
 /// Where sounds go: the system's, or a test's recorder.
 pub trait SoundOut {
     fn play(&self, name: &'static str);
+
+    /// What the speaker is ("system", "silent"; a test's recorder keeps the default).
+    fn name(&self) -> &'static str {
+        "custom"
+    }
 }
 
-/// The app's speaker, when a test sets one (the shell otherwise plays system sounds).
+/// The app's speaker, when a test sets one (the shell otherwise plays system sounds, or
+/// none under tests and `test-support`).
 pub struct Sounds(pub Rc<dyn SoundOut>);
 
 impl Global for Sounds {}
@@ -48,6 +54,10 @@ fn urgency(phase: Phase) -> u8 {
 pub struct SystemSounds;
 
 impl SoundOut for SystemSounds {
+    fn name(&self) -> &'static str {
+        "system"
+    }
+
     #[cfg(target_os = "macos")]
     fn play(&self, name: &'static str) {
         use objc2::msg_send;
@@ -85,9 +95,25 @@ pub struct Player {
     out: Rc<dyn SoundOut>,
 }
 
+/// Plays nothing (tests and `test-support`: no test reaches the system's sounds).
+pub struct SilentSounds;
+
+impl SoundOut for SilentSounds {
+    fn play(&self, _name: &'static str) {}
+
+    fn name(&self) -> &'static str {
+        "silent"
+    }
+}
+
 impl Default for Player {
+    /// The system's sounds in the app; silence under tests and `test-support`.
     fn default() -> Self {
-        Player::new(Rc::new(SystemSounds))
+        if cfg!(any(test, feature = "test-support")) {
+            Player::new(Rc::new(SilentSounds))
+        } else {
+            Player::new(Rc::new(SystemSounds))
+        }
     }
 }
 
@@ -96,12 +122,18 @@ impl Player {
         Player { slot: None, out }
     }
 
-    /// The app's player: a test's [`Sounds`] if set, else the system's.
+    /// The app's player: a test's [`Sounds`] if set, else the default (the system's; silent
+    /// under tests and `test-support`).
     pub fn for_app(cx: &App) -> Player {
         match cx.try_global::<Sounds>() {
             Some(s) => Player::new(Rc::clone(&s.0)),
             None => Player::default(),
         }
+    }
+
+    /// The speaker's name ([`SoundOut::name`]).
+    pub fn speaker(&self) -> &'static str {
+        self.out.name()
     }
 
     /// Put the most urgent of `phases` in the slot (a less urgent one there is replaced).
@@ -163,6 +195,13 @@ mod tests {
         p.offer([Phase::Done, Phase::Error, Phase::Blocked]);
         p.play();
         assert_eq!(*heard.0.borrow(), ["Ping", "Basso"]);
+    }
+
+    /// FU1: no test can play a real sound: the default speaker is silent under tests.
+    #[test]
+    fn default_player_is_silent_under_tests() {
+        assert_eq!(Player::default().speaker(), "silent");
+        assert_eq!(SystemSounds.name(), "system");
     }
 
     #[test]

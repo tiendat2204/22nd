@@ -128,6 +128,11 @@ struct Reporting {
 /// (the hook and the screen detector see a turn start at slightly different times).
 pub const RUN_GRACE: Duration = Duration::from_secs(2);
 
+/// A terminal notice and a "needs input" banner (detector WAIT or Bell, reported Blocked) of
+/// the same session this close together are one event (Codex sends OSC 9 when it asks for
+/// approval): the later banner is dropped. Error, Done and sound-only rows never are.
+pub const SAME_EVENT: Duration = Duration::from_secs(5);
+
 /// Most notifications waiting for the worker; more are dropped.
 const QUEUE_CAP: usize = 8;
 /// A notification older than this when the worker reaches it is dropped (stale).
@@ -232,6 +237,12 @@ impl Delivery {
         }
         drop(q);
         self.shared.wake.notify_one();
+    }
+
+    /// Drop everything waiting (not the one being delivered): the daemon epoch changed, so
+    /// their session ids may name other sessions now.
+    fn drop_queued(&self) {
+        Self::lock(&self.shared).items.clear();
     }
 
     /// New settings: queued items they now forbid are purged.
@@ -353,6 +364,10 @@ pub struct NotifyGlue {
     program: bool,
     /// `Features::osc_notices`: terminal notices are announced.
     osc: bool,
+    /// With `osc`: when each session's last notice banner, and last Waiting / Blocked / Bell
+    /// banner, was released (see [`SAME_EVENT`]).
+    last_notice: HashMap<SessionId, Instant>,
+    last_state: HashMap<SessionId, Instant>,
 }
 
 impl NotifyGlue {
@@ -403,6 +418,8 @@ impl NotifyGlue {
             sounds: Vec::new(),
             program: false,
             osc: false,
+            last_notice: HashMap::new(),
+            last_state: HashMap::new(),
         }
     }
 
@@ -478,6 +495,10 @@ impl NotifyGlue {
     pub fn set_features(&mut self, f: &Features) {
         self.program = f.program_status;
         self.osc = f.osc_notices;
+        if !self.osc {
+            self.last_notice.clear();
+            self.last_state.clear();
+        }
         self.policy.set_matrix(f.program_status);
         if !f.program_status {
             let ids: Vec<SessionId> = self.phases.keys().copied().collect();
@@ -679,6 +700,9 @@ impl NotifyGlue {
     /// the policy held back.
     fn deliver(&mut self, now: Instant, out: Vec<Notification>) {
         for n in out {
+            if self.same_event(now, &n) {
+                continue;
+            }
             if self.policy.wants_sound_for(&n) {
                 let phase = n.reason.phase().unwrap_or(Phase::Blocked);
                 if !self.sounds.contains(&phase) {
@@ -690,6 +714,38 @@ impl NotifyGlue {
                 self.delivery.push(now, kind, n);
             }
         }
+    }
+
+    /// With `osc_notices`: whether banner `n` repeats an event of its session already
+    /// announced by the other path within [`SAME_EVENT`] (a notice after a Waiting, Blocked
+    /// or Bell banner, or the other way round); otherwise it is recorded. Without
+    /// `osc_notices` nothing is recorded or dropped.
+    fn same_event(&mut self, now: Instant, n: &Notification) -> bool {
+        use twenty2nd_notify::Reason as R;
+        // Only banners, and only "needs input" (Waiting, Blocked, Bell) against a notice:
+        // an Error, a Done or a sound-only row is never one event with a notice.
+        if !self.osc || !n.banner {
+            return false;
+        }
+        let recent = |t: &Instant| now.saturating_duration_since(*t) < SAME_EVENT;
+        self.last_notice.retain(|_, t| recent(t));
+        self.last_state.retain(|_, t| recent(t));
+        let (other, own) = match n.reason {
+            R::Notice => (&self.last_state, &mut self.last_notice),
+            R::Waiting | R::Blocked | R::Bell => (&self.last_notice, &mut self.last_state),
+            R::Done | R::Error | R::Working => return false,
+        };
+        if other.contains_key(&n.session) {
+            return true;
+        }
+        own.insert(n.session, now);
+        false
+    }
+
+    /// Drop the notifications still waiting for the delivery worker (the frontend, when the
+    /// daemon epoch changes: their session ids may name other sessions in the new one).
+    pub fn drop_queued(&self) {
+        self.delivery.drop_queued();
     }
 
     /// The sounds owed since the last call, at most one per phase (the frontend plays them;
@@ -1256,6 +1312,24 @@ mod tests {
         assert_eq!(bodies, ["blocker", "codex"]);
     }
 
+    /// FU1 (G3 follow-up 2): what waits in the queue when the daemon epoch changes is
+    /// dropped (its session ids belong to the old epoch); the one being delivered is not.
+    #[test]
+    fn drop_queued_forgets_what_waits() {
+        let (open, sent, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
+        let now = Instant::now();
+        d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
+        wait_taken(&d);
+        d.push(now, Some(AgentKind::Claude), note(1, "old epoch"));
+        d.push(now, Some(AgentKind::Claude), note(2, "old epoch too"));
+        d.drop_queued();
+        release(&open);
+        assert_eq!(settle_sent(&sent, 1), 1);
+        d.push(Instant::now(), Some(AgentKind::Claude), note(3, "new"));
+        assert_eq!(settle_sent(&sent, 2), 2);
+    }
+
     #[test]
     fn the_master_switch_purges_everything_queued() {
         let (open, sent, g) = gate();
@@ -1736,6 +1810,155 @@ mod tests {
         both(&mut r, 8, t0, AgentState::Waiting, &[]);
         assert_eq!(wait_sent(&r.notifier, 1), 1);
         assert_eq!(sent(&r)[0].reason, twenty2nd_notify::Reason::Waiting);
+    }
+
+    fn osc_rig() -> Rig {
+        let mut r = rig();
+        r.glue.set_features(&Features {
+            program_status: true,
+            osc_notices: true,
+            ..Features::NONE
+        });
+        r
+    }
+
+    fn notice_at(r: &mut Rig, at: Instant, id: SessionId) {
+        r.glue.notices(
+            at,
+            vec![NoticeFact {
+                id,
+                worktree: "/r/x".into(),
+                label: "x".into(),
+                kind: Some(AgentKind::Claude),
+                text: "Approval requested".into(),
+            }],
+            None,
+            false,
+        );
+    }
+
+    fn sent_reasons(r: &Rig) -> Vec<(SessionId, twenty2nd_notify::Reason)> {
+        sent(r).iter().map(|n| (n.session, n.reason)).collect()
+    }
+
+    fn phase_at(r: &mut Rig, at: Instant, id: SessionId, phase: Phase) {
+        r.glue
+            .tick_phases(at, &[fact(id, Some(phase), Some("why"))], None, false);
+    }
+
+    /// FU1 round 1: an Error is never the same event as a notice, either way round; a
+    /// Blocked the notice swallowed does not swallow the Error after it.
+    #[test]
+    fn notice_and_error_are_both_told() {
+        use twenty2nd_notify::Reason as R;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Notice, then Error.
+        let mut r = osc_rig();
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        notice_at(&mut r, at(1), 7);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        phase_at(&mut r, at(2), 7, Phase::Error);
+        assert_eq!(wait_sent(&r.notifier, 2), 2, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Notice), (7, R::Error)]);
+        // Error, then notice.
+        let mut r = osc_rig();
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        phase_at(&mut r, at(1), 7, Phase::Error);
+        // (Delivered before the next: the queue keeps one item per session.)
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        notice_at(&mut r, at(2), 7);
+        assert_eq!(wait_sent(&r.notifier, 2), 2, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Error), (7, R::Notice)]);
+    }
+
+    #[test]
+    fn notice_then_blocked_then_error_is_notice_and_error() {
+        use twenty2nd_notify::Reason as R;
+        let mut r = osc_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        notice_at(&mut r, at(1), 7);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        phase_at(&mut r, at(2), 7, Phase::Blocked);
+        phase_at(&mut r, at(3), 7, Phase::Error);
+        assert_eq!(wait_sent(&r.notifier, 2), 2, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Notice), (7, R::Error)]);
+    }
+
+    /// FU1 round 1: a sound-only Blocked (no banner) neither swallows the notice's banner
+    /// nor is swallowed by it (its sound still plays).
+    #[test]
+    fn sound_only_row_and_a_notice_do_not_swallow_each_other() {
+        use twenty2nd_notify::Reason as R;
+        let mut r = osc_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.notify = false;
+            c.matrix.blocked.sound = true;
+        });
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Sound-only Blocked, then the notice.
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        phase_at(&mut r, at(1), 7, Phase::Blocked);
+        assert_eq!(r.glue.take_sounds(), [Phase::Blocked]);
+        notice_at(&mut r, at(2), 7);
+        assert_eq!(wait_sent(&r.notifier, 1), 1, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Notice)]);
+        // The notice, then sound-only Blocked: the sound still plays.
+        let mut r = osc_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.notify = false;
+            c.matrix.blocked.sound = true;
+        });
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        notice_at(&mut r, at(1), 7);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        phase_at(&mut r, at(2), 7, Phase::Blocked);
+        assert_eq!(r.glue.take_sounds(), [Phase::Blocked]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
+    /// FU1 round 1: turning `osc_notices` off forgets what was announced: a Blocked right
+    /// after it comes back on is told.
+    #[test]
+    fn osc_off_forgets_the_recent_announcements() {
+        use twenty2nd_notify::Reason as R;
+        let mut r = osc_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        phase_at(&mut r, at(0), 7, Phase::Working);
+        notice_at(&mut r, at(1), 7);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        r.glue.set_features(&program());
+        r.glue.set_features(&Features {
+            program_status: true,
+            osc_notices: true,
+            ..Features::NONE
+        });
+        phase_at(&mut r, at(2), 7, Phase::Blocked);
+        assert_eq!(wait_sent(&r.notifier, 2), 2, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Notice), (7, R::Blocked)]);
+    }
+
+    /// FU1 round 1: a WAIT the reports held (muted) and released on hand-back is the same
+    /// event as the agent's notice just before it: one banner.
+    #[test]
+    fn handed_back_wait_after_a_notice_is_one_banner() {
+        use twenty2nd_notify::Reason as R;
+        let mut r = osc_rig();
+        let t0 = Instant::now();
+        let working = [fact(7, Some(Phase::Working), None)];
+        both(&mut r, 0, t0, AgentState::Running, &working);
+        both(&mut r, 5, t0, AgentState::Waiting, &working);
+        both(&mut r, 7, t0, AgentState::Waiting, &working);
+        notice_at(&mut r, t0 + Duration::from_secs(7), 7);
+        // The report goes while the detector still says Waiting: the held WAIT is due.
+        both(&mut r, 8, t0, AgentState::Waiting, &[]);
+        both(&mut r, 8, t0, AgentState::Waiting, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1, "{:?}", sent_reasons(&r));
+        assert_eq!(sent_reasons(&r), [(7, R::Notice)]);
     }
 
     #[test]
