@@ -146,6 +146,7 @@ fn install(cx: &mut App) {
     }
     crate::keymap::install(cx);
     crate::menu::install(cx);
+    crate::probe::install(cx);
     // The main window's root handles Quit itself; this is Quit from elsewhere (another window,
     // the menu with no focus). Deferred: the dispatching window is still being updated here.
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
@@ -233,7 +234,14 @@ fn open_main(begin: Begin, paths: Paths, cx: &mut App) {
     });
     cx.spawn(async move |cx| match task.await {
         Ok(handle) => {
-            cx.update(|cx| cx.set_global(MainWindow(handle)));
+            cx.update(|cx| {
+                cx.set_global(MainWindow(handle));
+                handle
+                    .update(cx, |_, window, _| {
+                        crate::probe::print_window("main", window)
+                    })
+                    .ok();
+            });
         }
         Err(e) => {
             eprintln!("22nd-gpui: cannot open the window: {e:#}");

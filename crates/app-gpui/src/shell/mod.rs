@@ -1097,7 +1097,18 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // G11: the probe times the shell's own work (the layout pass and the element tree).
+        let started = crate::probe::start();
+        let frame = self.render_frame(window, cx);
+        crate::probe::shell_rendered(started);
+        frame
+    }
+}
+
+impl Shell {
+    fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        crate::probe::count(crate::probe::Site::Shell);
         let theme = t();
         let size = window.viewport_size();
         let win = Rect::from_min_size(

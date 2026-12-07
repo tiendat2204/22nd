@@ -17,6 +17,8 @@ pub mod launcher;
 pub mod menu;
 pub mod palette;
 pub mod popover;
+// G11: the shot / idle scripts' probes.
+pub mod probe;
 pub mod running;
 pub mod settings_store;
 pub mod settings_window;
@@ -28,6 +30,8 @@ pub mod status_line;
 pub mod terminal;
 pub mod title_drag;
 pub mod waker;
+// G11 fix round 1: the wall clock views read (tests inject it).
+pub mod wall_clock;
 // G10: Glass and the Dock icon.
 pub mod app_icon;
 pub mod glass;
