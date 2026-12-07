@@ -274,3 +274,121 @@ is pinned by `shift_cmd_x_from_the_find_field_gives_the_keys_to_copy_mode` (Mac-
 - Must fix: Important 1. A trimmed history on the Mac default engine refuses valid yanks with a wrong warning. Narrow
   the immediate cancel to a frame that actually shows the history's top, and add a page-trim rig test.
 - Cheap to fix in the same round: Minor 1 (the count) and Minor 2 (warn on interrupted yanks).
+
+---
+
+# Re-review 2: fix round 2 (`4bc389b`)
+
+Reviewed: `git show 4bc389b` (4 files, +337/-67), with `copy_mode.rs` read in full and the `view.rs` and `shell/mod.rs`
+hunks in context, against "Re-review" above and the report's "Fix round 2". I ran `cargo test -p twenty2nd-core --lib
+copy_mode` (62 passed, plus the 4 workspace copy-mode tests). The gpui tests are Mac-only and were not run.
+
+## Important 1 (valid yank refused under page trims or a slow answer): fixed
+
+- **No extrapolation.** `seen_top` is raised only by a frame whose offset equals `cap` (`copy_mode.rs:307-317`). A frame
+  scrolled back further forgets `cap`. The `count - cap` rule is gone.
+- **The review's Mac scenario, walked by hand.**
+  1. `g`, then a page trim. 1 s later `cap` = the post-trim size, and `seen_top` = the new top.
+  2. `V G` moves the view to offset 0. That is not `cap`, so `top_shown` is false and `seen_top` is unchanged.
+  3. Output smaller than a page: line numbers hold, and nothing moves `seen_top`.
+  4. `y`: `first` (just below the cached top screen) is not refused. `top_shown` is false, so the yank scrolls.
+  5. Each answered collect scroll centres `ahead`, which puts `first` on row 0. Or it centres `first`, which puts it
+     mid-screen. So an answered frame never has `first < v.top()`, even when its offset happens to equal `cap`. The yank
+     completes. This is pinned by `a_history_trimmed_a_page_at_a_time_still_yanks_in_full`.
+- **Other orderings.**
+  - **A trim while the yank waits, view not at the top.** The engine clamps the scroll to the real top. That offset is
+    not `cap` (Ghostty has grown since, or `cap` is unknown), so there is no immediate cancel. After 1 s without
+    progress, the frame cancels with `NotShown`, or with `Gone(n)` if `find_trimmed_top` fires in the same frame. Both
+    are honest, since the lines really are gone.
+  - **The view at the real top (alacritty, full history).** The offset equals `cap`, so the yank cancels at once with
+    `Gone(n)` counting only the unread lines above the top. This is correct.
+  - **Ghostty at the top while the history grows.** The offset rises above `cap`, so `cap` is forgotten. After a page
+    trim, the offset falls below `cap` and the 1 s rule finds the top again (listed in the report's "Still open").
+  - **A wheel scroll during the yank.** `user_scrolled` clears `asked`, so `collect_step` asks for the same target
+    again and pulls the view back each frame. The wait is not extended, and progress continues. There is no false
+    cancel unless a wheel frame lands exactly on a stale `cap` (Minor 1).
+  - **Slow daemon.** A wrong `cap` from a slow answer is forgotten by the frame that shows the answer. This is pinned
+    by `a_wrongly_found_top_is_forgotten_when_the_view_goes_above_it`.
+
+## C1 still holds
+
+`out.yank` is set in one place only (`copy_mode.rs:627-631`), and only when no line of the span is missing from `rows`.
+Every other end (`cancel`, `interrupted`, `TooLarge`, a plain exit) carries `yank: None`. Rows are keyed by the
+absolute line from the same count the frame was checked against, so a read row is the right line.
+
+## Minors from Re-review: fixed
+
+- **Count and texts (`:108-118`).**
+  - `Gone(n)` counts only unread lines above a shown top, clipped to the span (`:633-639`).
+  - `NotShown` gives no count. `Interrupted` reads "Copy cancelled". `TooLarge` names the limit.
+  - All are pinned by `the_notices` and routed through `CopyCancelled` to `warn`.
+- **Interrupted yanks (`:265-267`, `:288-290`, `:337-343`).** A resize, a screen switch or the session ending warns
+  only when a collect was waiting; otherwise it stays a plain exit. This is pinned for all three.
+- **Skipped frames (`view.rs:1102-1110`, `copy_mode.rs:347-360`).**
+  - `tick` uses `self.clock(cx)`, the executor's monotonic real time, and is called only from the skipped-frame branch.
+  - No new loop: the `on_next_frame` redraw on a moving count predates this round, and `tick` adds only a 0.1 s timer.
+    That timer replaces the previous one on each call, so it cannot pile up.
+  - `tick` does nothing without a collect.
+  - A deadline that `tick` stamps survives the next observed frame only if `first` did not move. That is right.
+- **The 10,000-line cap (`:50`, `:565-568`, `:608-610`).**
+  - `end - start >= MAX_YANK_LINES` refuses 10,001 lines (difference 10,000) and allows exactly 10,000 (difference
+    9,999). `remember`'s `e - s < MAX` uses the same boundary.
+  - Both sides are pinned by `a_selection_over_the_yank_limit_is_refused_at_once`, which also checks that at most 60
+    rows are held.
+  - The default scrollback is 5,000 lines (`term/src/lib.rs:35`), so `g V G y` over a full default history stays under
+    the cap. Only the `TWENTY2ND_SCROLLBACK_LINES` override can pass it, and then the refusal is the documented
+    behaviour.
+- **Overflow and panics.**
+  - All line math is `i64`. Counts are unwrapped through `wrapping_sub as i32`. `ViewScroll` values are clamped to
+    `±FAR` before `as i32`.
+  - The `Gone` range is `first..min(top, end+1)` with `first < top` and `first <= end`, so it is never reversed.
+  - `as u16` casts sit behind `shows` or range checks. The new code has no `usize` subtraction. The test `Term`'s
+    `pushed()` stays non-negative because `n = page.min(pushed)`.
+- **Memory.** At most 10,000 rows of cells plus the view are held, and only during a yank. Slim rows are left for later,
+  as documented.
+
+## Minor
+
+1. **A stale `cap` can still mark a mid-history frame as the history's top on Ghostty. A yank from that frame is refused
+   with a false `Gone(n)`.**
+   - Where: `copy_mode.rs:307-312` (`view.offset == cap`, so `top_shown` is set and `seen_top = view.top()`), and
+     `:633-639`.
+   - Why: `cap` is forgotten only when a frame is seen further back than it. On Ghostty the history grows between page
+     trims. If the view is away from the top while it grows, `cap` stays and is now smaller than the real history. A
+     frame at offset `cap` then shows a line `n` rows below the real top.
+   - Scenario (traced on the round's rig: history 30, page 8):
+     1. `g`, `o0`, wait 1 s. `cap` = 23 and the top is line 8.
+     2. `V G`, then 6 lines of output. The count is 37 and the real history is 29.
+     3. `k` up to line 18. The view is at offset 21 with top line 16.
+     4. Wheel up 2 rows. The view is at offset 23, which equals `cap`, so `top_shown` is set and `seen_top` = 14.
+     5. `y`. `first` = 12, which is less than 14, so the yank cancels with "Copy cancelled: 2 lines were not
+        available". Lines 12 and 13 still exist.
+   - The same can happen after a slow answer whose answer frame was never observed (coalesced). `cap` then stays wrong,
+     possibly 0, which is the live view.
+   - Rare: it needs a user-placed frame (key or wheel) at exactly the stale offset. Collect's own scrolls cannot trigger
+     it.
+   - Harm: no data loss, but a wrong warning. Re-entering copy mode clears `cap`. While it lasts, `seen_top` is raised
+     too high, so the cursor's `k` above that line takes one extra frame to heal.
+   - Fix: forget `cap` when a frame's count advanced while the previous frame was not `top_shown`, since the history
+     size may have changed while unseen. Add a rig test of the scenario above.
+2. **Notice wording (nit).** `TooLarge` prints "10000" without a separator, and `Interrupted` gives no reason ("Copy
+   cancelled").
+   - Fix (optional): "at most 10,000 lines"; "Copy cancelled: the pane changed" or "the session ended".
+
+## Tests
+
+- **Pinned:** the page-trim Mac scenario; a wrong top forgotten (mutation-checked); the wheel clearing `asked`
+  (mutation-checked); all three interruptions plus the non-waiting exit; `tick` at the deadline (`>=`, with 0.01 s
+  before); the limit at 10,000 and 10,001 with rows held; every notice text. The gpui test expects `NotShown`, and its
+  scroll is downward, so it is deterministic.
+- **Gaps (non-blocking):**
+  - Minor 1 (a stale `cap` after Ghostty growth, with a frame placed at exactly that offset).
+  - A wheel event during a waiting yank.
+  - A page trim during a wait with the view away from the top.
+  - A gpui test that a skipped frame ticks the wait.
+  - The gpui tests are still unrun (Mac).
+
+## Verdict
+
+**Ready to merge.** Important 1 is fixed, and C1 holds. The round 1 minors are addressed and pinned. Minor 1 is a narrow
+false-warning residue with no clipboard risk. It can go in a follow-up or ride along cheaply.
