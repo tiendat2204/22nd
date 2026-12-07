@@ -1143,7 +1143,7 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity) = self.core.with_mut(|core| {
+        let (layout, side_model, status_model, activity, blocked) = self.core.with_mut(|core| {
             core.refresh_prefs();
             set_ui_text_size(core.prefs.ui_text_size);
             let now = Instant::now();
@@ -1159,7 +1159,9 @@ impl Shell {
             core.take_reveal();
             let (h, m, _) = twenty2nd_core::models::clock::local_time();
             let status = core.status_line_model(&model, now_unix(), (h, m));
-            (layout, model, status, core.activity_mode())
+            // G1: the sidebar rows' tooltips (blocked messages per worktree).
+            let blocked = crate::tab_status::blocked_messages(core);
+            (layout, model, status, core.activity_mode(), blocked)
         });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
@@ -1255,6 +1257,7 @@ impl Shell {
             } else {
                 sidebar(&side_model, &self.sidebar, theme, on)
                     .fill(fill)
+                    .blocked(blocked)
                     .into_any_element()
             };
             children.push(place(side).child(body).into_any_element());

@@ -18,6 +18,8 @@
 //! view while [`holds_running`] is true (the sidebar itself caches nothing).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -262,6 +264,7 @@ pub fn sidebar(
         theme: theme.clone(),
         on_action,
         fill: None,
+        blocked: BTreeMap::new(),
     }
 }
 
@@ -274,12 +277,21 @@ pub struct Sidebar {
     on_action: OnAction,
     /// Its background, when not [`SideColors::bg`] (G10: Glass's translucent chrome).
     fill: Option<Rgba>,
+    /// Each worktree's blocked program messages: its row's tooltip (G1).
+    blocked: BTreeMap<PathBuf, Vec<String>>,
 }
 
 impl Sidebar {
     /// Fill the sidebar with `fill` (Glass: the theme's `bg` at `glass_alpha`).
     pub fn fill(mut self, fill: Rgba) -> Sidebar {
         self.fill = Some(fill);
+        self
+    }
+
+    /// The worktrees' blocked messages (`tab_status::blocked_messages`): a row with any
+    /// lists them in its tooltip (G1).
+    pub fn blocked(mut self, blocked: BTreeMap<PathBuf, Vec<String>>) -> Sidebar {
+        self.blocked = blocked;
         self
     }
 }
@@ -321,6 +333,8 @@ struct Ctx<'a> {
     theme: &'a Theme,
     width: f32,
     phase: f32,
+    /// Each worktree's blocked messages (its row's tooltip).
+    blocked: &'a BTreeMap<PathBuf, Vec<String>>,
     on_action: &'a OnAction,
     menu: &'a Rc<RefCell<Option<Menu>>>,
     /// The menu's focus handle.
@@ -375,6 +389,7 @@ impl RenderOnce for Sidebar {
             theme,
             on_action,
             fill,
+            blocked,
         } = self;
         if model.reveal_selected {
             let selected = list_layout(0.0, &model)
@@ -396,6 +411,7 @@ impl RenderOnce for Sidebar {
             theme: &theme,
             width,
             phase,
+            blocked: &blocked,
             on_action: &on_action,
             menu: &state.menu,
             focus: state
@@ -783,7 +799,7 @@ fn worktree_row(
                     .when(can_delete, |d| {
                         d.group_hover(group.clone(), |s| s.opacity(0.))
                     })
-                    .child(status_mark(kind, &theme, phase)),
+                    .child(status_mark(kind, &theme, phase, None)),
             )
         })
         .when_some(delete.filter(|_| can_delete), |d, action| {
@@ -827,6 +843,14 @@ fn worktree_row(
         .when(!items.is_empty(), |d| {
             d.on_mouse_down(MouseButton::Right, ctx.menu_on_right_click(items))
         })
+        // G1: the blocked programs' messages of this worktree.
+        .when_some(
+            ctx.blocked
+                .get(&wt.path)
+                .filter(|m| !m.is_empty())
+                .map(|m| SharedString::from(crate::tab_status::tooltip_text(m))),
+            |d, text| d.tooltip(move |_, cx| crate::shell::tip(text.clone(), cx)),
+        )
         .child(
             div()
                 .absolute()
@@ -948,7 +972,7 @@ fn counts_block(ctx: &Ctx, model: &SidebarModel) -> Div {
                 .relative()
                 .flex_none()
                 .h(px(COUNT_ROW_H))
-                .child(column(PAD - 1.0, 14.0).child(status_mark(mark, ctx.theme, ctx.phase)))
+                .child(column(PAD - 1.0, 14.0).child(status_mark(mark, ctx.theme, ctx.phase, None)))
                 .child(
                     column(PAD + 20.0, ctx.width - 2.0 * PAD - 20.0).child(
                         text(label, TextStyle::Side, c.count_label)

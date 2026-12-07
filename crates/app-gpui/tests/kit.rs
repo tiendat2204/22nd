@@ -453,7 +453,12 @@ impl Render for Marks {
         div()
             .size_full()
             .p(px(20.))
-            .child(twenty2nd_gpui::kit::status_mark(self.kind, t(), phase))
+            .child(twenty2nd_gpui::kit::status_mark(
+                self.kind,
+                t(),
+                phase,
+                None,
+            ))
     }
 }
 

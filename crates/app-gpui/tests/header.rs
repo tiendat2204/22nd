@@ -177,3 +177,51 @@ fn outline_follows_setting() {
         assert!(f.panes.iter().any(|p| !p.focused && p.level < 1.0));
     }
 }
+
+/// G1: an unfocused pane's header reads its program's blocked message in place of
+/// "needs you"; the focused one keeps "needs you" (its terminal already shows the prompt).
+#[test]
+fn unfocused_header_reads_blocked_message() {
+    use twenty2nd_proto::{ProgramState, ProgramView, SessionReport};
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 2);
+    let frame = h.frame();
+    let away = frame.panes.iter().find(|p| !p.focused).unwrap().clone();
+    let here = frame.panes.iter().find(|p| p.focused).unwrap().clone();
+    let blocked = |msg: &str| SessionReport {
+        program: Some(ProgramView {
+            state: ProgramState::Blocked,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            msg: Some(msg.to_owned()),
+        }),
+        cwd: None,
+    };
+    h.backend().set_report(away.session, blocked("Allow edit?"));
+    h.backend().set_report(here.session, blocked("Run tests?"));
+    h.core_mut(|c| {
+        c.tick(std::time::Instant::now(), true);
+    });
+    let frame = h.frame();
+    let header = |pane| {
+        frame
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .and_then(|p| p.header.clone())
+            .unwrap()
+    };
+    let (text, color, _) = header(away.pane).status.unwrap();
+    assert_eq!(text, "Allow edit?");
+    assert_eq!(color, t().dim, "the message is the subtitle colour");
+    let (text, color, _) = header(here.pane).status.unwrap();
+    assert_eq!(text, "needs you");
+    assert_eq!(color, t().waiting);
+    // The mark of the focused pane stands still; the other's is drawn as usual.
+    assert!(header(here.pane).still);
+    assert!(!header(away.pane).still);
+}

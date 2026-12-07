@@ -23,7 +23,7 @@ use twenty2nd_core::models::frame::{
 };
 use twenty2nd_core::models::group_geom::{bar_and_body, divider_hit, pane_area, GroupGeom};
 use twenty2nd_core::models::measure::Measure;
-use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TitleButtons};
+use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TabInfo, TitleButtons};
 use twenty2nd_core::prefs::settings::{TabBarPosition, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::models::pane_metrics;
@@ -37,6 +37,7 @@ use twenty2nd_proto::SessionId;
 use super::header::{plan_header, HeaderPlan};
 use super::tab_bar::{plan_bar, plan_strip, BarOpts, BarPlan, StripPlan};
 use super::UiState;
+use crate::tab_status::{tab_status, TabStatus};
 
 /// One divider's drag: which split it moves and the area that split divides.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,10 +194,19 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         let corner = top_row && bar.max.x >= column.max.x - 0.5;
         let focused = id == focused_group;
         let group = wt.as_ref().and_then(|w| w.group(id));
-        let (infos, active) = match group {
+        let (infos, active): (Vec<TabInfo>, usize) = match group {
             Some(g) => (g.tabs.iter().map(|t| core.tab_info(t)).collect(), g.active),
             None => (Vec::new(), 0),
         };
+        // G1: each tab's blocked message, progress and whether it holds the watched pane.
+        let status: Vec<TabStatus> = group.map_or_else(Vec::new, |g| {
+            let watched = core.focused_session_now();
+            g.tabs
+                .iter()
+                .zip(&infos)
+                .map(|(t, i)| tab_status(core, t, i.status, watched))
+                .collect()
+        });
         let count = infos.len();
         let bar_plan = (!hidden_bars).then(|| {
             let opts = BarOpts {
@@ -222,7 +232,15 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 },
                 tab_drag: !core.epoch_pending,
             };
-            plan_bar(bar, &infos, active, &opts, input.measure, ui.offset(id))
+            plan_bar(
+                bar,
+                &infos,
+                &status,
+                active,
+                &opts,
+                input.measure,
+                ui.offset(id),
+            )
         });
         // Each drawn bar's rects replace its entry as a whole; a hidden bar records none.
         let rects = bar_plan
