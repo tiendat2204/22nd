@@ -39,6 +39,13 @@ unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
 
+# Glass's NSVisualEffectView and the Dock icon through raw `msg_send!` (spike 3's `mac`
+# module). All three are already in gpui_macos's graph at these versions: no new crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "objc2-core-foundation"] }
+raw-window-handle = "0.6"
+
 [dev-dependencies]
 twenty2nd-gpui = { path = ".", features = ["test-support"] }
 twenty2nd-core = { path = "../core", features = ["test-util"] }

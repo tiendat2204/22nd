@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, PromptLevel, Render, Styled as _, Subscription, Window, WindowAppearance,
@@ -268,7 +269,11 @@ impl Render for Root {
                 }
             }))
             .size_full()
-            .bg(hsla(theme.bg))
+            // The running shell paints the whole window itself (and, under Glass, leaves the
+            // chrome see-through); only the gate needs this fill.
+            .when(matches!(self.stage, Stage::Gate(_)), |d| {
+                d.bg(hsla(theme.bg))
+            })
             .text_color(hsla(theme.fg))
             .font_family(MONO)
             .child(body)
