@@ -253,8 +253,8 @@ impl GhosttyEngine {
     }
 
     /// Keep the screen as it is now for snapshots during the next hold (`render.rs`), and the
-    /// rows-scrolled count with it, which `rows_scrolled` returns while `render::holding` is
-    /// true: `screen_counted()` pairs the kept screen with the count it was taken at. Runs
+    /// rows-scrolled count with it, which `shown_rows_scrolled` returns while `render::holding`
+    /// is true: `screen_counted()` pairs the kept screen with the count it was taken at. Runs
     /// while no hold is active: at creation, after a resize, and right before each hold
     /// (`history::write_counted`).
     fn remember_released(&mut self) {
@@ -433,6 +433,10 @@ impl TermEngine for GhosttyEngine {
 
     fn rows_scrolled(&self) -> u64 {
         history::rows_scrolled(self)
+    }
+
+    fn shown_rows_scrolled(&self) -> u64 {
+        history::shown_rows_scrolled(self)
     }
 
     /// Bumped by a full reset (RIS) and a scrollback clear (`CSI 3 J`), which drop history,

@@ -708,8 +708,10 @@ impl Session {
 
     /// Rows ever scrolled into history (wraps like the `history` of a search result): it grows
     /// with output also once the scrollback is full, unlike [`history_size`](Self::history_size).
+    /// The count the [`screen`](Self::screen) shows (during a hold on Ghostty, the one kept
+    /// with the screen from before it), so a frontend can place hits on that screen.
     pub fn scrolled_rows(&self) -> u64 {
-        lock(&self.term).rows_scrolled()
+        lock(&self.term).shown_rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size; anchor a
@@ -727,7 +729,7 @@ impl Session {
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (term.snapshot(), term.rows_scrolled())
+        (term.snapshot(), term.shown_rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when

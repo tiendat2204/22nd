@@ -223,7 +223,9 @@ fn search_chunked_probe(
     cancelled: &dyn Fn() -> bool,
     copied: &dyn Fn(usize),
 ) -> Option<(Vec<Match>, u64)> {
-    // Read under the engine lock: the engine updates the count under it too.
+    // Read under the engine lock: the engine updates the count under it too. The live count,
+    // as the rows copied are live also during a hold (not the shown one, which goes with
+    // snapshots).
     let position = |engine: &dyn TermEngine| engine.rows_scrolled();
     let needle: Vec<char> = query.nfd().map(|c| fold(c, opts.case_sensitive)).collect();
     if needle.is_empty() {
@@ -307,7 +309,8 @@ pub(crate) fn line_now(line: i32, base: u32, now: u64) -> i32 {
 
 /// The primary screen's viewport in absolute rows: row `n` is the `n`th row the screen ever
 /// had, counted with the engine's [`rows_scrolled`](TermEngine::rows_scrolled) count, so output does not
-/// move it. Keeps what callers need of the engine as plain numbers.
+/// move it. Keeps what callers need of the engine as plain numbers. All live (also during a
+/// hold): the count, history, offset and cursor go together.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Viewport {
@@ -864,6 +867,33 @@ mod tests {
                     let want: Vec<String> = (0..300).map(|i| format!("foo {i}")).collect();
                     assert_eq!(found, want);
                     assert!(chunks.get() > 3, "the resize landed between chunks");
+                }
+
+                /// Branch review M1: a search while a synchronized update holds output back
+                /// reads the live rows, and its base is the live count that goes with them
+                /// (Ghostty parses held output at once; alacritty leaves it unparsed), so its
+                /// anchors still name the same text once the hold ends.
+                #[test]
+                fn a_search_during_a_hold_pairs_live_lines_with_the_live_count() {
+                    let text: String = (0..30).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let more: String = (0..15).map(|i| format!("bar {i}\r\n")).collect();
+                    lock(&t).write(format!("\x1b[?2026h{more}").as_bytes());
+                    assert!(lock(&t).sync_deadline().is_some(), "the hold is open");
+                    let (m, base) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
+                    {
+                        let e = lock(&t);
+                        assert_eq!(base, e.rows_scrolled(), "the base is the live count");
+                        assert!(e.history_size() as u64 <= e.rows_scrolled(), "live history");
+                    }
+                    lock(&t).end_sync();
+                    let now = lock(&t).rows_scrolled();
+                    let found: Vec<String> = m
+                        .iter()
+                        .map(|m| row_text(&**lock(&t), line_now(m.line, base as u32, now)))
+                        .collect();
+                    let want: Vec<String> = (0..30).map(|i| format!("foo {i}")).collect();
+                    assert_eq!(found, want);
                 }
 
                 #[test]

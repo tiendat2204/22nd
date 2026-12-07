@@ -37,8 +37,9 @@
 //! are cut right before the final byte of each `CSI ? 2026 h` (`SyncStart`, which follows the
 //! sequence across writes); there, when no hold is active yet, the engine keeps the screen
 //! (`render::remember`) and the count ([`hold_count`]) in one step. While `render::holding` is
-//! true [`rows_scrolled`] returns that kept count, so screen and count pair up as D3 says; the
-//! live count again once the hold ends.
+//! true [`shown_rows_scrolled`] returns that kept count, so the kept screen and its count pair
+//! up as D3 says; the live count again once the hold ends. [`rows_scrolled`] is always the live
+//! count, which pairs with the live rows, history, cursor and viewport (branch review M1).
 
 use std::ptr;
 
@@ -60,7 +61,8 @@ pub(super) struct Count {
     /// none seen since the start, the last full reset, scrollback clear or lost pin). Sizes
     /// the pieces near the line limit.
     trimmed_to: Option<usize>,
-    /// [`rows_scrolled`] while a synchronized-update hold is active: the count at its start.
+    /// [`shown_rows_scrolled`] while a synchronized-update hold is active: the count at its
+    /// start.
     held: u64,
 }
 
@@ -142,7 +144,7 @@ fn write_sized(e: &mut GhosttyEngine, bytes: &[u8]) {
     }
 }
 
-/// Keep the count as it is now for [`rows_scrolled`] during the next hold. Part of
+/// Keep the count as it is now for [`shown_rows_scrolled`] during the next hold. Part of
 /// `GhosttyEngine::remember_released`, which keeps the screen with it.
 pub(super) fn hold_count(e: &mut GhosttyEngine) {
     e.count.held = e.count.rows;
@@ -401,9 +403,15 @@ pub(super) fn seed(e: &mut GhosttyEngine, rows: u64) {
     e.count.trimmed_to = None;
 }
 
-/// The count (plan D3); while a hold keeps the screen (`render::holding`), the count kept with
-/// it (module docs). Starts at 0, or where [`seed`] put it for an imported terminal (GE7).
+/// The count (plan D3), live also during a hold. Starts at 0, or where [`seed`] put it for an
+/// imported terminal (GE7).
 pub(super) fn rows_scrolled(e: &GhosttyEngine) -> u64 {
+    e.count.rows
+}
+
+/// The count that pairs with the snapshot: while a hold keeps the screen (`render::holding`),
+/// the count kept with it (module docs); the live count otherwise.
+pub(super) fn shown_rows_scrolled(e: &GhosttyEngine) -> u64 {
     if render::holding(e) {
         e.count.held
     } else {
