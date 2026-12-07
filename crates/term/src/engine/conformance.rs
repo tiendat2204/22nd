@@ -6,10 +6,9 @@ use std::cell::RefCell;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-use alacritty_terminal::term::Term;
-
 use crate::screen::Screen;
-use crate::session::{lock, Dims, EventProxy, Parts, TermEvent, WriterMsg};
+use crate::screen::Size;
+use crate::session::{lock, EventProxy, Parts, TermEvent, WriterMsg};
 
 /// What a [`test_sink`] saw: replies queued for the writer, the title, the hook's events.
 pub(crate) struct Probe {
@@ -45,8 +44,9 @@ pub(crate) fn test_sink() -> EventProxy {
     let mut sink = None;
     let parts = Parts::new(|proxy| {
         sink = Some(proxy.clone());
+        let size = Size { cols: 2, rows: 1 };
         Ok((
-            Term::new(crate::term_config(), &Dims { cols: 2, rows: 1 }, proxy),
+            super::new_engine(super::EngineKind::Alacritty, size, proxy)?,
             None,
         ))
     })

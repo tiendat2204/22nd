@@ -13,6 +13,7 @@ mod session;
 pub mod shell;
 pub mod state;
 
+pub use engine::EngineKind;
 pub use input::{encode_key, encode_paste, encode_text, Key, Mods};
 pub use osc::{parse_osc7, OscScanner, ScanEvent, ShellMark, ShellPhase, ShellState};
 pub use screen::{palette, Cell, Rgb, Screen, Size};
@@ -44,12 +45,4 @@ pub fn scrollback_lines() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(SCROLLBACK_LINES, |n| n.min(MAX_SCROLLBACK_LINES))
     })
-}
-
-/// The emulator config every terminal (new, adopted or restored) is built with.
-pub(crate) fn term_config() -> alacritty_terminal::term::Config {
-    alacritty_terminal::term::Config {
-        scrolling_history: scrollback_lines(),
-        ..Default::default()
-    }
 }

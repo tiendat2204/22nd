@@ -13,7 +13,9 @@ use alacritty_terminal::vte::ansi::Processor;
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::session::Dims;
+use crate::engine::alacritty::{term_config, AlacrittyEngine, Dims};
+use crate::engine::TermEngine;
+use crate::session::EventProxy;
 
 /// Largest grid a session runs, in cells. Mirrors `twenty2nd_proto::MAX_CELLS` (term does not
 /// depend on proto); the two must stay equal.
@@ -284,7 +286,7 @@ pub(crate) fn import<T: EventListener>(
     }
     let mode = TermMode::from_bits_truncate(p.mode_bits);
     // The payload must not dictate memory: scrollback limits come from our config.
-    let config = crate::term_config();
+    let config = term_config();
     p.primary.update_history(config.scrolling_history);
     if let Some(alt) = p.alt.as_mut() {
         alt.update_history(0);
@@ -310,6 +312,17 @@ pub(crate) fn import<T: EventListener>(
     p.cursor.apply(&mut grid.cursor, rows, cols);
     p.saved_cursor.apply(&mut grid.saved_cursor, rows, cols);
     Ok((term, p.title))
+}
+
+/// [`import`] as a session's engine: the rows-scrolled count starts at the restored history.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn import_engine(
+    bytes: &[u8],
+    sink: EventProxy,
+) -> anyhow::Result<(Box<dyn TermEngine>, Option<String>)> {
+    let (term, title) = import(bytes, sink)?;
+    let history = term.grid().history_size() as u64;
+    Ok((Box::new(AlacrittyEngine::from_term(term, history)), title))
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! A child process on a PTY, parsed into an alacritty `Term`.
+//! A child process on a PTY, parsed by a [`TermEngine`].
 //!
 //! The platform-neutral pieces live here; the PTY and process handling is in `unix`, and on
 //! Windows in the port session (`crate::port`) over ConPTY.
@@ -12,19 +12,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::vte::ansi::{Processor, Rgb as VteRgb};
 use anyhow::Context;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::TermEngine;
 #[cfg(unix)]
 use crate::osc::{OscScanner, ScanEvent, ShellMark, ShellState};
 #[cfg(unix)]
 use crate::program::{ProgramView, Records, Report, TermNotice, QUERY_REPLY};
-use crate::screen::{self, Size};
+use crate::screen::Size;
+#[cfg(unix)]
 use crate::search;
 use crate::state;
 
@@ -280,63 +278,15 @@ impl EventProxy {
     }
 }
 
-impl EventListener for EventProxy {
-    fn send_event(&self, event: Event) {
-        let reply = match event {
-            Event::Bell => return self.bell(),
-            Event::Title(title) => return self.set_title(Some(title)),
-            Event::ResetTitle => return self.set_title(None),
-            Event::PtyWrite(text) => text,
-            Event::ColorRequest(index, format) => {
-                let c = screen::default_color(index);
-                format(VteRgb {
-                    r: c.0,
-                    g: c.1,
-                    b: c.2,
-                })
-            }
-            _ => return,
-        };
-        self.pty_write(reply.into_bytes());
-    }
-}
-
 /// Smallest grid we run: 2 columns so a wide character always has room for its spacer.
 /// Also caps the grid at `state::MAX_COLS` columns and `state::MAX_CELLS` cells (dropping rows,
-/// never below 1), so the PTY and the `Term` always get the same, bounded size.
+/// never below 1), so the PTY and the engine always get the same, bounded size.
 pub(crate) fn normalize(s: Size) -> Size {
     let cols = s.cols.clamp(2, state::MAX_COLS as u16);
     let max_rows = (state::MAX_CELLS / cols as usize).max(1);
     Size {
         cols,
         rows: (s.rows as usize).clamp(1, max_rows) as u16,
-    }
-}
-
-/// Grid dimensions for `Term`; built only from a normalized `Size`.
-pub(crate) struct Dims {
-    pub(crate) cols: usize,
-    pub(crate) rows: usize,
-}
-
-impl Dimensions for Dims {
-    fn total_lines(&self) -> usize {
-        self.rows
-    }
-    fn screen_lines(&self) -> usize {
-        self.rows
-    }
-    fn columns(&self) -> usize {
-        self.cols
-    }
-}
-
-impl From<Size> for Dims {
-    fn from(s: Size) -> Self {
-        Dims {
-            cols: s.cols as usize,
-            rows: s.rows as usize,
-        }
     }
 }
 
@@ -357,7 +307,7 @@ pub(crate) fn spawn_thread(
 
 /// Everything a session needs besides its PTY master and child.
 pub(crate) struct Parts {
-    pub(crate) term: Arc<Mutex<Term<EventProxy>>>,
+    pub(crate) term: Arc<Mutex<Box<dyn TermEngine>>>,
     pub(crate) input: Sender<WriterMsg>,
     pub(crate) input_rx: Receiver<WriterMsg>,
     /// The terminal's own replies (shared with its event proxy).
@@ -368,9 +318,10 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
-    /// Builds the terminal through `make_term`, which receives the event proxy.
+    /// Builds the engine through `make_term`, which receives the event proxy (and also returns
+    /// the restored title, if any).
     pub(crate) fn new(
-        make_term: impl FnOnce(EventProxy) -> anyhow::Result<(Term<EventProxy>, Option<String>)>,
+        make_term: impl FnOnce(EventProxy) -> anyhow::Result<(Box<dyn TermEngine>, Option<String>)>,
     ) -> anyhow::Result<Parts> {
         let (input, input_rx) = mpsc::channel::<WriterMsg>();
         let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -394,20 +345,15 @@ impl Parts {
     }
 }
 
-/// What the parse loop shows a chunk of output to, besides the `Term`.
+/// What the parse loop shows a chunk of output to, besides the engine.
 pub(crate) trait Scan {
     type Event;
     /// Find the events in `chunk`, each with the offset just past its last byte in `chunk`
-    /// (ascending). Runs before the `Term` sees the chunk, outside the `Term` lock.
+    /// (ascending). Runs before the engine sees the chunk, outside the engine lock.
     fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, Self::Event)>);
-    /// Apply one event. The `Term` has parsed every byte of the chunk before the event's
-    /// offset and none after it; runs under the `Term` lock, so it must not block.
-    fn apply(
-        &mut self,
-        event: Self::Event,
-        term: &Term<EventProxy>,
-        scrolled: &search::ScrollCount,
-    );
+    /// Apply one event. The engine has parsed every byte of the chunk before the event's
+    /// offset and none after it; runs under the engine lock, so it must not block.
+    fn apply(&mut self, event: Self::Event, engine: &dyn TermEngine);
     /// The chunk was parsed whole (before the wakeup runs).
     fn chunk_done(&mut self) {}
     /// Output ended (all of it parsed; before the last wakeup).
@@ -424,22 +370,20 @@ impl<F: FnMut(&[u8])> Scan for PreScan<F> {
     fn scan(&mut self, chunk: &[u8], _: &mut Vec<(usize, ())>) {
         (self.0)(chunk)
     }
-    fn apply(&mut self, _: (), _: &Term<EventProxy>, _: &search::ScrollCount) {}
+    fn apply(&mut self, _: (), _: &dyn TermEngine) {}
 }
 
-/// Feeds `chunks` into `term`, showing each one to `scan` first: the `Term` parses a chunk up
-/// to each event's offset, then the event is applied, so it sees the screen as the program
-/// left it at that point. The wakeup runs after every chunk, so derived state is current then.
+/// Feeds `chunks` into the engine `term`, showing each one to `scan` first: the engine parses a
+/// chunk up to each event's offset, then the event is applied, so it sees the screen as the
+/// program left it at that point. The wakeup runs after every chunk, so derived state is
+/// current then, except while a synchronized update (DEC 2026) holds output back: clients never
+/// see a held screen, the wakeup runs once the hold ends (in the output, or at its deadline).
 pub(crate) fn parse_loop_with<S: Scan>(
     chunks: Receiver<Vec<u8>>,
-    term: Arc<Mutex<Term<EventProxy>>>,
+    term: Arc<Mutex<Box<dyn TermEngine>>>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
-    scrolled: Arc<search::ScrollCount>,
     mut scan: S,
 ) {
-    // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
-    let piece = crate::scrollback_lines().clamp(64, 4096);
-    let mut parser: Processor = Processor::new();
     let mut events = Vec::new();
     let notify = || {
         if let Some(f) = lock(&wakeup).as_ref() {
@@ -447,9 +391,10 @@ pub(crate) fn parse_loop_with<S: Scan>(
         }
     };
     loop {
-        // A synchronized update (CSI ?2026h) is buffered by the parser until it ends or its
-        // deadline passes; we must enforce the deadline ourselves.
-        let next = match parser.sync_timeout().sync_timeout() {
+        // The engine holds a synchronized update back until it ends or its deadline passes;
+        // we must enforce the deadline ourselves.
+        let deadline = lock(&term).sync_deadline();
+        let next = match deadline {
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -460,44 +405,42 @@ pub(crate) fn parse_loop_with<S: Scan>(
             }
             None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        match next {
+        let held = match next {
             Ok(chunk) => {
                 scan.scan(&chunk, &mut events);
-                let mut term = lock(&term);
+                let mut engine = lock(&term);
                 let mut done = 0;
                 for (end, event) in events.drain(..) {
                     let end = end.clamp(done, chunk.len());
-                    search::advance_counted(
-                        &mut parser,
-                        &mut term,
-                        &chunk[done..end],
-                        &scrolled,
-                        piece,
-                    );
+                    engine.write(&chunk[done..end]);
                     done = end;
-                    scan.apply(event, &term, &scrolled);
+                    scan.apply(event, &**engine);
                 }
-                search::advance_counted(&mut parser, &mut term, &chunk[done..], &scrolled, piece);
-                drop(term);
+                engine.write(&chunk[done..]);
+                let held = engine.sync_deadline().is_some();
+                drop(engine);
                 scan.chunk_done();
                 // A flood of tiny sequences must not pin a large buffer.
                 if events.capacity() > 1024 {
                     events.shrink_to(1024);
                 }
+                held
             }
             Err(RecvTimeoutError::Timeout) => {
-                search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t))
+                lock(&term).end_sync();
+                false
             }
             Err(RecvTimeoutError::Disconnected) => {
-                if parser.sync_timeout().sync_timeout().is_some() {
-                    search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t));
-                }
+                // Shows whatever a hold still held (nothing without one).
+                lock(&term).end_sync();
                 scan.ended();
                 notify();
                 return;
             }
+        };
+        if !held {
+            notify();
         }
-        notify();
     }
 }
 
@@ -709,19 +652,19 @@ impl Scan for OscTracking {
         self.scanner.feed_events(chunk, out);
     }
 
-    fn apply(&mut self, event: ScanEvent, term: &Term<EventProxy>, scrolled: &search::ScrollCount) {
+    fn apply(&mut self, event: ScanEvent, engine: &dyn TermEngine) {
         let mut tracked = lock(&self.tracked);
         if event == ScanEvent::Shell(ShellMark::PromptStart) {
-            // The `Term` has parsed up to the mark: the cursor is where the prompt starts. Not
+            // The engine has parsed up to the mark: the cursor is where the prompt starts. Not
             // on the alternate screen, whose rows are not counted.
-            if let Some(view) = search::viewport(term, scrolled) {
+            if let Some(view) = search::viewport(engine) {
                 tracked.marks.record(&view);
             }
         }
         let reply = tracked.apply(event);
         drop(tracked);
         if let Some(reply) = reply {
-            // After the replies the `Term` queued for the bytes before the query, and bounded
+            // After the replies the engine queued for the bytes before the query, and bounded
             // with them.
             self.replies.send(reply.to_vec());
         }
@@ -739,6 +682,7 @@ impl Scan for OscTracking {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{new_engine, EngineKind};
     use std::ffi::OsStr;
 
     fn spec() -> CommandSpec {
@@ -785,8 +729,8 @@ mod tests {
         fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
             self.scanner.feed_events(chunk, out);
         }
-        fn apply(&mut self, e: ScanEvent, term: &Term<EventProxy>, _: &search::ScrollCount) {
-            self.seen.push((e, term.grid().cursor.point.column.0));
+        fn apply(&mut self, e: ScanEvent, engine: &dyn TermEngine) {
+            self.seen.push((e, engine.snapshot().cursor.0 as usize));
         }
     }
 
@@ -794,10 +738,7 @@ mod tests {
     fn run_loop<S: Scan>(chunks: &[&[u8]], scan: S) -> Parts {
         let parts = Parts::new(|proxy| {
             let size = Size { cols: 80, rows: 24 };
-            Ok((
-                Term::new(crate::term_config(), &Dims::from(size), proxy),
-                None,
-            ))
+            Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None))
         })
         .unwrap();
         let (tx, rx) = mpsc::sync_channel(chunks.len().max(1));
@@ -809,7 +750,6 @@ mod tests {
             rx,
             Arc::clone(&parts.term),
             Arc::new(Mutex::new(None)),
-            Arc::new(search::ScrollCount::new(0)),
             scan,
         );
         parts
@@ -833,8 +773,8 @@ mod tests {
             fn scan(&mut self, c: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
                 self.0.scan(c, out)
             }
-            fn apply(&mut self, e: ScanEvent, t: &Term<EventProxy>, s: &search::ScrollCount) {
-                self.0.apply(e, t, s);
+            fn apply(&mut self, e: ScanEvent, engine: &dyn TermEngine) {
+                self.0.apply(e, engine);
                 self.1.append(&mut self.0.seen);
             }
         }
@@ -848,6 +788,91 @@ mod tests {
                 (ScanEvent::Reset, 0),
             ]
         );
+    }
+
+    /// The parse loop writes through the engine, which keeps the rows-scrolled count.
+    #[cfg(unix)]
+    #[test]
+    fn parse_loop_counts_scrolled_through_engine() {
+        let out: String = (0..200).map(|i| format!("l{i}\r\n")).collect();
+        let parts = run_loop(&[out.as_bytes()], PreScan(|_: &[u8]| {}));
+        assert_eq!(lock(&parts.term).rows_scrolled(), 177);
+    }
+
+    /// A parse loop on its own thread whose wakeup reports, each time it runs, whether the
+    /// engine still held output back and what the top row showed.
+    /// Output in, (held, top row) per wakeup out, the loop's thread.
+    type HeldLoop = (
+        mpsc::SyncSender<Vec<u8>>,
+        Receiver<(bool, String)>,
+        JoinHandle<()>,
+    );
+
+    fn held_loop() -> HeldLoop {
+        let parts = Parts::new(|proxy| {
+            let size = Size { cols: 20, rows: 4 };
+            Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None))
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (seen_tx, seen) = mpsc::channel();
+        let term = Arc::clone(&parts.term);
+        let wakeup: Wakeup = Box::new(move || {
+            let engine = lock(&term);
+            let row: String = engine.snapshot().cells[..20].iter().map(|c| c.ch).collect();
+            let _ = seen_tx.send((engine.sync_deadline().is_some(), row.trim_end().to_owned()));
+        });
+        let term = Arc::clone(&parts.term);
+        let thread = std::thread::spawn(move || {
+            parse_loop_with(
+                rx,
+                term,
+                Arc::new(Mutex::new(Some(wakeup))),
+                PreScan(|_: &[u8]| {}),
+            );
+            drop(parts);
+        });
+        (tx, seen, thread)
+    }
+
+    /// Clients never see a held screen: no wakeup while a synchronized update holds output
+    /// back; it runs once the update ends in the output.
+    #[test]
+    fn wakeup_waits_for_a_held_update_to_end() {
+        let (tx, seen, thread) = held_loop();
+        for chunk in [&b"a"[..], b"\x1b[?2026hb", b"c", b"\x1b[?2026ld"] {
+            tx.send(chunk.to_vec()).unwrap();
+        }
+        drop(tx);
+        thread.join().unwrap();
+        let seen: Vec<(bool, String)> = seen.try_iter().collect();
+        assert_eq!(
+            seen,
+            [
+                (false, "a".to_owned()),
+                (false, "abcd".to_owned()),
+                (false, "abcd".to_owned())
+            ]
+        );
+    }
+
+    /// A hold that is never ended in the output is released at its deadline, and the wakeup
+    /// runs then.
+    #[test]
+    fn wakeup_runs_when_a_hold_times_out() {
+        let (tx, seen, thread) = held_loop();
+        let start = Instant::now();
+        tx.send(b"\x1b[?2026hheld".to_vec()).unwrap();
+        let first = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a wakeup after the deadline");
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(100),
+            "woke during the hold"
+        );
+        assert_eq!(first, (false, "held".to_owned()));
+        drop(tx);
+        thread.join().unwrap();
     }
 
     #[cfg(unix)]

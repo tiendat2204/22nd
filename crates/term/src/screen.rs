@@ -1,11 +1,5 @@
-//! Plain, egui-free snapshot of the terminal viewport.
+//! Plain, egui-free snapshot of the terminal viewport (the types; each engine fills them).
 
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use serde::{Deserialize, Serialize};
 
 /// Terminal grid size in character cells.
@@ -115,91 +109,24 @@ pub mod palette {
     }
 }
 
-/// Colour for an alacritty colour-table index (0-255 indexed, 256+ named), before OSC overrides.
+/// Colour for a colour-table index (0-255 indexed, 256+ named in alacritty's `NamedColor`
+/// order, pinned by a test in `engine::alacritty`), before OSC overrides.
 pub(crate) fn default_color(index: usize) -> Rgb {
     if index < 256 {
         return palette::indexed(index as u8);
     }
-    const FG: usize = NamedColor::Foreground as usize;
-    const BG: usize = NamedColor::Background as usize;
-    const CURSOR: usize = NamedColor::Cursor as usize;
-    const DIM_BLACK: usize = NamedColor::DimBlack as usize;
-    const DIM_WHITE: usize = NamedColor::DimWhite as usize;
-    const BRIGHT_FG: usize = NamedColor::BrightForeground as usize;
-    const DIM_FG: usize = NamedColor::DimForeground as usize;
+    const FG: usize = 256;
+    const BG: usize = 257;
+    const CURSOR: usize = 258;
+    const DIM_BLACK: usize = 259;
+    const DIM_WHITE: usize = 266;
+    const BRIGHT_FG: usize = 267;
+    const DIM_FG: usize = 268;
     match index {
         FG | CURSOR | BRIGHT_FG => palette::DEFAULT_FG,
         BG => palette::DEFAULT_BG,
         DIM_BLACK..=DIM_WHITE => palette::dim(palette::ANSI[index - DIM_BLACK]),
         DIM_FG => palette::dim(palette::DEFAULT_FG),
         _ => palette::DEFAULT_FG,
-    }
-}
-
-fn resolve(color: Color, overrides: &Colors) -> Rgb {
-    let index = match color {
-        Color::Spec(c) => return Rgb(c.r, c.g, c.b),
-        Color::Indexed(i) => i as usize,
-        Color::Named(n) => n as usize,
-    };
-    match overrides[index] {
-        Some(c) => Rgb(c.r, c.g, c.b),
-        None => default_color(index),
-    }
-}
-
-/// Copy the visible viewport out of `term`.
-pub(crate) fn snapshot<T>(term: &Term<T>) -> Screen {
-    let grid = term.grid();
-    let cols = grid.columns();
-    let rows = grid.screen_lines();
-    let offset = grid.display_offset();
-    let colors = term.colors();
-
-    let mut cells = Vec::with_capacity(cols * rows);
-    let mut wrapped = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let line = &grid[Line(row as i32 - offset as i32)];
-        wrapped.push(line[Column(cols - 1)].flags.contains(Flags::WRAPLINE));
-        for col in 0..cols {
-            let c = &line[Column(col)];
-            let f = c.flags;
-            cells.push(Cell {
-                ch: c.c,
-                zerowidth: c.zerowidth().map(<[char]>::to_vec).unwrap_or_default(),
-                fg: resolve(c.fg, colors),
-                bg: resolve(c.bg, colors),
-                bold: f.contains(Flags::BOLD),
-                italic: f.contains(Flags::ITALIC),
-                underline: f.intersects(Flags::ALL_UNDERLINES),
-                inverse: f.contains(Flags::INVERSE),
-                dim: f.contains(Flags::DIM),
-                hidden: f.contains(Flags::HIDDEN),
-                wide: f.contains(Flags::WIDE_CHAR),
-                wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
-            });
-        }
-    }
-
-    let mode = term.mode();
-    let point = grid.cursor.point;
-    let cursor_row = point.line.0 + offset as i32;
-    let in_view = (0..rows as i32).contains(&cursor_row);
-    Screen {
-        size: Size {
-            cols: cols as u16,
-            rows: rows as u16,
-        },
-        cells,
-        wrapped,
-        cursor: (
-            point.column.0 as u16,
-            cursor_row.clamp(0, rows as i32 - 1) as u16,
-        ),
-        cursor_visible: in_view && mode.contains(TermMode::SHOW_CURSOR),
-        app_cursor: mode.contains(TermMode::APP_CURSOR),
-        alt_screen: mode.contains(TermMode::ALT_SCREEN),
-        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
-        display_offset: offset,
     }
 }

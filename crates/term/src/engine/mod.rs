@@ -5,9 +5,6 @@
 //! [`TermEngine`]. The OSC side scanner (`osc.rs`, `program.rs`) stays outside: it reads the
 //! same bytes on either engine.
 
-// Not wired into sessions yet (GE4).
-#![allow(dead_code)]
-
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -79,10 +76,13 @@ pub(crate) trait TermEngine: Send {
     fn size(&self) -> Size;
     fn snapshot(&self) -> Screen;
     /// The alternate screen is active (cheap; no snapshot needed).
+    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
     fn alt_screen(&self) -> bool;
     /// Live-relative row of the cursor.
+    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
     fn cursor_line(&self) -> i32;
     fn history_size(&self) -> usize;
+    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
     fn display_offset(&self) -> usize;
     /// Scroll the viewport; positive moves up into history.
     fn scroll_display(&mut self, delta: i32);
@@ -96,6 +96,14 @@ pub(crate) trait TermEngine: Send {
     /// pulls out of history are counted); a width change reflows rows, so lines well above the
     /// cursor may shift.
     fn rows_scrolled(&self) -> u64;
+    /// Bumped when rows moved by an amount the engine could not count (alacritty: a resize on
+    /// the alternate screen with the primary history at its cap): absolute rows taken from
+    /// [`rows_scrolled`](Self::rows_scrolled) before name other rows now. Prompt marks are
+    /// dropped when it moves. An engine that always counts exactly keeps the default.
+    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
+    fn scroll_epoch(&self) -> u64 {
+        0
+    }
     /// Row `line` continues on the next row (soft wrap); false out of range.
     fn wraps(&self, line: i32) -> bool;
     /// Append row `line`'s cells to `out`, wide-character spacers skipped; nothing out of
@@ -103,12 +111,14 @@ pub(crate) trait TermEngine: Send {
     fn row(&self, line: i32, out: &mut Vec<Raw>);
     /// The engine's own state bytes (not the envelope), trimmed to fit `budget`; also says
     /// whether anything was dropped.
+    #[cfg_attr(not(unix), allow(dead_code))] // handoff: Unix sessions only
     fn export_within(
         &mut self,
         title: Option<&str>,
         budget: Option<usize>,
     ) -> anyhow::Result<(Vec<u8>, bool)>;
     /// The whole state, if it encodes to at most `cap` bytes.
+    #[cfg_attr(not(unix), allow(dead_code))] // handoff: Unix sessions only
     fn export_whole(&mut self, title: Option<&str>, cap: usize) -> anyhow::Result<Option<Vec<u8>>>;
 }
 
