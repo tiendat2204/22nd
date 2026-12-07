@@ -777,13 +777,14 @@ impl WorkspaceCore {
         }
         let now = Instant::now();
         self.expire_undo(now);
+        // A close still parking is newer than every stacked item: reopen it (not an older
+        // item) once its park has answered (`poll_undo`).
+        if !self.undo.parking.is_empty() {
+            self.undo.want_undo = true;
+            return fx;
+        }
         let popped = self.epoch.and_then(|e| self.undo.stack.pop_entry(now, e));
         let Some((closed, deadline)) = popped else {
-            // A close still parking is the newest: reopen it once it is parked.
-            if !self.undo.parking.is_empty() {
-                self.undo.want_undo = true;
-                return fx;
-            }
             self.message = Some(match self.undo.expired.take() {
                 Some(label) => format!("{label} is gone"),
                 None => "Nothing to undo".to_owned(),

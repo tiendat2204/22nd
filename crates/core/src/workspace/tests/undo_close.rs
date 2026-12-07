@@ -535,3 +535,24 @@ fn close_band_says_closes_with_undo_on() {
     };
     assert_eq!(undo_secs, 0);
 }
+
+#[test]
+fn undo_prefers_the_close_still_parking() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let [_, b, c] = r.tab_sessions()[..] else {
+        panic!("a | b | c")
+    };
+    // c is parked and stacked; b's park is still on its way when ⇧⌘T comes.
+    r.close_and_wait(|r| r.core.close_pane());
+    assert_eq!(r.core.undo.len(), 1);
+    r.core.close_pane();
+    r.run(Command::UndoClose);
+    r.until(|c| !c.undo.busy());
+    r.settle();
+    let back = r.tab_sessions();
+    assert!(back.contains(&b), "the newest close came back: {back:?}");
+    assert!(!back.contains(&c));
+    assert_eq!(r.core.undo.len(), 1, "the older one stays on the stack");
+}

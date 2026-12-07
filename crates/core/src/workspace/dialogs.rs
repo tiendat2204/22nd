@@ -136,7 +136,7 @@ pub fn close_copy(tab: bool, agents: usize, undo_secs: u32) -> CloseCopy {
     }
     CloseCopy {
         message: format!(
-            "{agents} agent(s) running here. Closes it. ⇧⌘T within {undo_secs}s to reopen."
+            "{agents} agent(s) running here. Closes the {what}. ⇧⌘T within {undo_secs}s to reopen."
         ),
         hint: "esc cancels · enter closes",
         label: format!("close {what}"),
@@ -739,10 +739,14 @@ mod tests {
         assert_eq!(close_message(2), "2 agent(s) running here will be stopped.");
         assert_eq!(close_copy(true, 2, 0).message, close_message(2));
         assert_eq!(close_copy(true, 2, 0).label, "stop & close tab");
+        assert_eq!(
+            close_copy(true, 2, 10).message,
+            "2 agent(s) running here. Closes the tab. ⇧⌘T within 10s to reopen."
+        );
         let on = close_copy(false, 1, 30);
         assert_eq!(
             on.message,
-            "1 agent(s) running here. Closes it. ⇧⌘T within 30s to reopen."
+            "1 agent(s) running here. Closes the pane. ⇧⌘T within 30s to reopen."
         );
         assert_eq!(
             (on.hint, on.label.as_str()),
