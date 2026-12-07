@@ -14,3 +14,5 @@ G7 fix round 1 (63adb06 merge + dff11df: relabel + THEME_PENALTY, no-op pick) �
 G6 review Ready (M1 palette alias, M2 tab target, M3 tests, M4 ZWJ cut) → fix round 1 967cd48 (+ merge c4fcc67); waits for G5 (append order).
 G2 review → fix round 1 f752185 (M1 0700/owner/symlink/sticky parent, M3 no save when pane can't take it, M4 tests, M6 wording; M2/M5 later) → merged c61bb9e.
 G5 review Needs fixes (I1 duplicate macOS "Enter Full Screen" in View menu; M2-M4) → fix round 1 sent. G3 dispatched (rx-g3 off c61bb9e). G8 dispatched (rx-g8 off c61bb9e).
+G5 fix round 1 43f37a6 (+ merge 972c779): menu Full Screen item dropped (macOS supplies it), ⌘0 no-op test, find bar user input on scroll, Select All live_cursor → merged (tree == rx-g5).
+G6 merged after G5: controller resolved append conflicts in rx-g6 (G5 then G6, PALETTE_ONLY 11); gate fmt, clippy, core 1028/8 G30, gpui cross-clippy → merged (tree == rx-g6).
