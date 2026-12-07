@@ -210,6 +210,26 @@ pub fn toggle_slot_room(layout: &FrameLayout, p: Platform, lights: f32) -> Rect 
     }
 }
 
+/// The eye, ⌘ and + plates at the right end of the sidebar's title `cell`: three
+/// `TOGGLE_SIZE` plates 4 points apart, the last 8 points inside the cell's right rule (1 pt),
+/// vertically centred. `None` when they would touch the sidebar toggle (after `lights_room`
+/// of traffic lights): the sidebar is hidden or too narrow.
+pub fn title_tools_rects(cell: Rect, lights_room: f32) -> Option<[Rect; 3]> {
+    const GAP: f32 = 4.0;
+    const INSET: f32 = 8.0 + 1.0;
+    let y = cell.center().y - TOGGLE_SIZE / 2.0;
+    let last_x = cell.max.x - INSET - TOGGLE_SIZE;
+    let at = |i: f32| {
+        Rect::from_min_size(
+            pos2(last_x - (2.0 - i) * (TOGGLE_SIZE + GAP), y),
+            vec2(TOGGLE_SIZE, TOGGLE_SIZE),
+        )
+    };
+    let rects = [at(0.0), at(1.0), at(2.0)];
+    let slot = Rect::from_min_max(pos2(cell.min.x + lights_room, cell.min.y), cell.max);
+    (rects[0].min.x >= toggle_rect(slot).max.x + GAP).then_some(rects)
+}
+
 /// The toggle's hover tooltip.
 pub fn toggle_tooltip(p: Platform, sidebar_hidden: bool) -> String {
     let verb = if sidebar_hidden { "Show" } else { "Hide" };
@@ -227,6 +247,44 @@ mod tests {
 
     fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
         Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    }
+
+    #[test]
+    fn tools_sit_at_the_right_edge() {
+        let l = frame_layout_room(window(1440.0, 900.0), Platform::Mac, false, 36.0, 76.0);
+        let [a, b, c] = title_tools_rects(l.title_cell, 76.0).unwrap();
+        assert_eq!(c.max.x, l.title_cell.max.x - 1.0 - 8.0);
+        assert_eq!(b.max.x + 4.0, c.min.x);
+        assert_eq!(a.max.x + 4.0, b.min.x);
+        for p in [a, b, c] {
+            assert_eq!(p.size(), vec2(TOGGLE_SIZE, TOGGLE_SIZE));
+            assert_eq!(p.center().y, l.title_cell.center().y);
+        }
+    }
+
+    #[test]
+    fn tools_never_cover_the_toggle() {
+        for lights in [62.0, 76.0] {
+            let mut w = 100.0;
+            while w < 400.0 {
+                let cell = r(0.0, 0.0, w, 36.0);
+                if let Some(t) = title_tools_rects(cell, lights) {
+                    let slot = r(lights, 0.0, w, 36.0);
+                    assert!(t[0].min.x > toggle_rect(slot).max.x, "{w} {lights}");
+                    assert!(t[2].max.x <= w - 1.0);
+                }
+                w += 1.0;
+            }
+            assert!(title_tools_rects(r(0.0, 0.0, 120.0, 36.0), lights).is_none());
+        }
+    }
+
+    #[test]
+    fn hidden_sidebar_gives_none() {
+        let l = frame_layout_room(window(1440.0, 900.0), Platform::Mac, true, 36.0, 76.0);
+        assert!(title_tools_rects(l.title_cell, 76.0).is_none());
+        let l = frame_layout_room(window(1440.0, 900.0), Platform::Mac, true, 36.0, 62.0);
+        assert!(title_tools_rects(l.title_cell, 62.0).is_none());
     }
 
     #[test]
