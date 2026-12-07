@@ -12,8 +12,8 @@ build from the egui `22nd` to `22nd-gpui`.
   unit test in `crates/app-gpui/src`).
 - **Rows P47–P58** (Rex adopt, `docs/superpowers/plans/2026-12-07-rex-adopt.md`) were added by
   X1h on Windows at `39d9200`. Every test they name exists in the code at that commit, except
-  the six flow tests marked "(X1g, run on the Mac)", which X1g adds to `tests/flows.rs`
-  (`idle_renders_stay_flat` exists; X1g extends it). Nothing gpui or Unix-only runs on Windows,
+  the five flow tests marked "(X1g, run on the Mac)", which X1g adds to `tests/flows.rs`. The
+  sixth X1g flow test, `idle_renders_stay_flat`, already exists, and X1g extends it. Nothing gpui or Unix-only runs on Windows,
   so these rows read **Mac run** until X1's Mac gate (GPUI Gate and Main Gate) records the
   result. Crate markers: (core), (term), (daemon), (client), (notify), (accounts), (agent),
   (design); no marker means app-gpui, as above.
@@ -278,20 +278,25 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
 ### Rex-adopt hand checks (P47–P58)
 
 Use the bundle (`scripts/bundle.sh --install`, then open `/Applications/22nd.app`): the native
-notifications and their clicks (P51) need a bundled build. Before you start, note the dates of
-`~/.claude/settings.json`, `~/.claude.json` and `~/.codex/config.toml` (`ls -l`).
+notifications and their clicks (P51) need a bundled build. Before you open 22nd, quit every
+other Claude Code session and note the dates of `~/.claude/settings.json`, `~/.claude.json`
+and `~/.codex/config.toml` (`ls -l`).
 
 ### H-P48 — agent hooks (S9, G9)
 1. Settings (⌘,) → Accounts: the Claude card ends with "Status hooks: Installed". If it says
    Missing or Outdated, click Install or Repair; it then says Installed.
-2. ⌘⌥T for a Claude tab. Ask Claude to do something that needs your permission (for example,
+2. Before you start any Claude session, compare the three dates with the ones you noted: all
+   three are unchanged, so 22nd wrote nothing outside its data root. Do it now, because Claude
+   Code rewrites `~/.claude.json` itself every time it starts.
+3. ⌘⌥T for a Claude tab. Ask Claude to do something that needs your permission (for example,
    run a shell command it has no rule for). While it waits, the tab's title reads Claude's
    question ("Allow …?") next to the Blocked mark. Click another pane: the waiting pane's header
    shows the question, and hovering its sidebar row shows it in the tooltip.
-3. Approve it: the tab goes back to Working, then shows Done when Claude finishes.
-4. Codex (optional): the Codex card's opt-in asks for confirmation first. With it on, a finished
+4. Approve it: the tab goes back to Working, then shows Done when Claude finishes.
+5. Codex (optional): the Codex card's opt-in asks for confirmation first. With it on, a finished
    Codex turn shows Done. Codex Blocked comes only from the screen detector (KNOWN-GAPS).
-5. The three files from the start have the same dates: 22nd wrote nothing outside its data root.
+6. After the sessions, `~/.claude/settings.json` and `~/.codex/config.toml` still have their
+   noted dates. Skip `~/.claude.json` here: Claude updates it itself.
 
 ### H-P51 — notification click and Dock badge (G2, G3)
 1. Start Claude in worktree A, then select worktree B (or bring another app to the front). Make
