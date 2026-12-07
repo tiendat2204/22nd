@@ -157,8 +157,9 @@ pub struct SectionDrawn {
 /// One tool's "Status hooks" row as drawn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HooksDrawn {
-    pub status: HookStatus,
-    /// "Installed", "Outdated", "Missing" or "Not 22nd's".
+    /// None: no hook program (only the Codex opt-in is drawn, so a saved "on" can be undone).
+    pub status: Option<HookStatus>,
+    /// "Installed", "Outdated", "Missing" or "Not 22nd's" ("" without a status).
     pub text: &'static str,
     /// "Install" or "Repair" (none when installed).
     pub button: Option<&'static str>,
@@ -197,16 +198,25 @@ pub struct HookState {
     confirming: bool,
 }
 
-/// `tool`'s hook row for `status`, with `codex_hook` the saved opt-in.
-pub fn hooks_plan(tool: Tool, status: HookStatus, st: &HookState, codex_hook: bool) -> HooksDrawn {
-    let (text, button) = match status {
-        HookStatus::Current => ("Installed", None),
-        HookStatus::Outdated => ("Outdated", Some("Repair")),
-        HookStatus::Missing => ("Missing", Some("Install")),
-        HookStatus::Foreign => ("Not 22nd's", Some("Repair")),
-    };
+/// `tool`'s hook rows for `status` (none: no hook program), with `codex_hook` the saved
+/// opt-in. Without a status only Codex with the opt-in on has a row (its toggle, to turn it
+/// off); otherwise nothing.
+pub fn hooks_plan(
+    tool: Tool,
+    status: Option<HookStatus>,
+    st: &HookState,
+    codex_hook: bool,
+) -> Option<HooksDrawn> {
     let codex = tool == Tool::Codex;
-    HooksDrawn {
+    let (text, button) = match status {
+        Some(HookStatus::Current) => ("Installed", None),
+        Some(HookStatus::Outdated) => ("Outdated", Some("Repair")),
+        Some(HookStatus::Missing) => ("Missing", Some("Install")),
+        Some(HookStatus::Foreign) => ("Not 22nd's", Some("Repair")),
+        None if codex && codex_hook => ("", None),
+        None => return None,
+    };
+    Some(HooksDrawn {
         status,
         text,
         button,
@@ -214,7 +224,7 @@ pub fn hooks_plan(tool: Tool, status: HookStatus, st: &HookState, codex_hook: bo
         error: st.error.clone(),
         codex_hook: codex.then_some(codex_hook),
         confirming: codex && st.confirming,
-    }
+    })
 }
 
 /// The hook program this app's hook files name: `22nd-daemon` beside it, when it is there
@@ -648,10 +658,11 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         options,
     };
     let mut drawn = plan(&model, snap.band);
-    if let Some(status) = p.accounts.hook_status(snap.layout.as_ref()) {
+    let status = p.accounts.hook_status(snap.layout.as_ref());
+    {
         let st = p.accounts.hooks.borrow();
         for s in &mut drawn.sections {
-            s.hooks = Some(hooks_plan(s.tool, status, &st, p.settings.codex_hook));
+            s.hooks = hooks_plan(s.tool, status, &st, p.settings.codex_hook);
         }
     }
     let hooks_state = Rc::clone(&p.accounts.hooks);
@@ -695,8 +706,8 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
                 }));
             }
             let tool = s.tool;
-            if let (Some(h), Some(layout)) = (&s.hooks, &snap.layout) {
-                rex_rows(rows, c, tool, h, &hooks_state, layout, &store);
+            if let Some(h) = &s.hooks {
+                rex_rows(rows, c, tool, h, &hooks_state, snap.layout.as_ref(), &store);
             }
             let f = on_event(ScreenEvent::Add(tool), &store);
             c.push(button_row(
@@ -740,8 +751,23 @@ fn rex_rows(
     tool: Tool,
     h: &HooksDrawn,
     state: &Rc<RefCell<HookState>>,
-    layout: &Layout,
+    layout: Option<&Layout>,
     store: &Entity<SettingsStore>,
+) {
+    if let (Some(_), Some(layout)) = (h.status, layout) {
+        status_row(rows, card, tool, h, state, layout);
+    }
+    codex_row(rows, card, h, state, store);
+}
+
+/// The "Status hooks" row with its Install / Repair.
+fn status_row(
+    rows: &mut rows::Rows,
+    card: &mut rows::Card,
+    tool: Tool,
+    h: &HooksDrawn,
+    state: &Rc<RefCell<HookState>>,
+    layout: &Layout,
 ) {
     let buttons: Vec<(&str, ButtonKind)> = h
         .button
@@ -767,6 +793,16 @@ fn rex_rows(
             window.refresh();
         },
     ));
+}
+
+/// Codex's opt-in toggle, or its question while it is asked.
+fn codex_row(
+    rows: &mut rows::Rows,
+    card: &mut rows::Card,
+    h: &HooksDrawn,
+    state: &Rc<RefCell<HookState>>,
+    store: &Entity<SettingsStore>,
+) {
     let Some(on) = h.codex_hook else {
         return;
     };
@@ -1481,7 +1517,9 @@ mod tests {
     #[test]
     fn hook_row_shows_status() {
         let mut st = HookState::default();
-        let row = |st: &HookState, tool, status| hooks_plan(tool, status, st, false);
+        let row = |st: &HookState, tool, status| {
+            hooks_plan(tool, Some(status), st, false).expect("a status has a row")
+        };
         for (status, text, button) in [
             (HookStatus::Current, "Installed", None),
             (HookStatus::Outdated, "Outdated", Some("Repair")),
@@ -1489,14 +1527,21 @@ mod tests {
             (HookStatus::Foreign, "Not 22nd's", Some("Repair")),
         ] {
             let r = row(&st, Tool::Claude, status);
-            assert_eq!((r.status, r.text, r.button), (status, text, button));
+            assert_eq!((r.status, r.text, r.button), (Some(status), text, button));
             assert_eq!(r.codex_hook, None, "Claude has no opt-in");
             assert_eq!(row(&st, Tool::Codex, status).codex_hook, Some(false));
         }
         assert_eq!(
-            hooks_plan(Tool::Codex, HookStatus::Current, &st, true).codex_hook,
+            hooks_plan(Tool::Codex, Some(HookStatus::Current), &st, true)
+                .unwrap()
+                .codex_hook,
             Some(true)
         );
+        // No hook program: only a Codex opt-in that is on keeps its (toggle-only) row.
+        assert_eq!(hooks_plan(Tool::Claude, None, &st, true), None);
+        assert_eq!(hooks_plan(Tool::Codex, None, &st, false), None);
+        let r = hooks_plan(Tool::Codex, None, &st, true).unwrap();
+        assert_eq!((r.status, r.button, r.codex_hook), (None, None, Some(true)));
         st.confirming = true;
         assert!(row(&st, Tool::Codex, HookStatus::Current).confirming);
         assert!(!row(&st, Tool::Claude, HookStatus::Current).confirming);

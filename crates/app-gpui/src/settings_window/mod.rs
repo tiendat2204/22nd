@@ -372,9 +372,9 @@ impl SettingsView {
     /// first (its `Dropdown` context is deeper).
     pub fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         // An accounts band is the innermost thing (G9b).
-        // The Codex hook question (G9) is as inner as a band.
+        // A band (over the page) first, then the Codex hook question (G9) in the page.
         if self.page() == Page::Accounts
-            && (self.accounts_page.cancel_confirm() || pages::accounts::cancel_band(cx))
+            && (pages::accounts::cancel_band(cx) || self.accounts_page.cancel_confirm())
         {
             cx.notify();
             return;
