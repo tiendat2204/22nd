@@ -46,7 +46,7 @@ pub fn dir_name(path: &Path) -> String {
 
 /// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
 /// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
-/// DONE, quiet → IDLE, no agent → no badge.
+/// DONE, quiet → IDLE, a reported error → ERR (gpui only), no agent → no badge.
 pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
     match status {
         PaneStatus::None => None,
@@ -54,6 +54,7 @@ pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
         PaneStatus::Waiting => Some(AgentState::Wait),
         PaneStatus::Done => Some(AgentState::Done),
         PaneStatus::Idle => Some(AgentState::Idle),
+        PaneStatus::Error => Some(AgentState::Error),
     }
 }
 
@@ -88,7 +89,8 @@ impl WorkspaceCore {
                 PaneStatus::Running => c.running += 1,
                 PaneStatus::Waiting => c.waiting += 1,
                 PaneStatus::Done => c.done += 1,
-                PaneStatus::Idle | PaneStatus::None => {}
+                // Not one of the status line's counts (S8 adds the Error count).
+                PaneStatus::Error | PaneStatus::Idle | PaneStatus::None => {}
             }
         }
         c
@@ -697,6 +699,7 @@ pub fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(S
         )),
         PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
         PaneStatus::Done => Some(("done".to_owned(), t().running)),
+        PaneStatus::Error => Some(("error".to_owned(), t().error)),
         PaneStatus::Idle | PaneStatus::None => None,
     }
 }

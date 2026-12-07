@@ -574,3 +574,55 @@ fn start_opens_one_shell_in_first_worktree() {
         .collect();
     assert_eq!(spawns, vec![Call::Spawn("/r/app".into())]);
 }
+
+/// Rex-adopt scaffold (A0): with `Features::NONE` (the egui app) the gpui-only commands leave
+/// the layout, the focus, the backend and an open CHANGES exactly as they were.
+#[test]
+fn gpui_commands_do_nothing_without_features() {
+    use crate::commands::GPUI_ONLY;
+    use crate::features::Features;
+    let mut r = Rig::new();
+    r.settle();
+    assert_eq!(r.core.features, Features::NONE);
+    for &c in GPUI_ONLY {
+        for changes in [false, true] {
+            if changes && r.core.changes.is_none() {
+                r.run(Command::ToggleChanges);
+            }
+            let layout = r.core.layout.clone();
+            let focused = r.core.focused_pane_session();
+            let calls = r.backend.calls();
+            let gen = r.core.changes_gen;
+            let fx = r.run(c);
+            assert_eq!(fx, Effects::default(), "{c:?}");
+            assert_eq!(r.core.layout, layout, "{c:?}");
+            assert_eq!(r.core.focused_pane_session(), focused, "{c:?}");
+            assert_eq!(r.core.changes_gen, gen, "{c:?}: CHANGES untouched");
+            assert_eq!(r.core.changes.is_some(), changes, "{c:?}");
+            assert!(!r.core.activity_mode(), "{c:?}");
+            r.tick();
+            assert_eq!(r.backend.calls(), calls, "{c:?}: no backend call");
+        }
+        r.core.close_changes();
+    }
+}
+
+#[test]
+fn feature_env_is_empty_without_features() {
+    use crate::fake_backend::lock;
+    let mut r = Rig::new();
+    assert!(r.core.feature_env().is_empty());
+    r.command(Command::NewTab);
+    let specs = lock(&r.backend.specs);
+    let spec = specs.last().expect("a spawn");
+    for key in [
+        "TWENTY2ND_SHELL_MARKS",
+        "TWENTY2ND_AGENT_HOOKS",
+        "TWENTY2ND_CODEX_HOOK",
+    ] {
+        assert!(
+            spec.command.env.iter().all(|(k, _)| k != key),
+            "{key} set without its feature"
+        );
+    }
+}

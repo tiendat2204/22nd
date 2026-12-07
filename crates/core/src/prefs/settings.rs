@@ -37,6 +37,19 @@ const DIM_MAX: u8 = 100;
 const QUOTA_MIN: u8 = 50;
 /// The largest level the dropdown offers (`accounts_screen::WARNING_LEVELS`).
 const QUOTA_MAX: u8 = 90;
+/// Undo Close: how long a closed pane's session is kept, in seconds (0 is off).
+pub const UNDO_CLOSE_DEFAULT: u32 = 30;
+pub const UNDO_CLOSE_MAX: u32 = 600;
+
+fn default_undo_close_secs() -> u32 {
+    UNDO_CLOSE_DEFAULT
+}
+
+/// The default is not written, so a file saved before the setting existed (and never
+/// changed) saves back byte for byte.
+fn is_default_undo_close_secs(v: &u32) -> bool {
+    *v == UNDO_CLOSE_DEFAULT
+}
 
 pub type SharedSettings = Arc<Mutex<Settings>>;
 
@@ -205,6 +218,12 @@ pub struct Settings {
     /// Classic or Glass; Glass draws only where `glass::supported()` (else Classic is used and
     /// the stored value kept).
     pub interface_style: InterfaceStyle,
+    /// Undo Close (gpui only): seconds a closed pane or tab can be reopened, 0..=600, 0 off.
+    #[serde(
+        default = "default_undo_close_secs",
+        skip_serializing_if = "is_default_undo_close_secs"
+    )]
+    pub undo_close_secs: u32,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -243,6 +262,7 @@ impl Default for Settings {
             last_update_check: None,
             app_icon: AppIcon::Auto,
             interface_style: InterfaceStyle::Classic,
+            undo_close_secs: UNDO_CLOSE_DEFAULT,
             unreadable: false,
             extra: Map::new(),
         }
@@ -378,6 +398,10 @@ impl Settings {
             last_update_check: take_as(&mut m, "last_update_check"),
             app_icon: take_as(&mut m, "app_icon").unwrap_or(d.app_icon),
             interface_style: take_as(&mut m, "interface_style").unwrap_or(d.interface_style),
+            undo_close_secs: take_number(&mut m, "undo_close_secs")
+                .map_or(d.undo_close_secs, |v| {
+                    v.round().clamp(0.0, f64::from(UNDO_CLOSE_MAX)) as u32
+                }),
             unreadable: false,
             extra: Map::new(),
         };
@@ -836,6 +860,36 @@ mod tests {
         s.save(dir.path()).unwrap();
         let saved = std::fs::read(Settings::path(dir.path())).unwrap();
         assert_eq!(saved, fixture);
+    }
+
+    #[test]
+    fn undo_close_secs_defaults_and_clamps() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert_eq!(Settings::default().undo_close_secs, 30);
+        assert_eq!(load(r#"{"version":1}"#).undo_close_secs, 30);
+        assert_eq!(load(r#"{"undo_close_secs":900}"#).undo_close_secs, 600);
+        assert_eq!(load(r#"{"undo_close_secs":-5}"#).undo_close_secs, 0);
+        assert_eq!(load(r#"{"undo_close_secs":0}"#).undo_close_secs, 0);
+        assert_eq!(load(r#"{"undo_close_secs":60}"#).undo_close_secs, 60);
+        let s = load(r#"{"undo_close_secs":"x","later_key":[1]}"#);
+        assert_eq!(s.undo_close_secs, 30);
+        assert_eq!(s.extra["later_key"][0], 1, "unknown keys are kept");
+        assert!(!s.extra.contains_key("undo_close_secs"));
+        // A changed value is written and read back; the default is not written.
+        let dir = tempdir();
+        let changed = Settings {
+            undo_close_secs: 120,
+            ..Settings::default()
+        };
+        changed.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).undo_close_secs, 120);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("undo_close_secs"), "{text}");
     }
 
     #[test]

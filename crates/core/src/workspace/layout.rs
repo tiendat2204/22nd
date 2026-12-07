@@ -27,6 +27,11 @@ pub struct LayoutFile {
     pub epoch: Option<u64>,
     /// The sidebar is hidden (the toggle-sidebar command); `false` in older files.
     pub sidebar_hidden: bool,
+    /// Pane id → the pane's last OSC 7 directory (gpui only, with `Features::program_status`):
+    /// where a rebuilt layout starts each shell. Absent in older files and never written
+    /// empty, so older builds ignore it and the egui app's files are unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pane_cwd: BTreeMap<u64, PathBuf>,
     /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
     #[serde(skip)]
     pub keep_newer_file: bool,
@@ -42,6 +47,7 @@ impl Default for LayoutFile {
             next_pane: 1,
             epoch: None,
             sidebar_hidden: false,
+            pane_cwd: BTreeMap::new(),
             keep_newer_file: false,
         }
     }
@@ -251,6 +257,27 @@ mod tests {
         assert!(l.sidebar_hidden);
         save(&path, &l).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn layout_pane_cwd_is_optional() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        // A v2 file without the key loads with an empty map and is not given one on save.
+        let fixture = include_bytes!("../../tests/fixtures/layout-v2.json");
+        assert!(!std::str::from_utf8(fixture).unwrap().contains("pane_cwd"));
+        std::fs::write(&path, fixture).unwrap();
+        let l = load(&path);
+        assert!(l.pane_cwd.is_empty());
+        save(&path, &l).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), fixture);
+        // A filled map is written and read back.
+        let mut l = sample();
+        l.pane_cwd.insert(1, "/a/src".into());
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("pane_cwd"), "{text}");
+        assert_eq!(load(&path).pane_cwd, l.pane_cwd);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use twenty2nd_design::status::AgentState;
 use crate::accounts::view::{picker_rows, selected_label, ToolState};
 use crate::commands::{hint, Command, Platform, LISTED};
 use crate::geom::Rect;
+use crate::prefs::actions::SettingAction;
 use crate::workspace::panes::PaneId;
 
 /// Popup width.
@@ -43,6 +44,8 @@ pub enum Target {
     },
     Worktree(PathBuf),
     Command(Command),
+    /// A setting change (the full palette's SETTINGS rows; P1 adds the actions).
+    Setting(SettingAction),
 }
 
 /// What the view should do about a pick.

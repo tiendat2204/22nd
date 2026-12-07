@@ -7,6 +7,99 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use twenty2nd_proto::AgentKind;
 
+/// Where one program phase is announced (gpui only, with `Features::program_status`).
+/// `Default` is everything off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Channels {
+    /// The tab's status mark.
+    pub tab: bool,
+    /// A system notification.
+    pub notify: bool,
+    /// Counted in the Dock badge.
+    pub badge: bool,
+    /// A system sound.
+    pub sound: bool,
+}
+
+impl Channels {
+    const TAB: Channels = Channels {
+        tab: true,
+        notify: false,
+        badge: false,
+        sound: false,
+    };
+    const LOUD: Channels = Channels {
+        tab: true,
+        notify: true,
+        badge: true,
+        sound: false,
+    };
+
+    /// Each switch from `v` (an object), its default where missing or wrongly typed.
+    fn from_value(v: Option<&serde_json::Value>, d: Channels) -> Channels {
+        let get = |k: &str, def: bool| {
+            v.and_then(|v| v.get(k))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(def)
+        };
+        Channels {
+            tab: get("tab", d.tab),
+            notify: get("notify", d.notify),
+            badge: get("badge", d.badge),
+            sound: get("sound", d.sound),
+        }
+    }
+}
+
+/// Per program phase, where it is announced (N1 applies it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateMatrix {
+    pub working: Channels,
+    pub blocked: Channels,
+    pub error: Channels,
+    pub done: Channels,
+}
+
+impl Default for StateMatrix {
+    /// Working shows on the tab only; Blocked, Error and Done also notify and count in the
+    /// badge. No sounds.
+    fn default() -> Self {
+        StateMatrix {
+            working: Channels::TAB,
+            blocked: Channels::LOUD,
+            error: Channels::LOUD,
+            done: Channels::LOUD,
+        }
+    }
+}
+
+impl StateMatrix {
+    /// Each phase from `v` (an object), per switch.
+    fn from_value(v: Option<&serde_json::Value>) -> StateMatrix {
+        let d = StateMatrix::default();
+        let row = |k: &str, def| Channels::from_value(v.and_then(|v| v.get(k)), def);
+        StateMatrix {
+            working: row("working", d.working),
+            blocked: row("blocked", d.blocked),
+            error: row("error", d.error),
+            done: row("done", d.done),
+        }
+    }
+}
+
+/// Which tabs' terminal notifications (OSC 9 / 777) become system notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OscNotify {
+    Off,
+    /// Tabs running an agent.
+    #[default]
+    Agents,
+    All,
+}
+
 /// Missing keys fall back to defaults (notifications on, keep-awake on).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +108,10 @@ pub struct NotifyConfig {
     pub notify_claude: bool,
     pub notify_codex: bool,
     pub keep_awake: bool,
+    /// Per program phase, where it is announced (gpui only).
+    pub matrix: StateMatrix,
+    /// Which tabs' terminal notifications are shown (gpui only).
+    pub osc_notify: OscNotify,
 }
 
 impl Default for NotifyConfig {
@@ -24,6 +121,8 @@ impl Default for NotifyConfig {
             notify_claude: true,
             notify_codex: true,
             keep_awake: true,
+            matrix: StateMatrix::default(),
+            osc_notify: OscNotify::default(),
         }
     }
 }
@@ -56,6 +155,11 @@ impl NotifyConfig {
             notify_claude: get("notify_claude", d.notify_claude),
             notify_codex: get("notify_codex", d.notify_codex),
             keep_awake: get("keep_awake", d.keep_awake),
+            matrix: StateMatrix::from_value(m.get("matrix")),
+            osc_notify: m
+                .get("osc_notify")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(d.osc_notify),
         }
     }
 
@@ -123,6 +227,87 @@ mod tests {
         assert!(!p.notify_claude && p.notify_codex && p.keep_awake);
         std::fs::write(NotifyConfig::path(d.path()), "garbage").unwrap();
         assert_eq!(NotifyConfig::load(d.path()), NotifyConfig::default());
+    }
+
+    #[test]
+    fn notify_matrix_defaults() {
+        let c = NotifyConfig::default();
+        let tab = Channels {
+            tab: true,
+            ..Channels::default()
+        };
+        let loud = Channels {
+            tab: true,
+            notify: true,
+            badge: true,
+            sound: false,
+        };
+        assert_eq!(c.matrix.working, tab);
+        assert_eq!(c.matrix.blocked, loud);
+        assert_eq!(c.matrix.error, loud);
+        assert_eq!(c.matrix.done, loud);
+        assert_eq!(c.osc_notify, OscNotify::Agents);
+    }
+
+    #[test]
+    fn notify_matrix_loads_per_field() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            NotifyConfig::path(d.path()),
+            r#"{"matrix":{"blocked":{"sound":"loud","notify":false},"done":7,"working":{"badge":true}},"osc_notify":"all","keep_awake":false}"#,
+        )
+        .unwrap();
+        let c = NotifyConfig::load(d.path());
+        let m = c.matrix;
+        assert!(!m.blocked.sound, "a wrong-typed switch keeps its default");
+        assert!(!m.blocked.notify && m.blocked.tab && m.blocked.badge);
+        assert_eq!(
+            m.done,
+            StateMatrix::default().done,
+            "a wrong-typed row: defaults"
+        );
+        assert!(m.working.badge && m.working.tab && !m.working.notify);
+        assert_eq!(m.error, StateMatrix::default().error);
+        assert_eq!(c.osc_notify, OscNotify::All);
+        assert!(!c.keep_awake && c.notifications_enabled);
+        std::fs::write(
+            NotifyConfig::path(d.path()),
+            r#"{"osc_notify":"sometimes","matrix":[]}"#,
+        )
+        .unwrap();
+        let c = NotifyConfig::load(d.path());
+        assert_eq!(c.osc_notify, OscNotify::Agents);
+        assert_eq!(c.matrix, StateMatrix::default());
+    }
+
+    #[test]
+    fn old_notify_json_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            NotifyConfig::path(d.path()),
+            r#"{"notifications_enabled":true,"notify_claude":false,"notify_codex":true,"keep_awake":false}"#,
+        )
+        .unwrap();
+        let c = NotifyConfig::load(d.path());
+        assert!(!c.notify_claude && !c.keep_awake);
+        assert_eq!(c.matrix, StateMatrix::default());
+        assert_eq!(c.osc_notify, OscNotify::Agents);
+        c.save(d.path()).unwrap();
+        let text = std::fs::read_to_string(NotifyConfig::path(d.path())).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for k in [
+            "notifications_enabled",
+            "notify_claude",
+            "notify_codex",
+            "keep_awake",
+            "matrix",
+            "osc_notify",
+        ] {
+            assert!(v.get(k).is_some(), "{k} missing: {text}");
+        }
+        assert_eq!(v["osc_notify"], "agents");
+        assert_eq!(v["matrix"]["done"]["badge"], true);
+        assert_eq!(NotifyConfig::load(d.path()), c);
     }
 
     #[test]

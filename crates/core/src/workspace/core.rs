@@ -21,8 +21,10 @@ use crate::accounts::panel::AccountsPanel;
 use crate::accounts::session_accounts::AgentAccounts;
 use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
+use crate::features::Features;
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::launcher::Launcher;
+use crate::models::activity::ActivityState;
 use crate::notify::NotifyGlue;
 use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
 use crate::prefs::update_check::{self, UpdateChecker};
@@ -31,12 +33,15 @@ use crate::waker::Waker;
 use crate::workspace::closing::Closing;
 use crate::workspace::commands::{ChangesTarget, Effects};
 use crate::workspace::dialogs_flow::Dialog;
+use crate::workspace::focus_history::FocusTrack;
 use crate::workspace::frame_cache::FrameCache;
 use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
+use crate::workspace::program::ProgramTrack;
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
+use crate::workspace::undo_close::UndoState;
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_design::theme::Scheme;
 
@@ -226,6 +231,17 @@ pub struct WorkspaceCore {
     pub diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// Notifications and keep-awake (inert until `set_notify`).
     pub notify: NotifyGlue,
+    /// The Rex-adopt behaviours that are on; [`Features::NONE`] (today's behaviour) until the
+    /// gpui app calls [`Self::set_features`]. The egui app never does.
+    pub features: Features,
+    /// Program status tracking (`workspace::program`).
+    pub program: ProgramTrack,
+    /// Closed panes and tabs that can be reopened (`workspace::undo_close`).
+    pub undo: UndoState,
+    /// Focus history (`workspace::focus_history`).
+    pub focus_track: FocusTrack,
+    /// The Activity sidebar mode (`models::activity`).
+    pub activity: ActivityState,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -321,6 +337,11 @@ impl WorkspaceCore {
             diff: None,
             diff_job: None,
             notify: NotifyGlue::inert(),
+            features: Features::NONE,
+            program: ProgramTrack::default(),
+            undo: UndoState::default(),
+            focus_track: FocusTrack::default(),
+            activity: ActivityState::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -339,6 +360,17 @@ impl WorkspaceCore {
             .collect();
         core.agent_accounts.adopt(running);
         core
+    }
+
+    /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
+    pub fn set_features(&mut self, f: Features) {
+        self.features = f;
+    }
+
+    /// Variables every spawned session gets for the features that are on (none with
+    /// [`Features::NONE`]); appended to the shell's env at spawn. S3 / S9 fill it.
+    pub fn feature_env(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// Terminals open in this view (live or starting): what quitting closes when they run
@@ -668,9 +700,12 @@ impl WorkspaceCore {
     /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
     /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
     /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
-    /// accounts' agent counts, [`Self::update_pane_statuses`] (the watched session is
-    /// [`Self::focused_session_now`], and only while the window is focused), a finished update
-    /// check, then the settings and layout saves. The run clock is [`Self::clock`].
+    /// accounts' agent counts, the program reports (`poll_program`),
+    /// [`Self::update_pane_statuses`] (the watched session is [`Self::focused_session_now`],
+    /// and only while the window is focused), the focus history (`track_focus`) and Undo Close
+    /// expiry (`expire_undo`), a finished update check, then the settings and layout saves.
+    /// The run clock is [`Self::clock`]. The Rex-adopt steps act only with their `Features`
+    /// flag on, and only here: the egui frame never runs them.
     ///
     /// Not run here, because they belong to drawing: the frontend wires them itself.
     /// - [`Self::changes_follow`] while it shows CHANGES (then follow `changes_gen`);
@@ -704,9 +739,12 @@ impl WorkspaceCore {
         }
         self.maybe_start();
         self.sync_agent_counts();
+        self.poll_program(now);
         let clock = self.clock(now);
         let focused = self.focused_session_now().filter(|_| window_focused);
         self.update_pane_statuses(focused, clock);
+        self.track_focus();
+        tick.wait(self.expire_undo(now));
         self.save_finished_update_check();
         tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));

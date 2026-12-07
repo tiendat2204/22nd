@@ -105,6 +105,11 @@ impl WorkspaceCore {
 
     fn run_inner(&mut self, command: Command) -> Effects {
         let mut fx = Effects::default();
+        // The gpui-only commands do nothing at all (not even close CHANGES) with their
+        // feature off: the egui app never turns one on.
+        if !self.features.enables(command) {
+            return fx;
+        }
         // CHANGES hides the panes: a close shortcut only dismisses it (never closes a pane
         // the user cannot see), and other pane commands reveal the panes they act on.
         if self.changes.is_some() {
@@ -122,7 +127,8 @@ impl WorkspaceCore {
                 | Command::OpenSettings
                 | Command::TermFontBigger
                 | Command::TermFontSmaller
-                | Command::ToggleSidebar => {}
+                | Command::ToggleSidebar
+                | Command::ToggleActivity => {}
                 _ => self.close_changes(),
             }
         }
@@ -187,6 +193,12 @@ impl WorkspaceCore {
                 fx.close_popover = true;
                 self.mark_changed();
             }
+            Command::UndoClose => fx.merge(self.undo_close()),
+            Command::ToggleActivity => self.toggle_activity(),
+            Command::PrevPrompt => self.prompt_jump(-1),
+            Command::NextPrompt => self.prompt_jump(1),
+            Command::NavigateBack => self.navigate(-1),
+            Command::NavigateForward => self.navigate(1),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -374,6 +386,7 @@ impl WorkspaceCore {
                 self.new_tab();
             }
             Pick::Target(Target::Quick(Quick::Agent(tool))) => self.launch_agent(tool, None),
+            Pick::Target(Target::Setting(a)) => fx.merge(self.apply_setting(a)),
             Pick::Account(tool, account) => self.launch_agent(tool, Some(account)),
         }
         fx.toggle_changes |= self.changes_gen != gen;

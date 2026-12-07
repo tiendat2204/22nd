@@ -6,18 +6,22 @@ pub mod commands;
 pub mod core;
 pub mod dialogs;
 pub mod dialogs_flow;
+pub mod focus_history;
 pub mod frame_cache;
 pub mod groups;
 pub mod layout;
 pub mod models;
 pub mod pane_status;
 pub mod panes;
+pub mod program;
+pub mod rebuild;
 pub mod sessions;
 pub mod snapshot;
 pub mod spawn;
 pub mod tabs_ops;
 #[cfg(test)]
 mod tests;
+pub mod undo_close;
 
 pub use self::commands::Effects;
 pub use self::core::{Tick, WorkspaceCore};
