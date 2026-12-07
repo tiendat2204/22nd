@@ -186,6 +186,31 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("empty state path", theme.dim, theme.pane),
         ("empty state hint", theme.dim, theme.pane),
     ]);
+    // G7: the find bar and the launcher (both on `card`; the selected row on `selection`,
+    // a hovered one on `surface`).
+    pairs.extend([
+        ("find counter", theme.dim, theme.card),
+        ("find counter nothing found", theme.faint, theme.card),
+        ("find case toggle", theme.dim, theme.card),
+        ("find case toggle hovered", theme.dim, theme.surface),
+        ("find case toggle on", theme.bg, theme.fg),
+        ("launcher row", theme.fg, theme.card),
+        ("launcher row selected", theme.fg, theme.selection),
+        ("launcher row hovered", theme.fg, theme.surface),
+        ("launcher detail and hint", theme.faint, theme.card),
+        ("launcher detail selected", theme.faint, theme.selection),
+        ("launcher detail hovered", theme.faint, theme.surface),
+        ("launcher icon", theme.dim, theme.card),
+        ("launcher caption", theme.dim, theme.card),
+        ("launcher footer", theme.faint, theme.card),
+        ("launcher no match", theme.faint, theme.card),
+        ("launcher account error", theme.error, theme.card),
+        (
+            "launcher account error selected",
+            theme.error,
+            theme.selection,
+        ),
+    ]);
     // G9b: the Settings Accounts page (blocks and bars on `card`), its band (on `card`, its
     // buttons on their fills) and the Themes page.
     pairs.extend([

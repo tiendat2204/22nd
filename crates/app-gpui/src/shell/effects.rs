@@ -38,6 +38,10 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     if fx.open_launcher {
         shell.pending_launcher = true;
     }
+    // G7: the launcher opened (or moved to another group's `+`): its field takes the keys.
+    if std::mem::take(&mut shell.pending_launcher) {
+        shell.launcher.update(cx, |l, cx| l.open(window, cx));
+    }
     if fx.toggle_changes {
         shell.pending_changes = true;
     }
@@ -54,7 +58,7 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     if fx.focus_window {
         window.activate_window();
     }
-    // G7 (launcher) consumes its pending flag here; G8's `pending_changes` is taken by the
+    // G7's `pending_launcher` is taken above; G8's `pending_changes` is taken by the
     // shell's render (`sync_changes`), which follows `core.changes_gen`.
     cx.notify();
 }

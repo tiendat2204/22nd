@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use std::ops::Range;
 
 use gpui::{
-    point, px, size, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    point, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, Subscription, Task,
     UTF16Selection, Window,
@@ -54,7 +54,9 @@ use super::input::{key_events, modifiers};
 use super::metrics::{measure_cell, CellMetrics};
 use super::paint::{plan_cursor, plan_rows, CursorPaint, RowPaint};
 use crate::color::hsla;
-use crate::keymap::{Copy, CopySelection, Paste, Quit, TERMINAL};
+use crate::find_bar::{self, BarLook, FindField, FindInputs};
+use crate::keymap::{Copy, CopySelection, Find, FindNext, FindPrev, Paste, Quit, TERMINAL};
+use crate::kit::text_field::{FieldEvent, NavKey, TextField};
 use crate::waker::waker_for;
 
 /// Shown while the session has no screen yet (connecting, or it just vanished).
@@ -176,6 +178,11 @@ pub struct TerminalView {
     bounds: Option<Bounds<Pixels>>,
     /// The cursor cell, last frame (where the candidate window goes).
     cursor_cell: Option<Point>,
+    /// G7: the find bar's field while the bar is open, what reached the bar since its last
+    /// update, and the timer for its next due frame (debounce, lost-search retry).
+    find_ui: Option<FindField>,
+    find_in: FindInputs,
+    find_timer: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -202,7 +209,13 @@ impl TerminalView {
         id: SessionId,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_home(backend, id, Home::Core(core), cx)
+        // The view's clock is the core's (`WorkspaceCore::clock`): the find bar's frames and
+        // the cursor blink run on the one clock the core's frames use.
+        let now = cx.background_executor().now();
+        let since = Duration::from_secs_f64(core.with(|c| c.clock(now)));
+        let mut view = Self::with_home(backend, id, Home::Core(core), cx);
+        view.clock_zero = now.checked_sub(since).unwrap_or(now);
+        view
     }
 
     fn with_home(
@@ -233,6 +246,9 @@ impl TerminalView {
             press: None,
             bounds: None,
             cursor_cell: None,
+            find_ui: None,
+            find_in: FindInputs::default(),
+            find_timer: None,
         }
     }
 
@@ -616,6 +632,9 @@ impl TerminalView {
             hovered,
             cell.h,
         );
+        if st.find.is_some() && hovered {
+            self.find_in.user_input = true;
+        }
         st.scroll_acc += input.wheel_lines;
         let whole = st.scroll_acc.trunc();
         if whole != 0.0 {
@@ -638,6 +657,9 @@ impl TerminalView {
     fn feed_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
         if !self.focused || events.is_empty() {
             return;
+        }
+        if st.find.is_some() {
+            self.find_in.user_input = true;
         }
         let id = self.id;
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
@@ -710,7 +732,13 @@ impl TerminalView {
     /// first (its word goes out before the key's bytes) and is consumed; anything else (plain
     /// text keys, ⌘ chords the menus may want) propagates, and its text, if any, comes from
     /// the input handler.
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_field_has_keys(window, cx) {
+            // The find bar's field has the keyboard: its keys never reach the PTY.
+            let held = modifiers(&ev.keystroke.modifiers);
+            self.with_state(|_, st| st.held = held);
+            return;
+        }
         self.with_state(|this, st| this.key_down_with(st, ev, cx));
     }
 
@@ -741,6 +769,9 @@ impl TerminalView {
         }
         let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
         batch.extend(events);
+        if st.find.is_some() {
+            self.find_in.user_input = true;
+        }
         self.feed_with(st, &batch, cx);
         cx.stop_propagation();
     }
@@ -797,7 +828,16 @@ impl TerminalView {
         self.end_composition(cx);
         window.focus(&self.focus, cx);
         cx.emit(TerminalEvent::Pressed);
-        self.with_state(|_, st| st.selection = None);
+        let find_open = self
+            .with_state(|_, st| {
+                st.selection = None;
+                // A click in the terminal gives it the keys back; the bar stays.
+                st.find.as_mut().map(FindBar::terminal_clicked).is_some()
+            })
+            .unwrap_or(false);
+        if find_open {
+            self.find_in.user_input = true;
+        }
         self.press = self
             .backend
             .screen(self.id)
@@ -847,6 +887,221 @@ impl TerminalView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.press = None;
+    }
+}
+
+/// G7: the find bar (see [`crate::find_bar`]).
+impl TerminalView {
+    /// The find bar's field, while the bar is open (tests type into it, the bar draws it).
+    pub fn find_field(&self) -> Option<Entity<TextField>> {
+        self.find_ui.as_ref().map(|f| f.field.clone())
+    }
+
+    /// The find bar's field holds the window's keyboard.
+    fn find_field_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.find_ui
+            .as_ref()
+            .is_some_and(|f| f.field.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// ⌘F: open the bar (or put the cursor back in its field).
+    fn on_find(&mut self, _: &Find, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.focused {
+            cx.propagate();
+            return;
+        }
+        self.with_state(|_, st| {
+            let platform = st.platform;
+            st.find
+                .get_or_insert_with(|| FindBar::on(platform))
+                .focus_field();
+        });
+        cx.notify();
+    }
+
+    fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_nav(true, cx);
+    }
+
+    fn on_find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_nav(false, cx);
+    }
+
+    /// ⌘G / ⇧⌘G: next / previous match on the next update (only with the bar open).
+    fn find_nav(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.focused || !self.has_find() {
+            cx.propagate();
+            return;
+        }
+        self.find_in.nav = Some(forward);
+        cx.notify();
+    }
+
+    /// What the bar's field reports: the query, Enter / Shift-Enter (next / previous), Esc.
+    pub(crate) fn find_field_event(&mut self, ev: &FieldEvent, cx: &mut Context<Self>) {
+        match ev {
+            FieldEvent::Changed(q) => {
+                self.with_state(|_, st| {
+                    if let Some(f) = &mut st.find {
+                        q.clone_into(f.query_mut());
+                    }
+                });
+                self.find_in.user_input = true;
+            }
+            FieldEvent::Submitted { shift } => self.find_in.nav = Some(!shift),
+            FieldEvent::Escaped => self.find_in.close = true,
+            // A one-line field (egui's): ↑ goes to the start, ↓ to the end.
+            FieldEvent::Nav(k @ (NavKey::Up | NavKey::Down)) => {
+                let end = *k == NavKey::Down;
+                if let Some(f) = &self.find_ui {
+                    f.field.update(cx, |f, cx| f.caret_to(end, cx));
+                }
+                return;
+            }
+            FieldEvent::Nav(_) => return,
+        }
+        cx.notify();
+    }
+
+    /// The bar's `Aa`.
+    pub(crate) fn find_toggle_case(&mut self, cx: &mut Context<Self>) {
+        self.with_state(|_, st| {
+            if let Some(f) = &mut st.find {
+                let case = f.case_sensitive_mut();
+                *case = !*case;
+            }
+        });
+        cx.notify();
+    }
+
+    /// The bar's ↑ / ↓: step at once (as egui's buttons).
+    pub(crate) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let (backend, id) = (Arc::clone(&self.backend), self.id);
+        let Some(screen) = backend.screen(id) else {
+            return;
+        };
+        self.with_state(|_, st| {
+            if let Some(f) = &mut st.find {
+                f.navigate(forward, backend.as_ref(), id, &screen);
+            }
+        });
+        cx.notify();
+    }
+
+    /// The bar's ×: closes on the next update.
+    pub(crate) fn find_close(&mut self, cx: &mut Context<Self>) {
+        self.find_in.close = true;
+        cx.notify();
+    }
+
+    /// A press on the bar stays off the terminal. On a pane without the keyboard it takes
+    /// the pane (the owner focuses it on `Pressed`) and gives the field the cursor.
+    pub(crate) fn find_bar_pressed(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+    }
+
+    /// Any press on the bar (its field, `Aa`, ↑ ↓ ×; the capture phase, before the buttons
+    /// stop it): on a pane without the keyboard it takes the pane (the owner focuses it on
+    /// `Pressed`) and gives the field the cursor, as egui's bar does.
+    pub(crate) fn find_bar_takes_pane(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focused {
+            self.with_state(|_, st| {
+                if let Some(f) = &mut st.find {
+                    f.focus_field();
+                }
+            });
+            cx.emit(TerminalEvent::Pressed);
+        }
+        cx.notify();
+    }
+
+    /// One frame of the bar (the top of `render`): build the [`FindFrame`] from what arrived
+    /// since the last one, run the model's update, move the keyboard to the field when the
+    /// model asks, close the bar on Esc / ×, and draw it.
+    fn find_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.has_find() {
+            self.find_ui = None;
+            self.find_timer = None;
+            self.find_in = FindInputs::default();
+            return None;
+        }
+        if self.find_ui.is_none() {
+            let query = self.read_state(|s| {
+                s.find
+                    .as_ref()
+                    .map(|f| f.query().to_owned())
+                    .unwrap_or_default()
+            });
+            self.find_ui = Some(FindField::new(&query, cx));
+        }
+        let field = self.find_ui.as_ref()?.field.clone();
+        let field_focused = field.read(cx).focus_handle().is_focused(window);
+        let focused = self.focused;
+        let frame = self.find_in.take(self.clock(cx), focused);
+        let (backend, id) = (Arc::clone(&self.backend), self.id);
+        let screen = backend.screen(id);
+        // (closed, take the keyboard, next frame due, look)
+        let step = self.with_state(|_, st| {
+            let find = st.find.as_mut()?;
+            let up = match &screen {
+                Some(s) => find_bar::update(find, frame, backend.as_ref(), id, s),
+                // No screen yet: only Esc / × act.
+                None => twenty2nd_core::terminal::find::FindUpdate {
+                    outcome: twenty2nd_core::terminal::find::Outcome {
+                        close: frame.close,
+                        ..Default::default()
+                    },
+                    repaint_after: None,
+                },
+            };
+            if up.outcome.close {
+                st.find = None;
+                return Some((true, false, None, None));
+            }
+            let take = focused && find.want_focus_take();
+            if take || field_focused {
+                find.field_gained_focus();
+            }
+            let look = BarLook {
+                counter: find.counter(),
+                found_nothing: find.found_nothing(),
+                case_sensitive: find.case_sensitive(),
+                pane_w: None,
+            };
+            Some((false, take, up.repaint_after, Some(look)))
+        });
+        let Some(Some((closed, take, after, look))) = step else {
+            return None;
+        };
+        if closed {
+            self.find_ui = None;
+            self.find_timer = None;
+            self.find_in = FindInputs::default();
+            if focused {
+                window.focus(&self.focus, cx);
+            }
+            return None;
+        }
+        if take {
+            find_bar::focus_field(&field, window, cx);
+        } else if !focused && field_focused {
+            // Another pane has the keyboard: this field must not keep it.
+            window.blur(cx);
+        }
+        self.find_timer = find_bar::repaint_timer(after, cx);
+        let mut look = look?;
+        look.pane_w = self.bounds.map(|b| f32::from(b.size.width));
+        Some(find_bar::find_bar(self, &field, look, cx))
     }
 }
 
@@ -994,6 +1249,7 @@ impl Render for TerminalView {
             self.blur = Some(cx.on_blur(&focus, window, |v, _, cx| v.end_composition(cx)));
         }
         self.sync_blink(cx);
+        let bar = self.find_frame(window, cx);
         let mut pane = gpui::div()
             .id(("terminal", self.id))
             .track_focus(&self.focus)
@@ -1005,6 +1261,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_copy_selection))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
@@ -1012,6 +1271,6 @@ impl Render for TerminalView {
         if self.read_state(|s| s.surface.is_none()) {
             pane = pane.bg(hsla(t().term_bg));
         }
-        pane.child(TerminalElement::new(cx.entity()))
+        pane.child(TerminalElement::new(cx.entity())).children(bar)
     }
 }

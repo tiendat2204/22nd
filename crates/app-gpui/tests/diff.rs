@@ -323,7 +323,7 @@ fn close_shortcuts_only_dismiss_changes_never_the_hidden_pane() {
     let shell = h.shell();
     let keyboard = h.read_entity(&shell, |s| s.keyboard_session());
     assert_eq!(keyboard, None, "no terminal has the keyboard under CHANGES");
-    h.command(Command::ClosePane);
+    h.keys("cmd-w");
     assert!(h.core(|c| c.changes.is_none()), "⌘W dismisses CHANGES");
     assert!(changes_worktree(&mut h).is_none());
     assert_eq!(h.backend().calls(), calls_before, "no pane was closed");
@@ -340,4 +340,27 @@ fn close_shortcuts_only_dismiss_changes_never_the_hidden_pane() {
         .filter(|c| matches!(c, Call::Write(..)))
         .count();
     assert_eq!(writes, 0, "the Esc reached no terminal");
+}
+
+/// G7 merge gate: ⌘W held with CHANGES open dismisses CHANGES once; its repeats close no
+/// pane behind it and kill nothing.
+#[test]
+fn held_cmd_w_with_changes_open_only_dismisses_changes() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let leaves = h.frame().panes.len();
+    h.command(Command::ToggleChanges);
+    assert!(changes_worktree(&mut h).is_some());
+    h.hold("cmd-w", 3);
+    h.settle();
+    assert!(h.core(|c| c.changes.is_none()), "CHANGES closed");
+    assert!(changes_worktree(&mut h).is_none());
+    assert_eq!(h.frame().panes.len(), leaves, "no pane closed");
+    assert!(
+        !h.backend()
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Kill(_))),
+        "nothing killed"
+    );
 }

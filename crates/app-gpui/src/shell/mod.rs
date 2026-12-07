@@ -28,6 +28,7 @@ pub mod pane;
 pub mod pump;
 pub mod tab_bar;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -76,6 +77,7 @@ use crate::kit::button::Tip;
 use crate::kit::measure::GpuiMeasure;
 use crate::kit::popover::popover;
 use crate::kit::spinner::Spinner;
+use crate::launcher::{LauncherEvent, LauncherView};
 use crate::popover::quota::{PopoverEvent, QuotaPopover};
 use crate::settings_store::SettingsStore;
 use crate::sidebar::{sidebar, SidebarState};
@@ -285,6 +287,13 @@ pub struct Shell {
     menu_focus: FocusHandle,
     menu_restore: Option<FocusHandle>,
     renders: u64,
+    /// G7: the launcher's view (mounted while `core.launcher` is live), and the chords that
+    /// must not fire again while held (see [`Shell::held_chord`]).
+    launcher: Entity<LauncherView>,
+    once_chords: Vec<(gpui::Keystroke, Command)>,
+    /// The fire-once command whose chord is being dispatched right now (set by the
+    /// keystroke interceptor, taken by `held_chord`).
+    typed_chord: Rc<Cell<Option<Command>>>,
     /// G8: the dialog band's fields, and the CHANGES view (it follows `core.changes_gen`).
     band: crate::band::BandFields,
     changes: Option<(Entity<DiffView>, Subscription)>,
@@ -298,6 +307,37 @@ pub struct Shell {
     /// The tab being dragged and where it would land (G5b).
     pub(crate) dnd: dnd::DropState,
     _subs: Vec<Subscription>,
+}
+
+/// Commands a held key must not repeat (egui's `take_commands`): closing pane after pane,
+/// opening and closing the launcher, starting agent after agent. Only a fresh press counts.
+pub fn fires_once(c: Command) -> bool {
+    matches!(
+        c,
+        Command::CloseTab
+            | Command::ClosePane
+            | Command::OpenLauncher
+            | Command::NewClaudeTab
+            | Command::NewCodexTab
+    )
+}
+
+/// The keystrokes bound to [`fires_once`] commands, with their command.
+fn once_chords() -> Vec<(gpui::Keystroke, Command)> {
+    crate::keymap::bindings()
+        .iter()
+        .filter_map(|b| {
+            let c = crate::keymap::command_of(b.action()).filter(|c| fires_once(*c))?;
+            Some((b.keystrokes().first()?.inner().clone(), c))
+        })
+        .collect()
+}
+
+fn chord_command(chords: &[(gpui::Keystroke, Command)], k: &gpui::Keystroke) -> Option<Command> {
+    chords
+        .iter()
+        .find(|(ks, _)| ks.key == k.key && ks.modifiers == k.modifiers)
+        .map(|(_, c)| *c)
 }
 
 impl Shell {
@@ -398,6 +438,38 @@ impl Shell {
             async {}
         }));
         install_hooks(&core, cx);
+        // G7: the launcher, and its effects applied here.
+        let launcher = {
+            let core = core.clone();
+            cx.new(|cx| LauncherView::new(core, cx))
+        };
+        subs.push(cx.subscribe_in(
+            &launcher,
+            window,
+            |shell: &mut Shell, _, ev: &LauncherEvent, window, cx| match ev {
+                LauncherEvent::Applied(fx) => effects::apply(shell, fx.clone(), window, cx),
+            },
+        ));
+        // A held key repeats its key-down, and gpui runs a binding before any key listener
+        // could see `is_held`. So a fire-once chord typed in this window is noted here; its
+        // action then passes the key on, and `held_chord` (the root's capture listener, which
+        // sees `is_held`) runs it once. This relies on two gpui invariants (rev ce8287d,
+        // `Window::dispatch_key_event`): keystroke interceptors run before the bindings are
+        // matched, and an action handler that propagates lets the key event go on to the key
+        // listeners, the root's capture listener first. The note is cleared at the end of the
+        // effect cycle, so it never outlives its key (a later menu command runs as usual).
+        let chords = once_chords();
+        let typed: Rc<Cell<Option<Command>>> = Rc::default();
+        let main = window.window_handle();
+        {
+            let (chords, typed) = (chords.clone(), Rc::clone(&typed));
+            subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
+                let c = chord_command(&chords, &ev.keystroke);
+                typed.set(c.filter(|_| window.window_handle() == main));
+                let typed = Rc::clone(&typed);
+                cx.defer(move |_| typed.set(None));
+            }));
+        }
         let desktop = Desktop::current(cx);
         // The first turn starts the workspace (the snapshot, the start gate).
         cx.spawn_in(window, async move |this, cx| {
@@ -422,6 +494,9 @@ impl Shell {
             menu_focus: cx.focus_handle(),
             menu_restore: None,
             renders: 0,
+            launcher,
+            once_chords: chords,
+            typed_chord: typed,
             band: crate::band::BandFields::new(cx),
             changes: None,
             changes_seen: 0,
@@ -676,6 +751,11 @@ impl Shell {
     /// band has the keys; the core holds it while the epoch is unknown or the launcher is
     /// open.
     fn shortcut(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typed_chord.get() == Some(command) {
+            // Its key goes on to `held_chord`, which knows whether it is held.
+            cx.propagate();
+            return;
+        }
         let fx = self.core.with_mut(|core| {
             (core.dialog.is_none() && !core.accounts_band_here())
                 .then(|| core.run_shortcut(command))
@@ -685,18 +765,24 @@ impl Shell {
         }
     }
 
-    /// TODO(G7): until the launcher is drawn, an open one is invisible yet holds every
-    /// shortcut (it looks like a hang). Esc closes it. The real view takes Esc itself and
-    /// replaces this. (The dialog band takes its own Esc: `band::Cancel`.)
-    fn escape_unseen(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
+    /// A fire-once chord (see [`fires_once`]) typed in this window, passed on by its action:
+    /// a fresh press runs as the shortcut, a held key's repeats do nothing.
+    fn held_chord(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = self.typed_chord.take() else {
+            return;
+        };
+        if chord_command(&self.once_chords, &ev.keystroke) != Some(command) {
             return;
         }
-        let closed = self.core.with_mut(|core| core.launcher.take().is_some());
-        if closed {
-            cx.stop_propagation();
-            cx.notify();
+        cx.stop_propagation();
+        if !ev.is_held {
+            self.shortcut(command, window, cx);
         }
+    }
+
+    /// The launcher's view (tests read its field and rectangles).
+    pub fn launcher(&self) -> &Entity<LauncherView> {
+        &self.launcher
     }
 
     fn divider_moved(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1155,8 +1241,11 @@ impl Render for Shell {
                     .into_any_element(),
             );
         }
-        // G7 mounts the launcher here (`pending_launcher`). (G8: CHANGES is placed above,
-        // the band below.)
+        // G7: the launcher, while live (a dialog or an accounts band closes it). (G8: CHANGES
+        // is placed above, the band below.)
+        if self.core.with_mut(|c| c.launcher_live()) {
+            children.push(self.launcher.clone().into_any_element());
+        }
         // G5b: the tab drop overlay, above the panes (a drag released outside the window
         // ended without a drop: forget it).
         self.sweep_drag(cx);
@@ -1201,7 +1290,7 @@ impl Render for Shell {
             .font_family(MONO)
             // The window's root keeps clicks from taking the keyboard off the panes.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_key_down(cx.listener(Shell::escape_unseen))
+            .capture_key_down(cx.listener(Shell::held_chord))
             .on_mouse_move(cx.listener(Shell::divider_moved))
             .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
             .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))

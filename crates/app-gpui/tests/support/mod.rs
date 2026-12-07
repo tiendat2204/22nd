@@ -874,6 +874,26 @@ impl Harness {
     }
 }
 
+/// G7: held keys and the main window's raw keys.
+impl Harness {
+    /// A key held down: its press, `repeats` auto-repeats (`is_held`), then the release.
+    pub fn hold(&mut self, keystroke: &'static str, repeats: usize) {
+        let ks = gpui::Keystroke::parse(keystroke).expect("keystroke");
+        let vcx = self.vcx();
+        for i in 0..=repeats {
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: ks.clone(),
+                is_held: i > 0,
+                prefer_character_input: false,
+            });
+        }
+        vcx.simulate_event(gpui::KeyUpEvent {
+            keystroke: ks.clone(),
+        });
+        self.run_until_idle();
+    }
+}
+
 /// G9b: file prompts and file drops (the Themes page's import).
 impl Harness {
     /// Answer the pending "Open" prompt with `paths` (`None`: cancelled); the prompt's options,
