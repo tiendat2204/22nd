@@ -619,6 +619,8 @@ fn feature_env_is_empty_without_features() {
         "TWENTY2ND_SHELL_MARKS",
         "TWENTY2ND_AGENT_HOOKS",
         "TWENTY2ND_CODEX_HOOK",
+        "TWENTY2ND_HOOK_SOCKET",
+        "TWENTY2ND_HOOK_TOKEN",
     ] {
         assert!(
             spec.command.env.iter().all(|(k, _)| k != key),
