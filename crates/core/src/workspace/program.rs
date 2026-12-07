@@ -29,7 +29,9 @@
 //!   drops them), play no sound and leave the Dock badge (`phase_counts`); their status still
 //!   shows on the tab, the panes and in Activity. Mute is per tab: kept as the tab's sessions,
 //!   and a tab is muted while any of its panes is, so a pane split into it is muted too
-//!   (`sync_muted`, every notify tick). In memory only, forgotten on a new daemon epoch (the
+//!   (`sync_muted`, every notify tick); a pane moved into another tab (today: reopened by
+//!   Undo Close) takes that tab's state and carries none of its own (`mute_takes_tab`), and a
+//!   shell that was starting keeps its tab's mute (spawn). In memory only, forgotten on a new daemon epoch (the
 //!   ids name other sessions then; a rebuilt layout comes back unmuted);
 //! - Mark as Unread latches the focused tab's latest seen Done again (by when it was seen;
 //!   the focused pane on a tie). It stays Done while that pane is still watched; the first
@@ -349,6 +351,31 @@ impl WorkspaceCore {
                 self.program.muted.remove(&id);
             } else {
                 self.program.muted.insert(id);
+            }
+        }
+    }
+
+    /// Sessions `ids` were put into a tab they were not in (a pane moved, or reopened by
+    /// Undo Close): each takes that tab's mute, carrying none of its own. A tab muted when
+    /// one of its other panes is; a tab of only `ids` (a tab reopened whole) comes back
+    /// unmuted. Every path that moves an existing session into a tab calls this.
+    pub(crate) fn mute_takes_tab(&mut self, ids: &[SessionId]) {
+        for &id in ids {
+            let muted = self
+                .layout
+                .worktrees
+                .values()
+                .flat_map(|w| w.tabs())
+                .find(|t| t.leaves().iter().any(|(_, s)| *s == id))
+                .is_some_and(|t| {
+                    t.leaves()
+                        .iter()
+                        .any(|(_, s)| !ids.contains(s) && self.program.muted.contains(s))
+                });
+            if muted {
+                self.program.muted.insert(id);
+            } else {
+                self.program.muted.remove(&id);
             }
         }
     }

@@ -229,6 +229,10 @@ impl WorkspaceCore {
                         .flat_map(|w| w.tabs_mut())
                         .any(|t| t.replace_session(placeholder, id));
                     if shown {
+                        // A tab muted while its shell started stays muted (E2).
+                        if self.program.muted.remove(&placeholder) {
+                            self.program.muted.insert(id);
+                        }
                         self.fresh_spawns.insert(id);
                         self.attach(id);
                         self.mark_changed();

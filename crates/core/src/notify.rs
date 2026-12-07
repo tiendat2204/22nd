@@ -672,7 +672,11 @@ impl NotifyGlue {
                 },
                 ctx,
             );
-            if got.is_empty() && watched(f.id) && matches!(phase, Phase::Blocked | Phase::Error) {
+            if got.is_empty()
+                && watched(f.id)
+                && matches!(phase, Phase::Blocked | Phase::Error)
+                && !self.policy.is_silenced(f.id)
+            {
                 self.owed.insert(f.id);
             } else {
                 self.owed.remove(&f.id);
@@ -787,9 +791,14 @@ impl NotifyGlue {
 
     /// The sessions of muted tabs (`WorkspaceCore`'s Mute Tab): from now on nothing of
     /// theirs is announced (phase, notice, detector, bell), sounded or marked unread. Their
-    /// states are still followed. Copied only when it changed.
+    /// states are still followed. Copied only when it changed. Nothing seen while muted is
+    /// owed: a session muted or unmuted here leaves `owed`, so focus leaving it later brings
+    /// no late banner.
     pub fn set_silenced(&mut self, sessions: &HashSet<SessionId>) {
         if self.policy.silenced() != sessions {
+            let old = self.policy.silenced();
+            self.owed
+                .retain(|id| !old.contains(id) && !sessions.contains(id));
             self.policy.set_silenced(sessions.clone());
         }
     }
@@ -2239,5 +2248,34 @@ mod tests {
         r.glue.set_silenced(&HashSet::new());
         run_then_wait(&mut r, None, false);
         assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
+    /// E2 M3: a Blocked seen while muted and watched is not owed: unmuted, focus leaving
+    /// does not bring a late banner for it.
+    #[test]
+    fn unmute_owes_nothing_seen_while_muted() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let muted: HashSet<SessionId> = [7].into_iter().collect();
+        r.glue.set_silenced(&muted);
+        r.glue
+            .tick_phases(at(0), &[fact(7, Some(Phase::Working), None)], Some(7), true);
+        r.glue.tick_phases(
+            at(1),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            Some(7),
+            true,
+        );
+        r.glue.set_silenced(&HashSet::new());
+        // Focus leaves while it is still Blocked.
+        r.glue.tick_phases(
+            at(2),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            None,
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
     }
 }
