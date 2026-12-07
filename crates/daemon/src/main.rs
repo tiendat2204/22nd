@@ -29,7 +29,9 @@ fn main() {
 /// The event becomes an OSC 7501 body (`twenty2nd_agent::hook::report_for`) sent as one
 /// `HookReport` frame to `$TWENTY2ND_HOOK_SOCKET` with the token from `$TWENTY2ND_HOOK_TOKEN`.
 /// The agent must never notice: nothing is printed (Claude adds some hooks' stdout to the
-/// conversation), nothing is logged, the whole run is bounded by one second, and the exit status
+/// conversation), nothing is logged, the whole run is bounded by one second (stdin 700 ms, the
+/// rest for the send), stdin is always read or drained to its end (an agent still writing a large
+/// event must not get a broken pipe; only the first 64 KiB are parsed), and the exit status
 /// is 0 in every case: missing env, bad token, bad input, daemon down, even a panic. The token is
 /// read from the environment only, never from argv.
 #[cfg(unix)]
@@ -37,9 +39,9 @@ mod hook_cmd {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use twenty2nd_agent::hook::{read_bounded, report_for, HookTool, MAX_STDIN};
+    use twenty2nd_agent::hook::{drain, read_bounded, report_for, HookTool, MAX_STDIN};
     use twenty2nd_client::hook::{send_report, MAX_TIMEOUT};
     use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
     use twenty2nd_proto::HookToken;
@@ -51,58 +53,57 @@ mod hook_cmd {
         std::process::exit(0)
     }
 
+    /// Stdin gets at most this; the rest of [`MAX_TIMEOUT`] is left for the send.
+    const STDIN_BUDGET: Duration = Duration::from_millis(700);
+
     fn report(args: &[OsString]) {
-        let deadline = Instant::now() + MAX_TIMEOUT;
-        let Some(tool) = args
-            .first()
-            .and_then(|a| a.to_str())
-            .and_then(HookTool::from_arg)
-        else {
+        let start = Instant::now();
+        let mut stdin_read = false;
+        let target = prepare(args, start + STDIN_BUDGET, &mut stdin_read);
+        if !stdin_read {
+            // Claude may still be writing the event: never leave it a broken pipe.
+            drain(libc::STDIN_FILENO, start + STDIN_BUDGET);
+        }
+        let Some((socket, token, body)) = target else {
             return;
         };
-        let Some(socket) = std::env::var_os(HOOK_SOCKET_ENV).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let Some(token) = std::env::var(HOOK_TOKEN_ENV)
-            .ok()
-            .and_then(|t| HookToken::from_hex(&t))
-        else {
-            return;
-        };
+        let left = (start + MAX_TIMEOUT).saturating_duration_since(Instant::now());
+        let _ = send_report(Path::new(&socket), &token, &body, left);
+    }
+
+    /// Where to send what, or `None` when nothing is reported. Sets `stdin_read` once stdin
+    /// has been read to its end (or the deadline).
+    fn prepare(
+        args: &[OsString],
+        stdin_deadline: Instant,
+        stdin_read: &mut bool,
+    ) -> Option<(OsString, HookToken, String)> {
+        let tool = HookTool::from_arg(args.first()?.to_str()?)?;
+        let socket = std::env::var_os(HOOK_SOCKET_ENV).filter(|s| !s.is_empty())?;
+        let token = HookToken::from_hex(&std::env::var(HOOK_TOKEN_ENV).ok()?)?;
         let rest = &args[1..];
         let body = match tool {
             HookTool::Claude => {
                 let event = match rest {
                     [] => None,
-                    [event] => match event.to_str() {
-                        Some(e) => Some(e),
-                        None => return,
-                    },
-                    _ => return,
+                    [event] => Some(event.to_str()?),
+                    _ => return None,
                 };
-                let Some(payload) = read_bounded(libc::STDIN_FILENO, MAX_STDIN, deadline) else {
-                    return;
-                };
-                report_for(tool, event, &payload)
+                *stdin_read = true;
+                let payload = read_bounded(libc::STDIN_FILENO, MAX_STDIN, stdin_deadline)?;
+                report_for(tool, event, &payload)?
             }
             HookTool::Codex => {
                 // `notify` appends the JSON as the last argument; an optional event before it.
                 let (event, payload) = match rest {
                     [payload] => (None, payload),
-                    [event, payload] => match event.to_str() {
-                        Some(e) => (Some(e), payload),
-                        None => return,
-                    },
-                    _ => return,
+                    [event, payload] => (Some(event.to_str()?), payload),
+                    _ => return None,
                 };
-                report_for(tool, event, payload.as_bytes())
+                report_for(tool, event, payload.as_bytes())?
             }
         };
-        let Some(body) = body else {
-            return;
-        };
-        let left = deadline.saturating_duration_since(Instant::now());
-        let _ = send_report(Path::new(&socket), &token, &body, left);
+        Some((socket, token, body))
     }
 }
 

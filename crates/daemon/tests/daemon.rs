@@ -1036,8 +1036,14 @@ fn run_hook(
     }
     let start = Instant::now();
     let mut child = cmd.spawn().expect("spawn hook");
-    // The hook may exit before reading; a broken pipe here is fine.
-    let _ = child.stdin.take().expect("stdin").write_all(stdin);
+    // The hook always reads or drains stdin to its end: the whole write must succeed (an agent
+    // would see EPIPE otherwise).
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("the hook took the whole event");
     let out = child.wait_with_output().expect("hook output");
     let took = start.elapsed();
     assert!(!root.exists(), "the hook created the data root");
@@ -1204,4 +1210,114 @@ fn hook_subcommand_reports_to_a_running_daemon() {
     );
     // The daemon is unaffected and still serves clients.
     assert!(d.client().list().is_empty());
+}
+
+#[test]
+fn hook_subcommand_drains_a_large_event() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    // A PostToolUse with a tool response far larger than a pipe buffer and the parse cap.
+    let event = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"{}"}}"#,
+        "x".repeat(200_000)
+    );
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    assert_silent_zero("200 KB, env", run_hook(&["claude"], event.as_bytes(), &env));
+    // Over the parse cap: drained, but nothing is reported.
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an oversized event must not report"
+    );
+    assert_silent_zero(
+        "200 KB, no env",
+        run_hook(&["claude"], event.as_bytes(), &[]),
+    );
+    let bad = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new("zz")),
+    ];
+    assert_silent_zero(
+        "200 KB, bad token",
+        run_hook(&["claude"], event.as_bytes(), &bad),
+    );
+    assert_silent_zero("200 KB, no args", run_hook(&[], event.as_bytes(), &env));
+    assert_silent_zero(
+        "200 KB, codex",
+        run_hook(&["codex", r#"{"type":"x"}"#], event.as_bytes(), &env),
+    );
+}
+
+#[test]
+fn hook_subcommand_gives_up_on_stdin_that_never_ends() {
+    use std::io::Write;
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for env in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_22nd-daemon"));
+        cmd.args(["hook", "claude"])
+            .env("TWENTY2ND_HOME", dir.path().join("never"))
+            .env_remove(HOOK_SOCKET_ENV)
+            .env_remove(HOOK_TOKEN_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if env {
+            cmd.env(HOOK_SOCKET_ENV, &sock).env(HOOK_TOKEN_ENV, &hex);
+        }
+        let start = Instant::now();
+        let mut child = cmd.spawn().expect("spawn hook");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(br#"{"hook_event_name":"Stop""#)
+            .expect("partial event");
+        // Keep stdin open: the hook must give up on its own.
+        let status = wait_exit(&mut child, Duration::from_secs(5)).expect("hook exits");
+        let took = start.elapsed();
+        drop(stdin);
+        let out = child.wait_with_output().expect("output");
+        assert!(status.success(), "env {env}: {status:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "env {env}");
+        // The hook gives stdin 700 ms (about 0.70 s alone); the slack is process start under
+        // parallel test load. The budget is 1 s plus start.
+        assert!(
+            took < Duration::from_millis(1500),
+            "env {env}: took {took:?}"
+        );
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an unfinished event must not report"
+    );
+    assert!(!dir.path().join("never").exists());
+}
+
+#[test]
+fn hook_subcommand_with_a_non_socket_path_is_silent() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let file = dir.path().join("plain-file");
+    std::fs::write(&file, b"not a socket").unwrap();
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for path in [file.as_path(), dir.path()] {
+        let env = [
+            (HOOK_SOCKET_ENV, path.as_os_str()),
+            (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+        ];
+        assert_silent_zero(
+            "non-socket",
+            run_hook(&["claude"], br#"{"hook_event_name":"Stop"}"#, &env),
+        );
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
 }

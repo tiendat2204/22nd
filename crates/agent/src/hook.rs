@@ -15,8 +15,14 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{Map, Value};
 
-/// The most stdin (or argv payload) a hook reads; a larger event gives no report.
+/// The most of a Claude event (stdin) a hook parses; a larger event gives no report (the rest
+/// is drained, see [`read_bounded`]). Large events are tool results, which report only
+/// `working`.
 pub const MAX_STDIN: usize = 65536;
+
+/// The largest Codex `notify` payload (one argv argument, which carries the turn's input and
+/// last message, so it can be large) a hook parses.
+pub const MAX_ARGV: usize = 1 << 20;
 
 /// The longest decoded `msg` a report carries (the OSC 7501 spec limit).
 pub const MAX_MSG: usize = 2048;
@@ -41,10 +47,15 @@ impl HookTool {
 
 /// The OSC 7501 body (the text after `7501;`, without `ESC ] 7501 ;` or the terminator) for
 /// one hook event, or `None` when the event reports nothing or the payload is oversized,
-/// malformed or not a JSON object. `event` overrides the event name in the payload
+/// malformed or not a JSON object. Payload caps: [`MAX_STDIN`] for Claude, [`MAX_ARGV`] for
+/// Codex. `event` overrides the event name in the payload
 /// (`hook_event_name` for Claude, `type` for Codex).
 pub fn report_for(tool: HookTool, event: Option<&str>, payload: &[u8]) -> Option<String> {
-    if payload.len() > MAX_STDIN {
+    let cap = match tool {
+        HookTool::Claude => MAX_STDIN,
+        HookTool::Codex => MAX_ARGV,
+    };
+    if payload.len() > cap {
         return None;
     }
     let value: Value = serde_json::from_slice(payload).ok()?;
@@ -143,8 +154,10 @@ fn encode_msg(text: &str) -> Option<String> {
     (!cut.is_empty()).then(|| STANDARD.encode(cut))
 }
 
-/// Read `fd` to end of file, at most `max` bytes, giving up at `deadline`. `None` when the
-/// input is larger than `max`, the deadline passes first, or a read fails. Never changes the
+/// Read `fd` to end of file, keeping at most `max` bytes, giving up at `deadline`. `None` when
+/// the input was larger than `max`, the deadline passed first, or a read failed. Past `max` the
+/// rest is still read and discarded until end of file (or the deadline), so the writer (the
+/// agent) never sees a broken pipe because the hook exited early. Never changes the
 /// descriptor's flags (stdin may be shared with the agent).
 #[cfg(unix)]
 pub fn read_bounded(
@@ -152,9 +165,42 @@ pub fn read_bounded(
     max: usize,
     deadline: std::time::Instant,
 ) -> Option<Vec<u8>> {
-    use std::time::Instant;
     let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut over = false;
+    read_until_eof(fd, deadline, |bytes| {
+        if !over && out.len() + bytes.len() <= max {
+            out.extend_from_slice(bytes);
+        } else {
+            over = true;
+            out = Vec::new();
+        }
+    })?;
+    (!over).then_some(out)
+}
+
+/// Read and discard `fd` until end of file or `deadline`, so a writer finishing its write
+/// does not get `EPIPE`. Does nothing when `fd` is a terminal (a person running the command by
+/// hand would otherwise wait for the deadline).
+#[cfg(unix)]
+pub fn drain(fd: std::os::fd::RawFd, deadline: std::time::Instant) {
+    // SAFETY: isatty only inspects the descriptor.
+    if unsafe { libc::isatty(fd) } == 1 {
+        return;
+    }
+    let _ = read_until_eof(fd, deadline, |_| {});
+}
+
+/// Feed every chunk read from `fd` to `sink` until end of file (`Some`), the deadline or a
+/// read error (`None`).
+#[cfg(unix)]
+fn read_until_eof(
+    fd: std::os::fd::RawFd,
+    deadline: std::time::Instant,
+    mut sink: impl FnMut(&[u8]),
+) -> Option<()> {
+    use std::io::{Error, ErrorKind};
+    use std::time::Instant;
+    let mut chunk = [0u8; 16384];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -169,7 +215,7 @@ pub fn read_bounded(
         // SAFETY: one valid pollfd for the duration of the call.
         let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
         if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            if Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
             return None;
@@ -177,24 +223,19 @@ pub fn read_bounded(
         if ready == 0 {
             continue;
         }
-        // At most one byte past `max`, enough to tell "too large".
-        let want = chunk.len().min(max + 1 - out.len());
-        // SAFETY: `chunk` is valid for `want` bytes.
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), want) };
+        // SAFETY: `chunk` is valid for its whole length.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n < 0 {
-            match std::io::Error::last_os_error().kind() {
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
+            match Error::last_os_error().kind() {
+                ErrorKind::Interrupted | ErrorKind::WouldBlock => continue,
                 _ => return None,
             }
         }
         let n = usize::try_from(n).ok()?;
         if n == 0 {
-            return Some(out);
+            return Some(());
         }
-        out.extend_from_slice(&chunk[..n]);
-        if out.len() > max {
-            return None;
-        }
+        sink(&chunk[..n]);
     }
 }
 
@@ -438,7 +479,20 @@ mod tests {
         let payload = claude_json(&format!(r#""hook_event_name":"Stop","pad":"{pad}""#));
         assert!(payload.len() > MAX_STDIN);
         assert_eq!(report_for(HookTool::Claude, None, &payload), None);
-        assert_eq!(report_for(HookTool::Codex, None, &payload), None);
+
+        // Codex argv carries the turn's text: up to MAX_ARGV still reports.
+        let codex = |pad: usize| {
+            format!(
+                r#"{{"type":"agent-turn-complete","last-assistant-message":"{}"}}"#,
+                "x".repeat(pad)
+            )
+        };
+        let big = codex(200_000);
+        let body = report_for(HookTool::Codex, None, big.as_bytes()).expect("200 KB codex");
+        assert_eq!(parsed(&body), record(Done, None, "codex", None));
+        let huge = codex(MAX_ARGV);
+        assert!(huge.len() > MAX_ARGV);
+        assert_eq!(report_for(HookTool::Codex, None, huge.as_bytes()), None);
     }
 
     #[test]
@@ -503,6 +557,35 @@ mod tests {
             drop(w);
             let deadline = Instant::now() + Duration::from_secs(5);
             assert_eq!(read_bounded(r.as_raw_fd(), 5, deadline), None);
+        }
+
+        /// A writer of far more than the cap finishes its `write_all` (no EPIPE): the reader
+        /// drains the rest, then reports "too large".
+        #[test]
+        fn over_the_cap_is_drained_to_eof() {
+            let (mut w, r) = UnixStream::pair().unwrap();
+            let writer = std::thread::spawn(move || {
+                w.write_all(&vec![b'x'; 300_000]).expect("whole write");
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            assert_eq!(read_bounded(r.as_raw_fd(), 1000, deadline), None);
+            writer.join().expect("writer finished");
+        }
+
+        #[test]
+        fn drain_reads_to_eof() {
+            let (mut w, r) = UnixStream::pair().unwrap();
+            let writer = std::thread::spawn(move || {
+                w.write_all(&vec![b'x'; 300_000]).expect("whole write");
+            });
+            super::super::drain(r.as_raw_fd(), Instant::now() + Duration::from_secs(5));
+            writer.join().expect("writer finished");
+            let mut rest = [0u8; 1];
+            assert_eq!(
+                std::io::Read::read(&mut &r, &mut rest).unwrap(),
+                0,
+                "at EOF"
+            );
         }
 
         #[test]
