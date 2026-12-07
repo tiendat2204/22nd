@@ -1613,3 +1613,75 @@ fn spawn_during_a_takeover_is_retried() {
     assert_eq!(ids, vec![id]);
     kill_sessions(&client);
 }
+
+// ---------------------------------------------------------------------------------------
+// R4: parked sessions never cross a takeover
+
+#[test]
+fn takeover_kills_parked_first() {
+    let mut home = Home::new();
+    let old = home.start();
+    let pf = home.pid_file("parked");
+    let lf = home.pid_file("live");
+    let mut c = Client::connect(&home.paths());
+    let parked = c.spawn(
+        sh(&format!("echo $$ > {}; exec sleep 1000", shell_quote(&pf))),
+        SIZE,
+    );
+    let live = c.spawn(
+        sh(&format!("echo $$ > {}; exec cat", shell_quote(&lf))),
+        SIZE,
+    );
+    let parked_pid = wait_pid(&pf);
+    let live_pid = wait_pid(&lf);
+    let req = c.req();
+    c.send(ClientMsg::Park {
+        req,
+        session: parked,
+        ttl_secs: 600,
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match c.recv(deadline.saturating_duration_since(Instant::now())) {
+            Some(DaemonMsg::Parked { req: r, .. }) if r == req => break,
+            Some(DaemonMsg::Error {
+                req: Some(r),
+                message,
+            }) if r == req => panic!("{message}"),
+            Some(_) => {}
+            None => panic!("no Parked"),
+        }
+    }
+    assert!(pid_alive(parked_pid));
+
+    let _new = take_over(&mut home, old);
+    drop(c);
+    assert!(
+        !pid_alive(parked_pid),
+        "a parked session survived the takeover"
+    );
+    assert!(pid_alive(live_pid), "the live session is handed over");
+    let mut c = Client::connect(&home.paths());
+    let ids: Vec<SessionId> = c.list().iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![live]);
+    let req = c.req();
+    c.send(ClientMsg::Unpark {
+        req,
+        session: parked,
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match c.recv(deadline.saturating_duration_since(Instant::now())) {
+            Some(DaemonMsg::Error {
+                req: Some(r),
+                message,
+            }) if r == req => {
+                assert_eq!(message, twenty2nd_proto::no_such_session(parked));
+                break;
+            }
+            Some(DaemonMsg::Unparked { .. }) => panic!("unparked after a takeover"),
+            Some(_) => {}
+            None => panic!("no answer to Unpark"),
+        }
+    }
+}

@@ -108,6 +108,21 @@ pub(crate) fn announce(registry: &Registry, id: SessionId, entry: &Entry) {
     }
 }
 
+/// The session is being parked: notices it raised and the ticker has not sent yet are
+/// dropped (Undo Close must not bring a burst of old notifications).
+pub(crate) fn on_park(entry: &Entry) {
+    drop(entry.session.take_notices());
+}
+
+/// The session is back from parking: drop the notices it raised while parked (the ticker
+/// skips parked sessions) and fold its report, which may have changed meanwhile, so the
+/// unpark answer and the `Report` broadcast carry the current one.
+pub(crate) fn on_unpark(entry: &Entry) {
+    drop(entry.session.take_notices());
+    let mut st = lock(&entry.report);
+    refresh(entry, &mut st);
+}
+
 /// Apply one hook report (already matched to the session by its token) that was accepted
 /// with `stamp`. A report accepted before the last one applied is dropped: hook connections
 /// are served on their own threads, so a `PreToolUse` may otherwise land after the
@@ -322,6 +337,77 @@ mod tests {
         wait("shell back in the foreground", || fg() == shell);
         reg.tick();
         assert_eq!(state(&reg, id), Some(ProgramState::Done));
+        reg.kill(id).unwrap();
+    }
+
+    /// Unpark answers `Info`, the current `Report`, then `Unparked`; other clients get `Info`
+    /// then `Report`; notices raised while parked are dropped, not sent on unpark.
+    #[test]
+    fn unpark_sends_report_after_info_and_drops_parked_notices() {
+        let reg = hooked_registry();
+        let id = reg
+            .spawn(
+                spec(
+                    "read x; printf '\\033]9;while parked\\007'; echo done; exec cat",
+                    true,
+                ),
+                SIZE,
+            )
+            .unwrap();
+        let t = token_of(&reg, id).unwrap();
+        on_hook_report(&reg, t, body("state=working:app=claude"), accept_stamp());
+        reg.park(id, Duration::from_secs(30)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        reg.subscribe(tx);
+        // Output while parked raises a notice; the ticker skips parked sessions.
+        let entry = reg.parked_entry_for_test(id).unwrap();
+        entry.session.write(b"\n").unwrap();
+        wait("notice raised while parked", || {
+            entry
+                .session
+                .screen()
+                .cells
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .contains("done")
+        });
+        drop(entry);
+        reg.tick();
+        let reply = crate::park::unpark_reply(&reg, 5, id);
+        assert!(matches!(&reply[0], twenty2nd_proto::DaemonMsg::Info { info } if info.id == id));
+        match &reply[1] {
+            twenty2nd_proto::DaemonMsg::Report { session, report } => {
+                assert_eq!(*session, id);
+                assert_eq!(
+                    report.program.as_ref().map(|p| p.state),
+                    Some(ProgramState::Working)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            reply[2],
+            twenty2nd_proto::DaemonMsg::Unparked { req: 5, .. }
+        ));
+        reg.tick();
+        reg.tick();
+        let events: Vec<RegistryEvent> = rx.try_iter().collect();
+        let info_at = events
+            .iter()
+            .position(|e| matches!(e, RegistryEvent::Info(i) if i.id == id))
+            .expect("Info broadcast");
+        let report_at = events
+            .iter()
+            .position(|e| *e == RegistryEvent::Report(id))
+            .expect("Report broadcast");
+        assert!(info_at < report_at, "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RegistryEvent::Notice(..))),
+            "a notice raised while parked was sent: {events:?}"
+        );
         reg.kill(id).unwrap();
     }
 

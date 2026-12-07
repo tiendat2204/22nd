@@ -550,28 +550,10 @@ fn spawn_list_kill() {
 /// (the client waits for exactly that), `JumpPrompt` with an unscoped `Error`; the session
 /// is untouched.
 #[test]
-fn park_and_jump_answer_unsupported_until_implemented() {
+fn jump_answers_unsupported_until_implemented() {
     let d = Daemon::start();
     let mut c = d.client();
     let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
-    let req = c.req();
-    c.send(ClientMsg::Park {
-        req,
-        session: id,
-        ttl_secs: 30,
-    });
-    c.wait_for("Park refused", |m| match m {
-        DaemonMsg::Error { req: Some(r), .. } if *r == req => Some(()),
-        DaemonMsg::Parked { .. } => panic!("parked before parking is implemented"),
-        _ => None,
-    });
-    let req = c.req();
-    c.send(ClientMsg::Unpark { req, session: id });
-    c.wait_for("Unpark refused", |m| match m {
-        DaemonMsg::Error { req: Some(r), .. } if *r == req => Some(()),
-        DaemonMsg::Unparked { .. } => panic!("unparked before parking is implemented"),
-        _ => None,
-    });
     c.send(ClientMsg::JumpPrompt {
         session: id,
         dir: -1,
@@ -583,6 +565,178 @@ fn park_and_jump_answer_unsupported_until_implemented() {
     let list = c.list();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, id);
+}
+
+// ---------------------------------------------------------------------------------------
+// R4: parking for Undo Close
+
+impl Client {
+    fn park(&mut self, id: SessionId, ttl_secs: u32) -> Result<(), String> {
+        let req = self.req();
+        self.send(ClientMsg::Park {
+            req,
+            session: id,
+            ttl_secs,
+        });
+        self.wait_for("Park answer", |m| match m {
+            DaemonMsg::Parked { req: r, session } if *r == req => {
+                assert_eq!(*session, id);
+                Some(Ok(()))
+            }
+            DaemonMsg::Error {
+                req: Some(r),
+                message,
+            } if *r == req => Some(Err(message.clone())),
+            _ => None,
+        })
+    }
+
+    /// Unpark; `Ok` with the frames seen up to `Unparked` (inclusive).
+    fn unpark(&mut self, id: SessionId) -> Result<Vec<DaemonMsg>, String> {
+        let req = self.req();
+        self.send(ClientMsg::Unpark { req, session: id });
+        let mut seen = Vec::new();
+        self.wait_for("Unpark answer", |m| {
+            seen.push(m.clone());
+            match m {
+                DaemonMsg::Unparked { req: r, .. } if *r == req => Some(Ok(())),
+                DaemonMsg::Error {
+                    req: Some(r),
+                    message,
+                } if *r == req => Some(Err(message.clone())),
+                _ => None,
+            }
+        })?;
+        Ok(seen)
+    }
+}
+
+#[test]
+fn parked_session_killed_at_deadline() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("parked.pid");
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > \"{}\"; exec sleep 1000",
+            file.display()
+        )),
+        SIZE,
+    );
+    let pid = read_pid_file(&file);
+    c.park(id, 1).expect("park");
+    let parked = Instant::now();
+    assert!(pid_alive(pid), "parked session keeps running");
+    assert!(c.list().is_empty(), "parked session is not listed");
+    while pid_alive(pid) {
+        assert!(
+            // ttl + two ticks + the kill grace.
+            parked.elapsed() <= Duration::from_millis(2500),
+            "parked session outlived its 1 s deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = c.unpark(id).unwrap_err();
+    assert_eq!(err, twenty2nd_proto::no_such_session(id));
+}
+
+#[test]
+fn unpark_restores_info_and_screen() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let mut other = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    other.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| screen_text(s).contains("before"));
+    other.wait_screen(id, "before (other)", |s| screen_text(s).contains("before"));
+
+    c.park(id, 30).expect("park");
+    other.wait_for("Removed on the other connection", |m| match m {
+        DaemonMsg::Removed { session } if *session == id => Some(()),
+        _ => None,
+    });
+    assert!(other.list().is_empty(), "hidden from every client");
+    // Detached: attach and input are refused while parked.
+    other.attach(id);
+    other.wait_for("attach refused", |m| match m {
+        DaemonMsg::Error { req: None, message } => {
+            assert_eq!(*message, twenty2nd_proto::no_such_session(id));
+            Some(())
+        }
+        _ => None,
+    });
+    // Retried park answers the same.
+    c.park(id, 30).expect("park again");
+
+    let seen = c.unpark(id).expect("unpark");
+    let info_at = seen
+        .iter()
+        .position(|m| matches!(m, DaemonMsg::Info { info } if info.id == id))
+        .expect("Info before Unparked");
+    assert!(info_at < seen.len() - 1);
+    assert!(!seen[info_at..]
+        .iter()
+        .any(|m| matches!(m, DaemonMsg::Removed { session } if *session == id)));
+    assert_eq!(c.list().iter().map(|s| s.id).collect::<Vec<_>>(), vec![id]);
+    other.wait_for("Info on the other connection", |m| match m {
+        DaemonMsg::Info { info } if info.id == id => Some(()),
+        _ => None,
+    });
+    // A fresh client attaching sees what was on screen before the park, and input works.
+    let mut fresh = d.client();
+    fresh.attach(id);
+    fresh.wait_screen(id, "screen kept", |s| screen_text(s).contains("before"));
+    c.attach(id);
+    c.input(id, "after\r");
+    fresh.wait_screen(id, "after", |s| screen_text(s).contains("after"));
+}
+
+#[test]
+fn kill_of_parked_session_is_answered() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("k.pid");
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > \"{}\"; exec sleep 1000",
+            file.display()
+        )),
+        SIZE,
+    );
+    let pid = read_pid_file(&file);
+    c.park(id, 60).expect("park");
+    let req = c.req();
+    c.send(ClientMsg::KillReq { req, session: id });
+    c.wait_for("Killed", |m| match m {
+        DaemonMsg::Killed { req: r, session } if *r == req && *session == id => Some(()),
+        DaemonMsg::Error {
+            req: Some(r),
+            message,
+        } if *r == req => panic!("{message}"),
+        _ => None,
+    });
+    assert!(!pid_alive(pid));
+    assert_eq!(
+        c.unpark(id).unwrap_err(),
+        twenty2nd_proto::no_such_session(id)
+    );
+}
+
+#[test]
+fn exited_session_park_is_refused_on_the_wire() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(sh("exit 0"), SIZE);
+    let start = Instant::now();
+    while c.list().iter().all(|s| s.exit.is_none()) {
+        assert!(start.elapsed() < TIMEOUT, "never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = c.park(id, 30).unwrap_err();
+    assert!(err.contains("exited"), "{err}");
+    assert_eq!(c.list().len(), 1);
 }
 
 #[test]
@@ -1394,7 +1548,11 @@ fn client_sees_report_after_attach_and_change() {
         Some(ProgramState::Working)
     );
 
-    // Another change reaches both.
+    // A third client that only lists, never attaches: reports go to every client.
+    let mut lister = d.client();
+    assert!(lister.list().iter().any(|s| s.id == id));
+
+    // Another change reaches all three.
     send_report(
         socket.as_ref(),
         &token,
@@ -1402,7 +1560,7 @@ fn client_sees_report_after_attach_and_change() {
         Duration::from_secs(1),
     )
     .unwrap();
-    for c in [&mut a, &mut b] {
+    for c in [&mut a, &mut b, &mut lister] {
         // An earlier report may still be in flight (a report is the latest when it was sent).
         let p = c.wait_for("Blocked report", |m| match m {
             DaemonMsg::Report { session, report } if *session == id => report
@@ -1433,10 +1591,8 @@ fn client_sees_report_after_attach_and_change() {
     assert_eq!(a.list().len(), 2);
 }
 
-/// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients. Needs the Unix session
-/// wiring (S6); until it merges the session reports nothing.
+/// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients, bounded.
 #[test]
-#[ignore = "needs S6 (Unix sessions scan OSC 7501 / 9)"]
 fn terminal_report_and_notices_reach_client_bounded() {
     use twenty2nd_proto::ProgramState;
 
@@ -1449,13 +1605,15 @@ fn terminal_report_and_notices_reach_client_bounded() {
         SIZE,
     );
     c.attach(id);
-    assert_eq!(
-        wait_report(&mut c, id).program.map(|p| p.state),
-        Some(ProgramState::Working)
-    );
-    let notices = c
-        .drain(Duration::from_secs(1))
-        .into_iter()
+    let msgs = c.drain(Duration::from_secs(2));
+    let working = msgs.iter().any(|m| {
+        matches!(m, DaemonMsg::Report { session, report }
+            if *session == id
+                && report.program.as_ref().map(|p| p.state) == Some(ProgramState::Working))
+    });
+    assert!(working, "no Working report: {msgs:?}");
+    let notices = msgs
+        .iter()
         .filter(|m| matches!(m, DaemonMsg::Notice { session, .. } if *session == id))
         .count();
     // The session keeps at most 8, a connection queues at most 8.

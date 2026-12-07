@@ -71,9 +71,15 @@ enum First {
 /// Read the first frame. For `Hello`, answer `Welcome` and `Epoch`. A `HookReport` too large
 /// to decode is a `Decode` error, so the connection closes without reaching `hook`.
 fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, FrameError> {
-    // macOS refuses (EINVAL) once the peer has shut down its side, which a hook does right
-    // after writing its one frame: read it anyway (a shut-down peer cannot stall the read).
-    let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+    // macOS refuses (EINVAL) once the peer has closed its socket, which a hook does right
+    // after writing its one frame. The peer is gone, so nothing more can arrive: read what is
+    // buffered without blocking. Any other error ends the connection.
+    if let Err(e) = stream.set_read_timeout(Some(HELLO_TIMEOUT)) {
+        if e.raw_os_error() != Some(libc::EINVAL) {
+            return Err(e.into());
+        }
+        stream.set_nonblocking(true)?;
+    }
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
     match first {
         ClientMsg::Hello { protocol, .. } if protocol == protocol_version() => {}
@@ -343,10 +349,13 @@ fn handle(
                 Err(e) => error(Some(req), e),
             },
         ),
-        ClientMsg::Unpark { req, session } => Some(match crate::park::unpark(registry, session) {
-            Ok(()) => DaemonMsg::Unparked { req, session },
-            Err(e) => error(Some(req), e),
-        }),
+        // Through the writer, so the answer follows the `Removed` the park queued there.
+        ClientMsg::Unpark { req, session } => {
+            let _ = tx.send(RegistryEvent::Frames(crate::park::unpark_reply(
+                registry, req, session,
+            )));
+            None
+        }
         ClientMsg::JumpPrompt { session, dir } => {
             crate::report::jump_prompt(registry, session, dir)
                 .err()
@@ -558,6 +567,7 @@ fn write_loop(
                         notice,
                     });
                 }
+                RegistryEvent::Frames(frames) => notices.extend(frames),
             }
         }
         if !w.flush(notices) {
