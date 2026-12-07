@@ -6,6 +6,81 @@ task-level detail under `.superpowers/sdd/` (force-added to git for this handoff
 directory there has a `progress.md` ledger, one `task-<ID>-brief.md` per task, and one
 `task-<ID>-report.md` per finished task, including its fix rounds.
 
+## Windows session, 2026-12-07 evening: read this first on the Mac
+
+The owner chose to have macOS work written on a Windows machine and tested on the Mac the next day.
+Everything below is merged into `gpui-port` (tip after this note), reviewed task by task, **not pushed**.
+Nothing gpui or ghostty has run yet: it is written and cross-checked only.
+
+**What was checked on Windows**
+- Host: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
+- `cargo test --workspace` has 12 failures. All 12 are Windows-only and fail the same way at base 95ced4c (see G30 in
+  `docs/handoff/KNOWN-GAPS.md`).
+- Cross-clippy for `aarch64-apple-darwin` (type-checks, never links) is clean for all three of:
+  - the workspace, `--all-targets`;
+  - `-p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty`, against the
+    real 1.0.2 headers;
+  - `crates/app-gpui --all-targets`.
+- How the cross-checks work: `.superpowers/sdd/mac-from-windows.md`.
+
+**Merged (in order)**
+- Rex-adopt X1:
+  - X1h: parity rows P47–P58 and README.
+  - X1g: six flow tests, and G15 (the Dock badge waits for its sink).
+  - X1a: a prompt hides a stale child Error.
+  - X1b: a bare OSC 9;4;4 keeps the last percentage.
+  - X1d: an epoch-reset test that fails without the reset.
+  - X1c: undo notices are `Notice::Info`.
+  - X1e: `docs/handoff/KNOWN-GAPS.md`.
+- Ghostty:
+  - GE5: snapshot.
+  - GE6: history, rows-scrolled count, hold-aware count, joined with GE5's write path.
+  - GE7: state v2 envelope, seeding GE6's count.
+  - GE9: `TWENTY2ND_ENGINE`.
+  - GE8: handoff 4, still serving and taking v3.
+  - GE10: replies match alacritty, and the kitty keyboard report is dropped.
+- No `todo!()` is left in `GhosttyEngine`. `HANDOFF_VERSION` is 4, protocol is 7.
+
+**Run on the Mac, in this order** (each task report's "Run on the Mac" section lists every test by name)
+1. Build the libghostty prefix if it is missing (`scripts/ghostty/build-libghostty-vt.sh`).
+2. **Main gate** (the full list under Gates). Watch especially:
+   - `crates/term/tests/handoff.rs` (GE7);
+   - `cargo test -p twenty2nd-daemon`, including handoff (GE8: v3/v4 pairings, and
+     `upgrade_across_protocol_versions_keeps_sessions`).
+3. **GPUI gate** in `crates/app-gpui`:
+   - X1g's flow tests and three `app_icon` unit tests;
+   - the changed `idle_renders_stay_flat`;
+   - the `glass` tests;
+   - a look at the status line after ⇧⌘T (X1c: dim text, no triangle).
+4. **Ghostty gate lines 1–2** (`--features ghostty`): GE5 render, GE6 history and search, GE7 state, GE9's end-to-end
+   test, GE10 replies.
+   - Expect exactly one deliberate failure: GE10's DECRQSS row prints Ghostty's actual bytes. Pin them in
+     `crates/term/src/engine/replies_tests.rs`.
+   - Uncertain values. If one of these fails, the message shows the real bytes or count; check the code before
+     calling it an engine bug:
+     - GE10 rows: the origin-mode DSR 6, `?2027`, the XTVERSION framing, and DA1;
+     - GE6/GE9 ranges: history kept after a page trim (4000–5000 rows);
+     - the `caps_results_and_is_fast_on_big_history` 500 ms budget.
+5. **Ghostty gate line 3** (`TWENTY2ND_ENGINE=ghostty`, whole session/contract/api_parity/daemon tests). The reviewers
+   expect failures in tests that assume exact line numbers after a resize reflow, and in the sync-hold, alt-screen and
+   reply timing tests. Those go back to GE5/GE6/GE7.
+6. RSS budgets (`scripts/measure-rss.sh --idle 60 --app gpui`) and `crates/app-gpui/scripts/shots.sh` (still owed from
+   X1).
+7. Hand checks:
+   - **v0.1.0 takeover:** take over a real `v0.1.0` daemon. Expect `refused handoff 4 … asking for 3`, with the screen
+     and child kept.
+   - **Owner A/B:** run with `TWENTY2ND_ENGINE=ghostty` and open vim, htop, `claude`, CJK and emoji, and
+     `ls --color`. Try Esc, Enter, Ctrl-C and Alt-keys in fish 4, neovim and Claude Code.
+   - **The rest:** the list in KNOWN-GAPS.md.
+
+**Still to do after the Mac run**
+- **GE11** (flip the macOS default to Ghostty): only after the owner's A/B passes.
+- **Kitty keyboard:** it stays unannounced on both engines (GE10). Real kitty key encoding would be a separate feature.
+  This is the owner's call.
+- **Release order:** never release a GE7 build without GE8 (both are merged now).
+- **Whole-branch review of `gpui-port`:** then merge into main, with the owner's OK.
+- **Windows (later, macOS first):** G30.
+
 ## Branches
 
 | Branch | Tip | State |
