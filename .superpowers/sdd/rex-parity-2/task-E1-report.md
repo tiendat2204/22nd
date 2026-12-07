@@ -64,3 +64,27 @@ Red: compile errors (new `display_title` arity, missing `program_label`, `MAX_PR
   - The tab capsule and pane header should read "Fix login bug".
   - Press Enter at the prompt (OSC 133;A drops the live root) and they should go back to the shell or OSC title.
   - Check the key name and title encoding against `parses_spec_examples` if the printf form is off.
+
+## Fix round 1
+
+Commit `96d130c`. The two minors from `task-E1-review.md` are fixed.
+
+- **M1 (controller call):** `WorkspaceCore::program_title` returns `None` when the view is Done or Error.
+  - The title names the tab only while the record is live: idle, working or blocked, the states `Records::on_prompt` drops.
+  - The Done or Error mark still shows; only the label falls back to the OSC title or session name.
+  - So "Deploy staging" no longer sticks after exit, and an old Error title no longer beats Claude's title.
+  - This replaces the "Done/Error root keeps it" choice in the section above.
+- **M3:** the old flag-off block is now its own test, `program_title_unused_with_the_flag_off`.
+  - It stores a titled Working view with the flag on and asserts the title is used. Then it turns the flag off, ticks, and asserts `program_title` is `None` and the header and tab show the OSC title.
+- **New test:** `program_title_ends_with_done_or_error`. Idle, Working and Blocked keep the title. Done and Error show their mark, and the header and tab fall back.
+- **Red, then green:**
+  - The new test failed on the round-0 code (`Done`: left "Deploy staging", right "osc title").
+  - With the flag check temporarily removed from `program_title`, `program_title_unused_with_the_flag_off` failed. The check was restored afterwards.
+  - Both now pass.
+- **Gate:**
+  - fmt passes at the root and in app-gpui.
+  - `cargo clippy --workspace --all-targets -- -D warnings` is clean.
+  - `cargo test -p twenty2nd-core`: 758 passed, 8 failed. The 8 are the known G30 Windows failures, the same list as before.
+  - app-gpui was not touched this round, so there was no cross-clippy.
+- **Mac hand check (updated):** after the printf from "Run on the Mac", send `state=done` with the same title.
+  - The Done mark should show, and the tab and header should go back to the shell or OSC title.
