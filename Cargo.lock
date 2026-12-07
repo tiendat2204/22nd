@@ -3701,7 +3701,9 @@ dependencies = [
 name = "twenty2nd-agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "libc",
+ "serde_json",
  "tempfile",
  "twenty2nd-proto",
  "twenty2nd-term",

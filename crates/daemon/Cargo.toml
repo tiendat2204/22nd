@@ -19,6 +19,8 @@ anyhow = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `22nd-daemon hook` sends its report with `twenty2nd_client::hook::send_report`.
+twenty2nd-client = { path = "../client" }
 
 [dev-dependencies]
 twenty2nd-client = { path = "../client" }

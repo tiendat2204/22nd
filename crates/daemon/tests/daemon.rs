@@ -1009,3 +1009,315 @@ fn hello_less_hook_frame_is_accepted_only_as_first_frame() {
     });
     assert!(c.list().is_empty());
 }
+
+/// Run `22nd-daemon hook <args>` with `stdin` and exactly the given hook env (the inherited
+/// `TWENTY2ND_HOOK_*` are removed). Returns (status, stdout, stderr, wall time).
+fn run_hook(
+    args: &[&str],
+    stdin: &[u8],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> (ExitStatus, Vec<u8>, Vec<u8>, Duration) {
+    use std::io::Write;
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    // A data root that must never be created: the hook touches nothing on disk.
+    let home = temp_home();
+    let root = home.path().join("never");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_22nd-daemon"));
+    cmd.arg("hook")
+        .args(args)
+        .env("TWENTY2ND_HOME", &root)
+        .env_remove(HOOK_SOCKET_ENV)
+        .env_remove(HOOK_TOKEN_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let start = Instant::now();
+    let mut child = cmd.spawn().expect("spawn hook");
+    // The hook always reads or drains stdin to its end: the whole write must succeed (an agent
+    // would see EPIPE otherwise).
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("the hook took the whole event");
+    let out = child.wait_with_output().expect("hook output");
+    let took = start.elapsed();
+    assert!(!root.exists(), "the hook created the data root");
+    (out.status, out.stdout, out.stderr, took)
+}
+
+fn assert_silent_zero(
+    what: &str,
+    (status, out, err, took): (ExitStatus, Vec<u8>, Vec<u8>, Duration),
+) {
+    assert!(status.success(), "{what}: status {status:?}");
+    assert!(out.is_empty(), "{what}: stdout {out:?}");
+    assert!(err.is_empty(), "{what}: stderr {err:?}");
+    assert!(took < Duration::from_secs(1), "{what}: took {took:?}");
+}
+
+#[test]
+fn hook_subcommand_is_silent_and_exits_zero() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let token = twenty2nd_proto::HookToken::from_bytes([7; 16]).to_hex();
+    let dir = temp_home();
+    let missing = dir.path().join("no-daemon.sock");
+    let event = br#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#;
+    let full_env = [
+        (HOOK_SOCKET_ENV, missing.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&token)),
+    ];
+
+    assert_silent_zero(
+        "no env, garbage",
+        run_hook(&["claude"], b"\x00garbage\xff", &[]),
+    );
+    assert_silent_zero("no env, event", run_hook(&["claude"], event, &[]));
+    assert_silent_zero("no args", run_hook(&[], event, &full_env));
+    assert_silent_zero("unknown tool", run_hook(&["vim"], event, &full_env));
+    assert_silent_zero(
+        "garbage, daemon down",
+        run_hook(&["claude"], b"\x00garbage\xff", &full_env),
+    );
+    assert_silent_zero(
+        "event, daemon down",
+        run_hook(&["claude"], event, &full_env),
+    );
+    assert_silent_zero(
+        "oversized stdin",
+        run_hook(&["claude"], &vec![b' '; 200_000], &full_env),
+    );
+    assert_silent_zero(
+        "codex, daemon down",
+        run_hook(
+            &["codex", r#"{"type":"agent-turn-complete"}"#],
+            b"",
+            &full_env,
+        ),
+    );
+    let bad_token = [
+        (HOOK_SOCKET_ENV, missing.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new("not-a-token")),
+    ];
+    assert_silent_zero("bad token", run_hook(&["claude"], event, &bad_token));
+}
+
+#[test]
+fn hook_subcommand_sends_one_report_frame() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    use twenty2nd_proto::HookToken;
+    use twenty2nd_term::program::{parse_report, BlockKind, ProgramState, Report};
+
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let token = HookToken::from_bytes([0xa5; 16]);
+    let hex = token.to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    let receive = |listener: &UnixListener| {
+        let (mut s, _) = listener.accept().expect("accept");
+        // macOS refuses socket options (EINVAL) once the peer has closed; the hook has exited
+        // by now, so its frame is already buffered and the read cannot hang.
+        let _ = s.set_read_timeout(Some(TIMEOUT));
+        let msg = read_frame::<ClientMsg>(&mut s, MAX_FRAME).expect("hook frame");
+        assert!(
+            matches!(
+                read_frame::<ClientMsg>(&mut s, MAX_FRAME),
+                Err(twenty2nd_proto::frame::FrameError::Closed)
+            ),
+            "exactly one frame, then closed"
+        );
+        match msg {
+            ClientMsg::HookReport { token: got, report } => {
+                assert_eq!(got, token);
+                parse_report(report.as_str()).expect("report parses")
+            }
+            other => panic!("expected HookReport, got {other:?}"),
+        }
+    };
+
+    let (status, out, err, took) = run_hook(
+        &["claude"],
+        br#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        &env,
+    );
+    assert_silent_zero("claude permission", (status, out, err, took));
+    match receive(&listener) {
+        Report::Set(rec) => {
+            assert_eq!(rec.state, ProgramState::Blocked);
+            assert_eq!(rec.kind, Some(BlockKind::Permission));
+            assert_eq!(rec.app.as_deref(), Some("claude"));
+            assert_eq!(rec.msg.as_deref(), Some("Allow Bash?"));
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // The optional event argument names the event; Codex reads its JSON from argv.
+    assert_silent_zero(
+        "claude event arg",
+        run_hook(&["claude", "SessionEnd"], b"{}", &env),
+    );
+    assert_eq!(receive(&listener), Report::Clear { id: None });
+    assert_silent_zero(
+        "codex notify",
+        run_hook(
+            &["codex", r#"{"type":"agent-turn-complete","thread-id":"t"}"#],
+            b"",
+            &env,
+        ),
+    );
+    match receive(&listener) {
+        Report::Set(rec) => {
+            assert_eq!(rec.state, ProgramState::Done);
+            assert_eq!(rec.app.as_deref(), Some("codex"));
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // An event that reports nothing (idle_prompt) never connects.
+    assert_silent_zero(
+        "idle prompt",
+        run_hook(
+            &["claude"],
+            br#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"m"}"#,
+            &env,
+        ),
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "idle_prompt must not connect");
+}
+
+#[test]
+fn hook_subcommand_reports_to_a_running_daemon() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let d = Daemon::start();
+    let socket = d.paths().socket();
+    let hex = twenty2nd_proto::HookToken::from_bytes([3; 16]).to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, socket.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    assert_silent_zero(
+        "real daemon",
+        run_hook(&["claude"], br#"{"hook_event_name":"Stop"}"#, &env),
+    );
+    // The daemon is unaffected and still serves clients.
+    assert!(d.client().list().is_empty());
+}
+
+#[test]
+fn hook_subcommand_drains_a_large_event() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    // A PostToolUse with a tool response far larger than a pipe buffer and the parse cap.
+    let event = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"{}"}}"#,
+        "x".repeat(200_000)
+    );
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    assert_silent_zero("200 KB, env", run_hook(&["claude"], event.as_bytes(), &env));
+    // Over the parse cap: drained, but nothing is reported.
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an oversized event must not report"
+    );
+    assert_silent_zero(
+        "200 KB, no env",
+        run_hook(&["claude"], event.as_bytes(), &[]),
+    );
+    let bad = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new("zz")),
+    ];
+    assert_silent_zero(
+        "200 KB, bad token",
+        run_hook(&["claude"], event.as_bytes(), &bad),
+    );
+    assert_silent_zero("200 KB, no args", run_hook(&[], event.as_bytes(), &env));
+    assert_silent_zero(
+        "200 KB, codex",
+        run_hook(&["codex", r#"{"type":"x"}"#], event.as_bytes(), &env),
+    );
+}
+
+#[test]
+fn hook_subcommand_gives_up_on_stdin_that_never_ends() {
+    use std::io::Write;
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for env in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_22nd-daemon"));
+        cmd.args(["hook", "claude"])
+            .env("TWENTY2ND_HOME", dir.path().join("never"))
+            .env_remove(HOOK_SOCKET_ENV)
+            .env_remove(HOOK_TOKEN_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if env {
+            cmd.env(HOOK_SOCKET_ENV, &sock).env(HOOK_TOKEN_ENV, &hex);
+        }
+        let start = Instant::now();
+        let mut child = cmd.spawn().expect("spawn hook");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(br#"{"hook_event_name":"Stop""#)
+            .expect("partial event");
+        // Keep stdin open: the hook must give up on its own.
+        let status = wait_exit(&mut child, Duration::from_secs(5)).expect("hook exits");
+        let took = start.elapsed();
+        drop(stdin);
+        let out = child.wait_with_output().expect("output");
+        assert!(status.success(), "env {env}: {status:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "env {env}");
+        // The hook gives stdin 700 ms (about 0.70 s alone); the slack is process start under
+        // parallel test load. The budget is 1 s plus start.
+        assert!(
+            took < Duration::from_millis(1500),
+            "env {env}: took {took:?}"
+        );
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an unfinished event must not report"
+    );
+    assert!(!dir.path().join("never").exists());
+}
+
+#[test]
+fn hook_subcommand_with_a_non_socket_path_is_silent() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let file = dir.path().join("plain-file");
+    std::fs::write(&file, b"not a socket").unwrap();
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for path in [file.as_path(), dir.path()] {
+        let env = [
+            (HOOK_SOCKET_ENV, path.as_os_str()),
+            (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+        ];
+        assert_silent_zero(
+            "non-socket",
+            run_hook(&["claude"], br#"{"hook_event_name":"Stop"}"#, &env),
+        );
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+}
