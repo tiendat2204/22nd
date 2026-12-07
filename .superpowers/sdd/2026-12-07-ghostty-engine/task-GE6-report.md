@@ -139,3 +139,52 @@ Nothing below has run.
 - **Synchronized updates:** during a hold, search, `scroll_to_since` and prompt marks read live rows but the frozen count. Matches found during a hold can be off by the held rows until it ends, which is at most 150 ms.
 - **Alt-screen exit cut across writes** (`ESC[?10` then `49l…`): rows scrolled on the primary screen in that piece are not counted. alacritty has the same limit.
 - **One-row screens with zero scrollback** cannot be counted.
+
+## Fix round 1
+Commits on `rx-ge6`, in order (none amended, none pushed):
+- `ea58c3b` term: ghostty count sizes pieces by the latest trim; has_value before point; one cell read (part A).
+- `f028b2e` Merge gpui-port into rx-ge6 (part B; **merge**, `--no-ff`, not a rebase).
+- `44a5055` term: ghostty test a hold start cut across writes keeps screen and count together.
+
+### A. Fixes on my code (`ea58c3b`)
+1. `Count::trimmed_to` holds the history left after the **latest** trim, not the least seen. It is reset to `None` on fallback (both pins lost), on RIS (epoch moved in the piece) and on `CSI 3 J`.
+2. `anchors_are_stable_once_scrollback_is_full` writes 12,000 rows and searches `row11990`.
+3. `tracked_y` calls `ghostty_tracked_grid_ref_has_value` first, then `_point`.
+4. `row()` reads wide, content tag and codepoint with one `ghostty_cell_get_multi` call per cell (header: `values` is `void**`, `out_written` may be NULL).
+
+### B. Join with GE5 (`f028b2e`)
+Conflicts were in `ghostty/mod.rs` and `conformance.rs` only.
+- **One write path.** `GhosttyEngine::write` is `history::write_counted` only: CSI 3 J cut → `AltSwitchSplit` → `SyncStart` cut → sized pieces → `write_piece`.
+- **Hold start.** My `HoldStarts`/`is_hold_start` are gone. GE5's `SyncStart` (`engine/sync_scan.rs`, `e.syncs`, state kept across writes) cuts before the final byte of each `CSI ? … 2026 … h`. At the cut, when no hold is active, `remember_released()` runs once and does both steps: `render::remember(self)` and then `history::hold_count` (`count.held = count.rows`). The final byte is then its own piece.
+  - `hold_begins` is deleted.
+  - `remember_released` now takes `&mut self`, so `held` is also set at creation and after every resize (when no hold is active), the same places GE5 keeps the screen. A resize counts first (`count_resize`), then remembers.
+  - The `J` byte of a `CSI 3 J` (its own piece, outside `write_split`) is also fed to `SyncStart` so the scanner stays in step. A `J` is never a hit (`debug_assert`).
+- **Fallback.** The after-piece check stays: a hold that started in a piece without the scanner cutting there freezes the count from before that piece. In that case the kept screen is the last one remembered, which may be older.
+- **GE5's `vt_write` extras** moved into the single `history::vt_write` through `GhosttyEngine::after_piece`: the kitty `images_off` reapply after a RIS (`reset` flag) or alt-screen entry, and `on_alt`. GE5's `GhosttyEngine::vt_write` and its `clears.feed` call are removed; `ClearScan::scan` (in `write_counted`) is the only clear detection. Each `CSI 3 J` moves the epoch once, as before.
+- **`rows_scrolled`** returns `count.held` while `render::holding(e)` is true (hold active and a screen kept), else `count.rows`. The count still starts at 0, which leaves room for GE7's `restored +` / `history::seed`.
+- **Conformance.** The Ghostty instance is `snapshot: [], history: []`: nothing is ignored, so the snapshot-dependent history tests run. The alacritty instance still ignores only `zero_scrollback`.
+- **New test (`44a5055`).** `engine::ghostty::tests::hold_start_across_writes_keeps_screen_and_count_together`: `ESC[?20` ends one write and `26h` plus lines start the next. While the hold is active, the count is 24 and the snapshot's top row is `line 24`, both from the point just before the hold. After `end_sync` they are 31 and `line 31`.
+
+### Commands run here (Windows), after the merge
+- Ghostty cross-clippy `GHOSTTY_VT_PREFIX=…/ghostty-prefix cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets --target aarch64-apple-darwin -- -D warnings`: clean.
+- `cargo fmt --all -- --check`: OK.
+- `cargo clippy --workspace --all-targets -- -D warnings` (host): clean.
+- `cargo test -p twenty2nd-term` (host): lib 177 passed, 0 failed, 1 ignored (alacritty zero scrollback; the count includes GE5's `sync_scan` tests). The other binaries pass: 1 and 6.
+
+### Run on the Mac (replaces items 3 and 4 above)
+Run the gate lines from item 1 and item 2 unchanged. These run together with my code for the first time:
+- `engine::conformance::ghostty::`, all tests, none ignored now. That includes the formerly GE5-gated `scroll_display_and_offset`, `scroll_to_centres_off_screen_line`, `resize_reflows_and_keeps_cursor_on_text` and `rows_scrolled_counts_rows_released_by_end_sync`, plus GE5's `sync_hold_sets_deadline_and_end_sync_releases`.
+- `engine::ghostty::render::tests::`. These go through `write_counted`, `SyncStart` in `write_split` and the merged `remember_released`:
+  - `snapshot_during_a_hold_is_the_last_released_screen`
+  - `hold_screen_is_exact_without_a_snapshot_before_it`
+  - `kitty_graphics_query_gets_no_reply` (the reapply now runs from `history::vt_write` → `after_piece`)
+  - the rest: `snapshot_matches_alacritty_on_corpus`, `mode_2027_cluster_is_one_wide_cell`, `wide_char_at_row_end_leaves_a_head_spacer`, `snapshot_120x80_is_fast`, `tab_cells_differ_only_in_the_tab_char`
+- `engine::ghostty::tests::`:
+  - `rows_scrolled_holds_still_during_a_synchronized_update` (hold, `end_sync`, back-to-back frames)
+  - `hold_start_across_writes_keeps_screen_and_count_together` (new)
+  - the other GE6 tests and GE3's epoch tests listed in item 3
+- `search::tests::ghostty::*` (17), as in item 3.
+
+### Risks added by the merge
+- `remember_released` captures a full snapshot at every hold start, after every resize and at creation. It always did that in GE5; the count step added to it is O(1).
+- A hold whose start `SyncStart` does not report (it follows the parser only as far as needed) falls back to the count from before the piece, paired with an older kept screen. GE5 had the same gap on the screen side.

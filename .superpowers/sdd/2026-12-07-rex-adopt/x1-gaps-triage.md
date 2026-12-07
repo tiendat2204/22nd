@@ -71,3 +71,4 @@ Also failing on Windows at base (found by X1c, same at 95ced4c):
 | `twenty2nd` (egui app) `whole_app_audit_at_scales` | `Unsupported("accounts on Windows arrive in W3")` (visual_check.rs:138) |
 | `twenty2nd` `typing_filters_tabs_worktrees_and_commands_across_worktrees` | launcher filter count 2 vs 1 (launcher_tests.rs:230), cause unknown |
 | `twenty2nd-ui` `tests/fonts.rs` `fallback_covers_vietnamese` | font fallback on this Windows host |
+| `twenty2nd-git` `diff::tests::file_diff_untracked_binary_and_glob_chars` | file name `new [1] *.txt` is invalid on Windows (`*`); crates/git unchanged since 95ced4c |

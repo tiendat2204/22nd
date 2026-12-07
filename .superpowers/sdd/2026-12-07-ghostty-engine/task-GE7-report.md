@@ -166,3 +166,39 @@ Added to "Run on the Mac":
 - Daemon handoff tests (`Frozen` changed shape; the registry logs `state_error`).
 
 Noted for later (controller): after GE5 and GE6 merge, rebase onto gpui-port, resolve `mod.rs`, and replace `restored` by seeding GE6's counter in `state::import` (plus an import-then-grow-rows test against alacritty).
+
+## Fix round 2
+
+Head: `e472988` on `rx-ge7`. It is a merge commit with gpui-port (`037a09f`, GE5 and GE6) as its second parent, carrying the trailer. I merged rather than rebased, as asked. `git diff 037a09f e472988` touches only GE7's nine crate files.
+
+1. **Conflict in `engine/ghostty/mod.rs`.** Resolved by hand.
+   - `wrap(t, sink)` is still infallible. It builds the full struct: `t`, `fx`, `clears`, GE6's `count`, GE5's `render`, `syncs`, `on_alt`. The `restored` field is gone.
+   - `create` runs `wrap`, then `configure(true)?`, then `remember_released()`.
+   - `configure(fresh)` does: callbacks, then GE6's scrollback limits (bytes 0 when lines is 0), then palette and colours. Next comes GE5's mode-47 pre-init, but only when `fresh`. Then GE5's `images_off()` (kitty limit), then GE7's continuation block.
+   - Why import skips the pre-init: a restored terminal may be on the alternate screen, and `?47l` would drop it there. A restored terminal may also be inside an unfinished sequence, which the pre-init bytes would land in. The restored snapshot already carries both screens.
+   - `GhosttyEngine::write` is only `history::write_counted`, with no second path.
+2. **Seeding GE6's count on import.** I added `history::seed(e, rows)` to `history.rs`, as allowed:
+   - It sets `count.rows = count.held = rows` and clears `trimmed_to`.
+   - The pins need no seeding, since each piece re-sets them before it writes.
+   - `state::import` seeds with the restored history: `history_size()` on the primary screen, or the decoder's `HISTORY_ROWS_PRIMARY` (or 0) when the alt screen is up. It then sets `on_alt` and calls `remember_released()`, so the restored screen counts as held.
+   - The doc comment on `history.rs` now says the count starts at 0 or where `seed` put it.
+3. **Tests.**
+   - `imported_count_starts_at_history` is unchanged and still holds.
+   - New `imported_count_follows_resizes_as_alacritty`. Alacritty and Ghostty both run at 20x10 with 30 lines, then export and import through the envelope; both counts equal 21. Both then resize through rows 15, 24 (taller, which pulls rows back from history), 6 and 12, then write 10 more lines.
+   - It checks the counts are equal at every step, that the taller resize brought the count below 21, and that row 0's text matches.
+4. **Leftover stubs.** `grep -rn "todo!(" crates/term/src/engine/ghostty/` finds nothing. I found no Ghostty test written against stub assumptions: the GE7 tests call `rows_scrolled`, `history_size` and `alt_screen` only through the real GE5/GE6 code now merged in.
+
+Commands (Windows, target dir `D:/bai tap/22nd-targets/ge7`) on the merged tree:
+- `cargo fmt --all -- --check`: OK.
+- Ghostty cross-clippy: `GHOSTTY_VT_PREFIX="D:/bai tap/22nd-targets/ghostty-prefix" cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets --target aarch64-apple-darwin -- -D warnings`: clean.
+- Default-features mac cross-clippy: `cargo clippy -p twenty2nd-term -p twenty2nd-daemon --all-targets --target aarch64-apple-darwin -- -D warnings`: clean.
+- Host `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- Host `cargo test -p twenty2nd-term`: lib **187 passed**, 0 failed, 1 ignored. The other test binaries in the crate pass.
+
+Added to "Run on the Mac":
+- `engine::ghostty::state::tests::imported_count_follows_resizes_as_alacritty`.
+- All of `engine::ghostty::state::tests`, which now runs against the real GE5 render and GE6 count rather than stubs. This matters most for `imported_count_starts_at_history` and the alt-screen tests, which read `rows_scrolled`.
+- `engine::ghostty::history` tests, to confirm `seed` leaves GE6's own cases unchanged; it is only called from import.
+- `cargo test -p twenty2nd-term --features ghostty` and `cargo test -p twenty2nd-daemon --features twenty2nd-term/ghostty` in full.
+
+Risk: when the alt screen is up at import, the seed is the decoder's primary history count. If the decoder reports nothing, the seed falls back to 0. In that case `rows_scrolled` under-counts by the restored primary history until the next resize, the same way a fresh engine would. Only the Mac can show whether 1.0.2 reports it.
