@@ -138,6 +138,73 @@ fn click_for_closed_pane_selects_worktree() {
     assert_eq!(focused(&mut h), Some(a));
 }
 
+/// Owner decision C3 (2026-12-07): a stale click acts like a sidebar click on its worktree.
+/// With every tab there closed, it selects the worktree and opens exactly one new shell.
+#[test]
+fn stale_click_for_a_worktree_with_no_tabs_opens_one_shell() {
+    let mut h = Harness::new();
+    let (a, b) = two_panes_then_away(&mut h);
+    let x = focused(&mut h).expect("app-x's shell");
+    // Back in `/r/app`, close its only tab (both panes), then go away again.
+    h.command(Command::PrevWorktree);
+    h.settle();
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    h.command(Command::CloseTab);
+    h.wait_core("app's tabs closed", |c| {
+        !c.layout.worktrees.contains_key(Path::new(APP)) && c.closing.is_empty() && !c.undo.busy()
+    });
+    h.settle();
+    h.command(Command::NextWorktree);
+    h.wait_core("app-x selected", |c| {
+        c.layout.selected.as_deref() == Some(Path::new(APP_X)) && c.pending_spawns.is_empty()
+    });
+    h.settle();
+    assert!(
+        h.core(|c| !c.layout.worktrees.contains_key(Path::new(APP))),
+        "app has no tabs"
+    );
+    assert!(
+        h.core(|c| c.snapshot.find(Path::new(APP)).is_some()),
+        "the workspace still knows app"
+    );
+    let spawns = |h: &Harness| {
+        h.backend()
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, twenty2nd_core::fake_backend::Call::Spawn(_)))
+            .count()
+    };
+    let before = spawns(&h);
+    // Tagged with the current epoch and a session no pane shows any more.
+    let epoch = h.core(notify_mac::current_epoch);
+    assert_ne!(epoch, 0, "the epoch is known");
+    click(&mut h, notify_mac::tag(epoch, b, APP));
+    h.wait_core("app's new shell", |c| {
+        c.pending_spawns.is_empty()
+            && c.layout
+                .worktrees
+                .get(Path::new(APP))
+                .is_some_and(|w| !w.is_empty())
+    });
+    h.settle();
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    let tabs: Vec<Vec<SessionId>> = h.core(|c| {
+        c.layout.worktrees[Path::new(APP)]
+            .tabs()
+            .map(|t| t.leaves().into_iter().map(|(_, s)| s).collect())
+            .collect()
+    });
+    assert_eq!(tabs.len(), 1, "exactly one tab: {tabs:?}");
+    assert_eq!(tabs[0].len(), 1, "with one pane: {tabs:?}");
+    let shell = tabs[0][0];
+    assert!(
+        ![a, b, x].contains(&shell),
+        "a new session: {shell} (a {a}, b {b}, app-x {x})"
+    );
+    assert_eq!(focused(&mut h), Some(shell), "the new shell is focused");
+    assert_eq!(spawns(&h) - before, 1, "exactly one shell started");
+}
+
 /// A click whose tag is not ours (or a worktree no longer known) changes nothing.
 #[test]
 fn click_with_a_foreign_tag_changes_nothing() {
