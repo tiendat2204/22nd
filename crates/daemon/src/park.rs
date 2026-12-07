@@ -124,7 +124,6 @@ impl<T> Parking<T> {
         self.items.remove(&id)
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self, id: SessionId) -> Option<&T> {
         self.items.get(&id).map(|(item, _)| item)
     }
@@ -169,10 +168,14 @@ pub fn park(registry: &Registry, session: SessionId, ttl: Duration) -> anyhow::R
 /// `Unparked`; or one `Error { req: Some(req) }` (`no_such_session` once it expired).
 pub fn unpark_reply(registry: &Registry, req: u32, session: SessionId) -> Vec<DaemonMsg> {
     match registry.unpark(session) {
-        Ok(info) => vec![
-            DaemonMsg::Info { info },
-            DaemonMsg::Unparked { req, session },
-        ],
+        Ok(info) => {
+            let mut out = vec![DaemonMsg::Info { info }];
+            if let Some(report) = registry.report(session) {
+                out.push(DaemonMsg::Report { session, report });
+            }
+            out.push(DaemonMsg::Unparked { req, session });
+            out
+        }
         Err(e) => vec![DaemonMsg::Error {
             req: Some(req),
             message: format!("{e:#}"),

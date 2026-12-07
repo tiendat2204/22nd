@@ -1,7 +1,7 @@
 //! Every session the daemon owns, and the events clients mirror them by.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail};
 use twenty2nd_agent::{ProbeFactory, StatusProbe};
 use twenty2nd_proto::diff::clamp_size;
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice};
 use twenty2nd_term::{Frozen, Screen, Session, Size};
 
 use crate::kill;
@@ -26,10 +26,19 @@ pub enum RegistryEvent {
     /// Spawned, or title, agent status or exit changed.
     Info(SessionInfo),
     Removed(SessionId),
+    /// The session's [`SessionReport`] changed: clients send the latest
+    /// ([`Registry::report`]). Coalesced like `Dirty`.
+    Report(SessionId),
+    /// A one-shot terminal notice (OSC 9 / 777). A coalesced subscriber gets at most
+    /// [`MAX_QUEUED_NOTICES`] queued at once; more are dropped.
+    Notice(SessionId, TermNotice),
     /// Frames for one connection only, written in order after everything queued on it before
     /// (an `Unpark` answer must follow the `Removed` its park queued). Never broadcast.
     Frames(Vec<twenty2nd_proto::DaemonMsg>),
 }
+
+/// Notices a coalesced subscriber may have queued but not taken; later ones are dropped.
+pub const MAX_QUEUED_NOTICES: usize = 8;
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -45,6 +54,8 @@ pub(crate) struct Entry {
     /// Last info broadcast; the ticker compares against it.
     last_info: Mutex<Option<SessionInfo>>,
     exit_logged: Mutex<bool>,
+    /// Program report, hook records and hook token (see `report` and `hook`).
+    pub(crate) report: Mutex<crate::report::ReportState>,
 }
 
 impl Entry {
@@ -82,6 +93,9 @@ impl Entry {
 struct Queued {
     dirty: HashSet<SessionId>,
     info: HashMap<SessionId, SessionInfo>,
+    report: HashSet<SessionId>,
+    /// `Notice` events sent and not yet taken.
+    notices: usize,
 }
 
 /// The consumer side of [`Registry::subscribe_coalesced`]: at most one `Dirty` and one `Info`
@@ -100,6 +114,18 @@ impl Coalescer {
     /// `None` when the session was removed meanwhile.
     pub fn take_info(&self, id: SessionId) -> Option<SessionInfo> {
         lock(&self.0).info.remove(&id)
+    }
+
+    /// Call on receiving `Report(id)`, before reading the report: a later change queues a new
+    /// one.
+    pub fn take_report(&self, id: SessionId) {
+        lock(&self.0).report.remove(&id);
+    }
+
+    /// Call on receiving a `Notice`: frees its place in the queue.
+    pub fn take_notice(&self) {
+        let mut q = lock(&self.0);
+        q.notices = q.notices.saturating_sub(1);
     }
 }
 
@@ -123,7 +149,16 @@ impl Subscriber {
                         RegistryEvent::Removed(id) => {
                             q.dirty.remove(id);
                             q.info.remove(id);
+                            q.report.remove(id);
                             true
+                        }
+                        RegistryEvent::Report(id) => q.report.insert(*id),
+                        RegistryEvent::Notice(..) => {
+                            let room = q.notices < MAX_QUEUED_NOTICES;
+                            if room {
+                                q.notices += 1;
+                            }
+                            room
                         }
                         RegistryEvent::Frames(_) => false,
                     }
@@ -212,6 +247,9 @@ pub struct Registry {
     subscribers: Mutex<Vec<Subscriber>>,
     probe_factory: ProbeFactory,
     searches: Mutex<Searches>,
+    /// The socket agent hooks report to (exported to sessions that ask for hooks); `None`
+    /// until the server set it, and then no session gets a hook token.
+    hook_socket: Mutex<Option<PathBuf>>,
     /// Test hook: runs before every search chunk.
     #[cfg(test)]
     search_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -247,6 +285,7 @@ impl Registry {
             subscribers: Mutex::new(Vec::new()),
             probe_factory,
             searches: Mutex::default(),
+            hook_socket: Mutex::new(None),
             #[cfg(test)]
             search_hook: Mutex::new(None),
             #[cfg(test)]
@@ -276,12 +315,75 @@ impl Registry {
         lock(&self.subscribers).len()
     }
 
-    fn broadcast(&self, event: RegistryEvent) {
+    pub(crate) fn broadcast(&self, event: RegistryEvent) {
         lock(&self.subscribers).retain(|s| s.deliver(&event));
     }
 
-    fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
+    pub(crate) fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
         lock(&self.inner).sessions.get(&id).cloned()
+    }
+
+    /// Every session a hook report may be for: the live ones and the parked ones (a report
+    /// while parked is applied and shows once it is unparked).
+    pub(crate) fn hook_entries(&self) -> Vec<(SessionId, Arc<Entry>)> {
+        let inner = lock(&self.inner);
+        let mut all: Vec<(SessionId, Arc<Entry>)> = inner
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        for id in inner.parked.ids() {
+            if let Some(e) = inner.parked.get(id) {
+                all.push((id, Arc::clone(e)));
+            }
+        }
+        all
+    }
+
+    /// Broadcast `events` only while `entry` is still the live session `id` (checked under
+    /// the registry lock, under which park and kill broadcast `Removed`): nothing of a session
+    /// follows its `Removed`.
+    pub(crate) fn broadcast_if_live(
+        &self,
+        id: SessionId,
+        entry: &Entry,
+        events: Vec<RegistryEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let inner = lock(&self.inner);
+        let live = inner
+            .sessions
+            .get(&id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), entry));
+        if live {
+            for e in events {
+                self.broadcast(e);
+            }
+        }
+        drop(inner);
+    }
+
+    /// A parked session's entry (tests).
+    #[cfg(test)]
+    pub(crate) fn parked_entry_for_test(&self, id: SessionId) -> Option<Arc<Entry>> {
+        lock(&self.inner).parked.get(id).cloned()
+    }
+
+    /// Where agent hooks report (`daemon.sock`); set once by the server.
+    pub fn set_hook_socket(&self, socket: PathBuf) {
+        *lock(&self.hook_socket) = Some(socket);
+    }
+
+    fn hook_socket(&self) -> Option<PathBuf> {
+        lock(&self.hook_socket).clone()
+    }
+
+    /// The session's latest program report, as last sent to clients; `None` for an unknown
+    /// session.
+    pub fn report(&self, id: SessionId) -> Option<SessionReport> {
+        self.get(id).map(|e| crate::report::current(&e))
     }
 
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
@@ -313,7 +415,7 @@ impl Registry {
         lock(&self.inner).sessions.contains_key(&id)
     }
 
-    pub fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+    pub fn spawn(&self, mut spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         let id = {
             let mut inner = lock(&self.inner);
             if inner.draining {
@@ -327,6 +429,7 @@ impl Registry {
         let size = clamp_size(size);
         // The basename is the only part of the command we ever log.
         let program = basename(&spec.command.program);
+        let token = crate::hook::prepare_spawn(&mut spec.command, self.hook_socket().as_deref());
         let session = match Session::spawn(spec.command, size) {
             Ok(s) => s,
             Err(e) => {
@@ -336,14 +439,17 @@ impl Registry {
         };
         log(format_args!("spawn id={id} program={program}"));
         let entry = self.entry_for(id, session, spec.tag, size);
+        crate::hook::set_token(&entry, token);
         let info = entry.info(id);
         *lock(&entry.last_info) = Some(info.clone());
         {
             let mut inner = lock(&self.inner);
-            inner.sessions.insert(id, entry);
+            inner.sessions.insert(id, Arc::clone(&entry));
             inner.spawning -= 1;
         }
         self.broadcast(RegistryEvent::Info(info));
+        // Clients drop a report for a session they have no info of: reports go out from here.
+        crate::report::announce(self, id, &entry);
         Ok(id)
     }
 
@@ -371,6 +477,7 @@ impl Registry {
             probe,
             last_info: Mutex::new(None),
             exit_logged: Mutex::new(false),
+            report: Mutex::default(),
         })
     }
 
@@ -395,6 +502,9 @@ impl Registry {
             inner.sessions.insert(id, entry);
         }
         self.tick_one(id);
+        if let Some(entry) = self.get(id) {
+            crate::report::announce(self, id, &entry);
+        }
         self.broadcast(RegistryEvent::Dirty(id));
     }
 
@@ -893,7 +1003,7 @@ impl Registry {
         let Some(e) = self.get(id) else {
             return;
         };
-        crate::report::on_tick(&e);
+        crate::report::on_tick(self, id, &e);
         let info = e.info(id);
         if info.exit.is_some() {
             e.log_exit_once(id);
@@ -959,6 +1069,8 @@ impl Registry {
             {
                 bail!(twenty2nd_proto::no_such_session(id));
             }
+            // Only once the park is certain: a refused park keeps its notices.
+            crate::report::on_park(&entry);
             inner.sessions.remove(&id);
             let over = inner.parked.insert(id, entry, ttl, Instant::now());
             // Under the lock, so no `Info` of it (sent under the lock too) can follow.
@@ -994,6 +1106,8 @@ impl Registry {
                 .parked
                 .take(id)
                 .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))?;
+            // Before it is live again: the ticker must not send notices raised while parked.
+            crate::report::on_unpark(&entry);
             inner.sessions.insert(id, Arc::clone(&entry));
             entry
         };
@@ -1012,6 +1126,8 @@ impl Registry {
             }
             // Under the lock: a park right after sends its `Removed` after this `Info`.
             self.broadcast(RegistryEvent::Info(info.clone()));
+            // Its report after the `Info`, so other clients take it.
+            self.broadcast(RegistryEvent::Report(id));
         }
         log(format_args!("unpark id={id}"));
         Ok(info)
