@@ -5,6 +5,7 @@
 //! Postcard encodes enum variants by index and struct fields by position, with no names. So:
 //! - `ClientMsg::Hello` and `ClientMsg::Takeover` must stay variants 0 and 1 with their current
 //!   fields: they are the first frame any daemon reads, from clients of any version.
+//!   `ClientMsg::HookReport` (17) is the only other first frame a daemon accepts.
 //! - `DaemonMsg::Welcome` (index 0) and `DaemonMsg::Error` (index 6) keep their index and
 //!   layout: an old daemon answers a newer client with one of them.
 //! - Any other change to `ClientMsg`/`DaemonMsg` (new variant in the middle, reordered or
@@ -29,7 +30,8 @@
 //! `Debug` never shows input bytes, argv, env values, handoff state or program text: `{msg:?}`
 //! is safe to log. `ClientMsg::Input` and `HandoffMsg::Session` print only byte counts;
 //! `SpawnSpec` delegates to `CommandSpec`'s redacting `Debug`; the `title` / `msg` / `body` of
-//! `DaemonMsg::Report` / `Notice` print as lengths (`twenty2nd_term::program`).
+//! `DaemonMsg::Report` / `Notice` print as lengths (`twenty2nd_term::program`);
+//! `ClientMsg::HookReport` hides its token and prints the report's length.
 
 use std::fmt;
 
@@ -42,6 +44,7 @@ pub use twenty2nd_term::program::{
 use twenty2nd_term::{CommandSpec, Exit, Match, Size};
 
 use crate::diff::ScreenUpdate;
+pub use crate::hook::{HookReportBody, HookToken};
 
 /// Version of `ClientMsg`/`DaemonMsg`; checked in `Hello`.
 ///
@@ -54,7 +57,8 @@ use crate::diff::ScreenUpdate;
 ///    not move the target).
 /// 7: `ClientMsg::Park` / `Unpark` (answered by `DaemonMsg::Parked` / `Unparked` or
 ///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
-///    cwd and terminal notifications). Nothing reachable from `HandoffMsg` changed.
+///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
+///    `Hello`, from an agent hook). Nothing reachable from `HandoffMsg` changed.
 pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
@@ -226,6 +230,16 @@ pub enum ClientMsg {
     JumpPrompt {
         session: SessionId,
         dir: i8,
+    },
+    /// An agent hook's program-status report (`22nd-daemon hook`). Accepted only as the
+    /// **first frame of a connection, in place of `Hello`**: the daemon routes `report` (an
+    /// OSC 7501 body) to the session that owns `token`, sends nothing back and closes. Such a
+    /// connection never becomes a client. An unknown token, an oversized report, or a
+    /// `HookReport` on a connection that already said `Hello` is dropped. An older daemon
+    /// cannot decode it and simply closes. `Debug` redacts both fields.
+    HookReport {
+        token: HookToken,
+        report: HookReportBody,
     },
 }
 
@@ -467,6 +481,11 @@ impl fmt::Debug for ClientMsg {
                 .debug_struct("JumpPrompt")
                 .field("session", session)
                 .field("dir", dir)
+                .finish(),
+            ClientMsg::HookReport { token, report } => f
+                .debug_struct("HookReport")
+                .field("token", token)
+                .field("report", report)
                 .finish(),
         }
     }

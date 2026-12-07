@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use twenty2nd_proto::frame::{encode_frame, read_frame, write_frame, FrameError, MAX_FRAME};
-use twenty2nd_proto::{diff, ClientMsg, DaemonMsg, SessionId, PROTOCOL_VERSION};
+use twenty2nd_proto::{
+    diff, ClientMsg, DaemonMsg, HookReportBody, HookToken, SessionId, PROTOCOL_VERSION,
+};
 use twenty2nd_term::Screen;
 
+use crate::hook;
 use crate::registry::{Coalescer, Registry, RegistryEvent, SearchOutcome};
 
 /// A peer must send `Hello` this soon after connecting.
@@ -58,11 +61,15 @@ enum First {
     Client,
     /// `ClientMsg::Takeover` from a newer daemon, with its handoff version.
     Takeover(u32),
+    /// `ClientMsg::HookReport` from an agent hook: handled, then the connection closes with
+    /// nothing sent back (the hook does not wait for a reply).
+    Hook(HookToken, HookReportBody),
     /// Refused (an `Error` was sent).
     Rejected,
 }
 
-/// Read the first frame. For `Hello`, answer `Welcome` and `Epoch`.
+/// Read the first frame. For `Hello`, answer `Welcome` and `Epoch`. A `HookReport` too large
+/// to decode is a `Decode` error, so the connection closes without reaching `hook`.
 fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, FrameError> {
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let first: ClientMsg = read_frame(stream, MAX_FRAME)?;
@@ -84,6 +91,7 @@ fn handshake(stream: &mut UnixStream, build: &str, epoch: u64) -> Result<First, 
             stream.set_read_timeout(None)?;
             return Ok(First::Takeover(handoff_version));
         }
+        ClientMsg::HookReport { token, report } => return Ok(First::Hook(token, report)),
         _ => {
             reject(stream, "expected Hello".into());
             return Ok(First::Rejected);
@@ -148,6 +156,8 @@ pub fn serve(
     match handshake(&mut stream, build, epoch) {
         Ok(First::Client) => {}
         Ok(First::Takeover(version)) => return takeover(stream, version),
+        // No reply, no subscription: dropping `stream` closes the connection.
+        Ok(First::Hook(token, report)) => return hook::on_hook_report(&registry, token, report),
         Ok(First::Rejected) | Err(_) => return,
     }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -201,6 +211,11 @@ fn handle(
         ClientMsg::Hello { .. } | ClientMsg::Takeover { .. } => Some(DaemonMsg::Error {
             req: None,
             message: "already connected".into(),
+        }),
+        // Only a connection's first frame; never applied on a client connection.
+        ClientMsg::HookReport { .. } => Some(DaemonMsg::Error {
+            req: None,
+            message: "a hook report must be a connection's first frame".into(),
         }),
         ClientMsg::Spawn { req, spec, size } => Some(match registry.spawn(spec, size) {
             Ok(session) => DaemonMsg::Spawned { req, session },
@@ -495,6 +510,129 @@ fn write_loop(
         }
         if !w.flush(notices) {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Read;
+
+    use twenty2nd_agent::null_probe_factory;
+    use twenty2nd_proto::frame::encode_frame;
+    use twenty2nd_proto::hook::MAX_HOOK_REPORT;
+
+    use super::*;
+    use crate::hook::tests::RECEIVED;
+
+    /// Run `serve` on this thread for a connection whose peer already sent `frames`; return
+    /// what the daemon wrote back, whether it asked for a takeover, and how many hook reports
+    /// reached `hook::on_hook_report`.
+    fn serve_frames(frames: &[Vec<u8>], registry: &Arc<Registry>) -> (Vec<u8>, bool, u32) {
+        let (daemon_end, mut peer) = UnixStream::pair().unwrap();
+        for f in frames {
+            peer.write_all(f).unwrap();
+        }
+        peer.shutdown(Shutdown::Write).unwrap();
+        let before = RECEIVED.with(Cell::get);
+        let took_over = Cell::new(false);
+        serve(daemon_end, Arc::clone(registry), "b", 1, &|_, _| {
+            took_over.set(true)
+        });
+        let mut back = Vec::new();
+        peer.read_to_end(&mut back).unwrap();
+        (back, took_over.get(), RECEIVED.with(Cell::get) - before)
+    }
+
+    fn hook_frame(report: &str) -> Vec<u8> {
+        encode_frame(&ClientMsg::HookReport {
+            token: HookToken::from_bytes([3; 16]),
+            report: HookReportBody::new(report).unwrap(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn hook_report_first_frame_reaches_stub_and_closes_without_becoming_a_client() {
+        let registry = Registry::new(1, null_probe_factory());
+        // A second frame after the report is never read: the connection is done.
+        let list = encode_frame(&ClientMsg::List { req: 1 }).unwrap();
+        let (back, took_over, received) =
+            serve_frames(&[hook_frame("state=working"), list], &registry);
+        assert_eq!(received, 1);
+        assert!(
+            back.is_empty(),
+            "no Welcome, no Sessions, no reply: {back:?}"
+        );
+        assert!(!took_over);
+        assert_eq!(registry.subscriber_count(), 0, "a hook never subscribes");
+    }
+
+    #[test]
+    fn oversized_hook_report_never_reaches_stub() {
+        let registry = Registry::new(1, null_probe_factory());
+        let mut payload = vec![17u8];
+        payload.extend([3u8; 16]);
+        let len = MAX_HOOK_REPORT + 1;
+        payload.extend([(len as u8) | 0x80, (len >> 7) as u8]);
+        payload.extend(std::iter::repeat_n(b'a', len));
+        let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+        frame.extend(payload);
+        let (back, took_over, received) = serve_frames(&[frame], &registry);
+        assert_eq!(received, 0);
+        assert!(back.is_empty(), "{back:?}");
+        assert!(!took_over);
+        assert_eq!(registry.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn hook_report_after_hello_is_refused_not_applied() {
+        let registry = Registry::new(1, null_probe_factory());
+        let hello = encode_frame(&ClientMsg::Hello {
+            protocol: protocol_version(),
+            build: "t".into(),
+        })
+        .unwrap();
+        let (back, _, received) = serve_frames(&[hello, hook_frame("state=done")], &registry);
+        assert_eq!(received, 0);
+        let mut r = back.as_slice();
+        assert!(matches!(
+            read_frame::<DaemonMsg>(&mut r, MAX_FRAME).unwrap(),
+            DaemonMsg::Welcome { .. }
+        ));
+        assert!(matches!(
+            read_frame::<DaemonMsg>(&mut r, MAX_FRAME).unwrap(),
+            DaemonMsg::Epoch { .. }
+        ));
+        match read_frame::<DaemonMsg>(&mut r, MAX_FRAME).unwrap() {
+            DaemonMsg::Error { req: None, message } => {
+                assert!(message.contains("first frame"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_first_frames_are_still_rejected() {
+        let registry = Registry::new(1, null_probe_factory());
+        for first in [
+            ClientMsg::List { req: 1 },
+            ClientMsg::Attach { session: 1 },
+            ClientMsg::Input {
+                session: 1,
+                bytes: b"x".to_vec(),
+            },
+        ] {
+            let (back, took_over, received) =
+                serve_frames(&[encode_frame(&first).unwrap()], &registry);
+            assert_eq!(received, 0);
+            assert!(!took_over);
+            match read_frame::<DaemonMsg>(&mut back.as_slice(), MAX_FRAME).unwrap() {
+                DaemonMsg::Error { req: None, message } => assert_eq!(message, "expected Hello"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(registry.subscriber_count(), 0);
         }
     }
 }

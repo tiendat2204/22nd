@@ -261,6 +261,12 @@ impl Registry {
         c
     }
 
+    /// Live subscriptions (client connections and tests).
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        lock(&self.subscribers).len()
+    }
+
     fn broadcast(&self, event: RegistryEvent) {
         lock(&self.subscribers).retain(|s| s.deliver(&event));
     }
