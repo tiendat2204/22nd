@@ -24,3 +24,4 @@ G8 review Needs fixes (I1 nested dragged divider moves) → fix round 1 9872252 
 G8 re-review Needs fixes (R1 Undo Close moved dragged divider; R2 clamp panic) → fix round 2 801742b (+ merge 3b17c78) → merged.
 Codex R2: #1 hover link cache from a newer screen than painted → REJECTED (one-frame window, programs get no pointer events, web links are what the program could print anyway; file/mailto still Ask with exact URL) → gap. #2 file link fragment hid .command warning → CONFIRMED, fixed rx-g3b 2c77f02, merged.
 Controller gate after G8: fmt, clippy, core 1066/8 G30, egui 373/2 known, gpui + daemon/client/agent cross-clippy clean.
+Docs2 8b37508 (G3/G8 filled, G118-G129) → merged. Batch G complete; push/main merge wait for owner OK.
