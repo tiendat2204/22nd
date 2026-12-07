@@ -20,10 +20,11 @@ jobs:
         run: cargo clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
       - run: cargo test
       - run: bash scripts/check-standalone.sh
-      - run: scripts/tests/bundle-test.sh
   ghostty:
     # libghostty-vt (macOS only, `link` feature). Zig runs only on a cache miss, i.e. when
-    # scripts/ghostty/versions.env changes; the `check` job never needs it.
+    # scripts/ghostty/versions.env changes; the `check` job never needs it. The bundle test
+    # runs here (GE11): bundle.sh needs this prefix, and the debug daemon with the feature is
+    # already built by the tests above.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,11 +44,13 @@ jobs:
       # Ghostty Gate lines 1-2 (plan): the sys crate, term and daemon with the ghostty engine.
       - run: cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets -- -D warnings
       - run: cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast
-      # Ghostty Gate line 3 (GE9): the same tests with new sessions (and the daemons they
-      # start) on the ghostty engine.
+      # Ghostty Gate line 3 (GE9): the same tests with the engine of new sessions (and of the
+      # daemons they start) forced. Since GE11 the line above already runs them on ghostty, the
+      # default of a build with the feature, so this one runs them on the alacritty fallback.
       - run: cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast
         env:
-          TWENTY2ND_ENGINE: ghostty
+          TWENTY2ND_ENGINE: alacritty
+      - run: scripts/tests/bundle-test.sh
   gpui:
     runs-on: macos-latest
     env:

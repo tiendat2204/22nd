@@ -41,6 +41,23 @@ The recommended path is a `TermEngine` trait with an alacritty backend and a gho
   - A clean `zig build` takes **124 s** (about 47 s once Zig's build runner is cached).
   - The release spike binary, holding both engines, is 2.0 MB.
 
+### Shipped as (plan `docs/superpowers/plans/2026-12-07-ghostty-engine.md`, GE1–GE11)
+
+On macOS, new sessions run on libghostty-vt 1.0.2 behind the `TermEngine` seam, and `TWENTY2ND_ENGINE=alacritty`
+picks the alacritty fallback. Windows keeps alacritty, so its DLL question (condition 1) is out of scope. The
+plan's decisions shipped as follows. **D1:** `scripts/ghostty/build-libghostty-vt.sh` builds a minimal prefix
+once per machine, offline and checked against the SHA-256s in `versions.env`. `build.rs` only links the static
+archive from that prefix and never downloads anything. **D2:** our OSC scanner stays the only OSC reader on both
+engines, and Ghostty's OSC callbacks stay unset. **D3:** `ScreenUpdate.scrolled` keeps its wire meaning, and each
+engine now produces the count (`rows_scrolled`). **D4:** the flip is a runtime default, not a cargo default.
+`ghostty` is in no crate's default features. A build with it (`scripts/bundle.sh` builds `22nd-daemon` with
+`--features ghostty`) picks Ghostty for new sessions. The bundle carries Ghostty's MIT notice as
+`LICENSE-libghostty-vt.txt`, with one licence file per bundled dependency. **D5:** state bytes are an
+engine-tagged envelope (state v2). Takeovers speak `HANDOFF_VERSION` 4 and fall back to 3 for the previous
+release, where a Ghostty session arrives blank with its child alive. A session keeps the engine it was created
+or adopted with. Not shipped: the Windows DLL (spike task #10), mode 2027 on by default (#13), and the removal
+of alacritty (#14's removal half).
+
 ## 1. State of libghostty-vt today
 
 | Item | Finding |
