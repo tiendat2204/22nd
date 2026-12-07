@@ -305,8 +305,8 @@ impl TwoPanes {
         };
         let (a, b) = (pane(ids.0, cx), pane(ids.1, cx));
         for (this, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
-            cx.subscribe(&this, move |_, pressed, e: &TerminalEvent, cx| match e {
-                TerminalEvent::Pressed => {
+            cx.subscribe(&this, move |_, pressed, e: &TerminalEvent, cx| {
+                if *e == TerminalEvent::Pressed {
                     other.update(cx, |v, cx| v.set_focused(false, cx));
                     pressed.update(cx, |v, cx| v.set_focused(true, cx));
                 }
@@ -565,4 +565,128 @@ fn drag_outside_the_pane_selects_to_the_clamped_edge() {
         !h.read_entity(&view, |v| v.dragging()),
         "the release ends the drag"
     );
+}
+
+#[test]
+fn dropped_files_type_their_escaped_paths_as_one_paste() {
+    // E4 (Rex's Insert File): Finder files dropped on the pane.
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.drop_files(
+        400.,
+        300.,
+        vec![
+            "/Users/me/shot.png".into(),
+            "/Users/me/ảnh chụp 1.png".into(),
+        ],
+    );
+    assert_eq!(
+        written(&h, id),
+        "\x1b[200~/Users/me/shot.png /Users/me/ảnh\\ chụp\\ 1.png \x1b[201~".as_bytes()
+    );
+}
+
+/// One terminal in the left half of the window; the right half is bare. Records the view's
+/// events.
+struct PaneAndGap {
+    pane: Entity<TerminalView>,
+    events: Rc<std::cell::RefCell<Vec<TerminalEvent>>>,
+}
+
+impl PaneAndGap {
+    fn new(backend: Arc<dyn Backend>, id: SessionId, cx: &mut Context<Self>) -> Self {
+        let pane = cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx));
+        let events: Rc<std::cell::RefCell<Vec<TerminalEvent>>> = Rc::default();
+        let log = Rc::clone(&events);
+        cx.subscribe(&pane, move |_, _, e: &TerminalEvent, _| {
+            log.borrow_mut().push(*e)
+        })
+        .detach();
+        PaneAndGap { pane, events }
+    }
+}
+
+impl Render for PaneAndGap {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(px(640.)).h_full().child(self.pane.clone()))
+            .child(div().w(px(640.)).h_full())
+    }
+}
+
+#[test]
+fn a_drop_beside_the_pane_or_of_refused_names_types_nothing() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+
+    // Inside the window, off the pane: nothing typed, nothing told.
+    h.drop_files(960., 400., vec!["/tmp/x.png".into()]);
+    assert_eq!(written(&h, id), b"");
+    assert!(events.borrow().is_empty());
+
+    // A newline or ESC in a name: refused, never altered; the owner hears the count.
+    h.drop_files(
+        320.,
+        400.,
+        vec!["/tmp/two\nlines.png".into(), "/tmp/a\x1b[201~;id".into()],
+    );
+    assert_eq!(written(&h, id), b"");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::Dropped {
+            typed: false,
+            skipped: 2
+        }]
+    );
+
+    // A good name beside a refused one: the good one goes in, after `Pressed`.
+    events.borrow_mut().clear();
+    h.drop_files(320., 400., vec!["/tmp/ok.png".into(), "/tmp/bad\n".into()]);
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            TerminalEvent::Pressed,
+            TerminalEvent::Dropped {
+                typed: true,
+                skipped: 1
+            }
+        ]
+    );
+}
+
+#[test]
+fn files_dropped_on_an_unfocused_pane_go_there_and_focus_it() {
+    let mut h = Harness::new();
+    let (ia, ib) = (session(&h), session(&h));
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| TwoPanes::new(backend, (ia, ib), cx)));
+    h.set_window_active(true);
+    let (a, b) = h.read_entity(&host, |p| (p.a.clone(), p.b.clone()));
+    let fa = focus_handle(&mut h, &a);
+    h.focus(&fa);
+    h.update_in(&a, |v, cx| v.set_focused(true, cx));
+
+    // The fish quote breakout (review C1) goes in as one escaped word.
+    h.drop_files(960., 400., vec![r"/tmp/x\';open -a Calculator;#".into()]);
+    let typed = br"/tmp/x\\\'\;open\ -a\ Calculator\;\# ";
+    assert_eq!(written(&h, ib), typed);
+    assert_eq!(written(&h, ia), b"");
+    assert!(
+        h.read_entity(&b, |v| v.is_focused()),
+        "the drop pane takes the keys"
+    );
+    assert!(!h.read_entity(&a, |v| v.is_focused()));
+    h.type_text("x");
+    assert_eq!(written(&h, ib), [&typed[..], b"x"].concat());
 }

@@ -76,8 +76,30 @@ would be the same kind of vendored `gpui_macos` patch calling
   `keybindings.json` fires once too (`rebound_close_pane_fires_once_held`).
 - **Hover-only tab bars during a drag (G5b).** gpui reports no hover while a drag is live, so
   an OnHover bar would hide its tabs mid-drag. The shell shows every OnHover bar while
-  `cx.has_active_drag()` is true (as egui does under a `TabDrag` payload). Covered by
+  `cx.has_active_drag()` is true (as egui does under a `TabDrag` payload). That check is
+  untyped: any drag shows them, a Finder file drag (E4) included. Covered by
   `hover_only_bar_stays_shown_while_a_tab_is_dragged`.
+- **File drops on a pane (E4).** Four things hold at this rev:
+  (a) `FileDropEvent::Entered` sets `active_drag` to `ExternalPaths` and sends a mouse-move;
+  `Submit` arrives as a left mouse-up, which the pane's Bubble-phase `on_drop::<ExternalPaths>`
+  takes on the hovered hitbox (TypeId match, so a `DraggedTab` never reaches it and files
+  never reach the shell's `on_drop::<DraggedTab>`).
+  (b) `cx.emit(TerminalEvent::Pressed)` is delivered after the listener returns, so the pane
+  is not yet `focused` when it types: the drop writes through `send_with`, which skips
+  `feed`'s focus check. A synchronous `emit` would be harmless; a drop sent as some other
+  event would stop typing.
+  (c) `cx.has_active_drag()` is untyped: during a file drag the OnHover bars show (above) and
+  Esc (`Shell::drag_key`) ends gpui's side of the drag, so the drop then types nothing.
+  (d) A drop has no mouse-down, so no `on_mouse_down_out` runs: the pane emits
+  `TerminalEvent::Dropped` and `Shell::files_dropped` closes the launcher, the ⚙ popover and
+  the `…` / sidebar menus as an outside press would.
+  Covered by `dropped_files_type_their_escaped_paths_as_one_paste`,
+  `a_drop_beside_the_pane_or_of_refused_names_types_nothing`,
+  `files_dropped_on_an_unfocused_pane_go_there_and_focus_it` (terminal_input) and
+  `files_dropped_on_a_body_type_paths_and_move_no_tab`,
+  `a_tab_dropped_on_a_body_moves_it_and_types_nothing`,
+  `a_drop_closes_the_launcher_as_an_outside_press`,
+  `a_refused_name_leaves_a_warning_and_types_nothing` (dnd).
 - **Drag-select outside the pane (G3).** A div's `on_mouse_move` fires only while hovered, so a
   held left press registers a window-wide mouse-move listener from paint. If the mouse-up is
   lost outside the window the press can stay set until the next move without a button.
