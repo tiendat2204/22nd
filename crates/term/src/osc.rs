@@ -96,6 +96,9 @@ enum St {
 pub struct OscScanner {
     st: St,
     buf: Vec<u8>,
+    /// Last 9;4 percentage emitted (0 when none, or after `9;4;0` / RIS): a bare `9;4;4`
+    /// keeps it, as in ConEmu / Ghostty.
+    last_pr: u8,
 }
 
 impl Default for OscScanner {
@@ -109,6 +112,7 @@ impl OscScanner {
         Self {
             st: St::Ground,
             buf: Vec::new(),
+            last_pr: 0,
         }
     }
 
@@ -140,6 +144,7 @@ impl OscScanner {
                 // dropped, normal or overflowed) is RIS too.
                 (St::Esc | St::OscEsc | St::OverflowEsc, b'c') => {
                     self.buf.clear();
+                    self.last_pr = 0;
                     emit(end, ScanEvent::Reset);
                     St::Ground
                 }
@@ -185,7 +190,16 @@ impl OscScanner {
     }
 
     fn finish(&mut self, end: usize, emit: &mut impl FnMut(usize, ScanEvent)) -> St {
-        if let Some(e) = parse_payload(&self.buf) {
+        if let Some(e) = parse_payload(&self.buf, self.last_pr) {
+            if let ScanEvent::Progress(p) = &e {
+                self.last_pr = match *p {
+                    Progress94::Remove => 0,
+                    Progress94::Set(pr) | Progress94::Paused(pr) | Progress94::Error(Some(pr)) => {
+                        pr
+                    }
+                    Progress94::Error(None) | Progress94::Indeterminate => self.last_pr,
+                };
+            }
             emit(end, e);
         }
         self.buf.clear();
@@ -193,7 +207,8 @@ impl OscScanner {
     }
 }
 
-fn parse_payload(p: &[u8]) -> Option<ScanEvent> {
+/// `last_pr`: the pr a bare `9;4;4` keeps.
+fn parse_payload(p: &[u8], last_pr: u8) -> Option<ScanEvent> {
     if let Some(m) = parse_shell_mark(p) {
         return Some(ScanEvent::Shell(m));
     }
@@ -202,7 +217,7 @@ fn parse_payload(p: &[u8]) -> Option<ScanEvent> {
     match ps {
         // Rejected reports are dropped silently.
         "7501" => program::parse_report(rest).ok().map(ScanEvent::Program),
-        "9" => parse_osc9(rest),
+        "9" => parse_osc9(rest, last_pr),
         "777" => parse_osc777(rest),
         _ => None,
     }
@@ -210,9 +225,9 @@ fn parse_payload(p: &[u8]) -> Option<ScanEvent> {
 
 /// `9;4;st[;pr]` -> progress; `9;<n>[;…]` (ConEmu codes, incl. an empty `9;9;`) -> nothing;
 /// any other text -> a notice.
-fn parse_osc9(rest: &str) -> Option<ScanEvent> {
+fn parse_osc9(rest: &str, last_pr: u8) -> Option<ScanEvent> {
     if let Some(args) = rest.strip_prefix("4;") {
-        return parse_progress94(args).map(ScanEvent::Progress);
+        return parse_progress94(args, last_pr).map(ScanEvent::Progress);
     }
     let first = rest.split(';').next().unwrap_or(rest);
     if is_number(first) {
@@ -221,9 +236,9 @@ fn parse_osc9(rest: &str) -> Option<ScanEvent> {
     notice(None, rest).map(ScanEvent::Notice)
 }
 
-/// `st[;pr[;…]]`: st 0–4, pr clamped to 0–100 (missing or not a number: 0 for Set / Paused,
-/// `None` for Error).
-fn parse_progress94(args: &str) -> Option<Progress94> {
+/// `st[;pr[;…]]`: st 0–4, pr clamped to 0–100 (missing or not a number: 0 for Set,
+/// `last_pr` for Paused, `None` for Error).
+fn parse_progress94(args: &str, last_pr: u8) -> Option<Progress94> {
     let mut it = args.split(';');
     let st = it.next()?;
     let pr = it.next().filter(|p| is_number(p)).map(|p| {
@@ -235,7 +250,7 @@ fn parse_progress94(args: &str) -> Option<Progress94> {
         "1" => Progress94::Set(pr.unwrap_or(0)),
         "2" => Progress94::Error(pr),
         "3" => Progress94::Indeterminate,
-        "4" => Progress94::Paused(pr.unwrap_or(0)),
+        "4" => Progress94::Paused(pr.unwrap_or(last_pr)),
         _ => return None,
     })
 }
@@ -914,17 +929,104 @@ mod tests {
         );
     }
 
-    /// Gap: ConEmu / Ghostty keep the previous progress for `9;4;4` without a pr, but
-    /// `Progress94::Paused(u8)` cannot say "keep", and `Records::apply_progress94` (S1) only
-    /// sees the event. Until the type allows it, a bare pause is `Paused(0)`.
+    fn progress(chunks: &[&[u8]]) -> Vec<Progress94> {
+        events(chunks)
+            .into_iter()
+            .map(|e| match e {
+                ScanEvent::Progress(p) => p,
+                e => panic!("not progress: {e:?}"),
+            })
+            .collect()
+    }
+
+    /// As in ConEmu / Ghostty, a bare `9;4;4` keeps the last percentage the scanner emitted
+    /// (0 when there is none); an explicit pr is used as is.
     #[test]
-    fn osc9_4_pause_without_pr_is_paused_0() {
+    fn osc9_4_bare_pause_keeps_last_pr() {
+        use Progress94::*;
         assert_eq!(
-            events(&[b"\x1b]9;4;1;40\x07\x1b]9;4;4\x07"]),
+            progress(&[b"\x1b]9;4;1;40\x07\x1b]9;4;4\x07"]),
+            vec![Set(40), Paused(40)]
+        );
+        assert_eq!(progress(&[b"\x1b]9;4;4\x07"]), vec![Paused(0)]);
+        // Missing or not a number counts as bare.
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;40\x07\x1b]9;4;4;\x07\x1b]9;4;4;x\x07"]),
+            vec![Set(40), Paused(40), Paused(40)]
+        );
+        // The last pr of Set, Paused or Error; Error without pr and Indeterminate keep it.
+        assert_eq!(
+            progress(&[
+                b"\x1b]9;4;4;70\x07\x1b]9;4;4\x07",
+                b"\x1b]9;4;2;55\x07\x1b]9;4;3\x07\x1b]9;4;2\x07\x1b]9;4;4\x1b\\",
+            ]),
             vec![
-                ScanEvent::Progress(Progress94::Set(40)),
-                ScanEvent::Progress(Progress94::Paused(0))
+                Paused(70),
+                Paused(70),
+                Error(Some(55)),
+                Indeterminate,
+                Error(None),
+                Paused(55)
             ]
+        );
+        // An explicit pr is unchanged and becomes the last one; a bare Set is still 0.
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;40\x07\x1b]9;4;4;0\x07\x1b]9;4;4\x07"]),
+            vec![Set(40), Paused(0), Paused(0)]
+        );
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;40\x07\x1b]9;4;1\x07\x1b]9;4;4\x07"]),
+            vec![Set(40), Set(0), Paused(0)]
+        );
+        // Clamped values are remembered clamped.
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;250\x07\x1b]9;4;4\x07"]),
+            vec![Set(100), Paused(100)]
+        );
+    }
+
+    #[test]
+    fn osc9_4_remove_and_ris_clear_last_pr() {
+        use Progress94::*;
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;40\x07\x1b]9;4;0\x07\x1b]9;4;4\x07"]),
+            vec![Set(40), Remove, Paused(0)]
+        );
+        assert_eq!(
+            events(&[b"\x1b]9;4;1;40\x07\x1bc\x1b]9;4;4\x07"]),
+            vec![
+                ScanEvent::Progress(Set(40)),
+                ScanEvent::Reset,
+                ScanEvent::Progress(Paused(0))
+            ]
+        );
+        // RIS aborting an OSC clears it too.
+        assert_eq!(
+            events(&[b"\x1b]9;4;1;40\x07\x1b]9;4;1;60\x1bc\x1b]9;4;4\x07"]),
+            vec![
+                ScanEvent::Progress(Set(40)),
+                ScanEvent::Reset,
+                ScanEvent::Progress(Paused(0))
+            ]
+        );
+        // Remembered again after the clear.
+        assert_eq!(
+            progress(&[b"\x1b]9;4;0\x07\x1b]9;4;1;9\x07\x1b]9;4;4\x07"]),
+            vec![Remove, Set(9), Paused(9)]
+        );
+    }
+
+    #[test]
+    fn osc9_4_last_pr_survives_chunk_splits() {
+        use Progress94::*;
+        let data = b"\x1b]9;4;1;42\x1b\\x\x1b]9;4;4\x07";
+        for k in 1..data.len() {
+            let chunks: Vec<&[u8]> = data.chunks(k).collect();
+            assert_eq!(progress(&chunks), vec![Set(42), Paused(42)], "chunk {k}");
+        }
+        assert_eq!(
+            progress(&[b"\x1b]9;4;1;4", b"2\x07\x1b]9;4", b";4\x07"]),
+            vec![Set(42), Paused(42)]
         );
     }
 
