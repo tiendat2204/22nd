@@ -25,6 +25,9 @@ Nothing gpui or ghostty has run yet: it is written and cross-checked only.
   undo close), BR2b (G35–G37 gpui), BR2c (G31/G32 prompt marks, adopt count); what is left is G38–G42 in
   KNOWN-GAPS. Reports: `.superpowers/sdd/branch-review/`.
 - `gpui-port` was then merged into `main` (local; push of `main` only with the owner's OK).
+- **Owner decisions** ("phân tích và làm"; `.superpowers/sdd/owner-decisions/`, KNOWN-GAPS "Owner decisions"):
+  C3 kept (a stale click acts like a sidebar click, D2); `osc_notify` defaults to `All` (D1; an existing
+  `notify.json` that says `"agents"` keeps Agents); kitty keyboard not now (own design after the Mac run).
 
 **Added to the Mac run** (on top of the list below; each report's "Run on the Mac" names every test)
 - GE11: `default_engine_is_ghostty_when_built_with_it`; `scripts/tests/bundle-test.sh` and
@@ -38,6 +41,8 @@ Nothing gpui or ghostty has run yet: it is written and cross-checked only.
 - libghostty behaviours still unconfirmed (GE6 reviewer): pins don't follow IL/DL; a trimmed pin has no value;
   scrollback 0 erases the top row in place; setting the scrollback limit to 0 after init really disables it. A
   failure shows up in the count tests or as a `scroll_epoch()` change.
+- D1/D2: `--test settings_window osc_dropdown_writes_notify_json`, `--test notify
+  stale_click_for_a_worktree_with_no_tabs_opens_one_shell`.
 - Hand checks for the flip: vim, htop, `claude`, CJK and emoji, `ls --color` in the bundle; take over the daemon
   from the previous release; RSS per terminal.
 
