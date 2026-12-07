@@ -186,6 +186,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("empty state path", theme.dim, theme.pane),
         ("empty state hint", theme.dim, theme.pane),
     ]);
+    // G5b: the dragged tab's ghost (a capsule on `card`).
+    pairs.push(("tab ghost title", theme.fg, theme.card));
     pairs
 }
 

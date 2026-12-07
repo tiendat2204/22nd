@@ -802,3 +802,52 @@ impl Harness {
         self.drag((from.x, from.y), (to.x, to.y));
     }
 }
+
+/// G5b: a drag held between moves (tab drag and drop).
+impl Harness {
+    /// Press at `from` and move in steps to `to`, the button still down.
+    pub fn drag_hold(&mut self, from: twenty2nd_core::geom::Pos2, to: twenty2nd_core::geom::Pos2) {
+        let start = Self::at(from.x, from.y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(start, None, Modifiers::default());
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        const STEPS: usize = 8;
+        for i in 1..=STEPS {
+            let f = i as f32 / STEPS as f32;
+            let p = from + (to - from) * f;
+            vcx.simulate_event(MouseMoveEvent {
+                position: Self::at(p.x, p.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            });
+        }
+        self.run_until_idle();
+    }
+
+    /// The held button moves the pointer to `to`.
+    pub fn drag_move(&mut self, to: twenty2nd_core::geom::Pos2) {
+        self.vcx().simulate_event(MouseMoveEvent {
+            position: Self::at(to.x, to.y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        self.run_until_idle();
+    }
+
+    /// The held button comes up at `at`.
+    pub fn release_at(&mut self, at: twenty2nd_core::geom::Pos2) {
+        self.vcx().simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: Self::at(at.x, at.y),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.run_until_idle();
+    }
+}

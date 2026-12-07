@@ -23,9 +23,9 @@ use twenty2nd_core::models::controls::{
 };
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{
-    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabInfo,
-    TitleButtons, ToolsMode, VPlan, ACCENT_H, CAP_RADIUS, CELL_PAD, DOT_D, DOT_INSET, ICON_RADIUS,
-    MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
+    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabDrag,
+    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CAP_RADIUS, CELL_PAD, DOT_D, DOT_INSET,
+    ICON_RADIUS, MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
 };
 use twenty2nd_core::prefs::settings::{TabIcons, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
@@ -36,6 +36,7 @@ use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::PLATE_ICON_ONLY;
 use twenty2nd_design::Rgba;
 
+use super::dnd::DraggedTab;
 use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
@@ -78,6 +79,8 @@ pub struct TabCell {
     /// The title as cut to fit, and the whole one (its tooltip when cut).
     pub title: String,
     pub full: String,
+    /// The tab's key (its first pane's id): what a drag carries.
+    pub key: u64,
     pub program: Program,
     pub active: bool,
     pub mark: Option<MarkKind>,
@@ -168,6 +171,7 @@ fn cell(
         visible: vis,
         title,
         full: info.title.clone(),
+        key: info.key,
         program: info.program,
         active,
         mark,
@@ -577,6 +581,20 @@ fn capsule(
         cap = cap.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
             cx.stop_propagation();
             act2(Intent::Group(g, TabAction::Close(i)), window, cx);
+        });
+        // A drag moves the tab (G5b): within the bar, to another bar, or onto a body.
+        let payload = DraggedTab {
+            drag: TabDrag {
+                source: g.0,
+                index: i,
+                key: c.key,
+                label: c.full.clone(),
+            },
+            label: c.full.clone().into(),
+            program: c.program,
+        };
+        cap = cap.on_drag(payload, |tab: &DraggedTab, offset, _, cx| {
+            tab.ghost(offset, cx)
         });
     }
     if c.title != c.full {

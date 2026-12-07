@@ -13,6 +13,7 @@
 //! `Shell::render` and `effects`.
 
 pub mod dividers;
+pub mod dnd;
 pub mod effects;
 pub mod empty;
 pub mod groups;
@@ -185,6 +186,8 @@ pub struct ShellFrame {
     pub panes: Vec<PaneFrame>,
     pub dividers: Vec<(String, Rect)>,
     pub empty: Vec<(Rect, String)>,
+    /// The tab drop overlay: its zone and whether it is the insertion mark (G5b).
+    pub drop: Option<(Rect, bool)>,
 }
 
 impl ShellFrame {
@@ -249,6 +252,8 @@ pub struct Shell {
     /// Each view's `Pressed` subscription (dropped with the view).
     view_subs: HashMap<SessionId, Subscription>,
     renders: u64,
+    /// The tab being dragged and where it would land (G5b).
+    pub(crate) dnd: dnd::DropState,
     _subs: Vec<Subscription>,
 }
 
@@ -360,6 +365,7 @@ impl Shell {
             drawn: HashSet::new(),
             view_subs: HashMap::new(),
             renders: 0,
+            dnd: dnd::DropState::default(),
             _subs: subs,
         }
     }
@@ -937,6 +943,12 @@ impl Render for Shell {
         }
         // G7 mounts the launcher here (`pending_launcher`), G8 the dialog band and CHANGES
         // (`pending_changes`), G10 Glass.
+        // G5b: the tab drop overlay, above the panes (a drag released outside the window
+        // ended without a drop: forget it).
+        self.sweep_drag(cx);
+        if let Some(el) = dnd::overlay(&self.dnd, &self.ui.geoms, &mut rec) {
+            children.push(el);
+        }
         if let Some(menu) = self.bar_menu(&layout, &act) {
             children.push(menu);
         }
@@ -969,6 +981,9 @@ impl Render for Shell {
             // The window's root keeps clicks from taking the keyboard off the panes.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
+            .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))
+            .capture_key_down(cx.listener(Shell::drag_key))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.ui.divider = None),
