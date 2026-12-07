@@ -438,6 +438,50 @@ fn new_epoch_with_reused_ids_and_no_gap_forgets_old_records() {
     assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(5.0));
 }
 
+/// Item 21: a program's 7501 `title` names its tab and pane header while its view carries it.
+#[test]
+fn program_title_names_the_tab_and_header() {
+    let (mut r, a, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("⠋ osc title".into());
+    tick_away(&mut r);
+    let osc = r.core.pane_title(b);
+    assert_eq!(osc, "osc title");
+    let mut v = view(ProgramState::Working);
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), "Fix the login bug");
+    // `b` is the tab's focused pane: the capsule says it too.
+    assert_eq!(r.core.tab_info(&r.tab()).title, "Fix the login bug");
+    // The other pane keeps its own.
+    assert_eq!(r.core.pane_title(a), r.core.name_of(a));
+    // A blank title is no title.
+    v.title = Some("  ".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+    // The view goes (its live root dropped at a prompt or exit): the title goes with it.
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    r.backend.set_report(
+        b,
+        SessionReport {
+            program: None,
+            cwd: None,
+        },
+    );
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+    // Off (egui): never used.
+    r.core.set_features(Features::NONE);
+    r.backend.set_report(b, program(v));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+    assert_eq!(r.core.tab_info(&r.tab()).title, osc);
+}
+
 // N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
 
 mod notices {

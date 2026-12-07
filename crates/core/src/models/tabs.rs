@@ -47,9 +47,25 @@ pub fn session_name(info: Option<&SessionInfo>, shell: &str) -> String {
     ellipsize(last, 18)
 }
 
-/// Title to show for a session: an agent's own (OSC) title with leading spinner/status glyphs
-/// stripped, else [`session_name`].
-pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
+/// The longest program title shown, in chars (the 7501 parser's own bound on `title`).
+pub const MAX_PROGRAM_TITLE: usize = 192;
+
+/// A program's 7501 `title` made fit for a label: run through the report sanitizer again (the
+/// daemon's word is not trusted), trimmed and cut to [`MAX_PROGRAM_TITLE`]; `None` when that
+/// leaves nothing or the sanitizer refuses it.
+pub fn program_label(title: &str) -> Option<String> {
+    let clean = twenty2nd_term::program::sanitize(title)?;
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| ellipsize(clean, MAX_PROGRAM_TITLE))
+}
+
+/// Title to show for a session (tab capsule and pane header): the title its program reported
+/// through OSC 7501 (`program`, see [`program_label`]), else an agent's own (OSC) title with
+/// leading spinner/status glyphs stripped, else [`session_name`].
+pub fn display_title(info: Option<&SessionInfo>, program: Option<&str>, shell: &str) -> String {
+    if let Some(label) = program.and_then(program_label) {
+        return label;
+    }
     if let Some(info) = info.filter(|i| i.status.agent.is_some()) {
         let title = strip_status_glyphs(info.title.as_deref().unwrap_or(""));
         if !title.is_empty() {
@@ -684,22 +700,66 @@ mod tests {
     #[test]
     fn agent_uses_trimmed_osc_title() {
         let i = info(Some("⠋ Fix quota bars "), Some(AgentKind::Claude));
-        assert_eq!(display_title(Some(&i), "zsh"), "Fix quota bars");
+        assert_eq!(display_title(Some(&i), None, "zsh"), "Fix quota bars");
     }
 
     #[test]
     fn shell_keeps_last_path_component() {
         let i = info(Some("user@host:~/src/22nd"), None);
-        assert_eq!(display_title(Some(&i), "zsh"), "22nd");
+        assert_eq!(display_title(Some(&i), None, "zsh"), "22nd");
     }
 
     #[test]
     fn empty_agent_title_falls_back_to_session_name() {
         for t in [None, Some(""), Some("  "), Some("⠋")] {
             let i = info(t, Some(AgentKind::Codex));
-            assert_eq!(display_title(Some(&i), "zsh"), "codex", "{t:?}");
+            assert_eq!(display_title(Some(&i), None, "zsh"), "codex", "{t:?}");
         }
-        assert_eq!(display_title(None, "zsh"), "zsh");
+        assert_eq!(display_title(None, None, "zsh"), "zsh");
+    }
+
+    #[test]
+    fn program_title_beats_the_osc_title_and_the_fallback() {
+        let agent = info(Some("⠋ Fix quota bars"), Some(AgentKind::Claude));
+        let shell = info(Some("user@host:~/src/22nd"), None);
+        let prog = Some(" Refactor the tab bar ");
+        assert_eq!(
+            display_title(Some(&agent), prog, "zsh"),
+            "Refactor the tab bar"
+        );
+        assert_eq!(
+            display_title(Some(&shell), prog, "zsh"),
+            "Refactor the tab bar"
+        );
+        assert_eq!(display_title(None, prog, "zsh"), "Refactor the tab bar");
+    }
+
+    #[test]
+    fn unusable_program_title_falls_through() {
+        let agent = info(Some("Fix quota bars"), Some(AgentKind::Claude));
+        // Blank, or refused by the 7501 sanitizer (controls, line separators): the OSC title.
+        for t in ["", "   ", "a\u{1b}[31mb", "one\ntwo", "fake\u{2028}line"] {
+            assert_eq!(
+                display_title(Some(&agent), Some(t), "zsh"),
+                "Fix quota bars",
+                "{t:?}"
+            );
+        }
+        assert_eq!(display_title(None, Some(" "), "zsh"), "zsh");
+    }
+
+    #[test]
+    fn program_title_is_cleaned_and_bounded() {
+        // Bidi overrides and invisible characters go, as in a 7501 report.
+        assert_eq!(
+            program_label("\u{202E}evil\u{200B} name").as_deref(),
+            Some("evil name")
+        );
+        let long = "x".repeat(1000);
+        let label = program_label(&long).unwrap();
+        assert_eq!(label.chars().count(), MAX_PROGRAM_TITLE);
+        assert!(label.ends_with('…'));
+        assert_eq!(program_label(" \u{200B} "), None);
     }
 
     #[test]

@@ -254,6 +254,17 @@ impl WorkspaceCore {
         })
     }
 
+    /// The title session `id`'s program reported (OSC 7501 `title`, raw; with
+    /// `Features::program_status` only). It lives as long as the folded view carries it: a
+    /// live root the shell's prompt or the child's exit drops takes its title along, a Done or
+    /// Error root keeps it.
+    pub fn program_title(&self, id: SessionId) -> Option<&str> {
+        if !self.features.program_status {
+            return None;
+        }
+        self.program.views.get(&id)?.title.as_deref()
+    }
+
     /// Panes per program phase for the Dock badge and Activity, in the order of the notify
     /// matrix rows: `[blocked, error, done-unseen, working]`. Not `status_counts`: that one is
     /// the status line's `StatusCounts`, unchanged for egui.
