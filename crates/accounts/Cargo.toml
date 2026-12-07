@@ -12,6 +12,10 @@ twenty2nd-os = { path = "../os" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` for the temp file `write_if_changed` creates.
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.27"
 twenty2nd-term = { path = "../term" }
