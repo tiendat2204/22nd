@@ -486,10 +486,11 @@ impl<P: PtyPort> Drop for OnExit<P> {
 /// when every sender is gone, or once the pipe stops accepting writes.
 fn write_loop(mut w: impl Write, input: Receiver<WriterMsg>) {
     for msg in input {
-        let WriterMsg::Bytes(bytes) = msg else {
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
             return;
         };
-        if w.write_all(&bytes).and_then(|()| w.flush()).is_err() {
+        if w.write_all(bytes).and_then(|()| w.flush()).is_err() {
             return;
         }
     }

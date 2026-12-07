@@ -6,7 +6,7 @@
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -170,9 +170,75 @@ pub(crate) type EventHook = Box<dyn Fn(TermEvent) + Send + Sync>;
 
 /// Commands for the writer thread.
 pub(crate) enum WriterMsg {
+    /// Input (from the user or the app): never dropped.
     Bytes(Vec<u8>),
+    /// A reply the terminal generated itself (device reports, colour queries, the 7501
+    /// feature reply); see [`ReplyQueue`].
+    Reply(Reply),
     /// Finish: everything queued before this has been written.
     Stop,
+}
+
+impl WriterMsg {
+    /// The bytes to write; `None` for [`Stop`](WriterMsg::Stop).
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            WriterMsg::Bytes(b) => Some(b),
+            WriterMsg::Reply(r) => Some(&r.bytes),
+            WriterMsg::Stop => None,
+        }
+    }
+}
+
+/// Self-generated reply bytes allowed to wait for the writer at once. A program that keeps
+/// asking (device reports, the 7501 feature query) and never reads its input gets no more
+/// replies past this, so the writer queue cannot grow without bound.
+pub(crate) const MAX_PENDING_REPLY_BYTES: usize = 64 * 1024;
+
+/// One queued reply; counted in its queue's pending bytes until dropped (written, or dropped
+/// with the writer's queue).
+pub(crate) struct Reply {
+    bytes: Vec<u8>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes.len(), Ordering::AcqRel);
+    }
+}
+
+/// Sends replies the terminal generates to the writer, at most [`MAX_PENDING_REPLY_BYTES`]
+/// waiting at once (the rest are dropped). User input never counts against it.
+#[derive(Clone)]
+pub(crate) struct ReplyQueue {
+    input: Sender<WriterMsg>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl ReplyQueue {
+    pub(crate) fn new(input: Sender<WriterMsg>) -> ReplyQueue {
+        ReplyQueue {
+            input,
+            pending: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Queue `bytes`; `false` when dropped (over the cap, or the writer is gone). Never
+    /// blocks, so it is safe under the `Term` lock.
+    pub(crate) fn send(&self, bytes: Vec<u8>) -> bool {
+        let len = bytes.len();
+        if self.pending.load(Ordering::Acquire).saturating_add(len) > MAX_PENDING_REPLY_BYTES {
+            return false;
+        }
+        self.pending.fetch_add(len, Ordering::AcqRel);
+        let reply = Reply {
+            bytes,
+            pending: Arc::clone(&self.pending),
+        };
+        // On failure the reply comes back inside the error and is dropped, uncounting it.
+        self.input.send(WriterMsg::Reply(reply)).is_ok()
+    }
 }
 
 /// Forwards bytes the terminal wants written back to the PTY (e.g. device-attribute replies)
@@ -182,7 +248,7 @@ pub(crate) enum WriterMsg {
 /// `Term` lock and must not block.
 #[derive(Clone)]
 pub(crate) struct EventProxy {
-    input: Sender<WriterMsg>,
+    replies: ReplyQueue,
     title: Arc<Mutex<Option<String>>>,
     hook: Arc<Mutex<Option<EventHook>>>,
 }
@@ -218,7 +284,7 @@ impl EventListener for EventProxy {
             }
             _ => return,
         };
-        let _ = self.input.send(WriterMsg::Bytes(reply.into_bytes()));
+        self.replies.send(reply.into_bytes());
     }
 }
 
@@ -281,6 +347,9 @@ pub(crate) struct Parts {
     pub(crate) term: Arc<Mutex<Term<EventProxy>>>,
     pub(crate) input: Sender<WriterMsg>,
     pub(crate) input_rx: Receiver<WriterMsg>,
+    /// The terminal's own replies (shared with its event proxy).
+    #[cfg(unix)]
+    pub(crate) replies: ReplyQueue,
     pub(crate) title: Arc<Mutex<Option<String>>>,
     pub(crate) hook: Arc<Mutex<Option<EventHook>>>,
 }
@@ -293,8 +362,9 @@ impl Parts {
         let (input, input_rx) = mpsc::channel::<WriterMsg>();
         let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let hook: Arc<Mutex<Option<EventHook>>> = Arc::new(Mutex::new(None));
+        let replies = ReplyQueue::new(input.clone());
         let (term, restored_title) = make_term(EventProxy {
-            input: input.clone(),
+            replies: replies.clone(),
             title: Arc::clone(&title),
             hook: Arc::clone(&hook),
         })?;
@@ -303,6 +373,8 @@ impl Parts {
             term: Arc::new(Mutex::new(term)),
             input,
             input_rx,
+            #[cfg(unix)]
+            replies,
             title,
             hook,
         })
@@ -390,6 +462,10 @@ pub(crate) fn parse_loop_with<S: Scan>(
                 search::advance_counted(&mut parser, &mut term, &chunk[done..], &scrolled, piece);
                 drop(term);
                 scan.chunk_done();
+                // A flood of tiny sequences must not pin a large buffer.
+                if events.capacity() > 1024 {
+                    events.shrink_to(1024);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 search::count_scrolled(&mut lock(&term), &scrolled, |t| parser.stop_sync(t))
@@ -498,6 +574,9 @@ impl Tracked {
     }
 
     /// Live records end, as on exit (a foreground program ended without a prompt mark).
+    /// Not sticky, unlike [`on_exit`](Self::on_exit): a live report the program wrote just
+    /// before it ended, still in flight, brings its record back. Callers that act on a
+    /// foreground change should do so after a quiet moment, or accept that.
     pub(crate) fn drop_live(&mut self) {
         self.records.on_exit();
         self.dirty = true;
@@ -523,7 +602,7 @@ impl Tracked {
 pub(crate) struct OscTracking {
     pub(crate) scanner: OscScanner,
     pub(crate) tracked: Arc<Mutex<Tracked>>,
-    pub(crate) input: Sender<WriterMsg>,
+    pub(crate) replies: ReplyQueue,
 }
 
 #[cfg(unix)]
@@ -536,8 +615,9 @@ impl Scan for OscTracking {
 
     fn apply(&mut self, event: ScanEvent, _: &Term<EventProxy>, _: &AtomicU64) {
         if let Some(reply) = lock(&self.tracked).apply(event) {
-            // After the replies the `Term` queued for the bytes before the query.
-            let _ = self.input.send(WriterMsg::Bytes(reply.to_vec()));
+            // After the replies the `Term` queued for the bytes before the query, and bounded
+            // with them.
+            self.replies.send(reply.to_vec());
         }
     }
 
@@ -672,7 +752,7 @@ mod tests {
         let scan = OscTracking {
             scanner: OscScanner::new(),
             tracked: Arc::clone(&tracked),
-            input,
+            replies: ReplyQueue::new(input),
         };
         run_loop(
             &[b"\x1b]7501;?\x07\x1b]7501;state=working:msg=G1s2bg==\x07\x1b]7501;?\x1b\\"],
@@ -680,15 +760,51 @@ mod tests {
         );
         let replies: Vec<Vec<u8>> = replies
             .try_iter()
-            .filter_map(|m| match m {
-                WriterMsg::Bytes(b) => Some(b),
-                WriterMsg::Stop => None,
-            })
+            .filter_map(|m| m.bytes().map(<[u8]>::to_vec))
             .collect();
         assert_eq!(replies, [QUERY_REPLY.to_vec(), QUERY_REPLY.to_vec()]);
         let mut t = lock(&tracked);
         assert_eq!(t.view(), None, "a report with a control char is dropped");
         assert!(t.take_notices().is_empty());
+    }
+
+    /// Nothing drains the writer: 100k feature queries queue at most the cap's worth of
+    /// replies, and so do 100k cursor position requests answered by the `Term` itself.
+    #[cfg(unix)]
+    #[test]
+    fn replies_are_bounded_while_the_writer_is_stuck() {
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
+        let (input, rx) = mpsc::channel();
+        let scan = OscTracking {
+            scanner: OscScanner::new(),
+            tracked,
+            replies: ReplyQueue::new(input),
+        };
+        let queries = b"\x1b]7501;?\x07".repeat(100_000);
+        run_loop(&[&queries], scan);
+        let n = rx
+            .try_iter()
+            .filter(|m| matches!(m, WriterMsg::Reply(_)))
+            .count();
+        assert!(n > 0);
+        assert!(
+            n <= MAX_PENDING_REPLY_BYTES / QUERY_REPLY.len(),
+            "{n} replies"
+        );
+
+        let dsr = b"\x1b[6n".repeat(100_000);
+        let parts = run_loop(&[&dsr], PreScan(|_: &[u8]| {}));
+        let replies: Vec<WriterMsg> = parts.input_rx.try_iter().collect();
+        let bytes: usize = replies
+            .iter()
+            .filter_map(|m| m.bytes())
+            .map(<[u8]>::len)
+            .sum();
+        assert!(!replies.is_empty());
+        assert!(bytes <= MAX_PENDING_REPLY_BYTES, "{bytes} bytes");
+        // Written (here: dropped) replies free their room again.
+        drop(replies);
+        assert!(parts.replies.send(b"x".to_vec()));
     }
 
     #[cfg(unix)]

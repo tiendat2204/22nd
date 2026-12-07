@@ -596,7 +596,7 @@ impl Session {
             let scan = OscTracking {
                 scanner: OscScanner::new(),
                 tracked: Arc::clone(&tracked),
-                input: parts.input.clone(),
+                replies: parts.replies.clone(),
             };
             move || parse_loop_with(chunk_rx, term, wakeup, scrolled, scan)
         })
@@ -923,9 +923,9 @@ impl Drop for Session {
 /// every sender is gone, on the stop pipe, or once the PTY stops accepting writes.
 fn write_loop(fd: OwnedFd, stop: &StopPipe, input: Receiver<WriterMsg>) {
     for msg in input {
-        let bytes = match msg {
-            WriterMsg::Bytes(b) => b,
-            WriterMsg::Stop => return,
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
+            return;
         };
         let mut off = 0;
         while off < bytes.len() {
@@ -1055,10 +1055,10 @@ mod tests {
             .prefix("22nd-reply-")
             .tempdir_in("/tmp")
             .expect("tempdir");
-        // `min 0 time 20`: a read returns what is there, or nothing after 2 s of quiet, which
+        // `min 0 time 50`: a read returns what is there, or nothing after 5 s of quiet, which
         // ends `dd`.
         let s = sh_in(
-            r"stty raw -echo min 0 time 20; printf '\033]7501;?\033\\\033]7501;state=working:msg=G1s2bg==\007'; dd bs=1 count=4096 of=R 2>/dev/null; : > done; read -r x",
+            r"stty raw -echo min 0 time 50; printf '\033]7501;?\033\\\033]7501;state=working:msg=G1s2bg==\007'; dd bs=1 count=4096 of=R 2>/dev/null; : > done; read -r x",
             Some(dir.path()),
         );
         wait_until("the child to finish reading", || {
@@ -1166,9 +1166,10 @@ mod tests {
     #[test]
     fn report_gen_bumps_only_on_change() {
         let s = sh(
-            r"printf '\033]7501;state=working\007'; read -r x; printf '\033]7501;state=working\007\033]9;hi\007\033]133;B\007X'; read -r x; printf '\033]7;file:///tmp/g\007'; read -r x",
+            r"read -r x; printf '\033]7501;state=working\007'; read -r x; printf '\033]7501;state=working\007\033]9;hi\007\033]133;B\007X'; read -r x; printf '\033]7;file:///tmp/g\007'; read -r x",
         );
-        assert_eq!(s.report_gen(), 0);
+        assert_eq!(s.report_gen(), 0, "nothing printed before the first line");
+        s.write(b"\n").unwrap();
         wait_until("working", || state(&s) == Some(ProgramState::Working));
         let g = s.report_gen();
         assert_eq!(g, 1);
