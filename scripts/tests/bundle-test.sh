@@ -44,11 +44,18 @@ chk NSSupportsAutomaticGraphicsSwitching true
 chk NSHumanReadableCopyright "MIT License"
 pass plist_keys
 
-pkg="$(cd "$ROOT" && source ~/.cargo/env 2>/dev/null; cargo pkgid -p twenty2nd)"
+pkg="$(cd "$ROOT" && source ~/.cargo/env 2>/dev/null; cargo pkgid -p twenty2nd-core)"
 ver="${pkg##*[@#]}"
 chk CFBundleShortVersionString "$ver"
 chk CFBundleVersion "$ver"
 pass version_matches_cargo
+
+# the three crates a bundle can come from carry one version (bundle.sh stamps core's)
+crate_version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | head -n1; }
+for f in crates/app/Cargo.toml crates/app-gpui/Cargo.toml; do
+  [ "$(crate_version "$ROOT/$f")" = "$ver" ] || fail versions_in_step "$f is $(crate_version "$ROOT/$f"), core is $ver"
+done
+pass versions_in_step
 
 L="$APP/Contents/Resources/licenses"
 [ -s "$L/LICENSE" ] && [ -s "$L/OFL-IBMPlexMono.txt" ] || fail licences_copied "missing"

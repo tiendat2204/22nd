@@ -63,7 +63,9 @@ for f in "$APP_SRC" "$DAEMON_SRC"; do
 done
 [ -f "$ICON" ] || die "missing icon: $ICON"
 
-PKG="$(cd "$ROOT" && cargo pkgid -p twenty2nd)"
+# One version for both frontends: the shared core crate's (bundle-test checks that the app
+# crates carry the same one).
+PKG="$(cd "$ROOT" && cargo pkgid -p twenty2nd-core)"
 VERSION="${PKG##*[@#]}"
 [ -n "$VERSION" ] || die "cannot derive version from '$PKG'"
 
