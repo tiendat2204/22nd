@@ -114,12 +114,13 @@ pub struct ShellServices {
 impl Global for ShellServices {}
 
 impl ShellServices {
-    /// The app's: accounts, `curl`, and the platform's notifier.
+    /// The app's: accounts, `curl`, and the platform's notifier (G3: `notify_mac`).
     pub fn production() -> ShellServices {
         ShellServices {
             accounts: true,
             updates: Arc::new(update_check::CurlSource::default()),
-            notify: Rc::new(NotifyGlue::start),
+            // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
+            notify: Rc::new(crate::notify_mac::start_glue),
         }
     }
 
@@ -497,6 +498,9 @@ impl Shell {
         // Rex adopt (G3): a notification click wakes the pump, which delivers it.
         let mut pump = Pump::default();
         pump.clicks = crate::notify_mac::Clicks::new(waker.clone());
+        // G3: the platform's notification clicks go to the bridge; sounds to the speaker.
+        crate::notify_mac::listen(&pump.clicks, cx);
+        pump.sounds = crate::sound::Player::for_app(cx);
         Shell {
             core,
             views: HashMap::new(),

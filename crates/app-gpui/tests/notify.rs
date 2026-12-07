@@ -1,0 +1,264 @@
+//! G3: native notifications and sounds through the whole app. A click is the platform's
+//! response (the test platform's `simulate_system_notification_response`: the delegate's
+//! input), routed by the pump; nothing here posts a real notification or plays a real sound.
+
+mod support;
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::SystemNotificationResponse;
+use support::Harness;
+use twenty2nd_core::commands::Command;
+use twenty2nd_core::notify::fakes::{self, SharedNotifier};
+use twenty2nd_core::notify::NotifyGlue;
+use twenty2nd_core::prefs::update_check::NoSource;
+use twenty2nd_gpui::notify_mac::{self, UnNotifier};
+use twenty2nd_gpui::shell::ShellServices;
+use twenty2nd_gpui::sound::{SoundOut, Sounds};
+use twenty2nd_notify::{FakeNotifier, Notification, Notifier, NotifyConfig, NullPower, Reason};
+use twenty2nd_proto::{ProgramState, ProgramView, SessionId, SessionReport};
+
+const APP: &str = "/r/app";
+const APP_X: &str = "/r/app-x";
+
+fn wait_sessions(h: &mut Harness, n: usize) {
+    h.wait_core("the shells", |c| {
+        c.pending_spawns.is_empty() && c.infos.len() == n
+    });
+    h.settle();
+}
+
+fn focused(h: &mut Harness) -> Option<SessionId> {
+    h.core(|c| c.focused_session_now())
+}
+
+fn selected(h: &mut Harness) -> Option<String> {
+    h.core(|c| {
+        c.layout
+            .selected
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+/// `/r/app` with two panes (`[a, b]`, `a` focused), then `/r/app-x` selected (its own shell)
+/// and the window in the background.
+fn two_panes_then_away(h: &mut Harness) -> (SessionId, SessionId) {
+    h.open_rig();
+    let a = focused(h).expect("the first shell");
+    h.command(Command::SplitRight);
+    wait_sessions(h, 2);
+    let b = focused(h).expect("the split's shell");
+    assert_ne!(a, b);
+    h.command(Command::FocusPrevPane);
+    h.settle();
+    assert_eq!(focused(h), Some(a));
+    h.command(Command::NextWorktree);
+    h.wait_core("app-x selected", |c| {
+        c.layout.selected.as_deref() == Some(Path::new(APP_X)) && c.pending_spawns.is_empty()
+    });
+    h.settle();
+    h.set_window_active(false);
+    assert_eq!(h.active_window(), None);
+    (a, b)
+}
+
+/// The user clicks a notification posted with `tag`.
+fn click(h: &mut Harness, tag: String) {
+    h.test_cx()
+        .simulate_system_notification_response(SystemNotificationResponse {
+            tag: tag.into(),
+            action_id: None,
+        });
+    h.settle();
+}
+
+/// Review Focus 3: a click in the current epoch opens exactly its pane (worktree, group,
+/// tab, pane) and brings the window to the front; nothing is typed into a PTY.
+#[test]
+fn click_focuses_pane_and_brings_window_front() {
+    let mut h = Harness::new();
+    let (_a, b) = two_panes_then_away(&mut h);
+    let main = h.main_handle().unwrap();
+    let writes = h.backend().calls().len();
+    click(&mut h, notify_mac::tag(1, b, APP));
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    assert_eq!(focused(&mut h), Some(b));
+    assert_eq!(h.active_window(), Some(main), "the window came forward");
+    let typed = h.backend().calls()[writes..]
+        .iter()
+        .any(|c| matches!(c, twenty2nd_core::fake_backend::Call::Write(..)));
+    assert!(!typed, "a click never types into a PTY");
+}
+
+/// A click on a notification from another daemon epoch: the id may name another session
+/// now, so only its worktree is selected.
+#[test]
+fn click_from_other_epoch_only_selects_worktree() {
+    let mut h = Harness::new();
+    let (a, b) = two_panes_then_away(&mut h);
+    click(&mut h, notify_mac::tag(2, b, APP));
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    assert_eq!(
+        focused(&mut h),
+        Some(a),
+        "the pane focus is the worktree's own"
+    );
+}
+
+/// A click for a pane closed since: its worktree is selected, nothing else.
+#[test]
+fn click_for_closed_pane_selects_worktree() {
+    let mut h = Harness::new();
+    let (a, b) = two_panes_then_away(&mut h);
+    // Close `b`, back in `/r/app`, then go away again.
+    h.command(Command::PrevWorktree);
+    h.settle();
+    h.core_mut(|c| c.focus_session(b));
+    h.command(Command::ClosePane);
+    h.wait_core("b closed", |c| {
+        !c.layout
+            .worktrees
+            .values()
+            .flat_map(|w| w.groups())
+            .flat_map(|g| g.tabs.iter().flat_map(|t| t.leaves()))
+            .any(|(_, s)| s == b)
+    });
+    h.command(Command::NextWorktree);
+    h.wait_core("app-x selected", |c| {
+        c.layout.selected.as_deref() == Some(Path::new(APP_X))
+    });
+    h.settle();
+    click(&mut h, notify_mac::tag(1, b, APP));
+    assert_eq!(selected(&mut h).as_deref(), Some(APP));
+    assert_eq!(focused(&mut h), Some(a));
+}
+
+/// A click whose tag is not ours (or a worktree no longer known) changes nothing.
+#[test]
+fn click_with_a_foreign_tag_changes_nothing() {
+    let mut h = Harness::new();
+    let (_a, b) = two_panes_then_away(&mut h);
+    click(&mut h, "something-else".into());
+    // A session no pane shows, in a worktree the workspace does not know.
+    click(&mut h, notify_mac::tag(1, b + 1000, "/r/gone"));
+    assert_eq!(selected(&mut h).as_deref(), Some(APP_X));
+}
+
+/// What the bundled notifier posts reaches the platform from the pump (the main thread),
+/// tagged with its session, the current epoch and its worktree; a click on it opens the pane.
+#[test]
+fn bundled_notifier_posts_through_the_pump() {
+    let mut h = Harness::new();
+    let (_a, b) = two_panes_then_away(&mut h);
+    h.test_cx()
+        .update(|cx| cx.set_app_identity("app.22nd.test", "22nd"));
+    let n = Notification {
+        session: b,
+        worktree: APP.into(),
+        title: "app \u{202E}blocked".into(),
+        body: "Allow Bash?".into(),
+        reason: Reason::Waiting,
+        banner: true,
+    };
+    // The delivery worker's call (any thread).
+    std::thread::spawn(move || UnNotifier::new().notify(&n).unwrap())
+        .join()
+        .unwrap();
+    h.settle();
+    let posted = h.test_cx().delivered_system_notifications();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].tag.as_ref(), notify_mac::tag(1, b, APP));
+    assert_eq!(posted[0].title.as_ref(), "app blocked", "sanitized");
+    assert_eq!(posted[0].body.as_ref(), "Allow Bash?");
+    click(&mut h, posted[0].tag.to_string());
+    assert_eq!(focused(&mut h), Some(b));
+}
+
+/// Sounds the speaker was asked for.
+#[derive(Default)]
+struct Heard(RefCell<Vec<&'static str>>);
+
+impl SoundOut for Heard {
+    fn play(&self, name: &'static str) {
+        self.0.borrow_mut().push(name);
+    }
+}
+
+fn report(state: ProgramState, msg: Option<&str>) -> SessionReport {
+    SessionReport {
+        program: Some(ProgramView {
+            state,
+            kind: None,
+            progress: None,
+            app: Some("claude".into()),
+            title: None,
+            msg: msg.map(str::to_owned),
+        }),
+        cwd: None,
+    }
+}
+
+/// The app with `config`'s notifications (a fake notifier) and a recording speaker; the
+/// shell in `/r/app` reports Working, then Blocked while `/r/app-x` is selected.
+fn blocked_in_background(config: NotifyConfig) -> (Harness, Arc<FakeNotifier>, Rc<Heard>) {
+    let mut h = Harness::new();
+    let notifier = Arc::new(FakeNotifier::default());
+    let heard = Rc::new(Heard::default());
+    let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
+        config,
+        None,
+        Box::new(SharedNotifier(Arc::clone(&notifier))),
+        Box::new(NullPower),
+    ))));
+    let out: Rc<dyn SoundOut> = heard.clone();
+    h.app(move |cx| {
+        cx.set_global(ShellServices {
+            accounts: false,
+            updates: Arc::new(NoSource),
+            notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+        });
+        cx.set_global(Sounds(out));
+    });
+    h.open_rig();
+    let id = focused(&mut h).unwrap();
+    h.backend()
+        .set_report(id, report(ProgramState::Working, None));
+    h.settle();
+    h.command(Command::NextWorktree);
+    h.wait_core("app-x selected", |c| {
+        c.layout.selected.as_deref() == Some(Path::new(APP_X)) && c.pending_spawns.is_empty()
+    });
+    h.set_window_active(false);
+    h.settle();
+    h.backend()
+        .set_report(id, report(ProgramState::Blocked, Some("Allow Bash?")));
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        h.advance_synced(Duration::from_millis(500));
+    }
+    (h, notifier, heard)
+}
+
+/// The default matrix plays nothing (the banner still goes out).
+#[test]
+fn no_sound_when_matrix_off() {
+    let (_h, notifier, heard) = blocked_in_background(NotifyConfig::default());
+    assert_eq!(fakes::wait_sent(&notifier, 1), 1, "the banner went out");
+    assert!(heard.0.borrow().is_empty(), "{:?}", heard.0.borrow());
+}
+
+/// With Blocked's sound on, the block plays "Ping" once.
+#[test]
+fn blocked_plays_ping_once_when_matrix_on() {
+    let mut config = NotifyConfig::default();
+    config.matrix.blocked.sound = true;
+    let (mut h, notifier, heard) = blocked_in_background(config);
+    assert_eq!(fakes::wait_sent(&notifier, 1), 1);
+    h.settle();
+    assert_eq!(*heard.0.borrow(), ["Ping"]);
+}
