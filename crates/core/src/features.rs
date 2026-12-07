@@ -19,7 +19,8 @@ pub struct Features {
     pub undo_close: bool,
     /// A daemon restart or a reboot rebuilds the saved layout with fresh shells.
     pub rebuild_layout: bool,
-    /// The launcher lists settings and every command.
+    /// The launcher lists settings and every command, and runs the palette-only ones
+    /// (Balance Splits, Split Best Fit).
     pub full_palette: bool,
     /// ⌘↑ / ⌘↓ jump between shell prompts.
     pub prompt_jumps: bool,
@@ -27,6 +28,8 @@ pub struct Features {
     pub focus_history: bool,
     /// ⌘. shows the Activity list in the sidebar.
     pub activity: bool,
+    /// `keybindings.json` rebinds the shortcuts; the palette's Reload Keybindings reads it.
+    pub keybindings: bool,
 }
 
 impl Features {
@@ -42,6 +45,7 @@ impl Features {
         prompt_jumps: false,
         focus_history: false,
         activity: false,
+        keybindings: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -56,6 +60,7 @@ impl Features {
         prompt_jumps: true,
         focus_history: true,
         activity: true,
+        keybindings: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -67,6 +72,9 @@ impl Features {
             Command::ToggleActivity => self.activity,
             Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
             Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            // Palette-only: reachable from the full palette alone.
+            Command::BalanceSplits | Command::SplitBestFit => self.full_palette,
+            Command::ReloadKeybindings => self.keybindings,
             Command::MuteTab | Command::MarkTabUnread => self.program_status,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
@@ -95,7 +103,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..10)
+        let singles: Vec<Features> = (0..11)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -109,6 +117,7 @@ mod tests {
                     &mut f.prompt_jumps,
                     &mut f.focus_history,
                     &mut f.activity,
+                    &mut f.keybindings,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

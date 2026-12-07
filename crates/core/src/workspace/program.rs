@@ -128,9 +128,11 @@ impl WorkspaceCore {
             .map(|(p, s)| (s, p.0))
             .collect();
         if self.program.epoch != self.epoch {
-            // Other ids from now on: nothing carries over.
+            // Other ids from now on: nothing carries over. (Mute is cleared by
+            // `on_new_epoch` itself, so a tab muted before the first report stays muted.)
             self.program = ProgramTrack {
                 epoch: self.epoch,
+                muted: std::mem::take(&mut self.program.muted),
                 ..ProgramTrack::default()
             };
         }
@@ -216,9 +218,7 @@ impl WorkspaceCore {
         }
         let track = &mut self.program;
         let done = |views: &HashMap<SessionId, ProgramView>, id: &SessionId| {
-            views
-                .get(id)
-                .is_some_and(|v| v.state == ProgramState::Done)
+            views.get(id).is_some_and(|v| v.state == ProgramState::Done)
         };
         track.done_seen.retain(|id| done(&track.views, id));
         track

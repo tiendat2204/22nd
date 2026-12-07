@@ -54,6 +54,12 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Even out the focused tab's split ratios (palette-only).
+    BalanceSplits,
+    /// Split the focused pane across its longer side (palette-only; Rex binds ⌘↩).
+    SplitBestFit,
+    /// Read `keybindings.json` again (F4; palette only, no chord).
+    ReloadKeybindings,
     /// Mute the focused tab's notifications, sounds and badge count, or unmute it (palette
     /// only; the palette says "Unmute tab" while it is muted).
     MuteTab,
@@ -108,6 +114,9 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::BalanceSplits,
+    Command::SplitBestFit,
+    Command::ReloadKeybindings,
     Command::MuteTab,
     Command::MarkTabUnread,
 ];
@@ -143,6 +152,9 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::BalanceSplits, "Balance splits"),
+    (Command::SplitBestFit, "Split pane best fit"),
+    (Command::ReloadKeybindings, "Reload keybindings"),
     (Command::MuteTab, "Mute tab"),
     (Command::MarkTabUnread, "Mark tab as unread"),
 ];
@@ -154,7 +166,7 @@ pub const UNMUTE_TAB: &str = "Unmute tab";
 pub fn hint(p: Platform, c: Command) -> &'static str {
     match p {
         Platform::Mac => match c {
-            Command::NewTab | Command::SelectTab(_) => "",
+            Command::NewTab | Command::SelectTab(_) | Command::ReloadKeybindings => "",
             Command::CloseTab => "⌘⇧W",
             Command::ClosePane => "⌘W",
             Command::SplitRight => "⌘D",
@@ -186,7 +198,10 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
-            Command::MuteTab | Command::MarkTabUnread => "",
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::MuteTab
+            | Command::MarkTabUnread => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -221,6 +236,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::NextPrompt
             | Command::NavigateBack
             | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::ReloadKeybindings
             | Command::MuteTab
             | Command::MarkTabUnread => "",
         },
@@ -436,7 +454,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     };
     Some(match p {
         Platform::Mac => match c {
-            Command::NewTab => return None,
+            Command::NewTab | Command::ReloadKeybindings => return None,
             Command::OpenLauncher => (Key::T, cmd),
             Command::NewClaudeTab => (Key::T, with(cmd, true, false)),
             Command::NewCodexTab => (Key::C, with(cmd, true, false)),
@@ -469,7 +487,10 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
-            Command::MuteTab | Command::MarkTabUnread => return None,
+            Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::MuteTab
+            | Command::MarkTabUnread => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -505,6 +526,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::NextPrompt
             | Command::NavigateBack
             | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit
+            | Command::ReloadKeybindings
             | Command::MuteTab
             | Command::MarkTabUnread => return None,
         },
@@ -1293,15 +1317,7 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        // The rest are palette-only: no chord, no hint, on either platform.
-        for &c in GPUI_ONLY {
-            if !want.iter().any(|(w, _)| *w == c) {
-                assert_eq!((chord_for(M, c), chord_for(W, c)), (None, None), "{c:?}");
-                assert_eq!((hint(M, c), hint(W, c)), ("", ""), "{c:?}");
-            }
-        }
-        let palette_only = [Command::MuteTab, Command::MarkTabUnread];
-        assert_eq!(want.len() + palette_only.len(), GPUI_ONLY.len());
+        assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");
@@ -1313,7 +1329,25 @@ mod gpui_only_tests {
             assert_eq!(view_key_on(M, chord.0, chord.1), None, "{c:?}");
         }
         assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
+        // Palette-only: no chord and no hint on either platform.
+        for c in PALETTE_ONLY {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            for p in [M, W] {
+                assert_eq!(chord_for(p, c), None, "{p:?} {c:?}");
+                assert_eq!(hint(p, c), "", "{p:?} {c:?}");
+            }
+        }
     }
+
+    /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
+    /// for the latter is the owner's call).
+    const PALETTE_ONLY: [Command; 5] = [
+        Command::BalanceSplits,
+        Command::SplitBestFit,
+        Command::ReloadKeybindings,
+        Command::MuteTab,
+        Command::MarkTabUnread,
+    ];
 
     #[test]
     fn listed_is_unchanged() {

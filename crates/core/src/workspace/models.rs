@@ -425,6 +425,10 @@ impl WorkspaceCore {
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }
+        // F4: what was wrong with `keybindings.json` (empty unless the gpui app loaded one).
+        if let Some(text) = self.keymap.warning() {
+            m.notices.push(Notice::Warning(text));
+        }
         m
     }
 
@@ -513,14 +517,19 @@ impl WorkspaceCore {
         self.sync_muted();
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
+        // Program phases are read first: a report that changed drops the phase the debounce
+        // held before `tick` polls it out (G10).
+        let facts = self.features.program_status.then(|| self.phase_facts());
+        if let Some(facts) = &facts {
+            self.notify.settle_phases(facts);
+        }
         let deadline = self
             .notify
             .tick_cached(now, focused, selected.as_deref(), window_focused);
-        if !self.features.program_status {
+        let Some(facts) = facts else {
             return deadline;
-        }
+        };
         // Program phases: notifications by the matrix, and the sound queue.
-        let facts = self.phase_facts();
         let phases = self
             .notify
             .tick_phases(now, &facts, focused, window_focused);

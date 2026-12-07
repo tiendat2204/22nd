@@ -95,6 +95,7 @@ fn login_flow_spawns_shell_and_types_command() {
         &account("work"),
         cwd,
         &tag_of(cwd),
+        Vec::new(),
     )
     .unwrap();
     let spec = lock(&backend.specs)[0].clone();
@@ -119,6 +120,7 @@ fn login_flow_spawns_shell_and_types_command() {
         &account("side"),
         cwd,
         &tag_of(cwd),
+        Vec::new(),
     )
     .unwrap();
     assert_eq!(
@@ -146,6 +148,45 @@ fn log_in_opens_a_focused_tab_in_the_selected_worktree() {
     assert_eq!(bytes, b"TWENTY2ND_CLAUDE_ACCOUNT=work claude auth login\r");
     assert_eq!(wt.tabs().nth(before).unwrap().focused_session(), Some(id));
     assert_eq!(lock(&r.backend.specs).last().unwrap().tag, tag_of(&sel));
+}
+
+/// G17: a login tab gets the env every new tab gets (`feature_env`, `codex_hook_env`), so it has
+/// shell marks and agent hooks while the account logs in. Install is faked as done, so this runs
+/// on Windows too.
+#[test]
+fn login_tab_gets_the_new_tab_env() {
+    let (_dir, home) = temp_accounts();
+    let startup = Startup {
+        install: |_| Ok(()),
+        sync: |_| Ok(Vec::new()),
+    };
+    let mut r = Rig::started(rig_seeded(
+        memory_ws(),
+        Some(RigAccounts {
+            home,
+            startup,
+            login_path: None,
+        }),
+        |_, _| {},
+    ));
+    r.until(|c| c.accounts.source().installed_home().is_some());
+    r.core.set_features(crate::features::Features::GPUI);
+    crate::workspace::commands::lock_settings(&r.core.settings).codex_hook = true;
+    let mut want = r.core.feature_env();
+    want.extend(r.core.codex_hook_env());
+    assert!(
+        want.iter().any(|(k, _)| k == "TWENTY2ND_SHELL_MARKS")
+            && want.iter().any(|(k, _)| k == "TWENTY2ND_CODEX_HOOK"),
+        "{want:?}"
+    );
+    let backend = Arc::clone(&r.backend);
+    let before = lock(&backend.specs).len();
+    r.core.login_tab(Tool::Claude, account("work")).unwrap();
+    r.until(|_| lock(&backend.specs).len() > before);
+    let spec = lock(&backend.specs).last().unwrap().clone();
+    for (k, v) in &want {
+        assert_eq!(env_of(&spec, k), Some(v.as_str()), "{k} in the login tab");
+    }
 }
 
 #[cfg(unix)]

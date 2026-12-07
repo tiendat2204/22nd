@@ -838,6 +838,62 @@ fn palette_toggle_setting_then_activity_then_back() {
     assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
 }
 
+/// E3: Balance Splits and Split Best Fit, run from the palette (they have no chord) with a
+/// terminal holding the keyboard: no key reaches a PTY; Balance keeps the panes and the focus,
+/// Best Fit adds a pane that takes the focus and the typing.
+#[test]
+fn palette_only_pane_commands_type_nothing() {
+    let mut h = Harness::new();
+    let ids = three_shells(&mut h);
+    let focused = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    let tab = |h: &mut Harness| {
+        h.core_mut(|c| {
+            let body = c.focused_body();
+            c.active_tab_mut().map(|t| t.rects(body))
+        })
+        .expect("a tab")
+    };
+
+    // ⌘K, "balance splits", Enter: the three columns even out.
+    h.keys("cmd-k");
+    assert!(launcher_open(&mut h));
+    h.type_text("balance splits");
+    assert_eq!(
+        selected_target(&mut h),
+        Target::Command(Command::BalanceSplits)
+    );
+    h.keys("enter");
+    assert!(!launcher_open(&mut h), "a pick closes it");
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
+    assert_eq!(h.frame().panes.len(), 3);
+    assert_eq!(focused_session(&mut h), focused);
+    let widths: Vec<f32> = tab(&mut h).iter().map(|(_, r)| r.width()).collect();
+    for w in &widths {
+        assert!((w - widths[0]).abs() <= 16.0, "{widths:?}");
+    }
+
+    // ⌘K, "split pane best fit", Enter: a fourth pane, focused.
+    h.keys("cmd-k");
+    h.type_text("split pane best fit");
+    assert_eq!(
+        selected_target(&mut h),
+        Target::Command(Command::SplitBestFit)
+    );
+    h.keys("enter");
+    assert!(!launcher_open(&mut h));
+    wait_sessions(&mut h, 4);
+    assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
+    assert_eq!(h.frame().panes.len(), 4);
+    let new = focused_session(&mut h);
+    assert!(!ids.contains(&new), "the new pane has the focus");
+    let mark = h.backend().calls().len();
+    h.type_text("x");
+    wait_written(&mut h, mark, new, b"x");
+    assert_eq!(writes_since(&h, mark), vec![(new, b"x".to_vec())]);
+}
+
 /// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘]) pressed with a terminal holding the keyboard:
 /// each is a command, never PTY bytes. The prompt jumps ask the daemon; the terminal still
 /// types afterwards.
@@ -848,7 +904,23 @@ fn no_keys_reach_ptys_from_new_chords() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
-        let chord = chord_for(Platform::Mac, *c).expect("a Mac chord");
+        // The palette-only commands have no chord (`palette_only_pane_commands_type_nothing`
+        // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`); no other
+        // gpui-only command may lose its chord.
+        let Some(chord) = chord_for(Platform::Mac, *c) else {
+            assert!(
+                matches!(
+                    c,
+                    Command::BalanceSplits
+                        | Command::SplitBestFit
+                        | Command::ReloadKeybindings
+                        | Command::MuteTab
+                        | Command::MarkTabUnread
+                ),
+                "{c:?} lost its Mac chord"
+            );
+            continue;
+        };
         let ks = twenty2nd_gpui::keymap::keystroke(chord);
         h.keys(&ks);
         match c {

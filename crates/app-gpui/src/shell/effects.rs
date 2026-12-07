@@ -9,6 +9,7 @@
 //! - `settings_touched` → the settings' observers hear of it (a palette setting pick; the
 //!   core already refreshed its prefs and scheduled the save);
 //! - `focus_window` → the main window comes forward;
+//! - `keybindings` → the core's keymap is bound in place of the old one (F4);
 //! - `repaint` → draw again.
 
 use gpui::{Bounds, Context, Window};
@@ -62,6 +63,11 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     }
     if fx.focus_window {
         window.activate_window();
+    }
+    if fx.keybindings {
+        // SharedCore: the keymap is read inside `with`, bound outside it.
+        let keymap = shell.core.with(|c| std::sync::Arc::clone(&c.keymap));
+        crate::keymap::apply(keymap, cx);
     }
     // G7's `pending_launcher` is taken above; G8's `pending_changes` is taken by the
     // shell's render (`sync_changes`), which follows `core.changes_gen`.

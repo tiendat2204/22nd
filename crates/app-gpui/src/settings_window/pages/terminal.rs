@@ -1,11 +1,12 @@
-//! The Terminal page: font, contrast and cursor (egui's `settings_window/terminal.rs`).
+//! The Terminal page: font, contrast and cursor (egui's `settings_window/terminal.rs`), and the
+//! gpui-only Selection section (Copy on selection).
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
 };
 use twenty2nd_core::prefs::settings::CursorStyle;
-use twenty2nd_core::settings_nav::{font_hint, font_size_options};
+use twenty2nd_core::settings_nav::{font_hint, font_size_options, COPY_ON_SELECTION};
 use twenty2nd_design::theme::t;
 
 use super::{dropdown, owned, set, PageCx};
@@ -113,6 +114,16 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             None,
             s.cursor_blink,
             set(&store, |st, v| st.cursor_blink = v),
+        ));
+    });
+    section(p.rows, "Selection");
+    card(p.rows, |rows, c| {
+        c.push(toggle_row(
+            rows,
+            COPY_ON_SELECTION,
+            Some("Selecting text with the mouse copies it"),
+            s.copy_on_select,
+            set(&store, |st, v| st.copy_on_select = v),
         ));
     });
 }
