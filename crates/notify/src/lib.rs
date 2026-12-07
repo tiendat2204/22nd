@@ -13,4 +13,4 @@ pub use keepawake::{default_power, KeepAwake, NullPower, PowerBackend};
 #[cfg(target_os = "macos")]
 pub use notifier::OsascriptNotifier;
 pub use notifier::{default_notifier, FakeNotifier, Notifier, NullNotifier};
-pub use policy::{Context, Event, Notification, Policy, Reason};
+pub use policy::{Context, Event, Notification, Phase, Policy, Reason};
