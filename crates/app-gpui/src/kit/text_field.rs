@@ -186,6 +186,14 @@ impl TextField {
         self.buf.caret_at_end()
     }
 
+    /// Move the caret to the start, or (`end`) the end, ending a composition first.
+    pub fn caret_to(&mut self, end: bool, cx: &mut Context<Self>) {
+        self.end_ime();
+        let to = if end { self.buf.text.len() } else { 0 };
+        self.buf.move_to(to);
+        cx.notify();
+    }
+
     /// Commit an open composition where it was typed (on blur, or before a shortcut acts).
     pub fn end_composition(&mut self, cx: &mut Context<Self>) {
         if self.buf.marked.is_some() {

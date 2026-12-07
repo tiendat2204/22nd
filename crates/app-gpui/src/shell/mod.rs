@@ -445,17 +445,23 @@ impl Shell {
             },
         ));
         // A held key repeats its key-down, and gpui runs a binding before any key listener
-        // could see `is_held`. So a fire-once chord typed in this window is noted here (the
-        // interceptor runs before the bindings); its action then passes the key on, and
-        // `held_chord` (the root's capture listener, which sees `is_held`) runs it once.
+        // could see `is_held`. So a fire-once chord typed in this window is noted here; its
+        // action then passes the key on, and `held_chord` (the root's capture listener, which
+        // sees `is_held`) runs it once. This relies on two gpui invariants (rev ce8287d,
+        // `Window::dispatch_key_event`): keystroke interceptors run before the bindings are
+        // matched, and an action handler that propagates lets the key event go on to the key
+        // listeners, the root's capture listener first. The note is cleared at the end of the
+        // effect cycle, so it never outlives its key (a later menu command runs as usual).
         let chords = once_chords();
         let typed: Rc<Cell<Option<Command>>> = Rc::default();
         let main = window.window_handle();
         {
             let (chords, typed) = (chords.clone(), Rc::clone(&typed));
-            subs.push(cx.intercept_keystrokes(move |ev, window, _| {
+            subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
                 let c = chord_command(&chords, &ev.keystroke);
                 typed.set(c.filter(|_| window.window_handle() == main));
+                let typed = Rc::clone(&typed);
+                cx.defer(move |_| typed.set(None));
             }));
         }
         let desktop = Desktop::current(cx);

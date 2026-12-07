@@ -444,3 +444,118 @@ fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
         .iter()
         .any(|c| matches!(c, Call::Write(..))));
 }
+
+/// The field's ↑ / ↓ go to its start / end (egui's one-line field).
+#[test]
+fn up_and_down_in_the_field_go_to_its_start_and_end() {
+    let mut r = rig();
+    r.cmd_f();
+    r.h.type_text("ab");
+    r.h.keys("up");
+    r.h.type_text("x");
+    assert_eq!(r.query(), "xab");
+    r.h.keys("down");
+    r.h.type_text("y");
+    assert_eq!(r.query(), "xaby");
+    assert!(r.writes().is_empty());
+}
+
+fn shell_focused_group(h: &mut Harness) -> twenty2nd_core::workspace::groups::GroupId {
+    h.core(|c| {
+        let sel = c.layout.selected.clone().unwrap();
+        c.layout.worktrees[&sel].focused
+    })
+}
+
+fn shell_field_focused(h: &mut Harness, session: SessionId) -> bool {
+    let shell = h.shell();
+    let view = h.read_entity(&shell, |s| s.views[&session].clone());
+    let Some(field) = h.read_entity(&view, |v| v.find_field()) else {
+        return false;
+    };
+    h.with_window(|window, cx| field.read(cx).focus_handle().is_focused(window))
+}
+
+fn shell_query(h: &mut Harness, session: SessionId) -> Option<String> {
+    h.core(|c| {
+        c.terminal(session)
+            .and_then(|s| s.find.as_ref())
+            .map(|f| f.query().to_owned())
+    })
+}
+
+/// FW1's `FindBar::hidden` contract in the shell: ⌘F in tab A, another tab, back to A. The
+/// pane was not drawn meanwhile, so its bar heard of the gap and its field has the keys again.
+#[test]
+fn a_bar_on_a_tab_switched_away_and_back_gets_its_field_back() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let a = h.frame().panes[0].session;
+    h.keys("cmd-f");
+    assert!(shell_field_focused(&mut h, a), "⌘F gave the field the keys");
+    h.command(Command::NewTab);
+    h.wait_core("the second tab's shell", |c| c.pending_spawns.is_empty());
+    h.settle();
+    assert!(
+        h.frame().panes.iter().all(|p| p.session != a),
+        "tab A is not drawn"
+    );
+    h.command(Command::SelectTab(0));
+    assert!(h.frame().panes.iter().any(|p| p.session == a), "back on A");
+    assert!(
+        shell_field_focused(&mut h, a),
+        "the field has the keys again"
+    );
+    let mark = h.backend().calls().len();
+    h.type_text("zq");
+    assert_eq!(shell_query(&mut h, a).as_deref(), Some("zq"));
+    assert!(!h.backend().calls()[mark..]
+        .iter()
+        .any(|c| matches!(c, Call::Write(..))));
+}
+
+/// A click on `Aa` (or ↑ ↓ ×) of an unfocused pane's bar focuses that pane and its field,
+/// as a click on its field does.
+#[test]
+fn clicking_a_button_on_an_unfocused_panes_bar_focuses_that_pane() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::SplitGroupRight);
+    h.wait_core("the second group's shell", |c| c.pending_spawns.is_empty());
+    h.settle();
+    let right = shell_focused_group(&mut h);
+    let session = h
+        .frame()
+        .panes
+        .iter()
+        .find(|p| p.group == right)
+        .map(|p| p.session)
+        .unwrap();
+    h.keys("cmd-f");
+    h.command(Command::FocusPrevGroup);
+    assert_ne!(shell_focused_group(&mut h,), right);
+    h.click_on(sel(format!("find-case-{session}")));
+    assert_eq!(
+        shell_focused_group(&mut h),
+        right,
+        "the pane took the focus"
+    );
+    assert!(
+        shell_field_focused(&mut h, session),
+        "and its field the keys"
+    );
+    let case = h.core(|c| {
+        c.terminal(session)
+            .unwrap()
+            .find
+            .as_ref()
+            .unwrap()
+            .case_sensitive()
+    });
+    assert!(case, "the click still toggled");
+    // ↓ on the bar does the same.
+    h.command(Command::FocusPrevGroup);
+    h.click_on(sel(format!("find-next-{session}")));
+    assert_eq!(shell_focused_group(&mut h), right);
+    assert!(shell_field_focused(&mut h, session));
+}

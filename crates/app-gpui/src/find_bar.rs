@@ -232,6 +232,7 @@ pub fn find_bar(
         .border_l_1()
         .border_color(rule)
         .occlude()
+        .capture_any_mouse_down(cx.listener(TerminalView::find_bar_takes_pane))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(TerminalView::find_bar_pressed),

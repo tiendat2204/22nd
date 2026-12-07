@@ -56,7 +56,7 @@ use super::paint::{plan_cursor, plan_rows, CursorPaint, RowPaint};
 use crate::color::hsla;
 use crate::find_bar::{self, BarLook, FindField, FindInputs};
 use crate::keymap::{Copy, CopySelection, Find, FindNext, FindPrev, Paste, Quit, TERMINAL};
-use crate::kit::text_field::{FieldEvent, TextField};
+use crate::kit::text_field::{FieldEvent, NavKey, TextField};
 use crate::waker::waker_for;
 
 /// Shown while the session has no screen yet (connecting, or it just vanished).
@@ -950,6 +950,14 @@ impl TerminalView {
             }
             FieldEvent::Submitted { shift } => self.find_in.nav = Some(!shift),
             FieldEvent::Escaped => self.find_in.close = true,
+            // A one-line field (egui's): ↑ goes to the start, ↓ to the end.
+            FieldEvent::Nav(k @ (NavKey::Up | NavKey::Down)) => {
+                let end = *k == NavKey::Down;
+                if let Some(f) = &self.find_ui {
+                    f.field.update(cx, |f, cx| f.caret_to(end, cx));
+                }
+                return;
+            }
             FieldEvent::Nav(_) => return,
         }
         cx.notify();
@@ -995,6 +1003,17 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+    }
+
+    /// Any press on the bar (its field, `Aa`, ↑ ↓ ×; the capture phase, before the buttons
+    /// stop it): on a pane without the keyboard it takes the pane (the owner focuses it on
+    /// `Pressed`) and gives the field the cursor, as egui's bar does.
+    pub(crate) fn find_bar_takes_pane(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.focused {
             self.with_state(|_, st| {
                 if let Some(f) = &mut st.find {
