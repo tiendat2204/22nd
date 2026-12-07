@@ -71,6 +71,9 @@ pub enum Dialog {
         epoch: Option<u64>,
         /// Agents among them when it opened: more at confirm asks again.
         agents: usize,
+        /// How long the close can be undone (s) when it opened; 0: it stops them for good
+        /// (Undo Close off, and always in egui). Only the band's words differ.
+        undo_secs: u32,
     },
 }
 
@@ -244,6 +247,13 @@ impl WorkspaceCore {
             if starting.contains(&p.placeholder) || p.tag == tag {
                 p.cancelled = true;
             }
+        }
+        // Its closed panes parked for Undo Close are stopped with the others.
+        let mut live = live;
+        if self.features.undo_close {
+            live.extend(self.undo.forget_worktree(&wt));
+            live.sort_unstable();
+            live.dedup();
         }
         let backend = Arc::clone(&self.scoped);
         // On `kill_jobs`, after every pane close this view already started: a closed pane's
@@ -473,6 +483,7 @@ impl WorkspaceCore {
                     tab,
                     epoch,
                     agents,
+                    ..
                 }) = self.dialog.take()
                 {
                     self.close_confirmed(panes, tab, epoch, agents);

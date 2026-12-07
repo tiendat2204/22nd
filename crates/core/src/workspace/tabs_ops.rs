@@ -154,6 +154,7 @@ impl WorkspaceCore {
                 tab: false,
                 epoch: self.epoch,
                 agents,
+                undo_secs: self.undo_window_secs(),
             });
         } else {
             self.close_pane();
@@ -182,6 +183,7 @@ impl WorkspaceCore {
                 tab: true,
                 epoch: self.epoch,
                 agents,
+                undo_secs: self.undo_window_secs(),
             });
         } else {
             self.close_tab(Some(i));
@@ -229,6 +231,7 @@ impl WorkspaceCore {
                 tab,
                 epoch,
                 agents: now,
+                undo_secs: self.undo_window_secs(),
             });
             return;
         }
