@@ -90,13 +90,15 @@ impl StateMatrix {
 }
 
 /// Which tabs' terminal notifications (OSC 9 / 777) become system notifications.
+/// Defaults to `All`, like Rex: any program's OSC 9 / 777 is an explicit "notify me".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OscNotify {
     Off,
     /// Tabs running an agent.
-    #[default]
     Agents,
+    /// Every tab (the default).
+    #[default]
     All,
 }
 
@@ -246,7 +248,23 @@ mod tests {
         assert_eq!(c.matrix.blocked, loud);
         assert_eq!(c.matrix.error, loud);
         assert_eq!(c.matrix.done, loud);
-        assert_eq!(c.osc_notify, OscNotify::Agents);
+        assert_eq!(c.osc_notify, OscNotify::All);
+    }
+
+    /// Rex parity: any program's OSC 9 / 777 notifies unless the user picks otherwise.
+    #[test]
+    fn osc_notify_defaults_to_all() {
+        assert_eq!(NotifyConfig::default().osc_notify, OscNotify::All);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            NotifyConfig::path(d.path()),
+            r#"{"notify_claude":false,"keep_awake":false}"#,
+        )
+        .unwrap();
+        assert_eq!(NotifyConfig::load(d.path()).osc_notify, OscNotify::All);
+        // A file that already says "agents" keeps it.
+        std::fs::write(NotifyConfig::path(d.path()), r#"{"osc_notify":"agents"}"#).unwrap();
+        assert_eq!(NotifyConfig::load(d.path()).osc_notify, OscNotify::Agents);
     }
 
     #[test]
@@ -276,7 +294,11 @@ mod tests {
         )
         .unwrap();
         let c = NotifyConfig::load(d.path());
-        assert_eq!(c.osc_notify, OscNotify::Agents);
+        assert_eq!(
+            c.osc_notify,
+            OscNotify::All,
+            "an unknown value: the default"
+        );
         assert_eq!(c.matrix, StateMatrix::default());
     }
 
@@ -291,7 +313,7 @@ mod tests {
         let c = NotifyConfig::load(d.path());
         assert!(!c.notify_claude && !c.keep_awake);
         assert_eq!(c.matrix, StateMatrix::default());
-        assert_eq!(c.osc_notify, OscNotify::Agents);
+        assert_eq!(c.osc_notify, OscNotify::All);
         c.save(d.path()).unwrap();
         let text = std::fs::read_to_string(NotifyConfig::path(d.path())).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -305,7 +327,7 @@ mod tests {
         ] {
             assert!(v.get(k).is_some(), "{k} missing: {text}");
         }
-        assert_eq!(v["osc_notify"], "agents");
+        assert_eq!(v["osc_notify"], "all");
         assert_eq!(v["matrix"]["done"]["badge"], true);
         assert_eq!(NotifyConfig::load(d.path()), c);
     }

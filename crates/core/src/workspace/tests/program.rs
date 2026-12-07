@@ -525,7 +525,11 @@ mod notices {
         r.agent(a, AgentState::Running);
         let t0 = Instant::now();
         r.core.tick(t0, false);
-        // Default `osc_notify` is Agents: a plain shell's notice goes nowhere.
+        // `osc_notify` Agents (not the default, which is All): a plain shell's notice goes
+        // nowhere.
+        r.core
+            .notify
+            .update_config(|c| c.osc_notify = OscNotify::Agents);
         r.backend.push_notice(shell, notice(None, "from the shell"));
         r.backend.push_notice(a, notice(None, "from claude"));
         r.core.tick(t0 + Duration::from_millis(100), false);

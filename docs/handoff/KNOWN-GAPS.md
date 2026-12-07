@@ -214,6 +214,11 @@ on Windows; the gpui and Ghostty halves are written and cross-checked, and run o
   (`crates/app-gpui/src/shell/mod.rs`) does not mention CHANGES. `FailingExport`-style engine wrappers must
   forward `shown_rows_scrolled` (it has a default).
 
+- **G43: the per-agent switch is checked against the pane's current kind** (`crates/notify/src/policy.rs`,
+  `notice`). With `osc_notify = all`, a Claude pane not recognised at that moment gets past
+  `notify_claude = false`. Fix (trade-off in `owner-decisions/task-D1-review.md`): also check the kind the
+  session was last known as.
+
 ## Left for the Mac
 
 These need `crates/app-gpui`, the `ghostty` feature or the Unix-only daemon, which do not build or run on
@@ -320,9 +325,11 @@ Notifications
       several events at once play one sound (G25, task-G3-report).
 - [ ] An unbundled run (`crates/app-gpui/scripts/run.sh`) still notifies through osascript
       (G25, task-G3-report).
-- [ ] `osc_notify`: `printf '\e]9;hello\a'` in a plain shell posts nothing by default and posts with
-      "all"; OSC 777 gives "Build: done"; `printf '\e]9;   \a'` posts nothing (task-N3-report,
-      task-FU1-report).
+- [ ] `osc_notify` (default `all` since D1): first check `notify.json` in the 22nd home; a file that
+      already says `"agents"` keeps Agents (no migration). With `all`, `printf '\e]9;hello\a'` in a plain
+      shell (window unfocused or another pane focused) posts; with `agents` it posts nothing; OSC 777 gives
+      "Build: done"; `printf '\e]9;   \a'` posts nothing (task-N3-report, task-FU1-report,
+      owner-decisions/task-D1-report).
 - [ ] Codex asking for approval in a background worktree gives exactly one banner (task-FU1-report).
 - [ ] Settings → Notifications grid: columns line up; Blocked with Notify off and Sound on gives a Ping
       and no banner (task-G4-report).
@@ -362,16 +369,27 @@ Ghostty
 - [ ] Confirm the libghostty minisign key once against ghostty.org (the key is pinned in a comment in
       `scripts/ghostty/versions.env`) (G28).
 
+## Owner decisions (2026-12-07)
+
+Analysis and reviews: `.superpowers/sdd/owner-decisions/`.
+
+- **C3: kept.** A stale notification click (another epoch, or the pane is gone) acts like a sidebar click
+  on that worktree: `select` runs, so a worktree with no tabs left gets one new shell; none opens when it
+  is already selected. Doc on `route` (`crates/app-gpui/src/notify_mac.rs`); pinned by
+  `stale_click_for_a_worktree_with_no_tabs_opens_one_shell` (`crates/app-gpui/tests/notify.rs`, D2).
+- **`osc_notify` default: `All`** (Rex parity, D1 b82ad44). OSC 9 / 777 from any tab become system
+  notifications; egui is unaffected (`Features::osc_notices`). The master switch, focused-pane
+  suppression, rate limits and the blank-text drop still apply. `notify.json` always stores the value, so
+  anyone who saved a notify setting before keeps `agents` (no migration): switch it in Settings →
+  Notifications.
+- **Kitty keyboard: not now.** It stays unannounced on both engines (GE10), so programs use legacy keys.
+  Real support needs the flag stack on both engines, a `CSI ? u` reply, the flags reaching the key
+  encoder (a protocol change, or encoding on the daemon side with libghostty's key encoder), egui kept
+  off, and every key path re-tested in Claude Code, neovim and fish 4. Revisit after the Mac run as its own
+  design and plan.
+
 ## For the owner to decide
 
-- **C3: may a stale notification click open a shell?** When a click falls back to selecting the
-  worktree (another epoch, or the pane is gone), `route` calls `select`
-  (`crates/app-gpui/src/notify_mac.rs:383`). `select` opens a shell when the worktree has no tabs
-  (`crates/core/src/workspace/sessions.rs:209-211`), as a sidebar click does. Keep it, or select
-  without opening a shell.
-- **`osc_notify` default.** Today it is `Agents`: only tabs running an agent turn OSC 9 / 777 into
-  system notifications (`OscNotify`, `#[default]` at `crates/notify/src/config.rs:98`). Rex notifies
-  for any program. To match Rex, move `#[default]` to `All`.
 - The handoff lists other decisions taken while the owner was away (Undo Close keeps a parked agent
   running, Activity hands the keys to the session, and others). See "Decisions taken while the owner
   was away" in `docs/handoff/2026-12-07-session-handoff.md`.
