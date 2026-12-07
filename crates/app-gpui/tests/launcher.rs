@@ -617,3 +617,240 @@ mod accounts {
         assert_eq!(line, line_for(&mut h, Tool::Claude, "system"));
     }
 }
+
+/// G6: the launcher as a full palette (the gpui app runs with `Features::GPUI`).
+mod palette {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use support::sel;
+    use twenty2nd_core::prefs::actions::{BoolKey, EnumValue, SettingAction};
+    use twenty2nd_core::prefs::settings::{CursorStyle, Scheme, Visibility};
+    use twenty2nd_design::theme::{dark, light, t};
+    use twenty2nd_gpui::launcher::shown;
+    use twenty2nd_gpui::settings_store::SettingsStore;
+    use twenty2nd_term::program::{ProgramState, ProgramView, SessionReport};
+
+    fn selected(h: &mut Harness) -> usize {
+        h.core(|c| c.launcher.as_ref().expect("launcher open").selected())
+    }
+
+    fn settings(h: &mut Harness) -> twenty2nd_core::prefs::settings::Settings {
+        h.app(|cx| {
+            let shared = SettingsStore::global(cx).read(cx).shared();
+            let s = shared.lock().unwrap().clone();
+            s
+        })
+    }
+
+    /// Make `id` a Claude tab blocked on `msg` (a report and the attention bit).
+    fn block(h: &mut Harness, id: SessionId, msg: &str) {
+        set_info(h, id, |i| {
+            i.status = twenty2nd_proto::AgentStatus {
+                agent: Some(AgentKind::Claude),
+                state: AgentState::Running,
+                attention: true,
+            }
+        });
+        h.backend().set_report(
+            id,
+            SessionReport {
+                program: Some(ProgramView {
+                    state: ProgramState::Blocked,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    msg: Some(msg.into()),
+                }),
+                cwd: None,
+            },
+        );
+        // As the daemon's report would: a pump turn reads it.
+        h.core_mut(|c| c.waker.wake());
+        h.wait_core("the blocked tab", |c| {
+            c.pane_badge(id) == Some(twenty2nd_design::status::AgentState::Wait)
+        });
+        h.settle();
+    }
+
+    #[test]
+    fn typing_pane_header_lists_its_values() {
+        let mut h = rig();
+        h.set_settings(|s| s.pane_header = Visibility::OnHover);
+        h.keys("cmd-k");
+        h.type_text("pane header");
+        let found = rows(&mut h);
+        let values: Vec<(String, String)> = found
+            .iter()
+            .filter(|r| r.section == Section::Settings)
+            .map(|r| (r.entry.label.clone(), r.entry.detail.clone()))
+            .collect();
+        for v in ["Always", "On hover", "Hidden"] {
+            let label = format!("Pane header: {v}");
+            let detail = if v == "On hover" { "current" } else { "" };
+            assert!(
+                values.contains(&(label.clone(), detail.to_owned())),
+                "{label} ({detail:?}) in {values:?}"
+            );
+        }
+        // Drawn under a SETTINGS caption, each with its detail.
+        let at = found
+            .iter()
+            .position(|r| r.entry.label == "Pane header: On hover")
+            .unwrap();
+        assert!(h.has_element(sel(format!("launcher-row-{at}"))));
+        assert!(h.has_element(sel(format!("launcher-detail-{at}"))));
+        assert!(h.has_element("launcher-head-SETTINGS"));
+        // A toggle shows its state (unsearched) as its detail.
+        h.keys("escape");
+        h.keys("cmd-k");
+        h.type_text("toggle status on tabs");
+        let at = rows(&mut h)
+            .iter()
+            .position(|r| {
+                r.entry.target == Target::Setting(SettingAction::Toggle(BoolKey::StatusOnTabs))
+            })
+            .expect("the toggle row");
+        assert!(h.has_element(sel(format!("launcher-detail-{at}"))));
+        let on = settings(&mut h).status_on_tabs;
+        let detail = h.core(|c| shown(c, &c.launcher_rows())[at].detail.clone());
+        assert_eq!(detail, if on { "on" } else { "off" });
+        h.set_settings(|s| s.status_on_tabs = !on);
+        let detail = h.core(|c| shown(c, &c.launcher_rows())[at].detail.clone());
+        assert_eq!(detail, if on { "off" } else { "on" }, "follows the setting");
+    }
+
+    #[test]
+    fn enter_on_setting_applies_it() {
+        let mut h = rig();
+        assert_ne!(settings(&mut h).cursor_style, CursorStyle::Underline);
+        // Anything that watches the store (the Settings window, the theme) hears of it.
+        let heard = Arc::new(AtomicUsize::new(0));
+        let sub = {
+            let heard = heard.clone();
+            h.app(|cx| {
+                let store = SettingsStore::global(cx);
+                cx.observe(&store, move |_, _| {
+                    heard.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        };
+        h.keys("cmd-k");
+        h.type_text("cursor style underline");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Set(EnumValue::CursorStyle(
+                CursorStyle::Underline
+            )))
+        );
+        h.keys("enter");
+        assert!(!open(&mut h), "a pick closes it");
+        assert_eq!(settings(&mut h).cursor_style, CursorStyle::Underline);
+        assert!(heard.load(Ordering::SeqCst) > 0, "the store was notified");
+        drop(sub);
+        // The theme follows a scheme picked here (the root re-themes on the store's notify).
+        h.set_settings(|s| s.scheme = Scheme::Dark);
+        assert_eq!(t().name, dark().name);
+        h.keys("cmd-k");
+        h.type_text("colour scheme light");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Set(EnumValue::Scheme(Scheme::Light)))
+        );
+        h.keys("enter");
+        assert_eq!(t().name, light().name, "re-themed at once");
+        // A toggle flips.
+        let before = settings(&mut h).status_on_tabs;
+        h.keys("cmd-k");
+        h.type_text("toggle status on tabs");
+        h.keys("enter");
+        assert_eq!(settings(&mut h).status_on_tabs, !before);
+    }
+
+    #[test]
+    fn needs_you_tabs_listed_first_on_open() {
+        let mut h = rig();
+        // The first tab blocked (in the background), a second plain shell focused.
+        let id = focused_session(&mut h);
+        h.command(Command::NewTab);
+        h.wait_core("the new tab's shell", |c| c.pending_spawns.is_empty());
+        h.settle();
+        block(&mut h, id, "Allow rm -rf?");
+        h.keys("cmd-t");
+        let listed = rows(&mut h);
+        let first_tab = listed
+            .iter()
+            .position(|r| r.section != Section::QuickOpen)
+            .expect("a row past QUICK OPEN");
+        let row = &listed[first_tab];
+        assert_eq!(row.section, Section::Tabs, "{listed:?}");
+        assert_eq!(
+            row.entry.state,
+            Some(twenty2nd_design::status::AgentState::Wait)
+        );
+        assert_eq!(row.entry.detail, "Allow rm -rf?");
+        assert_eq!(
+            listed.iter().filter(|r| r.section == Section::Tabs).count(),
+            1,
+            "only the tab that needs you"
+        );
+        // Drawn with its badge and the message as a second line.
+        assert!(h.has_element(sel(format!("launcher-badge-{first_tab}"))));
+        assert!(h.has_element(sel(format!("launcher-msg-{first_tab}"))));
+        let tall = h.bounds_of(sel(format!("launcher-row-{first_tab}")));
+        // A plain TABS row (the focused shell, found by its name) is one line.
+        let plain = h.core(|c| {
+            c.launcher_input()
+                .tabs
+                .into_iter()
+                .find(|e| e.state.is_none())
+                .expect("the plain tab")
+        });
+        h.keys("escape");
+        h.keys("cmd-t");
+        h.type_text(&plain.label);
+        let at = rows(&mut h)
+            .iter()
+            .position(|r| r.section == Section::Tabs && r.entry.target == plain.target)
+            .expect("the plain tab's row");
+        assert!(!h.has_element(sel(format!("launcher-msg-{at}"))));
+        let short = h.bounds_of(sel(format!("launcher-row-{at}")));
+        assert!(
+            tall.size.height > short.size.height,
+            "{tall:?} vs {short:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_j_k_move_highlight() {
+        let mut h = rig();
+        h.keys("cmd-k");
+        h.type_text("split");
+        let n = rows(&mut h).len();
+        assert!(n >= 3, "{n} rows");
+        let before = writes(&h).len();
+        assert_eq!(selected(&mut h), 0);
+        h.keys("ctrl-j");
+        assert_eq!(selected(&mut h), 1, "⌃J down");
+        h.keys("ctrl-n");
+        assert_eq!(selected(&mut h), 2, "⌃N down");
+        h.keys("ctrl-k");
+        assert_eq!(selected(&mut h), 1, "⌃K up");
+        h.keys("ctrl-p");
+        assert_eq!(selected(&mut h), 0, "⌃P up");
+        assert_eq!(query(&mut h), "split", "the keys type nothing");
+        assert_eq!(writes(&h).len(), before, "nothing reached a terminal");
+    }
+
+    #[test]
+    fn field_keeps_focus_after_ctrl_j_k() {
+        let mut h = rig();
+        h.keys("cmd-k");
+        assert!(field_focused(&mut h));
+        h.keys("ctrl-j ctrl-n ctrl-k ctrl-p");
+        assert!(open(&mut h), "the keys never close it");
+        assert!(field_focused(&mut h), "the field still has the keys");
+        h.type_text("spl");
+        assert_eq!(query(&mut h), "spl", "typing still reaches the field");
+    }
+}

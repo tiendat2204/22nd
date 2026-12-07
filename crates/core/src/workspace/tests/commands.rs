@@ -799,6 +799,32 @@ mod palette {
         assert_eq!(lock_settings(&r.core.settings).cursor_blink, !before);
     }
 
+    /// G6 carry-over: a setting picked in the palette tells the frontend, which notifies its
+    /// settings observers (gpui's `SettingsStore`); other picks do not.
+    #[test]
+    fn a_setting_pick_says_settings_touched() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let fx = r
+            .core
+            .apply_setting(SettingAction::Toggle(BoolKey::CursorBlink));
+        assert!(fx.settings_touched);
+        r.run(Command::OpenLauncher);
+        let fx = r
+            .core
+            .launcher_outcome(Some(launcher::Outcome::Pick(launcher::Pick::Target(
+                Target::Setting(SettingAction::Set(EnumValue::CursorStyle(CursorStyle::Bar))),
+            ))));
+        assert!(fx.settings_touched, "through the launcher's pick too");
+        assert!(!r.run(Command::NewTab).settings_touched);
+        let mut a = Effects::default();
+        a.merge(Effects {
+            settings_touched: true,
+            ..Effects::default()
+        });
+        assert!(a.settings_touched, "merge keeps it");
+    }
+
     #[test]
     fn picking_the_update_channel_checks_now() {
         let mut r = Rig::new();

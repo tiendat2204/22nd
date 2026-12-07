@@ -64,6 +64,9 @@ pub struct Effects {
     pub toggle_popover: bool,
     /// Bring the main window in front (a login tab opened in it).
     pub focus_window: bool,
+    /// The operation changed the shared settings (a palette setting pick): the frontend tells
+    /// whatever watches them (gpui's `SettingsStore` observers: the Settings window, the theme).
+    pub settings_touched: bool,
 }
 
 impl Effects {
@@ -81,6 +84,7 @@ impl Effects {
         self.close_popover |= other.close_popover;
         self.toggle_popover |= other.toggle_popover;
         self.focus_window |= other.focus_window;
+        self.settings_touched |= other.settings_touched;
     }
 }
 
