@@ -31,6 +31,8 @@ pub const LEFT_PAD_TOP: f32 = 12.0;
 pub const SEARCH_H: f32 = 30.0;
 pub const NAV_ROW_H: f32 = 30.0;
 pub const PLATE: f32 = 22.0;
+/// The plate's inset in its row, the same on every side (concentric with the row's corners).
+pub const PLATE_INSET: f32 = (NAV_ROW_H - PLATE) / 2.0;
 /// Space between page rows, and at a group break.
 pub const NAV_GAP: f32 = 2.0;
 pub const GROUP_GAP: f32 = 10.0;
@@ -173,7 +175,7 @@ impl SettingsView {
                 .h(px(NAV_ROW_H))
                 .flex_none()
                 .rounded(px(RADIUS_MD))
-                .px(px(8.))
+                .px(px(PLATE_INSET))
                 .flex()
                 .items_center()
                 .gap(px(10.))

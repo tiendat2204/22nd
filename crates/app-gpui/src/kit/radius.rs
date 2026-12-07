@@ -1,6 +1,7 @@
 //! The corner-radius scale (`design.tokens` `radius.*`, UX1) and the nests that must stay
 //! concentric. Every `rounded(...)` in the app takes one of these, a pill (`rounded_full`), or
-//! [`around`] of one (a ring or track around an inner corner); `tests/radii.rs` checks it.
+//! [`around`] of one (a ring or track around an inner corner, across its gap and border);
+//! `tests/radii.rs` checks it.
 
 pub use twenty2nd_design::tokens::{RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
 
@@ -12,54 +13,62 @@ pub const fn around(inner: f32, pad: f32) -> f32 {
     inner + pad
 }
 
-/// Where corners nest: (what, outer radius, padding between them, inner radius). Each holds
-/// `outer − pad = inner`.
-pub const NESTS: &[(&str, f32, f32, f32)] = &[
+/// Where corners nest: (what, outer radius, padding between them, the outer's border width,
+/// inner radius). Each holds `outer − pad − border = inner`.
+pub const NESTS: &[(&str, f32, f32, f32, f32)] = &[
     (
         "popover / menu → its rows",
         RADIUS_MD,
         crate::kit::popover::PAD,
+        crate::kit::popover::BORDER,
         RADIUS_SM,
     ),
     (
         "launcher account submenu → its rows",
         RADIUS_MD,
         crate::launcher::SUB_PAD,
+        1.0,
         RADIUS_SM,
     ),
     (
         "dropdown menu → its options",
         RADIUS_MD,
         crate::kit::dropdown::MENU_PAD,
+        1.0,
         RADIUS_SM,
     ),
     (
         "segmented track → selected segment",
         crate::kit::segmented::RADIUS,
         crate::kit::segmented::PAD,
+        0.0,
         RADIUS_SM,
     ),
     (
-        "Settings nav row → page plate",
+        "Settings nav row → page plate (vertical and horizontal inset)",
         RADIUS_MD,
-        (crate::settings_window::nav::NAV_ROW_H - crate::settings_window::nav::PLATE) / 2.0,
+        crate::settings_window::nav::PLATE_INSET,
+        0.0,
         RADIUS_SM,
     ),
     (
         "band focus ring → button",
         crate::band::RING_RADIUS,
         crate::band::RING_PAD,
+        crate::band::RING_BORDER,
         RADIUS_SM,
     ),
     (
-        "theme card outline → preview",
+        "theme card outline → preview (gap 1, border 2)",
         crate::settings_window::pages::themes::OUTLINE_RADIUS,
-        crate::settings_window::pages::themes::OUTLINE_PAD,
+        1.0,
+        2.0,
         RADIUS_MD,
     ),
     (
         "pane card → terminal body (same edge)",
         RADIUS_MD,
+        0.0,
         0.0,
         RADIUS_MD,
     ),
@@ -77,11 +86,11 @@ mod tests {
 
     #[test]
     fn nests_are_concentric_and_inner_corners_are_on_the_scale() {
-        for (what, outer, pad, inner) in NESTS {
-            assert_eq!(outer - pad, *inner, "{what}");
+        for (what, outer, pad, border, inner) in NESTS {
+            assert_eq!(outer - pad - border, *inner, "{what}");
             assert!(SCALE.contains(inner), "{what}: inner {inner} off the scale");
             assert!(
-                SCALE.contains(outer) || SCALE.iter().any(|r| around(*r, *pad) == *outer),
+                SCALE.contains(outer) || SCALE.iter().any(|r| around(*r, pad + border) == *outer),
                 "{what}: outer {outer} neither on the scale nor around it"
             );
         }

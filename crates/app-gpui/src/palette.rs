@@ -77,6 +77,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         // search field on `surface`, the page on `bg`, rows on `card`, buttons on their fill.
         ("settings column text", theme.fg, theme.window),
         ("settings page without a hit", theme.faint, theme.window),
+        // UX1: the version line at the foot of General.
+        ("general version", theme.faint, theme.bg),
         ("settings no results (column)", theme.faint, theme.window),
         ("settings daemon running", theme.running, theme.window),
         ("settings daemon in-app", theme.dim, theme.window),

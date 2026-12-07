@@ -53,9 +53,11 @@ pub const CONTEXT: &str = "Band";
 pub const LABEL_W: f32 = 200.0;
 /// The coloured top rule.
 pub const TOP_RULE: f32 = 2.0;
-/// The focus ring's gap around a button, and its radius (concentric with the button's).
+/// The focus ring's gap around a button, its border, and its radius (concentric with the
+/// button's across the gap and the border).
 pub const RING_PAD: f32 = 2.0;
-pub const RING_RADIUS: f32 = around(RADIUS_SM, RING_PAD);
+pub const RING_BORDER: f32 = 1.0;
+pub const RING_RADIUS: f32 = around(RADIUS_SM, RING_PAD + RING_BORDER);
 
 /// The Doto title in the label column.
 const TITLE_SIZE: f32 = 22.0;

@@ -43,7 +43,7 @@ use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
 
 use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
-use crate::kit::radius::{RADIUS_SM, RADIUS_XS};
+use crate::kit::radius::RADIUS_SM;
 
 actions!(
     changes,
@@ -710,7 +710,7 @@ fn plate(status: &FileStatus, theme: &Theme) -> Div {
     div()
         .flex_none()
         .size(px(PLATE))
-        .rounded(px(RADIUS_XS))
+        // Square, as egui's `paint_plate` (owner: "like egui"; the scale's one exception).
         .bg(hsla(status_fill(status, theme)))
         .flex()
         .items_center()

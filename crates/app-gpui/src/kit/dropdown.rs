@@ -30,8 +30,8 @@ pub const TEXT_SIZE: f32 = 13.0;
 /// The trigger's and the entries' height.
 pub const ROW_H: f32 = 26.0;
 
-/// The menu's padding around its options (concentric with them).
-pub const MENU_PAD: f32 = 4.0;
+/// The menu's padding around its options inside its 1 pt border (the popover's: concentric).
+pub const MENU_PAD: f32 = crate::kit::popover::PAD;
 
 pub fn bind_keys(cx: &mut App) {
     let c = Some(CONTEXT);

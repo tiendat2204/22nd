@@ -94,8 +94,10 @@ would be the same kind of vendored `gpui_macos` patch calling
   differ: gpui panes are 10 (egui `layout.pane_radius` 11); Settings buttons, the dropdown
   trigger and the search field 6 (were 7 / 8); popovers and dropdown menus 10; the tab
   capsule's program plate and close plate, the sidebar's worktree rows (hover and selected),
-  add-repo row and trash plate are pills; status plates, badges and swatch pills 4; launcher
-  and find bar 10 (egui square); quota bars and Settings back / forward are pills.
+  add-repo row and trash plate are pills; badges and swatch pills 4; launcher (its account
+  submenu padded, rows 6) and find bar 10 (egui square); quota bars and Settings back / forward
+  are pills. The one deliberate exception: CHANGES status plates are square, as egui's.
+  Nests count the outer's 1 pt border (`NESTS`: popover / menu padding 3 + border 1).
 - The window's own corners are AppKit's (not drawn by the app), so no token sets them.
 
 ### Title cell (UX1)
@@ -104,6 +106,9 @@ would be the same kind of vendored `gpui_macos` patch calling
   quiet line at the foot of Settings → General (`general-version`), hidden while searching.
 - The traffic lights are placed at (14, 11), centred on the 36 pt title row with the sidebar
   toggle; the room before the toggle is 76 pt (egui: AppKit's own placement and 62 pt).
+- The lights' span (`PLACED_LIGHTS_SPAN` 61 pt, ~9.5 pt between buttons) was measured on
+  macOS 26 only. Owner hand check on macOS 15 and 26: the lights sit level with the toggle and
+  clear of it, sidebar shown and hidden.
 - Rex puts its eye / ⌘ / `+` at the right edge of the sidebar column; gpui keeps them in the
   title-row tab bar (P23). Moving them is a layout change across tab bars and core, left for
   a follow-up.
@@ -171,8 +176,8 @@ would be the same kind of vendored `gpui_macos` patch calling
   plate is filled with its status colour (A `running`, M `waiting`, D `error`, R `fg`,
   ? `dim`) and the letter is `ink_on` that fill; per-file `+N` is `running`, `−N` `error`
   (zero counts too), `bin` `faint`; the header's summary is `dim`. Every pair meets 4.5:1 in
-  22nd Dark and Light (`contrast_pairs`). The plate keeps a small corner radius where
-  egui's is square.
+  22nd Dark and Light (`contrast_pairs`). The plate is square, as egui's (the radius
+  scale's one exception).
 - Simplified against egui: "No changes" is a plain dim message without the hatch; the focus
   mark is a 1 pt `fg` ring, not egui's `+` corner marks; the plate key hint has no key rule;
   the CHANGES label is cut with gpui's `text_ellipsis_start`; file paths are fitted at a fixed

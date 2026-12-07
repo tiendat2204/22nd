@@ -222,7 +222,7 @@ If AppKit carries the marked text across a focus change, that is the `discardMar
 ### H-UX1-R — corner radii (UX1)
 1. Look over the window next to Rex: panes, popovers, dropdown menus, Settings cards, the
    launcher and the find bar share one medium radius (10); buttons, icon buttons, fields and
-   menu rows one small radius (6); status plates and badges 4; capsules, the selected / hovered
+   menu rows one small radius (6); badges 4 (CHANGES status plates square, as egui); capsules, the selected / hovered
    sidebar row, toggles and bars are pills. Rows inside a menu look concentric with it.
 
 ### H-P40 — Glass (G10)

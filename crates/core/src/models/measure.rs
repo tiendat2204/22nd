@@ -111,6 +111,13 @@ mod tests {
         assert!(room < w("zsh"), "the float case this guards: {room}");
         assert_eq!(fit_width_by("zsh", room, w), "zsh");
         assert_eq!(fit_width_by("zshx", room, w), "zs…");
+        // Exactly at the edge of the slack, and just past it.
+        let exact = w("zsh") - FIT_SLACK;
+        assert_eq!(fit_width_by("zsh", exact, w), "zsh");
+        assert_eq!(fit_left_by("zsh", exact, w), "zsh");
+        let past = w("zsh") - 2.0 * FIT_SLACK;
+        assert_eq!(fit_width_by("zsh", past, w), "z…");
+        assert_ne!(fit_left_by("zsh", past, w), "zsh");
     }
 
     #[test]
@@ -166,8 +173,10 @@ mod tests {
         );
     }
 
-    /// The linear search egui's sidebar used: longest proper prefix plus `…` that fits.
+    /// The linear search egui's sidebar used: longest proper prefix plus `…` that fits, with
+    /// the same rounding slack as [`fit_width_by`].
     fn linear(s: &str, max_w: f32, w: &dyn Fn(&str) -> f32) -> String {
+        let max_w = max_w + FIT_SLACK;
         if w(s) <= max_w {
             return s.to_owned();
         }
