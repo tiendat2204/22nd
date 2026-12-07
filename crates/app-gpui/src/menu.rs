@@ -28,8 +28,8 @@
 //! standard chords; [`register`] their handlers).
 
 use gpui::{
-    actions, Action, App, KeyBinding, KeyContext, Keymap, Keystroke, Menu, MenuItem,
-    OperatingSystem, OsAction,
+    actions, Action, AnyWindowHandle, App, KeyBinding, KeyContext, Keymap, Keystroke, Menu,
+    MenuItem, OperatingSystem, OsAction,
 };
 use twenty2nd_core::commands::Command;
 
@@ -171,14 +171,14 @@ pub fn register(cx: &mut App) {
     cx.on_action(|_: &OpenReadme, cx| cx.open_url(README_URL));
     cx.on_action(|_: &MinimizeWindow, cx| {
         cx.defer(|cx| {
-            if let Some(w) = cx.active_window() {
+            if let Some(w) = framed_active_window(cx) {
                 w.update(cx, |_, window, _| window.minimize_window()).ok();
             }
         })
     });
     cx.on_action(|_: &ZoomWindow, cx| {
         cx.defer(|cx| {
-            if let Some(w) = cx.active_window() {
+            if let Some(w) = framed_active_window(cx) {
                 w.update(cx, |_, window, _| window.zoom_window()).ok();
             }
         })
@@ -186,13 +186,24 @@ pub fn register(cx: &mut App) {
     cx.on_action(|_: &BringAllToFront, cx| cx.defer(bring_all_to_front));
 }
 
+/// The Quick Terminal's panel (F5): only its toggle shows, hides or places it, so the window
+/// items leave it out.
+fn is_quick(w: &AnyWindowHandle) -> bool {
+    w.downcast::<crate::quick::QuickView>().is_some()
+}
+
+/// The active window for Minimize and Zoom, unless it is the Quick Terminal.
+fn framed_active_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.active_window().filter(|w| !is_quick(w))
+}
+
 /// Every window of the app in front, the active one last (so it stays key). Not the Quick
-/// Terminal (F5): only its toggle shows it, and a hidden one brought up here would stay up.
+/// Terminal (F5): a hidden one brought up here would stay up.
 fn bring_all_to_front(cx: &mut App) {
     cx.activate(true);
     let active = cx.active_window();
     let mut windows = cx.windows();
-    windows.retain(|w| Some(*w) != active && w.downcast::<crate::quick::QuickView>().is_none());
+    windows.retain(|w| Some(*w) != active && !is_quick(w));
     windows.extend(active);
     for w in windows {
         w.update(cx, |_, window, _| window.activate_window()).ok();

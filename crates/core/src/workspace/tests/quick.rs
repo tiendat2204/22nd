@@ -342,10 +342,10 @@ fn a_toggle_before_the_first_list_takes_back_the_earlier_one_and_starts_none() {
     assert_eq!(quick_spawns(&r), 0);
 }
 
-/// Review minor 4: a shell that cannot start is not retried on every tick, only on the
-/// next toggle.
+/// Review minor 4: a shell that cannot start is not retried on every tick; the panel shows
+/// why, a press hides it, and the next show tries again.
 #[test]
-fn a_failed_start_waits_for_the_next_toggle() {
+fn a_failed_start_waits_for_the_next_show() {
     let mut r = quick_rig();
     let home = r.dir.path().join("home");
     lock(&r.backend.fail_spawn_in).push(home.clone());
@@ -353,16 +353,44 @@ fn a_failed_start_waits_for_the_next_toggle() {
     r.until(|c| c.quick.placeholder.is_none());
     let message = r.core.message.clone().unwrap_or_default();
     assert!(message.contains("could not start"), "{message}");
+    let error = r.core.quick_error().unwrap_or_default();
+    assert!(error.contains("could not start"), "{error}");
     for _ in 0..30 {
         ticks(&mut r, 1);
         assert!(r.core.quick.placeholder.is_none(), "retried on a tick");
     }
     assert_eq!(r.core.quick_session(), None);
-    // The next toggle tries again (shown, no shell: it does not hide).
+    // A press hides it (no retry); the next shows it and tries again.
     lock(&r.backend.fail_spawn_in).clear();
+    assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Hide));
+    ticks(&mut r, 10);
+    assert!(r.core.quick.placeholder.is_none());
     assert_eq!(r.core.toggle_quick(), Some(QuickToggle::Show));
+    assert_eq!(r.core.quick_error(), None);
     r.until(|c| c.quick_session().is_some());
     assert_eq!(quick_spawns(&r), 1);
+}
+
+/// Review re-check M6: a new lineage forgets that a list was seen, so while the window shows,
+/// no shell starts before the new lineage's first list (it may hold a quick shell to take
+/// back).
+#[test]
+fn a_lineage_change_starts_nothing_before_its_first_list() {
+    let mut r = quick_rig();
+    show(&mut r);
+    r.backend.restart_daemon();
+    r.backend.set_epoch(None);
+    r.until(|c| c.epoch_pending);
+    ticks(&mut r, 5);
+    r.backend.set_epoch(Some(2));
+    r.until(|c| c.epoch == Some(2) && !c.epoch_pending);
+    // The tick that settled the epoch only asked for the list.
+    assert!(!r.core.quick.listed);
+    assert!(r.core.quick.placeholder.is_none());
+    assert_eq!(quick_spawns(&r), 1);
+    r.until(|c| c.quick.listed);
+    r.until(|c| c.quick_session().is_some());
+    assert_eq!(quick_spawns(&r), 2);
 }
 
 /// The egui app (`Features::NONE`) is unchanged: such a session is a tab like any other there,

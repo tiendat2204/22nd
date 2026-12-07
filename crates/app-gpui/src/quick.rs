@@ -193,6 +193,8 @@ impl QuickView {
             Some(native) => cx
                 .spawn(async move |this, cx| {
                     if !native.present() {
+                        // Not left ordered in while the core says hidden.
+                        native.hide();
                         this.update(cx, |v, cx| {
                             v.visible = false;
                             v.core.with_mut(|c| c.quick_hidden());
@@ -313,12 +315,15 @@ impl Render for QuickView {
             .bg(hsla(theme.pane));
         match &self.term {
             Some((_, view)) => root.child(view.clone()),
-            None => root
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(hsla(theme.dim))
-                .child(STARTING),
+            None => {
+                // A failed start says why (the next show tries again).
+                let error = self.core.with(|c| c.quick_error().map(str::to_owned));
+                root.flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(hsla(theme.dim))
+                    .child(error.unwrap_or_else(|| STARTING.to_owned()))
+            }
         }
     }
 }

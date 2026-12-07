@@ -18,7 +18,8 @@
 //! - With two or more live ones (rare: a race, or a lineage change mid-spawn), the oldest is
 //!   taken back and the rest are kept, never stopped (a live shell may hold work): each one
 //!   comes back in turn when the shown one exits. An exited one is stopped.
-//! - A shell that cannot start is tried again on the next toggle, not on every tick.
+//! - A shell that cannot start is tried again on the next show, not on every tick; the panel
+//!   shows why meanwhile, and a press hides it.
 //!
 //! With the feature off (the egui app) none of this runs: such a session is a tab as before.
 
@@ -44,8 +45,9 @@ pub struct QuickState {
     /// A settled sessions list has been seen in this lineage (before it, nothing starts: an
     /// earlier run's shell may be there).
     pub listed: bool,
-    /// The last start failed: the next toggle tries again, ticks do not.
-    pub failed: bool,
+    /// The last start failed, and why: the panel says so, the next show tries again, ticks do
+    /// not.
+    pub failed: Option<String>,
     /// Other live quick sessions, oldest first: never stopped, taken back in turn.
     pub kept: Vec<SessionInfo>,
 }
@@ -66,8 +68,8 @@ impl WorkspaceCore {
             return None;
         }
         let exited = self.quick_exited();
-        // Shown with a live shell (or one on its way): hide. Shown after a failed start: retry.
-        if self.quick.shown && !exited && !self.quick.failed {
+        // Shown with a live shell, one on its way, or a failed start's error: hide.
+        if self.quick.shown && !exited {
             self.quick.shown = false;
             return Some(QuickToggle::Hide);
         }
@@ -79,7 +81,7 @@ impl WorkspaceCore {
             }
         }
         self.quick.shown = true;
-        self.quick.failed = false;
+        self.quick.failed = None;
         self.start_quick();
         Some(QuickToggle::Show)
     }
@@ -87,6 +89,11 @@ impl WorkspaceCore {
     /// The window lost focus and hid itself.
     pub fn quick_hidden(&mut self) {
         self.quick.shown = false;
+    }
+
+    /// Why its shell could not start (the panel shows it until the next show retries).
+    pub fn quick_error(&self) -> Option<&str> {
+        self.quick.failed.as_deref()
     }
 
     /// The window should show.
@@ -115,7 +122,7 @@ impl WorkspaceCore {
             || self.quick.placeholder.is_some()
             || self.epoch_pending
             || !self.quick.listed
-            || self.quick.failed
+            || self.quick.failed.is_some()
         {
             return;
         }
@@ -230,8 +237,9 @@ impl WorkspaceCore {
             // (`kept`, never stopped while live).
             Ok(_) => {}
             Err(e) => {
-                self.quick.failed = true;
-                self.message = Some(format!("could not start a shell: {e:#}"));
+                let error = format!("could not start a shell: {e:#}");
+                self.quick.failed = Some(error.clone());
+                self.message = Some(error);
             }
         }
         true

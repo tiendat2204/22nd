@@ -23,8 +23,8 @@ pub struct Quick {
     opening: bool,
     /// The setting the hotkey was last registered from (`None`: not yet).
     applied: Option<String>,
-    /// The session the window was last told about.
-    seen: Option<SessionId>,
+    /// The session (and start error) the window was last told about.
+    seen: (Option<SessionId>, Option<String>),
 }
 
 impl Quick {
@@ -34,7 +34,7 @@ impl Quick {
             window: None,
             opening: false,
             applied: None,
-            seen: None,
+            seen: (None, None),
         }
     }
 
@@ -123,11 +123,11 @@ impl Quick {
         .detach();
     }
 
-    /// After each pump turn: a new (or gone) session redraws the window.
+    /// After each pump turn: a new (or gone) session, or a start error, redraws the window.
     pub fn after_turn(&mut self, core: &SharedCore, cx: &mut Context<Shell>) {
-        let id = core.with(|c| c.quick_session());
-        if id != self.seen {
-            self.seen = id;
+        let seen = core.with(|c| (c.quick_session(), c.quick_error().map(str::to_owned)));
+        if seen != self.seen {
+            self.seen = seen;
             self.wake(cx);
         }
     }
