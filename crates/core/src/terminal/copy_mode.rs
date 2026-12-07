@@ -254,6 +254,9 @@ pub struct CopyMode {
     collect: Option<Collect>,
     /// A key moved the cursor above the rows seen, to where a frame has yet to show.
     pending: Option<Pending>,
+    /// The session had already ended at the first frame: its last screen stays readable, and
+    /// only a live session ending leaves.
+    ended: bool,
     /// The keys typed meanwhile, to replay once it lands.
     queue: VecDeque<CopyKey>,
 }
@@ -280,11 +283,15 @@ impl CopyMode {
     /// Take the frame the frontend draws: on the first one, start at the terminal cursor;
     /// then follow output and scrolling, keep the cursor in view, and finish a waiting yank.
     /// A resize, a switch between the primary and alternate screens, or the session's end
-    /// leaves copy mode.
+    /// while copy mode is on leaves copy mode. A session that had ended before the first
+    /// frame does not: its final screen can be copied (a scroll may go unanswered there; a
+    /// yank waiting on one is cancelled by the usual wait).
     pub fn observe(&mut self, f: CopyFrame) -> CopyOut {
         let s = f.screen;
         let mut out = CopyOut::default();
-        if f.ended {
+        if self.view.is_none() {
+            self.ended = f.ended;
+        } else if f.ended && !self.ended {
             return self.interrupted();
         }
         let view = match self.view {
@@ -1179,6 +1186,8 @@ mod tests {
         find: bool,
         /// Why the yank was cancelled.
         cancelled: Option<Cancelled>,
+        /// The session's process has ended.
+        ended: bool,
         /// Scroll requests not delivered yet (a daemon: they land with a later frame).
         queued: Vec<ViewScroll>,
         hold: bool,
@@ -1188,6 +1197,15 @@ mod tests {
     impl Rig {
         fn new(t: Term) -> Rig {
             Rig::with(t, true)
+        }
+
+        /// Copy mode entered on a session that had already ended.
+        fn with_ended(t: Term) -> Rig {
+            let mut r = Rig::with(t, true);
+            r.ended = true;
+            r.m = CopyMode::new();
+            r.frame();
+            r
         }
 
         fn with(t: Term, counted: bool) -> Rig {
@@ -1200,6 +1218,7 @@ mod tests {
                 exited: false,
                 find: false,
                 cancelled: None,
+                ended: false,
                 queued: Vec::new(),
                 hold: false,
                 last: CopyOut::default(),
@@ -1237,7 +1256,7 @@ mod tests {
             self.m.observe(CopyFrame {
                 screen: &screen,
                 scrolled,
-                ended: false,
+                ended: self.ended,
                 now: self.now,
             })
         }
@@ -2002,13 +2021,7 @@ mod tests {
         r.key(Char('y'));
         let want: Vec<String> = (0..10).map(|i| format!("h{i}")).collect();
         assert_eq!(r.cancelled, None);
-        assert_eq!(
-            r.yanked,
-            Some(want.join(
-                "
-"
-            ))
-        );
+        assert_eq!(r.yanked, Some(want.join("\n")));
     }
 
     #[test]
@@ -2219,15 +2232,52 @@ mod tests {
             now: 0.0,
         });
         assert!(out.exit);
-        // Also when it had ended before the first frame.
-        let mut m = CopyMode::new();
-        let out = m.observe(CopyFrame {
-            screen: &screen,
-            scrolled: Some(0),
-            ended: true,
-            now: 0.0,
-        });
-        assert!(out.exit);
+        assert_eq!(out.cancelled, None, "no yank was waiting");
+    }
+
+    #[test]
+    fn an_ended_session_can_be_copied() {
+        // A build logs and exits, then copy mode: the final screen stays readable.
+        let mut t = Term::with_history(10, 4, 3, &["$ make", "log one", "log two", "[exited]"]);
+        t.cursor = (0, 3);
+        let mut r = Rig::with_ended(t);
+        assert!(!r.exited, "entering on an ended pane stays");
+        assert_eq!(r.point(), Some((0, 3)));
+        r.keys("kk");
+        assert_eq!(r.line_text(), "log one");
+        r.keys("Vjy");
+        assert!(r.exited);
+        assert_eq!(r.cancelled, None);
+        assert_eq!(r.yanked.as_deref(), Some("log one\nlog two"));
+        // Rows above the screen: the scroll may go unanswered (the session is gone); the
+        // wait then cancels the yank, never copying part of it.
+        let mut t = Term::with_history(10, 4, 3, &["$ make", "log one", "log two", "[exited]"]);
+        t.cursor = (0, 3);
+        let mut r = Rig::with_ended(t);
+        r.t.obeys = false;
+        r.keys("Vkkkkk");
+        r.key(Char('y'));
+        assert!(!r.exited);
+        r.later(0.5);
+        r.later(COLLECT_TIMEOUT);
+        assert!(r.exited);
+        assert_eq!(r.yanked, None);
+        assert!(r.cancelled.is_some());
+    }
+
+    #[test]
+    fn a_session_ending_while_a_yank_waits_warns() {
+        let mut t = Term::with_history(10, 4, 12, &["s0", "s1", "s2", "s3"]);
+        t.offset = 12;
+        let mut r = Rig::new(t);
+        r.t.obeys = false;
+        r.keys("VGy");
+        assert!(!r.exited, "waiting for rows");
+        r.ended = true;
+        r.later(0.05);
+        assert!(r.exited);
+        assert_eq!(r.yanked, None);
+        assert_eq!(r.cancelled, Some(Cancelled::Interrupted));
     }
 
     #[test]
@@ -2320,10 +2370,7 @@ mod tests {
     fn hundred_text() -> String {
         let mut want: Vec<String> = (0..100).map(|i| format!("h{i}")).collect();
         want.extend(["s0", "s1", "s2", "s3"].map(String::from));
-        want.join(
-            "
-",
-        )
+        want.join("\n")
     }
 
     #[test]
@@ -2443,13 +2490,7 @@ mod tests {
         assert_eq!(r.cancelled, None);
         let want: Vec<String> = (0..r.t.lines.len()).map(|i| r.t.text(i)).collect();
         assert_eq!(want[0], "h5");
-        assert_eq!(
-            r.yanked,
-            Some(want.join(
-                "
-"
-            ))
-        );
+        assert_eq!(r.yanked, Some(want.join("\n")));
     }
 
     #[test]
