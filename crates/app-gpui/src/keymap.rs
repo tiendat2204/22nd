@@ -3,7 +3,12 @@
 //! table (so the two frontends never disagree on a shortcut).
 //!
 //! Key contexts: `Workspace` (the root), `Terminal`, `TextField`, `Find`, `Launcher`, `Band`,
-//! `Popover`, `SettingsWindow`, `Dropdown`. A deeper context wins.
+//! `Popover`, `SettingsWindow`, `Dropdown`, `Activity` (the sidebar's Activity mode, inside
+//! `Workspace`). A deeper context wins.
+//!
+//! Rex adopt (A2): the gpui-only commands (`core::commands::GPUI_ONLY`: Undo Close, Activity,
+//! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
+//! (egui's path) never returns them, so their chords come from `chord_for` alone.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -18,6 +23,8 @@ pub const WORKSPACE: &str = "Workspace";
 pub const TERMINAL: &str = "Terminal";
 /// The find bar's key context.
 pub const FIND: &str = "Find";
+/// The sidebar's Activity mode (G7): Esc leaves it, a second Esc does nothing more.
+pub const ACTIVITY: &str = "Activity";
 
 actions!(
     twentytwo,
@@ -57,6 +64,13 @@ actions!(
         ToggleSidebar,
         TermFontBigger,
         TermFontSmaller,
+        // Rex adopt: the gpui-only commands.
+        UndoClose,
+        ToggleActivity,
+        PrevPrompt,
+        NextPrompt,
+        NavigateBack,
+        NavigateForward,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -134,6 +148,12 @@ command_table! {
     ToggleSidebar => Command::ToggleSidebar,
     TermFontBigger => Command::TermFontBigger,
     TermFontSmaller => Command::TermFontSmaller,
+    UndoClose => Command::UndoClose,
+    ToggleActivity => Command::ToggleActivity,
+    PrevPrompt => Command::PrevPrompt,
+    NextPrompt => Command::NextPrompt,
+    NavigateBack => Command::NavigateBack,
+    NavigateForward => Command::NavigateForward,
 }
 
 /// The view key `a` stands for, if any.
@@ -338,15 +358,21 @@ mod tests {
     }
 
     /// Every binding, hand-typed ones and alternatives included, is a chord core maps to the
-    /// same command or view key.
+    /// same command or view key (a gpui-only command: its `chord_for` chord, which
+    /// `command_for_on` never returns).
     #[test]
     fn every_binding_parses_back_to_core() {
-        use twenty2nd_core::commands::{command_for_on, view_key_on};
+        use twenty2nd_core::commands::{command_for_on, view_key_on, GPUI_ONLY};
         for b in bindings() {
             let ks = b.keystrokes()[0].inner();
             let (key, m) = chord_of(ks).unwrap_or_else(|| panic!("unknown key in {ks:?}"));
             let action = b.action();
             match (command_of(action), view_key_of(action)) {
+                (Some(c), _) if GPUI_ONLY.contains(&c) => {
+                    assert_eq!(command_for_on(Platform::Mac, key, m), None, "{ks:?}");
+                    let want = parse(&keystroke(chord_for(Platform::Mac, c).unwrap()));
+                    assert_eq!(ks, &want, "{c:?}");
+                }
                 (Some(c), _) => {
                     assert_eq!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}")
                 }
@@ -355,6 +381,26 @@ mod tests {
                 }
                 (None, None) => panic!("{ks:?} is bound to {}", action.name()),
             }
+        }
+    }
+
+    /// Every palette command (the listed ones and the gpui-only six) has an action that maps
+    /// back to it, and each with a macOS chord is bound to that chord.
+    #[test]
+    fn every_palette_command_has_an_action() {
+        use twenty2nd_core::commands::PALETTE;
+        let all = bindings();
+        for &(c, label) in PALETTE {
+            assert_eq!(command_of(action_for(c).as_ref()), Some(c), "{label}");
+            let Some(ch) = chord_for(Platform::Mac, c) else {
+                continue;
+            };
+            let want = parse(&keystroke(ch));
+            let b = all
+                .iter()
+                .find(|b| b.keystrokes().len() == 1 && b.keystrokes()[0].inner() == &want)
+                .unwrap_or_else(|| panic!("{label}: no binding for {want:?}"));
+            assert_eq!(command_of(b.action()), Some(c), "{label}");
         }
     }
 

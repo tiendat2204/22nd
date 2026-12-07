@@ -549,6 +549,7 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
                 }));
             }
             let tool = s.tool;
+            rex_rows(rows, c, tool, &store);
             let f = on_event(ScreenEvent::Add(tool), &store);
             c.push(button_row(
                 rows,
@@ -578,6 +579,16 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         .as_ref()
         .map(|b| band(b, p.accounts, p.window, theme, cx));
     p.accounts.drawn = drawn;
+}
+
+/// Rex adopt (G9): `tool`'s "Status hooks" row (Installed / Outdated / Missing / Not 22nd's,
+/// with Install / Repair; Codex's opt-in toggle). Scaffold (A2): no rows yet.
+fn rex_rows(
+    _rows: &mut rows::Rows,
+    _card: &mut rows::Card,
+    _tool: Tool,
+    _store: &Entity<SettingsStore>,
+) {
 }
 
 /// The Options card: the two settings rows, the usage-quota switches, the footer.

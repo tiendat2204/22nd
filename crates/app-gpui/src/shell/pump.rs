@@ -14,6 +14,9 @@
 //!    mark's spinner asks its own frames; the brief's spinner deadline is left out on
 //!    review, so the core is not ticked every 50 ms while one shows.)
 //!
+//! Rex adopt (A2): after step 1, notification clicks (`notify_mac::deliver_clicks`), queued
+//! sounds (`sound::play_pending`) and the Dock badge (`app_icon::sync_badge`) are handled.
+//!
 //! Time is the executor's clock: the real one in the app, the fake one in tests.
 
 use std::time::{Duration, Instant};
@@ -97,6 +100,11 @@ pub struct Pump {
     accounts_seen: Option<AccountsSeen>,
     /// Turns run so far (tests).
     pub turns: u64,
+    /// Rex adopt (A2 mounts): notification clicks (G3), the sound slot (G3) and the Dock
+    /// badge (G2), each acted on once per turn after the core step.
+    pub(crate) clicks: crate::notify_mac::Clicks,
+    pub(crate) sounds: crate::sound::Player,
+    pub(crate) badge: crate::app_icon::Badge,
 }
 
 /// A wake (a core job finished).
@@ -150,6 +158,12 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     });
     // The Dock icon follows a changed pick or scheme even while nothing is drawn.
     shell.sync_icon();
+    // Rex adopt: notification clicks, sounds and the Dock badge, each read out of the core in
+    // its own step (the SharedCore rule), then acted on.
+    let clicked =
+        crate::notify_mac::deliver_clicks(&mut shell.pump.clicks, &shell.core, window, cx);
+    crate::sound::play_pending(&mut shell.pump.sounds, &shell.core);
+    crate::app_icon::sync_badge(&mut shell.pump.badge, &shell.core);
     // Views of sessions whose state the core dropped (this tick, or a dialog's outcome).
     let removed = shell.drop_views(&removed);
     let changed = shell.pump.seen.as_ref() != Some(&seen);
@@ -166,7 +180,7 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     }
     shell.pump.accounts_seen = accounts_now;
     let effects = tick.effects.clone();
-    let mut notify = changed || removed || !tick.messages.is_empty();
+    let mut notify = changed || removed || clicked || !tick.messages.is_empty();
     if effects != Default::default() {
         super::effects::apply(shell, effects, window, cx);
         notify = true;

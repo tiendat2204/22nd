@@ -470,6 +470,8 @@ fn held_launcher_and_agent_keys_fire_once() {
         Command::NewCodexTab,
         Command::ClosePane,
         Command::CloseTab,
+        Command::UndoClose,
+        Command::ToggleActivity,
     ] {
         assert!(twenty2nd_gpui::shell::fires_once(c), "{c:?}");
     }

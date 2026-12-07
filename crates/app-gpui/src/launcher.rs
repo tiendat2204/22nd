@@ -643,3 +643,12 @@ impl LauncherView {
         row_bg(d, active).into_any_element()
     }
 }
+
+/// Rex adopt (G6): the palette rows' text/background pairs (settings values, tab badges and
+/// blocked messages) for `palette::contrast_pairs` (none yet; the launcher's own are listed
+/// there under G7).
+pub fn contrast_pairs(
+    _theme: &twenty2nd_design::theme::Theme,
+) -> Vec<(&'static str, twenty2nd_design::Rgba, twenty2nd_design::Rgba)> {
+    Vec::new()
+}
