@@ -39,6 +39,7 @@ use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::program::ProgramTrack;
+use crate::workspace::rebuild::RebuildState;
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
 use crate::workspace::undo_close::UndoState;
@@ -240,6 +241,8 @@ pub struct WorkspaceCore {
     pub undo: UndoState,
     /// Focus history (`workspace::focus_history`).
     pub focus_track: FocusTrack,
+    /// A layout rebuild waiting or in progress (`workspace::rebuild`, R6).
+    pub rebuild: RebuildState,
     /// The Activity sidebar mode (`models::activity`).
     pub activity: ActivityState,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
@@ -341,6 +344,7 @@ impl WorkspaceCore {
             program: ProgramTrack::default(),
             undo: UndoState::default(),
             focus_track: FocusTrack::default(),
+            rebuild: RebuildState::default(),
             activity: ActivityState::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
@@ -450,6 +454,9 @@ impl WorkspaceCore {
     /// unrecorded) epoch means another daemon lineage, whose equal ids name other sessions,
     /// so the saved panes are dropped and the tabs rebuilt from the live sessions' tags.
     pub(crate) fn bind_layout(&mut self, e: u64) {
+        if self.features.rebuild_layout {
+            self.rebuild_on_bind(e);
+        }
         let before = self.layout.clone();
         if self.layout.epoch != Some(e) {
             layout::reconcile(&mut self.layout, &[]);
@@ -530,15 +537,18 @@ impl WorkspaceCore {
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
         self.sessions_gen += 1;
+        // Closed items of the old lineage cannot be reopened (R5).
+        if self.features.undo_close {
+            self.undo_on_new_epoch();
+        }
+        if self.features.rebuild_layout && self.rebuild_on_new_epoch() {
+            return;
+        }
         layout::reconcile(&mut self.layout, &[]);
         self.layout.epoch = self.epoch;
         self.mark_changed();
         self.infos_at = None;
         self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
-        // Closed items of the old lineage cannot be reopened (R5).
-        if self.features.undo_close {
-            self.undo_on_new_epoch();
-        }
         if let Some(sel) = self.layout.selected.clone() {
             if self.snapshot.find(&sel).is_some() {
                 self.new_tab();
@@ -600,6 +610,9 @@ impl WorkspaceCore {
     }
 
     pub fn save_now(&mut self) {
+        if self.rebuild.holds_save() {
+            return;
+        }
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
         }
@@ -712,6 +725,9 @@ impl WorkspaceCore {
     /// The first selection (and its shell) once the snapshot is in, the epoch known and the
     /// account shims settled, so the first shell gets them too. Runs once.
     pub fn maybe_start(&mut self) {
+        if self.features.rebuild_layout {
+            self.run_due_rebuild();
+        }
         if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
             self.initial_selection();
