@@ -264,8 +264,9 @@ fn telex_in_launcher_find_and_terminal() {
     assert!(!launcher_open(&mut h), "the terminal's word opened nothing");
 }
 
-/// After the launcher, the find bar and Settings were opened and closed, three shells idle:
-/// nothing renders over 10 s of Harness time (root, shell or any terminal).
+/// After the launcher, the find bar and Settings were opened and closed, three shells idle
+/// (the window inactive, so the minute clock stays out): nothing renders over 10 s of Harness
+/// time (root, shell or any terminal).
 #[test]
 fn idle_renders_stay_flat() {
     let mut h = Harness::new();
@@ -281,6 +282,9 @@ fn idle_renders_stay_flat() {
     h.use_window(settings);
     h.keys("cmd-w");
     h.use_window(main);
+    // Inactive: the status line's minute clock (it moves only while the window is active)
+    // cannot draw a frame in the middle of the measurement.
+    h.deactivate_window();
     h.settle();
     h.settle();
     let root = h.render_count();
@@ -304,6 +308,14 @@ fn idle_renders_stay_flat() {
 fn idle_with_settings_on_accounts_stays_flat() {
     let mut h = Harness::new();
     three_shells(&mut h);
+    // A fixed wall clock: the page draws again when its minute moves on, and a real minute
+    // boundary must not land in the measurement.
+    let fixed = std::time::SystemTime::now();
+    h.app(move |cx| {
+        cx.set_global(twenty2nd_gpui::wall_clock::WallClock(std::rc::Rc::new(
+            move || fixed,
+        )))
+    });
     h.app(|cx| sw::open(cx, Some(twenty2nd_gpui::settings_window::Page::Accounts)));
     let settings: gpui::AnyWindowHandle = h.app(|cx| sw::handle(cx)).unwrap().into();
     h.use_window(settings);

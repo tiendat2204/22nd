@@ -30,6 +30,8 @@ pub mod status_line;
 pub mod terminal;
 pub mod title_drag;
 pub mod waker;
+// G11 fix round 1: the wall clock views read (tests inject it).
+pub mod wall_clock;
 // G10: Glass and the Dock icon.
 pub mod app_icon;
 pub mod glass;

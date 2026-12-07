@@ -80,7 +80,7 @@ pub fn warning_options(current: u8) -> Vec<(u8, String)> {
 }
 
 /// What the usage service knows, copied out for one frame.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UsageModel {
     pub entries: Vec<UsageEntry>,
     pub enabled: bool,

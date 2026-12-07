@@ -5,6 +5,11 @@
 # Opening the 2nd and 3rd shell sends ⌘T, Enter (the launcher's Terminal row) through System
 # Events: the terminal running the script needs the Accessibility permission. Without it the
 # scripts say so and go on with the shells they have.
+#
+# RISK: System Events types into whatever app is frontmost. Each key step first brings the
+# app forward and waits (up to 2 s) until it really is frontmost, and sends nothing if it never
+# is; but another app can still take the front in the instant between that check and the key.
+# Do not type or click elsewhere while a script runs, and keep other apps from raising windows.
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -113,8 +118,10 @@ launch_app() {
     APP=$!
     wait_for 15000 test -S "$TWENTY2ND_HOME/daemon.sock" \
         || { echo "daemon never listened" >&2; cat "$APP_LOG" >&2; return 1; }
+    # The daemon's pid first, so the cleanup stops it whatever fails next.
+    wait_for 5000 test -s "$TWENTY2ND_HOME/daemon.lock" || true
+    DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock" 2>/dev/null || true)"
     wait_for 10000 has_spawns 1 || { echo "no shell started" >&2; cat "$APP_LOG" >&2; return 1; }
-    DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock")"
     wait_for 10000 grep -q '^window main ' "$APP_OUT" \
         || { echo "no window id printed" >&2; return 1; }
 }
@@ -126,14 +133,27 @@ window_id() { # main | settings
     grep "^window $1 " "$APP_OUT" | tail -n1 | awk '{print $3}'
 }
 
-# System Events to the app: `keys 'keystroke "t" using command down'`.
-# One retry: System Events now and then refuses a call while busy.
+# System Events to the app: `keys 'keystroke "t" using command down'`. The app is brought
+# forward and the keys go only once it is frontmost (see RISK above); otherwise nothing is sent
+# and the call fails. One retry: System Events now and then refuses a call while busy.
 keys() {
     local try
     for try in 1 2; do
-        osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP)
-            set frontmost to true
-            $1
+        osascript -e "tell application \"System Events\"
+            set p to first process whose unix id is $APP
+            set frontmost of p to true
+            set ready to false
+            repeat 40 times
+                if frontmost of p then
+                    set ready to true
+                    exit repeat
+                end if
+                delay 0.05
+            end repeat
+            if not ready then error \"22nd-gpui is not frontmost: no keys sent\"
+            tell p
+                $1
+            end tell
         end tell" >/dev/null 2>&1 && return 0
         sleep 0.5
     done
@@ -144,10 +164,14 @@ keys() {
 open_shells() {
     sleep 1
     for n in 2 3; do
-        if ! keys 'keystroke "t" using command down
-            delay 0.4
-            key code 36'; then
-            echo "note: could not send ⌘T (Accessibility permission?); $(spawns) shell(s)" >&2
+        # Two calls, each checking the front first: ⌘T, then Enter in the launcher.
+        if ! keys 'keystroke "t" using command down'; then
+            echo "note: could not send ⌘T (Accessibility permission, or not frontmost); $(spawns) shell(s)" >&2
+            return 0
+        fi
+        sleep 0.4
+        if ! keys 'key code 36'; then
+            echo "note: could not send Enter; $(spawns) shell(s)" >&2
             return 0
         fi
         wait_for 5000 has_spawns "$n" || true

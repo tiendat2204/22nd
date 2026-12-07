@@ -41,7 +41,7 @@ echo "shells: $(spawns); waiting ${WAIT}s" >&2
 sleep "$WAIT"
 
 stats_lines() { grep -c '^stats ' "$APP_LOG" || true; }
-last_stats() { grep '^stats ' "$APP_LOG" | tail -n1; }
+last_stats() { { grep '^stats ' "$APP_LOG" || true; } | tail -n1; }
 field() { # line key
     printf '%s\n' "$1" | tr ' ' '\n' | awk -F= -v k="$2" '$1 == k { print $2 }'
 }
@@ -75,6 +75,10 @@ echo "all report lines:"
 grep '^stats ' "$APP_LOG" | sed 's/^/  /'
 echo "first: $START"
 echo "last:  $END"
+if [ -z "$START" ] || [ -z "$END" ]; then
+    echo "FAIL: no stats report line from the app (TWENTY2ND_GPUI_STATS=1): start '${START}', end '${END}'" >&2
+    exit 1
+fi
 # The status line's clock (HH:MM, while the window is active) draws once a minute, as in
 # egui: allowed is one frame per minute boundary the sample can cross. Anything more is a
 # repaint loop.

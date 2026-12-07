@@ -20,6 +20,11 @@
 # Opening the 2nd and 3rd terminal sends Cmd+T to the app through System Events. That needs
 # the Accessibility permission for the terminal running this script; without it the script
 # says so and measures with the terminals it has.
+#
+# RISK: System Events types into whatever app is frontmost. Each key step first brings the app
+# forward and waits (up to 2 s) until it really is frontmost, and sends nothing if it never is;
+# another app can still take the front in the instant between that check and the key. Do not
+# type or click elsewhere while it runs.
 set -euo pipefail
 
 OWNER_REPOS=""
@@ -141,20 +146,36 @@ HOME="$WORK/home" "$BIN/$APP_NAME" > "$WORK/app.log" 2>&1 &
 APP=$!
 wait_for 10000 test -S "$TWENTY2ND_HOME/daemon.sock" || { echo "daemon never listened" >&2; exit 1; }
 T_SOCK=$(now_ms)
+# The daemon's pid first, so the cleanup stops it whatever fails next.
+wait_for 5000 test -s "$TWENTY2ND_HOME/daemon.lock" || true
+DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock" 2>/dev/null || true)"
 wait_for 10000 has_spawns 1 || { echo "no shell started" >&2; cat "$WORK/app.log" >&2; exit 1; }
 T_SHELL=$(now_ms)
-DAEMON="$(head -n1 "$TWENTY2ND_HOME/daemon.lock")"
 
 # --- terminals 2 and 3 (Cmd+T opens the launcher; Enter on its default row = Terminal) ---
+# Keys go only once the app is frontmost (see RISK above); otherwise nothing is sent.
+keys() {
+  osascript -e "tell application \"System Events\"
+      set p to first process whose unix id is $APP
+      set frontmost of p to true
+      set ready to false
+      repeat 40 times
+        if frontmost of p then
+          set ready to true
+          exit repeat
+        end if
+        delay 0.05
+      end repeat
+      if not ready then error \"not frontmost: no keys sent\"
+      tell p
+        $1
+      end tell
+    end tell" >/dev/null 2>&1
+}
 sleep 1
 for n in 2 3; do
-  if ! osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP)
-      set frontmost to true
-      keystroke \"t\" using command down
-      delay 0.3
-      key code 36
-    end tell" >/dev/null 2>&1; then
-    echo "note: could not send Cmd+T (Accessibility permission?); measuring with $(spawns) terminal(s)" >&2
+  if ! keys 'keystroke "t" using command down' || ! { sleep 0.3; keys 'key code 36'; }; then
+    echo "note: could not send Cmd+T (Accessibility permission, or not frontmost); measuring with $(spawns) terminal(s)" >&2
     break
   fi
   wait_for 5000 has_spawns "$n" || true
