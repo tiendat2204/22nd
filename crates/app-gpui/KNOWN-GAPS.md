@@ -135,11 +135,12 @@ would be the same kind of vendored `gpui_macos` patch calling
 
 ### Dialog band and CHANGES (G8)
 
-- **CHANGES colour ruling (decision 11, controller):** status plates are neutral
-  (`Palette::plate`); the letter is A `running`, D `error`, M / R `fg`, ? `dim`; per-file and
-  header `+N` are `running`, `−N` `error`, zero counts and `bin` `faint`; line tints and the
-  +/− marks keep egui's colours. In 22nd Dark the `error` letter is `lift_contrast`ed where it
-  would fall under 4.5:1 (selection, hover). egui colours the plates too.
+- **CHANGES colours follow egui (owner ruling UX1, replaces decision 11 here):** each status
+  plate is filled with its status colour (A `running`, M `waiting`, D `error`, R `fg`,
+  ? `dim`) and the letter is `ink_on` that fill; per-file `+N` is `running`, `−N` `error`
+  (zero counts too), `bin` `faint`; the header's summary is `dim`. Every pair meets 4.5:1 in
+  22nd Dark and Light (`contrast_pairs`). The plate keeps a small corner radius where
+  egui's is square.
 - Simplified against egui: "No changes" is a plain dim message without the hatch; the focus
   mark is a 1 pt `fg` ring, not egui's `+` corner marks; the plate key hint has no key rule;
   the CHANGES label is cut with gpui's `text_ellipsis_start`; file paths are fitted at a fixed

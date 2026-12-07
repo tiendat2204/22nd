@@ -12,10 +12,11 @@
 //! Keys (`Changes` context): ↑ / ↓ pick a file, `j` / `k` scroll the diff `SCROLL_ROWS` rows,
 //! `r` reloads, Esc (and ← BACK) closes ([`DiffEvent::Close`]).
 //!
-//! Colour carries meaning only (decision 11, controller ruling in G8's fix round): added and
-//! deleted lines (their mark and tint), `+N` in `running` and `−N` in `error` (zero counts and
-//! `bin` faint), the A / D plate letters (`running` / `error`; M, R fg, ? dim) on the neutral
-//! plate fill, and the truncation warning.
+//! Colours follow egui's CHANGES view (owner ruling UX1, replacing decision 11's neutral
+//! plates): each status plate is filled with its status colour (A `running`, M `waiting`,
+//! D `error`, R `fg`, ? `dim`) with the theme's ink on it, per-file `+N` is `running` and `−N`
+//! `error` (`bin` faint), the header's summary is `dim`; added and deleted lines carry their
+//! mark and tint, and the truncation warning is `waiting`.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -32,7 +33,7 @@ use gpui::{
 use twenty2nd_core::jobs::Jobs;
 use twenty2nd_core::models::diff::{split_path, DiffDoc, DiffSource, DiffState, Doc, Files, Row};
 use twenty2nd_design::fonts::{chrome_size, ui_text_size};
-use twenty2nd_design::theme::{lift_contrast, t, Theme};
+use twenty2nd_design::theme::{t, Theme};
 use twenty2nd_design::tokens::{
     FONT_BODY_SIZE, FONT_SIDE_SIZE, FONT_STATUS_SIZE, FONT_TERM_LINE, FONT_TERM_SIZE,
     FONT_TITLE_SIZE, LAYOUT_PANE_PAD_X, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_TITLE_HEIGHT,
@@ -42,7 +43,6 @@ use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
 
 use crate::color::hsla;
 use crate::fonts::{DOTO, MONO};
-use crate::palette::Palette;
 
 actions!(
     changes,
@@ -285,10 +285,10 @@ impl DiffView {
             Files::Ready(_) => vec![
                 (
                     format!("{n} {}", if n == 1 { "file" } else { "files" }),
-                    theme.dim,
+                    summary_color(theme),
                 ),
-                (format!("+{ins}"), count_color(true, ins, theme)),
-                (format!("−{del}"), count_color(false, del, theme)),
+                (format!("+{ins}"), summary_color(theme)),
+                (format!("−{del}"), summary_color(theme)),
             ],
             _ => Vec::new(),
         };
@@ -616,7 +616,7 @@ fn rows_total(doc: &DiffDoc) -> usize {
     doc.rows.len() + usize::from(doc.truncated) + usize::from(doc.rows.is_empty())
 }
 
-/// The status plate's letter (its colour is neutral: the letter says it).
+/// The status plate's letter.
 pub fn status_letter(status: &FileStatus) -> &'static str {
     match status {
         FileStatus::Added => "A",
@@ -661,66 +661,67 @@ pub fn fit_path(path: &str, room: usize) -> (String, String) {
     (dir, name.to_owned())
 }
 
-/// A count's colour: `+N` running, `−N` error, a zero faint.
-pub fn count_color(added: bool, n: u32, theme: &Theme) -> Rgba {
-    match (n, added) {
-        (0, _) => theme.faint,
-        (_, true) => theme.running,
-        (_, false) => theme.error,
+/// A per-file count's colour, as egui's `paint_counts`: `+N` running, `−N` error (zero too).
+pub fn count_color(added: bool, _n: u32, theme: &Theme) -> Rgba {
+    if added {
+        theme.running
+    } else {
+        theme.error
     }
 }
 
-/// A status letter's colour (the plate fill stays neutral): added running, deleted error.
-pub fn letter_color(status: &FileStatus, theme: &Theme) -> Rgba {
+/// The header's `n files +N −N`: one `dim` run, as egui's header.
+pub fn summary_color(theme: &Theme) -> Rgba {
+    theme.dim
+}
+
+/// A status plate's fill, as egui's `status_look`.
+pub fn status_fill(status: &FileStatus, theme: &Theme) -> Rgba {
     match status {
         FileStatus::Added => theme.running,
+        FileStatus::Modified => theme.waiting,
         FileStatus::Deleted => theme.error,
+        FileStatus::Renamed { .. } => theme.fg,
         FileStatus::Untracked => theme.dim,
-        FileStatus::Modified | FileStatus::Renamed { .. } => theme.fg,
     }
 }
 
-/// The fills a row can show under its plate: the selection, or `bg` and its hover.
-pub fn row_fills(selected: bool, theme: &Theme) -> Vec<Rgba> {
-    if selected {
-        vec![theme.selection]
-    } else {
-        vec![theme.bg, theme.surface]
-    }
+/// The letter's colour on its plate: the theme's ink on the fill (egui's `ink_on`).
+pub fn plate_ink(status: &FileStatus, theme: &Theme) -> Rgba {
+    theme.ink_on(status_fill(status, theme))
 }
 
-/// A status letter on its plate over each of `unders` (the row's fills): lifted to 4.5:1
-/// where the meaning colour alone falls short (red on the selection or the hover, in Dark).
-pub fn plate_letter(status: &FileStatus, unders: &[Rgba], theme: &Theme) -> Rgba {
-    let plate = Palette::of(theme).plate;
-    unders.iter().fold(letter_color(status, theme), |c, u| {
-        lift_contrast(c, over(plate, *u), 4.5)
-    })
-}
+/// Every status, for the contrast pairs.
+const STATUSES: [(&str, FileStatus); 5] = [
+    ("changes letter added", FileStatus::Added),
+    ("changes letter modified", FileStatus::Modified),
+    ("changes letter deleted", FileStatus::Deleted),
+    (
+        "changes letter renamed",
+        FileStatus::Renamed {
+            from: String::new(),
+        },
+    ),
+    ("changes letter untracked", FileStatus::Untracked),
+];
 
-fn plate(status: &FileStatus, under: &[Rgba], theme: &Theme) -> Div {
-    let fill = Palette::of(theme).plate;
+fn plate(status: &FileStatus, theme: &Theme) -> Div {
     div()
         .flex_none()
         .size(px(PLATE))
         .rounded(px(3.))
-        .bg(hsla(fill))
+        .bg(hsla(status_fill(status, theme)))
         .flex()
         .items_center()
         .justify_center()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_size(px(11.))
-        .text_color(hsla(plate_letter(status, under, theme)))
+        .text_color(hsla(plate_ink(status, theme)))
         .child(status_letter(status))
 }
 
 /// The path (dim directory, fg name) and the counts of `file`, laid out in a row.
-fn path_and_counts(
-    file: &ChangedFile,
-    lead: Option<String>,
-    under: &[Rgba],
-    theme: &Theme,
-) -> (Div, Vec<String>) {
+fn path_and_counts(file: &ChangedFile, lead: Option<String>, theme: &Theme) -> (Div, Vec<String>) {
     let side = chrome_size(FONT_SIDE_SIZE, ui_text_size());
     // Long paths keep their name: the directory gives way (as egui's fit by cells).
     let (dir, name) = fit_path(&file.path, 60);
@@ -784,15 +785,14 @@ fn path_and_counts(
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(plate(&file.status, under, theme))
+        .child(plate(&file.status, theme))
         .child(path)
         .child(c);
     (row, texts)
 }
 
 fn file_row(file: &ChangedFile, selected: bool, theme: &Theme) -> (Div, Vec<String>) {
-    let under = row_fills(selected, theme);
-    let (inner, texts) = path_and_counts(file, None, &under, theme);
+    let (inner, texts) = path_and_counts(file, None, theme);
     let hover = hsla(theme.surface);
     // The selection bar is its own 2 pt child: the bottom hairline stays `rule2`.
     let row = div()
@@ -822,7 +822,7 @@ fn file_strip(file: &ChangedFile, theme: &Theme) -> (Div, Vec<String>) {
         FileStatus::Renamed { from } => Some(format!("{from} →")),
         _ => None,
     };
-    path_and_counts(file, lead, &[theme.bg], theme)
+    path_and_counts(file, lead, theme)
 }
 
 /// `top` (premultiplied) over the opaque `base`.
@@ -944,82 +944,24 @@ fn diff_row(doc: &DiffDoc, i: usize, theme: &Theme) -> (AnyElement, Vec<String>)
 
 /// The view's text/background pairs for `palette::contrast_pairs`.
 pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
-    let palette = Palette::of(theme);
-    let plate = over(palette.plate, theme.bg);
-    let plate_sel = over(palette.plate, theme.selection);
-    let plate_hover = over(palette.plate, theme.surface);
     let (add, _, _) = line_colors(LineKind::Add, theme);
     let (del, _, _) = line_colors(LineKind::Del, theme);
     let (add, del) = (add.unwrap_or(theme.bg), del.unwrap_or(theme.bg));
-    vec![
+    let mut out = vec![
         ("changes title", theme.fg, theme.bg),
         ("changes back", theme.dim, theme.bg),
         ("changes label", theme.faint, theme.bg),
-        ("changes summary", theme.dim, theme.bg),
+        ("changes summary", summary_color(theme), theme.bg),
         ("changes message", theme.faint, theme.bg),
         ("changes no changes", theme.dim, theme.bg),
-        ("changes status letter", theme.fg, plate),
-        (
-            "changes status letter selected",
-            theme.fg,
-            over(palette.plate, theme.selection),
-        ),
         ("changes file dir", theme.dim, theme.bg),
         ("changes file name", theme.fg, theme.bg),
         ("changes file dir selected", theme.dim, theme.selection),
         ("changes file name selected", theme.fg, theme.selection),
         ("changes file dir hovered", theme.dim, theme.surface),
-        ("changes summary added", theme.running, theme.bg),
-        ("changes summary deleted", theme.error, theme.bg),
-        ("changes count zero", theme.faint, theme.bg),
-        ("changes count zero selected", theme.faint, theme.selection),
-        ("changes count zero hovered", theme.faint, theme.surface),
-        ("changes count added", theme.running, theme.bg),
-        ("changes count deleted", theme.error, theme.bg),
-        (
-            "changes count added selected",
-            theme.running,
-            theme.selection,
-        ),
-        (
-            "changes count deleted selected",
-            theme.error,
-            theme.selection,
-        ),
-        ("changes count added hovered", theme.running, theme.surface),
-        ("changes count deleted hovered", theme.error, theme.surface),
-        (
-            "changes letter added",
-            plate_letter(&FileStatus::Added, &row_fills(false, theme), theme),
-            plate,
-        ),
-        (
-            "changes letter deleted",
-            plate_letter(&FileStatus::Deleted, &row_fills(false, theme), theme),
-            plate,
-        ),
-        ("changes letter untracked", theme.dim, plate),
-        (
-            "changes letter added selected",
-            plate_letter(&FileStatus::Added, &[theme.selection], theme),
-            plate_sel,
-        ),
-        (
-            "changes letter deleted selected",
-            plate_letter(&FileStatus::Deleted, &[theme.selection], theme),
-            plate_sel,
-        ),
-        ("changes letter untracked selected", theme.dim, plate_sel),
-        (
-            "changes letter added hovered",
-            plate_letter(&FileStatus::Added, &row_fills(false, theme), theme),
-            plate_hover,
-        ),
-        (
-            "changes letter deleted hovered",
-            plate_letter(&FileStatus::Deleted, &row_fills(false, theme), theme),
-            plate_hover,
-        ),
+        ("changes bin", theme.faint, theme.bg),
+        ("changes bin selected", theme.faint, theme.selection),
+        ("changes bin hovered", theme.faint, theme.surface),
         ("changes renamed from", theme.faint, theme.bg),
         ("changes hunk", theme.faint, theme.hatch_base),
         ("changes context line", theme.dim, theme.bg),
@@ -1031,12 +973,60 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("changes deleted mark", theme.error, del),
         ("changes deleted number", theme.faint, del),
         ("changes notice", theme.waiting, theme.bg),
-    ]
+    ];
+    // The per-file counts on every row fill (bg, selection, hover).
+    for (added, deleted, fill) in [
+        ("changes count added", "changes count deleted", theme.bg),
+        (
+            "changes count added selected",
+            "changes count deleted selected",
+            theme.selection,
+        ),
+        (
+            "changes count added hovered",
+            "changes count deleted hovered",
+            theme.surface,
+        ),
+    ] {
+        out.push((added, count_color(true, 1, theme), fill));
+        out.push((deleted, count_color(false, 1, theme), fill));
+    }
+    // Each status letter on its own plate (opaque: the row fill never shows through).
+    for (name, status) in &STATUSES {
+        out.push((name, plate_ink(status, theme), status_fill(status, theme)));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's UX1 ruling: plates, letters and counts as egui's CHANGES view
+    /// (`crates/app/src/diff_view.rs`: `status_look`, `paint_plate`, `paint_counts`, the
+    /// header's summary in `dim`).
+    #[test]
+    fn colours_follow_egui() {
+        use twenty2nd_design::theme::{dark, light};
+        for theme in [dark(), light()] {
+            let egui = [
+                (FileStatus::Added, theme.running),
+                (FileStatus::Modified, theme.waiting),
+                (FileStatus::Deleted, theme.error),
+                (FileStatus::Renamed { from: "a".into() }, theme.fg),
+                (FileStatus::Untracked, theme.dim),
+            ];
+            for (status, fill) in egui {
+                assert_eq!(status_fill(&status, theme), fill, "{status:?}");
+                assert_eq!(plate_ink(&status, theme), theme.ink_on(fill), "{status:?}");
+            }
+            for n in [0, 3] {
+                assert_eq!(count_color(true, n, theme), theme.running);
+                assert_eq!(count_color(false, n, theme), theme.error);
+            }
+            assert_eq!(summary_color(theme), theme.dim);
+        }
+    }
 
     #[test]
     fn long_paths_keep_their_name() {
