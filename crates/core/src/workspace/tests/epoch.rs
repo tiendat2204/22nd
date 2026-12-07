@@ -819,14 +819,11 @@ fn rebuild_off_keeps_todays_behaviour() {
     let r = launch_after_reboot(&t, Some(7), Features::NONE);
     // (`started` then opens one plain shell in the selected, now empty, worktree.)
     let shown = panes_of(&r, t.app_x.to_str().unwrap());
-    assert!(shown.len() <= 1 && !shown.contains(&1) && !shown.contains(&2));
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0] > 10 && !is_provisional(shown[0]), "{shown:?}");
     assert_eq!(panes_of(&r, t.app.to_str().unwrap()), vec![1]);
-    assert!(spawns_since(&r, 0).len() <= 1);
-    assert!(!r
-        .core
-        .message
-        .as_deref()
-        .is_some_and(|m| m.contains("rebuilt")));
+    assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap()]);
+    assert_eq!(r.core.message, None);
 }
 
 #[test]
@@ -859,5 +856,100 @@ fn old_epoch_ids_never_bound() {
             .iter()
             .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
         "{calls:?}"
+    );
+}
+
+/// Blocks the accounts install of `launch_waits_for_the_account_shims` until set.
+#[cfg(unix)]
+static INSTALL_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+#[test]
+fn launch_waits_for_the_account_shims() {
+    use std::sync::atomic::Ordering;
+    let t = RealTree::new();
+    let (_home_dir, home) = super::rig::temp_accounts();
+    let accounts = super::rig::RigAccounts {
+        home,
+        startup: crate::accounts::panel::Startup {
+            install: |h| {
+                while !INSTALL_GO.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                twenty2nd_accounts::AccountsHome::install(h)
+            },
+            ..Default::default()
+        },
+        login_path: None,
+    };
+    let (app_x, layout_path) = (t.app_x.clone(), std::cell::RefCell::new(None));
+    let mut r = rig_featured(t.ws(), Some(accounts), rebuild_on(), |path, _| {
+        let mut layout = LayoutFile {
+            epoch: Some(7),
+            selected: Some(app_x.clone()),
+            ..LayoutFile::default()
+        };
+        let pane = layout.alloc_pane();
+        layout.worktrees.insert(
+            app_x.clone(),
+            WorktreeTabs::single(vec![Tab::new(pane, 1)], 0),
+        );
+        layout::save(path, &layout).unwrap();
+        *layout_path.borrow_mut() = Some(path.to_owned());
+    });
+    let saved = std::fs::read(layout_path.borrow().as_ref().unwrap()).unwrap();
+    // Snapshot and epoch are in, the shims are not: nothing spawns, nothing is saved.
+    r.until(|c| c.snapshot.loaded);
+    for _ in 0..20 {
+        r.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(spawns_since(&r, 0).is_empty());
+    assert!(r.core.rebuild.is_due());
+    r.core.save_now();
+    assert_eq!(
+        std::fs::read(layout_path.borrow().as_ref().unwrap()).unwrap(),
+        saved
+    );
+    INSTALL_GO.store(true, Ordering::SeqCst);
+    let r = Rig::started(r);
+    // One shell: the rebuilt pane (the plain start opened none beside it), with the shims.
+    assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap()]);
+    let specs = lock(&r.backend.specs).clone();
+    assert!(specs[0]
+        .command
+        .env
+        .iter()
+        .any(|(k, _)| k == "ZDOTDIR" || k == "TWENTY2ND_SHIM_DIR"));
+    assert_eq!(panes_of(&r, t.app_x.to_str().unwrap()).len(), 1);
+}
+
+#[test]
+fn layout_is_not_saved_while_rebuilt_shells_start() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    r.core.save_now();
+    let path = r.dir.path().join("layout.json");
+    let saved = std::fs::read(&path).unwrap();
+    *lock(&r.backend.delay) = Duration::from_millis(300);
+    restart(&mut r, 100, &[]);
+    assert!(!r.core.pending_spawns.is_empty());
+    r.core.save_now();
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "saved while starting");
+    r.until(|c| c.pending_spawns.is_empty());
+    r.tick();
+    *lock(&r.backend.delay) = Duration::ZERO;
+    r.core.save_now();
+    let on_disk = layout::load(&path);
+    assert_eq!(on_disk.epoch, Some(2));
+    let ids: Vec<SessionId> = on_disk
+        .worktrees
+        .values()
+        .flat_map(|w| w.tabs().flat_map(|t| t.leaves()).collect::<Vec<_>>())
+        .map(|(_, s)| s)
+        .collect();
+    assert!(
+        !ids.is_empty() && ids.iter().all(|s| !is_provisional(*s)),
+        "{ids:?}"
     );
 }

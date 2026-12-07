@@ -5,10 +5,14 @@
 //! R6 wires it into `on_new_epoch` (a daemon restart while the app runs) and a launch-time
 //! `bind_layout` with a foreign epoch (a reboot, or a restart while the app was closed): the
 //! saved tree stays, each planned leaf gets a placeholder id and a shell (shim env as
-//! `new_tab`), and the rest close as an ordinary pane close does. Agents are not resumed.
+//! `new_tab`), and the rest close as an ordinary pane close does. Shells start only once
+//! `maybe_start`'s gate is open (snapshot, epoch, account shims settled); until then and
+//! until they resolve, `layout.json` is not written. Agents are not resumed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
 
@@ -156,48 +160,142 @@ pub fn rebuild_message(plan: &RebuildPlan, cap: usize) -> String {
     msg
 }
 
+/// A rebuild in progress: a saved layout waiting for the start gate, then the placeholders of
+/// the shells it started. Lives in [`WorkspaceCore::rebuild`]; empty with the flag off.
+#[derive(Debug, Default)]
+pub struct RebuildState {
+    /// The saved layout (old ids and all) waiting for the snapshot, the epoch and the account
+    /// shims (`run_due_rebuild`); the view shows today's reconciled layout meanwhile.
+    due: Option<LayoutFile>,
+    /// Placeholders of rebuilt shells still starting.
+    pending: BTreeSet<SessionId>,
+    /// Rebuilt shells that failed to start (both tries), counted on the job threads.
+    failed: Arc<AtomicUsize>,
+    /// The status line once every shell has started (or failed).
+    summary: String,
+}
+
+impl RebuildState {
+    /// A rebuild is waiting or its shells are still starting: `layout.json` keeps the saved
+    /// tree on disk until they resolve (nothing provisional or half rebuilt is written).
+    pub fn holds_save(&self) -> bool {
+        self.due.is_some() || !self.pending.is_empty()
+    }
+
+    /// A saved layout is waiting for the start gate.
+    pub fn is_due(&self) -> bool {
+        self.due.is_some()
+    }
+}
+
+/// The rebuild summary once every shell has resolved, naming any that failed to start (a
+/// failed spawn's own message would otherwise replace the summary).
+pub fn with_failures(mut summary: String, failed: usize) -> String {
+    if failed > 0 {
+        summary.push_str(&format!("; {failed} failed to start"));
+    }
+    summary
+}
+
 impl WorkspaceCore {
+    /// What a rebuild needs before its shells start: the sidebar order (snapshot), the epoch,
+    /// and the account shims installed (`maybe_start`'s gate).
+    fn rebuild_gate_open(&self) -> bool {
+        self.snapshot.loaded && !self.epoch_pending && self.accounts.settled()
+    }
+
     /// `on_new_epoch`'s rebuild (`Features::rebuild_layout`), after the old lineage's state is
-    /// cleared: keep the saved tree and give each planned pane a fresh shell. False (nothing
-    /// done, today's path runs) with the flag off or nothing to rebuild.
+    /// cleared: keep the saved tree and give each planned pane a fresh shell, now or (gate
+    /// closed) from `run_due_rebuild`. False (today's path runs) with the flag off or nothing
+    /// to rebuild.
     pub(crate) fn rebuild_on_new_epoch(&mut self) -> bool {
         if !self.features.rebuild_layout {
             return false;
         }
-        let Some(plan) = self.plan_rebuild() else {
-            return false;
-        };
-        let keep = self.apply_rebuild(&plan);
-        layout::reconcile_keeping(&mut self.layout, &[], &keep);
+        self.rebuild.pending.clear();
+        if self.rebuild_gate_open() {
+            let Some(plan) = self.plan_rebuild() else {
+                return false;
+            };
+            self.start_rebuild(&plan, &[]);
+        } else {
+            if self.rebuild.due.is_none() {
+                if self.plan_rebuild().is_none() {
+                    return false;
+                }
+                self.rebuild.due = Some(self.layout.clone());
+            }
+            layout::reconcile(&mut self.layout, &[]);
+            self.message = Some("The daemon restarted: rebuilding terminals".to_owned());
+        }
         self.layout.epoch = self.epoch;
         self.mark_changed();
         self.infos_at = None;
-        self.message = Some(rebuild_message(&plan, REBUILD_CAP));
         true
     }
 
-    /// `bind_layout`'s rebuild (`Features::rebuild_layout`) at launch when the layout was saved
-    /// under another (or no) epoch: as [`Self::rebuild_on_new_epoch`], then the live sessions
-    /// of epoch `e` no pane shows are adopted as tabs, as today. False with the flag off, the
-    /// same epoch, or nothing to rebuild.
-    pub(crate) fn rebuild_on_bind(&mut self, e: u64) -> bool {
-        if !self.features.rebuild_layout || self.layout.epoch == Some(e) {
-            return false;
+    /// `bind_layout` at launch when the layout was saved under another (or no) epoch: keep the
+    /// saved layout aside for `run_due_rebuild` and let today's bind run (old ids are never
+    /// bound; live sessions are adopted).
+    pub(crate) fn rebuild_on_bind(&mut self, e: u64) {
+        if self.features.rebuild_layout
+            && self.layout.epoch != Some(e)
+            && self.rebuild.due.is_none()
+            && self.plan_rebuild().is_some()
+        {
+            self.rebuild.due = Some(self.layout.clone());
         }
-        let Some(plan) = self.plan_rebuild() else {
-            return false;
+    }
+
+    /// From `maybe_start`, every tick (`Features::rebuild_layout` only): once the gate opens,
+    /// rebuild a waiting saved layout (before the first selection, so the plain start opens no
+    /// shell of its own beside it); once the rebuilt shells have all resolved, show the
+    /// summary with any failures and let the layout be saved.
+    pub(crate) fn run_due_rebuild(&mut self) {
+        if !self.rebuild.pending.is_empty() {
+            let starting: BTreeSet<SessionId> =
+                self.pending_spawns.iter().map(|p| p.placeholder).collect();
+            self.rebuild.pending.retain(|id| starting.contains(id));
+            if self.rebuild.pending.is_empty() {
+                let failed = self.rebuild.failed.load(Ordering::Relaxed);
+                let summary = std::mem::take(&mut self.rebuild.summary);
+                self.message = Some(with_failures(summary, failed));
+                self.mark_changed();
+            }
+        }
+        if self.rebuild.due.is_none() || !self.rebuild_gate_open() {
+            return;
+        }
+        let Some(saved) = self.rebuild.due.take() else {
+            return;
         };
-        // The epoch is known now: the shells about to start belong to it (a still-set
-        // `epoch_pending` would make `poll_spawns` drop them as stale).
-        self.epoch_pending = false;
-        let keep = self.apply_rebuild(&plan);
-        self.layout.epoch = Some(e);
-        let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
-        layout::reconcile_keeping(&mut self.layout, &sessions, &keep);
-        self.bound = true;
+        // The saved tree replaces the interim one (its adopted tabs come back through the
+        // reconcile below); every saved leaf is planned, so no old id survives.
+        let interim = std::mem::replace(&mut self.layout.worktrees, saved.worktrees);
+        self.layout.pane_cwd = saved.pane_cwd;
+        self.layout.next_pane = self.layout.next_pane.max(saved.next_pane);
+        match self.plan_rebuild() {
+            Some(plan) => {
+                let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
+                self.start_rebuild(&plan, &sessions);
+            }
+            None => {
+                self.layout.worktrees = interim;
+                self.mark_changed();
+            }
+        }
+    }
+
+    /// Spawn the plan's shells, close the rest, reconcile with `sessions` (keeping the
+    /// placeholders) and say what happened.
+    fn start_rebuild(&mut self, plan: &RebuildPlan, sessions: &[SessionInfo]) {
+        self.rebuild.failed = Arc::new(AtomicUsize::new(0));
+        let keep = self.apply_rebuild(plan);
+        layout::reconcile_keeping(&mut self.layout, sessions, &keep);
+        self.rebuild.pending = keep;
+        self.rebuild.summary = rebuild_message(plan, REBUILD_CAP);
+        self.message = Some(self.rebuild.summary.clone());
         self.mark_changed();
-        self.message = Some(rebuild_message(&plan, REBUILD_CAP));
-        true
     }
 
     /// The plan for the current layout: the selected worktree first, then sidebar order, then
@@ -238,15 +336,22 @@ impl WorkspaceCore {
     }
 
     /// A shell for a rebuilt pane of `worktree`, started in `cwd` (once more in the worktree
-    /// root if that fails), with the env `new_tab` gives (`feature_env`, `codex_hook_env`). Returns its placeholder id.
+    /// root if that fails or is no longer a directory), with the env `new_tab` gives
+    /// (`feature_env`, `codex_hook_env`). Returns its placeholder id.
     fn spawn_rebuilt(&mut self, worktree: &Path, cwd: &Path) -> SessionId {
         let source = self.accounts.source().clone();
         let mut feature_env = self.feature_env();
         feature_env.extend(self.codex_hook_env());
         let (cwd, root) = (cwd.to_owned(), worktree.to_owned());
         let tag = tag_of(worktree);
+        let failed = Arc::clone(&self.rebuild.failed);
         self.spawn_session(tag.clone(), move |backend| {
             let id = spawn_with_fallback(&cwd, &root, |dir| {
+                // portable-pty starts the shell in `$HOME` when the cwd is not a directory
+                // (`CommandBuilder::as_command`): fail instead, so the root is tried.
+                if !dir.is_dir() {
+                    anyhow::bail!("{} is not a directory", dir.display());
+                }
                 let mut command = source.spec(dir);
                 command.env.extend(feature_env.iter().cloned());
                 let spec = SpawnSpec {
@@ -254,6 +359,9 @@ impl WorkspaceCore {
                     tag: tag.clone(),
                 };
                 backend.spawn(spec, SPAWN_SIZE)
+            })
+            .inspect_err(|_| {
+                failed.fetch_add(1, Ordering::Relaxed);
             })?;
             Ok(Spawned {
                 id,
@@ -500,6 +608,15 @@ mod tests {
             rebuild_message(&p, REBUILD_CAP),
             "The daemon restarted: rebuilt 1 terminal, closed 3 whose worktree is gone \
              (agents need restarting)"
+        );
+    }
+
+    #[test]
+    fn failures_are_appended_to_the_summary() {
+        assert_eq!(with_failures("rebuilt 3".into(), 0), "rebuilt 3");
+        assert_eq!(
+            with_failures("rebuilt 3".into(), 2),
+            "rebuilt 3; 2 failed to start"
         );
     }
 }
