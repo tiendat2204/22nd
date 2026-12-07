@@ -416,7 +416,13 @@ mod tests {
             let mut sc = crate::OscScanner::new();
             let mut out = Vec::new();
             sc.feed(bytes.as_bytes(), &mut out);
-            assert_eq!(out, vec![crate::ShellMark::Cwd(path.into())], "{path}");
+            // The scanner trusts OSC 9;9 only on Windows (it carries no host).
+            let want = if cfg!(windows) {
+                vec![crate::ShellMark::Cwd(path.into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(out, want, "{path}");
         }
     }
 

@@ -19,7 +19,7 @@ use crate::screen::{self, Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::session::{
     lock, normalize, parse_loop_with, spawn_thread, Dims, EventHook, EventProxy, Exit, Parts,
-    TermEvent, Wakeup, WriterMsg,
+    PreScan, TermEvent, Wakeup, WriterMsg,
 };
 
 #[cfg(windows)]
@@ -236,7 +236,7 @@ impl<P: PtyPort> PortSession<P> {
         spawn_thread("22nd-pty-parser", move || {
             let mut scanner = OscScanner::new();
             let mut marks = Vec::new();
-            parse_loop_with(chunk_rx, term, wakeup, scrolled, |chunk| {
+            let scan = PreScan(|chunk: &[u8]| {
                 scanner.feed(chunk, &mut marks);
                 if !marks.is_empty() {
                     let mut shell = lock(&shell);
@@ -245,6 +245,7 @@ impl<P: PtyPort> PortSession<P> {
                     }
                 }
             });
+            parse_loop_with(chunk_rx, term, wakeup, scrolled, scan);
         })?;
 
         let on_exit = OnExit {
@@ -485,10 +486,11 @@ impl<P: PtyPort> Drop for OnExit<P> {
 /// when every sender is gone, or once the pipe stops accepting writes.
 fn write_loop(mut w: impl Write, input: Receiver<WriterMsg>) {
     for msg in input {
-        let WriterMsg::Bytes(bytes) = msg else {
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
             return;
         };
-        if w.write_all(&bytes).and_then(|()| w.flush()).is_err() {
+        if w.write_all(bytes).and_then(|()| w.flush()).is_err() {
             return;
         }
     }
