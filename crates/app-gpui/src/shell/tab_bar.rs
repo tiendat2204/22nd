@@ -647,7 +647,8 @@ pub fn bar_element(plan: &BarPlan, act: &Act, window: &Window, rec: &mut Recorde
     let mut bar = place(r)
         .id(SharedString::from(format!("bar-{}", g.0)))
         .debug_selector(|| format!("bar-{}", g.0))
-        .bg(hsla(theme.bg));
+        // Glass: a bar in the title row lets the row's tint through.
+        .when_some(rec.chrome_bg(r), |d, c| d.bg(hsla(c)));
     {
         let act = act.clone();
         bar =
@@ -796,7 +797,7 @@ pub fn strip_element(plan: &StripPlan, act: &Act, rec: &mut Recorder) -> AnyElem
     div()
         .absolute()
         .size_full()
-        .child(place(r).bg(hsla(theme.bg)))
+        .child(place(r).when_some(rec.chrome_bg(r), |d, c| d.bg(hsla(c))))
         .child(
             place(Rect::from_min_size(
                 pos2(r.min.x, r.max.y - 1.0),

@@ -5,19 +5,18 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, img, px, AnyElement, Context, ElementId, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
 };
 use twenty2nd_core::notify::StatusAction;
-use twenty2nd_core::prefs::app_icon::AppIcon;
+use twenty2nd_core::prefs::app_icon::{AppIcon, Variant};
 use twenty2nd_core::prefs::update_check::{now_unix, UpdateChannel, UpdateState, DOWNLOAD_URL};
 use twenty2nd_core::settings_nav::{data_folder_text, reveal, update_card_text};
-use twenty2nd_design::icons::Icon;
 use twenty2nd_design::theme::t;
 
 use super::{set, PageCx};
+use crate::app_icon::tile_image;
 use crate::color::hsla;
-use crate::kit::icon;
 use crate::settings_store::SettingsStore;
 use crate::settings_window::rows::{
     block, button_row, card, info_row, section, segmented_row, slug, toggle_row, ButtonKind,
@@ -104,31 +103,41 @@ fn update_card(p: &mut PageCx, cx: &mut Context<SettingsView>) {
     });
 }
 
-/// A tile's picture. The icon PNGs move to `design` in G10; until then a neutral plate with
-/// the terminal glyph stands in (Auto: two half plates, the scheme's two looks).
+/// A tile's picture: the icon's own PNG (core's, shared with egui and the Dock), or for Auto
+/// the Night icon's left half beside Paper's right half (icon previews draw the icons' own
+/// colours).
 fn preview(icon_choice: AppIcon) -> AnyElement {
-    let theme = t();
-    let plate = div()
-        .size(px(TILE_PREVIEW))
-        .rounded(px(12.))
-        .bg(hsla(theme.surface))
-        .flex()
-        .items_center()
-        .justify_center();
-    match icon_choice {
-        AppIcon::Auto => plate
-            .overflow_hidden()
-            .child(
+    let side = px(TILE_PREVIEW);
+    let picture = |v: Variant| img(tile_image(v)).size(side).flex_none();
+    let frame = div().size(side).flex_none().overflow_hidden();
+    match variant_of(icon_choice) {
+        Some(v) => frame.child(picture(v)).into_any_element(),
+        None => {
+            let half = |v: Variant, shift: f32| {
                 div()
-                    .size_full()
-                    .flex()
-                    .child(div().w_1_2().h_full().bg(hsla(theme.term_bg)))
-                    .child(div().w_1_2().h_full().bg(hsla(theme.card))),
-            )
-            .into_any_element(),
-        _ => plate
-            .child(icon(Icon::SquareTerminal, 24., hsla(theme.fg)))
-            .into_any_element(),
+                    .w(px(TILE_PREVIEW / 2.0))
+                    .h(side)
+                    .overflow_hidden()
+                    .relative()
+                    .child(div().absolute().left(px(shift)).top_0().child(picture(v)))
+            };
+            frame
+                .flex()
+                .child(half(Variant::Night, 0.0))
+                .child(half(Variant::Paper, -TILE_PREVIEW / 2.0))
+                .into_any_element()
+        }
+    }
+}
+
+/// An explicit pick's icon; `None` for Auto (two halves).
+fn variant_of(choice: AppIcon) -> Option<Variant> {
+    match choice {
+        AppIcon::Auto => None,
+        AppIcon::Night => Some(Variant::Night),
+        AppIcon::Paper => Some(Variant::Paper),
+        AppIcon::BlueViolet => Some(Variant::BlueViolet),
+        AppIcon::Terminal => Some(Variant::Terminal),
     }
 }
 

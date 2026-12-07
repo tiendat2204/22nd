@@ -1,5 +1,6 @@
-//! The app icon choice: the owner's pick (Auto, Night, Paper, Blue-violet, Terminal) and the
-//! variant it resolves to. The PNG sets and the platform sinks stay in the app.
+//! The app icon choice: the owner's pick (Auto, Night, Paper, Blue-violet, Terminal), the
+//! variant it resolves to and each variant's PNGs (`assets/icon/variants`, made by
+//! `scripts/icon/make-icon.sh`). The platform sinks stay in the frontends.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,25 @@ impl Variant {
         Variant::BlueViolet,
         Variant::Terminal,
     ];
+}
+
+/// The variant's PNG at 256 or 512 px (anything else is the 256 one).
+pub fn png(v: Variant, px: u32) -> &'static [u8] {
+    macro_rules! pick {
+        ($name:literal) => {
+            if px == 512 {
+                include_bytes!(concat!("../../assets/icon/variants/", $name, "-512.png")).as_slice()
+            } else {
+                include_bytes!(concat!("../../assets/icon/variants/", $name, "-256.png")).as_slice()
+            }
+        };
+    }
+    match v {
+        Variant::Night => pick!("night"),
+        Variant::Paper => pick!("paper"),
+        Variant::BlueViolet => pick!("blue-violet"),
+        Variant::Terminal => pick!("terminal"),
+    }
 }
 
 /// The icon to show for `icon` when the resolved theme is dark (`dark`) or light.
@@ -102,6 +122,25 @@ mod tests {
         // An explicit pick equal to what Auto resolved to changes nothing.
         sync.sync(&(), effective(AppIcon::Paper, true), &mut sink);
         assert_eq!(sink.0.len(), 2);
+    }
+
+    /// A PNG's (width, height) from its IHDR chunk.
+    fn png_size(b: &[u8]) -> (u32, u32) {
+        assert_eq!(&b[..8], b"\x89PNG\r\n\x1a\n", "a PNG");
+        assert_eq!(&b[12..16], b"IHDR");
+        let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        (be(16), be(20))
+    }
+
+    #[test]
+    fn every_variant_png_is_its_size() {
+        for v in Variant::ALL {
+            for px in [256_u32, 512] {
+                assert_eq!(png_size(png(v, px)), (px, px), "{v:?} {px}");
+            }
+            assert_eq!(png(v, 100), png(v, 256), "other sizes get the 256 one");
+        }
+        assert_ne!(png(Variant::Night, 512), png(Variant::Paper, 512));
     }
 
     #[test]
