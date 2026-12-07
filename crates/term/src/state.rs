@@ -486,13 +486,14 @@ fn check_grid(grid: &Grid<Cell>, cols: usize, rows: usize, which: &str) -> anyho
     Ok(())
 }
 
-/// Rebuild a `Term` from an alacritty payload (version 1). Returns the term and the saved
-/// title.
+/// Rebuild a `Term` from an alacritty payload (version 1). Returns the term, the saved title
+/// and the primary screen's history size (also when the alternate screen is active, whose grid
+/// has none).
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 pub(crate) fn import_v1<T: EventListener>(
     bytes: &[u8],
     listener: T,
-) -> anyhow::Result<(Term<T>, Option<String>)> {
+) -> anyhow::Result<(Term<T>, Option<String>, u64)> {
     let (version, _) = postcard::take_from_bytes::<u32>(bytes).context("terminal state version")?;
     if version != V1_VERSION {
         bail!("unsupported alacritty state version {version} (expected {V1_VERSION})");
@@ -515,6 +516,7 @@ pub(crate) fn import_v1<T: EventListener>(
     // The payload must not dictate memory: scrollback limits come from our config.
     let config = term_config();
     p.primary.update_history(config.scrolling_history);
+    let history = p.primary.history_size() as u64;
     if let Some(alt) = p.alt.as_mut() {
         alt.update_history(0);
     }
@@ -538,18 +540,17 @@ pub(crate) fn import_v1<T: EventListener>(
     let grid = term.grid_mut();
     p.cursor.apply(&mut grid.cursor, rows, cols);
     p.saved_cursor.apply(&mut grid.saved_cursor, rows, cols);
-    Ok((term, p.title))
+    Ok((term, p.title, history))
 }
 
 /// [`import_v1`] as a session's engine: the rows-scrolled count starts at the restored
-/// history.
+/// primary history.
 #[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
 fn import_alacritty(
     bytes: &[u8],
     sink: EventProxy,
 ) -> anyhow::Result<(Box<dyn TermEngine>, Option<String>)> {
-    let (term, title) = import_v1(bytes, sink)?;
-    let history = term.grid().history_size() as u64;
+    let (term, title, history) = import_v1(bytes, sink)?;
     Ok((Box::new(AlacrittyEngine::from_term(term, history)), title))
 }
 
@@ -574,7 +575,7 @@ mod tests {
               \x1b[3;4r\x1b[2;7H\x1b[31;1m",
         );
         let bytes = export_v1(&mut term, None).expect("export");
-        let (back, title) = import_v1(&bytes, VoidListener).expect("import");
+        let (back, title, _) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(title, None);
         assert_eq!(back.mode(), term.mode());
         assert_eq!(back.grid().cursor.point, term.grid().cursor.point);
@@ -634,7 +635,7 @@ mod tests {
         assert!(term.grid().history_size() >= 9_000);
         let bytes = export_v1(&mut term, None).expect("export");
         assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
-        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
+        let (back, _, _) = import_v1(&bytes, VoidListener).expect("import");
         // The newest output survives; only the oldest history was dropped.
         let last = back.grid().screen_lines() as i32 - 2;
         let line: String = (0..5)
@@ -674,7 +675,7 @@ mod tests {
         assert_eq!(term.grid().history_size(), 0);
         let bytes = export_v1(&mut term, None).expect("export");
         assert!(bytes.len() <= MAX_STATE_BYTES, "{} bytes", bytes.len());
-        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
+        let (back, _, _) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(back.grid()[Line(0)][Column(0)].c, 'a');
         assert_eq!(
             back.grid()[Line(29)][Column(98)].c,
@@ -689,7 +690,7 @@ mod tests {
         let full = export_v1_whole(&mut term, None, MAX_ROLLBACK_STATE_BYTES)
             .expect("export")
             .expect("fits");
-        let (back, _) = import_v1(&full, VoidListener).expect("import");
+        let (back, _, _) = import_v1(&full, VoidListener).expect("import");
         assert_eq!(back.grid().history_size(), term.grid().history_size());
         let none = export_v1_whole(&mut term, None, full.len() - 1).expect("export");
         assert!(none.is_none(), "a state over the cap is not kept");
@@ -700,7 +701,7 @@ mod tests {
         let mut term = term_after(&b"line\r\n".repeat(300));
         let history = term.grid().history_size();
         let bytes = export_v1(&mut term, None).expect("export");
-        let (back, _) = import_v1(&bytes, VoidListener).expect("import");
+        let (back, _, _) = import_v1(&bytes, VoidListener).expect("import");
         assert_eq!(back.grid().history_size(), history);
     }
 
@@ -762,6 +763,9 @@ mod tests {
         fn end_sync(&mut self) {
             self.0.end_sync()
         }
+        fn holds_unparsed(&self) -> bool {
+            self.0.holds_unparsed()
+        }
         fn resize(&mut self, size: crate::screen::Size) {
             self.0.resize(size)
         }
@@ -791,6 +795,9 @@ mod tests {
         }
         fn rows_scrolled(&self) -> u64 {
             self.0.rows_scrolled()
+        }
+        fn shown_rows_scrolled(&self) -> u64 {
+            self.0.shown_rows_scrolled()
         }
         fn scroll_epoch(&self) -> u64 {
             self.0.scroll_epoch()
@@ -917,6 +924,29 @@ mod tests {
         assert!(state.len() <= budget, "{} > {budget}", state.len());
         let (back, _) = import(&state, test_sink()).expect("import");
         assert!(back.history_size() < e.history_size());
+    }
+
+    /// G32: a state taken with the alternate screen up seeds the count from the primary
+    /// history, not the alternate grid's (none): after leaving the alternate screen the count
+    /// covers the history, as on Ghostty.
+    #[test]
+    fn import_on_the_alt_screen_seeds_the_count_from_the_primary_history() {
+        let mut e = alacritty_engine(&b"line\r\n".repeat(100));
+        let history = e.history_size();
+        assert!(history >= 90, "{history}");
+        e.write(b"\x1b[?1049hvim");
+        assert_eq!(e.history_size(), 0, "the alternate grid has no history");
+        let (state, _) = export_within(&mut e, None, None).unwrap();
+        let (mut back, _) = import(&state, test_sink()).expect("import");
+        assert!(back.alt_screen());
+        back.write(b"\x1b[?1049l");
+        assert_eq!(back.history_size(), history);
+        assert!(
+            back.rows_scrolled() >= back.history_size() as u64,
+            "count {} < history {}",
+            back.rows_scrolled(),
+            back.history_size()
+        );
     }
 
     #[test]
