@@ -282,6 +282,25 @@ fn handle(
             .scroll_to(session, line, history)
             .err()
             .map(|e| error(None, e)),
+        ClientMsg::Park {
+            req,
+            session,
+            ttl_secs,
+        } => Some(
+            match crate::park::park(registry, session, Duration::from_secs(ttl_secs.into())) {
+                Ok(()) => DaemonMsg::Parked { req, session },
+                Err(e) => error(Some(req), e),
+            },
+        ),
+        ClientMsg::Unpark { req, session } => Some(match crate::park::unpark(registry, session) {
+            Ok(()) => DaemonMsg::Unparked { req, session },
+            Err(e) => error(Some(req), e),
+        }),
+        ClientMsg::JumpPrompt { session, dir } => {
+            crate::report::jump_prompt(registry, session, dir)
+                .err()
+                .map(|e| error(None, e))
+        }
         ClientMsg::Kill { session } => registry.kill(session).err().map(|e| error(None, e)),
         // Answered from the kill thread once the process tree is gone (or could not be
         // confirmed gone): the app deletes the worktree only after `Killed`.
