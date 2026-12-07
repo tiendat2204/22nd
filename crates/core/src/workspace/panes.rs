@@ -257,10 +257,18 @@ impl Node {
             } if self.splits_in(dir) => {
                 let (ra, rb, div) = split_rect(area, dir, *ratio);
                 a.run_slots(dir, ra, pins, slots, marks);
+                // The pin of this split: the one with a pane on each side of it (in a tree,
+                // panes on either side of a split have that split as their lowest common one,
+                // whatever was added or closed since).
                 marks.push(user_sized.then(|| {
-                    let (af, bf) = (a.first(), b.first());
+                    let (al, bl): (Vec<PaneId>, Vec<PaneId>) =
+                        (leaf_ids(a).collect(), leaf_ids(b).collect());
                     pins.iter()
-                        .find(|p| p.dir == dir && p.a.contains(&af) && p.b.contains(&bf))
+                        .find(|p| {
+                            p.dir == dir
+                                && al.iter().any(|q| p.a.contains(q))
+                                && bl.iter().any(|q| p.b.contains(q))
+                        })
                         .map_or(along(div, dir).0, |p| p.at)
                 }));
                 b.run_slots(dir, rb, pins, slots, marks);
@@ -448,7 +456,9 @@ fn pinned_sizes(dir: Dir, old: Rect, new: Rect, marks: &[Option<f32>]) -> Vec<f3
         let hi = match marks.get(i) {
             None => len_new,
             Some(None) => continue,
-            Some(Some(at)) => ((at - start) * scale).clamp(lo, len_new),
+            // Never before the previous pin, never past the end (a zero or too-short row
+            // gives zero-size slots, not a panic: `f32::clamp` panics when min > max).
+            Some(Some(at)) => ((at - start) * scale).max(lo).min(len_new.max(lo)),
         };
         let n = i + 1 - first;
         let size = ((hi - lo - (n - 1) as f32 * DIVIDER) / n as f32).max(0.0);
@@ -1655,5 +1665,34 @@ mod tests {
         t.autobalance(wide);
         assert!((divider_at(&t, wide, &[false, true, true]) - y).abs() < 1e-3);
         assert!((divider_at(&t, wide, &[false, true]) - x).abs() < 1e-3);
+    }
+
+    /// Review R2: a row with two dragged dividers in a zero (or too short) area gives zero
+    /// slots instead of panicking.
+    #[test]
+    fn autobalance_in_a_zero_area_does_not_panic() {
+        let row = sp(
+            Dir::Right,
+            0.3,
+            leaf(1),
+            sp(
+                Dir::Right,
+                0.6,
+                leaf(2),
+                sp(Dir::Right, 0.5, leaf(3), leaf(4)),
+            ),
+        );
+        let mut t = tab_of(row, 4);
+        t.drag_ratio(&[], 0.3);
+        t.drag_ratio(&[true], 0.6);
+        let before = t.clone();
+        let zero = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(0.0, 0.0));
+        let narrow = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(10.0, 0.0));
+        for area in [zero, narrow] {
+            t.autobalance(area);
+            t.autobalance_from(&before, area);
+            assert_eq!(t.leaves(), before.leaves());
+            assert!(marked_at(&t, &[]) && marked_at(&t, &[true]));
+        }
     }
 }

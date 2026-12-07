@@ -781,6 +781,9 @@ impl WorkspaceCore {
             return;
         }
         let mut wt = self.layout.worktrees.remove(&worktree).unwrap_or_default();
+        // The tabs as they were, so autobalance can keep dragged dividers where they were
+        // before the restore moved them (G8, review R1).
+        let wt_before = self.autobalance_on().then(|| wt.clone());
         // The old pane ids where free, else fresh ones (one per `alloc` call, leaf order).
         let mut used: std::collections::BTreeSet<PaneId> = self
             .layout
@@ -810,12 +813,27 @@ impl WorkspaceCore {
             }
         };
         // A pane back beside its siblings opens in that tab: Autobalance Splits (G8) evens it,
-        // as for a split. A whole tab comes back with its own ratios.
-        if matches!(closed, Closed::Pane { .. }) && self.autobalance_on() {
+        // as for a split, each dragged divider kept where it was before the restore (putting
+        // the pane back wraps its sibling subtree, which moves dividers inside it). A whole
+        // tab comes back with its own ratios.
+        if let (Closed::Pane { .. }, Some(wt_before)) = (&closed, &wt_before) {
             if let Some((gid, ti)) = wt.locate_pane(pane) {
                 let area = self.tab_area(&worktree, gid);
                 if let Some(tab) = wt.group_mut(gid).and_then(|g| g.tabs.get_mut(ti)) {
-                    tab.autobalance(area);
+                    // The same tab before: the one holding a pane it shares (none when the
+                    // pane came back into a tab of its own).
+                    let old = tab
+                        .leaves()
+                        .into_iter()
+                        .filter(|(p, _)| *p != pane)
+                        .find_map(|(p, _)| {
+                            let (g, i) = wt_before.locate_pane(p)?;
+                            wt_before.group(g)?.tabs.get(i).cloned()
+                        });
+                    match old {
+                        Some(old) => tab.autobalance_from(&old, area),
+                        None => tab.autobalance(area),
+                    };
                 }
             }
         }
