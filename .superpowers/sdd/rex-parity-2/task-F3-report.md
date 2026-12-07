@@ -376,3 +376,90 @@ the hand check:
 - `V`, `G`, `y` while output flows: within about two seconds copy mode ends with the Warning
   "Copy cancelled: N lines were not available", and ⌘V pastes the old clipboard.
 - ⌘F, type, ⇧⌘X, `k`: the block moves.
+
+## Fix round 2 (re-review: "Re-review" in `task-F3-review.md`, "Needs fixes")
+
+Commit `4bc389b` on `rx-f3`. This round supersedes round 1's `count - cap` rule and its
+`CopyOut::missing` / `incomplete_notice` (now `CopyOut::cancelled` / `cancel_notice`).
+
+### Important 1: a valid yank refused with a wrong "Copy cancelled"
+
+- **No extrapolation.** The top is no longer `count - cap`. That assumed the history's size is
+  fixed once full: false on Ghostty, which trims a page at a time and grows between trims,
+  and false after a slow answer is taken for the history's end.
+- **Where the top is trusted.** `cap` (the history's size found by the 1 s rule) marks a frame
+  as showing the history's top only when its offset is exactly `cap` (`top_shown`). Then
+  `seen_top` becomes that frame's top, which keeps alacritty's line-by-line trim followed at
+  once.
+- **Correcting a wrong top.** A frame scrolled back further than `cap` proves it wrong (the
+  history grew, or the "end" was a slow answer). `cap` is then forgotten and found again by
+  the same rule when needed. `seen_top` comes back up as before (`min` with every view's top).
+  "Grow `cap` to the new offset" was rejected: a view parked mid-history after a centred scroll
+  would then pass for the top on its next frame (a test pins this).
+- **The yank cancels at once only when the frame shows the history's top** with the first
+  unread line above it. Otherwise it scrolls there and the 1 s no-progress rule decides.
+
+### Minors
+
+1. **The count.** `Cancelled::Gone(n)` counts only unread lines above a shown history top, the
+   ones known to be gone: "Copy cancelled: N lines were not available". A wait that ran out is
+   `NotShown`, "Copy cancelled: the selected lines could not be read", with no count.
+2. **Interrupted.** A resize, an alt-screen switch or the session ending during a yank sets
+   `Cancelled::Interrupted`, which shows the Warning "Copy cancelled". Without a waiting yank,
+   these exits stay silent.
+3. **Skipped frames.** `CopyMode::tick(now)` runs the yank's wait on the frontend's clock.
+   `copy_frame` calls it when it skips a frame (the count moved between its two reads), so the
+   wait runs out under any output. The trimmed-top rule still needs observed frames, but a
+   yank no longer depends on it to end.
+4. **Size.** `MAX_YANK_LINES = 10_000`. A longer selection is refused at `y` (`TooLarge`: "Copy
+   cancelled: a copy takes at most 10000 lines"), and while it is that long `remember` keeps
+   no rows for it beyond the view and the cursor's neighbours. So the cache is at most 10,000
+   rows of cells: about 40 MB at 80 used columns, about 100 MB at 200. That is transient, until
+   the yank ends. Storing slim rows instead is left for later.
+5. Left as documented (`gVGy` typed before `g`'s scroll lands).
+
+### Tests (core `copy_mode.rs`, 62)
+
+- The fake `Term` has a `page`: past its `cap`, output drops `page` lines at once.
+- New:
+  - `a_history_trimmed_a_page_at_a_time_still_yanks_in_full`: the review's Mac scenario. Cap
+    30, page 8: `g`, a page trim, the top found, `V G`, 6 lines of output (more than the
+    4-row screen, less than a page), `y`. It yanks the full h8..o0 with no cancel. Round 1 put
+    `seen_top` at `count - cap = 14`, above the first unread line (12), and cancelled.
+  - `a_wrongly_found_top_is_forgotten_when_the_view_goes_above_it`: a 1.1 s held answer to `k`
+    is taken for the top. The answer lands, the view goes above it, and `gV…y` over unread
+    lines above the view yanks h0..h9. It fails under the "grow `cap`" variant (checked by
+    mutation).
+  - `the_wheel_keeps_an_unanswered_scroll_from_finding_the_top`: it fails without
+    `user_scrolled`'s clear (checked by mutation).
+  - `a_yank_cut_short_by_a_resize_a_screen_switch_or_the_end_warns`: `Interrupted` for each of
+    the three; a plain exit when no yank waits.
+  - `the_wait_runs_out_on_ticks_when_frames_are_skipped`.
+  - `a_selection_over_the_yank_limit_is_refused_at_once`: exactly 10,000 lines copy; 10,001 are
+    refused with at most 60 rows held.
+  - `the_notices`.
+- Changed:
+  - `the_yank_gives_up…` now runs from the top with downward, unanswered scrolls and expects
+    `NotShown`. An unanswered upward scroll is indistinguishable from the history's end, so it
+    may warn `Gone` (see below).
+  - The trimmed-yank tests expect `Gone(4)` (h2..h5; h1 was held beside the cursor).
+- gpui `a_yank_it_cannot_finish_copies_nothing_and_warns` expects the `NotShown` notice. Its
+  unanswered scroll is downward.
+
+### Gate (Windows; `CARGO_BUILD_JOBS=4`, target dir `22nd-targets/f3`)
+
+- **fmt:** root and `crates/app-gpui` clean.
+- **Workspace clippy** `-D warnings`: clean.
+- **Core tests** `--no-fail-fast`: 898 passed, 8 failed (the known G30 Windows failures, as
+  before).
+- **gpui cross-clippy** `aarch64-apple-darwin` `--all-targets -D warnings`: clean.
+
+### Still open
+
+- A daemon that does not answer an upward scroll for 1 s or more still looks like the
+  history's end. During a yank this cancels with `Gone(n)` rather than `NotShown`. The
+  clipboard is untouched either way, and the next view above the false top clears it.
+- After a Ghostty page trim while the view sits at the top, the top is found again by the 1 s
+  rule (offset < `cap`). The cursor may sit invisibly above the view for up to 1 s.
+- Slim rows for the yank cache; a "Copying…" sign during a long collect; `w`/`b`/`e` into
+  unseen rows.

@@ -50,3 +50,5 @@ Disk: D: was 2.8 GB free → deleted build caches of merged tasks in 22nd-target
 F3 review Needs fixes (C1 big yank fills clipboard with blanks silently; I1 trimmed top undetected) → fix round 1 eda3c02 → re-review Needs fixes (I: learned top extrapolated count-cap wrong under Ghostty page trims → valid yank refused; minors) → fix round 2 sent.
 F5 done 5ea1c55/e132103/305932f → review Needs fixes (I1 earlier quick shell killed at launch if toggled before take-back — data loss; I2 setFrame inside gpui update → stale size; I3 F1 merge needs Spawned.resume_cwd) → fix round 1 sent (incl. merge gpui-port).
 OWNER (going to sleep 5 h): "cứ dựa theo rex mà làm đi"; "research xem rex còn gì áp dụng được nữa không (uiux)"; "research xong thì tự phân tích làm nhé" → research agent → rex-parity-3/research.md, then controller picks + builds batch G. Push/main merge still wait for owner OK.
+F5 fix round 1 (42aa8ac merge + 7c118eb) → re-review Ready (minors) → fix round 2 6fd8ae3 → merged (tree == rx-f5).
+F3 fix round 2 4bc389b (no count-cap extrapolation; cancel texts; interrupted-yank warnings; tick on skipped frames; 10k-line cap) → re-review 2 dispatched.

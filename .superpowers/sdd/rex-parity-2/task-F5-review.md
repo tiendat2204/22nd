@@ -182,3 +182,155 @@ Those need the hand checks.
 
 **Needs fixes.** Fix Important 1 (a data-loss race) and Important 2 (a wrong viewport on the Mac) on the branch.
 Important 3 is a one-line fix at merge time.
+
+## Re-review (fix round 1: 42aa8ac merge, 7c118eb)
+
+I read `git show 7c118eb` and `git diff gpui-port...rx-f5` (32 files, +2219/-14; gpui-port's only commit past the
+merge base is an sdd ledger) in full context, plus the pinned gpui (ce8287d) for executor ordering, the key-status
+callback and `TestWindow::window_handle`. I did not run the app. I ran
+`cargo test -p twenty2nd-core --lib quick` on rx-f5: **23 passed, 0 failed**, including the 3 new tests.
+
+### Critical / Important
+
+None.
+
+### I1 (data loss): fixed
+
+The fix closes the race, and it also removes the cause: nothing in the quick path can stop a live session now.
+`stop_session` has only two callers in the quick path:
+- `take_quick` (`crates/core/src/workspace/quick.rs:198-201`) stops the `exit.is_some()` entries of a settled,
+  generation-tagged list;
+- `toggle_quick` (`:74-79`) stops our own session, only when `quick_exited()`.
+
+Exit state only moves one way, and ids do not repeat within a lineage, so a stale `info` cannot claim a live
+session has exited. Path by path:
+
+- **A toggle before the first settled list.** `start_quick` returns while `!listed` (`:117`). `listed` is set
+  only by `take_quick` on a settled list. That list comes through `apply_sessions` (`Ok`, and the tag matches
+  `(epoch, sessions_gen)`). At `set_features` time `epoch` is still `None` (`core.rs` `new()`), so the startup
+  list is never "settled", and a failed poll is never applied. The earlier run's X is adopted in the same call.
+  The new test checks this.
+- **Several quick-tagged sessions.** The oldest is adopted, live others go to `kept`, and exited ones are
+  stopped. While a placeholder is pending, nothing is touched (`:191`). A list from before the spawn result is
+  dropped by the `sessions_gen` bump.
+- **The daemon restarts mid-toggle.** `on_new_epoch` → `forget_quick` resets `session`, `kept`, `listed` and
+  `failed`. A spawn that finishes stale is not adopted (`Ok(_) => {}`). Kills go through the epoch-scoped backend,
+  so an old id cannot reach the new lineage.
+- **Two app instances.** `app-gpui/src/app.rs` takes the per-data-root `InstanceLock` (both frontends), and the
+  daemon is per data root. Two cores on one daemon cannot happen.
+- **Pile-up of kept sessions.** There is no cap, but strays now need a race:
+  - a pre-fix build;
+  - a hand-made session with the tag.
+
+  A spawn that lands in a new lineage is adopted by the first list there, so it does not become a stray. Each
+  exit of the shown shell brings one kept session back. In practice this is bounded; see Minor 5.
+
+### I2 (AppKit after the update): fixed
+
+- **Pointer lifetime.**
+  - `native()` returns an objc2 `Retained` NSWindow, so the object outlives the update.
+  - The quick window is never closed by app code. There is no `remove_window` for it, and it has no close
+    button.
+  - gpui's window state is owned by the view's ivar, which stays alive while the window is retained.
+  - `this.update` in the present task fails cleanly if the entity is gone.
+  - On the test platform `TestWindow::window_handle` returns `Err(NotSupported)`, so `native()` returns
+    `None` there and the code falls back to `activate_window` with no panic.
+- **Ordering.**
+  - `Context::spawn` and `foreground_executor().spawn` both go through `ForegroundExecutor::spawn`. Priority
+    is ignored for foreground tasks (`executor.rs:387-397`), so it is one FIFO main queue: show → hide → show
+    stays in order.
+  - gpui's `windowDidBecomeKey` immediate frame request and its spawned activation callback now find the App
+    free.
+- **The "not on screen afterwards → hidden" logic.**
+  - It does not race the normal flow. Each hotkey press is its own event, and the queued tasks run before the
+    next one arrives.
+  - The theoretical case, three toggles inside one main-loop turn, ends with view and core consistent:
+    hidden, one press dropped.
+  - There is one gap; see Minor 1.
+
+### Extras
+
+These are fine:
+- `hidesOnDeactivate:NO`;
+- `kEventHotKeyExclusive` = 1<<0;
+- the `NSMouseInRect` rule with the nearest-frame fallback;
+- Bring All to Front skipping the panel (`downcast::<QuickView>` matches the window's root type).
+
+### Merge 42aa8ac
+
+- **Nothing dropped or duplicated.** The three append conflicts keep both fields, in this order:
+  - `settings.rs`: field, default, load;
+  - `actions.rs`: `LEFT_OUT` and the literal;
+  - `diagnostics.rs`: destructure, line, test.
+
+  `resume_cwd: None` is at `quick.rs:146`.
+- **F1 resume excludes the quick session.**
+  - `record_resume` walks `self.infos` (`resume.rs:166`), and the rebuild uses `infos` (`rebuild.rs:317`).
+  - The quick spawn short-circuits in `poll_spawns` before the `Spawned` destructure.
+  - `forget_quick` runs before `rebuild_on_new_epoch`'s early return.
+- **F7 menu.**
+  - Command bindings are in the `Workspace` context, so Close Tab and Close Pane are not available from the
+    panel.
+  - Bring All to Front skips the panel.
+  - Minimize and Zoom do not skip it; see Minor 3.
+- **egui unchanged.** No file under `crates/app`, `proto` or the daemon changed. Every core hook is gated on
+  `features.quick_terminal`, which is off in `Features::NONE`.
+- **SharedCore.** Every new access is a short `with`/`with_mut` (the present-failure branch, the observer and
+  `sync`). There are none nested, and none held across an AppKit call.
+
+### Minor
+
+1. **A present that fails leaves the panel ordered in, but marked hidden.** See
+   `crates/app-gpui/src/quick.rs:194-202`.
+   - When `native.present()` returns false, the view and the core are set hidden. The window, however, was sent
+     `makeKeyAndOrderFront:`.
+   - Scenario: 22nd is ⌘H-hidden and `unhideWithoutActivation` does not take. Later the user clicks the Dock
+     icon, the app unhides, and the panel appears with `visible == false`. The focus-loss observer ignores it,
+     so it stays up until two toggles (the old Minor 1 again).
+   - Fix: call `native.hide()` (`orderOut:`) in the false branch before telling the core.
+2. **⌘H, then the hotkey, brings the main window back.** See `crates/app-gpui/src/quick_mac.rs:247-255`.
+   - `unhideWithoutActivation` unhides every window of the app. Hiding the panel afterwards leaves the main
+     window on screen, so the user's ⌘H is undone.
+   - Fix (verify on the Mac, check 10): `setCanHide:NO` on the panel and drop the unhide. A `canHide:NO` window
+     is not hidden with its app, so it can be ordered front while the app stays hidden. Keep the unhide only as
+     a fallback if the panel is still not visible.
+   - Acceptable as is until the Mac run decides.
+3. **Minimize and Zoom can act on the panel.** See `crates/app-gpui/src/menu.rs:172-185`.
+   - Scenario: the panel is key, the user presses ⌘M (a global binding, context `None`), and
+     `cx.active_window()` is the panel. `miniaturize:` may send it to the Dock while the core says shown. The
+     resign-key then hides it.
+   - Fix: skip `QuickView` windows there too, as Bring All to Front now does.
+4. **After a failed start, the toggle can never hide the window.** See `crates/core/src/workspace/quick.rs:70`
+   and `crates/app-gpui/src/quick.rs:316-321`.
+   - While `failed` is set, every press retries and re-presents the panel. The panel says "starting…" while the
+     error is only on the main window's status line.
+   - Fix: draw `core.message` (or "could not start a shell") in the panel when `quick.failed` is set, and let a
+     press while failed hide it, with the retry on the next show.
+5. **Kept sessions cannot be seen.** See `crates/core/src/workspace/quick.rs:208`.
+   - Kept live shells hold PTYs in the daemon with no indicator. They are reached only by exiting the shown shell
+     once per stray. This is not data loss, and strays are rare.
+   - Fix (optional): log or put on the status line "N earlier Quick Terminal shells kept" when `kept` becomes
+     non-empty.
+6. **Test gaps.**
+   - No core test asserts that a lineage change resets `listed`, so nothing would catch a spawn starting before
+     the new lineage's first list. The `a_lineage_change…` tests pass either way.
+   - No gpui test covers the Bring All to Front skip. The test platform's active window could show it.
+   - Fix: add a test that toggles while the new epoch is pending and asserts zero spawns until the next settled
+     list.
+
+### Tests
+
+- **Core.** The 23 `quick` tests pass locally. The new tests are behavioural and were red first, per the
+  report:
+  - before-list adoption: no spawn, no kill;
+  - kept-not-killed, then shown in turn with no spawn;
+  - a failed start not retried per tick.
+- **gpui.** `tests/quick.rs` still cannot exercise `NativeWindow`. Mac hand checks 10–15 cover I2 and the
+  extras.
+- **The rest of the gate.** fmt, clippy, the full core suite (873 passed, 8 failed: the known G30 set) and the
+  gpui cross-clippy are the author's results. I did not run them.
+
+### Verdict
+
+**Ready to merge.** I1 and I2 are fixed and I3 is resolved. Minors 1 and 3 are one-line fixes worth taking before
+the Mac run. Minor 2 is for the Mac run to decide.
