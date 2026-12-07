@@ -28,9 +28,9 @@ use twenty2nd_core::models::controls::{
 };
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{
-    natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program, TabAction, TabDrag,
-    TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CELL_PAD, DOT_D, DOT_INSET, MIN_TAB_W,
-    OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
+    capsule_mark, natural_w, tools_mode, tools_w, BarFocus, CapsuleLayout, Plan, Program,
+    TabAction, TabDrag, TabInfo, TitleButtons, ToolsMode, VPlan, ACCENT_H, CELL_PAD, DOT_D,
+    DOT_INSET, MIN_TAB_W, OVERFLOW_W, TOOL, TOOL_GAP, TOOL_PAD,
 };
 use twenty2nd_core::prefs::settings::{TabIcons, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
@@ -196,8 +196,7 @@ fn cell(
     status: &TabStatus,
 ) -> TabCell {
     let theme = t();
-    let mark = Option::<MarkKind>::from(info.status)
-        .filter(|_| opts.show_status && info.status.shows_mark());
+    let mark = capsule_mark(info.status, opts.show_status);
     let layout = CapsuleLayout::new(tab, mark.is_some());
     let full = shown_title(info, status);
     let room = layout.title.width() - if status.muted { MUTE_W } else { 0.0 };
@@ -331,7 +330,7 @@ pub fn plan_bar(
                     &measured(shown_title(t, status_of(status, i))),
                     TextStyle::Body,
                 ),
-                opts.show_status && t.status.shows_mark(),
+                capsule_mark(t.status, opts.show_status).is_some(),
             )
         })
         .collect();
@@ -649,12 +648,12 @@ pub fn program_glyph(program: Program, size: f32, ink: Rgba, window: &Window) ->
 }
 
 /// The room the mute mark takes before a muted tab's title: the glyph and a gap.
-const MUTE_W: f32 = MUTE_SIZE + 3.0;
+pub(crate) const MUTE_W: f32 = MUTE_SIZE + 3.0;
 const MUTE_SIZE: f32 = 9.0;
 
 /// A muted tab's mark (E2): the bell glyph, small, `faint` and struck through (the Lucide
 /// subset has no bell-off; a Mac hand check).
-fn mute_mark(theme: &Theme) -> AnyElement {
+pub(crate) fn mute_mark(theme: &Theme) -> AnyElement {
     div()
         .flex_none()
         .mr(px(MUTE_W - MUTE_SIZE))

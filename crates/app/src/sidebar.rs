@@ -437,6 +437,8 @@ fn list_rows(
                 worktree_row(ui, painter, r, wt, None, actions);
             }
             ListRow::AddRepo => add_repo_row(ui, painter, r, actions),
+            // Tab rows are the gpui app's (F2): egui's model never has any.
+            ListRow::Tab(_) => {}
         }
     }
 }
@@ -944,6 +946,7 @@ mod tests {
             ],
             gear_badge: false,
             quota: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 

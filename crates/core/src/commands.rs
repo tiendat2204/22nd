@@ -68,6 +68,9 @@ pub enum Command {
     MuteTab,
     /// Put the focused tab's latest seen Done back to unseen (palette only).
     MarkTabUnread,
+    /// Show or hide the selected worktree's tabs in the sidebar (F2, Rex B2; the
+    /// `sidebar_tabs` setting). Palette only: no chord.
+    ToggleSidebarTabs,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -123,6 +126,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::CopyDebugInfo,
     Command::MuteTab,
     Command::MarkTabUnread,
+    Command::ToggleSidebarTabs,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -162,6 +166,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::CopyDebugInfo, "Copy debug info"),
     (Command::MuteTab, "Mute tab"),
     (Command::MarkTabUnread, "Mark tab as unread"),
+    (Command::ToggleSidebarTabs, "Show or hide tabs in sidebar"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -207,7 +212,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread => "",
+            | Command::MarkTabUnread
+            | Command::ToggleSidebarTabs => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -247,7 +253,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::ReloadKeybindings
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread => "",
+            | Command::MarkTabUnread
+            | Command::ToggleSidebarTabs => "",
         },
     }
 }
@@ -498,7 +505,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread => return None,
+            | Command::MarkTabUnread
+            | Command::ToggleSidebarTabs => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -539,7 +547,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::ReloadKeybindings
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread => return None,
+            | Command::MarkTabUnread
+            | Command::ToggleSidebarTabs => return None,
         },
     })
 }
@@ -1350,13 +1359,14 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 6] = [
+    const PALETTE_ONLY: [Command; 7] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
         Command::CopyDebugInfo,
         Command::MuteTab,
         Command::MarkTabUnread,
+        Command::ToggleSidebarTabs,
     ];
 
     #[test]

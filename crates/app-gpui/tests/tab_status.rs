@@ -356,3 +356,41 @@ fn muted_tab_capsule_is_marked_and_keeps_its_status() {
     tick(&mut h);
     assert!(!cells(&mut h)[1].muted);
 }
+
+/// F2: the sidebar's tab rows read the capsules' extras (`side_tabs`, through the shell's
+/// `.tab_status`): the same blocked message, pie, still frame and mute per tab, and the shell
+/// draws them (the mute mark on the muted tab's row only).
+#[test]
+fn sidebar_tab_rows_share_the_capsules_status() {
+    let mut h = Harness::new();
+    let s = two_tabs(&mut h);
+    h.command(Command::MuteTab);
+    tick(&mut h);
+    report(
+        &mut h,
+        s[0],
+        ProgramState::Blocked,
+        Some("Allow edit?"),
+        None,
+    );
+    report(&mut h, s[1], ProgramState::Working, None, Some(40));
+    let c = cells(&mut h);
+    let side =
+        h.core(|core| twenty2nd_gpui::tab_status::side_tabs(core, &core.sidebar_model().tabs));
+    assert_eq!(side.len(), 2);
+    for (i, (row, cell)) in side.iter().zip(&c).enumerate() {
+        assert_eq!(row.msg.is_some(), cell.blocked, "tab {i}");
+        if let Some(m) = &row.msg {
+            assert_eq!(m, &cell.full, "tab {i}");
+        }
+        assert_eq!(row.progress, cell.progress, "tab {i}");
+        assert_eq!(row.still, cell.still, "tab {i}");
+        assert_eq!(row.muted, cell.muted, "tab {i}");
+    }
+    assert_eq!(side[0].msg.as_deref(), Some("Allow edit?"));
+    assert_eq!(side[1].progress, Some(40));
+    assert!(side[1].still && side[1].muted, "the watched, muted tab");
+    assert!(h.has_element("side-tab:0") && h.has_element("side-tab:1"));
+    assert!(h.has_element("side-tab-muted:1"));
+    assert!(!h.has_element("side-tab-muted:0"));
+}
