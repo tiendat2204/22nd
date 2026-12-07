@@ -200,6 +200,14 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         },
         DaemonMsg::Parked { req: 5, session: 9 },
         DaemonMsg::Unparked { req: 6, session: 9 },
+        DaemonMsg::Ports {
+            session: 9,
+            ports: vec![80, 5173, u16::MAX],
+        },
+        DaemonMsg::Ports {
+            session: 9,
+            ports: Vec::new(),
+        },
     ]
 }
 
@@ -420,6 +428,21 @@ fn wire_layout_is_pinned() {
             session: 300
         }),
         vec![14, 2, 0xac, 0x02]
+    );
+    // Appended in 7 by F6 (ports chip): DaemonMsg variant 15, ports as postcard varints.
+    assert_eq!(
+        payload(&DaemonMsg::Ports {
+            session: 300,
+            ports: vec![80, 5173]
+        }),
+        vec![15, 0xac, 0x02, 2, 80, 0xb5, 0x28]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Ports {
+            session: 300,
+            ports: Vec::new()
+        }),
+        vec![15, 0xac, 0x02, 0]
     );
     // Every state and kind keeps its index.
     for (i, state) in [
@@ -723,6 +746,13 @@ fn new_variants_are_appended() {
     assert_eq!(
         index(payload(&DaemonMsg::Unparked { req: 1, session: 1 })),
         14
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Ports {
+            session: 1,
+            ports: Vec::new()
+        })),
+        15
     );
 }
 
