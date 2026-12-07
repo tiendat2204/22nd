@@ -271,7 +271,9 @@ fn parse_shell_mark(p: &[u8]) -> Option<ShellMark> {
             .then(|| parse_osc7(rest))
             .flatten()
             .map(ShellMark::Cwd),
-        "9" => {
+        // ConEmu's cwd carries no host, so a remote shell (ssh) could set a local cwd with it:
+        // only the Windows shells, whose integration sends it, are trusted with it.
+        "9" if cfg!(windows) => {
             let path = rest.strip_prefix("9;")?;
             let path = match path.strip_prefix('"') {
                 Some(q) => q.strip_suffix('"').unwrap_or(q),
@@ -305,7 +307,8 @@ fn parse_shell_mark(p: &[u8]) -> Option<ShellMark> {
 }
 
 /// True when the OSC 7 URI names this machine: empty host, `localhost`, or the machine
-/// hostname (from `COMPUTERNAME` / `HOSTNAME` when set). Remote (ssh) cwds are not usable.
+/// hostname (`gethostname`, or `COMPUTERNAME` / `HOSTNAME` when set; a `.local` suffix on
+/// either side is ignored, as zsh's `$HOST` on macOS has it). Remote (ssh) cwds are not usable.
 fn is_local_osc7(uri: &str) -> bool {
     let Some(rest) = uri.get(7..) else {
         return true; // parse_osc7 rejects it anyway
@@ -316,7 +319,46 @@ fn is_local_osc7(uri: &str) -> bool {
         || ["COMPUTERNAME", "HOSTNAME"]
             .iter()
             .filter_map(|k| std::env::var(k).ok())
-            .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(host))
+            .chain(machine_hostname().map(str::to_owned))
+            .any(|h| same_host(&h, host))
+}
+
+/// Host names equal ignoring ASCII case and one trailing `.local` on either side.
+fn same_host(a: &str, b: &str) -> bool {
+    fn bare(h: &str) -> &str {
+        let n = h.len();
+        if n > 6 && h.is_char_boundary(n - 6) && h[n - 6..].eq_ignore_ascii_case(".local") {
+            &h[..n - 6]
+        } else {
+            h
+        }
+    }
+    let (a, b) = (bare(a), bare(b));
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// `gethostname(3)`, read once.
+#[cfg(unix)]
+fn machine_hostname() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname writes at most `buf.len()` bytes into a valid buffer.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&buf[..end])
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+    .as_deref()
+}
+
+#[cfg(not(unix))]
+fn machine_hostname() -> Option<&'static str> {
+    None
 }
 
 /// `file://host/C:/Users/x%20y` -> `C:\Users\x y`; `file://host/Users/x` -> `/Users/x`;
@@ -485,16 +527,36 @@ mod tests {
         assert_eq!(parse_osc7("file://h/a%FF"), None);
     }
 
+    /// Windows only: elsewhere a ConEmu cwd (no host) could come from a remote shell.
     #[test]
     fn osc9_9_quoted_and_unquoted() {
+        let cwd = |p: &str| {
+            if cfg!(windows) {
+                vec![ShellMark::Cwd(p.into())]
+            } else {
+                vec![]
+            }
+        };
         assert_eq!(
             scan(&[b"\x1b]9;9;\"C:\\Users\\x y\"\x07"]),
-            vec![ShellMark::Cwd(r"C:\Users\x y".into())]
+            cwd(r"C:\Users\x y")
         );
-        assert_eq!(
-            scan(&[b"\x1b]9;9;C:\\a\x07"]),
-            vec![ShellMark::Cwd(r"C:\a".into())]
-        );
+        assert_eq!(scan(&[b"\x1b]9;9;C:\\a\x07"]), cwd(r"C:\a"));
+    }
+
+    #[test]
+    fn osc7_host_is_the_machine_hostname() {
+        assert!(same_host("Mac.local", "mac"));
+        assert!(same_host("mac", "MAC.LOCAL"));
+        assert!(!same_host("mac", "mac.example.com"));
+        assert!(!same_host(".local", ""));
+        assert!(!is_local_osc7("file://some.remote.example/x"));
+        if let Some(h) = machine_hostname() {
+            let bare = h.strip_suffix(".local").unwrap_or(h);
+            for host in [h.to_owned(), bare.to_owned(), format!("{bare}.local")] {
+                assert!(is_local_osc7(&format!("file://{host}/x")), "{host}");
+            }
+        }
     }
 
     #[test]
@@ -614,15 +676,17 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let valid: [(&[u8], ShellMark); 4] = [
+        let mut valid: Vec<(&[u8], ShellMark)> = vec![
             (
                 b"\x1b]7;file://localhost/C:/a%20b\x07",
                 ShellMark::Cwd(r"C:\a b".into()),
             ),
             (b"\x1b]133;A\x1b\\", ShellMark::PromptStart),
             (b"\x1b]133;D;3\x07", ShellMark::CommandFinished(Some(3))),
-            (b"\x1b]9;9;\"C:\\z\"\x07", ShellMark::Cwd(r"C:\z".into())),
         ];
+        if cfg!(windows) {
+            valid.push((b"\x1b]9;9;\"C:\\z\"\x07", ShellMark::Cwd(r"C:\z".into())));
+        }
         let specials = [
             0x1bu8, b']', 0x07, b'\\', b'%', 0x18, 0x1a, b';', 0xc3, 0xa0, b'7',
         ];
@@ -726,12 +790,14 @@ mod tests {
             events(&[b"\x1b]9;3 tests failed\x07"]),
             vec![note(None, "3 tests failed")]
         );
-        // Empty text is nothing; the cwd form stays a shell mark.
+        // Empty text is nothing; the cwd form stays a shell mark (Windows), never a notice.
         assert_eq!(events(&[b"\x1b]9;\x07"]), vec![]);
-        assert_eq!(
-            events(&[b"\x1b]9;9;C:\\a\x07"]),
+        let cwd = if cfg!(windows) {
             vec![ScanEvent::Shell(ShellMark::Cwd(r"C:\a".into()))]
-        );
+        } else {
+            vec![]
+        };
+        assert_eq!(events(&[b"\x1b]9;9;C:\\a\x07"]), cwd);
     }
 
     #[test]

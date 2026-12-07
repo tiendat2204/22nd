@@ -20,9 +20,8 @@ use crate::workspace::panes::{Dir, Node, PaneId, Tab};
 
 /// Most closed items kept; the oldest is pushed out (and its session released) past this.
 pub const UNDO_CAP: usize = 10;
-/// Most sessions parked at once, over all kept items. The daemon's parking cap (R4's
-/// `MAX_PARKED`) must use this same value.
-pub const MAX_PARKED: usize = 16;
+/// Most sessions parked at once, over all kept items: the daemon's parking cap.
+pub const MAX_PARKED: usize = twenty2nd_proto::MAX_PARKED;
 
 /// Where a closed pane goes back.
 #[derive(Debug, Clone, PartialEq)]

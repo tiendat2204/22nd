@@ -4,6 +4,7 @@ mod accounts;
 mod commands;
 mod dialogs;
 mod epoch;
+mod focus_history;
 mod groups;
 mod models;
 mod rig;
