@@ -92,6 +92,9 @@ actions!(
         ToggleQuickTerminal,
         // F3: copy mode on the focused terminal (⇧⌘X).
         CopyMode,
+        // Palette-only (G6): Rename Tab, Rename Pane (the palette's prompt).
+        RenameTab,
+        RenamePane,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -184,6 +187,8 @@ command_table! {
     ToggleSidebarTabs => Command::ToggleSidebarTabs,
     ToggleQuickTerminal => Command::ToggleQuickTerminal,
     CopyMode => Command::CopyMode,
+    RenameTab => Command::RenameTab,
+    RenamePane => Command::RenamePane,
 }
 
 /// The view key `a` stands for, if any.

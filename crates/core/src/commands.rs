@@ -77,6 +77,11 @@ pub enum Command {
     /// Enter or leave copy mode on the focused terminal (F3, Rex's Copy Mode): vim motions
     /// over the screen and scrollback, select, yank (⇧⌘X: Rex's ⇧⌘C is Show Changes here).
     CopyMode,
+    /// Name the focused tab (G6, Rex's Rename Tab): the palette asks for the text, prefilled
+    /// with the current label; empty clears it. Palette only: no chord.
+    RenameTab,
+    /// Name the focused pane (G6, Rex's Rename Pane), as [`Command::RenameTab`]. Palette only.
+    RenamePane,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -135,6 +140,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::ToggleSidebarTabs,
     Command::ToggleQuickTerminal,
     Command::CopyMode,
+    Command::RenameTab,
+    Command::RenamePane,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -177,6 +184,8 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::ToggleSidebarTabs, "Show or hide tabs in sidebar"),
     (Command::ToggleQuickTerminal, "Show or hide Quick Terminal"),
     (Command::CopyMode, "Copy mode"),
+    (Command::RenameTab, "Rename tab"),
+    (Command::RenamePane, "Rename pane"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -225,7 +234,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::MuteTab
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
-            | Command::ToggleQuickTerminal => "",
+            | Command::ToggleQuickTerminal
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -268,7 +279,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::CopyMode => "",
+            | Command::CopyMode
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
     }
 }
@@ -522,7 +535,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::MuteTab
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
-            | Command::ToggleQuickTerminal => return None,
+            | Command::ToggleQuickTerminal
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -566,7 +581,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::CopyMode => return None,
+            | Command::CopyMode
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
     })
 }
@@ -1379,7 +1396,7 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 8] = [
+    const PALETTE_ONLY: [Command; 10] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
@@ -1388,6 +1405,8 @@ mod gpui_only_tests {
         Command::MarkTabUnread,
         Command::ToggleSidebarTabs,
         Command::ToggleQuickTerminal,
+        Command::RenameTab,
+        Command::RenamePane,
     ];
 
     #[test]

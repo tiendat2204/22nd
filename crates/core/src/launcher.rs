@@ -58,6 +58,30 @@ pub enum Pick {
     Account(Tool, Selection),
 }
 
+/// What Enter does with a prompt's text (G6). The tab and the pane are named by a pane id
+/// (unique across worktrees); one that is gone by then is left alone.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Confirm {
+    /// Label the tab holding `pane`.
+    RenameTab { worktree: PathBuf, pane: PaneId },
+    /// Label pane `pane`.
+    RenamePane { worktree: PathBuf, pane: PaneId },
+}
+
+/// The launcher as a one-line text prompt (G6, Rex's `rex.ui.input`): the search field becomes
+/// a text field prefilled with `value`, `placeholder` shows while it is empty, Enter answers
+/// with its text (empty included) and Esc cancels. No rows are listed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompt {
+    /// The caption over the field ("Rename tab").
+    pub title: String,
+    /// The text the field starts with (the current label).
+    pub value: String,
+    /// What shows while the field is empty (what an empty answer leaves: the automatic title).
+    pub placeholder: String,
+    pub confirm: Confirm,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Pick(Pick),
@@ -427,7 +451,10 @@ pub enum LauncherKey {
 
 /// The launcher's state while open.
 pub struct Launcher {
+    /// The search query, or a prompt's text.
     query: String,
+    /// Open as a text prompt (G6) instead of the search launcher.
+    prompt: Option<Prompt>,
     sel: usize,
     sub: Option<Sub>,
     /// The `+` it hangs under (a press on it is the button's own toggle, not "outside").
@@ -445,6 +472,7 @@ impl Launcher {
     pub fn new(anchor: Rect) -> Self {
         Launcher {
             query: String::new(),
+            prompt: None,
             sel: 0,
             sub: None,
             anchor,
@@ -453,6 +481,26 @@ impl Launcher {
             popup: Rect::NOTHING,
             sub_rect: Rect::NOTHING,
         }
+    }
+
+    /// The launcher as a text prompt (G6), its text prefilled with `prompt.value`.
+    pub fn with_prompt(anchor: Rect, prompt: Prompt) -> Self {
+        let mut l = Launcher::new(anchor);
+        l.query.clone_from(&prompt.value);
+        l.ranked_for.clone_from(&prompt.value);
+        l.prompt = Some(prompt);
+        l
+    }
+
+    /// The prompt it shows, when open as one.
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
+    }
+
+    /// What Enter answers in a prompt: its confirm and the text as typed (`None`: no prompt).
+    pub fn answer(&self) -> Option<(Confirm, String)> {
+        let p = self.prompt.as_ref()?;
+        Some((p.confirm.clone(), self.query.clone()))
     }
 
     pub fn query(&self) -> &str {
@@ -589,6 +637,10 @@ impl Launcher {
                 (at + len - 1) % len
             }
         };
+        if self.prompt.is_some() {
+            // A prompt is one text field: only Esc (cancel) is the launcher's.
+            return (k == LauncherKey::Escape).then_some(Outcome::Close);
+        }
         match k {
             LauncherKey::Escape => return Some(Outcome::Close),
             LauncherKey::Tab => {}
@@ -1204,5 +1256,56 @@ mod tests {
         // Toggle rows are found by the setting's name.
         let r = rows_with("status on tabs", &input(), &palette());
         assert!(r.iter().any(|r| r.entry.label == "Toggle status on tabs"));
+    }
+
+    fn rename_prompt() -> Prompt {
+        Prompt {
+            title: "Rename tab".into(),
+            value: "auth".into(),
+            placeholder: "zsh".into(),
+            confirm: Confirm::RenameTab {
+                worktree: "/r/app".into(),
+                pane: PaneId(1),
+            },
+        }
+    }
+
+    /// G6: a prompt is one text field: prefilled, no rows, Enter answers with the text, Esc
+    /// closes, the list keys do nothing.
+    #[test]
+    fn prompt_mode_answers_with_the_text() {
+        let mut l = Launcher::with_prompt(Rect::NOTHING, rename_prompt());
+        assert_eq!(l.query(), "auth", "prefilled");
+        assert_eq!(l.prompt(), Some(&rename_prompt()));
+        assert_eq!(
+            l.answer(),
+            Some((rename_prompt().confirm, "auth".to_owned()))
+        );
+        l.set_query("tests");
+        assert_eq!(l.answer().unwrap().1, "tests");
+        l.set_query("");
+        assert_eq!(
+            l.answer().unwrap().1,
+            "",
+            "an empty answer is an answer (it clears)"
+        );
+        for k in [
+            LauncherKey::Up,
+            LauncherKey::Down,
+            LauncherKey::Tab,
+            LauncherKey::Left,
+            LauncherKey::Right,
+        ] {
+            assert_eq!(l.key(k, true, &[], &Input::default()), None, "{k:?}");
+            assert!(!l.submenu_open());
+        }
+        assert_eq!(
+            l.key(LauncherKey::Escape, true, &[], &Input::default()),
+            Some(Outcome::Close)
+        );
+        // The search launcher is no prompt and has no answer.
+        let l = Launcher::new(Rect::NOTHING);
+        assert_eq!(l.prompt(), None);
+        assert_eq!(l.answer(), None);
     }
 }

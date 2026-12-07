@@ -78,6 +78,8 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::ToggleSidebarTabs, "toggle_sidebar_tabs"),
     (Command::ToggleQuickTerminal, "toggle_quick_terminal"),
     (Command::CopyMode, "copy_mode"),
+    (Command::RenameTab, "rename_tab"),
+    (Command::RenamePane, "rename_pane"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -569,6 +571,8 @@ mod tests {
             "toggle_sidebar_tabs",
             "toggle_quick_terminal",
             "copy_mode",
+            "rename_tab",
+            "rename_pane",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

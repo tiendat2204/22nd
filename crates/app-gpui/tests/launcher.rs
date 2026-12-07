@@ -894,3 +894,67 @@ fn rebound_close_pane_fires_once_held() {
         .map(|r| r.entry.hint);
     assert_eq!(hint.as_deref(), Some("⇧⌘X"));
 }
+
+/// The selected worktree's active tab: its capsule title and its focused pane's header.
+fn titles(h: &mut Harness) -> (String, String) {
+    h.core(|c| {
+        let sel = c.layout.selected.clone().unwrap();
+        let tab = c.layout.worktrees[&sel].active_tab().unwrap().clone();
+        let header = c.pane_title(tab.focused_session().unwrap());
+        (c.tab_info(&tab).title, header)
+    })
+}
+
+/// G6: ⌘K "rename tab" Enter turns the palette into a prompt (a caption, the field, no rows);
+/// a name and Enter label the tab. The next prompt is prefilled and all selected, so typing
+/// replaces it; Esc cancels; an empty answer clears. Rename Pane names the header. No key
+/// reaches a PTY.
+#[test]
+fn rename_tab_and_pane_through_the_prompt() {
+    let mut h = rig();
+    let mark = writes(&h).len();
+    let (auto_tab, auto_header) = titles(&mut h);
+    let rename = |h: &mut Harness, what: &str, c: Command| {
+        h.keys("cmd-k");
+        h.type_text(what);
+        assert_eq!(selected_target(h), Target::Command(c));
+        h.keys("enter");
+        assert!(open(h), "the prompt is the launcher, still open");
+        assert!(h.core(|c| c.launcher.as_ref().unwrap().prompt().is_some()));
+        assert!(rows(h).is_empty(), "a prompt lists no rows");
+        h.settle();
+        assert!(h.has_element("launcher-footer"));
+        assert!(field_focused(h));
+    };
+    rename(&mut h, "rename tab", Command::RenameTab);
+    assert!(h.has_element("launcher-head-Rename tab"));
+    assert_eq!(query(&mut h), "");
+    h.type_text("auth");
+    h.keys("enter");
+    assert!(!open(&mut h));
+    assert_eq!(titles(&mut h).0, "auth");
+    // Prefilled and all selected: typing replaces it.
+    rename(&mut h, "rename tab", Command::RenameTab);
+    assert_eq!(query(&mut h), "auth");
+    h.type_text("api");
+    assert_eq!(query(&mut h), "api");
+    // Esc cancels.
+    h.keys("escape");
+    assert!(!open(&mut h));
+    assert_eq!(titles(&mut h).0, "auth");
+    // An empty answer clears it.
+    rename(&mut h, "rename tab", Command::RenameTab);
+    h.keys("backspace");
+    assert_eq!(query(&mut h), "");
+    h.keys("enter");
+    assert_eq!(titles(&mut h).0, auto_tab);
+    // A pane.
+    rename(&mut h, "rename pane", Command::RenamePane);
+    assert!(h.has_element("launcher-head-Rename pane"));
+    h.type_text("server");
+    h.keys("enter");
+    assert_eq!(titles(&mut h), ("server".to_owned(), "server".to_owned()));
+    assert_ne!(auto_header, "server");
+    h.settle();
+    assert_eq!(writes(&h)[mark..].to_vec(), vec![], "no key reached a PTY");
+}

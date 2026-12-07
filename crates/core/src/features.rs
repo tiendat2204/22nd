@@ -103,6 +103,8 @@ impl Features {
             Command::ToggleSidebarTabs => self.sidebar_tabs,
             Command::ToggleQuickTerminal => self.quick_terminal,
             Command::CopyMode => self.copy_mode,
+            // Palette-only (G6): the prompt is the full palette's.
+            Command::RenameTab | Command::RenamePane => self.full_palette,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }

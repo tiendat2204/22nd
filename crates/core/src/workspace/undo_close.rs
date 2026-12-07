@@ -53,6 +53,8 @@ pub enum Closed {
         tab_index: usize,
         place: Place,
         label: String,
+        /// Its user label (Rename Pane, G6), which comes back with it.
+        pane_label: Option<String>,
     },
     Tab {
         worktree: PathBuf,
@@ -307,6 +309,7 @@ pub fn restore(
     };
     if let Closed::Pane {
         session,
+        pane_label,
         place:
             Place::Beside {
                 neighbour,
@@ -335,6 +338,7 @@ pub fn restore(
             let new = Node::Leaf {
                 pane,
                 session: *session,
+                label: pane_label.clone(),
             };
             if wrap_sibling(&mut tab.root, &live, *dir, *ratio, *after, new) {
                 tab.focused = pane;
@@ -351,9 +355,15 @@ pub fn restore(
         wt.groups().first()?.id
     };
     let (tab, pane) = match c {
-        Closed::Pane { session, .. } => {
+        Closed::Pane {
+            session,
+            pane_label,
+            ..
+        } => {
             let pane = alloc();
-            (Tab::new(pane, *session), pane)
+            let mut tab = Tab::new(pane, *session);
+            tab.set_pane_label(pane, pane_label.clone());
+            (tab, pane)
         }
         Closed::Tab { tab, .. } => {
             let mut tab = tab.clone();
@@ -675,6 +685,7 @@ impl WorkspaceCore {
                     tab_index: p.tab_index,
                     place: place_of(&p.tab, *pane),
                     label: label(self, *s),
+                    pane_label: p.tab.pane_label(*pane).map(str::to_owned),
                 })
                 .collect()
         };
@@ -928,10 +939,7 @@ mod tests {
     use crate::workspace::groups::{Group, GroupNode};
 
     fn leaf(p: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: p * 10,
-        }
+        Node::leaf(PaneId(p), p * 10)
     }
 
     fn split(dir: Dir, a: Node, b: Node) -> Node {
@@ -949,6 +957,7 @@ mod tests {
             root,
             focused,
             zoomed: None,
+            label: None,
         }
     }
 
@@ -961,6 +970,7 @@ mod tests {
             tab_index,
             place,
             label: "zsh".into(),
+            pane_label: None,
         }
     }
 
@@ -983,10 +993,7 @@ mod tests {
     }
 
     fn new_leaf(p: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: 99,
-        }
+        Node::leaf(PaneId(p), 99)
     }
 
     #[test]
@@ -1149,10 +1156,7 @@ mod tests {
     }
 
     fn new_leaf_s(p: u64, s: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: s,
-        }
+        Node::leaf(PaneId(p), s)
     }
 
     #[test]
@@ -1257,6 +1261,7 @@ mod tests {
                 tab_index,
                 place,
                 label,
+                pane_label: None,
             },
             c => c,
         };
