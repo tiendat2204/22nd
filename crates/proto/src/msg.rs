@@ -79,6 +79,13 @@ pub fn no_such_session(id: SessionId) -> String {
 /// Clients compare against it to retry the spawn once the takeover is over.
 pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
 
+/// Most sessions one daemon keeps parked for Undo Close (`ClientMsg::Park`); parking one more
+/// kills the oldest parked one. The core's undo stack uses the same cap.
+pub const MAX_PARKED: usize = 16;
+
+/// Longest a session stays parked: a longer `ClientMsg::Park::ttl_secs` is clamped to it.
+pub const MAX_PARK_TTL_SECS: u32 = 600;
+
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSpec {
@@ -208,8 +215,9 @@ pub enum ClientMsg {
         line: i32,
         history: u32,
     },
-    /// Keep the session running but hidden (Undo Close) for `ttl_secs` (the daemon clamps
-    /// it), detached from every client and left out of `List`; killed at the deadline.
+    /// Keep the session running but hidden (Undo Close) for `ttl_secs` (clamped to
+    /// `MAX_PARK_TTL_SECS`), detached from every client (they get `Removed`) and left out of
+    /// `List`; killed at the deadline, or to make room past `MAX_PARKED`.
     /// Answered by `DaemonMsg::Parked` or `Error { req: Some(req) }`.
     Park {
         req: u32,

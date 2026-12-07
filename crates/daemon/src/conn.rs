@@ -307,10 +307,13 @@ fn handle(
                 Err(e) => error(Some(req), e),
             },
         ),
-        ClientMsg::Unpark { req, session } => Some(match crate::park::unpark(registry, session) {
-            Ok(()) => DaemonMsg::Unparked { req, session },
-            Err(e) => error(Some(req), e),
-        }),
+        // Through the writer, so the answer follows the `Removed` the park queued there.
+        ClientMsg::Unpark { req, session } => {
+            let _ = tx.send(RegistryEvent::Frames(crate::park::unpark_reply(
+                registry, req, session,
+            )));
+            None
+        }
         ClientMsg::JumpPrompt { session, dir } => {
             crate::report::jump_prompt(registry, session, dir)
                 .err()
@@ -506,6 +509,7 @@ fn write_loop(
                     w.forget(id);
                     notices.push(DaemonMsg::Removed { session: id });
                 }
+                RegistryEvent::Frames(frames) => notices.extend(frames),
             }
         }
         if !w.flush(notices) {
