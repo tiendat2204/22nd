@@ -37,7 +37,7 @@ use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::logos::Logo;
 use twenty2nd_design::status::MarkKind;
-use twenty2nd_design::theme::t;
+use twenty2nd_design::theme::{t, Theme};
 use twenty2nd_design::tokens::{COLOR_DESTRUCTIVE, PLATE_ICON_ONLY};
 use twenty2nd_design::Rgba;
 
@@ -98,6 +98,8 @@ pub struct TabCell {
     pub progress: Option<u8>,
     /// The tab holds the watched pane: its mark stands still.
     pub still: bool,
+    /// The tab is muted (E2): a small struck bell before the title.
+    pub muted: bool,
     /// The tab's key (its first pane's id): what a drag carries.
     pub key: u64,
     pub program: Program,
@@ -198,7 +200,8 @@ fn cell(
         .filter(|_| opts.show_status && info.status.shows_mark());
     let layout = CapsuleLayout::new(tab, mark.is_some());
     let full = shown_title(info, status);
-    let title = fit_width(m, &measured(full), TextStyle::Body, layout.title.width());
+    let room = layout.title.width() - if status.muted { MUTE_W } else { 0.0 };
+    let title = fit_width(m, &measured(full), TextStyle::Body, room.max(0.0));
     let (fill, text, raised) = if active {
         (theme.card, theme.fg, opts.focus != BarFocus::Unfocused)
     } else {
@@ -217,6 +220,7 @@ fn cell(
         blocked,
         progress: status.progress.filter(|_| mark == Some(MarkKind::Running)),
         still: status.still,
+        muted: status.muted,
         key: info.key,
         program: info.program,
         active,
@@ -255,6 +259,7 @@ fn status_of(status: &[TabStatus], i: usize) -> &TabStatus {
         msg: None,
         progress: None,
         still: false,
+        muted: false,
     };
     status.get(i).unwrap_or(&NONE)
 }
@@ -643,6 +648,21 @@ pub fn program_glyph(program: Program, size: f32, ink: Rgba, window: &Window) ->
     }
 }
 
+/// The room the mute mark takes before a muted tab's title: the glyph and a gap.
+const MUTE_W: f32 = MUTE_SIZE + 3.0;
+const MUTE_SIZE: f32 = 9.0;
+
+/// A muted tab's mark (E2): the bell glyph, small, `faint` and struck through (the Lucide
+/// subset has no bell-off; a Mac hand check).
+fn mute_mark(theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .mr(px(MUTE_W - MUTE_SIZE))
+        .line_through()
+        .child(icon(Icon::BellDot, MUTE_SIZE, hsla(theme.faint)))
+        .into_any_element()
+}
+
 /// Capsule `c` (window coordinates), drawn in the strip whose top-left is `strip`.
 fn capsule(
     c: &TabCell,
@@ -730,6 +750,7 @@ fn capsule(
             .whitespace_nowrap()
             .font_family(MONO)
             .text_size(px(TITLE_SIZE))
+            .when(c.muted, |d| d.child(mute_mark(theme)))
             .child(c.title.clone()),
     );
     if let (Some(kind), Some(m)) = (c.mark, l.mark) {
