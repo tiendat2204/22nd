@@ -194,8 +194,8 @@ would be the same kind of vendored `gpui_macos` patch calling
   widget is a later step.)
 - **The Accounts band's scrim covers the page header** (back / forward and title), not the nav
   column. Cosmetic.
-- The pump redraws the Settings window on every pump turn while the Accounts page shows
-  (wakes and timers only, never a loop).
+- The pump redraws the Settings window while the Accounts page shows only when what the page
+  reads changed (G11 `AccountsSeen`: the panel's state and the minute), never every turn.
 - P38's "footer" is read as the Options card's last row (Quota · updated hh:mm + Refresh).
 - Theme previews ("Aa", `~/`) use each theme's own colours and are not contrast-checked, as egui.
 
