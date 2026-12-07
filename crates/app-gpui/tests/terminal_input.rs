@@ -427,6 +427,38 @@ fn drag_selects_and_copy_takes_text() {
     assert_eq!(written(&h, id), b"q");
 }
 
+/// Copy on selection (Rex's Terminal > Selection): off, a drag copies nothing.
+#[test]
+fn drag_copies_nothing_while_copy_on_select_is_off() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&["hello"], 0));
+    drag_cells(&mut h, &view, (1, 0), (3, 0));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(h.clipboard_text(), None);
+}
+
+/// On, finishing a drag copies its text as ⌘C does and keeps the selection; a click that only
+/// clears the selection copies nothing.
+#[test]
+fn drag_copies_the_selection_with_copy_on_select() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["hello world", "second"], 0)
+    });
+    drag_cells(&mut h, &view, (6, 0), (2, 1));
+    assert_eq!(h.clipboard_text().as_deref(), Some("world\nsec"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    h.set_clipboard("kept");
+    let (x, y) = cell_center(&mut h, &view, 0, 3);
+    h.click(x, y);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
+    assert_eq!(written(&h, id), b"");
+}
+
 #[test]
 fn copy_after_scrolling_takes_the_selected_text() {
     let mut h = Harness::new();

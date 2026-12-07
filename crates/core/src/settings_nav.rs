@@ -481,6 +481,10 @@ pub const NOTIFICATIONS_EXTRA_LABELS: &[&str] = &[
 ];
 /// G4: the Interface page's gpui-only row.
 pub const INTERFACE_EXTRA_LABELS: &[&str] = &[UNDO_CLOSE];
+/// Copy a finished mouse selection (Terminal page, Rex's Terminal > Selection).
+pub const COPY_ON_SELECTION: &str = "Copy on selection";
+/// The Terminal page's gpui-only row.
+pub const TERMINAL_EXTRA_LABELS: &[&str] = &[COPY_ON_SELECTION];
 
 /// The Undo close steps the dropdown offers (seconds; 0 is off).
 pub const UNDO_CLOSE_STEPS: [u32; 5] = [0, 10, 30, 60, 300];
@@ -515,7 +519,9 @@ pub fn extra_labels(page: Page) -> &'static [&'static str] {
         Page::Interface => INTERFACE_EXTRA_LABELS,
         // G9: each tool's "Status hooks" row and Codex's hook opt-in.
         Page::Accounts => crate::accounts::screen::HOOK_LABELS,
-        Page::General | Page::Themes | Page::Terminal | Page::Shortcuts => &[],
+        // Copy on selection.
+        Page::Terminal => TERMINAL_EXTRA_LABELS,
+        Page::General | Page::Themes | Page::Shortcuts => &[],
     }
 }
 
@@ -989,6 +995,8 @@ mod tests {
             ]
         );
         assert_eq!(extra_labels(Page::Interface), [UNDO_CLOSE]);
+        assert_eq!(extra_labels(Page::Terminal), [COPY_ON_SELECTION]);
+        assert_eq!(COPY_ON_SELECTION, "Copy on selection");
         assert_eq!(PROGRAM_ACTIVITY, "Program activity");
         assert_eq!(TERMINAL_NOTIFICATIONS, "Terminal notifications");
         assert_eq!(UNDO_CLOSE, "Undo close");
@@ -1009,6 +1017,7 @@ mod tests {
             ("sound", Page::Notifications),
             ("blocked", Page::Notifications),
             ("undo", Page::Interface),
+            ("copy on sel", Page::Terminal),
         ] {
             let mut nav = Nav::with_extra_labels();
             nav.set_query(q);
@@ -1034,6 +1043,7 @@ mod tests {
             "blocked",
             "program activity",
             "terminal notif",
+            "copy on sel",
         ] {
             let mut nav = Nav::default();
             nav.set_query(q);
