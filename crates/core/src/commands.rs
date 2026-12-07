@@ -54,6 +54,10 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Even out the focused tab's split ratios (palette-only).
+    BalanceSplits,
+    /// Split the focused pane across its longer side (palette-only; Rex binds ⌘↩).
+    SplitBestFit,
     /// Read `keybindings.json` again (F4; palette only, no chord).
     ReloadKeybindings,
 }
@@ -105,6 +109,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::BalanceSplits,
+    Command::SplitBestFit,
     Command::ReloadKeybindings,
 ];
 
@@ -139,6 +145,8 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::BalanceSplits, "Balance splits"),
+    (Command::SplitBestFit, "Split pane best fit"),
     (Command::ReloadKeybindings, "Reload keybindings"),
 ];
 
@@ -178,6 +186,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
+            Command::BalanceSplits | Command::SplitBestFit => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -212,6 +221,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::NextPrompt
             | Command::NavigateBack
             | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit
             | Command::ReloadKeybindings => "",
         },
     }
@@ -459,6 +470,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
+            Command::BalanceSplits | Command::SplitBestFit => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -494,6 +506,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::NextPrompt
             | Command::NavigateBack
             | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit
             | Command::ReloadKeybindings => return None,
         },
     })
@@ -1281,11 +1295,7 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        // F4: Reload Keybindings is palette-only (no chord on either platform).
-        assert_eq!(chord_for(M, Command::ReloadKeybindings), None);
-        assert_eq!(chord_for(W, Command::ReloadKeybindings), None);
-        assert_eq!(hint(M, Command::ReloadKeybindings), "");
-        assert_eq!(want.len() + 1, GPUI_ONLY.len());
+        assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");
@@ -1297,7 +1307,23 @@ mod gpui_only_tests {
             assert_eq!(view_key_on(M, chord.0, chord.1), None, "{c:?}");
         }
         assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
+        // Palette-only: no chord and no hint on either platform.
+        for c in PALETTE_ONLY {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            for p in [M, W] {
+                assert_eq!(chord_for(p, c), None, "{p:?} {c:?}");
+                assert_eq!(hint(p, c), "", "{p:?} {c:?}");
+            }
+        }
     }
+
+    /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
+    /// for the latter is the owner's call).
+    const PALETTE_ONLY: [Command; 3] = [
+        Command::BalanceSplits,
+        Command::SplitBestFit,
+        Command::ReloadKeybindings,
+    ];
 
     #[test]
     fn listed_is_unchanged() {

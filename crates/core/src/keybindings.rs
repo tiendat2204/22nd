@@ -69,6 +69,8 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::NextPrompt, "next_prompt"),
     (Command::NavigateBack, "navigate_back"),
     (Command::NavigateForward, "navigate_forward"),
+    (Command::BalanceSplits, "balance_splits"),
+    (Command::SplitBestFit, "split_best_fit"),
     (Command::ReloadKeybindings, "reload_keybindings"),
 ];
 
@@ -529,6 +531,8 @@ mod tests {
             "next_prompt",
             "navigate_back",
             "navigate_forward",
+            "balance_splits",
+            "split_best_fit",
             "reload_keybindings",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();

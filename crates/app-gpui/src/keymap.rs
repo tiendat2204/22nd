@@ -8,7 +8,9 @@
 //!
 //! Rex adopt (A2): the gpui-only commands (`core::commands::GPUI_ONLY`: Undo Close, Activity,
 //! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
-//! (egui's path) never returns them, so their chords come from `chord_for` alone.
+//! (egui's path) never returns them, so their chords come from `chord_for` alone. The
+//! palette-only ones (Balance Splits, Split Best Fit, Reload Keybindings) have an action and
+//! no default binding (`keybindings.json` may bind them).
 //!
 //! F4: the command bindings come from core's [`Keymap`] (`keybindings.json` over the macOS
 //! table). [`install`] binds the defaults; [`apply`] swaps in another table, and
@@ -76,7 +78,9 @@ actions!(
         NextPrompt,
         NavigateBack,
         NavigateForward,
-        // F4: palette only.
+        // Palette-only (no chord): Balance Splits, Split Best Fit, Reload Keybindings (F4).
+        BalanceSplits,
+        SplitBestFit,
         ReloadKeybindings,
         // `ViewKey`s.
         Find,
@@ -161,6 +165,8 @@ command_table! {
     NextPrompt => Command::NextPrompt,
     NavigateBack => Command::NavigateBack,
     NavigateForward => Command::NavigateForward,
+    BalanceSplits => Command::BalanceSplits,
+    SplitBestFit => Command::SplitBestFit,
     ReloadKeybindings => Command::ReloadKeybindings,
 }
 
@@ -380,7 +386,7 @@ mod tests {
         }
     }
 
-    /// Every palette command (the listed ones and the gpui-only six) has an action that maps
+    /// Every palette command (the listed ones and the gpui-only ones) has an action that maps
     /// back to it, and each with a macOS chord is bound to that chord.
     #[test]
     fn every_palette_command_has_an_action() {
