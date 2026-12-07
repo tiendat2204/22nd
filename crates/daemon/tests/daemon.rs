@@ -630,7 +630,8 @@ fn parked_session_killed_at_deadline() {
     assert!(c.list().is_empty(), "parked session is not listed");
     while pid_alive(pid) {
         assert!(
-            parked.elapsed() <= Duration::from_millis(1500),
+            // ttl + two ticks + the kill grace.
+            parked.elapsed() <= Duration::from_millis(2500),
             "parked session outlived its 1 s deadline"
         );
         std::thread::sleep(Duration::from_millis(20));

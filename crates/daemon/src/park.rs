@@ -16,6 +16,11 @@
 //! - A `Park` whose answer comes after the client's 5 s timeout leaves the session parked in
 //!   the daemon and forgotten in that client; it is killed at its deadline, or unparked by id.
 //!
+//! For S7 (reports): the session's `Report` goes in [`unpark_reply`] between the `Info` and
+//! `Unparked`; the other connections need the `Report` too, after the `Info` that
+//! `Registry::unpark` broadcasts; notices a parked session raises are dropped, never queued
+//! for its unpark.
+//!
 //! Bounds: at most [`MAX_PARKED`] parked sessions (parking one more kills the oldest), each
 //! for at most [`MAX_PARK_TTL`]. A takeover kills every parked session before it freezes the
 //! rest (`Registry::freeze_all`). A parked session keeps the daemon from its idle exit until
@@ -39,11 +44,33 @@ pub fn clamp_ttl(ttl: Duration) -> Duration {
     ttl.min(MAX_PARK_TTL)
 }
 
-/// When a parked item expires, and its place in park order (oldest first).
+/// Kills of a parked session tried before it is given up (dropped, which SIGKILLs its
+/// leader) so it cannot hold the daemon from its idle exit for ever.
+pub const PARK_KILL_TRIES: u32 = 3;
+
+/// Wait after an unconfirmed kill of a parked session before the next try, per try so far.
+const PARK_KILL_BACKOFF: Duration = Duration::from_secs(10);
+
+/// When a parked item expires, its place in park order (oldest first), and how many kills
+/// of it could not be confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub(crate) deadline: Instant,
     seq: u64,
+    failed_kills: u32,
+}
+
+impl Slot {
+    /// The slot to park it again under after a kill that was not confirmed: the next try
+    /// backs off. `None` once [`PARK_KILL_TRIES`] kills failed: give it up.
+    pub(crate) fn after_failed_kill(self, now: Instant) -> Option<Slot> {
+        let failed_kills = self.failed_kills + 1;
+        (failed_kills < PARK_KILL_TRIES).then(|| Slot {
+            deadline: now + PARK_KILL_BACKOFF * failed_kills,
+            seq: self.seq,
+            failed_kills,
+        })
+    }
 }
 
 /// Parked items by session id, with their deadlines and park order.
@@ -62,34 +89,29 @@ impl<T> Default for Parking<T> {
 }
 
 impl<T> Parking<T> {
-    /// Park `item` as `id` until `now + clamp_ttl(ttl)`. Returns what had to go to keep at most
-    /// [`MAX_PARKED`] (the oldest first); the caller kills it.
+    /// Park `item` as `id` until `now + clamp_ttl(ttl)`. Returns the ids past [`MAX_PARKED`]
+    /// (the oldest first), still parked: the caller kills them under the same lock, which
+    /// takes them out.
     pub(crate) fn insert(
         &mut self,
         id: SessionId,
         item: T,
         ttl: Duration,
         now: Instant,
-    ) -> Vec<(SessionId, T)> {
+    ) -> Vec<SessionId> {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let deadline = now + clamp_ttl(ttl);
-        self.items.insert(id, (item, Slot { deadline, seq }));
-        let mut evicted = Vec::new();
-        while self.items.len() > MAX_PARKED {
-            let Some(oldest) = self
-                .items
-                .iter()
-                .min_by_key(|(_, (_, s))| s.seq)
-                .map(|(id, _)| *id)
-            else {
-                break;
-            };
-            if let Some((item, _)) = self.items.remove(&oldest) {
-                evicted.push((oldest, item));
-            }
-        }
-        evicted
+        let slot = Slot {
+            deadline: now + clamp_ttl(ttl),
+            seq,
+            failed_kills: 0,
+        };
+        self.items.insert(id, (item, slot));
+        let over = self.items.len().saturating_sub(MAX_PARKED);
+        let mut by_age: Vec<(u64, SessionId)> =
+            self.items.iter().map(|(id, (_, s))| (s.seq, *id)).collect();
+        by_age.sort_unstable();
+        by_age.into_iter().take(over).map(|(_, id)| id).collect()
     }
 
     /// Put back an item taken by [`take`](Self::take) (its kill could not be confirmed), with
@@ -195,14 +217,32 @@ mod tests {
         }
         assert_eq!(p.len(), MAX_PARKED);
         let evicted = p.insert(7, 7, Duration::from_secs(1), now);
-        assert_eq!(evicted, vec![(100, 100)], "the first parked goes");
-        assert_eq!(p.len(), MAX_PARKED);
+        assert_eq!(evicted, vec![100], "the first parked goes");
+        assert_eq!(
+            p.len(),
+            MAX_PARKED + 1,
+            "left for the caller's kill to take"
+        );
+        assert_eq!(p.take(100).map(|(item, _)| item), Some(100));
         assert_eq!(p.due(now), Vec::<SessionId>::new());
         assert_eq!(p.due(now + Duration::from_secs(1)), vec![7]);
         let (item, slot) = p.take(7).unwrap();
         assert!(!p.contains(7));
         p.restore(7, item, slot);
         assert_eq!(p.deadline(7), Some(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn unconfirmed_parked_kills_back_off_then_give_up() {
+        let now = Instant::now();
+        let mut p = Parking::default();
+        p.insert(1, (), Duration::from_secs(1), now);
+        let (_, slot) = p.take(1).unwrap();
+        let s1 = slot.after_failed_kill(now).expect("retried");
+        assert_eq!(s1.deadline, now + PARK_KILL_BACKOFF);
+        let s2 = s1.after_failed_kill(now).expect("retried again");
+        assert_eq!(s2.deadline, now + PARK_KILL_BACKOFF * 2);
+        assert_eq!(s2.after_failed_kill(now), None, "given up after 3 tries");
     }
 
     #[test]
@@ -341,19 +381,47 @@ mod tests {
     #[test]
     fn seventeenth_park_kills_oldest() {
         let reg = Registry::new(1, null_probe_factory());
-        let mut ids = Vec::new();
-        for _ in 0..=MAX_PARKED {
+        let dir = tempfile::tempdir().unwrap();
+        let job_file = dir.path().join("job.pid");
+        let mut ids = vec![reg
+            .spawn(
+                sh(&format!(
+                    "sleep 1000 & echo $! > '{}'; exec sleep 1000",
+                    job_file.display()
+                )),
+                SIZE,
+            )
+            .unwrap()];
+        for _ in 0..MAX_PARKED {
             ids.push(reg.spawn(sh("sleep 1000"), SIZE).unwrap());
         }
         let first_pid = reg.pid_of(ids[0]).unwrap();
+        let mut job_pid = None;
+        wait_until("job pid written", Duration::from_secs(5), || {
+            job_pid = std::fs::read_to_string(&job_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            job_pid.is_some()
+        });
+        let job_pid = job_pid.unwrap();
         for id in &ids[..MAX_PARKED] {
             reg.park(*id, Duration::from_secs(60)).unwrap();
         }
         assert!(alive(first_pid));
         reg.park(ids[MAX_PARKED], Duration::from_secs(60)).unwrap();
+        assert!(alive(job_pid));
         wait_until("oldest killed", Duration::from_secs(3), || {
             !alive(first_pid)
         });
+        wait_until(
+            "oldest's background job killed",
+            Duration::from_secs(3),
+            || !alive(job_pid),
+        );
+        assert!(
+            reg.list().is_empty(),
+            "the evicted one is never listed while it is killed"
+        );
         assert_eq!(
             reg.unpark(ids[0]).unwrap_err().to_string(),
             twenty2nd_proto::no_such_session(ids[0])
