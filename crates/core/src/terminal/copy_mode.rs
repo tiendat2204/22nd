@@ -15,8 +15,13 @@
 //! the clipboard, open the find bar, leave copy mode. Keys never reach the session.
 //!
 //! The scrollback's top is not known up front: a move above the rows seen so far is
-//! provisional. It asks the viewport to scroll there; the next key starts from the topmost row
-//! actually seen, so the cursor never rests on a line that does not exist. History full at its
+//! provisional. It asks the viewport to scroll there; the cursor then stands on the topmost row
+//! actually seen, so it never rests on a line that does not exist. Until a frame settles where
+//! such a move lands (the line shows, or the view is at the history's top), the keys after it
+//! wait in a queue ([`MAX_QUEUED`]) and are replayed in order: a `V` or `y` typed ahead never
+//! acts on a stale top (`g V G y` before `g`'s frame). If the view never moves for
+//! [`COLLECT_TIMEOUT`], the queue is dropped (a yank in it is cancelled, with a warning); Esc,
+//! `q` and Ctrl-c always leave at once. History full at its
 //! limit drops its oldest lines as output comes (alacritty one at a time, Ghostty a page at a
 //! time): a scroll that leaves its line above the view for [`COLLECT_TIMEOUT`] marks the view's
 //! top as the history's top and its offset as the history's size. A frame scrolled back exactly
@@ -32,7 +37,7 @@
 //! resize, a screen switch or the session's end comes first, and at once when the selection
 //! spans more than [`MAX_YANK_LINES`] lines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use twenty2nd_term::{Cell, Screen, Size};
 
@@ -45,6 +50,9 @@ pub const COLLECT_RETRY: f64 = 0.1;
 /// How far a move to the top of the scrollback asks the viewport to go: past any history, and
 /// still far from `i32`'s ends.
 const FAR: i64 = 1 << 30;
+/// The most keys that wait for a provisional move to land (more are dropped; a dropped yank
+/// cancels).
+pub const MAX_QUEUED: usize = 32;
 /// The most lines a yank copies (more is refused). It bounds the rows held for it too: a
 /// selection longer than this keeps none beyond the view.
 pub const MAX_YANK_LINES: i64 = 10_000;
@@ -98,7 +106,8 @@ pub enum Cancelled {
     Gone(usize),
     /// The lines under the selection did not show: [`COLLECT_TIMEOUT`] without progress.
     NotShown,
-    /// A resize, a switch of screens or the session's end came while the yank waited.
+    /// A resize, a switch of screens or the session's end came while the yank waited; or the
+    /// yank was typed after a move whose target never showed (or past [`MAX_QUEUED`] keys).
     Interrupted,
     /// The selection spans more than [`MAX_YANK_LINES`] lines.
     TooLarge,
@@ -243,6 +252,19 @@ pub struct CopyMode {
     /// The user moved the viewport (the wheel): it is not pulled back to the cursor.
     user_view: bool,
     collect: Option<Collect>,
+    /// A key moved the cursor above the rows seen, to where a frame has yet to show.
+    pending: Option<Pending>,
+    /// The keys typed meanwhile, to replay once it lands.
+    queue: VecDeque<CopyKey>,
+}
+
+/// A provisional move waiting for its frame.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    /// The view's top when the key came.
+    top: i64,
+    /// The first frame after the key (`None`: none yet).
+    since: Option<f64>,
 }
 
 fn blank_cell(c: &Cell) -> bool {
@@ -319,6 +341,19 @@ impl CopyMode {
         self.remember(s, view);
         if self.collect.is_some() {
             return self.collect_step(view, Some(f.now));
+        }
+        let replaying = self.pending.is_some() || !self.queue.is_empty();
+        if replaying {
+            if self.pending.is_none() {
+                // Replay went on hold for a scroll: resume.
+                self.pending = Some(Pending {
+                    top: view.top(),
+                    since: Some(f.now),
+                });
+            }
+            if let Some(out) = self.pending_step(view, f.now) {
+                return out;
+            }
         }
         let line = self.shown_line(view);
         if view.shows(line) {
@@ -408,6 +443,22 @@ impl CopyMode {
         if self.collect.is_some() {
             return out;
         }
+        if self.pending.is_some() || !self.queue.is_empty() {
+            if self.queue.len() < MAX_QUEUED {
+                self.queue.push_back(k);
+            } else if matches!(k, Char('y') | CopyKey::Enter) {
+                // The yank cannot be kept: say so rather than drop it unseen.
+                return self.drop_queue(true);
+            }
+            return out;
+        }
+        self.act(k, view)
+    }
+
+    /// One key, in order (not queued).
+    fn act(&mut self, k: CopyKey, view: View) -> CopyOut {
+        use CopyKey::{Char, Ctrl};
+        let mut out = CopyOut::default();
         // Start from what is shown: a provisional line above the scrollback snaps back, and
         // after the wheel the cursor comes to the nearest row in view.
         let mut line = self.shown_line(view);
@@ -481,7 +532,76 @@ impl CopyMode {
             self.asked = None;
             out.scroll = self.ask(view, self.cursor.1);
         }
+        // Above the rows seen, short of the history's top: where it lands is for a frame to
+        // say. (Without a count lines move with the screen: nothing to wait for.)
+        if self.cursor.1 < self.seen_top && view.scrolled.is_some() && !self.at_history_top(view) {
+            self.pending = Some(Pending {
+                top: view.top(),
+                since: None,
+            });
+        }
         out
+    }
+
+    /// `v` shows the history's top: the alternate screen has none above it, the view is
+    /// scrolled back over every row ever counted, or it is at the top found trimmed.
+    fn at_history_top(&self, v: View) -> bool {
+        v.alt || self.top_shown || (v.scrolled.is_some() && v.offset >= v.count)
+    }
+
+    /// Drop the queued keys (their move never landed). A yank among them (or `yank`, the key
+    /// that overflowed) is cancelled: leave, and say so.
+    fn drop_queue(&mut self, yank: bool) -> CopyOut {
+        self.pending = None;
+        let queued = std::mem::take(&mut self.queue)
+            .into_iter()
+            .any(|k| matches!(k, CopyKey::Char('y') | CopyKey::Enter));
+        if !(yank || queued) {
+            return CopyOut::default();
+        }
+        CopyOut {
+            exit: true,
+            cancelled: Some(Cancelled::Interrupted),
+            ..CopyOut::default()
+        }
+    }
+
+    /// A frame while a provisional move waits: settle it and replay the queue, keep waiting,
+    /// or give up. `None`: settled with nothing queued (the frame goes on as usual).
+    fn pending_step(&mut self, v: View, now: f64) -> Option<CopyOut> {
+        let p = self.pending.as_mut()?;
+        let since = *p.since.get_or_insert(now);
+        let moved_up = v.top() < p.top;
+        // A top found trimmed counts only once the view answered (moved up): found while it
+        // never moved, it may be a slow answer, and the queue is dropped instead.
+        let settled = self.cursor.1 >= self.seen_top
+            || v.alt
+            || (v.scrolled.is_some() && v.offset >= v.count)
+            || (moved_up && self.top_shown);
+        if !settled {
+            if !moved_up && now - since >= COLLECT_TIMEOUT {
+                return Some(self.drop_queue(false));
+            }
+            return Some(CopyOut {
+                repaint_after: Some(COLLECT_RETRY),
+                ..CopyOut::default()
+            });
+        }
+        self.pending = None;
+        // Replay up to a key that scrolls or leaves (its frame comes first), or one that is
+        // provisional again.
+        while let Some(k) = self.queue.pop_front() {
+            let out = self.act(k, v);
+            if out.exit || self.collect.is_some() {
+                self.queue.clear();
+                self.pending = None;
+                return Some(out);
+            }
+            if out.scroll.is_some() || self.pending.is_some() {
+                return Some(out);
+            }
+        }
+        None
     }
 
     /// The user scrolled the viewport (the wheel): leave it there; the next key brings the
@@ -2178,13 +2298,175 @@ mod tests {
         t.cursor = (0, 0);
         let mut r = Rig::new(t);
         r.hold = true;
-        // Two k's before the daemon's answer: the second one starts from what is shown.
+        // Two k's before the daemon's answer: the second waits for the first's frame, then
+        // moves on from there.
         r.keys("kk");
         r.deliver();
-        assert_eq!(r.line_text(), "h9");
+        assert_eq!(r.line_text(), "h8");
         assert!(r.point().is_some());
         r.key(Char('k'));
-        assert_eq!(r.line_text(), "h8");
+        assert_eq!(r.line_text(), "h7");
+    }
+
+    // --- keys typed before a provisional move's frame (Codex review) ---
+
+    /// 100 lines of history over `s0..s3`, the cursor on the screen's last row.
+    fn hundred() -> Rig {
+        let mut t = Term::with_history(10, 4, 100, &["s0", "s1", "s2", "s3"]);
+        t.cursor = (0, 3);
+        Rig::new(t)
+    }
+
+    fn hundred_text() -> String {
+        let mut want: Vec<String> = (0..100).map(|i| format!("h{i}")).collect();
+        want.extend(["s0", "s1", "s2", "s3"].map(String::from));
+        want.join(
+            "
+",
+        )
+    }
+
+    #[test]
+    fn g_v_shift_g_y_typed_before_gs_frame_yanks_everything() {
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gVGy");
+        assert!(!r.exited, "V, G and y wait for g's frame");
+        assert_eq!(r.yanked, None);
+        r.deliver();
+        assert!(r.exited);
+        assert_eq!(r.cancelled, None);
+        assert_eq!(r.yanked, Some(hundred_text()));
+    }
+
+    #[test]
+    fn typed_ahead_over_a_slow_daemon_still_yanks_everything() {
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gVGy");
+        for _ in 0..400 {
+            if r.exited {
+                break;
+            }
+            r.later(0.05);
+            r.now += 0.05;
+            r.answer();
+        }
+        assert!(r.exited);
+        assert_eq!(r.cancelled, None);
+        assert_eq!(r.yanked, Some(hundred_text()));
+    }
+
+    #[test]
+    fn a_move_whose_frame_never_comes_drops_the_queue_and_a_yank_warns() {
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gVGy");
+        r.queued.clear();
+        r.later(0.5);
+        assert!(!r.exited, "still waiting");
+        r.later(COLLECT_TIMEOUT);
+        assert!(r.exited);
+        assert_eq!(r.yanked, None, "never a shorter text");
+        assert_eq!(r.cancelled, Some(Cancelled::Interrupted));
+        // Without a yank queued: the keys go, copy mode stays.
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gVj");
+        r.queued.clear();
+        r.later(0.5);
+        r.later(COLLECT_TIMEOUT);
+        assert!(!r.exited);
+        assert_eq!(r.cancelled, None);
+        assert_eq!(r.m.selecting(), None, "V was dropped");
+        r.hold = false;
+        r.keys("Vy");
+        assert!(r.exited);
+        assert_eq!(r.cancelled, None);
+    }
+
+    #[test]
+    fn escape_leaves_at_once_while_keys_wait() {
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gVG");
+        r.key(CopyKey::Escape);
+        assert!(r.exited);
+        assert_eq!(r.yanked, None);
+        assert_eq!(r.cancelled, None);
+    }
+
+    #[test]
+    fn the_queue_holds_a_bounded_number_of_keys() {
+        let mut r = hundred();
+        r.hold = true;
+        r.key(Char('g'));
+        for _ in 0..MAX_QUEUED + 8 {
+            r.key(Char('j'));
+        }
+        r.deliver();
+        assert_eq!(
+            r.line(),
+            MAX_QUEUED as i64,
+            "the keys past the bound were dropped"
+        );
+        assert!(!r.exited);
+        // A yank past the bound cannot be kept: it cancels with a warning.
+        let mut r = hundred();
+        r.hold = true;
+        r.keys("gV");
+        for _ in 0..MAX_QUEUED - 1 {
+            r.key(Char('j'));
+        }
+        r.key(Char('y'));
+        assert!(r.exited);
+        assert_eq!(r.yanked, None);
+        assert_eq!(r.cancelled, Some(Cancelled::Interrupted));
+    }
+
+    #[test]
+    fn typed_ahead_over_a_trimmed_history_waits_for_its_top_then_yanks_everything() {
+        let mut r = capped(30);
+        for i in 0..5 {
+            r.t.output(&format!("o{i}"));
+        }
+        r.frame();
+        r.hold = true;
+        r.keys("gVGy");
+        // g's frame lands, but the view at the top is short of the count (rows were
+        // dropped): the top is found by the 1 s rule, then the keys replay.
+        r.deliver();
+        assert!(!r.exited);
+        r.later(COLLECT_TIMEOUT + 0.01);
+        r.frame();
+        assert!(r.exited);
+        assert_eq!(r.cancelled, None);
+        let want: Vec<String> = (0..r.t.lines.len()).map(|i| r.t.text(i)).collect();
+        assert_eq!(want[0], "h5");
+        assert_eq!(
+            r.yanked,
+            Some(want.join(
+                "
+"
+            ))
+        );
+    }
+
+    #[test]
+    fn at_the_history_top_nothing_waits() {
+        let mut t = Term::with_history(10, 4, 10, &["s0", "s1", "s2", "s3"]);
+        t.offset = 10;
+        let mut r = Rig::new(t);
+        r.hold = true;
+        r.keys("gVjy");
+        assert!(r.exited);
+        assert_eq!(
+            r.yanked.as_deref(),
+            Some(
+                "h0
+h1"
+            )
+        );
     }
 
     #[test]
