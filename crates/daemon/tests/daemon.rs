@@ -1591,6 +1591,119 @@ fn client_sees_report_after_attach_and_change() {
     assert_eq!(a.list().len(), 2);
 }
 
+/// S9 end to end: a real daemon spawns a shell that asked for hooks (`TWENTY2ND_AGENT_HOOKS`);
+/// `claude` there is 22nd's shim, which puts `--settings <claude-settings.json>` first; the fake
+/// agent runs the settings file's own hook command (`22nd-daemon hook claude`) with each event
+/// on stdin, and the client sees Working, then Blocked (permission), then Done. Temp data root
+/// and HOME only; nothing reads or writes the owner's `~/.claude`.
+#[test]
+fn shim_hooks_reach_the_client_working_blocked_done() {
+    use twenty2nd_accounts::hooks::{claude_settings_path, install_hooks};
+    use twenty2nd_accounts::shim::install_shims;
+    use twenty2nd_accounts::Layout;
+    use twenty2nd_proto::{BlockKind, ProgramState};
+
+    let d = Daemon::start();
+    let layout = Layout::new(d.paths().root);
+    install_shims(&layout).unwrap();
+    let hook_exe = PathBuf::from(env!("CARGO_BIN_EXE_22nd-daemon"));
+    install_hooks(&layout, &hook_exe).unwrap();
+
+    let dir = tmp_dir();
+    let real = dir.path().join("real");
+    let go = dir.path().join("go");
+    let home = dir.path().join("home");
+    for p in [&real, &go, &home] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    // The fake agent: checks the shim's flag, then plays Claude Code running the settings
+    // file's hook command for three events, each once the test saw the previous report.
+    let agent = real.join("claude");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+[ "$1" = --settings ] && [ -f "$2" ] || { echo "NO-SETTINGS"; exec cat; }
+echo "ARG1=$1"
+cmd=$(/usr/bin/sed -n 's/^ *"command": "\(.*\)",$/\1/p' "$2" | /usr/bin/head -n 1)
+step() {
+  printf '%s' "$2" | eval "$cmd"
+  echo "SENT-$1"
+  while [ ! -e "$GO/$1" ]; do sleep 0.05; done
+}
+step 1 '{"hook_event_name":"UserPromptSubmit","session_id":"s"}'
+step 2 '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{}}'
+step 3 '{"hook_event_name":"Stop"}'
+echo "AGENT-DONE"
+exec cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = sh("claude");
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        layout.bin_dir().display(),
+        real.display()
+    );
+    let settings = claude_settings_path(&layout).display().to_string();
+    s.command.env.extend([
+        ("PATH".to_owned(), path),
+        ("HOME".to_owned(), home.display().to_string()),
+        ("GO".to_owned(), go.display().to_string()),
+        ("TWENTY2ND_AGENT_HOOKS".to_owned(), settings),
+    ]);
+    s.command.env_remove.extend([
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "TWENTY2ND_CLAUDE_ACCOUNT".to_owned(),
+    ]);
+
+    let mut c = d.client();
+    let id = c.spawn(s, SIZE);
+    c.attach(id);
+    c.wait_screen(id, "the shim added --settings", |scr| {
+        let t = screen_text(scr);
+        assert!(!t.contains("NO-SETTINGS"), "{t}");
+        t.contains("ARG1=--settings")
+    });
+
+    let wait_state = |c: &mut Client, want: ProgramState| {
+        c.wait_for("hook report", |m| match m {
+            DaemonMsg::Report { session, report } if *session == id => {
+                report.program.clone().filter(|p| p.state == want)
+            }
+            _ => None,
+        })
+    };
+    let p = wait_state(&mut c, ProgramState::Working);
+    assert_eq!(p.app.as_deref(), Some("claude"));
+    std::fs::write(go.join("1"), b"").unwrap();
+    let p = wait_state(&mut c, ProgramState::Blocked);
+    assert_eq!(p.kind, Some(BlockKind::Permission));
+    assert_eq!(p.msg.as_deref(), Some("Allow Bash?"));
+    std::fs::write(go.join("2"), b"").unwrap();
+    wait_state(&mut c, ProgramState::Done);
+    std::fs::write(go.join("3"), b"").unwrap();
+    c.wait_screen(id, "agent finished", |scr| {
+        screen_text(scr).contains("AGENT-DONE")
+    });
+    // The hook printed nothing into the terminal, and no owner config appeared.
+    let text = screen_text(c.screen(id).unwrap());
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        [
+            "ARG1=--settings",
+            "SENT-1",
+            "SENT-2",
+            "SENT-3",
+            "AGENT-DONE"
+        ],
+        "{text}"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+}
+
 /// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients, bounded.
 #[test]
 fn terminal_report_and_notices_reach_client_bounded() {
