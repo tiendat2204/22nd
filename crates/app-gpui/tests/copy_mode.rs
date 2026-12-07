@@ -171,6 +171,24 @@ fn a_click_in_the_pane_leaves() {
     assert!(!copying(&mut h, &view));
 }
 
+/// G4 with F3: the first click of a double-click leaves copy mode, and the second selects
+/// the word as the mouse selection (drawn, since copy mode no longer owns the overlay).
+#[test]
+fn a_double_click_in_copy_mode_leaves_it_and_selects_the_word() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h, &["hello world"], (0, 0));
+    let (origin, cell) = h.read_entity(&view, |v| (v.origin(), v.cell().expect("measured")));
+    h.multi_click(
+        f32::from(origin.x) + cell.w * 7.5,
+        f32::from(origin.y) + cell.h * 0.5,
+        2,
+    );
+    assert!(!copying(&mut h, &view));
+    let text = h.read_entity(&view, |v| v.state().selection.as_ref().map(|s| s.text()));
+    assert_eq!(text.as_deref(), Some("world"));
+    assert_eq!(written(&h, id), b"");
+}
+
 #[test]
 fn losing_the_focus_leaves() {
     let mut h = Harness::new();
@@ -187,6 +205,30 @@ fn the_session_ending_leaves() {
     h.update_in(&view, |_, cx| cx.notify());
     h.update_in(&view, |_, cx| cx.notify());
     assert!(!copying(&mut h, &view));
+}
+
+/// A pane whose session had already ended (its final log on screen) can still be copied.
+#[test]
+fn an_ended_pane_can_be_copied() {
+    let mut h = Harness::new();
+    let id = h.add_session();
+    lock(&h.backend().screens).insert(id, text_screen(&["log one", "log two"], (0, 1)));
+    lock(&h.backend().infos).get_mut(&id).unwrap().exit = Some(Exit { code: Some(0) });
+    let backend: Arc<dyn Backend> = h.backend();
+    let view = h.mount(move |_, cx| cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx)));
+    h.set_window_active(true);
+    let handle = h.with_window(|_, cx| view.read(cx).focus_handle(cx));
+    h.focus(&handle);
+    h.update_in(&view, |v, cx| {
+        v.set_focused(true, cx);
+        v.set_copy_mode(true, cx);
+    });
+    h.update_in(&view, |_, cx| cx.notify());
+    assert!(copying(&mut h, &view), "entering on an ended pane stays");
+    assert_eq!(copy_cursor(&mut h, &view), Some((0, 1)));
+    h.keys("k shift-v j y");
+    assert!(!copying(&mut h, &view));
+    assert_eq!(h.clipboard_text().as_deref(), Some("log one\nlog two"));
 }
 
 #[test]

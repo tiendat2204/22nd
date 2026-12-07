@@ -13,8 +13,9 @@
 //!
 //! Input (G3): key presses ([`super::input::key_events`]), the input handler's text and
 //! composition ([`super::ime`]), the clipboard actions and the wheel become core
-//! `InputEvent`s; each batch goes through core's `translate` and its bytes to `backend.write`.
-//! Only the caller's focused pane types; the wheel scrolls any hovered pane. A composition ends
+//! `InputEvent`s; each batch goes through core's `translate_with` (G1: with the state's
+//! text-editing keys) and its bytes to `backend.write`. Only the caller's focused pane types;
+//! the wheel scrolls any hovered pane. A composition ends
 //! (committed where it was typed) on blur, on window deactivation, when the pane loses the
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
@@ -56,8 +57,8 @@ use twenty2nd_core::terminal::copy_mode::{
     Cancelled, CopyFrame, CopyKey, CopyMode, CopyOut, ViewScroll,
 };
 use twenty2nd_core::terminal::find::{spans, FindBar};
-use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
-use twenty2nd_core::terminal::selection::{Anchored, Point};
+use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
+use twenty2nd_core::terminal::selection::{Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
 use twenty2nd_design::theme::t;
@@ -201,8 +202,9 @@ pub struct TerminalView {
     blur: Option<Subscription>,
     /// The input method's composition (the preedit core draws is `state.preedit`).
     ime: ImeModel,
-    /// The cell a left press started on, while the button is down.
-    press: Option<Point>,
+    /// The cell a left press started on, while the button is down, and the unit a double- or
+    /// triple-click selects (G4; `None` for a single click).
+    press: Option<(Point, Option<Unit>)>,
     /// The pane, last frame (window coordinates): what "hovered" means for the wheel.
     bounds: Option<Bounds<Pixels>>,
     /// The cursor cell, last frame (where the candidate window goes).
@@ -728,8 +730,9 @@ impl TerminalView {
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
-        let input = translate(
+        let input = translate_with(
             st.platform,
+            &st.edit_keys,
             events,
             st.held,
             &screen,
@@ -824,8 +827,12 @@ impl TerminalView {
         let Some(screen) = self.backend.screen(self.id) else {
             return;
         };
-        let probe = translate(
+        // G1: the text-editing chords (⌘← ⌘→ ⌘⌫ ⌥← ⌥→) type here when free; a chord bound to
+        // a command never arrives (its action stops the key first). A mode that owns the keys
+        // (copy mode, F3) must take them above this point, before any `translate_with`.
+        let probe = translate_with(
             st.platform,
+            &st.edit_keys,
             &events,
             st.held,
             &screen,
@@ -905,13 +912,24 @@ impl TerminalView {
     }
 
     /// A left press takes the keyboard, ends a composition and the selection; a drag from it
-    /// selects (egui's press-drag-release).
+    /// selects (egui's press-drag-release). G4: a double-click selects the word under the
+    /// pointer and a triple-click its line, and a drag from either extends by words or lines;
+    /// Copy on selection copies it on release (`on_mouse_up`).
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.take_keys(window, cx);
-        self.press = self
-            .backend
-            .screen(self.id)
-            .and_then(|s| self.cell_under(ev.position, &s));
+        let screen = self.backend.screen(self.id);
+        let unit = match ev.click_count {
+            2 => Some(Unit::Word),
+            n if n >= 3 => Some(Unit::Line),
+            _ => None,
+        };
+        let at = screen
+            .as_ref()
+            .and_then(|s| self.cell_under(ev.position, s));
+        self.press = at.map(|at| (at, unit));
+        if let (Some(screen), Some(at), Some(unit)) = (screen, at, unit) {
+            self.with_state(|_, st| st.selection = Anchored::by_unit(&screen, at, unit));
+        }
         cx.notify();
     }
 
@@ -971,8 +989,16 @@ impl TerminalView {
     /// move here while [`dragging`](Self::dragging), so the selection keeps following outside
     /// the pane, clamped to the grid by `cell_at` (as egui). A drag that never leaves its press
     /// cell selects nothing (egui's click), so a one-cell selection cannot be made by mouse.
+    /// A double- or triple-click selection already exists here, and `drag_to` extends it by
+    /// words or lines; if it was dropped mid-drag, it is rebuilt by the same unit from the
+    /// press cell, never as a character selection.
+    ///
+    /// The screen read here can be newer than the last frame's (the daemon mirror moves
+    /// between frames), so the selection first follows it, as `prepare` does, and is dropped
+    /// when the move cannot be matched; otherwise the pointer's cell would be read against
+    /// the old frame's lines.
     pub fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(press) = self.press else {
+        let Some((press, unit)) = self.press else {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -984,18 +1010,23 @@ impl TerminalView {
         let Some(at) = self.cell_under(ev.position, &screen) else {
             return;
         };
-        let changed = self.with_state(|_, st| match &mut st.selection {
-            Some(sel) => {
-                sel.drag_to(&screen, at);
-                true
+        let changed = self.with_state(|_, st| {
+            if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
+                st.selection = None;
             }
-            None if at != press => {
-                let mut sel = Anchored::start(&screen, press);
-                sel.drag_to(&screen, at);
-                st.selection = Some(sel);
-                true
+            if st.selection.is_none() {
+                st.selection = match unit {
+                    Some(unit) => Anchored::by_unit(&screen, press, unit),
+                    None => (at != press).then(|| Anchored::start(&screen, press)),
+                };
             }
-            None => false,
+            match &mut st.selection {
+                Some(sel) => {
+                    sel.drag_to(&screen, at);
+                    true
+                }
+                None => false,
+            }
         });
         if changed == Some(true) {
             cx.notify();
@@ -1003,8 +1034,8 @@ impl TerminalView {
     }
 
     /// The left button went up, in the pane or out of it: the drag ends. With Copy on
-    /// selection on, a drag that selected copies it as ⌘C does; the selection stays. A click
-    /// only cleared the selection (on press), so it copies nothing.
+    /// selection on, a drag, double-click or triple-click that selected copies it as ⌘C does;
+    /// the selection stays. A click only cleared the selection (on press), so it copies nothing.
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.press.take().is_none() {
             return;

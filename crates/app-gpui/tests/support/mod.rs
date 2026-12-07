@@ -327,6 +327,76 @@ impl Harness {
 
     /// Press at `from`, move in steps to `to`, release there.
     pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.drag_after_clicks(from, to, 1);
+    }
+
+    /// `clicks` left clicks at (x, y), as the platform counts a double- or triple-click: the
+    /// n-th press and release carry `click_count` n.
+    pub fn multi_click(&mut self, x: f32, y: f32, clicks: usize) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(position, None, Modifiers::default());
+        for n in 1..=clicks {
+            vcx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: n,
+                first_mouse: false,
+            });
+            vcx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: n,
+            });
+        }
+        self.run_until_idle();
+    }
+
+    /// The left button goes down at (x, y) as the `clicks`-th click (the pointer moves there
+    /// first); [`move_pressed`](Self::move_pressed) and [`release`](Self::release) go on.
+    pub fn press(&mut self, x: f32, y: f32, clicks: usize) {
+        let position = Self::at(x, y);
+        let vcx = self.vcx();
+        vcx.simulate_mouse_move(position, None, Modifiers::default());
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: clicks,
+            first_mouse: false,
+        });
+        self.run_until_idle();
+    }
+
+    /// The pointer moves to (x, y) with the left button down.
+    pub fn move_pressed(&mut self, x: f32, y: f32) {
+        self.vcx().simulate_event(MouseMoveEvent {
+            position: Self::at(x, y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        self.run_until_idle();
+    }
+
+    /// The left button goes up at (x, y), ending the `clicks`-th click.
+    pub fn release(&mut self, x: f32, y: f32, clicks: usize) {
+        self.vcx().simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: Self::at(x, y),
+            modifiers: Modifiers::default(),
+            click_count: clicks,
+        });
+        self.run_until_idle();
+    }
+
+    /// A drag whose press is the `clicks`-th click at `from` (2: a double-click drag): the
+    /// earlier clicks press and release there first.
+    pub fn drag_after_clicks(&mut self, from: (f32, f32), to: (f32, f32), clicks: usize) {
+        if clicks > 1 {
+            self.multi_click(from.0, from.1, clicks - 1);
+        }
         let left = Some(MouseButton::Left);
         let start = Self::at(from.0, from.1);
         let vcx = self.vcx();
@@ -335,7 +405,7 @@ impl Harness {
             button: MouseButton::Left,
             position: start,
             modifiers: Modifiers::default(),
-            click_count: 1,
+            click_count: clicks,
             first_mouse: false,
         });
         const STEPS: usize = 8;
@@ -352,7 +422,7 @@ impl Harness {
             button: MouseButton::Left,
             position: Self::at(to.0, to.1),
             modifiers: Modifiers::default(),
-            click_count: 1,
+            click_count: clicks,
         });
         self.run_until_idle();
     }
