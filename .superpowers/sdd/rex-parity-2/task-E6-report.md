@@ -172,3 +172,41 @@ notify:
   should show "Debug info copied" as Info, not as a warning. Paste the clipboard into a text
   editor and check that it shows the versions and `daemon: running, connected`, with no
   `/Users/…` path and no repo or worktree name.
+
+## Fix round 1 (`0b65d11`, after task-E6-review.md)
+
+- **M1.**
+  - `theme_id()` shows a theme id only if it is a built-in id
+    (`twenty2nd_design::themes::builtins()`) or `imported-` followed by a non-empty run of
+    `[a-z0-9-]`. Any other id shows as `custom`, so a path or a line break in a hand-edited id
+    can no longer reach the report.
+  - `redact_home` replaces the home only as a whole path: when it is followed by `/`, `\`, a
+    line end or the end of the text. `/Users/al` now leaves `/Users/alice` alone.
+  - Line end counts too, because the report has several lines, so a home at the end of a line
+    is still redacted.
+- **M2.**
+  - `copy_on_select: on/off` is reported.
+  - `report` destructures `Settings` with every field named and no `..`, so a new field breaks
+    the build in `diagnostics.rs`.
+  - `last_update_check: _` is the one field left out on purpose.
+- **M3.** `run_shortcut` treats `CopyDebugInfo` as sessionless, so a rebound chord copies the
+  report while reconnecting. The report then says `daemon: reconnecting`.
+- **M4.** The core test sets `dark_theme` to `<core.home>/themes/x` through
+  `r.core.settings`.
+  - It asserts `dark_theme: custom` and that the rig's temp dir is absent.
+  - It then sets `epoch_pending` and checks that `run_shortcut(CopyDebugInfo)` still returns
+    the report, with `daemon: reconnecting` in it.
+  - With theme ids filtered, nothing the core feeds `report` can hold the home any more. The
+    `~` wiring through `debug_info()` stays as a guard, and the unit tests cover it directly.
+- **Tests, red → green** (red was run against a pass-through `theme_id` stub):
+  - new: `theme_ids_are_builtin_imported_or_custom` (it also checks the `copy_on_select` line);
+  - new: `redaction_respects_segment_boundaries`;
+  - updated: `report_has_no_home_token_email_or_path` now expects `dark_theme: custom`;
+  - updated: `copy_debug_info_copies_a_report_without_paths`.
+- **Sample report.** In the earlier sample, `dark_theme: ~/themes/mine` now reads
+  `dark_theme: custom`, and a line `copy_on_select: off` follows `cursor:`.
+- **Gate.** No gpui files changed in this round; I ran the cross-clippy anyway.
+  - fmt: OK.
+  - Workspace clippy: OK.
+  - `cargo test -p twenty2nd-core`: 803 passed, 8 failed, all of them the known G30 set.
+  - gpui cross-clippy (`aarch64-apple-darwin`): OK.
