@@ -496,3 +496,89 @@ fn settings_shown_owns_the_sheet_and_cancels_a_band_off_the_accounts_page() {
     r.core.settings_shown(false, None);
     assert!(!r.core.accounts.has_dialog(), "closing Settings cancels it");
 }
+
+fn program_report(
+    state: twenty2nd_proto::ProgramState,
+    msg: Option<&str>,
+) -> twenty2nd_proto::SessionReport {
+    twenty2nd_proto::SessionReport {
+        program: Some(twenty2nd_proto::ProgramView {
+            state,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            msg: msg.map(str::to_owned),
+        }),
+        cwd: None,
+    }
+}
+
+fn program_status() -> crate::features::Features {
+    crate::features::Features {
+        program_status: true,
+        ..crate::features::Features::NONE
+    }
+}
+
+#[test]
+fn phase_facts_come_from_attached_reports() {
+    use crate::notify::PhaseFact;
+    use twenty2nd_notify::Phase;
+    use twenty2nd_proto::ProgramState as P;
+    let mut r = Rig::new();
+    let id = r.core.focused_pane_session().unwrap();
+    r.agent(id, ProtoState::Running);
+    r.backend
+        .set_report(id, program_report(P::Blocked, Some("why")));
+    // Off: nothing (the egui app).
+    assert!(r.core.phase_facts().is_empty());
+    r.core.set_features(program_status());
+    let tag = r.core.infos[&id].tag.clone();
+    let label = r.core.worktree_label(&tag);
+    assert_eq!(
+        r.core.phase_facts(),
+        vec![PhaseFact {
+            id,
+            worktree: tag,
+            label,
+            kind: Some(AgentKind::Claude),
+            phase: Some(Phase::Blocked),
+            msg: Some("why".into()),
+        }]
+    );
+    r.backend.set_report(id, program_report(P::Idle, None));
+    assert_eq!(r.core.phase_facts()[0].phase, None);
+    // No program record: no fact.
+    r.backend
+        .set_report(id, twenty2nd_proto::SessionReport::default());
+    assert!(r.core.phase_facts().is_empty());
+    // A detached session (another worktree selected) is left to the detector.
+    r.backend.set_report(id, program_report(P::Working, None));
+    r.select("/r/app-x");
+    assert!(!r.core.phase_facts().iter().any(|f| f.id == id));
+}
+
+/// End to end through `notify_tick`: a program that blocks in an unwatched window notifies
+/// with its message.
+#[test]
+fn reported_block_notifies_through_notify_tick() {
+    use twenty2nd_proto::ProgramState as P;
+    let mut r = Rig::new();
+    let id = r.core.focused_pane_session().unwrap();
+    r.agent(id, ProtoState::Running);
+    let fake = crate::notify::fakes::rig();
+    let notifier = std::sync::Arc::clone(&fake.notifier);
+    r.core.set_notify(fake.glue);
+    r.core.set_features(program_status());
+    let now = std::time::Instant::now();
+    r.backend.set_report(id, program_report(P::Working, None));
+    r.core.notify_tick(now, false);
+    r.backend
+        .set_report(id, program_report(P::Blocked, Some("Allow Bash?")));
+    r.core
+        .notify_tick(now + std::time::Duration::from_secs(1), false);
+    assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
+    let n = notifier.sent.lock().unwrap()[0].clone();
+    assert_eq!((n.session, n.body.as_str()), (id, "Allow Bash?"));
+}

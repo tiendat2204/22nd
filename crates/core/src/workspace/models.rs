@@ -13,7 +13,8 @@ use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::{AgentState, MarkKind};
 use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::{LAYOUT_PANE_PAD, LAYOUT_PANE_PAD_X};
-use twenty2nd_proto::{AgentKind, SessionId};
+use twenty2nd_notify::Phase;
+use twenty2nd_proto::{AgentKind, ProgramState, SessionId};
 
 use crate::accounts::quota;
 use crate::accounts::session_accounts::Launched;
@@ -23,7 +24,7 @@ use crate::launcher;
 use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
-use crate::notify::{NotifyGlue, SessionFacts, StatusAction};
+use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
 use crate::prefs::settings::{PaneStyle, TabBarPosition, Visibility};
 use crate::settings_nav::{DaemonRow, DaemonState};
 use crate::workspace::core::WorkspaceCore;
@@ -498,10 +499,51 @@ impl WorkspaceCore {
         if !self.features.program_status {
             return deadline;
         }
-        // Program phases (N2: notifications by the matrix, badge, sounds); N2 passes its
-        // facts (`phase_facts`) here.
-        let phases = self.notify.tick_phases(now, focused, window_focused);
+        // Program phases: notifications by the matrix, and the sound queue.
+        let facts = self.phase_facts();
+        let phases = self
+            .notify
+            .tick_phases(now, &facts, focused, window_focused);
         [deadline, phases].into_iter().flatten().min()
+    }
+
+    /// The program phase of every attached session whose program reports (OSC 7501 / 9;4,
+    /// `Backend::report`), for the notify glue. Raw reports, not the pane status: a phase
+    /// change is what notifies, and the pane's Done latch is not one. Detached sessions (other
+    /// worktrees) are left to the detector: the daemon sends reports for attached sessions
+    /// only, so a detached session's last report may be stale. Empty without
+    /// `Features::program_status`.
+    pub fn phase_facts(&self) -> Vec<PhaseFact> {
+        if !self.features.program_status {
+            return Vec::new();
+        }
+        self.attached
+            .iter()
+            .filter_map(|id| {
+                let info = self.infos.get(id)?;
+                let view = self.scoped.report(*id)?.program?;
+                let phase = match view.state {
+                    ProgramState::Idle => None,
+                    ProgramState::Working => Some(Phase::Working),
+                    ProgramState::Blocked => Some(Phase::Blocked),
+                    ProgramState::Error => Some(Phase::Error),
+                    ProgramState::Done => Some(Phase::Done),
+                };
+                let kind = info.status.agent.or(match view.app.as_deref() {
+                    Some(a) if a.eq_ignore_ascii_case("claude") => Some(AgentKind::Claude),
+                    Some(a) if a.eq_ignore_ascii_case("codex") => Some(AgentKind::Codex),
+                    _ => None,
+                });
+                Some(PhaseFact {
+                    id: *id,
+                    worktree: info.tag.clone(),
+                    label: self.worktree_label(&info.tag),
+                    kind,
+                    phase,
+                    msg: view.msg,
+                })
+            })
+            .collect()
     }
 
     /// The session with keyboard focus in the selected worktree (the one place that knows
