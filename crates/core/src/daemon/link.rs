@@ -513,8 +513,45 @@ mod tests {
         assert!(a.ids.is_empty());
     }
 
+    /// What the fake daemon reports for session 7 once it is attached.
+    fn report_7() -> SessionReport {
+        use twenty2nd_proto::{ProgramState, ProgramView};
+        SessionReport {
+            program: Some(ProgramView {
+                state: ProgramState::Working,
+                kind: None,
+                progress: Some(40),
+                app: Some("claude".into()),
+                title: None,
+                msg: None,
+            }),
+            cwd: Some("/w/src".into()),
+        }
+    }
+
+    fn notice_7() -> TermNotice {
+        TermNotice {
+            title: Some("build".into()),
+            body: "done".into(),
+        }
+    }
+
+    /// Wait (up to 5 s) until `backend` has session 7's report.
+    fn wait_report(backend: &dyn Backend) -> Option<SessionReport> {
+        let start = std::time::Instant::now();
+        loop {
+            match backend.report(7) {
+                Some(r) => return Some(r),
+                None if start.elapsed() > Duration::from_secs(5) => return None,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     /// A fake daemon on a temp socket: the handshake, a list with session 7, then it answers
-    /// `Park` / `Unpark` and records what arrives until the unpark.
+    /// `Attach` of 7 with a `Notice` and a `Report` for it (in that order, so once the report
+    /// is seen the notice is in too), `Park` / `Unpark`, and records what arrives until the
+    /// unpark.
     fn fake_daemon(paths: &Paths, epoch: u64) -> std::thread::JoinHandle<Vec<ClientMsg>> {
         use std::os::unix::net::UnixListener;
         use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
@@ -542,24 +579,34 @@ mod tests {
                 status: AgentStatus::default(),
             };
             while let Ok(msg) = read_frame::<ClientMsg>(&mut s, MAX_FRAME) {
-                let reply = match &msg {
-                    ClientMsg::List { req } => Some(DaemonMsg::Sessions {
+                let replies = match &msg {
+                    ClientMsg::List { req } => vec![DaemonMsg::Sessions {
                         req: *req,
                         sessions: vec![info.clone()],
-                    }),
-                    ClientMsg::Park { req, session, .. } => Some(DaemonMsg::Parked {
+                    }],
+                    ClientMsg::Attach { session: 7 } => vec![
+                        DaemonMsg::Notice {
+                            session: 7,
+                            notice: notice_7(),
+                        },
+                        DaemonMsg::Report {
+                            session: 7,
+                            report: report_7(),
+                        },
+                    ],
+                    ClientMsg::Park { req, session, .. } => vec![DaemonMsg::Parked {
                         req: *req,
                         session: *session,
-                    }),
-                    ClientMsg::Unpark { req, session } => Some(DaemonMsg::Unparked {
+                    }],
+                    ClientMsg::Unpark { req, session } => vec![DaemonMsg::Unparked {
                         req: *req,
                         session: *session,
-                    }),
-                    _ => None,
+                    }],
+                    _ => Vec::new(),
                 };
                 let done = matches!(msg, ClientMsg::Unpark { .. });
                 seen.push(msg);
-                if let Some(reply) = reply {
+                for reply in replies {
                     write_frame(&mut s, &reply).unwrap();
                 }
                 if done {
@@ -584,11 +631,16 @@ mod tests {
         let scoped = link.scoped(9);
         scoped.attach(7).unwrap();
         assert!(lock(&link.inner.attached).ids.contains(&7));
-        // Off its epoch the link reports nothing, takes no notices and sends nothing.
+        // The daemon's report and notice for 7 reach the link on its epoch.
+        assert_eq!(wait_report(&*scoped), Some(report_7()));
+        // Off its epoch the link reports nothing, takes no notices (leaving them for the
+        // right epoch) and sends nothing.
         let other = link.scoped(10);
         assert_eq!(other.report(7), None);
         assert!(other.take_notices().is_empty());
         assert!(!other.jump_prompt(7, 1), "refused for another epoch");
+        assert_eq!(scoped.take_notices(), vec![(7, notice_7())]);
+        assert!(scoped.take_notices().is_empty(), "taken once");
         // Prompt jump first: a parked session is forgotten by the client until the daemon
         // sends its `Info` again (before `Unparked`).
         assert!(scoped.jump_prompt(7, -1));
@@ -623,6 +675,42 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::JumpPrompt { dir: 1, .. })),
             "nothing sent for another epoch"
         );
+    }
+
+    /// The unscoped link forwards the same calls to the client: report and notices, prompt
+    /// jump, park (clearing the attachment) and unpark.
+    #[test]
+    fn daemon_link_forwards_reports_notices_park_unpark_and_prompt_jump() {
+        let dir = crate::test_env::tempdir();
+        let paths = Paths {
+            root: dir.path().join("d"),
+        };
+        let daemon = fake_daemon(&paths, 9);
+        let link = link_to(&paths, 9);
+        link.attach(7).unwrap();
+        assert!(lock(&link.inner.attached).ids.contains(&7));
+        assert_eq!(wait_report(&link), Some(report_7()));
+        assert_eq!(link.take_notices(), vec![(7, notice_7())]);
+        assert!(link.take_notices().is_empty(), "taken once");
+        assert!(link.jump_prompt(7, 1));
+        link.park(7, Duration::from_secs(20)).unwrap();
+        assert!(!lock(&link.inner.attached).ids.contains(&7));
+        link.unpark(7).unwrap();
+        let seen = daemon.join().unwrap();
+        assert!(seen.iter().any(|m| matches!(
+            m,
+            ClientMsg::Park {
+                session: 7,
+                ttl_secs: 20,
+                ..
+            }
+        )));
+        assert!(seen
+            .iter()
+            .any(|m| matches!(m, ClientMsg::Unpark { session: 7, .. })));
+        assert!(seen
+            .iter()
+            .any(|m| matches!(m, ClientMsg::JumpPrompt { session: 7, dir: 1 })));
     }
 
     /// A link over a client connected to the daemon at `paths` (no launch, no upgrade).
