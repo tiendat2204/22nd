@@ -566,6 +566,26 @@ impl NotifyGlue {
         self.policy.set_muted(id, muted);
     }
 
+    /// Before `tick` (whose poll releases phases the debounce held): drop the held phase of
+    /// every session whose report changed since, or that no longer reports, so a phase is
+    /// never announced on the tick its report already left. `tick_phases` still sees and
+    /// handles the change itself. A no-op unless [`Self::set_features`] turned
+    /// `program_status` on.
+    pub fn settle_phases(&mut self, facts: &[PhaseFact]) {
+        if !self.program {
+            return;
+        }
+        for (&id, r) in &self.phases {
+            if facts
+                .iter()
+                .find(|f| f.id == id)
+                .is_none_or(|f| f.phase != r.phase)
+            {
+                self.policy.cancel_phase(id);
+            }
+        }
+    }
+
     /// Program phases (`WorkspaceCore::phase_facts`, called from `notify_tick` only with
     /// `Features::program_status`; a no-op unless [`Self::set_features`] turned it on). A
     /// change of a live reporter's phase is announced by the matrix (Blocked / Error with the
