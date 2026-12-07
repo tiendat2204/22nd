@@ -66,7 +66,7 @@ impl Row<'_> {
 
     fn name(&self) -> String {
         self.account
-            .map_or_else(|| "System (your login)".to_owned(), |a| a.label.clone())
+            .map_or_else(|| SYSTEM_LOGIN.to_owned(), |a| a.label.clone())
     }
 
     fn detail(&self) -> String {
@@ -80,14 +80,6 @@ impl Row<'_> {
         self.account
             .and_then(|a| self.state.diverged.get(&a.id))
             .map_or(&[], Vec::as_slice)
-    }
-}
-
-/// The section title and the block's search label.
-fn display_name(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Claude => "Claude",
-        Tool::Codex => "Codex",
     }
 }
 
@@ -123,13 +115,7 @@ pub fn page(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel) -> Vec<ScreenEven
         }
         if model.tools.is_empty() {
             rows::card(ui, rows, |ui, rows| {
-                rows::info_row(
-                    ui,
-                    rows,
-                    "No tools found",
-                    Some("No Claude or Codex found on this machine."),
-                    "",
-                );
+                rows::info_row(ui, rows, "No tools found", Some(NO_TOOLS_NOTE), "");
             });
         }
     }
@@ -144,7 +130,7 @@ fn tool_section(
     model: &ScreenModel,
     events: &mut Vec<ScreenEvent>,
 ) {
-    let title = display_name(state.tool);
+    let title = tool_title(state.tool);
     let quota_on = model.usage.is_some_and(|u| u.enabled);
     if state.tool == Tool::Claude && quota_on {
         rows::section_sub(ui, rows, title, &refresh_note());
@@ -291,7 +277,7 @@ fn account_block(ui: &mut Ui, row: &Row, model: &ScreenModel, events: &mut Vec<S
         quota::cell(entry)
     } else {
         QuotaCell::Dash {
-            reason: "usage quota is not available".to_owned(),
+            reason: QUOTA_UNAVAILABLE.to_owned(),
         }
     };
     ui.add_space(6.0);
@@ -458,7 +444,7 @@ fn options(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel, events: &mut Vec<S
             ui,
             rows,
             "Quota warning level",
-            Some("Yellow dot on ⚙"),
+            Some(WARNING_LEVEL_NOTE),
             &mut level,
             &choices,
         ) {
@@ -470,7 +456,7 @@ fn options(ui: &mut Ui, rows: &mut Rows, model: &ScreenModel, events: &mut Vec<S
                 ui,
                 rows,
                 "Usage quota",
-                Some("Shows how much of each account's 5h / weekly limit is used."),
+                Some(USAGE_QUOTA_NOTE),
                 &mut enabled,
             ) {
                 events.push(ScreenEvent::SetEnabled(enabled));

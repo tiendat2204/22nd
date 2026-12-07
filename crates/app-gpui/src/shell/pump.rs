@@ -141,6 +141,10 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         shell.pump.settings_seen = Some(settings_now);
         cx.defer(crate::settings_window::refresh);
     }
+    // G9b: the Accounts page draws the panel, which this turn polled (jobs, quota reports).
+    if settings_page == Some(twenty2nd_core::settings_nav::Page::Accounts) {
+        cx.defer(crate::settings_window::refresh);
+    }
     let effects = tick.effects.clone();
     let mut notify = changed || removed || !tick.messages.is_empty();
     if effects != Default::default() {

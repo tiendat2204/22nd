@@ -17,6 +17,37 @@ pub const KEYCHAIN_NOTE: &str = "Reads each Claude account's token from the macO
 pub const MCP_NOTE: &str =
     "MCP servers: add them with the system account; 22nd copies them to every account.";
 
+/// The system login's name in an account block (and the picker).
+pub const SYSTEM_LOGIN: &str = "System (your login)";
+
+/// The add band's prompt line.
+pub const ADD_PROMPT: &str = "A label for the new account";
+
+/// Why a block shows dashes when there is no usage service.
+pub const QUOTA_UNAVAILABLE: &str = "usage quota is not available";
+
+/// The "No tools found" row's note.
+pub const NO_TOOLS_NOTE: &str = "No Claude or Codex found on this machine.";
+
+/// The "Quota warning level" row's note.
+pub const WARNING_LEVEL_NOTE: &str = "Yellow dot on ⚙";
+
+/// The "Usage quota" switch's note.
+pub const USAGE_QUOTA_NOTE: &str = "Shows how much of each account's 5h / weekly limit is used.";
+
+/// A tool's section title (and its account blocks' search label).
+pub fn tool_title(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Claude => "Claude",
+        Tool::Codex => "Codex",
+    }
+}
+
+/// The log-out band's first line.
+pub fn log_out_message(account: &Account) -> String {
+    format!("Signs {} out of {}.", account.label, account.tool.name())
+}
+
 /// Every row label the page draws (the Settings search index).
 pub const LABELS: &[&str] = &[
     "Claude",

@@ -1,9 +1,11 @@
 //! [`SettingsHooks`]: what the Settings window reads from and asks of the workspace shell. A
 //! `Global` the shell fills in G5a; until then (and in view tests) its defaults are inert.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{App, Global};
+use twenty2nd_core::accounts::panel::AccountsPanel;
 use twenty2nd_core::notify::{NotifyChip, StatusAction};
 use twenty2nd_core::prefs::update_check::{UpdateChannel, UpdateState};
 use twenty2nd_core::settings_nav::{DaemonRow, DaemonState};
@@ -15,6 +17,10 @@ pub type NotifyEdit = Box<dyn FnOnce(&mut NotifyConfig)>;
 pub type CheckFn = Rc<dyn Fn(UpdateChannel, &mut App)>;
 /// The notify-config writer hook.
 pub type NotifyFn = Rc<dyn Fn(NotifyEdit, &mut App)>;
+/// The accounts hook: run a step on the workspace's `AccountsPanel` (the shell borrows its core
+/// for that step only); `true` asks the shell's pump for a turn after it (an action to run: a
+/// login tab to open, a job to poll).
+pub type AccountsFn = Rc<dyn Fn(&mut dyn FnMut(&mut AccountsPanel), bool, &mut App)>;
 
 /// Redraw contract: the hooks are read on each Settings frame, and nothing here watches them.
 /// The shell calls [`settings_window::refresh`](super::refresh) whenever what a reader
@@ -36,6 +42,9 @@ pub struct SettingsHooks {
     /// The window showed another page or closed (the shell then cancels an accounts band
     /// left off its page at once).
     pub shown_changed: Rc<dyn Fn(&mut App)>,
+    /// The Accounts page's panel (G9b). The shell redraws Settings on each pump turn while the
+    /// Accounts page shows, so the panel's jobs and quota reports appear.
+    pub accounts: AccountsFn,
 }
 
 impl Global for SettingsHooks {}
@@ -62,6 +71,11 @@ impl Default for SettingsHooks {
             }),
             notify: Rc::new(|_, _| {}),
             shown_changed: Rc::new(|_| {}),
+            accounts: {
+                // No workspace: a panel with no accounts home.
+                let panel = Rc::new(RefCell::new(AccountsPanel::disabled()));
+                Rc::new(move |f, _, _| f(&mut panel.borrow_mut()))
+            },
         }
     }
 }
@@ -118,4 +132,32 @@ pub fn apply(c: &mut NotifyConfig, field: StatusAction, on: bool) {
         StatusAction::Claude => c.notify_claude = on,
         StatusAction::Codex => c.notify_codex = on,
     }
+}
+
+/// Run `f` on the accounts panel and pick its answer (no pump turn: a read, or a change the
+/// page draws itself).
+pub fn with_accounts<R>(cx: &mut App, f: impl FnOnce(&mut AccountsPanel) -> R) -> Option<R> {
+    run_accounts(cx, false, f)
+}
+
+/// Run `f` on the accounts panel, then let the shell's pump take a turn (what `f` asked for
+/// runs there: a login tab, the jobs' results).
+pub fn act_accounts(cx: &mut App, f: impl FnOnce(&mut AccountsPanel)) {
+    run_accounts(cx, true, f);
+}
+
+fn run_accounts<R>(cx: &mut App, wake: bool, f: impl FnOnce(&mut AccountsPanel) -> R) -> Option<R> {
+    let hook = hooks(cx).map(|h| Rc::clone(&h.accounts))?;
+    let mut f = Some(f);
+    let mut out = None;
+    hook(
+        &mut |panel| {
+            if let Some(f) = f.take() {
+                out = Some(f(panel));
+            }
+        },
+        wake,
+        cx,
+    );
+    out
 }

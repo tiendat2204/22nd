@@ -158,7 +158,7 @@ pub fn add_ui(
             ui,
             Icon::UserRound,
             t().faint,
-            "A label for the new account",
+            twenty2nd_core::accounts::screen::ADD_PROMPT,
             t().dim,
         );
         let edit = ui
@@ -225,11 +225,7 @@ pub fn logout_ui(
             ui,
             Icon::LogOut,
             t().faint,
-            &format!(
-                "Signs {} out of {}.",
-                d.account.label,
-                d.account.tool.name()
-            ),
+            &twenty2nd_core::accounts::screen::log_out_message(&d.account),
             t().fg,
         );
         for note in running_agents_note(agents)
