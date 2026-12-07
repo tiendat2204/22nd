@@ -11,3 +11,6 @@ G4 fix round 1 (dd21df5 merge + 14ffcdb: follow before drag_to, unit kept on dro
 G7 review Needs fixes (I1 "Dark theme:" rows outscore "Colour scheme" for dark/light) → fix round 1 sent (relabel "Theme: <name> (dark)").
 G5 dispatched (rx-g5). G6 dispatched (rx-g6).
 G7 fix round 1 (63adb06 merge + dff11df: relabel + THEME_PENALTY, no-op pick) → merged (tree == rx-g7). G2 dispatched.
+G6 review Ready (M1 palette alias, M2 tab target, M3 tests, M4 ZWJ cut) → fix round 1 967cd48 (+ merge c4fcc67); waits for G5 (append order).
+G2 review → fix round 1 f752185 (M1 0700/owner/symlink/sticky parent, M3 no save when pane can't take it, M4 tests, M6 wording; M2/M5 later) → merged c61bb9e.
+G5 review Needs fixes (I1 duplicate macOS "Enter Full Screen" in View menu; M2-M4) → fix round 1 sent. G3 dispatched (rx-g3 off c61bb9e). G8 dispatched (rx-g8 off c61bb9e).
