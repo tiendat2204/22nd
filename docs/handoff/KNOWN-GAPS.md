@@ -1,7 +1,8 @@
 # Known gaps after Rex-adopt X1
 
-This file lists the gaps we accepted in the Rex-adopt and Ghostty engine work after X1, and the hand
-checks the owner still has to do. It was written on 2026-12-07 on branch `gpui-port` (base 95ced4c),
+This file lists the gaps we accepted in the Rex-adopt and Ghostty engine work after the Windows part of
+X1, and the hand checks the owner still has to do. X1 is not finished: see "Started, not finished" and
+"Left for the Mac". It was written on 2026-12-07 on branch `gpui-port` (base 95ced4c),
 from `.superpowers/sdd/2026-12-07-rex-adopt/x1-gaps-triage.md` (IDs G01–G29 and the Codex notes
 C1–C4), the X1 brief and the session handoff (`docs/handoff/2026-12-07-session-handoff.md`).
 
@@ -15,18 +16,41 @@ C1–C4), the X1 brief and the session handoff (`docs/handoff/2026-12-07-session
   `zsh` modules (`crates/accounts/src/lib.rs`). On Windows the app runs sessions in-process, and
   `PortSession::foreground_pgid()` is always `None` (`crates/term/src/port.rs:344`).
 
-## Fixed in X1
+## Started, not finished
 
-- **G02** (X1b): a bare `OSC 9;4;4` gave `Paused(0)`. Now the OSC scanner remembers the last
-  percentage, as ConEmu and Ghostty do. `9;4;0` and RIS clear the remembered value (`crates/term/src/osc.rs`).
-- **G03** (X1a): an old child Error stayed visible after a prompt, because `on_prompt` dropped the root
-  record and kept the child Error records. Now a prompt clears a child Error that is not newer than the
-  dropped root (`crates/term/src/program.rs`).
-- **G04** (X1d): the epoch-reset test still passed with the reset turned off. A new test in
-  `crates/core/src/workspace/tests/program.rs` fails without the reset in `ProgramTrack`
-  (`crates/core/src/workspace/program.rs:112`).
-- **G14** (X1c): undo notices ("Closed … — ⇧⌘T to undo", "Nothing to undo", "… is gone") used the
-  warning colour and the triangle icon. They are now `Notice::Info`: dim text and no icon.
+The owner stopped these four tasks partway through (macOS first). None of the four gaps is fixed yet.
+Each task's worktree has uncommitted work on base 95ced4c. The briefs are
+`.superpowers/sdd/2026-12-07-rex-adopt/task-X1<letter>-brief.md`.
+
+- **G02, task X1b: a bare `OSC 9;4;4` gives `Paused(0)`.** ConEmu and Ghostty keep the previous
+  percentage. Where: `progress94`'s `"4"` arm, `crates/term/src/osc.rs:238`, and the test
+  `osc9_4_pause_without_pr_is_paused_0` (`osc.rs:917-929`). Approach (brief): the scanner remembers the
+  last 9;4 percentage it emitted. A bare `9;4;4` gives `Paused(last)`, or `Paused(0)` when nothing came
+  before. `9;4;0` and RIS clear the remembered value. The progress type in `program.rs` stays the same,
+  because proto puts it on the wire. Status: stopped on Windows, uncommitted WIP in worktree
+  `../22nd-rx-x1b`, finish and review on the Mac.
+- **G03, task X1a: an old child Error shows after a prompt.** `on_prompt` drops the live root record but
+  keeps the child Error records (`crates/term/src/program.rs:173-176`). With no root, `view()` shows the
+  old child Error until the root reports again (`program.rs:242`). Approach (brief): after a prompt, a
+  child Error that is not newer than the dropped root no longer shows; a child Error that arrives after
+  the prompt still shows. Either drop such records in `on_prompt`, or ignore them in `view()`'s no-root
+  branch. Status: stopped on Windows, uncommitted WIP in worktree `../22nd-rx-x1a`, finish and review on
+  the Mac.
+- **G04, task X1d: the epoch-reset test passes without the reset.** The test
+  `done_first_seen_at_attach_or_new_epoch_counts_as_seen` (`crates/core/src/workspace/tests/program.rs:364`)
+  still passes with the reset in `ProgramTrack` turned off (`crates/core/src/workspace/program.rs:112`),
+  because the rig's gap tick hides it. Approach (brief): a test where session ids come back in the new
+  epoch with no gap tick between, so the old epoch's program records must not show on the new
+  sessions. Prove it by turning the reset off and seeing the test fail. No production change. Status:
+  stopped on Windows, uncommitted WIP in worktree `../22nd-rx-x1d`, finish and review on the Mac.
+- **G14, task X1c: undo notices look like warnings.** "Closed … — ⇧⌘T to undo", "Nothing to undo" and
+  "… is gone" (`crates/core/src/workspace/undo_close.rs:672`, `788-791`) show in the warning colour with
+  the triangle icon, because every core `message` becomes `Notice::Warning`
+  (`crates/core/src/workspace/models.rs:415-423`). Approach (brief, owner OK): add a `Notice::Info`
+  variant, appended last, drawn in the dim text colour with no icon. Carry the kind with the message, so
+  only undo messages become Info. egui never sees Info, because undo is gated on
+  `features.undo_close`. app-gpui needs the macOS gate. Status: stopped on Windows, uncommitted WIP in
+  worktree `../22nd-rx-x1c`, finish and review on the Mac.
 
 ## Open gaps
 
