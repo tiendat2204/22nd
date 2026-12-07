@@ -54,6 +54,10 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Even out the focused tab's split ratios (palette-only).
+    BalanceSplits,
+    /// Split the focused pane across its longer side (palette-only; Rex binds ⌘↩).
+    SplitBestFit,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -103,6 +107,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::BalanceSplits,
+    Command::SplitBestFit,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -136,6 +142,8 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::BalanceSplits, "Balance splits"),
+    (Command::SplitBestFit, "Split pane best fit"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
@@ -174,6 +182,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NextPrompt => "⌘↓",
             Command::NavigateBack => "⌥⌘[",
             Command::NavigateForward => "⌥⌘]",
+            Command::BalanceSplits | Command::SplitBestFit => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -207,7 +216,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => "",
+            | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit => "",
         },
     }
 }
@@ -454,6 +465,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NextPrompt => (Key::ArrowDown, cmd),
             Command::NavigateBack => (Key::OpenBracket, with(cmd, true, false)),
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
+            Command::BalanceSplits | Command::SplitBestFit => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -488,7 +500,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => return None,
+            | Command::NavigateForward
+            | Command::BalanceSplits
+            | Command::SplitBestFit => return None,
         },
     })
 }
@@ -1275,7 +1289,7 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        assert_eq!(want.len(), GPUI_ONLY.len());
+        assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");
@@ -1287,7 +1301,19 @@ mod gpui_only_tests {
             assert_eq!(view_key_on(M, chord.0, chord.1), None, "{c:?}");
         }
         assert_eq!(hint(M, Command::UndoClose), "⇧⌘T");
+        // Palette-only: no chord and no hint on either platform.
+        for c in PALETTE_ONLY {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            for p in [M, W] {
+                assert_eq!(chord_for(p, c), None, "{p:?} {c:?}");
+                assert_eq!(hint(p, c), "", "{p:?} {c:?}");
+            }
+        }
     }
+
+    /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
+    /// for the latter is the owner's call).
+    const PALETTE_ONLY: [Command; 2] = [Command::BalanceSplits, Command::SplitBestFit];
 
     #[test]
     fn listed_is_unchanged() {

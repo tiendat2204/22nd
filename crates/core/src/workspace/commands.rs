@@ -150,6 +150,18 @@ impl WorkspaceCore {
             Command::ClosePane => self.request_close_pane(),
             Command::SplitRight => self.split(Dir::Right),
             Command::SplitDown => self.split(Dir::Down),
+            Command::SplitBestFit => {
+                let area = self.focused_body();
+                // A split while zoomed measures the restored layout, as `split` does.
+                if let Some(dir) = self.active_tab_mut().and_then(|t| t.best_fit_dir(area)) {
+                    self.split(dir);
+                }
+            }
+            Command::BalanceSplits => {
+                if self.active_tab_mut().is_some_and(|t| t.balance()) {
+                    self.mark_changed();
+                }
+            }
             Command::FocusNextPane | Command::FocusPrevPane => {
                 if let Some(tab) = self.active_tab_mut() {
                     if command == Command::FocusNextPane {

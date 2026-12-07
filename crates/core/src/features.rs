@@ -19,7 +19,8 @@ pub struct Features {
     pub undo_close: bool,
     /// A daemon restart or a reboot rebuilds the saved layout with fresh shells.
     pub rebuild_layout: bool,
-    /// The launcher lists settings and every command.
+    /// The launcher lists settings and every command, and runs the palette-only ones
+    /// (Balance Splits, Split Best Fit).
     pub full_palette: bool,
     /// ⌘↑ / ⌘↓ jump between shell prompts.
     pub prompt_jumps: bool,
@@ -67,6 +68,8 @@ impl Features {
             Command::ToggleActivity => self.activity,
             Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
             Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            // Palette-only: reachable from the full palette alone.
+            Command::BalanceSplits | Command::SplitBestFit => self.full_palette,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
