@@ -608,11 +608,14 @@ impl WorkspaceCore {
         let source = self.accounts.source().clone();
         let tag = tag_of(&cwd);
         let dir = cwd.clone();
+        let mut env = self.feature_env();
+        env.extend(self.codex_hook_env());
         let placeholder = self.spawn_session(tag.clone(), move |backend| {
             let home = source
                 .installed_home()
                 .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
-            login_in_new_tab(backend, home, source.user_path(), tool, &id, &dir, &tag)
+            let path = source.user_path();
+            login_in_new_tab(backend, home, path, tool, &id, &dir, &tag, env)
         });
         let pane = self.layout.alloc_pane();
         self.layout
