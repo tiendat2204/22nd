@@ -58,6 +58,8 @@ pub enum Command {
     BalanceSplits,
     /// Split the focused pane across its longer side (palette-only; Rex binds ⌘↩).
     SplitBestFit,
+    /// Read `keybindings.json` again (F4; palette only, no chord).
+    ReloadKeybindings,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -109,6 +111,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NavigateForward,
     Command::BalanceSplits,
     Command::SplitBestFit,
+    Command::ReloadKeybindings,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -144,13 +147,14 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NavigateForward, "Navigate forward"),
     (Command::BalanceSplits, "Balance splits"),
     (Command::SplitBestFit, "Split pane best fit"),
+    (Command::ReloadKeybindings, "Reload keybindings"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
 pub fn hint(p: Platform, c: Command) -> &'static str {
     match p {
         Platform::Mac => match c {
-            Command::NewTab | Command::SelectTab(_) => "",
+            Command::NewTab | Command::SelectTab(_) | Command::ReloadKeybindings => "",
             Command::CloseTab => "⌘⇧W",
             Command::ClosePane => "⌘W",
             Command::SplitRight => "⌘D",
@@ -218,7 +222,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::NavigateBack
             | Command::NavigateForward
             | Command::BalanceSplits
-            | Command::SplitBestFit => "",
+            | Command::SplitBestFit
+            | Command::ReloadKeybindings => "",
         },
     }
 }
@@ -432,7 +437,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     };
     Some(match p {
         Platform::Mac => match c {
-            Command::NewTab => return None,
+            Command::NewTab | Command::ReloadKeybindings => return None,
             Command::OpenLauncher => (Key::T, cmd),
             Command::NewClaudeTab => (Key::T, with(cmd, true, false)),
             Command::NewCodexTab => (Key::C, with(cmd, true, false)),
@@ -502,7 +507,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::NavigateBack
             | Command::NavigateForward
             | Command::BalanceSplits
-            | Command::SplitBestFit => return None,
+            | Command::SplitBestFit
+            | Command::ReloadKeybindings => return None,
         },
     })
 }
@@ -1313,7 +1319,11 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 2] = [Command::BalanceSplits, Command::SplitBestFit];
+    const PALETTE_ONLY: [Command; 3] = [
+        Command::BalanceSplits,
+        Command::SplitBestFit,
+        Command::ReloadKeybindings,
+    ];
 
     #[test]
     fn listed_is_unchanged() {

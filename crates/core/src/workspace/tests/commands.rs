@@ -915,3 +915,110 @@ fn codex_hook_env_needs_feature_and_opt_in() {
         assert_eq!(set, expect, "{features:?} opted_in={opted_in}");
     }
 }
+
+/// F4: `keybindings.json` in the settings root, read with `Features::keybindings` only.
+mod keybindings {
+    use super::*;
+    use crate::commands::{chord_for, hint, Platform};
+    use crate::features::Features;
+    use crate::input::{Key, Modifiers};
+    use crate::launcher::Section;
+    use crate::models::status::Notice;
+
+    const FILE: &str = r#"[{ "command": "split_right", "keys": "cmd-shift-y" },
+                          { "command": "nope", "keys": "cmd-y" }]"#;
+
+    fn write(r: &Rig, text: &str) {
+        std::fs::write(r.dir.path().join(crate::keybindings::FILE), text).unwrap();
+    }
+
+    fn warnings(r: &Rig) -> Vec<Notice> {
+        r.core
+            .status_model(&r.core.sidebar_model())
+            .notices
+            .into_iter()
+            .filter(|n| matches!(n, Notice::Warning(t) if t.starts_with("keybindings.json")))
+            .collect()
+    }
+
+    fn split_right_hint(r: &mut Rig) -> String {
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("split pane right");
+        let rows = r.core.launcher_rows();
+        let row = rows
+            .iter()
+            .find(|x| {
+                x.section == Section::Commands
+                    && x.entry.target == Target::Command(Command::SplitRight)
+            })
+            .expect("listed");
+        let h = row.entry.hint.clone();
+        r.core.launcher = None;
+        h
+    }
+
+    #[test]
+    fn egui_never_reads_the_file() {
+        let mut r = Rig::new();
+        write(&r, FILE);
+        assert!(!r.core.load_keymap());
+        assert_eq!(r.run(Command::ReloadKeybindings), Effects::default());
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        assert!(warnings(&r).is_empty());
+    }
+
+    #[test]
+    fn load_applies_the_file_and_warns_about_the_rest() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        let p = Platform::CURRENT;
+        assert_eq!(split_right_hint(&mut r), hint(p, Command::SplitRight));
+        write(&r, FILE);
+        assert!(r.core.load_keymap());
+        let cmd_shift = Modifiers {
+            mac_cmd: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitRight),
+            Some((Key::Y, cmd_shift))
+        );
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitDown),
+            chord_for(Platform::Mac, Command::SplitDown)
+        );
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        let w = warnings(&r);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            matches!(&w[0], Notice::Warning(t) if t.contains("unknown command \"nope\"")),
+            "{w:?}"
+        );
+        // The same file again changes nothing.
+        assert!(!r.core.load_keymap());
+    }
+
+    #[test]
+    fn reload_reads_the_file_again() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        r.core.load_keymap();
+        write(
+            &r,
+            r#"[{ "command": "split_right", "keys": "cmd-shift-y" }]"#,
+        );
+        let fx = r.run(Command::ReloadKeybindings);
+        assert!(fx.keybindings);
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        assert!(warnings(&r).is_empty());
+        // Fixed or removed, the warning and the change go.
+        std::fs::remove_file(r.dir.path().join(crate::keybindings::FILE)).unwrap();
+        assert!(r.run(Command::ReloadKeybindings).keybindings);
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        // Palette-only, so it works while the epoch is unknown too.
+        r.core.epoch_pending = true;
+        assert!(r.core.run_shortcut(Command::ReloadKeybindings).keybindings);
+    }
+}

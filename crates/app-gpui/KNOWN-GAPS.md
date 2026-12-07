@@ -72,6 +72,8 @@ would be the same kind of vendored `gpui_macos` patch calling
   first. Covered by `held_launcher_and_agent_keys_fire_once` and
   `held_cmd_w_with_changes_open_only_dismisses_changes`; a gpui bump could break either
   invariant. ⌘W / ⌘T typed while the Settings window has the keyboard do not take this path.
+  The fire-once chords are read from the live bindings at each key (F4), so a chord rebound in
+  `keybindings.json` fires once too (`rebound_close_pane_fires_once_held`).
 - **Hover-only tab bars during a drag (G5b).** gpui reports no hover while a drag is live, so
   an OnHover bar would hide its tabs mid-drag. The shell shows every OnHover bar while
   `cx.has_active_drag()` is true (as egui does under a `TabDrag` payload). Covered by

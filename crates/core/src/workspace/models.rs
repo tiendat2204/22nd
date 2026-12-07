@@ -425,6 +425,10 @@ impl WorkspaceCore {
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }
+        // F4: what was wrong with `keybindings.json` (empty unless the gpui app loaded one).
+        if let Some(text) = self.keymap.warning() {
+            m.notices.push(Notice::Warning(text));
+        }
         m
     }
 

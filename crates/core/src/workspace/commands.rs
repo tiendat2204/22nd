@@ -67,6 +67,8 @@ pub struct Effects {
     /// The operation changed the shared settings (a palette setting pick): the frontend tells
     /// whatever watches them (gpui's `SettingsStore` observers: the Settings window, the theme).
     pub settings_touched: bool,
+    /// F4: `keybindings.json` was read again ([`WorkspaceCore::keymap`]): rebind the keys.
+    pub keybindings: bool,
 }
 
 impl Effects {
@@ -85,6 +87,7 @@ impl Effects {
         self.toggle_popover |= other.toggle_popover;
         self.focus_window |= other.focus_window;
         self.settings_touched |= other.settings_touched;
+        self.keybindings |= other.keybindings;
     }
 }
 
@@ -134,7 +137,8 @@ impl WorkspaceCore {
                 | Command::ToggleSidebar
                 | Command::ToggleActivity
                 | Command::PrevPrompt
-                | Command::NextPrompt => {}
+                | Command::NextPrompt
+                | Command::ReloadKeybindings => {}
                 _ => self.close_changes(),
             }
         }
@@ -220,6 +224,11 @@ impl WorkspaceCore {
             Command::NextPrompt => self.prompt_jump(1),
             Command::NavigateBack => self.navigate(-1),
             Command::NavigateForward => self.navigate(1),
+            Command::ReloadKeybindings => {
+                self.load_keymap();
+                fx.keybindings = true;
+                fx.repaint = true;
+            }
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -249,7 +258,10 @@ impl WorkspaceCore {
         // Settings and the font size name no session: they work while reconnecting.
         let sessionless = matches!(
             command,
-            Command::OpenSettings | Command::TermFontBigger | Command::TermFontSmaller
+            Command::OpenSettings
+                | Command::TermFontBigger
+                | Command::TermFontSmaller
+                | Command::ReloadKeybindings
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();
@@ -354,6 +366,7 @@ impl WorkspaceCore {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
             status_first: true,
+            keymap: Some(Arc::clone(&self.keymap)),
         }
     }
 

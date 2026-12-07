@@ -905,10 +905,14 @@ fn no_keys_reach_ptys_from_new_chords() {
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
         // The palette-only commands have no chord (`palette_only_pane_commands_type_nothing`
-        // runs them); no other gpui-only command may lose its chord.
+        // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`); no other
+        // gpui-only command may lose its chord.
         let Some(chord) = chord_for(Platform::Mac, *c) else {
             assert!(
-                matches!(c, Command::BalanceSplits | Command::SplitBestFit),
+                matches!(
+                    c,
+                    Command::BalanceSplits | Command::SplitBestFit | Command::ReloadKeybindings
+                ),
                 "{c:?} lost its Mac chord"
             );
             continue;

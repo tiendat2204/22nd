@@ -299,10 +299,8 @@ pub struct Shell {
     menu_focus: FocusHandle,
     menu_restore: Option<FocusHandle>,
     renders: u64,
-    /// G7: the launcher's view (mounted while `core.launcher` is live), and the chords that
-    /// must not fire again while held (see [`Shell::held_chord`]).
+    /// G7: the launcher's view (mounted while `core.launcher` is live).
     launcher: Entity<LauncherView>,
-    once_chords: Vec<(gpui::Keystroke, Command)>,
     /// The fire-once command whose chord is being dispatched right now (set by the
     /// keystroke interceptor, taken by `held_chord`).
     typed_chord: Rc<Cell<Option<Command>>>,
@@ -349,10 +347,13 @@ pub fn fires_once(c: Command) -> bool {
     )
 }
 
-/// The keystrokes bound to [`fires_once`] commands, with their command.
-fn once_chords() -> Vec<(gpui::Keystroke, Command)> {
-    crate::keymap::bindings()
-        .iter()
+/// The keystrokes bound now to [`fires_once`] commands, with their command. Read from the live
+/// bindings, so a chord rebound by `keybindings.json` (F4) fires once too.
+fn once_chords(cx: &App) -> Vec<(gpui::Keystroke, Command)> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    keymap
+        .bindings()
         .filter_map(|b| {
             let c = crate::keymap::command_of(b.action()).filter(|c| fires_once(*c))?;
             Some((b.keystrokes().first()?.inner().clone(), c))
@@ -400,6 +401,9 @@ impl Shell {
         // Rex adopt: every behaviour the egui app leaves off is on here.
         core.set_features(Features::GPUI);
         core.set_settings(settings, paths.root.clone());
+        // F4: `keybindings.json` in the home; its chords replace the default ones.
+        core.load_keymap();
+        crate::keymap::apply(Arc::clone(&core.keymap), cx);
         // A change made before the shell started (Settings at the daemon gate) is saved by the
         // core now.
         if store.update(cx, |s, _| s.take_unsaved()) {
@@ -487,13 +491,12 @@ impl Shell {
         // matched, and an action handler that propagates lets the key event go on to the key
         // listeners, the root's capture listener first. The note is cleared at the end of the
         // effect cycle, so it never outlives its key (a later menu command runs as usual).
-        let chords = once_chords();
         let typed: Rc<Cell<Option<Command>>> = Rc::default();
         let main = window.window_handle();
         {
-            let (chords, typed) = (chords.clone(), Rc::clone(&typed));
+            let typed = Rc::clone(&typed);
             subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
-                let c = chord_command(&chords, &ev.keystroke);
+                let c = chord_command(&once_chords(cx), &ev.keystroke);
                 typed.set(c.filter(|_| window.window_handle() == main));
                 let typed = Rc::clone(&typed);
                 cx.defer(move |_| typed.set(None));
@@ -532,7 +535,6 @@ impl Shell {
             menu_restore: None,
             renders: 0,
             launcher,
-            once_chords: chords,
             typed_chord: typed,
             band: crate::band::BandFields::new(cx),
             changes: None,
@@ -875,7 +877,7 @@ impl Shell {
         let Some(command) = self.typed_chord.take() else {
             return;
         };
-        if chord_command(&self.once_chords, &ev.keystroke) != Some(command) {
+        if chord_command(&once_chords(cx), &ev.keystroke) != Some(command) {
             return;
         }
         cx.stop_propagation();
