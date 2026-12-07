@@ -728,3 +728,67 @@ fn clicking_a_tab_row_focuses_that_tab() {
     let selected: Vec<bool> = model.tabs.iter().map(|t| t.selected).collect();
     assert_eq!(selected, [true, false]);
 }
+
+/// A click that lands after its tab closed (the row was drawn the frame before): the
+/// worktree is selected and nothing else happens, no panic, the active tab stays.
+#[test]
+fn clicking_a_closed_tabs_row_is_a_no_op() {
+    use crate::models::sidebar::SidebarAction;
+    let mut r = Rig::new();
+    r.core.set_features(sidebar_tabs());
+    r.command(Command::NewTab);
+    let main = r.core.layout.selected.clone().unwrap();
+    let rows = r.core.sidebar_model().tabs;
+    assert_eq!(rows.len(), 2);
+    let stale = rows[1].pane;
+    // ⌘⇧W closes the active (second) tab; wait for it to go.
+    r.run(Command::CloseTab);
+    r.until(|c| c.sidebar_model().tabs.len() == 1);
+    let active = r.wt().focused_group().active;
+    r.core.sidebar_action(SidebarAction::SelectTab {
+        worktree: main.clone(),
+        pane: stale,
+    });
+    assert_eq!(r.core.layout.selected.as_ref(), Some(&main));
+    assert_eq!(r.wt().focused_group().active, active);
+    assert_eq!(r.core.sidebar_model().tabs.len(), 1);
+    assert!(r.core.sidebar_model().tabs[0].selected);
+}
+
+/// Several groups: the rows list every group's tabs in reading order, and only the focused
+/// group's active tab is selected; a click on the other group's tab focuses that group.
+#[test]
+fn sidebar_tabs_span_every_group() {
+    use crate::models::sidebar::SidebarAction;
+    let mut r = Rig::two_groups();
+    r.core.set_features(sidebar_tabs());
+    let groups = r.group_sessions();
+    let model = r.core.sidebar_model();
+    let panes: Vec<_> = r.wt().tabs().map(|t| t.leaves()[0].0).collect::<Vec<_>>();
+    assert_eq!(model.tabs.len(), groups.iter().map(Vec::len).sum::<usize>());
+    assert_eq!(
+        model.tabs.iter().map(|t| t.pane).collect::<Vec<_>>(),
+        panes,
+        "group by group"
+    );
+    // The right group (focused) holds the third tab; the left group's active tab is not
+    // selected.
+    let selected: Vec<bool> = model.tabs.iter().map(|t| t.selected).collect();
+    assert_eq!(selected, [false, false, true]);
+    let ids = r.group_ids();
+    let worktree = r.core.layout.selected.clone().unwrap();
+    r.core.sidebar_action(SidebarAction::SelectTab {
+        worktree,
+        pane: model.tabs[0].pane,
+    });
+    assert_eq!(r.wt().focused, ids[0]);
+    assert_eq!(r.wt().focused_group().active, 0);
+    let selected: Vec<bool> = r
+        .core
+        .sidebar_model()
+        .tabs
+        .iter()
+        .map(|t| t.selected)
+        .collect();
+    assert_eq!(selected, [true, false, false]);
+}

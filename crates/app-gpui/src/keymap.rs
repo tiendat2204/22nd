@@ -84,6 +84,9 @@ actions!(
         SplitBestFit,
         ReloadKeybindings,
         CopyDebugInfo,
+        // Palette-only (E2): Mute Tab, Mark as Unread.
+        MuteTab,
+        MarkTabUnread,
         ToggleSidebarTabs,
         // `ViewKey`s.
         Find,
@@ -172,6 +175,8 @@ command_table! {
     SplitBestFit => Command::SplitBestFit,
     ReloadKeybindings => Command::ReloadKeybindings,
     CopyDebugInfo => Command::CopyDebugInfo,
+    MuteTab => Command::MuteTab,
+    MarkTabUnread => Command::MarkTabUnread,
     ToggleSidebarTabs => Command::ToggleSidebarTabs,
 }
 

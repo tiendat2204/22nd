@@ -61,6 +61,7 @@ use crate::kit::spinner::Spinner;
 use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, icon_button, logo::logo, status_mark};
 use crate::palette::Palette;
+use crate::shell::tab_bar::{mute_mark, MUTE_W};
 use crate::tab_status::{SideStill, TabStatus};
 
 /// The sidebar's width unless the host says otherwise (the frame's `LAYOUT_SIDEBAR_WIDTH`).
@@ -673,14 +674,9 @@ fn list_row(ctx: &Ctx, model: &SidebarModel, ix: usize, row: ListRow) -> AnyElem
 /// cut to fit, and the capsule's status mark in the marks' column; the active tab has the
 /// selected fill. A click focuses the tab.
 fn tab_row(ctx: &Ctx, model: &SidebarModel, k: usize, ix: usize) -> impl IntoElement {
-    static NONE: TabStatus = TabStatus {
-        msg: None,
-        progress: None,
-        still: false,
-    };
     let c = ctx.c;
     let tab: &TabRow = &model.tabs[k];
-    let status = ctx.tab_status.get(k).unwrap_or(&NONE);
+    let status = ctx.tab_status.get(k).cloned().unwrap_or_default();
     let group: SharedString = format!("side-tab-{ix}").into();
     let row = Rect::from_min_max(
         pos2(0.0, 0.0),
@@ -688,7 +684,10 @@ fn tab_row(ctx: &Ctx, model: &SidebarModel, k: usize, ix: usize) -> impl IntoEle
     );
     let fill = tab_fill(row);
     let (glyph, label, mark) = tab_cells(row);
-    let shown = fit_width(ctx.m, &tab.label, TextStyle::Side, label.width());
+    // A muted tab (E2) has the capsule's struck bell before its title.
+    let muted = status.muted;
+    let room = label.width() - if muted { MUTE_W } else { 0.0 };
+    let shown = fit_width(ctx.m, &tab.label, TextStyle::Side, room.max(0.0));
     let text_color = if tab.selected {
         c.row_text_selected
     } else {
@@ -746,10 +745,20 @@ fn tab_row(ctx: &Ctx, model: &SidebarModel, k: usize, ix: usize) -> impl IntoEle
             hsla(c.branch_glyph),
         )))
         .child(
-            column(label.min.x, label.width()).overflow_hidden().child(
-                text(shown, TextStyle::Side, text_color)
-                    .debug_selector(move || format!("side-tab-label:{k}")),
-            ),
+            column(label.min.x, label.width())
+                .overflow_hidden()
+                .when(muted, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .debug_selector(move || format!("side-tab-muted:{k}"))
+                            .child(mute_mark(ctx.theme)),
+                    )
+                })
+                .child(
+                    text(shown, TextStyle::Side, text_color)
+                        .debug_selector(move || format!("side-tab-label:{k}")),
+                ),
         )
         .when_some(tab.mark, |d, kind| {
             d.child(

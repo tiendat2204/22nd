@@ -25,3 +25,7 @@ E6 merged gpui-port into rx-e6 (4eaadb8: CopyDebugInfo after ReloadKeybindings, 
 E6 review Ready (M1 theme ids leak file names, M2 copy_on_select missing, M3 reconnecting, M4 test) → fix round 1 0b65d11 controller-checked → merged (tree == rx-e6 outside .superpowers). NOTE F1/F2/F5: diagnostics.rs destructures Settings exhaustively — add new settings fields there.
 E1 review Ready (M1 Done title sticks → controller: title names tab only while record live; M3 flag-off test) → fix round 1 sent. Gaps: M2 blocked child title after root gone (needs proto), M4 ⌘K/Activity show session name not program title.
 E2 done (e3a829c, merge a52bdab, dde8791) → review dispatched.
+E1 fix round 1 96d130c (title only while record live; real flag-off test) → merged 978b175. Controller gate on 978b175: fmt OK, clippy OK, core 809 passed / 8 G30.
+F1, F2 worktrees were clean → fast-forwarded to 978b175; F2 resumed, F1 resumed (running: E2 review, F2, F1). F6 has an uncommitted proto test (30 lines) — resume after one finishes.
+E2 review Ready (M1 placeholder mute lost, M2 moved pane carries mute → controller: takes dest tab state, M3 late banner after unmute, M4 glyph Mac check, M5 tests) → fix round 1 (merge 48de5d5 of 978b175 + e7ffbeb) gate clean (core 824/8 G30, notify 66) → merged (tree == rx-e2). Order now …ReloadKeybindings, CopyDebugInfo, MuteTab, MarkTabUnread.
+F6 resumed (running: F2, F1, F6).

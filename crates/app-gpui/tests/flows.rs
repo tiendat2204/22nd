@@ -916,6 +916,8 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::SplitBestFit
                         | Command::ReloadKeybindings
                         | Command::CopyDebugInfo
+                        | Command::MuteTab
+                        | Command::MarkTabUnread
                         | Command::ToggleSidebarTabs
                 ),
                 "{c:?} lost its Mac chord"

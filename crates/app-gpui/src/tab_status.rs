@@ -26,6 +26,8 @@ pub struct TabStatus {
     /// its mark stands still. A tab of several panes whose watched pane is quiet while another
     /// leaf runs also stands still: the user is looking at that tab.
     pub still: bool,
+    /// The tab is muted (E2 Mute Tab): a small struck bell before its title.
+    pub muted: bool,
 }
 
 /// The tab's sessions, its focused one first.
@@ -72,6 +74,7 @@ pub fn tab_status(
         msg,
         progress,
         still: watched.is_some_and(|w| ids.contains(&w)),
+        muted: core.tab_muted(tab),
     }
 }
 

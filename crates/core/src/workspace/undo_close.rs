@@ -803,6 +803,8 @@ impl WorkspaceCore {
         for &id in &back {
             self.attach(id);
         }
+        // Back in a tab: each takes that tab's mute now (E2).
+        self.mute_takes_tab(&back);
         self.sessions_gen += 1;
         self.infos_at = None;
         self.reveal_selected = true;
