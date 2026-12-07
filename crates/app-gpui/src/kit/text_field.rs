@@ -810,6 +810,9 @@ impl Render for TextField {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            // F7: Edit → Copy / Paste dispatch the terminal's actions; a field takes them too.
+            .on_action(cx.listener(|f, _: &crate::keymap::Copy, w, cx| f.copy(&Copy, w, cx)))
+            .on_action(cx.listener(|f, _: &crate::keymap::Paste, w, cx| f.paste(&Paste, w, cx)))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::submit_shift))
             .on_action(cx.listener(Self::escape))

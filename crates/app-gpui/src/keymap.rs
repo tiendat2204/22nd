@@ -310,6 +310,8 @@ pub fn install(cx: &mut App) {
     crate::diff_view::bind_keys(cx);
     // Rex adopt (G7): the Activity list's keys.
     crate::activity_view::bind_keys(cx);
+    // F7: Hide, Hide Others and Minimize (the menu shows them).
+    crate::menu::bind_keys(cx);
 }
 
 #[cfg(test)]
