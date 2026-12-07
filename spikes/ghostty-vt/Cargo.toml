@@ -1,0 +1,26 @@
+[package]
+name = "twenty2nd-ghostty-vt-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Throwaway spike: libghostty-vt (Ghostty, MIT) over FFI next to alacritty_terminal 0.26"
+
+# Not a member of the 22nd workspace: it needs a prebuilt libghostty-vt (Zig) and libclang
+# (bindgen), which the normal gate must not require. The empty table makes this its own
+# workspace, so `cargo check --workspace` at the repo root never sees it.
+[workspace]
+
+[[bin]]
+name = "ghostty-vt-spike"
+path = "src/main.rs"
+
+[dependencies]
+# Same version as crates/term, for the side-by-side comparison.
+alacritty_terminal = "0.26"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.release]
+debug = false
