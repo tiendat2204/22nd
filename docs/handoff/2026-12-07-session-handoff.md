@@ -18,10 +18,10 @@ overnight, with their Codex fix rounds: they are in the 2026-12-07 night section
 - Sources: `.superpowers/sdd/rex-parity-3/`: `progress.md` (ledger), `g-batch.md` (controller calls), `research.md`
   (§3 built differently from Rex, §4 needs the Mac, §5 designs), and a `task-G<n>-report.md` (fix rounds at the end)
   and `task-G<n>-review.md` per task. Rules: `../rex-parity-2/common.md`.
-- Gaps left: `docs/handoff/KNOWN-GAPS.md`, F3/F5 entries G86–G97 and "Rex parity batch G: gaps left" (G98–G117).
+- Gaps left: `docs/handoff/KNOWN-GAPS.md`, F3/F5 entries G86–G97 and "Rex parity batch G: gaps left" (G98–G129).
   Note that task names G1–G8 are not gap ids G01–G08.
-- Windows gate at 620cb18 (controller): fmt and workspace clippy clean; core 1028 passed, 8 failed (the known G30
-  set); gpui cross-clippy clean.
+- Windows gate after G8 at 9da6fca (controller): fmt and workspace clippy clean; core 1066 passed, 8 failed (the
+  known G30 set); egui 373 passed, 2 failed (the two known); gpui and daemon/client/agent cross-clippy clean.
 - Run the 2026-12-07 night list below first: its steps 1–6 (pull, quit old apps, main gate, GPUI gate) already run
   every batch G test. The steps here add the batch G reruns and hand checks.
 
@@ -36,28 +36,34 @@ overnight, with their Codex fix rounds: they are in the 2026-12-07 night section
 | G2 | c61bb9e | ⌘V with Finder files on the clipboard types their escaped paths (E4's escaping and refusals). An image-only clipboard (a screenshot) is saved to `$TMPDIR/22nd-paste/paste-<ms>.<ext>` (dir 0700 and ours, file 0600, 50 MB cap, swept after 24 h at launch) and its path is typed |
 | G5 | 8d42163 | ⌘PgUp / ⌘PgDn scroll a page, ⌘Home / ⌘End to the top and bottom, ⌘0 resets the text size to 14, ⌃⌘F toggles full screen, ⌃Tab / ⌃⇧Tab next and previous tab, palette "Select all in pane" (visible screen). These leave copy mode first. View → Reset Font Size (`Features::standard_chords`) |
 | G6 | 620cb18 | Rename Tab and Rename Pane through a one-line palette prompt. Labels live in `layout.json`, win over the program title, OSC title and session name, clear when empty, cap at 64 characters, and survive restart, rebuild and Undo Close |
-| G3 | TODO(controller): G3 … | Clickable URLs (MVP): fill in after G3 merges |
-| G8 | TODO(controller): G8 … | Autobalance splits: fill in after G8 merges |
+| G3 | 1b9b425 | Clickable URLs: with ⌘ held, `http(s)://`, `file://` and `mailto:` URLs underline and show a pointing hand; ⌘-click opens the underlined one. Web links always open; file and mailto follow `links_open_apps` (Ask shows a band with the decoded path and warns on `.app`, `.command`, `.terminal`, `.tool`, `.sh`; Never shows a warning). A plain click still selects |
+| G3b | 692c45a | Codex R2 #2: a file link's `?query` or `#fragment` is not part of the path the Ask band names and checks, so `file:///tmp/setup.command#notes.txt` still warns that it may run code |
+| G8 | 9da6fca | Autobalance splits (Settings → Interface, off by default): a split or a closed pane evens the tab's panes, and dividers you dragged stay where they are on screen, nested ones and through Undo Close too. Balance Splits evens everything and clears the drag marks (`Features::autobalance_splits`) |
 
 - Protocol stays 7 and `HANDOFF_VERSION` stays 4. No new `DaemonMsg`.
-- New settings keys: none from G1, G2, G4–G7. TODO(controller): G3 … (planned `links_open_apps`: Ask, Always or
-  Never, default Ask). TODO(controller): G8 … (planned `autobalance_splits`, default off).
-- New data: optional `label` on tabs and on pane leaves in `layout.json` (G6, not written when unset); the temp dir
+- New settings keys: none from G1, G2, G4–G7. G3: `links_open_apps`, `"ask"`, `"always"` or `"never"`, default Ask
+  and not written at Ask; it governs `file://` and `mailto:` links, and web links always open (Settings → Terminal →
+  Links). G8: `autobalance_splits`, default off and not written while off (Settings → Interface).
+- New data: optional `label` on tabs and on pane leaves in `layout.json` (G6, not written when unset); optional
+  `user_sized` on splits in `layout.json` (G8, a dragged divider, written only when true); the temp dir
   `$TMPDIR/22nd-paste/` (G2), never under the 22nd home.
 - New chords (Mac): ⌘PgUp, ⌘PgDn, ⌘Home, ⌘End, ⌘0, ⌃⌘F (G5); ⌃Tab and ⌃⇧Tab as twins of Next and Previous tab
   (G5; the hints stay ⇧⌘] and ⇧⌘[); ⌘←, ⌘→, ⌘⌫, ⌥← and ⌥→ now type bytes (G1). All are rebindable in
   `keybindings.json`, and a binding on a G1 chord stops it typing.
 - New commands: Scroll page up, Scroll page down, Scroll to top, Scroll to bottom, Reset font size, Toggle full screen
   (with chords). New palette-only commands: Select all in pane (G5), Rename tab, Rename pane (G6). `PALETTE_ONLY` is
-  now 11. G7's theme rows are settings rows, not commands.
-- `Features` flags added: `text_edit_keys` (G1), `standard_chords` (G5). The count test is at 17, with F3's
-  `copy_mode` and F5's `quick_terminal`.
+  now 11. G7's theme rows are settings rows, not commands, and so are the new palette rows "Links that open apps:
+  Ask / Always / Never" (G3) and "Toggle autobalance splits" (G8).
+- `Features` flags added: `text_edit_keys` (G1), `standard_chords` (G5), `autobalance_splits` (G8). The count test is
+  at 18, with F3's `copy_mode` and F5's `quick_terminal`. G3 has no flag: egui never makes its dialog.
 
 ### Upgrade notes
 
 - G6: an app built before G6 (egui or gpui, `main` or an older gpui-port) ignores the `label` keys and drops them the
   next time it saves `layout.json` (inference: the layout structs do not deny unknown keys). Once you rename
   something, run only new builds.
+- G8: the same goes for `user_sized` (same inference): an older build drops it on save, and the dragged dividers lose
+  their mark.
 - G1: ⌘← now sends ^A to every program. In vim normal mode that increments the number under the cursor; with a C-a
   tmux or screen prefix it starts a prefix sequence. The only way out today is to bind the chord in
   `keybindings.json` (G98).
@@ -81,15 +87,15 @@ overnight, with their Codex fix rounds: they are in the 2026-12-07 night section
    | G5 | gpui `--test flows -- no_keys_reach_ptys_from_new_chords ctrl_tab_steps_tabs_and_types_nothing`; gpui `--test copy_mode select_all_in_pane_leaves_copy_mode_and_cmd_c_copies_the_screen`; gpui `--test menu`; gpui `--lib menu`; gpui `--test launcher held_launcher_and_agent_keys_fire_once` |
    | G6 | gpui `--test launcher rename_tab_and_pane_through_the_prompt`; gpui `--test flows no_keys_reach_ptys_from_new_chords` |
    | G7 | gpui `--test launcher enter_on_theme_row_applies_and_repaints`; gpui `--test themes_page` (`SettingAction` lost `Copy`) |
-   | G3 | TODO(controller): G3 … |
-   | G8 | TODO(controller): G8 … |
+   | G3 | gpui `--test terminal_input cmd_` (`cmd_hover_marks_a_link_only_while_cmd_is_held`, `cmd_click_opens_a_web_link_and_a_plain_click_still_selects`, `cmd_click_on_a_wrapped_link_opens_the_whole_url`, `cmd_click_on_an_app_link_follows_links_open_apps`, `cmd_click_opens_the_underlined_link_not_a_newer_screens`), then the whole `--test terminal_input` (`TerminalEvent` lost `Copy`); gpui `--test band open_link_band_opens_on_enter_and_not_on_esc`; gpui `--test settings_window links_open_apps_dropdown_writes_settings` (if the Links section is below the window's visible area, scroll first or make the test window taller); gpui `--lib band::tests::an_open_link_band_asks_with_the_url_and_enter_opens` |
+   | G8 | gpui `--test settings_window autobalance_splits_toggle_writes_settings`. Its core tests (`panes.rs`, `tests/groups.rs`, `tests/undo_close.rs`) ran on Windows |
 
 5. The hand checks below. Then add parity rows for the batch (G117).
 
 ### Hand checks
 
-Use a bundled gpui build. G4 and G5's scroll checks: once on Ghostty (the bundle default) and once with
-`TWENTY2ND_ENGINE=alacritty`.
+Use a bundled gpui build. G3's link checks and G4 and G5's scroll checks: once on Ghostty (the bundle default) and
+once with `TWENTY2ND_ENGINE=alacritty`.
 
 G1, text-editing keys
 - [ ] zsh: type a long line. ⌘← and ⌘→ go to the line start and end, ⌥← and ⌥→ move by word. ⌘⌫ kills the **whole
@@ -176,10 +182,46 @@ G7, theme rows
 - [ ] Quit and relaunch: Moss and Paper are still chosen.
 
 G3, clickable URLs
-- [ ] TODO(controller): G3 … hand checks go here after it merges.
+- [ ] `echo "see https://example.com/a?b=1 and (https://en.wikipedia.org/wiki/Rust_(programming_language))."`. The
+      pointer over a URL changes nothing. Hold ⌘: the URL underlines and the pointer becomes a hand. Release ⌘ with the
+      pointer still: the underline goes. The Wikipedia link underlines up to `language)`, without the final `).`.
+- [ ] With ⌘ held, move off the URL onto plain text: the arrow or I-beam comes back at once.
+- [ ] ⌘-click each URL: the browser opens the exact URL, the pane takes focus, nothing is typed, no highlight is left.
+- [ ] A plain click, double-click and drag on a URL behave as before G3 (G4's double-click takes the whole URL, copy
+      on select works). Nothing opens.
+- [ ] Narrow the pane so a URL wraps. ⌘ over either row underlines both, and ⌘-click opens the whole URL.
+- [ ] `echo file:///tmp/` and `echo mailto:me@example.com`, ⌘-click each: the OPEN LINK band reads "Open /tmp/ in its
+      app?" or "Open mailto:me@example.com in your mail app?". Esc opens nothing. ⌘-click again and Enter: Finder
+      opens /tmp, or the mail app opens.
+- [ ] Settings → Terminal → Links → "Links that open apps" to Never: a ⌘-click on the file link shows the warning
+      notice. Always: it opens with no band. Web links open in every case. ⌘K `links that open` lists the three rows.
+- [ ] `vim` with `:set mouse=a`, or `htop`: a plain click selects (22nd sends no mouse events), and ⌘-click on a URL
+      there still opens it.
+- [ ] Look at the underline colour (`term_fg`) on Glass and in an inactive, dimmed pane (G122).
+- [ ] `echo https://example.com` with the pointer resting where the URL will print; Enter, then hold ⌘ without moving
+      the mouse: the URL underlines.
+- [ ] Split right and keep the keyboard in the left pane. Rest the pointer on a URL in the right pane, press ⌘: it
+      underlines. Release ⌘: the underline and the hand go.
+- [ ] `touch "/tmp/a b.command"`, `echo file:///tmp/a%20b.command`, ⌘-click: the band reads "Open /tmp/a b.command in
+      its app? Link: file:///tmp/a%20b.command It may run code." With `#notes.txt` added to the link, the band still
+      names `/tmp/a b.command` and still warns (G3b).
+- [ ] Click the pane, then quickly ⌘-click a URL in it: it opens. A ⌘ double-click opens it once.
+- [ ] Quick Terminal: a ⌘-click on a web link opens it; on `file:///tmp/` with Ask, nothing happens (expected, G118).
 
 G8, autobalance splits
-- [ ] TODO(controller): G8 … hand checks go here after it merges.
+- [ ] Settings → Interface: "Autobalance splits" is off. On: `settings.json` gains `"autobalance_splits": true`. Off:
+      the key goes. The palette's "Toggle autobalance splits" flips it too.
+- [ ] On: ⌘D three times in one tab gives 4 equal columns. Off: half, quarter, eighth, eighth.
+- [ ] On: drag the first divider to about 25%, focus the last pane, ⌘D: the dragged divider stays and the other panes
+      share the rest evenly. Quit and relaunch: it is still kept (`"user_sized": true` in `layout.json`).
+- [ ] ⌘W on one pane: the rest even out, and the dragged divider stays.
+- [ ] ⌘K "balance splits", Enter: everything is even, the dragged divider too. The next ⌘D moves it as well.
+- [ ] Undo Close on: close a pane, ⇧⌘T: the tab is evened again.
+- [ ] Nested drag: ⌘D twice (A | B | C), drag the B|C divider. Focus A and ⌘D: the B|C divider does not move. Split C:
+      it still does not move. Close a pane on either side: still put.
+- [ ] Kill a pane's session from another client: its tab is evened again.
+- [ ] Autobalance and Undo Close on: A | B | C, drag B|C, close A, then ⇧⌘T: the B|C divider stays where it was.
+      (Closing C instead, then ⇧⌘T, evens B|C: the mark is lost, G126.)
 
 ### Owner decisions pending (details in KNOWN-GAPS, "For the owner to decide")
 
@@ -188,6 +230,8 @@ G8, autobalance splits
 - G1: ⌘⌫ sends ^U, which kills the whole line in zsh; and an opt-out for the five chords (G98).
 - G5: should Select All in Pane copy when `copy_on_select` is on?
 - G6: labels in Activity and notification titles (G112). G7: a "Change Theme…" picker (G114).
+- G8: Autobalance is off by default, and Balance Splits clears the drag marks (both inferences; Rex's docs are silent).
+  A drag is marked even while the setting is off (G127).
 - Built differently from Rex, left as is: ⌘B sidebar, ⇧⌘W close tab, ⌥⌘ arrows, ⌘T launcher, resume drops flags
   such as `--model`.
 
