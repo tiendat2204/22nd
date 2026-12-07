@@ -612,6 +612,9 @@ impl WorkspaceCore {
                 self.pane_tracker.forget(*id);
             }
         }
+        if self.features.program_status {
+            self.apply_program_statuses(&mut next, focused, now);
+        }
         for (id, s) in &next {
             if *s == PaneStatus::Running {
                 self.run_since.entry(*id).or_insert(now);

@@ -6,5 +6,6 @@ mod dialogs;
 mod epoch;
 mod groups;
 mod models;
+mod program;
 mod rig;
 mod sessions;

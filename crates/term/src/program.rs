@@ -217,17 +217,26 @@ impl Records {
     }
 
     /// The folded status, `None` when there is nothing to show: the root record when present,
-    /// else the most urgent one (blocked, error, working, done, idle), the newest on a tie.
+    /// else the most urgent one (blocked, error, working, done, idle), the newest on a tie. A
+    /// descendant that is blocked or in error is shown over a calmer root (S8): it needs the
+    /// user, whatever the root says.
     pub fn view(&self) -> Option<ProgramView> {
-        let e = self
+        let most_urgent = self
             .entries
             .iter()
-            .find(|e| e.rec.id.is_none())
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .max_by_key(|e| (urgency(e.rec.state), e.seq, e.touched))
-            })?;
+            .max_by_key(|e| (urgency(e.rec.state), e.seq, e.touched));
+        let e = match self.entries.iter().find(|e| e.rec.id.is_none()) {
+            Some(root) => match most_urgent {
+                Some(m)
+                    if matches!(m.rec.state, ProgramState::Blocked | ProgramState::Error)
+                        && urgency(m.rec.state) > urgency(root.rec.state) =>
+                {
+                    m
+                }
+                _ => root,
+            },
+            None => most_urgent?,
+        };
         let r = &e.rec;
         Some(ProgramView {
             state: r.state,
@@ -1102,10 +1111,38 @@ mod tests {
         r.apply(Report::Set(b3), 0);
         assert_eq!(r.view().unwrap().msg.as_deref(), Some("newer"));
 
-        // The root record wins whenever present, even when idle.
+        // A root record does not hide a blocked or erroring descendant (S8)...
         r.apply(Report::Set(rec(None, ProgramState::Idle)), 7);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("newer"));
+        for id in ["b", "b2", "b3"] {
+            r.apply(
+                Report::Clear {
+                    id: Some(id.into()),
+                },
+                8,
+            );
+        }
+        assert_eq!(r.view().unwrap().state, ProgramState::Error);
+        // ... but a root as urgent wins (the root in error over the descendant "e")...
+        let mut root_err = rec(None, ProgramState::Error);
+        root_err.msg = Some("root".into());
+        r.apply(Report::Set(root_err), 9);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("root"));
+        // ... and a blocked descendant still shows over a root in error.
+        let mut sub = rec(Some("e/ask"), ProgramState::Blocked);
+        sub.msg = Some("ask".into());
+        r.apply(Report::Set(sub), 10);
+        assert_eq!(r.view().unwrap().msg.as_deref(), Some("ask"));
+        r.apply(
+            Report::Clear {
+                id: Some("e".into()),
+            },
+            10,
+        );
+        // Otherwise the root record wins, even when idle.
+        r.apply(Report::Set(rec(None, ProgramState::Idle)), 11);
         assert_eq!(r.view().unwrap().state, ProgramState::Idle);
-        r.apply(Report::Clear { id: None }, 8);
+        r.apply(Report::Clear { id: None }, 12);
         assert_eq!(r.view(), None);
     }
 
