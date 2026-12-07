@@ -74,6 +74,42 @@ fn items_come_from_every_worktree_with_labels_msg_and_since() {
     assert_eq!(order, [a, b], "blocked before working");
 }
 
+/// G37: a Running item carries its program's progress (its row draws the pie, as its tab
+/// does); any other state carries none.
+#[test]
+fn running_items_carry_their_progress() {
+    let (mut r, a, b) = two_worktrees();
+    let with = |state, pct| SessionReport {
+        program: Some(ProgramView {
+            progress: pct,
+            ..report(state, None).program.unwrap()
+        }),
+        cwd: None,
+    };
+    r.backend
+        .set_report(b, with(ProgramState::Working, Some(40)));
+    r.backend
+        .set_report(a, with(ProgramState::Blocked, Some(30)));
+    tick_away(&mut r);
+    let items = r.core.activity_items();
+    let item = |id| items.iter().find(|i| i.session == id).unwrap();
+    assert_eq!(item(b).status, PaneStatus::Running);
+    assert_eq!(item(b).progress, Some(40));
+    assert_eq!(item(a).status, PaneStatus::Waiting);
+    assert_eq!(item(a).progress, None, "only a Running mark is a pie");
+    let rows = r.core.activity_list(0.0);
+    let row = rows.iter().find(|row| row.item.session == b).unwrap();
+    assert_eq!(row.item.progress, Some(40), "the row carries it");
+    // No progress reported: none (the spinner).
+    r.backend.set_report(b, with(ProgramState::Working, None));
+    tick_away(&mut r);
+    let items = r.core.activity_items();
+    assert_eq!(
+        items.iter().find(|i| i.session == b).unwrap().progress,
+        None
+    );
+}
+
 #[test]
 fn idle_panes_are_not_listed() {
     let mut r = Rig::new();

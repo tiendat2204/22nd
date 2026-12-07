@@ -31,6 +31,8 @@ pub struct ActivityItem {
     pub msg: Option<String>,
     /// When the pane entered this state (same clock as `now` in [`activity_rows`]), seconds.
     pub since: Option<f64>,
+    /// A Running program's progress (0–100): its mark is the pie, as its tab's (G37).
+    pub progress: Option<u8>,
 }
 
 /// An [`ActivityItem`] with its age text.
@@ -162,6 +164,7 @@ impl WorkspaceCore {
                         status: att.status,
                         msg: att.msg.filter(|m| !m.is_empty()),
                         since: att.since,
+                        progress: att.progress.filter(|_| att.status == PaneStatus::Running),
                     });
                 }
             }
@@ -246,6 +249,7 @@ mod tests {
             status,
             msg: None,
             since,
+            progress: None,
         }
     }
 
