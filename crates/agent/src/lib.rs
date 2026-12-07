@@ -3,6 +3,7 @@
 //! info only; never from agent config or credentials.
 
 pub mod detector;
+pub mod hook;
 pub mod probe;
 pub mod proc_start;
 
