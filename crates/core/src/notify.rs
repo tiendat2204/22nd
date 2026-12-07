@@ -94,6 +94,19 @@ pub struct PhaseFact {
     pub msg: Option<String>,
 }
 
+/// One terminal notice (OSC 9 / 777) as the glue needs it (`WorkspaceCore::poll_program`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoticeFact {
+    pub id: SessionId,
+    pub worktree: String,
+    /// The notification's title: the pane's name and its worktree's.
+    pub label: String,
+    /// The agent the pane runs now (`None`: a plain shell, dropped under `osc_notify` Agents).
+    pub kind: Option<AgentKind>,
+    /// The notice's text (OSC 777's title and body, or OSC 9's body).
+    pub text: String,
+}
+
 /// The reported phase already ended the turn the detector's WAIT is about.
 fn covers_turn(p: Option<Phase>) -> bool {
     matches!(p, Some(Phase::Done | Phase::Blocked | Phase::Error))
@@ -338,6 +351,8 @@ pub struct NotifyGlue {
     sounds: Vec<Phase>,
     /// `Features::program_status`: phases and the matrix apply.
     program: bool,
+    /// `Features::osc_notices`: terminal notices are announced.
+    osc: bool,
 }
 
 impl NotifyGlue {
@@ -387,6 +402,7 @@ impl NotifyGlue {
             last_phase_ctx: None,
             sounds: Vec::new(),
             program: false,
+            osc: false,
         }
     }
 
@@ -456,6 +472,7 @@ impl NotifyGlue {
     /// app): the policy's rules as before, and nothing the phases kept survives.
     pub fn set_features(&mut self, f: &Features) {
         self.program = f.program_status;
+        self.osc = f.osc_notices;
         self.policy.set_matrix(f.program_status);
         if !f.program_status {
             let ids: Vec<SessionId> = self.phases.keys().copied().collect();
@@ -612,6 +629,42 @@ impl NotifyGlue {
         }
         self.deliver(now, out);
         self.policy.next_deadline(ctx)
+    }
+
+    /// Terminal notices (OSC 9 / 777, from `WorkspaceCore::poll_program`), announced through
+    /// the policy's notice rules: `osc_notify` (Off, Agents: only panes running an agent,
+    /// All), the switches, the watched pane dropped, and the rate limits (one per session per
+    /// 10 s, six a minute in all). A no-op unless [`Self::set_features`] turned
+    /// `osc_notices` on.
+    pub fn notices(
+        &mut self,
+        now: Instant,
+        facts: Vec<NoticeFact>,
+        focused_session: Option<SessionId>,
+        window_focused: bool,
+    ) {
+        if !self.osc {
+            return;
+        }
+        let ctx = Context {
+            focused_session,
+            window_focused,
+        };
+        let mut out = Vec::new();
+        for f in facts {
+            out.extend(self.policy.observe(
+                now,
+                Event::Notice {
+                    session: f.id,
+                    worktree: f.worktree,
+                    label: f.label,
+                    kind: f.kind,
+                    text: f.text,
+                },
+                ctx,
+            ));
+        }
+        self.deliver(now, out);
     }
 
     /// Queue `out` for delivery, and their sounds. A sound is queued for every notification
