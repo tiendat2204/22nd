@@ -31,7 +31,10 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
 };
 use twenty2nd_core::jobs::Jobs;
-use twenty2nd_core::models::diff::{split_path, DiffDoc, DiffSource, DiffState, Doc, Files, Row};
+use twenty2nd_core::models::diff::{
+    counts, plate_ink, split_path, status_fill, status_letter, DiffDoc, DiffSource, DiffState, Doc,
+    Files, Row,
+};
 use twenty2nd_design::fonts::{chrome_size, ui_text_size};
 use twenty2nd_design::theme::{t, Theme};
 use twenty2nd_design::tokens::{
@@ -617,29 +620,6 @@ fn rows_total(doc: &DiffDoc) -> usize {
     doc.rows.len() + usize::from(doc.truncated) + usize::from(doc.rows.is_empty())
 }
 
-/// The status plate's letter.
-pub fn status_letter(status: &FileStatus) -> &'static str {
-    match status {
-        FileStatus::Added => "A",
-        FileStatus::Modified => "M",
-        FileStatus::Deleted => "D",
-        FileStatus::Renamed { .. } => "R",
-        FileStatus::Untracked => "?",
-    }
-}
-
-/// `+N −N` (or `bin`).
-pub fn counts_text(file: &ChangedFile) -> Vec<String> {
-    if file.binary {
-        vec!["bin".into()]
-    } else {
-        vec![
-            format!("+{}", file.insertions),
-            format!("−{}", file.deletions),
-        ]
-    }
-}
-
 /// The directory and name of `path` fitted in `room` characters: the name stays whole, the
 /// directory loses its start (`…/b/`).
 pub fn fit_path(path: &str, room: usize) -> (String, String) {
@@ -662,34 +642,9 @@ pub fn fit_path(path: &str, room: usize) -> (String, String) {
     (dir, name.to_owned())
 }
 
-/// A per-file count's colour, as egui's `paint_counts`: `+N` running, `−N` error (zero too).
-pub fn count_color(added: bool, _n: u32, theme: &Theme) -> Rgba {
-    if added {
-        theme.running
-    } else {
-        theme.error
-    }
-}
-
 /// The header's `n files +N −N`: one `dim` run, as egui's header.
 pub fn summary_color(theme: &Theme) -> Rgba {
     theme.dim
-}
-
-/// A status plate's fill, as egui's `status_look`.
-pub fn status_fill(status: &FileStatus, theme: &Theme) -> Rgba {
-    match status {
-        FileStatus::Added => theme.running,
-        FileStatus::Modified => theme.waiting,
-        FileStatus::Deleted => theme.error,
-        FileStatus::Renamed { .. } => theme.fg,
-        FileStatus::Untracked => theme.dim,
-    }
-}
-
-/// The letter's colour on its plate: the theme's ink on the fill (egui's `ink_on`).
-pub fn plate_ink(status: &FileStatus, theme: &Theme) -> Rgba {
-    theme.ink_on(status_fill(status, theme))
 }
 
 /// Every status, for the contrast pairs.
@@ -763,21 +718,14 @@ fn path_and_counts(file: &ChangedFile, lead: Option<String>, theme: &Theme) -> (
                 .text_color(hsla(theme.fg))
                 .child(SharedString::from(name)),
         );
-    let counts = counts_text(file);
-    texts.extend(counts.iter().cloned());
+    let counts = counts(file, theme);
+    texts.extend(counts.iter().map(|(s, _)| s.clone()));
     let mut c = div()
         .flex_none()
         .flex()
         .gap(px(8.))
         .text_size(px(chrome_size(FONT_STATUS_SIZE, ui_text_size())));
-    for (i, s) in counts.into_iter().enumerate() {
-        let color = if file.binary {
-            theme.faint
-        } else if i == 0 {
-            count_color(true, file.insertions, theme)
-        } else {
-            count_color(false, file.deletions, theme)
-        };
+    for (s, color) in counts {
         c = c.child(div().text_color(hsla(color)).child(SharedString::from(s)));
     }
     let row = div()
@@ -989,8 +937,8 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
             theme.surface,
         ),
     ] {
-        out.push((added, count_color(true, 1, theme), fill));
-        out.push((deleted, count_color(false, 1, theme), fill));
+        out.push((added, theme.running, fill));
+        out.push((deleted, theme.error, fill));
     }
     // Each status letter on its own plate (opaque: the row fill never shows through).
     for (name, status) in &STATUSES {
@@ -1003,28 +951,12 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
 mod tests {
     use super::*;
 
-    /// The owner's UX1 ruling: plates, letters and counts as egui's CHANGES view
-    /// (`crates/app/src/diff_view.rs`: `status_look`, `paint_plate`, `paint_counts`, the
-    /// header's summary in `dim`).
+    /// The owner's UX1 ruling: the header's summary in `dim` (plates and counts come from core,
+    /// shared with egui).
     #[test]
-    fn colours_follow_egui() {
+    fn summary_is_dim() {
         use twenty2nd_design::theme::{dark, light};
         for theme in [dark(), light()] {
-            let egui = [
-                (FileStatus::Added, theme.running),
-                (FileStatus::Modified, theme.waiting),
-                (FileStatus::Deleted, theme.error),
-                (FileStatus::Renamed { from: "a".into() }, theme.fg),
-                (FileStatus::Untracked, theme.dim),
-            ];
-            for (status, fill) in egui {
-                assert_eq!(status_fill(&status, theme), fill, "{status:?}");
-                assert_eq!(plate_ink(&status, theme), theme.ink_on(fill), "{status:?}");
-            }
-            for n in [0, 3] {
-                assert_eq!(count_color(true, n, theme), theme.running);
-                assert_eq!(count_color(false, n, theme), theme.error);
-            }
             assert_eq!(summary_color(theme), theme.dim);
         }
     }
@@ -1034,22 +966,5 @@ mod tests {
         assert_eq!(fit_path("src/a/b.rs", 40), ("src/a/".into(), "b.rs".into()));
         assert_eq!(fit_path("src/abc/b.rs", 8), ("…bc/".into(), "b.rs".into()));
         assert_eq!(fit_path("src/abc/b.rs", 4), ("".into(), "b.rs".into()));
-    }
-
-    #[test]
-    fn statuses_have_their_letters_and_counts_are_text() {
-        assert_eq!(status_letter(&FileStatus::Untracked), "?");
-        let f = ChangedFile {
-            path: "a".into(),
-            status: FileStatus::Modified,
-            insertions: 2,
-            deletions: 1,
-            binary: false,
-        };
-        assert_eq!(counts_text(&f), ["+2", "−1"]);
-        assert_eq!(
-            counts_text(&ChangedFile { binary: true, ..f }),
-            ["bin".to_owned()]
-        );
     }
 }

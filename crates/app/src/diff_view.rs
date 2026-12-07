@@ -14,9 +14,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Key, Layout, Rect, Sense, UiBuilder};
-use twenty2nd_core::models::diff::{split_path, DiffState, Doc, Files};
+use twenty2nd_core::models::diff::{
+    counts, plate_ink, split_path, status_fill, status_letter, DiffState, Doc, Files,
+};
 use twenty2nd_core::models::measure::fit_left_by;
 use twenty2nd_git::diff::{ChangedFile, FileStatus, LineKind};
+use twenty2nd_ui::color::c32;
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::paint::{hatch_clipped, hline, vline};
 use twenty2nd_ui::tokens::{
@@ -310,19 +313,8 @@ fn centered_plate(painter: &egui::Painter, area: Rect, text: &str) {
     painter.galley(plate.center() - galley.size() / 2.0, galley, t().dim);
 }
 
-/// Letter and colour of a status plate.
-fn status_look(status: &FileStatus) -> (&'static str, Color32) {
-    match status {
-        FileStatus::Added => ("A", t().running),
-        FileStatus::Modified => ("M", t().waiting),
-        FileStatus::Deleted => ("D", t().error),
-        FileStatus::Renamed { .. } => ("R", t().fg),
-        FileStatus::Untracked => ("?", t().dim),
-    }
-}
-
 fn paint_plate(painter: &egui::Painter, at: egui::Pos2, status: &FileStatus) {
-    let (letter, color) = status_look(status);
+    let (letter, color) = (status_letter(status), c32(status_fill(status, t().src)));
     let rect = Rect::from_min_size(at, vec2(PLATE, PLATE));
     painter.rect_filled(rect, 0.0, color);
     painter.text(
@@ -330,36 +322,28 @@ fn paint_plate(painter: &egui::Painter, at: egui::Pos2, status: &FileStatus) {
         Align2::CENTER_CENTER,
         letter,
         fonts::strong(twenty2nd_ui::tokens::FONT_CAP_SIZE),
-        t().ink_on(color),
+        c32(plate_ink(status, t().src)),
     );
 }
 
 /// `+N` and `−N` right-aligned at `right`; returns the left edge used.
 fn paint_counts(painter: &egui::Painter, right: f32, y: f32, file: &ChangedFile) -> f32 {
     let font = fonts::status();
-    if file.binary {
-        return painter
-            .text(pos2(right, y), Align2::RIGHT_CENTER, "bin", font, t().faint)
+    let mut left = right;
+    for (i, (text, color)) in counts(file, t().src).into_iter().rev().enumerate() {
+        let x = if i == 0 { right } else { left - 8.0 };
+        left = painter
+            .text(
+                pos2(x, y),
+                Align2::RIGHT_CENTER,
+                text,
+                font.clone(),
+                c32(color),
+            )
             .min
             .x;
     }
-    let del = painter.text(
-        pos2(right, y),
-        Align2::RIGHT_CENTER,
-        format!("−{}", file.deletions),
-        font.clone(),
-        t().error,
-    );
-    painter
-        .text(
-            pos2(del.min.x - 8.0, y),
-            Align2::RIGHT_CENTER,
-            format!("+{}", file.insertions),
-            font,
-            t().running,
-        )
-        .min
-        .x
+    left
 }
 
 fn paint_path(painter: &egui::Painter, left: f32, right: f32, y: f32, file: &ChangedFile) {
