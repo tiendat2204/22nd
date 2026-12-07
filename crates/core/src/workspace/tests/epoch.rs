@@ -2,6 +2,8 @@
 //! `WorkspaceCore::tick` (the `workspace_view`, `group_tests` and `fix_tests` twins).
 
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -859,29 +861,54 @@ fn old_epoch_ids_never_bound() {
     );
 }
 
-/// Blocks the accounts install of `launch_waits_for_the_account_shims` until set.
+/// Opens an install gate when dropped (also when the test panics, so the install thread
+/// never spins on).
 #[cfg(unix)]
-static INSTALL_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct Release(&'static AtomicBool);
 
 #[cfg(unix)]
-#[test]
-fn launch_waits_for_the_account_shims() {
-    use std::sync::atomic::Ordering;
-    let t = RealTree::new();
-    let (_home_dir, home) = super::rig::temp_accounts();
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn wait_for(go: &AtomicBool) {
+    while !go.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Accounts whose install runs `install` (one that waits on a gate), and the temp home.
+#[cfg(unix)]
+fn gated_accounts(
+    install: fn(&twenty2nd_accounts::AccountsHome) -> Result<(), twenty2nd_accounts::AccountError>,
+) -> (tempfile::TempDir, super::rig::RigAccounts) {
+    let (home_dir, home) = super::rig::temp_accounts();
     let accounts = super::rig::RigAccounts {
         home,
         startup: crate::accounts::panel::Startup {
-            install: |h| {
-                while !INSTALL_GO.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                twenty2nd_accounts::AccountsHome::install(h)
-            },
+            install,
             ..Default::default()
         },
         login_path: None,
     };
+    (home_dir, accounts)
+}
+
+#[cfg(unix)]
+static INSTALL_GO: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+#[test]
+fn launch_waits_for_the_account_shims() {
+    let go = Release(&INSTALL_GO);
+    let t = RealTree::new();
+    let (_home_dir, accounts) = gated_accounts(|h| {
+        wait_for(&INSTALL_GO);
+        twenty2nd_accounts::AccountsHome::install(h)
+    });
     let (app_x, layout_path) = (t.app_x.clone(), std::cell::RefCell::new(None));
     let mut r = rig_featured(t.ws(), Some(accounts), rebuild_on(), |path, _| {
         let mut layout = LayoutFile {
@@ -911,7 +938,7 @@ fn launch_waits_for_the_account_shims() {
         std::fs::read(layout_path.borrow().as_ref().unwrap()).unwrap(),
         saved
     );
-    INSTALL_GO.store(true, Ordering::SeqCst);
+    drop(go);
     let r = Rig::started(r);
     // One shell: the rebuilt pane (the plain start opened none beside it), with the shims.
     assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap()]);
@@ -922,6 +949,113 @@ fn launch_waits_for_the_account_shims() {
         .iter()
         .any(|(k, _)| k == "ZDOTDIR" || k == "TWENTY2ND_SHIM_DIR"));
     assert_eq!(panes_of(&r, t.app_x.to_str().unwrap()).len(), 1);
+}
+
+#[cfg(unix)]
+static EPOCH_GO: AtomicBool = AtomicBool::new(false);
+
+/// The daemon goes away while a launch rebuild waits for the shims, and a new one is up by
+/// the time they settle: the saved tree is rebuilt once, no interim shell is started and
+/// thrown away.
+#[cfg(unix)]
+#[test]
+fn new_epoch_while_a_launch_rebuild_is_due_rebuilds_the_saved_tree() {
+    let go = Release(&EPOCH_GO);
+    let t = RealTree::new();
+    let (_home_dir, accounts) = gated_accounts(|h| {
+        wait_for(&EPOCH_GO);
+        twenty2nd_accounts::AccountsHome::install(h)
+    });
+    let app_x = t.app_x.clone();
+    let mut r = rig_featured(t.ws(), Some(accounts), rebuild_on(), |path, _| {
+        let mut layout = LayoutFile {
+            epoch: Some(7),
+            selected: Some(app_x.clone()),
+            ..LayoutFile::default()
+        };
+        let mut tab = Tab::new(layout.alloc_pane(), 1);
+        let p2 = layout.alloc_pane();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        assert!(tab.split(
+            crate::workspace::panes::Dir::Right,
+            p2,
+            2,
+            area,
+            vec2(10.0, 10.0)
+        ));
+        layout
+            .worktrees
+            .insert(app_x.clone(), WorktreeTabs::single(vec![tab], 0));
+        layout::save(path, &layout).unwrap();
+    });
+    r.until(|c| c.snapshot.loaded);
+    assert!(r.core.rebuild.is_due());
+    // The daemon goes away; the shims settle while the epoch is unknown.
+    r.backend.restart_daemon();
+    r.until(|c| c.epoch_pending);
+    drop(go);
+    r.until(|c| c.accounts.settled());
+    assert!(r.core.rebuild.is_due());
+    r.backend.set_epoch(Some(2));
+    let r = Rig::started(r);
+    let app_x = t.app_x.to_str().unwrap();
+    assert_eq!(spawns_since(&r, 0), vec![app_x; 2]);
+    assert!(r.kills().is_empty(), "a shell was started and thrown away");
+    let tab = r.core.layout.worktrees[&t.app_x]
+        .tabs()
+        .next()
+        .unwrap()
+        .clone();
+    let panes: Vec<u64> = tab.leaves().iter().map(|(p, _)| p.0).collect();
+    assert_eq!(panes, vec![1, 2]);
+    assert!(tab.leaves().iter().all(|(_, s)| !is_provisional(*s)));
+}
+
+#[cfg(unix)]
+static GONE_GO: AtomicBool = AtomicBool::new(false);
+
+/// A restart defers its rebuild (shims not settled yet) and the worktree's directory is gone
+/// by the time they settle: today's restart fallback, a message and one fresh tab.
+#[cfg(unix)]
+#[test]
+fn deferred_rebuild_with_nothing_left_falls_back_to_a_fresh_tab() {
+    let go = Release(&GONE_GO);
+    let t = RealTree::new();
+    let (_home_dir, accounts) = gated_accounts(|h| {
+        wait_for(&GONE_GO);
+        twenty2nd_accounts::AccountsHome::install(h)
+    });
+    let app_x = t.app_x.clone();
+    let mut r = rig_featured(t.ws(), Some(accounts), rebuild_on(), |path, backend| {
+        // Saved under the running daemon (epoch 1): bound as is, nothing due at launch.
+        let mut layout = LayoutFile {
+            epoch: Some(1),
+            selected: Some(app_x.clone()),
+            ..LayoutFile::default()
+        };
+        let pane = layout.alloc_pane();
+        layout.worktrees.insert(
+            app_x.clone(),
+            WorktreeTabs::single(vec![Tab::new(pane, 1)], 0),
+        );
+        layout::save(path, &layout).unwrap();
+        *lock(&backend.next) = 1;
+        backend.add_session(shell(1, app_x.to_str().unwrap()));
+    });
+    r.until(|c| c.snapshot.loaded);
+    assert!(!r.core.rebuild.is_due());
+    let mark = restart(&mut r, 100, &[]);
+    assert!(r.core.rebuild.is_due());
+    std::fs::remove_dir_all(&t.app_x).unwrap();
+    drop(go);
+    let r = Rig::started(r);
+    let app_x = t.app_x.to_str().unwrap();
+    assert_eq!(spawns_since(&r, mark), vec![app_x]);
+    assert_eq!(panes_of(&r, app_x).len(), 1);
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some("the daemon restarted: earlier terminals are gone")
+    );
 }
 
 #[test]

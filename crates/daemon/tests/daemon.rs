@@ -1475,3 +1475,147 @@ fn hook_subcommand_with_a_non_socket_path_is_silent() {
     }
     assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
 }
+
+// ---------------------------------------------------------------------------------------
+// S7: program reports and notices
+
+/// A session that asked for hooks (`TWENTY2ND_AGENT_HOOKS` in its env) has the hook socket
+/// and token in its environment; print them so the test can play the hook.
+fn hooked_session(c: &mut Client) -> (SessionId, String, String) {
+    let mut s =
+        sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET]\"; echo \"T=[$TWENTY2ND_HOOK_TOKEN]\"; exec cat");
+    s.command.env.push((
+        "TWENTY2ND_AGENT_HOOKS".into(),
+        "/x/claude-settings.json".into(),
+    ));
+    let id = c.spawn(s, SIZE);
+    c.attach(id);
+    c.wait_screen(id, "token printed", |s| row_text(s, 1).ends_with(']'));
+    let scr = c.screen(id).unwrap();
+    let field = |row: usize| {
+        let t = row_text(scr, row);
+        t[3..t.len() - 1].to_owned()
+    };
+    (id, field(0), field(1))
+}
+
+fn wait_report(c: &mut Client, id: SessionId) -> twenty2nd_proto::SessionReport {
+    c.wait_for("Report", |m| match m {
+        DaemonMsg::Report { session, report } if *session == id => Some(report.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn client_sees_report_after_attach_and_change() {
+    use twenty2nd_client::hook::send_report;
+    use twenty2nd_proto::{BlockKind, HookToken, ProgramState};
+
+    let d = Daemon::start();
+    let mut a = d.client();
+    let (id, socket, hex) = hooked_session(&mut a);
+    assert_eq!(PathBuf::from(&socket), d.paths().socket());
+    let token = HookToken::from_hex(&hex).expect("32 hex digits");
+
+    // A session that did not ask for hooks gets neither variable.
+    let plain = a.spawn(
+        sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET] T=[$TWENTY2ND_HOOK_TOKEN]\"; exec cat"),
+        SIZE,
+    );
+    a.attach(plain);
+    a.wait_screen(plain, "plain env", |s| row_text(s, 0) == "S=[] T=[]");
+
+    // Change: the hook's report reaches the attached client.
+    send_report(
+        socket.as_ref(),
+        &token,
+        "state=working:app=claude",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let r = wait_report(&mut a, id);
+    let p = r.program.expect("program");
+    assert_eq!(p.state, ProgramState::Working);
+    assert_eq!(p.app.as_deref(), Some("claude"));
+
+    // Attach: a second client gets the latest report at once, after it knows the session.
+    let mut b = d.client();
+    let listed = b.list();
+    assert!(listed.iter().any(|s| s.id == id));
+    b.attach(id);
+    assert_eq!(
+        wait_report(&mut b, id).program.map(|p| p.state),
+        Some(ProgramState::Working)
+    );
+
+    // A third client that only lists, never attaches: reports go to every client.
+    let mut lister = d.client();
+    assert!(lister.list().iter().any(|s| s.id == id));
+
+    // Another change reaches all three.
+    send_report(
+        socket.as_ref(),
+        &token,
+        "state=blocked:kind=permission:msg=QWxsb3cgQmFzaD8=",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    for c in [&mut a, &mut b, &mut lister] {
+        // An earlier report may still be in flight (a report is the latest when it was sent).
+        let p = c.wait_for("Blocked report", |m| match m {
+            DaemonMsg::Report { session, report } if *session == id => report
+                .program
+                .clone()
+                .filter(|p| p.state == ProgramState::Blocked),
+            _ => None,
+        });
+        assert_eq!(p.kind, Some(BlockKind::Permission));
+        assert_eq!(p.msg.as_deref(), Some("Allow Bash?"));
+    }
+
+    // A wrong token changes nothing.
+    send_report(
+        socket.as_ref(),
+        &HookToken::from_bytes([7; 16]),
+        "state=done",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let stray = a.drain(Duration::from_millis(600));
+    assert!(
+        !stray
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::Report { session, .. } if *session == id)),
+        "{stray:?}"
+    );
+    assert_eq!(a.list().len(), 2);
+}
+
+/// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients, bounded.
+#[test]
+fn terminal_report_and_notices_reach_client_bounded() {
+    use twenty2nd_proto::ProgramState;
+
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(
+        sh("printf '\\033]7501;state=working\\033\\\\'; \
+            i=0; while [ $i -lt 20 ]; do printf '\\033]9;n%s\\007' $i; i=$((i+1)); done; \
+            exec cat"),
+        SIZE,
+    );
+    c.attach(id);
+    let msgs = c.drain(Duration::from_secs(2));
+    let working = msgs.iter().any(|m| {
+        matches!(m, DaemonMsg::Report { session, report }
+            if *session == id
+                && report.program.as_ref().map(|p| p.state) == Some(ProgramState::Working))
+    });
+    assert!(working, "no Working report: {msgs:?}");
+    let notices = msgs
+        .iter()
+        .filter(|m| matches!(m, DaemonMsg::Notice { session, .. } if *session == id))
+        .count();
+    // The session keeps at most 8, a connection queues at most 8.
+    assert!((1..=8).contains(&notices), "{notices}");
+}
