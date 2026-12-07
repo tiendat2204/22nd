@@ -4,6 +4,8 @@
 pub mod backend;
 #[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
+pub mod hook;
 pub mod in_process;
 pub mod reports;
 pub mod workspace;
