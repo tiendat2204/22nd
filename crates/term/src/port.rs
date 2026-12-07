@@ -183,6 +183,9 @@ pub struct PortSession<P: PtyPort> {
 impl<P: PtyPort> PortSession<P> {
     /// Run the session on `port`, whose child was just spawned at `size` (clamped as on Unix).
     /// On error the port is terminated and closed, as on drop.
+    ///
+    /// Always alacritty: Ghostty is macOS only (owner decision 2), so a port session never
+    /// asks [`engine_for_new_sessions`](crate::engine_for_new_sessions).
     pub(crate) fn start(mut port: P, size: Size) -> anyhow::Result<Self> {
         let size = normalize(size);
         let split = port.split().context("split pty port");

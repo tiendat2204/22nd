@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use std::time::{Duration, Instant};
 
-use twenty2nd_term::{palette, CommandSpec, Rgb, Screen, Session, Size};
+use twenty2nd_term::{palette, CommandSpec, EngineKind, Rgb, Screen, Session, Size};
 
 /// How long a wait may take. Generous: it only matters when the condition never comes, and a
 /// loaded machine can delay a PTY child by seconds.
@@ -293,5 +293,11 @@ fn scrollback_keeps_five_thousand_lines() {
     );
     s.scroll(100_000);
     let scr = s.screen();
-    assert_eq!(scr.display_offset, 5000, "history kept");
+    let kept = scr.display_offset;
+    assert_eq!(kept, s.history_size(), "scrolled to the top");
+    match s.engine() {
+        EngineKind::Alacritty => assert_eq!(kept, 5000, "history kept"),
+        // Ghostty trims history in whole pages (spike: a 5000-line limit kept 4813 lines).
+        EngineKind::Ghostty => assert!((4000..=5000).contains(&kept), "history kept: {kept}"),
+    }
 }

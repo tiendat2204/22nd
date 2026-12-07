@@ -321,8 +321,10 @@ pub struct Session {
 
 impl Session {
     /// Spawn `cmd` on a new PTY of `size` (clamped to at least 2x1) and start reading its output.
+    /// The terminal runs the engine [`engine_for_new_sessions`](crate::engine_for_new_sessions)
+    /// picks.
     pub fn spawn(cmd: CommandSpec, size: Size) -> anyhow::Result<Session> {
-        Session::spawn_on(cmd, size, EngineKind::Alacritty)
+        Session::spawn_on(cmd, size, crate::engine_for_new_sessions())
     }
 
     /// [`spawn`](Self::spawn) on the engine `kind`.
@@ -1261,6 +1263,107 @@ mod tests {
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     }
 
+    /// GE9 (before `TWENTY2ND_ENGINE=ghostty` is offered): a Ghostty session works end to end
+    /// through the public session API: screen, history (scroll, search, rows-scrolled count)
+    /// and export (freeze, then adopt on Ghostty with all of it intact).
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    #[test]
+    fn ghostty_session_screen_history_and_export_work() {
+        fn row(s: &Session, r: usize) -> String {
+            let scr = s.screen();
+            let cols = scr.size.cols as usize;
+            scr.cells[r * cols..(r + 1) * cols]
+                .iter()
+                .filter(|c| !c.wide_spacer)
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        }
+        fn hits(s: &Session, q: &str) -> Vec<Match> {
+            let mut m = s.search(q, SearchOpts::default());
+            m.sort_by_key(|m| m.line);
+            m
+        }
+        let s = Session::spawn_on(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r"seq 1 200; printf '\033[31mEND\033[0m'; read -r x; printf 'got:%s' $x; read -r x"
+                        .into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+            EngineKind::Ghostty,
+        )
+        .expect("spawn on ghostty");
+        assert_eq!(s.engine(), EngineKind::Ghostty);
+        let pid = s.pid().expect("pid");
+        wait_until("END", || row(&s, 23) == "END");
+
+        // Screen: the last 23 numbers, then END in red.
+        let scr = s.screen();
+        assert_eq!(row(&s, 0), "178");
+        assert_eq!(row(&s, 22), "200");
+        assert_eq!(scr.cells[23 * 80].fg, crate::palette::ANSI[1]);
+        assert_eq!(scr.display_offset, 0);
+        assert!(!scr.alt_screen);
+
+        // History: 201 rows used, 24 on screen.
+        assert_eq!(s.history_size(), 177);
+        assert_eq!(s.scrolled_rows(), 177);
+        assert_eq!(s.screen_counted().1, 177);
+        s.scroll(1000);
+        assert_eq!(s.screen().display_offset, 177);
+        assert_eq!(row(&s, 0), "1");
+        s.scroll(-1000);
+        assert_eq!(s.screen().display_offset, 0);
+        assert_eq!(row(&s, 0), "178");
+        // Search reads history rows: "42" (row 41) and "142" (row 141), 177 rows up.
+        let m = |line, col_start, col_end| Match {
+            line,
+            col_start,
+            col_end,
+            end_line: line,
+        };
+        assert_eq!(hits(&s, "42"), vec![m(-136, 0, 2), m(-36, 1, 3)]);
+        assert_eq!(hits(&s, "END"), vec![m(23, 0, 3)]);
+        s.scroll_to(-136);
+        assert!(
+            s.screen().display_offset > 0,
+            "scroll_to moved into history"
+        );
+        let before_scroll = s.screen().display_offset;
+        s.scroll(-1000);
+
+        // Export: freeze and adopt keep the engine, the screen, the history and the count.
+        let before = s.screen();
+        let frozen = s.freeze().expect("freeze");
+        assert_eq!(frozen.state_error, None);
+        assert_eq!(state::engine_of(&frozen.state), Some(EngineKind::Ghostty));
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.state_restore_error(), None);
+        assert_eq!(a.engine(), EngineKind::Ghostty);
+        assert_eq!(a.screen(), before);
+        assert_eq!(a.history_size(), 177);
+        assert_eq!(a.scrolled_rows(), 177);
+        assert_eq!(hits(&a, "42"), vec![m(-136, 0, 2), m(-36, 1, 3)]);
+        a.scroll_to(-136);
+        assert_eq!(a.screen().display_offset, before_scroll);
+        a.scroll(-1000);
+        a.write(b"yo\n").unwrap();
+        wait_until("the child's reply", || {
+            (0..24).any(|r| row(&a, r).contains("got:yo"))
+        });
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
     #[test]
     fn report_gen_bumps_only_on_change() {
         let s = sh(
@@ -1537,7 +1640,9 @@ mod tests {
         }
 
         /// The scrollback size is read once per process: `body` runs in a child test process
-        /// (the test `name` run again) with `TWENTY2ND_SCROLLBACK_LINES=64`.
+        /// (the test `name` run again) with `TWENTY2ND_SCROLLBACK_LINES=64`. On alacritty:
+        /// these tests need a history trimmed to exactly 64 rows, and alacritty's uncounted
+        /// resize on the alternate screen; Ghostty trims whole pages.
         fn with_scrollback_64(name: &str, body: fn()) {
             const CHILD: &str = "TWENTY2ND_TEST_SCROLLBACK_64_CHILD";
             if std::env::var_os(CHILD).is_some() {
@@ -1549,6 +1654,7 @@ mod tests {
                 .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
                 .env("TWENTY2ND_SCROLLBACK_LINES", "64")
+                .env("TWENTY2ND_ENGINE", "alacritty")
                 .output()
                 .expect("run the child test");
             let stdout = String::from_utf8_lossy(&out.stdout);

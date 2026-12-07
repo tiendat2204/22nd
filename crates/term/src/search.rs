@@ -589,11 +589,14 @@ mod tests {
             10,
         );
         wait_done(&s);
-        assert_eq!(
-            s.history_size(),
-            crate::scrollback_lines(),
+        assert!(
+            s.scrolled_rows() > s.history_size() as u64,
             "history is full"
         );
+        if s.engine() == EngineKind::Alacritty {
+            // Ghostty trims whole pages, so it keeps somewhat fewer rows.
+            assert_eq!(s.history_size(), crate::scrollback_lines());
+        }
         let (m1, base1) = s.search_until("row5990", o(true), &|| false).unwrap();
         assert_eq!(m1.len(), 1);
         s.write(b"\n").unwrap();
