@@ -749,3 +749,62 @@ fn without_autobalance_splits_halve_and_drags_are_unmarked() {
         );
     }
 }
+
+/// Review I1 and M3 through `WorkspaceCore`: ⌘D nests, so the B | C divider of A | (B | C) is
+/// not at the root. Dragged, it stays where it is on screen when B is split, and when a
+/// session gone from the sessions poll (killed elsewhere) takes B's new neighbour away.
+#[test]
+fn autobalance_keeps_a_nested_dragged_divider_through_splits_and_the_sessions_poll() {
+    use crate::features::Features;
+    use crate::workspace::commands::lock_settings;
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        autobalance_splits: true,
+        ..Features::NONE
+    });
+    lock_settings(&r.core.settings).autobalance_splits = true;
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let body = r.core.focused_body();
+    let divider = |r: &Rig| {
+        r.tab()
+            .dividers(body)
+            .into_iter()
+            .find(|(p, _, _)| p == &[true])
+            .map(|(_, d, _)| d.min.x)
+            .unwrap()
+    };
+    let group = r.wt().focused;
+    r.core.drag_pane_divider(group, &[true], 0.7);
+    let x = divider(&r);
+    // Focus B (left of the dragged divider, now the widest pane) and split it.
+    let b = r.tab().leaves()[1].0;
+    r.core.active_tab_mut().unwrap().focused = b;
+    r.command(Command::SplitRight);
+    assert_eq!(r.tab().leaves().len(), 4);
+    assert!((divider(&r) - x).abs() < 1e-3, "{} vs {x}", divider(&r));
+    let w: Vec<f32> = r.tab().rects(body).iter().map(|(_, r)| r.width()).collect();
+    assert!(
+        (w[0] - w[1]).abs() < 1e-3 && (w[1] - w[2]).abs() < 1e-3,
+        "A, B and B' share the left part: {w:?}"
+    );
+    // B's new neighbour's session vanishes from the poll: the tab is evened again, the
+    // dragged divider still in place.
+    let gone = r.tab().leaves()[2].1;
+    let sessions: Vec<_> = r
+        .core
+        .infos
+        .values()
+        .filter(|i| i.id != gone)
+        .cloned()
+        .collect();
+    r.core.apply_sessions(sessions);
+    let tab = r.tab();
+    assert_eq!(tab.leaves().len(), 3);
+    assert!((divider(&r) - x).abs() < 1e-3);
+    let w: Vec<f32> = tab.rects(body).iter().map(|(_, r)| r.width()).collect();
+    assert!(
+        (w[0] - w[1]).abs() < 1e-3,
+        "A and B share the left part: {w:?}"
+    );
+}

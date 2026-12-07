@@ -207,11 +207,9 @@ impl Node {
         }
     }
 
-    /// Give every slot of each same-direction run an equal share; true when anything changed.
-    /// `keep_dragged` (Autobalance Splits) leaves a dragged split's ratio as it is, still
-    /// balancing inside its halves; otherwise (Balance Splits) every split is evened and its
-    /// drag mark cleared.
-    fn balance(&mut self, keep_dragged: bool) -> bool {
+    /// Give every slot of each same-direction run an equal share and clear every drag mark;
+    /// true when anything changed.
+    fn balance(&mut self) -> bool {
         let Node::Split {
             dir,
             ratio,
@@ -222,17 +220,175 @@ impl Node {
         else {
             return false;
         };
-        let mut changed = false;
-        if !(keep_dragged && *user_sized) {
-            let (na, nb) = (a.span(*dir), b.span(*dir));
-            let even = na as f32 / (na + nb) as f32;
-            changed = *ratio != even || *user_sized;
-            *ratio = even;
-            *user_sized = false;
-        }
-        let ca = a.balance(keep_dragged);
-        let cb = b.balance(keep_dragged);
+        let (na, nb) = (a.span(*dir), b.span(*dir));
+        let even = na as f32 / (na + nb) as f32;
+        let changed = *ratio != even || *user_sized;
+        *ratio = even;
+        *user_sized = false;
+        let ca = a.balance();
+        let cb = b.balance();
         changed || ca || cb
+    }
+
+    /// A split in `dir`: part of the same-direction run its parent heads.
+    fn splits_in(&self, dir: Dir) -> bool {
+        matches!(self, Node::Split { dir: d, .. } if *d == dir)
+    }
+
+    /// The slots of the `dir` run this node heads (each maximal subtree that is not a `dir`
+    /// split), in order, cut from `area` by the current ratios; and, for the divider between
+    /// slot `i` and `i + 1`, where a dragged one must stay (its place in `pins`, else where it
+    /// is now) or `None` for an undragged one.
+    fn run_slots(
+        &self,
+        dir: Dir,
+        area: Rect,
+        pins: &[Pin],
+        slots: &mut Vec<Rect>,
+        marks: &mut Vec<Option<f32>>,
+    ) {
+        match self {
+            Node::Split {
+                ratio,
+                user_sized,
+                a,
+                b,
+                ..
+            } if self.splits_in(dir) => {
+                let (ra, rb, div) = split_rect(area, dir, *ratio);
+                a.run_slots(dir, ra, pins, slots, marks);
+                marks.push(user_sized.then(|| {
+                    let (af, bf) = (a.first(), b.first());
+                    pins.iter()
+                        .find(|p| p.dir == dir && p.a.contains(&af) && p.b.contains(&bf))
+                        .map_or(along(div, dir).0, |p| p.at)
+                }));
+                b.run_slots(dir, rb, pins, slots, marks);
+            }
+            _ => slots.push(area),
+        }
+    }
+
+    /// Where each dragged divider of this subtree, laid out in `area`, is now.
+    fn pins(&self, area: Rect, out: &mut Vec<Pin>) {
+        if let Node::Split {
+            dir,
+            ratio,
+            user_sized,
+            a,
+            b,
+        } = self
+        {
+            let (ra, rb, div) = split_rect(area, *dir, *ratio);
+            if *user_sized {
+                let mut pin = Pin {
+                    dir: *dir,
+                    a: Vec::new(),
+                    b: Vec::new(),
+                    at: along(div, *dir).0,
+                };
+                pin.a.extend(leaf_ids(a));
+                pin.b.extend(leaf_ids(b));
+                out.push(pin);
+            }
+            a.pins(ra, out);
+            b.pins(rb, out);
+        }
+    }
+
+    /// The slots of the `dir` run this node heads, in order.
+    fn run_slots_mut<'s>(&'s mut self, dir: Dir, out: &mut Vec<&'s mut Node>) {
+        if !self.splits_in(dir) {
+            out.push(self);
+        } else if let Node::Split { a, b, .. } = self {
+            a.run_slots_mut(dir, out);
+            b.run_slots_mut(dir, out);
+        }
+    }
+
+    /// Even the `dir` run this node heads by slot count (as Balance Splits does), slots
+    /// untouched.
+    fn even_run(&mut self, dir: Dir) {
+        if !self.splits_in(dir) {
+            return;
+        }
+        if let Node::Split { ratio, a, b, .. } = self {
+            let (na, nb) = (a.span(dir), b.span(dir));
+            *ratio = na as f32 / (na + nb) as f32;
+            a.even_run(dir);
+            b.even_run(dir);
+        }
+    }
+
+    /// Set the ratios of the `dir` run this node heads so its slots get `sizes` (along `dir`,
+    /// in order from `next`); returns the run's extent, dividers included.
+    fn size_run(&mut self, dir: Dir, sizes: &[f32], next: &mut usize) -> f32 {
+        if !self.splits_in(dir) {
+            let w = sizes[*next];
+            *next += 1;
+            return w;
+        }
+        let Node::Split { ratio, a, b, .. } = self else {
+            unreachable!("a split in dir");
+        };
+        let wa = a.size_run(dir, sizes, next);
+        let wb = b.size_run(dir, sizes, next);
+        // `split_rect` gives `a` the share `ratio` of the extent minus the divider.
+        if wa + wb > 0.0 {
+            *ratio = wa / (wa + wb);
+        }
+        wa + DIVIDER + wb
+    }
+
+    /// Autobalance Splits for this subtree, laid out in `old` by its current ratios and in
+    /// `new` once evened. Each same-direction run is one row: a run without a dragged divider
+    /// is evened by slot count (as Balance Splits does); in a run with some, every dragged
+    /// divider keeps its place in the row (its place in `pins`, taken before a close moved
+    /// it; scaled when evening an outer row changed this row's length) and the slots between
+    /// two of them, or a dragged divider and the row's end, share that space evenly. Then
+    /// each slot is autobalanced in turn, from its old place to its new one.
+    fn autobalance(&mut self, old: Rect, new: Rect, pins: &[Pin]) {
+        let dir = match self {
+            Node::Split { dir, .. } => *dir,
+            Node::Leaf { .. } => return,
+        };
+        let (mut old_slots, mut marks) = (Vec::new(), Vec::new());
+        self.run_slots(dir, old, pins, &mut old_slots, &mut marks);
+        if marks.iter().any(Option::is_some) {
+            let sizes = pinned_sizes(dir, old, new, &marks);
+            self.size_run(dir, &sizes, &mut 0);
+        } else {
+            self.even_run(dir);
+        }
+        let mut new_slots = Vec::new();
+        self.run_slots(dir, new, &[], &mut new_slots, &mut Vec::new());
+        let mut slots = Vec::new();
+        self.run_slots_mut(dir, &mut slots);
+        for ((slot, o), n) in slots.into_iter().zip(old_slots).zip(new_slots) {
+            slot.autobalance(o, n, pins);
+        }
+    }
+
+    /// The same shape with every ratio within `eps`.
+    fn same_ratios(&self, other: &Node, eps: f32) -> bool {
+        match (self, other) {
+            (
+                Node::Split {
+                    ratio: r1,
+                    a: a1,
+                    b: b1,
+                    ..
+                },
+                Node::Split {
+                    ratio: r2,
+                    a: a2,
+                    b: b2,
+                    ..
+                },
+            ) => (r1 - r2).abs() <= eps && a1.same_ratios(a2, eps) && b1.same_ratios(b2, eps),
+            (Node::Leaf { .. }, Node::Leaf { .. }) => true,
+            _ => false,
+        }
     }
 
     /// Replace the leaf `pane` with `with(leaf)`; true when found.
@@ -247,6 +403,60 @@ impl Node {
             Node::Split { a, b, .. } => a.replace_leaf(pane, with) || b.replace_leaf(pane, with),
         }
     }
+}
+
+/// `rect`'s start and length along `dir`.
+fn along(rect: Rect, dir: Dir) -> (f32, f32) {
+    match dir {
+        Dir::Right => (rect.min.x, rect.width()),
+        Dir::Down => (rect.min.y, rect.height()),
+    }
+}
+
+/// Where a dragged divider was (`at`: its start along `dir`, on screen) and which panes were
+/// on its `a` and `b` sides, to find its split again after a close reshaped the tree: the
+/// split whose halves start with a pane of `a` and a pane of `b`.
+#[derive(Debug, Clone)]
+struct Pin {
+    dir: Dir,
+    a: Vec<PaneId>,
+    b: Vec<PaneId>,
+    at: f32,
+}
+
+fn leaf_ids(n: &Node) -> impl Iterator<Item = PaneId> {
+    let mut out = Vec::new();
+    n.leaves(&mut out);
+    out.into_iter().map(|(p, _)| p)
+}
+
+/// Slot sizes along `dir` for a run that is laid out in `old` now and goes to `new`, its
+/// dividers `marks` in order (`Some(at)`: dragged, to stay at `at` on screen, mapped from
+/// `old` to `new` when evening an outer row changed them): the slots between two dragged
+/// dividers (or one and the run's end) share that space evenly, less their dividers.
+fn pinned_sizes(dir: Dir, old: Rect, new: Rect, marks: &[Option<f32>]) -> Vec<f32> {
+    let (start, len_old) = along(old, dir);
+    let len_new = along(new, dir).1;
+    let scale = if len_old > 0.0 {
+        len_new / len_old
+    } else {
+        1.0
+    };
+    let mut sizes = Vec::with_capacity(marks.len() + 1);
+    let (mut lo, mut first) = (0.0, 0);
+    for i in 0..=marks.len() {
+        let hi = match marks.get(i) {
+            None => len_new,
+            Some(None) => continue,
+            Some(Some(at)) => ((at - start) * scale).clamp(lo, len_new),
+        };
+        let n = i + 1 - first;
+        let size = ((hi - lo - (n - 1) as f32 * DIVIDER) / n as f32).max(0.0);
+        sizes.extend(std::iter::repeat_n(size, n));
+        lo = hi + DIVIDER;
+        first = i + 1;
+    }
+    sizes
 }
 
 /// Removal result: the remaining subtree (None if it was the removed leaf), and the removed
@@ -414,15 +624,33 @@ impl Tab {
     /// range: a run of more than 10 panes gets an outer ratio under 0.1, and its first drag
     /// snaps to 0.1. An explicit reset: it evens dragged splits too and clears their marks.
     pub fn balance(&mut self) -> bool {
-        self.root.balance(false)
+        self.root.balance()
     }
 
     /// Autobalance Splits (G8, after a split or a close; Rex: "Evenly resize a tab's panes
-    /// when one opens or closes, keeping dividers you drag"): [`Tab::balance`], except a split
-    /// whose divider was dragged (`user_sized`) keeps its ratio; its halves still balance
-    /// inside. True when a ratio changed.
-    pub fn autobalance(&mut self) -> bool {
-        self.root.balance(true)
+    /// when one opens or closes, keeping dividers you drag"), for the tab laid out in `area`:
+    /// [`Tab::balance`], except that every dragged divider (`user_sized`) keeps its place on
+    /// screen and the panes between dragged dividers share their space evenly (see
+    /// `Node::autobalance`). Marks are kept. True when a ratio changed; a recomputation that
+    /// moves nothing (float noise) leaves the ratios exactly as they were.
+    pub fn autobalance(&mut self, area: Rect) -> bool {
+        let before = self.clone();
+        self.autobalance_from(&before, area)
+    }
+
+    /// [`Tab::autobalance`] after a close: each dragged divider stays where it was in
+    /// `before` (this tab before the close, in the same `area`), not where the close moved it
+    /// (the closed pane's sibling takes its space, carrying its dividers along).
+    pub fn autobalance_from(&mut self, before: &Tab, area: Rect) -> bool {
+        let mut pins = Vec::new();
+        before.root.pins(area, &mut pins);
+        let old = self.root.clone();
+        self.root.autobalance(area, area, &pins);
+        if self.root.same_ratios(&old, 1e-5) {
+            self.root = old;
+            return false;
+        }
+        true
     }
 
     /// Split Best Fit: the direction that cuts the focused pane across its longer side in
@@ -1105,7 +1333,7 @@ mod tests {
         let mut t = Tab::new(PaneId(1), 10);
         for p in 2..=3 {
             assert!(t.split(Dir::Right, PaneId(p), p * 10, area(), MIN));
-            t.autobalance();
+            t.autobalance(area());
         }
         let w = widths(&t);
         assert_eq!(w.len(), 3);
@@ -1140,11 +1368,10 @@ mod tests {
         // Split B (right of the divider) twice, the same direction: the run's other splits
         // even out, the dragged one stays at 0.3.
         assert!(t.split(Dir::Right, PaneId(3), 30, area(), MIN));
-        t.autobalance();
+        t.autobalance(area());
         assert!(t.split(Dir::Right, PaneId(4), 40, area(), MIN));
-        assert!(t.autobalance());
-        assert_eq!(ratio_at(&t, &[]), 0.3);
-        assert!(near(ratio_at(&t, &[true]), 1.0 / 3.0));
+        assert!(t.autobalance(area()));
+        assert!(near(ratio_at(&t, &[]), 0.3));
         assert!(near(ratio_at(&t, &[true, true]), 0.5));
         assert!(!marked_at(&t, &[true]), "a split made since is not marked");
         let w = widths(&t);
@@ -1152,15 +1379,15 @@ mod tests {
         // A split on the dragged split's left side: still 0.3.
         t.focused = PaneId(1);
         assert!(t.split(Dir::Down, PaneId(5), 50, area(), MIN));
-        t.autobalance();
-        assert_eq!(ratio_at(&t, &[]), 0.3);
+        t.autobalance(area());
+        assert!(near(ratio_at(&t, &[]), 0.3));
         assert!(near(ratio_at(&t, &[false]), 0.5));
         // A plain `set_ratio` (not a drag) marks nothing.
         let mut plain = Tab::new(PaneId(1), 10);
         assert!(plain.split(Dir::Right, PaneId(2), 20, area(), MIN));
         plain.set_ratio(&[], 0.3);
         assert!(!marked_at(&plain, &[]));
-        assert!(plain.autobalance());
+        assert!(plain.autobalance(area()));
         assert_eq!(ratio_at(&plain, &[]), 0.5);
     }
 
@@ -1170,13 +1397,13 @@ mod tests {
         let mut t = Tab::new(PaneId(1), 10);
         for p in 2..=4 {
             assert!(t.split(Dir::Right, PaneId(p), p * 10, area(), MIN));
-            t.autobalance();
+            t.autobalance(area());
         }
         assert!(even(&widths(&t)));
         t.close(PaneId(2)).unwrap();
         // Without the rebalance the closed pane's quarter goes to its sibling alone.
         assert!(!even(&widths(&t)), "{:?}", widths(&t));
-        assert!(t.autobalance());
+        assert!(t.autobalance(area()));
         let w = widths(&t);
         assert_eq!(w.len(), 3);
         assert!(even(&w), "{w:?}");
@@ -1203,7 +1430,7 @@ mod tests {
             marked_at(&t, &[]),
             "the surviving split is the dragged A | B"
         );
-        t.autobalance();
+        t.autobalance(area());
         assert_eq!(ratio_at(&t, &[]), 0.3);
         // The same tree, closing B instead: the dragged A | B split collapses (its mark goes
         // with it); the root keeps its own mark and ratio, A now in its top half.
@@ -1213,7 +1440,7 @@ mod tests {
         t.close(PaneId(2)).unwrap();
         assert!(matches!(t.root, Node::Split { ref a, .. } if matches!(**a, Node::Leaf { .. })));
         assert!(marked_at(&t, &[]));
-        t.autobalance();
+        t.autobalance(area());
         assert_eq!(ratio_at(&t, &[]), 0.7);
         // With the root not dragged, the new A / C is evened.
         let mut t = ab_over_c();
@@ -1221,7 +1448,7 @@ mod tests {
         t.set_ratio(&[], 0.7);
         t.close(PaneId(2)).unwrap();
         assert!(!marked_at(&t, &[]));
-        t.autobalance();
+        t.autobalance(area());
         assert_eq!(ratio_at(&t, &[]), 0.5);
     }
 
@@ -1232,7 +1459,10 @@ mod tests {
         let mut t = three();
         t.drag_ratio(&[], 0.3);
         t.drag_ratio(&[true], 0.8);
-        assert!(!t.autobalance(), "both splits dragged: nothing to even");
+        assert!(
+            !t.autobalance(area()),
+            "both splits dragged: nothing to even"
+        );
         assert!(t.balance());
         assert!(near(ratio_at(&t, &[]), 0.5));
         assert!(near(ratio_at(&t, &[true]), 0.5));
@@ -1264,5 +1494,166 @@ mod tests {
         let old: Tab = serde_json::from_str(old).unwrap();
         assert_eq!(ratio_at(&old, &[]), 0.4);
         assert!(!marked_at(&old, &[]));
+    }
+
+    /// The left edge (or top) of the divider of the split at `path`.
+    fn divider_at(t: &Tab, area: Rect, path: &[bool]) -> f32 {
+        let (_, r, dir) = t
+            .dividers(area)
+            .into_iter()
+            .find(|(p, _, _)| p == path)
+            .unwrap_or_else(|| panic!("no divider at {path:?}"));
+        match dir {
+            Dir::Right => r.min.x,
+            Dir::Down => r.min.y,
+        }
+    }
+
+    /// The width of pane `p` in `area`.
+    fn width_of(t: &Tab, area: Rect, p: u64) -> f32 {
+        t.rects(area)
+            .into_iter()
+            .find(|(q, _)| *q == PaneId(p))
+            .map(|(_, r)| r.width())
+            .unwrap()
+    }
+
+    /// Review I1: ⌘D nests, so a dragged divider is usually not at the root. A | (B | C) with
+    /// B | C dragged: splitting A leaves that divider where it was on screen, and A, A' and B
+    /// share the space left of it evenly.
+    #[test]
+    fn a_nested_dragged_divider_stays_put_when_a_pane_opens() {
+        let wide = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(1200.0, 600.0));
+        let mut t = Tab::new(PaneId(1), 10);
+        for p in 2..=3 {
+            assert!(t.split(Dir::Right, PaneId(p), p * 10, wide, MIN));
+            t.autobalance(wide);
+        }
+        t.drag_ratio(&[true], 0.3);
+        let x = divider_at(&t, wide, &[true]);
+        t.focused = PaneId(1);
+        assert!(t.split(Dir::Right, PaneId(4), 40, wide, MIN));
+        assert!(t.autobalance(wide));
+        assert!((divider_at(&t, wide, &[true]) - x).abs() < 1e-3);
+        assert!(marked_at(&t, &[true]));
+        let r = t.rects(wide);
+        let left: Vec<f32> = r[..3].iter().map(|(_, r)| r.width()).collect();
+        assert!(even(&left), "A, A' and B share the left part: {left:?}");
+        // Splitting C (right of the divider) keeps it too.
+        t.focused = PaneId(3);
+        assert!(t.split(Dir::Right, PaneId(5), 50, wide, MIN));
+        t.autobalance(wide);
+        assert!((divider_at(&t, wide, &[true]) - x).abs() < 1e-3);
+        assert!(
+            (width_of(&t, wide, 3) - width_of(&t, wide, 5)).abs() < 1e-3,
+            "C and C' share the right part"
+        );
+        // Nothing moved: a second run changes nothing.
+        let before = t.clone();
+        assert!(!t.autobalance(wide));
+        assert_eq!(t, before);
+    }
+
+    /// The close variant: in A | (B | (C | D)) with C | D dragged, closing B collapses B's
+    /// split; the dragged divider moves up the tree but stays where it was on screen.
+    #[test]
+    fn a_nested_dragged_divider_stays_put_when_a_pane_closes() {
+        let wide = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(1200.0, 600.0));
+        let mut t = Tab::new(PaneId(1), 10);
+        for p in 2..=4 {
+            assert!(t.split(Dir::Right, PaneId(p), p * 10, wide, MIN));
+            t.autobalance(wide);
+        }
+        t.drag_ratio(&[true, true], 0.7);
+        let x = divider_at(&t, wide, &[true, true]);
+        let before = t.clone();
+        t.close(PaneId(2)).unwrap();
+        assert!(marked_at(&t, &[true]), "C | D is now the root's right half");
+        assert!(
+            (divider_at(&t, wide, &[true]) - x).abs() > 50.0,
+            "the close itself moved it"
+        );
+        assert!(t.autobalance_from(&before, wide));
+        assert!((divider_at(&t, wide, &[true]) - x).abs() < 1e-3);
+        assert!(
+            (width_of(&t, wide, 1) - width_of(&t, wide, 3)).abs() < 1e-3,
+            "A and C share the space left of the divider"
+        );
+    }
+
+    /// Review I1, scenario 2: a pane next to a dragged divider is not squeezed under the
+    /// minimum by a split elsewhere (plain halving would leave it as it was).
+    #[test]
+    fn autobalance_does_not_squeeze_a_pane_beside_a_dragged_divider() {
+        let wide = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(1800.0, 600.0));
+        let min = geom::vec2(180.0, 20.0);
+        let mut t = Tab::new(PaneId(1), 10);
+        for p in 2..=3 {
+            assert!(t.split(Dir::Right, PaneId(p), p * 10, wide, min));
+            t.autobalance(wide);
+        }
+        t.drag_ratio(&[true], 0.82);
+        let c = width_of(&t, wide, 3);
+        assert!(c >= min.x, "{c}");
+        let mut plain = t.clone();
+        t.focused = PaneId(1);
+        assert!(t.split(Dir::Right, PaneId(4), 40, wide, min));
+        t.autobalance(wide);
+        plain.focused = PaneId(1);
+        assert!(plain.split(Dir::Right, PaneId(4), 40, wide, min));
+        assert!((width_of(&t, wide, 3) - c).abs() < 1e-3);
+        for (p, r) in t.rects(wide) {
+            let halved = plain
+                .rects(wide)
+                .into_iter()
+                .find(|(q, _)| *q == p)
+                .unwrap()
+                .1;
+            assert!(
+                r.width() >= min.x.min(halved.width()) - 1e-3,
+                "{p:?}: {} vs halving {}",
+                r.width(),
+                halved.width()
+            );
+        }
+    }
+
+    /// Mixed directions: (A | (B | C)) / D with B | C dragged. Splitting D sideways, or C
+    /// downwards (a cross-direction block in the dragged run), leaves the divider in place;
+    /// the top and bottom rows still share the height evenly.
+    #[test]
+    fn a_dragged_divider_stays_put_across_directions() {
+        let wide = Rect::from_min_size(geom::pos2(0.0, 0.0), geom::vec2(1200.0, 800.0));
+        let top = sp(
+            Dir::Right,
+            0.5,
+            leaf(1),
+            sp(Dir::Right, 0.5, leaf(2), leaf(3)),
+        );
+        let mut t = tab_of(sp(Dir::Down, 0.5, top, leaf(4)), 4);
+        t.autobalance(wide);
+        t.drag_ratio(&[false, true], 0.25);
+        let x = divider_at(&t, wide, &[false, true]);
+        assert!(t.split(Dir::Right, PaneId(5), 50, wide, MIN));
+        t.autobalance(wide);
+        assert!((divider_at(&t, wide, &[false, true]) - x).abs() < 1e-3);
+        assert!(near(ratio_at(&t, &[true]), 0.5), "D | E evened");
+        t.focused = PaneId(3);
+        assert!(t.split(Dir::Down, PaneId(6), 60, wide, MIN));
+        t.autobalance(wide);
+        assert!((divider_at(&t, wide, &[false, true]) - x).abs() < 1e-3);
+        assert!(near(ratio_at(&t, &[]), 0.5), "rows share the height");
+        assert!(
+            near(ratio_at(&t, &[false, true, true]), 0.5),
+            "C / F evened"
+        );
+        // A dragged Down divider in a Down run nested in a Right block: the same rule.
+        t.drag_ratio(&[false, true, true], 0.8);
+        let y = divider_at(&t, wide, &[false, true, true]);
+        t.focused = PaneId(1);
+        assert!(t.split(Dir::Right, PaneId(7), 70, wide, MIN));
+        t.autobalance(wide);
+        assert!((divider_at(&t, wide, &[false, true, true]) - y).abs() < 1e-3);
+        assert!((divider_at(&t, wide, &[false, true]) - x).abs() < 1e-3);
     }
 }

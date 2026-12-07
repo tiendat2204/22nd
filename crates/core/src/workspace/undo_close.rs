@@ -813,8 +813,9 @@ impl WorkspaceCore {
         // as for a split. A whole tab comes back with its own ratios.
         if matches!(closed, Closed::Pane { .. }) && self.autobalance_on() {
             if let Some((gid, ti)) = wt.locate_pane(pane) {
+                let area = self.tab_area(&worktree, gid);
                 if let Some(tab) = wt.group_mut(gid).and_then(|g| g.tabs.get_mut(ti)) {
-                    tab.autobalance();
+                    tab.autobalance(area);
                 }
             }
         }
