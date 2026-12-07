@@ -61,6 +61,8 @@ pub struct FakeBackend {
     pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
     /// When set, `park` and `unpark` fail (after recording the call).
     pub fail_park: Mutex<bool>,
+    /// `park` of these sessions fails (after recording the call); `unpark` is unaffected.
+    pub refuse_park: Mutex<std::collections::BTreeSet<SessionId>>,
     /// Parked sessions: hidden from `sessions`, until unparked.
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
     /// What `jump_prompt` answers.
@@ -260,7 +262,7 @@ impl Backend for FakeBackend {
 
     fn park(&self, id: SessionId, ttl: std::time::Duration) -> anyhow::Result<()> {
         self.record(Call::Park(id, ttl));
-        if *lock(&self.fail_park) {
+        if *lock(&self.fail_park) || lock(&self.refuse_park).contains(&id) {
             anyhow::bail!("park {id}: refused");
         }
         lock(&self.parked).insert(id);
