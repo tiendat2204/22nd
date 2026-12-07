@@ -357,3 +357,130 @@ fn engine_is_send() {
 fn bad_size_is_an_error_not_a_crash() {
     assert!(GhosttyEngine::new(Size { cols: 0, rows: 5 }, test_sink()).is_err());
 }
+
+// --- history, rows scrolled and rows for search (GE6) ---------------------------------------
+
+use crate::engine::conformance::{lines, row_text};
+
+#[test]
+fn clear_scan_stops_right_after_each_clear() {
+    let mut s = super::ClearScan::default();
+    assert_eq!(s.scan(b"ab\x1b[3Jcd\x1b[3J"), Some(6));
+    assert_eq!(s.scan(b"cd\x1b[3J"), Some(6));
+    assert_eq!(s.scan(b""), None);
+    assert_eq!(s.scan(b"\x1b[2J\x1b[?3J\x1b[13J\x1b[3K"), None);
+    // Split across writes: the final byte ends it.
+    assert_eq!(s.scan(b"x\x1b[3"), None);
+    assert_eq!(s.scan(b"Jx"), Some(1));
+    // Cancelled.
+    assert_eq!(s.scan(b"\x1b[3\x18J"), None);
+}
+
+/// A scrollback clear in the same write as the rows it drops: they are counted before it
+/// drops them (the write is cut right before the clear's final byte).
+#[test]
+fn rows_a_scrollback_clear_drops_in_the_same_write_are_counted() {
+    let mut e = make(20, 10);
+    let mut all = lines(0..30);
+    all.extend_from_slice(b"\x1b[H\x1bM\x1bM\x1b[3J\x1b[10;1H");
+    all.extend_from_slice(&lines(30..35));
+    e.write(&all);
+    assert_eq!(e.rows_scrolled(), 26);
+    assert_eq!(e.history_size(), 5);
+    assert_eq!(row_text(&e, 4), "line 30");
+    assert_eq!(e.scroll_epoch(), 1, "the clear, once");
+}
+
+/// Output that scrolls in the same write as an alternate-screen switch is counted, both
+/// ways; nothing scrolled on the alternate screen is.
+#[test]
+fn rows_next_to_an_alt_screen_switch_are_counted() {
+    let mut e = make(20, 6);
+    let mut enter = lines(0..30);
+    enter.extend_from_slice(b"\x1b[?1049h\x1b[Hvim\r\n\r\n");
+    e.write(&enter);
+    assert_eq!(e.rows_scrolled(), 25);
+    let mut leave = b"\r\n\r\n\r\n\r\n\r\n\r\n\x1b[?1049l".to_vec();
+    leave.extend_from_slice(&lines(30..40));
+    e.write(&leave);
+    assert_eq!(e.rows_scrolled(), 35);
+    assert_eq!(e.rows_scrolled(), e.history_size() as u64);
+    // A switch cut across writes.
+    e.write(b"\x1b[?10");
+    e.write(b"49hvim\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+    assert!(e.alt_screen());
+    assert_eq!(e.rows_scrolled(), 35);
+    assert_eq!(e.scroll_epoch(), 0);
+}
+
+/// Review Focus 5: with mode 2027 on, a ZWJ cluster is one wide cell, first code point first;
+/// its spacer is skipped; read from history like any row.
+#[test]
+fn row_reads_a_cluster_as_one_wide_cell_from_history() {
+    let mut e = make(20, 5);
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    e.write(format!("\x1b[?2027h{family}x\r\n").as_bytes());
+    e.write(&lines(0..10));
+    assert_eq!(e.rows_scrolled(), 7);
+    let line = -7;
+    let mut out = Vec::new();
+    e.row(line, &mut out);
+    let got: Vec<(char, u16, u16, bool)> = out
+        .iter()
+        .take(6)
+        .map(|r| (r.c, r.col, r.width, r.first))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ('\u{1F468}', 0, 2, true),
+            ('\u{200D}', 0, 2, false),
+            ('\u{1F469}', 0, 2, false),
+            ('\u{200D}', 0, 2, false),
+            ('\u{1F467}', 0, 2, false),
+            ('x', 2, 1, true),
+        ]
+    );
+    assert!(out.iter().all(|r| r.line == line && r.col != 1));
+    assert_eq!(out.len(), 5 + 18, "the cluster, then columns 2..20");
+    assert!(!e.wraps(line));
+    assert_eq!(row_text(&e, line - 1), "", "above history: nothing");
+}
+
+/// Controller note (GE5 review): during a synchronized-update hold the session shows the
+/// screen from before it, so the count stays where it was when the hold began (the library
+/// parses held output at once) and catches up when the hold ends.
+#[test]
+fn rows_scrolled_holds_still_during_a_synchronized_update() {
+    let cat = |parts: &[&[u8]]| parts.concat();
+    let mut e = make(20, 10);
+    e.write(&lines(0..30));
+    assert_eq!(e.rows_scrolled(), 21);
+    e.write(&cat(&[b"\x1b[?2026h", &lines(30..40)]));
+    assert!(e.sync_deadline().is_some());
+    assert_eq!(e.rows_scrolled(), 21, "held: the count at the hold's start");
+    e.write(&lines(40..45));
+    assert_eq!(e.rows_scrolled(), 21);
+    assert_eq!(e.history_size(), 36, "parsed all the same");
+    e.end_sync();
+    assert_eq!(e.rows_scrolled(), 36, "released by the deadline");
+    // Rows before the start in the same write count; released by the program.
+    e.write(&cat(&[&lines(45..47), b"\x1b[?1;2026h", &lines(47..50)]));
+    assert!(e.sync_deadline().is_some());
+    assert_eq!(e.rows_scrolled(), 38);
+    e.write(b"\x1b[?2026l");
+    assert_eq!(e.rows_scrolled(), 41);
+    // Back-to-back frames in one write: frozen at the last start.
+    e.write(&cat(&[
+        b"\x1b[?2026h",
+        &lines(50..52),
+        b"\x1b[?2026l",
+        &lines(52..54),
+        b"\x1b[?2026h",
+        &lines(54..56),
+    ]));
+    assert_eq!(e.rows_scrolled(), 45);
+    e.end_sync();
+    assert_eq!(e.rows_scrolled(), 47);
+    assert_eq!(e.scroll_epoch(), 0);
+}

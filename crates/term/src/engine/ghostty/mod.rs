@@ -56,13 +56,16 @@ pub(crate) struct GhosttyEngine {
     fx: *mut Effects,
     /// Spots `CSI 3 J` (clear the scrollback), which no callback reports.
     clears: ClearScan,
+    /// The rows-scrolled count and its tracked pins (`history.rs`).
+    count: history::Count,
 }
 
 // SAFETY: the handle has no thread affinity: libghostty-vt creates no threads, runs callbacks
 // on the calling thread, and only requires that calls on one handle never overlap. The engine
 // is not `Sync` and every use goes through `&self`/`&mut self` behind the session's `Mutex`,
 // so they cannot. `Effects` holds an `EventProxy` (`Send`) and `Cell`s (`Send`), reached only
-// from the thread currently using the engine.
+// from the thread currently using the engine. The count's tracked grid refs are handles the
+// library allocated, likewise used only by the thread holding the engine.
 unsafe impl Send for GhosttyEngine {}
 
 impl GhosttyEngine {
@@ -110,6 +113,7 @@ impl GhosttyEngine {
             t,
             fx,
             clears: ClearScan::default(),
+            count: history::Count::default(),
         };
         engine.configure()?;
         Ok(engine)
@@ -136,8 +140,10 @@ impl GhosttyEngine {
 
         // Values go by pointer; the library copies them.
         let lines: usize = crate::scrollback_lines();
-        // Its 10,000-byte default would otherwise win over the line limit.
-        let bytes: usize = usize::MAX;
+        // Its 10,000-byte default would otherwise win over the line limit. With no lines
+        // asked for, 0 bytes: the line limit alone still keeps up to a page of history, while
+        // 0 bytes "disables scrollback" (terminal.h), as alacritty does.
+        let bytes: usize = if lines == 0 { 0 } else { usize::MAX };
         self.set(
             ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
             ptr_of(&lines),
@@ -218,16 +224,10 @@ impl TermEngine for GhosttyEngine {
         EngineKind::Ghostty
     }
 
+    /// Parses in counted pieces (`history.rs`), which also moves the scroll epoch on each
+    /// scrollback clear.
     fn write(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        // SAFETY: live handle, valid slice; callbacks only queue (module docs).
-        unsafe { ffi::ghostty_terminal_vt_write(self.t, bytes.as_ptr(), bytes.len()) }
-        if self.clears.feed(bytes) {
-            // The history the count's rows lived in is gone.
-            self.lose_count();
-        }
+        history::write_counted(self, bytes);
     }
 
     /// libghostty-vt parses held output right away (the hold is only a hint to a renderer),
@@ -253,12 +253,16 @@ impl TermEngine for GhosttyEngine {
     fn resize(&mut self, size: Size) {
         let moved = size != self.size();
         let alt = self.alt_screen();
+        let line = self.cursor_line();
         // SAFETY: live handle. A zero size (never passed: sizes are normalized) is refused
         // with an error code and changes nothing.
         unsafe { ffi::ghostty_terminal_resize(self.t, size.cols, size.rows, CELL_PX, CELL_PX) };
         if moved && alt {
             // The hidden primary screen reflowed out of sight: its rows cannot be counted.
             self.lose_count();
+        } else if moved {
+            // Rows pushed into history or pulled back out of it are counted.
+            history::count_resize(self, line);
         }
     }
 
@@ -313,9 +317,8 @@ impl TermEngine for GhosttyEngine {
     }
 
     /// Bumped by a full reset (RIS) and a scrollback clear (`CSI 3 J`), which drop history,
-    /// and by a resize on the alternate screen (the hidden primary screen reflows out of
-    /// sight). GE6's count adds its own losses (a pinned row trimmed away) through
-    /// [`GhosttyEngine::lose_count`].
+    /// by a resize on the alternate screen (the hidden primary screen reflows out of sight),
+    /// and when both of the count's pins were trimmed away within one piece (`history.rs`).
     fn scroll_epoch(&self) -> u64 {
         self.effects().epoch.get()
     }
@@ -364,19 +367,17 @@ enum Scan {
 }
 
 impl ClearScan {
-    /// Feed `bytes`; true if they finish at least one `CSI 3 J`.
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        let mut hit = false;
-        let mut rest = bytes;
-        while !rest.is_empty() {
+    /// Advance over `bytes` up to the end of the first `CSI 3 J` they finish: the offset just
+    /// past its final byte (`None`: none finished, all of `bytes` consumed).
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
             if self.state == Scan::Ground {
-                match rest.iter().position(|&b| b == 0x1b) {
-                    Some(i) => rest = &rest[i..],
-                    None => break,
-                }
+                i += bytes[i..].iter().position(|&b| b == 0x1b)?;
             }
-            let b = rest[0];
-            rest = &rest[1..];
+            let b = bytes[i];
+            i += 1;
+            let mut hit = false;
             self.state = match (self.state, b) {
                 (_, 0x1b) => Scan::Esc,
                 (_, 0x18 | 0x1a) => Scan::Ground,
@@ -396,14 +397,17 @@ impl ClearScan {
                     other: true,
                 },
                 (Scan::Csi { params, len, other }, 0x40..=0x7e) => {
-                    hit |= b == b'J' && !other && len == 1 && params == u32::from(b'3');
+                    hit = b == b'J' && !other && len == 1 && params == u32::from(b'3');
                     Scan::Ground
                 }
                 (state @ Scan::Csi { .. }, _) => state,
                 _ => Scan::Ground,
             };
+            if hit {
+                return Some(i);
+            }
         }
-        hit
+        None
     }
 }
 

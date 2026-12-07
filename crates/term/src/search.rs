@@ -573,177 +573,8 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(500));
     }
 
-    fn feed(text: &str, cols: u16, rows: u16) -> SharedEngine {
-        let mut engine =
-            new_engine(EngineKind::Alacritty, Size { cols, rows }, test_sink()).expect("engine");
-        engine.write(text.as_bytes());
-        Mutex::new(engine)
-    }
-
     fn texts(m: &[Match]) -> Vec<(i32, u16, u16)> {
         m.iter().map(|m| (m.line, m.col_start, m.col_end)).collect()
-    }
-
-    #[test]
-    fn wrapped_match_on_chunk_boundary_is_found() {
-        let text = "abcdefghijKLMNOPQRST\r\n".repeat(30);
-        let t = feed(&text, 10, 8);
-        let all = search_chunked(&t, "ijKLMN", o(true), 100_000, &|| false)
-            .unwrap()
-            .0;
-        assert_eq!(all.len(), 30);
-        for rows in 1..=9 {
-            assert_eq!(
-                search_chunked(&t, "ijKLMN", o(true), rows * 10, &|| false)
-                    .unwrap()
-                    .0,
-                all,
-                "rows={rows}"
-            );
-        }
-    }
-
-    #[test]
-    fn cancelled_search_stops_between_chunks() {
-        let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
-        let t = feed(&text, 40, 10);
-        let checks = std::cell::Cell::new(0);
-        let r = search_chunked(&t, "foo", o(true), 10 * 40, &|| {
-            checks.set(checks.get() + 1);
-            checks.get() > 3
-        });
-        assert!(r.is_none());
-        assert_eq!(checks.get(), 4, "asked before every chunk, stopped at once");
-    }
-
-    #[test]
-    fn history_is_reported_with_the_lines() {
-        let text: String = (0..100).map(|i| format!("foo {i}\r\n")).collect();
-        let t = feed(&text, 40, 10);
-        let (m, history) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
-        assert_eq!(history, lock(&t).history_size() as u64);
-        assert_eq!(history, lock(&t).rows_scrolled());
-        assert!(m.iter().all(|m| m.line + history as i32 >= 0));
-    }
-
-    #[test]
-    fn cap_keeps_newest_in_top_down_order() {
-        let text: String = (0..3000).map(|i| format!("foo {i}\r\n")).collect();
-        let t = feed(&text, 40, 10);
-        let m = search_term(&t, "foo", o(true));
-        assert_eq!(m.len(), MAX_MATCHES);
-        assert!(m.windows(2).all(|w| w[0].line < w[1].line));
-        let cursor = lock(&t).cursor_line();
-        assert_eq!(m.last().unwrap().line, cursor - 1);
-    }
-
-    #[test]
-    fn nfc_nfd_equivalence() {
-        let nfc = "Vi\u{1ec7}t";
-        let nfd = "Vie\u{323}\u{302}t";
-        for (grid, query) in [(nfc, nfd), (nfd, nfc), (nfd, nfd), (nfc, nfc)] {
-            let t = feed(&format!("xx {grid} yy"), 40, 4);
-            let m = search_term(&t, query, o(true));
-            assert_eq!(texts(&m), vec![(0, 3, 7)], "grid {grid:?} query {query:?}");
-        }
-        // Mark order does not matter.
-        let t = feed("a\u{302}\u{323}", 10, 2);
-        assert_eq!(search_term(&t, "a\u{323}\u{302}", o(true)).len(), 1);
-        assert_eq!(search_term(&t, "\u{1ea1}\u{302}", o(true)).len(), 1);
-        // Case-insensitive across forms.
-        let t = feed("VI\u{1ec6}T", 20, 2);
-        assert_eq!(search_term(&t, "vie\u{323}\u{302}t", o(false)).len(), 1);
-    }
-
-    /// Final review S10: accents count both ways: "e" does not match "é" (NFC or NFD) any
-    /// more than "é" matches "e"; an accented needle still matches either form.
-    #[test]
-    fn accent_matching_is_symmetric() {
-        for grid in ["caf\u{e9} x", "cafe\u{301} x"] {
-            let t = feed(grid, 20, 2);
-            assert!(search_term(&t, "cafe", o(true)).is_empty(), "{grid:?}");
-            assert!(search_term(&t, "cafe ", o(true)).is_empty(), "{grid:?}");
-            assert_eq!(search_term(&t, "caf\u{e9}", o(true)).len(), 1, "{grid:?}");
-            assert_eq!(search_term(&t, "cafe\u{301}", o(true)).len(), 1, "{grid:?}");
-            assert_eq!(search_term(&t, "caf", o(true)).len(), 1, "{grid:?}");
-        }
-        let t = feed("cafe x", 20, 2);
-        assert!(search_term(&t, "caf\u{e9}", o(true)).is_empty());
-        // A partial accent stack is not a match either.
-        let t = feed("a\u{323}\u{302}", 10, 2);
-        assert!(search_term(&t, "a\u{323}", o(true)).is_empty());
-    }
-
-    /// Final review S9: one logical line wrapped over the whole history is copied in bounded
-    /// chunks (not all under one lock), and still every match is found exactly once, also
-    /// across the places where the line was cut.
-    #[test]
-    fn a_huge_wrapped_line_is_copied_in_bounded_chunks() {
-        let cols: usize = 10;
-        let body: String = (0..2000).map(|i| format!("ab{:03}", i % 1000)).collect();
-        let t = feed(&format!("{body}\r\nDONE"), cols as u16, 8);
-        let rows = lock(&t).history_size() + 8;
-        assert!(rows > 900, "the line fills the history: {rows}");
-        let all = search_chunked(&t, "b99", o(true), usize::MAX / 2, &|| false)
-            .unwrap()
-            .0;
-        assert_eq!(all.len(), 2 * 10, "{all:?}");
-        for budget in [cols, 3 * cols, 7 * cols + 3, 64 * cols] {
-            let copied = std::cell::Cell::new(0usize);
-            let got = search_chunked_probe(&t, "b99", o(true), budget, &|| false, &|n| {
-                copied.set(copied.get().max(n));
-            })
-            .unwrap()
-            .0;
-            assert_eq!(got, all, "budget={budget}");
-            assert!(
-                copied.get() <= 2 * budget.max(8 * cols) + 2 * cols,
-                "budget={budget}: a chunk copied {} cells",
-                copied.get()
-            );
-        }
-        // Long needles across cuts too.
-        let needle: String = (100..110).map(|i| format!("ab{i:03}")).collect();
-        let all = search_chunked(&t, &needle, o(true), usize::MAX / 2, &|| false)
-            .unwrap()
-            .0;
-        assert_eq!(all.len(), 2);
-        for budget in [cols, 5 * cols] {
-            let got = search_chunked(&t, &needle, o(true), budget, &|| false)
-                .unwrap()
-                .0;
-            assert_eq!(got, all, "budget={budget}");
-        }
-    }
-
-    /// [`viewport`] over an engine: height changes keep the cursor's absolute row and the
-    /// text at absolute rows; the alternate screen has none.
-    #[cfg(unix)]
-    #[test]
-    fn engine_viewport_keeps_absolute_rows_over_resizes() {
-        let size = |rows| Size { cols: 20, rows };
-        let mut e = new_engine(EngineKind::Alacritty, size(6), test_sink()).unwrap();
-        let out: String = (0..30).map(|i| format!("\r\nline {i}")).collect();
-        e.write(out.as_bytes());
-        let text = |e: &dyn TermEngine, row: u64| {
-            let mut raw = Vec::new();
-            e.row((row as i64 - e.rows_scrolled() as i64) as i32, &mut raw);
-            let s: String = raw.iter().map(|r| r.c).collect();
-            s.trim_end().to_owned()
-        };
-        let view = viewport(&*e).unwrap();
-        assert_eq!(text(&*e, view.cursor), "line 29");
-        assert_eq!(text(&*e, 11), "line 10");
-        for rows in [3, 10, 2, 6, 40, 6, 1, 6] {
-            e.resize(size(rows));
-            let v = viewport(&*e).unwrap();
-            assert_eq!(v.cursor, view.cursor, "rows {rows}");
-            assert_eq!(text(&*e, 11), "line 10", "rows {rows}");
-            assert!(v.scrolled >= v.history);
-        }
-        assert_eq!(viewport(&*e), Some(view));
-        e.write(b"\x1b[?1049h");
-        assert_eq!(viewport(&*e), None);
     }
 
     /// Final review S6: a match's `line + base` stays the same under output also once the
@@ -781,9 +612,358 @@ mod tests {
         );
     }
 
-    #[test]
-    fn match_cannot_start_on_combining_mark() {
-        let t = feed("e\u{301}", 10, 2);
-        assert!(search_term(&t, "\u{301}", o(true)).is_empty());
+    /// The search tests that need only an engine, run on every engine
+    /// (`search_conformance!(name, kind)`): the matcher, the chunked copy over
+    /// [`wraps`](TermEngine::wraps) / [`row`](TermEngine::row), the anchors over
+    /// [`rows_scrolled`](TermEngine::rows_scrolled), and engine-fed forms of the session tests
+    /// above (which run through a PTY on the session's engine).
+    macro_rules! search_conformance {
+        ($name:ident, $kind:expr) => {
+            mod $name {
+                use super::*;
+                use crate::engine::conformance::{lines, row_text};
+
+                fn engine(cols: u16, rows: u16) -> Box<dyn TermEngine> {
+                    new_engine($kind, Size { cols, rows }, test_sink()).expect("engine")
+                }
+
+                fn feed(text: &str, cols: u16, rows: u16) -> SharedEngine {
+                    let mut engine = engine(cols, rows);
+                    engine.write(text.as_bytes());
+                    Mutex::new(engine)
+                }
+
+                /// The viewport row a live-relative `line` is drawn on (`None`: not in view).
+                fn view_row(t: &SharedEngine, line: i32) -> Option<i32> {
+                    let e = lock(t);
+                    let row = line + e.display_offset() as i32;
+                    (0..e.size().rows as i32).contains(&row).then_some(row)
+                }
+
+                /// The column of the first cell holding `ch` on row `line`.
+                fn col_of(t: &SharedEngine, line: i32, ch: char) -> u16 {
+                    let mut out = Vec::new();
+                    lock(t).row(line, &mut out);
+                    out.iter()
+                        .find(|r| r.first && r.c == ch)
+                        .unwrap_or_else(|| panic!("no {ch:?} on row {line}"))
+                        .col
+                }
+
+                #[test]
+                fn finds_visible_and_case() {
+                    let t = feed("hello World\r\nxx world\r\nDONE", 40, 10);
+                    let m = search_term(&t, "world", o(false));
+                    assert_eq!(texts(&m), [(0, 6, 11), (1, 3, 8)]);
+                    let m = search_term(&t, "world", o(true));
+                    assert_eq!(texts(&m), [(1, 3, 8)]);
+                    assert!(search_term(&t, "", o(false)).is_empty());
+                    assert!(search_term(&t, "zzz", o(false)).is_empty());
+                }
+
+                #[test]
+                fn finds_in_history_with_negative_lines_and_scrolls() {
+                    let text: String = (0..100).map(|i| format!("line{i}\r\n")).collect();
+                    let t = feed(&format!("{text}DONE"), 40, 10);
+                    let m = search_term(&t, "line5", o(true));
+                    // line5, line50..line59
+                    assert_eq!(m.len(), 11);
+                    assert!(m[0].line < 0);
+                    assert!(m.windows(2).all(|w| w[0].line < w[1].line));
+                    assert_eq!(row_text(&**lock(&t), m[0].line), "line5");
+                    lock(&t).scroll_to(m[0].line);
+                    assert_eq!(view_row(&t, m[0].line), Some(5), "centred");
+                    // Back to live output.
+                    lock(&t).scroll_to(9);
+                    assert_eq!(lock(&t).display_offset(), 0);
+                }
+
+                #[test]
+                fn scroll_to_since_aims_where_the_line_is_after_more_output() {
+                    let text: String = (0..100).map(|i| format!("line{i}\r\n")).collect();
+                    let t = feed(&format!("{text}DONE\r\n"), 40, 10);
+                    let (m, base) = search_term_until(&t, "line5", o(true), &|| false).unwrap();
+                    assert_eq!(base, lock(&t).rows_scrolled());
+                    let more: String = (0..7).map(|i| format!("more{i}\r\n")).collect();
+                    lock(&t).write(format!("{more}AGAIN").as_bytes());
+                    let now = lock(&t).rows_scrolled();
+                    assert_eq!(now, base + 7);
+                    let line = line_now(m[0].line, base as u32, now);
+                    assert_eq!(row_text(&**lock(&t), line), "line5");
+                    lock(&t).scroll_to(line);
+                    assert!(view_row(&t, line).is_some(), "line not in view");
+                }
+
+                #[test]
+                fn matches_across_soft_wrap() {
+                    // 10 columns: the 25-char token wraps over three rows.
+                    let t = feed("abcdefghijKLMNOPQRSTuvwxy\r\nDONE", 10, 8);
+                    let m = search_term(&t, "ijKLMN", o(true));
+                    assert_eq!(m.len(), 1);
+                    assert_eq!((m[0].line, m[0].col_start), (0, 8));
+                    assert_eq!((m[0].end_line, m[0].col_end), (1, 4));
+                    // A hard newline must not join.
+                    assert!(search_term(&t, "yDONE", o(true)).is_empty());
+                }
+
+                #[test]
+                fn unicode_wide_and_combining() {
+                    let t = feed(
+                        "Xin ch\u{e0}o Vi\u{1ec7}t Nam\r\n\u{4f60}\u{597d} world\r\ne\u{301}a\r\nDONE",
+                        40,
+                        10,
+                    );
+                    let m = search_term(&t, "Việt", o(true));
+                    assert_eq!(texts(&m), [(0, 9, 13)]);
+                    assert_eq!(search_term(&t, "VIỆT", o(false)).len(), 1);
+                    // Wide chars occupy two columns each.
+                    assert_eq!(texts(&search_term(&t, "好 w", o(true))), [(1, 2, 6)]);
+                    // Combining mark attached to its cell.
+                    assert_eq!(texts(&search_term(&t, "e\u{301}a", o(true))), [(2, 0, 2)]);
+                }
+
+                #[test]
+                fn caps_results_and_is_fast_on_big_history() {
+                    let text: String =
+                        (0..5000).map(|i| format!("foo bar baz foo {i}\r\n")).collect();
+                    let t = feed(&format!("{text}DONE"), 80, 24);
+                    let start = std::time::Instant::now();
+                    let m = search_term(&t, "foo", o(false));
+                    let el = start.elapsed();
+                    assert_eq!(m.len(), MAX_MATCHES);
+                    assert!(el < std::time::Duration::from_millis(500), "slow: {el:?}");
+                    let start = std::time::Instant::now();
+                    assert!(search_term(&t, "nomatchhere", o(false)).is_empty());
+                    let el = start.elapsed();
+                    assert!(el < std::time::Duration::from_millis(500), "slow: {el:?}");
+                }
+
+                /// A match's `line + base` stays the same under output also once the scrollback
+                /// is full (Ghostty trims it by whole pages).
+                #[test]
+                fn anchors_are_stable_once_scrollback_is_full() {
+                    let rows: String = (0..6000).map(|i| format!("row{i}\r\n")).collect();
+                    let t = feed(&format!("{rows}DONE\r\n"), 40, 10);
+                    {
+                        let e = lock(&t);
+                        assert!(e.rows_scrolled() > e.history_size() as u64, "history is full");
+                    }
+                    let (m1, base1) = search_term_until(&t, "row5990", o(true), &|| false).unwrap();
+                    assert_eq!(m1.len(), 1);
+                    let more: String = (0..300).map(|i| format!("more{i}\r\n")).collect();
+                    lock(&t).write(format!("{more}FIN").as_bytes());
+                    let (m2, base2) = search_term_until(&t, "row5990", o(true), &|| false).unwrap();
+                    assert_eq!(m2.len(), 1);
+                    assert!(m2[0].line < m1[0].line, "output moved the line up");
+                    assert_eq!(
+                        i64::from(m1[0].line) + base1 as i64,
+                        i64::from(m2[0].line) + base2 as i64,
+                        "the anchor moved"
+                    );
+                }
+
+                /// Review Focus 5: a grapheme cluster (one wide cell once a program turns mode
+                /// 2027 on, wherever the engine puts it otherwise) neither hides the text after
+                /// it nor breaks a match across it, on screen or in history.
+                #[test]
+                fn search_finds_text_after_cluster() {
+                    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+                    for mode in ["\x1b[?2027h", "\x1b[?2027l"] {
+                        let text = format!(
+                            "{mode}a{family}b tail\r\nx\u{1F1EF}\u{1F1F5}flag e\u{301}nd\r\n"
+                        );
+                        let t = feed(&text, 20, 10);
+                        let b = col_of(&t, 0, 'b');
+                        assert!(b >= 3, "{mode:?}: 'b' after a wide cluster, at {b}");
+                        let m = search_term(&t, "b tail", o(true));
+                        assert_eq!(texts(&m), [(0, b, b + 6)], "{mode:?}");
+                        let whole = format!("a{family}b");
+                        let m = search_term(&t, &whole, o(true));
+                        assert_eq!(texts(&m), [(0, 0, b + 1)], "{mode:?}");
+                        assert_eq!(search_term(&t, "flag", o(true)).len(), 1, "{mode:?}");
+                        assert_eq!(search_term(&t, "e\u{301}nd", o(true)).len(), 1, "{mode:?}");
+                        // The same rows from history.
+                        lock(&t).write(&lines(0..20));
+                        let m = search_term(&t, "b tail", o(true));
+                        assert_eq!(m.len(), 1, "{mode:?}");
+                        assert!(m[0].line < 0, "{mode:?}: in history");
+                        assert_eq!(col_of(&t, m[0].line, 'b'), b, "{mode:?}");
+                        assert_eq!((m[0].col_start, m[0].col_end), (b, b + 6), "{mode:?}");
+                        assert_eq!(search_term(&t, &whole, o(true)).len(), 1, "{mode:?}");
+                    }
+                }
+
+                #[test]
+                fn wrapped_match_on_chunk_boundary_is_found() {
+                    let text = "abcdefghijKLMNOPQRST\r\n".repeat(30);
+                    let t = feed(&text, 10, 8);
+                    let all = search_chunked(&t, "ijKLMN", o(true), 100_000, &|| false)
+                        .unwrap()
+                        .0;
+                    assert_eq!(all.len(), 30);
+                    for rows in 1..=9 {
+                        assert_eq!(
+                            search_chunked(&t, "ijKLMN", o(true), rows * 10, &|| false)
+                                .unwrap()
+                                .0,
+                            all,
+                            "rows={rows}"
+                        );
+                    }
+                }
+
+                #[test]
+                fn cancelled_search_stops_between_chunks() {
+                    let text: String = (0..300).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let checks = std::cell::Cell::new(0);
+                    let r = search_chunked(&t, "foo", o(true), 10 * 40, &|| {
+                        checks.set(checks.get() + 1);
+                        checks.get() > 3
+                    });
+                    assert!(r.is_none());
+                    assert_eq!(checks.get(), 4, "asked before every chunk, stopped at once");
+                }
+
+                #[test]
+                fn history_is_reported_with_the_lines() {
+                    let text: String = (0..100).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let (m, history) = search_term_until(&t, "foo", o(true), &|| false).unwrap();
+                    assert_eq!(history, lock(&t).history_size() as u64);
+                    assert_eq!(history, lock(&t).rows_scrolled());
+                    assert!(m.iter().all(|m| m.line + history as i32 >= 0));
+                }
+
+                #[test]
+                fn cap_keeps_newest_in_top_down_order() {
+                    let text: String = (0..3000).map(|i| format!("foo {i}\r\n")).collect();
+                    let t = feed(&text, 40, 10);
+                    let m = search_term(&t, "foo", o(true));
+                    assert_eq!(m.len(), MAX_MATCHES);
+                    assert!(m.windows(2).all(|w| w[0].line < w[1].line));
+                    let cursor = lock(&t).cursor_line();
+                    assert_eq!(m.last().unwrap().line, cursor - 1);
+                }
+
+                #[test]
+                fn nfc_nfd_equivalence() {
+                    let nfc = "Vi\u{1ec7}t";
+                    let nfd = "Vie\u{323}\u{302}t";
+                    for (grid, query) in [(nfc, nfd), (nfd, nfc), (nfd, nfd), (nfc, nfc)] {
+                        let t = feed(&format!("xx {grid} yy"), 40, 4);
+                        let m = search_term(&t, query, o(true));
+                        assert_eq!(texts(&m), vec![(0, 3, 7)], "grid {grid:?} query {query:?}");
+                    }
+                    // Mark order does not matter.
+                    let t = feed("a\u{302}\u{323}", 10, 2);
+                    assert_eq!(search_term(&t, "a\u{323}\u{302}", o(true)).len(), 1);
+                    assert_eq!(search_term(&t, "\u{1ea1}\u{302}", o(true)).len(), 1);
+                    // Case-insensitive across forms.
+                    let t = feed("VI\u{1ec6}T", 20, 2);
+                    assert_eq!(search_term(&t, "vie\u{323}\u{302}t", o(false)).len(), 1);
+                }
+
+                /// Final review S10: accents count both ways: "e" does not match "é" (NFC or
+                /// NFD) any more than "é" matches "e"; an accented needle still matches either
+                /// form.
+                #[test]
+                fn accent_matching_is_symmetric() {
+                    for grid in ["caf\u{e9} x", "cafe\u{301} x"] {
+                        let t = feed(grid, 20, 2);
+                        assert!(search_term(&t, "cafe", o(true)).is_empty(), "{grid:?}");
+                        assert!(search_term(&t, "cafe ", o(true)).is_empty(), "{grid:?}");
+                        assert_eq!(search_term(&t, "caf\u{e9}", o(true)).len(), 1, "{grid:?}");
+                        assert_eq!(search_term(&t, "cafe\u{301}", o(true)).len(), 1, "{grid:?}");
+                        assert_eq!(search_term(&t, "caf", o(true)).len(), 1, "{grid:?}");
+                    }
+                    let t = feed("cafe x", 20, 2);
+                    assert!(search_term(&t, "caf\u{e9}", o(true)).is_empty());
+                    // A partial accent stack is not a match either.
+                    let t = feed("a\u{323}\u{302}", 10, 2);
+                    assert!(search_term(&t, "a\u{323}", o(true)).is_empty());
+                }
+
+                /// Final review S9: one logical line wrapped over the whole history is copied in
+                /// bounded chunks (not all under one lock), and still every match is found
+                /// exactly once, also across the places where the line was cut.
+                #[test]
+                fn a_huge_wrapped_line_is_copied_in_bounded_chunks() {
+                    let cols: usize = 10;
+                    let body: String = (0..2000).map(|i| format!("ab{:03}", i % 1000)).collect();
+                    let t = feed(&format!("{body}\r\nDONE"), cols as u16, 8);
+                    let rows = lock(&t).history_size() + 8;
+                    assert!(rows > 900, "the line fills the history: {rows}");
+                    let all = search_chunked(&t, "b99", o(true), usize::MAX / 2, &|| false)
+                        .unwrap()
+                        .0;
+                    assert_eq!(all.len(), 2 * 10, "{all:?}");
+                    for budget in [cols, 3 * cols, 7 * cols + 3, 64 * cols] {
+                        let copied = std::cell::Cell::new(0usize);
+                        let got =
+                            search_chunked_probe(&t, "b99", o(true), budget, &|| false, &|n| {
+                                copied.set(copied.get().max(n));
+                            })
+                            .unwrap()
+                            .0;
+                        assert_eq!(got, all, "budget={budget}");
+                        assert!(
+                            copied.get() <= 2 * budget.max(8 * cols) + 2 * cols,
+                            "budget={budget}: a chunk copied {} cells",
+                            copied.get()
+                        );
+                    }
+                    // Long needles across cuts too.
+                    let needle: String = (100..110).map(|i| format!("ab{i:03}")).collect();
+                    let all = search_chunked(&t, &needle, o(true), usize::MAX / 2, &|| false)
+                        .unwrap()
+                        .0;
+                    assert_eq!(all.len(), 2);
+                    for budget in [cols, 5 * cols] {
+                        let got = search_chunked(&t, &needle, o(true), budget, &|| false)
+                            .unwrap()
+                            .0;
+                        assert_eq!(got, all, "budget={budget}");
+                    }
+                }
+
+                /// [`viewport`] over an engine: height changes keep the cursor's absolute row
+                /// and the text at absolute rows; the alternate screen has none.
+                #[cfg(unix)]
+                #[test]
+                fn engine_viewport_keeps_absolute_rows_over_resizes() {
+                    let size = |rows| Size { cols: 20, rows };
+                    let mut e = engine(20, 6);
+                    let out: String = (0..30).map(|i| format!("\r\nline {i}")).collect();
+                    e.write(out.as_bytes());
+                    let text = |e: &dyn TermEngine, row: u64| {
+                        row_text(e, (row as i64 - e.rows_scrolled() as i64) as i32)
+                    };
+                    let view = viewport(&*e).unwrap();
+                    assert_eq!(text(&*e, view.cursor), "line 29");
+                    assert_eq!(text(&*e, 11), "line 10");
+                    for rows in [3, 10, 2, 6, 40, 6, 1, 6] {
+                        e.resize(size(rows));
+                        let v = viewport(&*e).unwrap();
+                        assert_eq!(v.cursor, view.cursor, "rows {rows}");
+                        assert_eq!(text(&*e, 11), "line 10", "rows {rows}");
+                        assert!(v.scrolled >= v.history);
+                    }
+                    assert_eq!(viewport(&*e), Some(view));
+                    e.write(b"\x1b[?1049h");
+                    assert_eq!(viewport(&*e), None);
+                }
+
+                #[test]
+                fn match_cannot_start_on_combining_mark() {
+                    let t = feed("e\u{301}", 10, 2);
+                    assert!(search_term(&t, "\u{301}", o(true)).is_empty());
+                }
+            }
+        };
     }
+
+    search_conformance!(alacritty, EngineKind::Alacritty);
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    search_conformance!(ghostty, EngineKind::Ghostty);
 }
