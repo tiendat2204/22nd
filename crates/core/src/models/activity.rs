@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use twenty2nd_proto::SessionId;
 
+use crate::models::clock::age_short;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::pane_status::PaneStatus;
 use crate::workspace::panes::PaneId;
@@ -44,39 +45,29 @@ fn rank(status: PaneStatus) -> Option<u8> {
     }
 }
 
-/// `now`, `45s`, `4m`, `2h`, `3d`; empty when the start is unknown.
-fn age_text(since: Option<f64>, now: f64) -> String {
-    let Some(since) = since else {
-        return String::new();
-    };
-    let s = (now - since).max(0.0) as u64;
-    match s {
-        0..=4 => "now".into(),
-        5..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86_400),
-    }
-}
-
 /// The Activity rows: blocked, error, done, working; idle and no-agent panes left out. Oldest
-/// `since` first within a state (unknown last); the sort is stable so ties keep input order.
+/// `since` first within a state (unknown last), then worktree path, then `pane.0`, so the order
+/// never depends on the input order. The list is flat: G7 shows `worktree_label` on each row.
+/// Every Done item is listed; the caller (G7) drops items already seen before calling.
 pub fn activity_rows(items: Vec<ActivityItem>, now: f64) -> Vec<ActivityRow> {
     let mut kept: Vec<(u8, ActivityItem)> = items
         .into_iter()
         .filter_map(|i| rank(i.status).map(|r| (r, i)))
         .collect();
     kept.sort_by(|(ra, a), (rb, b)| {
-        ra.cmp(rb).then_with(|| match (a.since, b.since) {
-            (Some(x), Some(y)) => x.total_cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        })
+        ra.cmp(rb)
+            .then_with(|| match (a.since, b.since) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.worktree.cmp(&b.worktree))
+            .then_with(|| a.pane.0.cmp(&b.pane.0))
     });
     kept.into_iter()
         .map(|(_, item)| ActivityRow {
-            age: age_text(item.since, now),
+            age: item.since.map_or_else(String::new, |t| age_short(now - t)),
             item,
         })
         .collect()
@@ -159,14 +150,80 @@ mod tests {
     }
 
     #[test]
-    fn age_text_short_forms() {
-        let at = |secs: f64| age_text(Some(1000.0), 1000.0 + secs);
-        assert_eq!(at(0.0), "now");
-        assert_eq!(at(4.0), "now");
-        assert_eq!(at(45.0), "45s");
-        assert_eq!(at(240.0), "4m");
-        assert_eq!(at(7300.0), "2h");
-        assert_eq!(at(-5.0), "now");
-        assert_eq!(age_text(None, 5.0), "");
+    fn age_boundaries_through_rows() {
+        let age = |secs: f64| {
+            let rows = activity_rows(
+                vec![item(1, PaneStatus::Running, Some(1000.0))],
+                1000.0 + secs,
+            );
+            rows[0].age.clone()
+        };
+        assert_eq!(age(0.0), "now");
+        assert_eq!(age(4.0), "now");
+        assert_eq!(age(5.0), "5s");
+        assert_eq!(age(45.0), "45s");
+        assert_eq!(age(59.0), "59s");
+        assert_eq!(age(60.0), "1m");
+        assert_eq!(age(240.0), "4m");
+        assert_eq!(age(3599.0), "59m");
+        assert_eq!(age(3600.0), "1h");
+        assert_eq!(age(7300.0), "2h");
+        assert_eq!(age(86_399.0), "23h");
+        assert_eq!(age(86_400.0), "1d");
+        assert_eq!(age(3.0 * 86_400.0 + 5.0), "3d");
+    }
+
+    #[test]
+    fn row_age_empty_without_since_and_future_or_nan_is_now() {
+        let rows = activity_rows(
+            vec![
+                item(1, PaneStatus::Waiting, None),
+                item(2, PaneStatus::Waiting, Some(500.0)),
+                item(3, PaneStatus::Waiting, Some(f64::NAN)),
+            ],
+            100.0,
+        );
+        let age = |n: u64| {
+            rows.iter()
+                .find(|r| r.item.pane.0 == n)
+                .unwrap()
+                .age
+                .clone()
+        };
+        assert_eq!(age(1), "");
+        assert_eq!(age(2), "now");
+        assert_eq!(age(3), "now");
+        let rows = activity_rows(
+            vec![
+                item(4, PaneStatus::Done, Some(10.0)),
+                item(5, PaneStatus::Done, Some(f64::NAN)),
+            ],
+            f64::NAN,
+        );
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn ties_sort_by_worktree_then_pane_whatever_the_input_order() {
+        let mk = |wt: &str, n: u64| ActivityItem {
+            worktree: PathBuf::from(wt),
+            ..item(n, PaneStatus::Waiting, Some(5.0))
+        };
+        let want = [("/a", 2), ("/a", 7), ("/b", 1)];
+        for input in [
+            vec![mk("/b", 1), mk("/a", 7), mk("/a", 2)],
+            vec![mk("/a", 2), mk("/b", 1), mk("/a", 7)],
+        ] {
+            let got: Vec<_> = activity_rows(input, 10.0)
+                .iter()
+                .map(|r| (r.item.worktree.to_str().unwrap().to_string(), r.item.pane.0))
+                .collect();
+            assert_eq!(got, want.map(|(w, n)| (w.to_string(), n)));
+        }
+    }
+
+    #[test]
+    fn empty_input_is_empty() {
+        assert!(activity_rows(Vec::new(), 1.0).is_empty());
     }
 }

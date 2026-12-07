@@ -14,6 +14,19 @@ pub fn clock_of(unix: u64) -> String {
     clock_text(h, m)
 }
 
+/// Elapsed time as `now`, `45s`, `4m`, `2h`, `3d` (one unit; under 5 s is `now`; negative or NaN is
+/// `now`). Unlike `workspace::models::short_age` (`42s`, `4m`, `1h 2m`: two units, no `now`/`d`).
+pub fn age_short(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=4 => "now".into(),
+        5..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
 /// Seconds since the Unix epoch (0 before it). Core's one wall clock: `prefs::update_check`
 /// re-exports it and the accounts panel calls it.
 pub fn now_unix() -> u64 {
