@@ -3821,6 +3821,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-ghostty-vt-sys",
  "twenty2nd-os",
  "unicode-normalization",
 ]

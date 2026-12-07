@@ -15,6 +15,8 @@ use crate::session::EventProxy;
 pub(crate) mod alacritty;
 #[cfg(test)]
 pub(crate) mod conformance;
+#[cfg(all(feature = "ghostty", target_os = "macos"))]
+pub(crate) mod ghostty;
 
 /// Which emulator runs a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +132,9 @@ pub(crate) fn new_engine(
 ) -> anyhow::Result<Box<dyn TermEngine>> {
     match kind {
         EngineKind::Alacritty => Ok(Box::new(alacritty::AlacrittyEngine::new(size, sink))),
+        #[cfg(all(feature = "ghostty", target_os = "macos"))]
+        EngineKind::Ghostty => Ok(Box::new(ghostty::GhosttyEngine::new(size, sink)?)),
+        #[cfg(not(all(feature = "ghostty", target_os = "macos")))]
         EngineKind::Ghostty => anyhow::bail!("this build has no {} engine", kind.tag()),
     }
 }
@@ -176,7 +181,10 @@ mod tests {
         let e = new_engine(EngineKind::Alacritty, size, test_sink()).unwrap();
         assert_eq!((e.kind(), e.size()), (EngineKind::Alacritty, size));
         let ghostty = new_engine(EngineKind::Ghostty, size, test_sink());
-        if !EngineKind::Ghostty.available() {
+        if EngineKind::Ghostty.available() {
+            let e = ghostty.expect("ghostty in this build");
+            assert_eq!((e.kind(), e.size()), (EngineKind::Ghostty, size));
+        } else {
             let err = ghostty.err().expect("no ghostty in this build").to_string();
             assert!(err.contains("libghostty-vt 1.0.2"), "{err}");
         }

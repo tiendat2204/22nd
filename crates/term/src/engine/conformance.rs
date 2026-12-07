@@ -91,8 +91,15 @@ pub(crate) fn lines(range: std::ops::Range<usize>) -> Vec<u8> {
         .into_bytes()
 }
 
+/// `engine_conformance!(name, make)` runs every test. An engine still being built can mark
+/// groups with attributes (`#[ignore = "…"]`): `snapshot: [..]` for the tests that read
+/// [`snapshot`](super::TermEngine::snapshot) only, `history: [..]` for those that also need
+/// history, viewport scrolling, `rows_scrolled`, `wraps` or `row`.
 macro_rules! engine_conformance {
     ($name:ident, $make:expr) => {
+        $crate::engine::conformance::engine_conformance!($name, $make, snapshot: [], history: []);
+    };
+    ($name:ident, $make:expr, snapshot: [$(#[$snap:meta])*], history: [$(#[$hist:meta])*]) => {
         mod $name {
             #![allow(clippy::bool_assert_comparison)]
             use std::time::Instant;
@@ -109,6 +116,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn write_then_snapshot_text_and_cursor() {
                 let mut e = make(20, 5);
                 e.write(b"hello\r\nworld");
@@ -126,6 +134,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn wide_cjk_has_spacer() {
                 let mut e = make(10, 2);
                 e.write("中a".as_bytes());
@@ -139,6 +148,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn sgr_colours_resolve() {
                 let mut e = make(10, 2);
                 e.write(b"\x1b[31mA\x1b[38;5;208mB\x1b[38;2;10;200;30mC\x1b[0mD\x1b[41mE");
@@ -152,6 +162,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn alt_screen_toggles_and_restores_primary() {
                 let mut e = make(20, 5);
                 e.write(b"primary");
@@ -171,6 +182,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn bracketed_paste_and_app_cursor_modes() {
                 let mut e = make(20, 5);
                 let s = e.snapshot();
@@ -184,6 +196,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn rows_scrolled_counts_lines() {
                 let mut e = make(20, 10);
                 assert_eq!(e.rows_scrolled(), 0);
@@ -200,6 +213,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn alt_screen_rows_not_counted() {
                 let mut e = make(20, 10);
                 e.write(b"\x1b[?1049h");
@@ -213,6 +227,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn scroll_display_and_offset() {
                 let mut e = make(20, 10);
                 e.write(&lines(0..30));
@@ -232,6 +247,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn scroll_to_centres_off_screen_line() {
                 let mut e = make(20, 10);
                 e.write(&lines(0..30));
@@ -252,6 +268,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn wraps_and_row_skip_spacers() {
                 let mut e = make(10, 5);
                 e.write("0123456789AB中\r\n012345678中\r\ne\u{301}".as_bytes());
@@ -299,6 +316,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn resize_reflows_and_keeps_cursor_on_text() {
                 let mut e = make(10, 5);
                 e.write(b"0123456789abcde");
@@ -336,6 +354,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn rows_scrolled_counts_rows_released_by_end_sync() {
                 let mut e = make(20, 10);
                 e.write(b"\x1b[?2026h");
@@ -348,6 +367,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$hist])*
             fn live_coordinates_ignore_the_viewport() {
                 let mut e = make(10, 5);
                 e.write(b"0123456789AB\r\n");
@@ -373,6 +393,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             fn sync_hold_sets_deadline_and_end_sync_releases() {
                 let mut e = make(20, 5);
                 assert_eq!(e.sync_deadline(), None);
@@ -394,9 +415,17 @@ macro_rules! engine_conformance {
         }
     };
 }
-#[allow(unused_imports)] // for the ghostty instantiation (GE3)
 pub(crate) use engine_conformance;
 
 engine_conformance!(alacritty, |s| Box::new(
     crate::engine::alacritty::AlacrittyEngine::new(s, test_sink())
 ));
+
+// Snapshot comes with GE5, history (viewport, rows scrolled, rows for search) with GE6.
+#[cfg(all(feature = "ghostty", target_os = "macos"))]
+engine_conformance!(
+    ghostty,
+    |s| Box::new(crate::engine::ghostty::GhosttyEngine::new(s, test_sink()).expect("ghostty")),
+    snapshot: [#[ignore = "GE5"]],
+    history: [#[ignore = "GE6"]]
+);
