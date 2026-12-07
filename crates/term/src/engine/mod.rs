@@ -92,8 +92,8 @@ pub(crate) trait TermEngine: Send {
     /// while the alternate screen is active are not counted): a line seen at `L` when the
     /// count was `c` is at `L - (c' - c)` when it is `c'`, while it is still in history.
     /// Kept by [`write`](Self::write) and [`end_sync`](Self::end_sync). A
-    /// [`resize`](Self::resize) is not counted (it reflows rows anyway): the session adjusts
-    /// for it.
+    /// [`resize`](Self::resize) is not counted (it reflows rows): lines seen before a resize
+    /// may shift.
     fn rows_scrolled(&self) -> u64;
     /// Row `line` continues on the next row (soft wrap); false out of range.
     fn wraps(&self, line: i32) -> bool;
