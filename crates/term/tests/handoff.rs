@@ -293,9 +293,18 @@ fn state_rejects_unknown_version() {
 
 #[test]
 fn adopt_with_bad_state_keeps_child() {
-    let mut garbage = postcard::to_stdvec(&twenty2nd_term::state::STATE_VERSION).expect("encode");
-    garbage.extend((0..4096u32).map(|i| (i * 31 % 256) as u8));
-    adopt_with_state(garbage);
+    // A corrupt envelope (state v2) and a corrupt bare alacritty payload (v1, as a v3 handoff
+    // sends it): both start blank on alacritty and keep the child.
+    for version in [
+        twenty2nd_term::state::STATE_VERSION,
+        twenty2nd_term::state::V1_VERSION,
+    ] {
+        let mut garbage = postcard::to_stdvec(&version).expect("encode");
+        garbage.extend((0..4096u32).map(|i| (i * 31 % 256) as u8));
+        let (err, engine) = adopt_with_state(garbage);
+        assert!(!err.is_empty());
+        assert_eq!(engine, EngineKind::Alacritty, "version {version}");
+    }
 }
 
 /// Review Focus 2: a Ghostty state reaching a build that cannot read it (rolled back to a

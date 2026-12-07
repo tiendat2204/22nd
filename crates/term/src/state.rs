@@ -172,6 +172,55 @@ pub(crate) fn is_blank(state: &[u8]) -> bool {
     state.is_empty() || envelope_of(state).is_some_and(|env| env.bytes.is_empty())
 }
 
+/// A state with no screen that still names its engine: the adopter starts a blank terminal on
+/// `kind` (when it has that engine) with no restore error. For a state that could not be made
+/// or sent.
+pub fn blank_state(kind: EngineKind) -> Vec<u8> {
+    // Encoding a tag and no bytes cannot fail; empty bytes are blank too (on alacritty).
+    wrap(kind.tag(), &[]).unwrap_or_default()
+}
+
+/// What a freeze hands over for one session's screen (see `Session::freeze`).
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) struct Handover {
+    /// The state for the adopter, within [`MAX_STATE_BYTES`] (a target; see
+    /// [`export_within`]).
+    pub(crate) state: Vec<u8>,
+    /// The untrimmed state for a rollback in this process, when `state` had to drop history
+    /// and the whole one fits [`MAX_ROLLBACK_STATE_BYTES`].
+    pub(crate) local_state: Option<Vec<u8>>,
+    /// Why `state` is [`blank_state`] although the session had a screen. Names what failed,
+    /// never any state bytes.
+    pub(crate) error: Option<String>,
+}
+
+/// The states a freeze hands over for `engine`. An export that fails hands over
+/// [`blank_state`] of the engine (blank screen, same engine, child kept) and says why.
+#[cfg_attr(not(unix), allow(dead_code))] // handoff only (Unix)
+pub(crate) fn handover(engine: &mut dyn TermEngine, title: Option<&str>) -> Handover {
+    match export_within(engine, title, Some(MAX_STATE_BYTES)) {
+        Ok((state, true)) => {
+            // Only a rollback copy: without it a rollback restores the trimmed state.
+            let full = export_whole(engine, title, MAX_ROLLBACK_STATE_BYTES);
+            Handover {
+                state,
+                local_state: full.ok().flatten(),
+                error: None,
+            }
+        }
+        Ok((state, false)) => Handover {
+            state,
+            local_state: None,
+            error: None,
+        },
+        Err(e) => Handover {
+            state: blank_state(engine.kind()),
+            local_state: None,
+            error: Some(format!("{e:#}")),
+        },
+    }
+}
+
 /// The tags of the engines this build runs, for errors.
 fn available_tags() -> String {
     [EngineKind::Alacritty, EngineKind::Ghostty]
@@ -682,6 +731,107 @@ mod tests {
         assert_eq!(version, V1_VERSION);
         let (layout, _) = postcard::take_from_bytes::<String>(rest).expect("layout");
         assert_eq!(layout, want);
+    }
+
+    #[test]
+    fn blank_state_is_blank_and_names_its_engine() {
+        for kind in [EngineKind::Alacritty, EngineKind::Ghostty] {
+            let state = blank_state(kind);
+            assert!(is_blank(&state));
+            assert_eq!(engine_of(&state), Some(kind));
+            let env = envelope(&state);
+            assert_eq!((env.version, env.bytes), (STATE_VERSION, &[][..]));
+        }
+        assert!(legacy_v1(&blank_state(EngineKind::Alacritty)).is_empty());
+    }
+
+    /// An engine whose export always fails (a Ghostty snapshot can: see
+    /// `engine/ghostty/state.rs`); everything else is alacritty's.
+    struct FailingExport(AlacrittyEngine, EngineKind);
+
+    impl TermEngine for FailingExport {
+        fn kind(&self) -> EngineKind {
+            self.1
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes)
+        }
+        fn sync_deadline(&self) -> Option<std::time::Instant> {
+            self.0.sync_deadline()
+        }
+        fn end_sync(&mut self) {
+            self.0.end_sync()
+        }
+        fn resize(&mut self, size: crate::screen::Size) {
+            self.0.resize(size)
+        }
+        fn size(&self) -> crate::screen::Size {
+            self.0.size()
+        }
+        fn snapshot(&self) -> crate::screen::Screen {
+            self.0.snapshot()
+        }
+        fn alt_screen(&self) -> bool {
+            self.0.alt_screen()
+        }
+        fn cursor_line(&self) -> i32 {
+            self.0.cursor_line()
+        }
+        fn history_size(&self) -> usize {
+            self.0.history_size()
+        }
+        fn display_offset(&self) -> usize {
+            self.0.display_offset()
+        }
+        fn scroll_display(&mut self, delta: i32) {
+            self.0.scroll_display(delta)
+        }
+        fn scroll_to(&mut self, line: i32) {
+            self.0.scroll_to(line)
+        }
+        fn rows_scrolled(&self) -> u64 {
+            self.0.rows_scrolled()
+        }
+        fn scroll_epoch(&self) -> u64 {
+            self.0.scroll_epoch()
+        }
+        fn wraps(&self, line: i32) -> bool {
+            self.0.wraps(line)
+        }
+        fn row(&self, line: i32, out: &mut Vec<crate::engine::Raw>) {
+            self.0.row(line, out)
+        }
+        fn export_within(
+            &mut self,
+            _: Option<&str>,
+            _: Option<usize>,
+        ) -> anyhow::Result<(Vec<u8>, bool)> {
+            bail!("libghostty-vt: snapshot encode failed (-2)")
+        }
+        fn export_whole(&mut self, _: Option<&str>, _: usize) -> anyhow::Result<Option<Vec<u8>>> {
+            bail!("libghostty-vt: snapshot encode failed (-2)")
+        }
+    }
+
+    /// Fix round 1: a failed export hands over a blank state of the same engine, and the
+    /// reason; it does not turn the session into an alacritty one or lose the error.
+    #[test]
+    fn failed_export_hands_over_a_blank_state_and_the_error() {
+        for kind in [EngineKind::Alacritty, EngineKind::Ghostty] {
+            let mut e = FailingExport(alacritty_engine(b"secret screen text"), kind);
+            let h = handover(&mut e, Some("title"));
+            assert_eq!(h.state, blank_state(kind));
+            assert_eq!(h.local_state, None);
+            let err = h.error.expect("the error is kept");
+            assert!(err.contains("snapshot encode failed"), "{err}");
+            assert!(!err.contains("secret"), "no state contents in the error");
+        }
+        // A working export: no error, the real state.
+        let mut e = alacritty_engine(b"fine");
+        let h = handover(&mut e, None);
+        assert_eq!(h.error, None);
+        assert!(!is_blank(&h.state));
+        assert_eq!(engine_of(&h.state), Some(EngineKind::Alacritty));
     }
 
     fn alacritty_engine(bytes: &[u8]) -> AlacrittyEngine {

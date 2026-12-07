@@ -41,6 +41,10 @@ pub struct Frozen {
     /// untrimmed state would exceed [`MAX_ROLLBACK_STATE_BYTES`](crate::state::MAX_ROLLBACK_STATE_BYTES):
     /// a rollback then restores the trimmed `state`.
     pub local_state: Option<Vec<u8>>,
+    /// Why `state` is a blank screen (an envelope with no bytes, same engine) although the
+    /// session had one: its export failed. For the freezing side's log; it names what
+    /// failed, never any state contents. `adopt` ignores it.
+    pub state_error: Option<String>,
     pub exit: Option<Exit>,
     /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
     /// adopter: the pgid may by then name an unrelated group.
@@ -400,29 +404,28 @@ impl Session {
         let exit = self.exited();
         let leader_group_owned = self.leader_group_owned();
         let title = self.title();
-        // Encoding in-memory grids cannot realistically fail (a Ghostty snapshot can, in theory:
-        // see `engine/ghostty/state.rs`); if it ever does, hand over a blank screen rather than
-        // lose (and kill) the child. Both states are engine-tagged envelopes (state v2).
+        // Encoding in-memory grids cannot realistically fail; a Ghostty snapshot can (an
+        // unfinished sequence past the tracked continuation: see `engine/ghostty/state.rs`).
+        // Then a blank screen of the same engine is handed over rather than lose (and kill)
+        // the child, and the reason travels in `Frozen::state_error`. Both states are
+        // engine-tagged envelopes (state v2).
         //
         // When the wire state had to be trimmed, the untrimmed state is kept for a rollback in
         // this process, but only if it fits `MAX_ROLLBACK_STATE_BYTES` whole: its encoding is
         // not bounded by the grids (each linked cell carries its own copy of the URI), and an
         // upgrade freezes every session before the new daemon takes any. Past the cap no copy
-        // is kept and a rollback restores the trimmed state. Both exports measure before they
-        // encode, so no buffer on this path is larger than its cap.
-        let (state, local_state) = {
-            let mut term = lock(&self.term);
-            let term: &mut dyn TermEngine = &mut **term;
-            match state::export_within(term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
-                Ok((state, true)) => {
-                    let cap = state::MAX_ROLLBACK_STATE_BYTES;
-                    let full = state::export_whole(term, title.as_deref(), cap);
-                    (state, full.ok().flatten())
-                }
-                Ok((state, false)) => (state, None),
-                Err(_) => (Vec::new(), None),
-            }
-        };
+        // is kept and a rollback restores the trimmed state.
+        //
+        // Memory: alacritty measures before it encodes, so no buffer here is larger than its
+        // cap. Ghostty measures too, but trimming has to encode the whole snapshot once and
+        // restore it into a scratch terminal (libghostty-vt cannot encode less history), so
+        // for an over-budget Ghostty session this holds about twice its full state for a
+        // moment, one session at a time.
+        let state::Handover {
+            state,
+            local_state,
+            error: state_error,
+        } = state::handover(&mut **lock(&self.term), title.as_deref());
         self.disarmed = true;
         if let Some(child) = lock(&self.child).take() {
             // Dropping portable-pty's child would not signal it either, but it must not be
@@ -434,6 +437,7 @@ impl Session {
             pid,
             state,
             local_state,
+            state_error,
             exit,
             leader_group_owned,
         })
@@ -491,6 +495,7 @@ impl Session {
             pid,
             state,
             local_state,
+            state_error: _,
             exit,
             leader_group_owned,
         } = frozen;

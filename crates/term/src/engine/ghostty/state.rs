@@ -131,6 +131,59 @@ unsafe fn set<T>(
     Ok(())
 }
 
+/// The primary screen's scrollback limits as `t` reports them (`None`: unlimited).
+///
+/// `terminal.h` documents `DATA_SCROLLBACK_MAX_LINES`/`_BYTES` as "always the primary screen's
+/// configured value, including while an alternate screen is active", but says nothing about
+/// which screen `OPT_SCROLLBACK_*` reaches while the alternate screen is up (a restored
+/// terminal may be on it). So every place that sets them reads them back through these keys:
+/// a limit that did not reach the primary screen fails loudly instead of silently losing or
+/// keeping history.
+///
+/// # Safety
+/// `t` is live and unused elsewhere.
+unsafe fn primary_limits(
+    t: ffi::GhosttyTerminal,
+) -> anyhow::Result<(Option<usize>, Option<usize>)> {
+    let read = |data| {
+        let mut v = 0usize;
+        // SAFETY: per this fn's contract; both keys output a `size_t`.
+        let r = unsafe { ffi::ghostty_terminal_get(t, data, (&mut v as *mut usize).cast()) };
+        match r {
+            ffi::GHOSTTY_SUCCESS => Ok(Some(v)),
+            ffi::GHOSTTY_NO_VALUE => Ok(None),
+            r => bail!("libghostty-vt: read scrollback limit {data} failed ({r})"),
+        }
+    };
+    Ok((
+        read(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_LINES)?,
+        read(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES)?,
+    ))
+}
+
+/// Set the scrollback limits of `t` (`usize::MAX`: unlimited) and check that the primary
+/// screen has them (see [`primary_limits`]).
+///
+/// # Safety
+/// `t` is live and unused elsewhere.
+unsafe fn set_limits(t: ffi::GhosttyTerminal, lines: usize, bytes: usize) -> anyhow::Result<()> {
+    // SAFETY: per this fn's contract; both options take a `size_t`.
+    unsafe {
+        set(t, ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes)?;
+        set(t, ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines)?;
+    }
+    let want = |v: usize| (v != usize::MAX).then_some(v);
+    // SAFETY: per this fn's contract.
+    let got = unsafe { primary_limits(t) }?;
+    ensure!(
+        got == (want(lines), want(bytes)),
+        "libghostty-vt: scrollback limits (lines, bytes) {:?} did not reach the primary \
+         screen (it has {got:?})",
+        (want(lines), want(bytes))
+    );
+    Ok(())
+}
+
 /// A snapshot decoder over borrowed bytes, freed on drop.
 struct Decoder<'a> {
     d: ffi::GhosttySnapshotDecoder,
@@ -160,10 +213,20 @@ impl<'a> Decoder<'a> {
         )?;
         // The restored terminal keeps tracking with that limit, so it can be handed over again.
         dec.set(ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_RETAIN_CONTINUATION, &true)?;
-        dec.set(
-            ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-            &0u64,
-        )?;
+        // No images (as a live engine). A library built without Kitty graphics does not know
+        // the option: nothing to turn off then.
+        // SAFETY: live decoder; the option takes a `uint64_t`, copied.
+        let r = unsafe {
+            ffi::ghostty_snapshot_decoder_set(
+                dec.d,
+                ffi::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                ptr_of(&0u64),
+            )
+        };
+        ensure!(
+            r == ffi::GHOSTTY_SUCCESS || r == ffi::GHOSTTY_UNSUPPORTED,
+            "libghostty-vt: turning kitty graphics off in the decoder failed ({r})"
+        );
         Ok(dec)
     }
 
@@ -190,8 +253,9 @@ impl<'a> Decoder<'a> {
         Ok(t)
     }
 
-    /// The primary screen's history rows the snapshot declares (after READY).
-    fn history_rows(&self) -> u64 {
+    /// The primary screen's history rows the snapshot declares (after READY); `None` when the
+    /// decoder does not say.
+    fn history_rows(&self) -> Option<u64> {
         let mut v = 0u64;
         // SAFETY: live decoder; HISTORY_ROWS_PRIMARY outputs a `uint64_t`.
         let r = unsafe {
@@ -201,11 +265,7 @@ impl<'a> Decoder<'a> {
                 (&mut v as *mut u64).cast(),
             )
         };
-        if r == ffi::GHOSTTY_SUCCESS {
-            v
-        } else {
-            0
-        }
+        (r == ffi::GHOSTTY_SUCCESS).then_some(v)
     }
 
     /// Restore every remaining record (history pages, image pixels) through FINISH.
@@ -237,12 +297,12 @@ struct Restoring<'a, E> {
 
 /// Restore `snapshot`: `own` takes the terminal right after READY, then `prepare` sets its
 /// options before the decoder restores the older history into it. Returns the owner and the
-/// primary screen's history rows the snapshot declares.
+/// primary screen's history rows the snapshot declares (`None`: unknown).
 fn restore<E>(
     snapshot: &[u8],
     own: impl FnOnce(ffi::GhosttyTerminal) -> E,
     prepare: impl FnOnce(&E) -> anyhow::Result<()>,
-) -> anyhow::Result<(E, u64)> {
+) -> anyhow::Result<(E, Option<u64>)> {
     let mut r = Restoring {
         dec: Decoder::new(snapshot)?,
         owner: None,
@@ -289,35 +349,27 @@ pub(super) fn export_within(
     let whole = unsafe { encode(e.raw(), n) }?;
     let (scratch, history) = restore(&whole, Scratch, |s| {
         // Keep every restored page: the decoder's terminal has the library's default limits.
-        // SAFETY: the scratch terminal is ours alone; both options take a `size_t`.
-        unsafe {
-            set(
-                s.0,
-                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                &usize::MAX,
-            )?;
-            set(
-                s.0,
-                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-                &usize::MAX,
-            )
-        }
+        // SAFETY: the scratch terminal is ours alone.
+        unsafe { set_limits(s.0, usize::MAX, usize::MAX) }
     })?;
     drop(whole);
+    // Unknown history: start from "no limit"; halving still ends (in at most 64 rounds).
+    let history = history.map_or(usize::MAX, |h| usize::try_from(h).unwrap_or(usize::MAX));
     trim(&scratch, history, cols, rows, title, budget).map(|bytes| (bytes, true))
 }
 
 /// Lower the scratch terminal's history limit (from `history` rows) until its payload fits
-/// `budget`, then encode it.
+/// `budget`, then encode it. The limit goes on the primary screen, also while the alternate
+/// screen is active (checked by [`set_limits`]).
 fn trim(
     s: &Scratch,
-    history: u64,
+    history: usize,
     cols: u16,
     rows: u16,
     title: Option<&str>,
     budget: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut limit = usize::try_from(history).unwrap_or(usize::MAX);
+    let mut limit = history;
     loop {
         // SAFETY (all FFI here): the scratch terminal is ours alone; the options take `size_t`.
         let n = unsafe { measure(s.0) }?;
@@ -329,11 +381,9 @@ fn trim(
         // Scale history to the budget (with 10% slack), and at least halve it, so this ends.
         let scaled = (limit as u128 * budget as u128 * 9 / 10 / len as u128) as usize;
         limit = scaled.min(limit / 2);
-        unsafe { set(s.0, ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &limit) }?;
-        if limit == 0 {
-            // Pages go whole: a byte limit of 0 is documented to erase all history.
-            unsafe { set(s.0, ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &0usize) }?;
-        }
+        // Pages go whole: at 0 lines, a byte limit of 0 too, documented to erase all history.
+        let bytes = if limit == 0 { 0 } else { usize::MAX };
+        unsafe { set_limits(s.0, limit, bytes) }?;
     }
 }
 
@@ -369,7 +419,20 @@ pub(crate) fn import(
         p.snapshot,
         // SAFETY: the decoder hands the terminal over; only the engine frees it.
         |t| unsafe { GhosttyEngine::wrap(t, sink) },
-        GhosttyEngine::configure,
+        |e| {
+            e.configure()?;
+            // The terminal may be on the alternate screen: check our limits reached the
+            // primary one, whose history the decoder restores next (see `primary_limits`).
+            let want = (Some(crate::scrollback_lines()), None);
+            // SAFETY: the engine is ours alone until `restore` returns it.
+            let got = unsafe { primary_limits(e.raw()) }?;
+            ensure!(
+                got == want,
+                "libghostty-vt: scrollback limits {want:?} did not reach the primary screen \
+                 (it has {got:?})"
+            );
+            Ok(())
+        },
     )?;
     let size = e.size();
     if (size.cols, size.rows) != (p.cols, p.rows) {
@@ -381,7 +444,7 @@ pub(crate) fn import(
     }
     e.restored = if e.alt_screen() {
         // SCROLLBACK_ROWS reads the active screen: take the primary's from the snapshot.
-        history
+        history.unwrap_or(0)
     } else {
         // SAFETY: SCROLLBACK_ROWS outputs a `size_t`.
         unsafe { e.get(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, 0usize) as u64 }
@@ -465,19 +528,7 @@ mod tests {
     #[test]
     fn ghostty_state_fits_budget() {
         let mut e = make(250, 24);
-        for i in 0..10_000u32 {
-            let text: String = (0..240)
-                .map(|j| char::from(b'a' + ((i + j) % 26) as u8))
-                .collect();
-            e.write(
-                format!(
-                    "\x1b[38;2;{};80;{}m{i:05}{text}\r\n",
-                    i % 256,
-                    (i * 7) % 256
-                )
-                .as_bytes(),
-            );
-        }
+        coloured_lines(&mut e, 10_000);
         let history = e.history_size();
         assert!(history >= 1000, "history {history}");
         let whole = envelope::export_whole(&mut e, None, usize::MAX)
@@ -584,5 +635,97 @@ mod tests {
         let before = g.rows_scrolled();
         g.write(&lines(30..35));
         assert_eq!(g.rows_scrolled(), before + 5);
+    }
+
+    /// `n` lines `{i:05}` + 240 letters, each in its own RGB colour, on a 250-column engine.
+    fn coloured_lines(e: &mut GhosttyEngine, n: u32) {
+        for i in 0..n {
+            let text: String = (0..240)
+                .map(|j| char::from(b'a' + ((i + j) % 26) as u8))
+                .collect();
+            e.write(
+                format!(
+                    "\x1b[38;2;{};80;{}m{i:05}{text}\r\n",
+                    i % 256,
+                    (i * 7) % 256
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    /// Fix round 1: the scrollback limits reach the primary screen while the alternate one is
+    /// active (what `set_limits` checks on a restored or scratch terminal).
+    #[test]
+    fn scrollback_limits_reach_the_primary_screen_on_alt() {
+        let mut e = make(20, 5);
+        e.write(&lines(0..50));
+        e.write(b"\x1b[?1049h");
+        assert!(e.alt_screen());
+        // SAFETY: the engine is ours alone.
+        unsafe {
+            set_limits(e.raw(), 1000, usize::MAX).expect("on the alt screen");
+            assert_eq!(primary_limits(e.raw()).unwrap(), (Some(1000), None));
+            set_limits(e.raw(), usize::MAX, usize::MAX).expect("unlimited");
+            assert_eq!(primary_limits(e.raw()).unwrap(), (None, None));
+        }
+        e.write(b"\x1b[?1049l");
+        assert_eq!(e.history_size(), 46, "the primary history is intact");
+    }
+
+    /// Fix round 1, Review Focus 4 at full size: more history than the scrollback limit, the
+    /// alternate screen active at the handover. The primary screen comes back with all of the
+    /// history the old side had (the import sets our limits on the primary screen before the
+    /// decoder restores it, also with the alternate screen up).
+    #[test]
+    fn ghostty_alt_screen_long_history_round_trip() {
+        let mut e = make(80, 24);
+        e.write(&lines(0..(crate::scrollback_lines() + 1000)));
+        let history = e.history_size();
+        assert!(history >= crate::scrollback_lines(), "history {history}");
+        e.write(b"\x1b[?1049h\x1b[HALT");
+        let (state, trimmed) =
+            envelope::export_within(&mut e, None, Some(envelope::MAX_STATE_BYTES)).expect("export");
+        assert!(!trimmed, "{} bytes", state.len());
+        let (mut back, _) = envelope::import(&state, test_sink()).expect("import");
+        assert!(back.alt_screen());
+        assert_eq!(back.snapshot(), e.snapshot());
+        e.write(b"\x1b[?1049l");
+        back.write(b"\x1b[?1049l");
+        assert_eq!(back.history_size(), history);
+        assert_eq!(back.snapshot(), e.snapshot());
+        e.scroll_display(1_000_000);
+        back.scroll_display(1_000_000);
+        assert_eq!(back.snapshot(), e.snapshot(), "the oldest rows differ");
+    }
+
+    /// Fix round 1: [`ghostty_state_fits_budget`] with the alternate screen active, so the trim
+    /// has to reach the primary screen's history from behind the alternate one.
+    #[test]
+    fn ghostty_alt_screen_state_fits_budget() {
+        let mut e = make(250, 24);
+        coloured_lines(&mut e, 10_000);
+        let history = e.history_size();
+        e.write(b"\x1b[?1049h\x1b[HALT");
+        let whole = envelope::export_whole(&mut e, None, usize::MAX)
+            .expect("export")
+            .expect("fits");
+        let budget = whole.len() / 4;
+        let (state, trimmed) = envelope::export_within(&mut e, None, Some(budget)).expect("export");
+        assert!(trimmed);
+        assert!(state.len() <= budget, "{} > {budget}", state.len());
+        let (mut back, _) = envelope::import(&state, test_sink()).expect("import");
+        assert!(back.alt_screen());
+        assert_eq!(text(&back.snapshot(), 0), "ALT");
+        back.write(b"\x1b[?1049l");
+        e.write(b"\x1b[?1049l");
+        assert_eq!(e.history_size(), history, "the live terminal was trimmed");
+        let last = back.size().rows - 2;
+        assert!(text(&back.snapshot(), last).starts_with("09999"));
+        assert!(
+            back.history_size() > 0,
+            "more history than needed was dropped"
+        );
+        assert!(back.history_size() < history);
     }
 }

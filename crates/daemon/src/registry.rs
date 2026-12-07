@@ -561,6 +561,11 @@ impl Registry {
             };
             match session.freeze() {
                 Ok(frozen) => {
+                    if let Some(e) = &frozen.state_error {
+                        log(format_args!(
+                            "freeze id={id}: screen not saved, handing over a blank one: {e}"
+                        ));
+                    }
                     info.exit = frozen.exit.or(info.exit);
                     out.push((info, frozen));
                 }
