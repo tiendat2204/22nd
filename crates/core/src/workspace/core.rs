@@ -134,6 +134,9 @@ pub struct WorkspaceCore {
     pub started: bool,
     /// Select this worktree once the next snapshot arrives (after create or add).
     pub pending_select: Option<PathBuf>,
+    /// G3: a link the Open link band confirmed, for the frontend to open
+    /// ([`Self::take_link_to_open`]).
+    pub link_to_open: Option<String>,
     /// Unregistering a repo, then refreshing.
     pub removing: Option<JobHandle<WsResult<()>>>,
     /// Per-session Done latches for the status marks; updated every frame.
@@ -303,6 +306,7 @@ impl WorkspaceCore {
             home: std::env::var_os("HOME").map(PathBuf::from),
             started: false,
             pending_select: None,
+            link_to_open: None,
             removing: None,
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),

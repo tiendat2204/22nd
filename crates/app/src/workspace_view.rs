@@ -1410,6 +1410,7 @@ impl WorkspaceView {
             Dialog::Delete { .. } => "worktree + branch".to_owned(),
             Dialog::Close { tab: true, .. } => "tab".to_owned(),
             Dialog::Close { tab: false, .. } => "pane".to_owned(),
+            Dialog::OpenLink { .. } => "link".to_owned(),
         };
         let spec = match &dialog {
             Dialog::AddRepo { .. } => band::BandSpec {
@@ -1438,6 +1439,14 @@ impl WorkspaceView {
                 icon: Icon::CircleStop,
                 kind: "destructive",
                 title: "close",
+                caption: &caption,
+            },
+            // gpui only (G3): egui never opens it.
+            Dialog::OpenLink { .. } => band::BandSpec {
+                tone: band::Tone::Primary,
+                icon: Icon::Link2,
+                kind: "open",
+                title: "open link",
                 caption: &caption,
             },
         };
@@ -1508,6 +1517,8 @@ impl WorkspaceView {
                     delete_ui(ui, *terminals, preview, note, error, status, pending)
                 }
                 Dialog::Close { tab, agents, .. } => close_ui(ui, *tab, *agents),
+                // gpui only (G3): egui never opens it; dismissed if it ever shows.
+                Dialog::OpenLink { .. } => DialogOutcome::Cancel,
             }
         });
         let busy = dialog.busy();

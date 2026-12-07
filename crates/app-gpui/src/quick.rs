@@ -273,6 +273,7 @@ impl QuickView {
             state.set_pane(t().pane, 1.0, pane_metrics(prefs.pane_style).pad);
             state.set_look(look);
             state.copy_on_select = prefs.copy_on_select;
+            state.links_open_apps = prefs.links_open_apps;
             Some((id, Arc::clone(&c.scoped), fresh))
         });
         match want {

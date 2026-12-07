@@ -91,6 +91,8 @@ pub enum Action {
     // icon-only·danger: close with a running agent, row-hover delete
     CloseTabWithAgent,
     DeleteWorktreeRow,
+    /// G3: the Open link band's action (gpui only).
+    OpenLink,
 }
 
 /// Variant, icon and label of `action`'s plate.
@@ -113,6 +115,7 @@ pub fn spec(action: Action) -> (Variant, Icon, &'static str) {
         A::RefreshIcon => (V::IconOnly, Icon::RefreshCw, "refresh"),
         A::CloseTabWithAgent => (V::IconOnlyDanger, Icon::X, "close tab"),
         A::DeleteWorktreeRow => (V::IconOnlyDanger, Icon::Trash2, "delete worktree"),
+        A::OpenLink => (V::Primary, Icon::Link2, "open"),
     }
 }
 
@@ -241,6 +244,7 @@ mod tests {
             (A::CloseTab, V::IconOnly, Icon::X),
             (A::CloseTabWithAgent, V::IconOnlyDanger, Icon::X),
             (A::DeleteWorktreeRow, V::IconOnlyDanger, Icon::Trash2),
+            (A::OpenLink, V::Primary, Icon::Link2),
         ];
         for (action, variant, icon) in cases {
             let (v, i, _) = spec(action);
@@ -265,7 +269,7 @@ mod tests {
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger
             ));
         }
-        for a in [A::Cancel, A::AddRepo, A::NewTab] {
+        for a in [A::Cancel, A::AddRepo, A::NewTab, A::OpenLink] {
             assert!(!matches!(
                 spec(a).0,
                 Variant::Destructive | Variant::GhostDanger | Variant::IconOnlyDanger

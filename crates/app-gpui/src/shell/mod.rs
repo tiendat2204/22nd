@@ -68,6 +68,7 @@ use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
 use twenty2nd_core::terminal::copy_mode::cancel_notice;
 use twenty2nd_core::terminal::input::dropped_skip_notice;
+use twenty2nd_core::terminal::links::REFUSED_NOTICE;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -750,6 +751,29 @@ impl Shell {
         cx.notify();
     }
 
+    /// G3: ⌘ pressed or released, wherever the keyboard is (the event follows the focus, so
+    /// the pane under the pointer may not hear it): every pane's link underline follows
+    /// (review M1). A pane the pointer is not over looks nothing up.
+    fn modifiers_changed(
+        &mut self,
+        ev: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = window.mouse_position();
+        let cmd = ev.modifiers.platform;
+        for view in self.views.values() {
+            view.update(cx, |v, cx| v.refresh_link(pos, cmd, cx));
+        }
+    }
+
+    /// G3: ask in the dialog band before opening `url` (a `file://` or `mailto:` link the
+    /// user ⌘-clicked); the band's action opens it (`band_act`).
+    fn ask_open_link(&mut self, url: String, cx: &mut Context<Self>) {
+        self.core.with_mut(|c| c.ask_open_link(url));
+        cx.notify();
+    }
+
     /// Show `text` as a Warning notice.
     fn warn(&mut self, text: String, cx: &mut Context<Self>) {
         self.core.with_mut(|c| {
@@ -1004,6 +1028,7 @@ impl Shell {
                     state.set_pane(p.fill, p.level, p.pad);
                     state.set_look(look);
                     state.copy_on_select = prefs.copy_on_select;
+                    state.links_open_apps = prefs.links_open_apps;
                     drawn.insert(p.session);
                     if !views.contains_key(&p.session) {
                         make.push(p.session);
@@ -1038,6 +1063,9 @@ impl Shell {
                     TerminalEvent::CopyMode => cx.notify(),
                     TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
                     TerminalEvent::PasteRefused(why) => shell.warn(why.notice(), cx),
+                    // G3: a `file://` / `mailto:` link: ask in the band, or say it is off.
+                    TerminalEvent::AskOpenLink(url) => shell.ask_open_link(url.clone(), cx),
+                    TerminalEvent::LinkRefused => shell.warn(REFUSED_NOTICE.to_owned(), cx),
                 },
             );
             self.view_subs.insert(id, sub);
@@ -1581,6 +1609,7 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .capture_key_down(cx.listener(Shell::held_chord))
             .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_modifiers_changed(cx.listener(Shell::modifiers_changed))
             .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
             .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))
             .capture_key_down(cx.listener(Shell::drag_key))
@@ -1730,6 +1759,7 @@ impl Shell {
         let mut focus = None;
         let mut focus_field = None;
         let mut walk = None;
+        let mut link = None;
         self.core.with_mut(|core| {
             let outcome = match intent {
                 BandIntent::Outcome(o) => Some(o),
@@ -1763,7 +1793,12 @@ impl Shell {
             if let Some(o) = outcome {
                 core.apply_dialog_outcome(o);
             }
+            // G3: the Open link band's action confirmed its link.
+            link = core.take_link_to_open();
         });
+        if let Some(url) = link {
+            cx.open_url(&url);
+        }
         if let Some(f) = focus_field.and_then(|f| self.band.field(f)) {
             focus = Some(f.read(cx).focus_handle());
         }
