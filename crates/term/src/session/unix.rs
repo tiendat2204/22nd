@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -276,7 +276,7 @@ pub struct Session {
     term: Arc<Mutex<Term<EventProxy>>>,
     /// Rows ever scrolled into history (updated under the `term` lock by the parser; starts at
     /// the history size, so adopted sessions start where their scrollback is).
-    scrolled: Arc<AtomicU64>,
+    scrolled: Arc<search::ScrollCount>,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -559,8 +559,8 @@ impl Session {
         let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let scrolled = Arc::new(AtomicU64::new(
-            lock(&parts.term).grid().history_size() as u64
+        let scrolled = Arc::new(search::ScrollCount::new(
+            lock(&parts.term).grid().history_size() as u64,
         ));
 
         // If a later thread fails to start, stop the ones already running before returning.
@@ -863,7 +863,7 @@ impl Session {
         };
         let offset = {
             let mut tracked = lock(&self.tracked);
-            tracked.marks.trim(view.oldest());
+            tracked.marks.trim(&view);
             tracked.marks.jump(&view, dir)
         };
         match offset {
@@ -883,7 +883,7 @@ impl Session {
             return Vec::new();
         };
         let mut tracked = lock(&self.tracked);
-        tracked.marks.trim(view.oldest());
+        tracked.marks.trim(&view);
         tracked.marks.rows().map(|r| view.line_of(r)).collect()
     }
 
@@ -1398,16 +1398,86 @@ mod tests {
             assert_eq!(top_text(&s), "P2");
         }
 
-        /// The scrollback size is read once per process: the body runs in a child test process
-        /// with `TWENTY2ND_SCROLLBACK_LINES=64`.
+        /// Three prompts (as [`THREE_PROMPTS`], no echo), then each line of input: enter the
+        /// alternate screen, leave it.
+        const ALT_AFTER_PROMPTS: &str = r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; read -r x; printf '\033[?1049hALT'; read -r x; printf '\033[?1049l'; read -r x";
+
+        /// Start [`ALT_AFTER_PROMPTS`], go to the alternate screen, resize to `rows` there and
+        /// come back.
+        fn resize_in_alt(rows: u16, marks: usize) -> Session {
+            let s = sh(ALT_AFTER_PROMPTS);
+            wait_until("the marks", || s.prompt_lines().len() == marks);
+            s.write(b"\n").unwrap();
+            wait_until("the alternate screen", || s.screen().alt_screen);
+            s.resize(size(rows)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the primary screen", || !s.screen().alt_screen);
+            s
+        }
+
+        /// A shorter screen while the alternate screen is up pushes the hidden primary
+        /// screen's rows into history: counted on leaving it.
         #[test]
-        fn marks_trimmed_with_scrollback() {
-            const CHILD: &str = "TWENTY2ND_TEST_PROMPT_TRIM_CHILD";
+        fn alt_screen_shrink_then_exit_then_jump() {
+            let s = resize_in_alt(10, 3);
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn alt_screen_grow_then_exit_then_jump() {
+            let s = resize_in_alt(40, 3);
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        /// With the scrollback full, how many rows a resize on the alternate screen pushed is
+        /// unknown: the marks are dropped rather than left on the wrong rows.
+        #[test]
+        fn alt_screen_resize_with_full_scrollback_clears_marks() {
+            with_scrollback_64(
+                "alt_screen_resize_with_full_scrollback_clears_marks",
+                || {
+                    // P1 is already out of the 64-row scrollback.
+                    let s = resize_in_alt(10, 2);
+                    assert!(s.prompt_lines().is_empty(), "{:?}", s.prompt_lines());
+                    assert!(!s.jump_prompt(-1));
+                    assert_eq!(offset(&s), 0);
+                },
+            );
+        }
+
+        /// The alternate screen alone (no resize) keeps the marks, also with the scrollback full.
+        #[test]
+        fn alt_screen_without_resize_keeps_marks() {
+            with_scrollback_64("alt_screen_without_resize_keeps_marks", || {
+                let s = sh(ALT_AFTER_PROMPTS);
+                wait_until("the marks", || s.prompt_lines().len() == 2);
+                s.write(b"\n").unwrap();
+                wait_until("the alternate screen", || s.screen().alt_screen);
+                s.write(b"\n").unwrap();
+                wait_until("the primary screen", || !s.screen().alt_screen);
+                assert_eq!(s.prompt_lines(), vec![-28, 23]);
+                assert!(s.jump_prompt(-1));
+                assert_eq!(top_text(&s), "P2");
+            });
+        }
+
+        /// The scrollback size is read once per process: `body` runs in a child test process
+        /// (the test `name` run again) with `TWENTY2ND_SCROLLBACK_LINES=64`.
+        fn with_scrollback_64(name: &str, body: fn()) {
+            const CHILD: &str = "TWENTY2ND_TEST_SCROLLBACK_64_CHILD";
             if std::env::var_os(CHILD).is_some() {
-                return marks_trimmed_with_scrollback_child();
+                return body();
             }
             let path = module_path!().split_once("::").map_or("", |(_, p)| p);
-            let name = format!("{path}::marks_trimmed_with_scrollback");
+            let name = format!("{path}::{name}");
             let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
                 .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
@@ -1419,6 +1489,14 @@ mod tests {
                 out.status.success() && stdout.contains("1 passed"),
                 "{stdout}\n{}",
                 String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn marks_trimmed_with_scrollback() {
+            with_scrollback_64(
+                "marks_trimmed_with_scrollback",
+                marks_trimmed_with_scrollback_child,
             );
         }
 

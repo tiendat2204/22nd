@@ -3,7 +3,7 @@
 //! with a fake port over pipes.
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -166,7 +166,7 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
 #[doc(hidden)]
 pub struct PortSession<P: PtyPort> {
     term: Arc<Mutex<Term<EventProxy>>>,
-    scrolled: Arc<AtomicU64>,
+    scrolled: Arc<search::ScrollCount>,
     port: Arc<P>,
     pid: Option<i32>,
     input: Sender<WriterMsg>,
@@ -207,7 +207,7 @@ impl<P: PtyPort> PortSession<P> {
         // Built before any thread starts: an early return drops it, and `Drop` cleans up
         // whatever was started.
         let mut session = PortSession {
-            scrolled: Arc::new(AtomicU64::new(history)),
+            scrolled: Arc::new(search::ScrollCount::new(history)),
             term: parts.term,
             port,
             pid,

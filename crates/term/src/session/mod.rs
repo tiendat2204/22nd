@@ -6,7 +6,7 @@
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -389,7 +389,12 @@ pub(crate) trait Scan {
     fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, Self::Event)>);
     /// Apply one event. The `Term` has parsed every byte of the chunk before the event's
     /// offset and none after it; runs under the `Term` lock, so it must not block.
-    fn apply(&mut self, event: Self::Event, term: &Term<EventProxy>, scrolled: &AtomicU64);
+    fn apply(
+        &mut self,
+        event: Self::Event,
+        term: &Term<EventProxy>,
+        scrolled: &search::ScrollCount,
+    );
     /// The chunk was parsed whole (before the wakeup runs).
     fn chunk_done(&mut self) {}
     /// Output ended (all of it parsed; before the last wakeup).
@@ -406,7 +411,7 @@ impl<F: FnMut(&[u8])> Scan for PreScan<F> {
     fn scan(&mut self, chunk: &[u8], _: &mut Vec<(usize, ())>) {
         (self.0)(chunk)
     }
-    fn apply(&mut self, _: (), _: &Term<EventProxy>, _: &AtomicU64) {}
+    fn apply(&mut self, _: (), _: &Term<EventProxy>, _: &search::ScrollCount) {}
 }
 
 /// Feeds `chunks` into `term`, showing each one to `scan` first: the `Term` parses a chunk up
@@ -416,7 +421,7 @@ pub(crate) fn parse_loop_with<S: Scan>(
     chunks: Receiver<Vec<u8>>,
     term: Arc<Mutex<Term<EventProxy>>>,
     wakeup: Arc<Mutex<Option<Wakeup>>>,
-    scrolled: Arc<AtomicU64>,
+    scrolled: Arc<search::ScrollCount>,
     mut scan: S,
 ) {
     // Pieces no larger than the scrollback, so each one's scrolled rows can be counted.
@@ -498,14 +503,18 @@ pub(crate) const MAX_PROMPTS: usize = 1000;
 #[derive(Debug, Default)]
 pub(crate) struct PromptMarks {
     rows: VecDeque<u64>,
+    /// The [`Viewport::lost`](search::Viewport::lost) epoch the rows were taken in.
+    lost: u64,
 }
 
 #[cfg(unix)]
 impl PromptMarks {
-    /// A prompt started at absolute `row`; rows before `oldest` have left the scrollback.
-    /// Marks at or below `row` are dropped: the prompt was drawn again over them (a redrawn
-    /// prompt, or a screen cleared without scrolling).
-    pub(crate) fn record(&mut self, row: u64, oldest: u64) {
+    /// A prompt started at the cursor of `view`. Marks at or below its row are dropped: the
+    /// prompt was drawn again over them (a redrawn prompt, or a screen cleared without
+    /// scrolling).
+    pub(crate) fn record(&mut self, view: &search::Viewport) {
+        self.trim(view);
+        let row = view.cursor;
         while self.rows.back().is_some_and(|&r| r >= row) {
             self.rows.pop_back();
         }
@@ -513,11 +522,16 @@ impl PromptMarks {
         if self.rows.len() > MAX_PROMPTS {
             self.rows.pop_front();
         }
-        self.trim(oldest);
     }
 
-    /// Drop the marks on rows before `oldest` (no longer in the scrollback).
-    pub(crate) fn trim(&mut self, oldest: u64) {
+    /// Drop the marks no longer in `view`'s scrollback, and all of them when rows moved by an
+    /// unknown amount since they were taken (they would name other rows).
+    pub(crate) fn trim(&mut self, view: &search::Viewport) {
+        if view.lost != self.lost {
+            self.lost = view.lost;
+            self.rows.clear();
+        }
+        let oldest = view.oldest();
         while self.rows.front().is_some_and(|&r| r < oldest) {
             self.rows.pop_front();
         }
@@ -682,13 +696,13 @@ impl Scan for OscTracking {
         self.scanner.feed_events(chunk, out);
     }
 
-    fn apply(&mut self, event: ScanEvent, term: &Term<EventProxy>, scrolled: &AtomicU64) {
+    fn apply(&mut self, event: ScanEvent, term: &Term<EventProxy>, scrolled: &search::ScrollCount) {
         let mut tracked = lock(&self.tracked);
         if event == ScanEvent::Shell(ShellMark::PromptStart) {
             // The `Term` has parsed up to the mark: the cursor is where the prompt starts. Not
             // on the alternate screen, whose rows are not counted.
             if let Some(view) = search::viewport(term, scrolled) {
-                tracked.marks.record(view.cursor, view.oldest());
+                tracked.marks.record(&view);
             }
         }
         let reply = tracked.apply(event);
@@ -758,7 +772,7 @@ mod tests {
         fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
             self.scanner.feed_events(chunk, out);
         }
-        fn apply(&mut self, e: ScanEvent, term: &Term<EventProxy>, _: &AtomicU64) {
+        fn apply(&mut self, e: ScanEvent, term: &Term<EventProxy>, _: &search::ScrollCount) {
             self.seen.push((e, term.grid().cursor.point.column.0));
         }
     }
@@ -782,7 +796,7 @@ mod tests {
             rx,
             Arc::clone(&parts.term),
             Arc::new(Mutex::new(None)),
-            Arc::new(AtomicU64::new(0)),
+            Arc::new(search::ScrollCount::new(0)),
             scan,
         );
         parts
@@ -806,7 +820,7 @@ mod tests {
             fn scan(&mut self, c: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
                 self.0.scan(c, out)
             }
-            fn apply(&mut self, e: ScanEvent, t: &Term<EventProxy>, s: &AtomicU64) {
+            fn apply(&mut self, e: ScanEvent, t: &Term<EventProxy>, s: &search::ScrollCount) {
                 self.0.apply(e, t, s);
                 self.1.append(&mut self.0.seen);
             }
@@ -878,24 +892,47 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prompt_ring_caps_and_jump_math() {
+        // The cursor at `row`, nothing scrolled off: every row is kept.
+        let at = |row: u64| search::Viewport {
+            scrolled: row,
+            history: row,
+            offset: 0,
+            cursor: row,
+            lost: 0,
+        };
         let mut m = PromptMarks::default();
         for r in 0..(MAX_PROMPTS as u64 + 5) {
-            m.record(r * 2, 0);
+            m.record(&at(r * 2));
         }
         assert_eq!(m.rows().count(), MAX_PROMPTS);
         assert_eq!(m.rows().next(), Some(10));
-        m.trim(15);
+        m.trim(&search::Viewport {
+            history: 3000 - 15,
+            ..at(3000)
+        });
         assert_eq!(m.rows().next(), Some(16));
+        // Rows moved by an unknown amount: every mark goes.
+        m.trim(&search::Viewport {
+            lost: 1,
+            ..at(3000)
+        });
+        assert_eq!(m.rows().count(), 0);
+        m.record(&search::Viewport {
+            lost: 1,
+            ..at(3001)
+        });
+        assert_eq!(m.rows().collect::<Vec<_>>(), [3001]);
 
         let mut m = PromptMarks::default();
         for r in [10, 50, 100] {
-            m.record(r, 0);
+            m.record(&at(r));
         }
         let view = |offset| search::Viewport {
             scrolled: 80,
             history: 80,
             offset,
             cursor: 100,
+            lost: 0,
         };
         // Live: 100 is on screen, 50 is the first that moves the view.
         assert_eq!(m.jump(&view(0), -1), Some(30));
