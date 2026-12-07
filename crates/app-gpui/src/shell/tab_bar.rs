@@ -9,6 +9,11 @@
 //! program plate is the neutral [`Palette::plate`] and its glyph is monochrome, `fg` or `dim`
 //! by the "Coloured tab icons" setting (Always: `fg` everywhere; Active only: `fg` on the
 //! active tab; Never: `dim`); the capsule stays neutral; the status mark keeps its colour.
+//!
+//! Program status (G1, [`crate::tab_status`]): while a tab is Waiting on a program that said
+//! why, its title is that message, ellipsised, in the subtitle colour `dim` (`fg` under the
+//! pointer); a Running program's progress is a static pie; the watched pane's tab has a still
+//! mark (spinner frames only for the tabs not being looked at).
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -41,8 +46,10 @@ use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::radius::RADIUS_SM;
+use crate::kit::status_mark::still_mark;
 use crate::kit::{icon, logo::logo, status_mark};
 use crate::palette::Palette;
+use crate::tab_status::TabStatus;
 use crate::title_drag::drag_area;
 
 /// The logo inside a capsule's icon square.
@@ -79,9 +86,18 @@ pub struct TabCell {
     pub layout: CapsuleLayout,
     /// The clickable, visible part of its slot.
     pub visible: Rect,
-    /// The title as cut to fit, and the whole one (its tooltip when cut).
+    /// The title as cut to fit, and the whole one (its tooltip when cut): the blocked
+    /// message while [`TabCell::blocked`].
     pub title: String,
     pub full: String,
+    /// The tab's own title (what a drag carries).
+    pub label: String,
+    /// The title is a blocked program's message (G1).
+    pub blocked: bool,
+    /// A Running program's progress: the mark is the pie.
+    pub progress: Option<u8>,
+    /// The tab holds the watched pane: its mark stands still.
+    pub still: bool,
     /// The tab's key (its first pane's id): what a drag carries.
     pub key: u64,
     pub program: Program,
@@ -95,6 +111,22 @@ pub struct TabCell {
     pub raised: bool,
     /// Its close plate's action, when the plate fits in the strip.
     pub close: Option<Action>,
+}
+
+impl TabCell {
+    /// The capsule's tooltip: the whole title when it is cut; a blocked message (up to 2048
+    /// characters) is cut by `tab_status::tooltip_text`, like the sidebar's.
+    pub fn tip(&self) -> Option<String> {
+        if self.title == self.full {
+            None
+        } else if self.blocked {
+            Some(crate::tab_status::tooltip_text(std::slice::from_ref(
+                &self.full,
+            )))
+        } else {
+            Some(self.full.clone())
+        }
+    }
 }
 
 /// A bar's plan.
@@ -159,23 +191,32 @@ fn cell(
     active: bool,
     opts: &BarOpts,
     m: &dyn Measure,
+    status: &TabStatus,
 ) -> TabCell {
     let theme = t();
     let mark = Option::<MarkKind>::from(info.status)
         .filter(|_| opts.show_status && info.status.shows_mark());
     let layout = CapsuleLayout::new(tab, mark.is_some());
-    let title = fit_width(m, &info.title, TextStyle::Body, layout.title.width());
+    let full = shown_title(info, status);
+    let title = fit_width(m, &measured(full), TextStyle::Body, layout.title.width());
     let (fill, text, raised) = if active {
         (theme.card, theme.fg, opts.focus != BarFocus::Unfocused)
     } else {
         (theme.surface, theme.dim, false)
     };
+    let blocked = status.msg.is_some();
+    // The message is a subtitle (decision 11): `dim` on the active capsule too.
+    let text = if blocked { theme.dim } else { text };
     TabCell {
         index: i,
         layout,
         visible: vis,
         title,
-        full: info.title.clone(),
+        full: full.to_owned(),
+        label: info.title.clone(),
+        blocked,
+        progress: status.progress.filter(|_| mark == Some(MarkKind::Running)),
+        still: status.still,
         key: info.key,
         program: info.program,
         active,
@@ -191,11 +232,40 @@ fn cell(
     }
 }
 
-/// Lay out a bar in `rect` for `tabs` (the active one `active`), scrolled by `scroll` (kept
-/// following the active tab, as egui).
+/// What a capsule's title says: the blocked message, else the tab's title (G1).
+fn shown_title<'a>(info: &'a TabInfo, status: &'a TabStatus) -> &'a str {
+    status.msg.as_deref().unwrap_or(&info.title)
+}
+
+/// The longest blocked message measured or cut for a capsule, in characters: a message can be
+/// 2048, and the capsule shows a few dozen at most (`MAX_CAP_W`).
+pub const MSG_MEASURE_MAX: usize = 200;
+
+/// `title` cut to [`MSG_MEASURE_MAX`] characters before it is measured.
+fn measured(title: &str) -> std::borrow::Cow<'_, str> {
+    match title.char_indices().nth(MSG_MEASURE_MAX) {
+        Some((at, _)) => std::borrow::Cow::Owned(format!("{}…", &title[..at])),
+        None => std::borrow::Cow::Borrowed(title),
+    }
+}
+
+/// Tab `i`'s status extras (none when the caller has fewer).
+fn status_of(status: &[TabStatus], i: usize) -> &TabStatus {
+    static NONE: TabStatus = TabStatus {
+        msg: None,
+        progress: None,
+        still: false,
+    };
+    status.get(i).unwrap_or(&NONE)
+}
+
+/// Lay out a bar in `rect` for `tabs` (the active one `active`; `status[i]` is tab `i`'s
+/// program status, [`crate::tab_status::tab_status`]), scrolled by `scroll` (kept following
+/// the active tab, as egui).
 pub fn plan_bar(
     rect: Rect,
     tabs: &[TabInfo],
+    status: &[TabStatus],
     active: usize,
     opts: &BarOpts,
     m: &dyn Measure,
@@ -242,14 +312,20 @@ pub fn plan_bar(
         return plan;
     }
     if opts.vertical {
-        plan_vertical(&mut plan, rect, tabs, active, opts, m, scroll, tools);
+        plan_vertical(
+            &mut plan, rect, tabs, status, active, opts, m, scroll, tools,
+        );
         return plan;
     }
     let natural: Vec<f32> = tabs
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
             natural_w(
-                m.width(&t.title, TextStyle::Body),
+                m.width(
+                    &measured(shown_title(t, status_of(status, i))),
+                    TextStyle::Body,
+                ),
                 opts.show_status && t.status.shows_mark(),
             )
         })
@@ -278,8 +354,18 @@ pub fn plan_bar(
             continue;
         };
         plan.visible.push((i, vis));
-        plan.tabs
-            .push(cell(i, info, tab, vis, p.viewport, i == active, opts, m));
+        let st = status_of(status, i);
+        plan.tabs.push(cell(
+            i,
+            info,
+            tab,
+            vis,
+            p.viewport,
+            i == active,
+            opts,
+            m,
+            st,
+        ));
     }
     let after_tabs = p.new.map_or(p.viewport.max.x, |n| n.min.x);
     if let Some(new) = p.new {
@@ -323,6 +409,7 @@ fn plan_vertical(
     plan: &mut BarPlan,
     rect: Rect,
     tabs: &[TabInfo],
+    status: &[TabStatus],
     active: usize,
     opts: &BarOpts,
     m: &dyn Measure,
@@ -343,8 +430,18 @@ fn plan_vertical(
             continue;
         };
         plan.visible.push((i, vis));
-        plan.tabs
-            .push(cell(i, info, tab, vis, p.viewport, i == active, opts, m));
+        let st = status_of(status, i);
+        plan.tabs.push(cell(
+            i,
+            info,
+            tab,
+            vis,
+            p.viewport,
+            i == active,
+            opts,
+            m,
+            st,
+        ));
     }
     plan.footer = p.footer;
     let Some(footer) = p.footer else {
@@ -384,12 +481,12 @@ pub struct StripPlan {
     pub drag: Vec<Rect>,
 }
 
-/// Left / Right / Below: a bar-high strip with the eye and ⌘ at its right end and a drag area
-/// elsewhere; Hidden: a plain drag strip.
+/// Left / Right / Below: a bar-high strip with the eye and ⌘ (`buttons`; none while the title
+/// cell has them, G8) at its right end and a drag area elsewhere; Hidden: a plain drag strip.
 pub fn plan_strip(
     rect: Rect,
     behaviour: Visibility,
-    buttons: TitleButtons,
+    buttons: Option<TitleButtons>,
     platform: Platform,
 ) -> StripPlan {
     if behaviour == Visibility::Hidden {
@@ -400,7 +497,7 @@ pub fn plan_strip(
             drag: rect.is_positive().then_some(rect).into_iter().collect(),
         };
     }
-    let tools = bar_tools(false, Some(buttons), platform);
+    let tools = bar_tools(false, buttons, platform);
     let w = tools_w(tools.len());
     let tools_rect = (!tools.is_empty() && w <= rect.width())
         .then(|| Rect::from_min_max(pos2(rect.max.x - w, rect.min.y), rect.max));
@@ -575,6 +672,10 @@ fn capsule(
         .when(c.raised, |d| d.shadow_sm())
         .when(!c.active, move |d| {
             d.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        })
+        // G1: the active tab's blocked message swaps to `fg` under the pointer too.
+        .when(c.active && c.blocked, move |d| {
+            d.hover(move |s| s.text_color(hover_fg))
         });
     {
         let act1 = act.clone();
@@ -595,9 +696,9 @@ fn capsule(
                 source: g.0,
                 index: i,
                 key: c.key,
-                label: c.full.clone(),
+                label: c.label.clone(),
             },
-            label: c.full.clone().into(),
+            label: c.label.clone().into(),
             program: c.program,
         };
         if tab_drag {
@@ -606,8 +707,8 @@ fn capsule(
             });
         }
     }
-    if c.title != c.full {
-        let tip: SharedString = c.full.clone().into();
+    if let Some(tip) = c.tip() {
+        let tip: SharedString = tip.into();
         cap = cap.tooltip(move |_, cx| crate::shell::tip(tip.clone(), cx));
     }
     let icon_r = local(l.icon);
@@ -633,12 +734,17 @@ fn capsule(
     );
     if let (Some(kind), Some(m)) = (c.mark, l.mark) {
         let phase = rec.phase;
+        let mark = if c.still {
+            still_mark(kind, theme, c.progress).into_any_element()
+        } else {
+            status_mark(kind, theme, phase, c.progress).into_any_element()
+        };
         cap = cap.child(
             place(local(m))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(status_mark(kind, theme, phase)),
+                .child(mark),
         );
     }
     if let Some(action) = c.close {

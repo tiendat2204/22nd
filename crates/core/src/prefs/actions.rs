@@ -345,7 +345,8 @@ pub fn apply(s: &mut Settings, a: SettingAction) {
 
 impl WorkspaceCore {
     /// Apply a picked setting action with the side effects the Settings window has: the value
-    /// changes, a save is scheduled, and the update channel checks for updates at once. The
+    /// changes, a save is scheduled, the frontend hears of it (`Effects::settings_touched`), and
+    /// the update channel checks for updates at once. The
     /// Dock icon and Glass follow the refreshed prefs on the next frame, as they do for Settings.
     pub fn apply_setting(&mut self, a: SettingAction) -> Effects {
         let channel = match a {
@@ -365,6 +366,7 @@ impl WorkspaceCore {
         self.waker.wake();
         Effects {
             repaint: true,
+            settings_touched: true,
             ..Effects::default()
         }
     }

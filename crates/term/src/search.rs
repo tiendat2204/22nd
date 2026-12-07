@@ -347,6 +347,104 @@ fn search_chunked_probe<T>(
     Some((out, base.unwrap_or(prev)))
 }
 
+/// The rows ever scrolled into the primary screen's history (dereferences to the count),
+/// with what it takes to keep the count true across the alternate screen: while it is up, a
+/// resize changes the hidden primary screen's history, which is only seen again on leaving
+/// it. Every update happens under the `Term` lock.
+#[derive(Debug)]
+pub(crate) struct ScrollCount {
+    rows: AtomicU64,
+    /// The scrollback size the `Term` was built with: a history at this size may have dropped
+    /// rows, so its size change does not tell how many were pushed.
+    cap: u64,
+    alt: Mutex<AltStay>,
+    /// Bumped when rows moved by an amount that cannot be known: absolute rows taken before
+    /// it no longer name the same rows (see [`Viewport::lost`]).
+    lost: AtomicU64,
+}
+
+/// What happened to the primary screen while the alternate screen was up.
+#[derive(Debug, Default)]
+struct AltStay {
+    /// The primary history size on entering (`None`: not seen entering, e.g. restored there).
+    entry: Option<u64>,
+    resized: bool,
+    /// Rows the resizes took off the screen height (each can push as many into history).
+    shrunk: u64,
+}
+
+impl ScrollCount {
+    /// A count starting at `rows`, for a `Term` built with [`term_config`](crate::term_config).
+    pub(crate) fn new(rows: u64) -> ScrollCount {
+        ScrollCount::with_cap(rows, crate::scrollback_lines() as u64)
+    }
+
+    pub(crate) fn with_cap(rows: u64, cap: u64) -> ScrollCount {
+        ScrollCount {
+            rows: AtomicU64::new(rows),
+            cap,
+            alt: Mutex::new(AltStay::default()),
+            lost: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    fn add(&self, n: i64) {
+        // Every writer holds the `Term` lock, so load + store does not race.
+        let now = self.rows.load(Ordering::Acquire);
+        let next = if n >= 0 {
+            now.wrapping_add(n as u64)
+        } else {
+            now.saturating_sub(n.unsigned_abs())
+        };
+        self.rows.store(next, Ordering::Release);
+    }
+
+    fn entered_alt(&self, history: u64) {
+        *lock(&self.alt) = AltStay {
+            entry: Some(history),
+            ..AltStay::default()
+        };
+    }
+
+    fn resized_in_alt(&self, old_rows: usize, new_rows: usize) {
+        let mut alt = lock(&self.alt);
+        alt.resized = true;
+        alt.shrunk += old_rows.saturating_sub(new_rows) as u64;
+    }
+
+    /// Back on the primary screen, whose history is now `history`: rows the resizes pushed
+    /// into it (or pulled out of it) are its size change, unless it may have hit the cap.
+    fn left_alt(&self, history: u64) {
+        let alt = std::mem::take(&mut *lock(&self.alt));
+        if !alt.resized {
+            return;
+        }
+        match alt.entry {
+            Some(entry) if entry + alt.shrunk < self.cap && history < self.cap => {
+                self.add(history as i64 - entry as i64);
+            }
+            entry => {
+                if let Some(entry) = entry {
+                    self.add(history as i64 - entry as i64);
+                }
+                self.lost.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for ScrollCount {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 {
+        &self.rows
+    }
+}
+
 /// Feed `bytes` to `term`, adding to `scrolled` every row pushed into the primary screen's
 /// history, also once the scrollback is full and `history_size` stops growing. Bytes go in in
 /// pieces of at most `piece`, so that one piece cannot scroll more rows than the history holds
@@ -355,33 +453,119 @@ fn search_chunked_probe<T>(
 /// A row is followed by its cells' address: alacritty rotates its ring of rows (and recycles
 /// the oldest row in place once full) rather than moving cells, so the row that was on top of
 /// the screen is found `k` rows up in history after `k` rows scrolled. Not counted: rows
-/// pushed while the alternate screen is active, or in the piece that switches screens, or by
-/// a resize (it reflows the rows anyway), and a burst over the history's size within one piece
-/// (e.g. a synchronized update holding many screens) counts as the history's size.
+/// pushed while the alternate screen is active (pieces are cut at each screen switch, see
+/// [`AltSwitchSplit`]), and a burst over the history's size within one piece (e.g. a
+/// synchronized update holding many screens) counts as the history's size. Resizes are counted
+/// by [`resize_counted`].
 pub(crate) fn advance_counted<T: EventListener>(
     parser: &mut Processor<StdSyncHandler>,
     term: &mut Term<T>,
     bytes: &[u8],
-    scrolled: &AtomicU64,
+    scrolled: &ScrollCount,
     piece: usize,
 ) {
-    for part in bytes.chunks(piece.max(1)) {
-        count_scrolled(term, scrolled, |t| parser.advance(t, part));
+    for segment in AltSwitchSplit(bytes) {
+        for part in segment.chunks(piece.max(1)) {
+            count_scrolled(term, scrolled, |t| parser.advance(t, part));
+        }
     }
+}
+
+/// Splits bytes before and after each alternate-screen switch (`CSI ? 47 / 1047 / 1049 h|l`),
+/// so rows scrolled on the primary screen in the same read as a switch are counted (a piece
+/// that switches screens counts nothing). A switch cut across reads is not seen: its piece
+/// then counts nothing, as before.
+struct AltSwitchSplit<'a>(&'a [u8]);
+
+impl<'a> Iterator for AltSwitchSplit<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let bytes = self.0;
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut at = 0;
+        while let Some(i) = bytes[at..].iter().position(|&b| b == 0x1b) {
+            let start = at + i;
+            if let Some(len) = alt_switch_len(&bytes[start..]) {
+                // Bytes before the switch first, then the switch on its own.
+                let cut = if start > 0 { start } else { len };
+                self.0 = &bytes[cut..];
+                return Some(&bytes[..cut]);
+            }
+            at = start + 1;
+        }
+        self.0 = &[];
+        Some(bytes)
+    }
+}
+
+/// The length of the alternate-screen switch `bytes` starts with, if it starts with one.
+fn alt_switch_len(bytes: &[u8]) -> Option<usize> {
+    let params = bytes.strip_prefix(b"\x1b[?")?;
+    let end = params
+        .iter()
+        .take(32)
+        .position(|b| !(b.is_ascii_digit() || *b == b';'))?;
+    if !matches!(params[end], b'h' | b'l') {
+        return None;
+    }
+    params[..end]
+        .split(|&b| b == b';')
+        .any(|p| matches!(p, b"47" | b"1047" | b"1049"))
+        .then_some(3 + end + 1)
+}
+
+/// Resize `term`, keeping the rows-scrolled count `scrolled` true to absolute rows: a shorter
+/// screen pushes rows into history (when the cursor would fall off its bottom) and a taller one
+/// pulls rows back out of it, and alacritty moves the cursor's screen line by as many rows, so
+/// the count moves by the cursor's line change and the cursor keeps its absolute row. Pointer
+/// tracking ([`count_scrolled`]) cannot be used: a width change reflows the rows.
+///
+/// On the alternate screen the hidden primary screen is resized too, out of reach: the change
+/// of its history size is added on leaving the alternate screen (see [`count_scrolled`]), and
+/// when that cannot be known (the history may have hit its cap) the count's
+/// [`lost`](ScrollCount::lost) epoch is bumped instead.
+///
+/// Known drift: a width change rewraps history (rows above the cursor's gain or lose wrapped
+/// lines), so absolute rows well above the cursor can be off by the rewrap difference. Left for
+/// the engine migration, which tracks prompts natively.
+pub(crate) fn resize_counted<T: EventListener>(
+    term: &mut Term<T>,
+    scrolled: &ScrollCount,
+    dims: crate::session::Dims,
+) {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        scrolled.resized_in_alt(term.grid().screen_lines(), dims.rows);
+        term.resize(dims);
+        return;
+    }
+    let before = term.grid().cursor.point.line.0 as i64;
+    term.resize(dims);
+    let after = term.grid().cursor.point.line.0 as i64;
+    scrolled.add(before - after);
 }
 
 /// Run `f` on `term` and add the rows it scrolled into history to `scrolled` (see
 /// [`advance_counted`]).
 pub(crate) fn count_scrolled<T>(
     term: &mut Term<T>,
-    scrolled: &AtomicU64,
+    scrolled: &ScrollCount,
     f: impl FnOnce(&mut Term<T>),
 ) {
+    let was_alt = term.mode().contains(TermMode::ALT_SCREEN);
+    let history = term.grid().history_size() as u64;
     let top = top_row(term);
     f(term);
     let n = rows_scrolled(term, top);
     if n > 0 {
         scrolled.fetch_add(n, Ordering::AcqRel);
+    }
+    match (was_alt, term.mode().contains(TermMode::ALT_SCREEN)) {
+        (false, true) => scrolled.entered_alt(history),
+        (true, false) => scrolled.left_alt(term.grid().history_size() as u64),
+        _ => {}
     }
 }
 
@@ -447,6 +631,80 @@ pub(crate) fn scroll_term_to<T: EventListener>(term: &mut Term<T>, line: i32) {
     term.scroll_display(Scroll::Delta(want - cur));
 }
 
+/// The primary screen's viewport in absolute rows: row `n` is the `n`th row the screen ever
+/// had, counted with the rows-scrolled count (see [`advance_counted`]), so output does not
+/// move it. Keeps what callers need of the engine as plain numbers.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    /// Rows ever scrolled into history: the absolute row of the live screen's top line.
+    pub(crate) scrolled: u64,
+    /// Rows of history kept above the live screen.
+    pub(crate) history: u64,
+    /// Rows the view is scrolled back by (0 = following the live output).
+    pub(crate) offset: u64,
+    /// The cursor's absolute row.
+    pub(crate) cursor: u64,
+    /// The count's [`lost`](ScrollCount::lost) epoch: absolute rows taken in another epoch
+    /// name other rows now.
+    pub(crate) lost: u64,
+}
+
+#[cfg(unix)]
+impl Viewport {
+    /// The oldest absolute row still in the scrollback.
+    pub(crate) fn oldest(&self) -> u64 {
+        self.scrolled.saturating_sub(self.history)
+    }
+
+    /// The absolute row at the top of the view.
+    pub(crate) fn top(&self) -> u64 {
+        self.scrolled.saturating_sub(self.offset)
+    }
+
+    /// The scroll offset that puts absolute `row` at the top of the view, as far as the
+    /// history allows (rows on the live screen give 0).
+    pub(crate) fn offset_for(&self, row: u64) -> u64 {
+        self.scrolled.saturating_sub(row).min(self.history)
+    }
+
+    /// The absolute `row` relative to the live screen (negative = history).
+    #[cfg(test)]
+    pub(crate) fn line_of(&self, row: u64) -> i32 {
+        (row as i64 - self.scrolled as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// `term`'s [`Viewport`] with the rows-scrolled count `scrolled`; `None` on the alternate
+/// screen (its rows are not counted, and it has no history).
+#[cfg(unix)]
+pub(crate) fn viewport<T>(term: &Term<T>, scrolled: &ScrollCount) -> Option<Viewport> {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let grid = term.grid();
+    let lost = scrolled.lost();
+    let scrolled = scrolled.load(Ordering::Acquire);
+    Some(Viewport {
+        scrolled,
+        lost,
+        history: grid.history_size() as u64,
+        offset: grid.display_offset() as u64,
+        cursor: scrolled + grid.cursor.point.line.0.max(0) as u64,
+    })
+}
+
+/// Scroll the view back by `offset` rows (0 = the live screen; clamped to the history).
+#[cfg(unix)]
+pub(crate) fn scroll_to_offset<T: EventListener>(term: &mut Term<T>, offset: u64) {
+    let grid = term.grid();
+    let want = offset.min(grid.history_size() as u64) as i64;
+    let cur = grid.display_offset() as i64;
+    if want != cur {
+        term.scroll_display(Scroll::Delta((want - cur) as i32));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,7 +714,7 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     #[cfg(unix)]
     use std::time::{Duration, Instant};
 
@@ -795,6 +1053,137 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn lines_term(rows: usize, n: usize) -> (Term<VoidListener>, ScrollCount) {
+        let mut t = Term::new(Config::default(), &Dims { cols: 20, rows }, VoidListener);
+        let scrolled = ScrollCount::with_cap(0, 10_000);
+        let out: String = (0..n).map(|i| format!("\r\nline {i}")).collect();
+        let mut p = Processor::<StdSyncHandler>::new();
+        advance_counted(&mut p, &mut t, out.as_bytes(), &scrolled, 4096);
+        (t, scrolled)
+    }
+
+    #[cfg(unix)]
+    /// The text of the absolute row `row`.
+    fn abs_row(t: &Term<VoidListener>, scrolled: &ScrollCount, row: u64) -> String {
+        let line = row as i64 - scrolled.load(Ordering::Relaxed) as i64;
+        let grid = t.grid();
+        (0..grid.columns())
+            .map(|c| grid[Line(line as i32)][Column(c)].c)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// A height change moves rows into or out of history: counted, so absolute rows keep
+    /// their text, also over many resizes.
+    #[cfg(unix)]
+    #[test]
+    fn resize_keeps_absolute_rows() {
+        let (mut t, scrolled) = lines_term(6, 30);
+        let view = viewport(&t, &scrolled).unwrap();
+        assert_eq!(abs_row(&t, &scrolled, view.cursor), "line 29");
+        assert_eq!(abs_row(&t, &scrolled, 11), "line 10");
+        for rows in [3, 10, 2, 6, 40, 6, 1, 6] {
+            resize_counted(&mut t, &scrolled, Dims { cols: 20, rows });
+            let v = viewport(&t, &scrolled).unwrap();
+            assert_eq!(v.cursor, view.cursor, "rows {rows}");
+            assert_eq!(abs_row(&t, &scrolled, 11), "line 10", "rows {rows}");
+            assert!(v.scrolled >= v.history);
+        }
+        assert_eq!(viewport(&t, &scrolled), Some(view));
+    }
+
+    #[test]
+    fn alt_switch_split_cuts_around_screen_switches_only() {
+        let parts: Vec<&[u8]> =
+            AltSwitchSplit(b"ab\x1b[?1049hcd\x1b[?25lef\x1b[?1;47l\x1b[?1047h").collect();
+        let want: [&[u8]; 5] = [
+            b"ab",
+            b"\x1b[?1049h",
+            b"cd\x1b[?25lef",
+            b"\x1b[?1;47l",
+            b"\x1b[?1047h",
+        ];
+        assert_eq!(parts, want);
+        assert_eq!(AltSwitchSplit(b"").count(), 0);
+        assert_eq!(
+            AltSwitchSplit(b"\x1b[?1049").collect::<Vec<_>>(),
+            [b"\x1b[?1049"]
+        );
+    }
+
+    /// A resize on the alternate screen resizes the hidden primary screen too: its history
+    /// change is counted on leaving, so absolute rows keep their text.
+    #[cfg(unix)]
+    #[test]
+    fn resize_on_the_alt_screen_is_counted_on_leaving() {
+        for rows in [3, 10, 1, 40] {
+            let (mut t, scrolled) = lines_term(6, 30);
+            let view = viewport(&t, &scrolled).unwrap();
+            let mut p = Processor::<StdSyncHandler>::new();
+            advance_counted(&mut p, &mut t, b"\x1b[?1049hvim", &scrolled, 4096);
+            resize_counted(&mut t, &scrolled, Dims { cols: 20, rows });
+            advance_counted(&mut p, &mut t, b"\x1b[?1049l", &scrolled, 4096);
+            let v = viewport(&t, &scrolled).unwrap();
+            assert_eq!(v.cursor, view.cursor, "rows {rows}");
+            assert_eq!(abs_row(&t, &scrolled, 11), "line 10", "rows {rows}");
+            assert_eq!(v.lost, 0);
+        }
+    }
+
+    /// At the scrollback cap the rows a resize on the alternate screen pushed are unknown: the
+    /// lost epoch moves. Without a resize, it does not.
+    #[cfg(unix)]
+    #[test]
+    fn resize_on_the_alt_screen_at_the_cap_is_lost() {
+        let capped = || {
+            let config = Config {
+                scrolling_history: 20,
+                ..Config::default()
+            };
+            let mut t = Term::new(config, &Dims { cols: 20, rows: 6 }, VoidListener);
+            let scrolled = ScrollCount::with_cap(0, 20);
+            let out: String = (0..60).map(|i| format!("\r\nline {i}")).collect();
+            let mut p = Processor::<StdSyncHandler>::new();
+            advance_counted(&mut p, &mut t, out.as_bytes(), &scrolled, 4096);
+            assert_eq!(t.grid().history_size(), 20);
+            (t, scrolled, p)
+        };
+        let (mut t, scrolled, mut p) = capped();
+        advance_counted(&mut p, &mut t, b"\x1b[?1049h", &scrolled, 4096);
+        advance_counted(&mut p, &mut t, b"\x1b[?1049l", &scrolled, 4096);
+        assert_eq!(viewport(&t, &scrolled).unwrap().lost, 0);
+
+        let (mut t, scrolled, mut p) = capped();
+        advance_counted(&mut p, &mut t, b"\x1b[?1049h", &scrolled, 4096);
+        resize_counted(&mut t, &scrolled, Dims { cols: 20, rows: 3 });
+        assert_eq!(scrolled.lost(), 0, "known only on leaving");
+        advance_counted(&mut p, &mut t, b"\x1b[?1049l", &scrolled, 4096);
+        assert_eq!(viewport(&t, &scrolled).unwrap().lost, 1);
+    }
+
+    /// Output that scrolls in the same read as an alternate-screen switch (`cat big; vim`) is
+    /// counted, both ways.
+    #[test]
+    fn rows_scrolled_next_to_an_alt_screen_switch_are_counted() {
+        let mut t = Term::new(Config::default(), &Dims { cols: 20, rows: 6 }, VoidListener);
+        let scrolled = ScrollCount::with_cap(0, 10_000);
+        let mut p = Processor::<StdSyncHandler>::new();
+        let lines =
+            |r: std::ops::Range<usize>| -> String { r.map(|i| format!("line {i}\r\n")).collect() };
+        let enter = format!("{}\x1b[?1049h\x1b[Hvim\r\n\r\n", lines(0..30));
+        advance_counted(&mut p, &mut t, enter.as_bytes(), &scrolled, 4096);
+        assert_eq!(scrolled.load(Ordering::Relaxed), 25);
+        let leave = format!("\r\n\r\n\r\n\r\n\r\n\r\n\x1b[?1049l{}", lines(30..40));
+        advance_counted(&mut p, &mut t, leave.as_bytes(), &scrolled, 4096);
+        assert_eq!(
+            scrolled.load(Ordering::Relaxed),
+            t.grid().history_size() as u64
+        );
+        assert_eq!(scrolled.load(Ordering::Relaxed), 35);
+    }
+
     /// Final review S6: rows scrolled into history are counted also once the scrollback is
     /// full (where `history_size` stops growing): the same as an uncapped terminal's history,
     /// through scroll regions, reverse index, clears and erased history.
@@ -813,7 +1202,7 @@ mod tests {
         };
         let mut small = capped(50);
         let mut parser = Processor::<StdSyncHandler>::new();
-        let scrolled = AtomicU64::new(0);
+        let scrolled = ScrollCount::with_cap(0, 50);
         let mut stream = String::new();
         for i in 0..400 {
             stream.push_str(&format!("line {i}\r\n"));
@@ -840,7 +1229,7 @@ mod tests {
         // The reference: the same output without erasing history, and no cap.
         let mut big2 = capped(100_000);
         let mut p2 = Processor::<StdSyncHandler>::new();
-        let reference_scrolled = AtomicU64::new(0);
+        let reference_scrolled = ScrollCount::with_cap(0, 100_000);
         let all: String = (0..400)
             .map(|i| {
                 let mut l = format!("line {i}\r\n");

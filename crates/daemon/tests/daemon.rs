@@ -600,7 +600,6 @@ fn jump_prompt_unknown_session_is_ignored() {
 /// `JumpPrompt` scrolls the session to its OSC 133 prompt marks, and every attached client
 /// gets the moved screen (the daemon broadcasts `Dirty`). Needs the term-side marks (P3).
 #[test]
-#[ignore = "needs P3"]
 fn jump_prompt_moves_viewport_end_to_end() {
     let d = Daemon::start();
     let mut c = d.client();

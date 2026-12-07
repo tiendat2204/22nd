@@ -6,6 +6,8 @@
 //! - `open_launcher` / `toggle_changes` → `Shell::pending_launcher` / `pending_changes`, which
 //!   the launcher (G7) and the CHANGES view (G8) consume (mount slots in `shell/mod.rs`);
 //! - `close_popover` / `toggle_popover` → the ⚙ popover (`popover_opened` when it opens);
+//! - `settings_touched` → the settings' observers hear of it (a palette setting pick; the
+//!   core already refreshed its prefs and scheduled the save);
 //! - `focus_window` → the main window comes forward;
 //! - `repaint` → draw again.
 
@@ -31,7 +33,10 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
                 cx.notify();
             });
         }
-        // The core changed the shared settings itself: the Settings window shows it.
+    }
+    if fx.font_step.is_some() || fx.settings_touched {
+        // The core changed the shared settings itself: the Settings window and the theme
+        // follow.
         let store = SettingsStore::global(cx);
         store.update(cx, |_, cx| cx.notify());
     }

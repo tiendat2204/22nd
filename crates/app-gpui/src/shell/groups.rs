@@ -23,7 +23,7 @@ use twenty2nd_core::models::frame::{
 };
 use twenty2nd_core::models::group_geom::{bar_and_body, divider_hit, pane_area, GroupGeom};
 use twenty2nd_core::models::measure::Measure;
-use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TitleButtons};
+use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TabInfo, TitleButtons};
 use twenty2nd_core::prefs::settings::{TabBarPosition, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::models::pane_metrics;
@@ -37,6 +37,8 @@ use twenty2nd_proto::SessionId;
 use super::header::{plan_header, HeaderPlan};
 use super::tab_bar::{plan_bar, plan_strip, BarOpts, BarPlan, StripPlan};
 use super::UiState;
+use crate::tab_status::{tab_status, TabStatus};
+use crate::title_tools::{self, TitleTools};
 
 /// One divider's drag: which split it moves and the area that split divides.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +118,9 @@ pub struct Layout {
     pub column: Rect,
     pub groups: Vec<GroupPlan>,
     pub dividers: Vec<DividerPlan>,
+    /// The eye / ⌘ / + at the title cell's right edge (G8); while `Some`, no bar or strip
+    /// draws an eye or ⌘.
+    pub title_tools: Option<TitleTools>,
 }
 
 /// What the layout needs besides the core.
@@ -145,13 +150,28 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     core.frame_mut().panes_area = frame.main;
     let title_row = core.bars_in_title_row();
     let changes_dot = core.changes_dot();
+    // The selected worktree (none while an epoch is pending): its focused group gets the
+    // title cell's `+` and the bars' focus.
+    let wt = core
+        .layout
+        .selected
+        .as_ref()
+        .and_then(|s| core.layout.worktrees.get(s))
+        .filter(|_| !core.epoch_pending)
+        .cloned();
+    let focused_group = wt.as_ref().map_or(GroupId(1), |w| w.focused);
+    let title_tools = title_tools::plan(&frame, input.platform, hidden, changes_dot, focused_group);
+    // The title cell's tools replace the bars' (and the strip's) eye and ⌘.
+    let title_buttons = title_tools
+        .is_none()
+        .then_some(TitleButtons { changes_dot });
     let (strip, bar_row) = if title_row {
         (None, frame.tabbar)
     } else {
         let strip = plan_strip(
             frame.tabbar,
             prefs.tab_bar_behaviour,
-            TitleButtons { changes_dot },
+            title_buttons,
             input.platform,
         );
         let top = Rect::from_min_max(frame.main.min, pos2(frame.main.max.x, frame.main.min.y));
@@ -160,16 +180,9 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     let column = bar_row.union(frame.main);
     core.frame_mut().groups_area = column;
 
-    let wt = core
-        .layout
-        .selected
-        .as_ref()
-        .and_then(|s| core.layout.worktrees.get(s))
-        .filter(|_| !core.epoch_pending)
-        .cloned();
-    let (rects, focused_group, n) = match &wt {
-        Some(wt) => (wt.rects(column), wt.focused, wt.group_count()),
-        None => (vec![(GroupId(1), column)], GroupId(1), 1),
+    let (rects, n) = match &wt {
+        Some(wt) => (wt.rects(column), wt.group_count()),
+        None => (vec![(GroupId(1), column)], 1),
     };
     let hidden_bars = prefs.tab_bar_behaviour == Visibility::Hidden;
     let vertical = matches!(
@@ -193,16 +206,25 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         let corner = top_row && bar.max.x >= column.max.x - 0.5;
         let focused = id == focused_group;
         let group = wt.as_ref().and_then(|w| w.group(id));
-        let (infos, active) = match group {
+        let (infos, active): (Vec<TabInfo>, usize) = match group {
             Some(g) => (g.tabs.iter().map(|t| core.tab_info(t)).collect(), g.active),
             None => (Vec::new(), 0),
         };
+        // G1: each tab's blocked message, progress and whether it holds the watched pane.
+        let status: Vec<TabStatus> = group.map_or_else(Vec::new, |g| {
+            let watched = core.focused_session_now();
+            g.tabs
+                .iter()
+                .zip(&infos)
+                .map(|(t, i)| tab_status(core, t, i.status, watched))
+                .collect()
+        });
         let count = infos.len();
         let bar_plan = (!hidden_bars).then(|| {
             let opts = BarOpts {
                 group: id,
                 close_plate: n > 1,
-                title_buttons: corner.then_some(TitleButtons { changes_dot }),
+                title_buttons: title_buttons.filter(|_| corner),
                 platform: input.platform,
                 drag_window: top_row,
                 focus: match (n, focused) {
@@ -222,7 +244,15 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 },
                 tab_drag: !core.epoch_pending,
             };
-            plan_bar(bar, &infos, active, &opts, input.measure, ui.offset(id))
+            plan_bar(
+                bar,
+                &infos,
+                &status,
+                active,
+                &opts,
+                input.measure,
+                ui.offset(id),
+            )
         });
         // Each drawn bar's rects replace its entry as a whole; a hidden bar records none.
         let rects = bar_plan
@@ -282,6 +312,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         column,
         groups,
         dividers,
+        title_tools,
     }
 }
 

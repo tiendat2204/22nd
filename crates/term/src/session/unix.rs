@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -276,7 +276,7 @@ pub struct Session {
     term: Arc<Mutex<Term<EventProxy>>>,
     /// Rows ever scrolled into history (updated under the `term` lock by the parser; starts at
     /// the history size, so adopted sessions start where their scrollback is).
-    scrolled: Arc<AtomicU64>,
+    scrolled: Arc<search::ScrollCount>,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -559,8 +559,8 @@ impl Session {
         let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let scrolled = Arc::new(AtomicU64::new(
-            lock(&parts.term).grid().history_size() as u64
+        let scrolled = Arc::new(search::ScrollCount::new(
+            lock(&parts.term).grid().history_size() as u64,
         ));
 
         // If a later thread fails to start, stop the ones already running before returning.
@@ -657,7 +657,7 @@ impl Session {
     /// `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        lock(&self.term).resize(Dims::from(size));
+        search::resize_counted(&mut lock(&self.term), &self.scrolled, Dims::from(size));
         set_winsize(self.master_fd(), size).context("resize pty")?;
         Ok(())
     }
@@ -851,9 +851,40 @@ impl Session {
         lock(&self.tracked).drop_live();
     }
 
-    /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
-    pub fn jump_prompt(&self, _dir: i8) -> bool {
-        false
+    /// Scroll so the previous (`dir < 0`) or next (`dir > 0`) prompt mark (OSC 133;A) above
+    /// or below the viewport's top sits at the top; going forward onto a prompt on the live
+    /// screen returns to it. `true` when the viewport moved; `false` when there is no such
+    /// prompt, `dir` is 0, or the alternate screen is up. Marks are kept for the last
+    /// [`MAX_PROMPTS`](super::MAX_PROMPTS) prompts still in the scrollback.
+    pub fn jump_prompt(&self, dir: i8) -> bool {
+        let mut term = lock(&self.term);
+        let Some(view) = search::viewport(&term, &self.scrolled) else {
+            return false;
+        };
+        let offset = {
+            let mut tracked = lock(&self.tracked);
+            tracked.marks.trim(&view);
+            tracked.marks.jump(&view, dir)
+        };
+        match offset {
+            Some(offset) => {
+                search::scroll_to_offset(&mut term, offset);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The prompt marks kept, as lines relative to the live screen (negative = history).
+    #[cfg(test)]
+    fn prompt_lines(&self) -> Vec<i32> {
+        let term = lock(&self.term);
+        let Some(view) = search::viewport(&term, &self.scrolled) else {
+            return Vec::new();
+        };
+        let mut tracked = lock(&self.tracked);
+        tracked.marks.trim(&view);
+        tracked.marks.rows().map(|r| view.line_of(r)).collect()
     }
 
     /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
@@ -1229,5 +1260,258 @@ mod tests {
         }
         assert!(!signalled, "child was signalled by a failed freeze");
         assert!(alive, "child died after a failed freeze");
+    }
+
+    /// Prompt marks (OSC 133;A) and jumps.
+    mod prompt {
+        use super::*;
+
+        /// The text of the viewport's top row.
+        fn top_text(s: &Session) -> String {
+            let screen = s.screen();
+            let cols = screen.size.cols as usize;
+            screen.cells[..cols]
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+
+        fn offset(s: &Session) -> usize {
+            s.screen().display_offset
+        }
+
+        /// Three prompts with output between them: P1, 100 lines, P2, 50 lines, P3 (waiting).
+        const THREE_PROMPTS: &str = r"printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A;aid=22nd\007P3 '; read -r x; seq 1 10; read -r x";
+
+        #[test]
+        fn prompt_marks_survive_scrolling() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            // P1 on row 0, P2 on 101, P3 on 152 (the cursor's row): 129 rows scrolled.
+            assert_eq!(s.prompt_lines(), vec![-129, -28, 23]);
+            let before = s.scrolled_rows();
+            s.write(b"\n").unwrap();
+            wait_until("more output", || s.scrolled_rows() >= before + 11);
+            assert_eq!(s.prompt_lines(), vec![-140, -39, 12]);
+        }
+
+        #[test]
+        fn jump_prev_then_next() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            // P3 is on the live screen, by the cursor: the previous prompt is P2.
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+            assert!(!s.jump_prompt(-1), "nothing above P1");
+            assert_eq!(top_text(&s), "P1");
+            assert!(s.jump_prompt(1));
+            assert_eq!(top_text(&s), "P2");
+            // P3 is on the live screen: the jump ends there.
+            assert!(s.jump_prompt(1));
+            assert_eq!(offset(&s), 0);
+            assert!(!s.jump_prompt(1), "nothing below the live screen");
+            assert!(!s.jump_prompt(0));
+        }
+
+        #[test]
+        fn no_marks_returns_false() {
+            let s = sh("seq 1 100; read -r x");
+            wait_until("output", || s.scrolled_rows() >= 77);
+            assert!(!s.jump_prompt(-1));
+            assert!(!s.jump_prompt(1));
+            assert_eq!(offset(&s), 0);
+            assert!(s.prompt_lines().is_empty());
+        }
+
+        fn size(rows: u16) -> Size {
+            Size { cols: 80, rows }
+        }
+
+        /// A shorter screen pushes rows into history (the cursor is at the bottom): marks keep
+        /// their rows, and jumps still land on them.
+        #[test]
+        fn resize_shrink_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(10)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+            assert!(s.jump_prompt(1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A taller screen pulls rows back from history.
+        #[test]
+        fn resize_grow_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(40)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn repeated_resizes_do_not_drift() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            for _ in 0..5 {
+                s.resize(size(10)).unwrap();
+                s.resize(size(37)).unwrap();
+                s.resize(size(3)).unwrap();
+                s.resize(size(24)).unwrap();
+            }
+            assert_eq!(s.prompt_lines(), vec![-129, -28, 23]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A shell redraws its prompt (and sends 133;A again) after a resize: the earlier marks
+        /// stay.
+        #[test]
+        fn resize_and_resent_mark_keep_earlier_marks() {
+            let s = sh(
+                r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; while read -r x; do printf '\r\033]133;A\007P3b '; done",
+            );
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(5)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the redrawn prompt", || {
+                s.screen()
+                    .cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .contains("P3b")
+            });
+            assert_eq!(s.prompt_lines(), vec![-148, -47, 4]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// Three prompts (as [`THREE_PROMPTS`], no echo), then each line of input: enter the
+        /// alternate screen, leave it.
+        const ALT_AFTER_PROMPTS: &str = r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; read -r x; printf '\033[?1049hALT'; read -r x; printf '\033[?1049l'; read -r x";
+
+        /// Start [`ALT_AFTER_PROMPTS`], go to the alternate screen, resize to `rows` there and
+        /// come back.
+        fn resize_in_alt(rows: u16, marks: usize) -> Session {
+            let s = sh(ALT_AFTER_PROMPTS);
+            wait_until("the marks", || s.prompt_lines().len() == marks);
+            s.write(b"\n").unwrap();
+            wait_until("the alternate screen", || s.screen().alt_screen);
+            s.resize(size(rows)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the primary screen", || !s.screen().alt_screen);
+            s
+        }
+
+        /// A shorter screen while the alternate screen is up pushes the hidden primary
+        /// screen's rows into history: counted on leaving it.
+        #[test]
+        fn alt_screen_shrink_then_exit_then_jump() {
+            let s = resize_in_alt(10, 3);
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn alt_screen_grow_then_exit_then_jump() {
+            let s = resize_in_alt(40, 3);
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        /// With the scrollback full, how many rows a resize on the alternate screen pushed is
+        /// unknown: the marks are dropped rather than left on the wrong rows.
+        #[test]
+        fn alt_screen_resize_with_full_scrollback_clears_marks() {
+            with_scrollback_64(
+                "alt_screen_resize_with_full_scrollback_clears_marks",
+                || {
+                    // P1 is already out of the 64-row scrollback.
+                    let s = resize_in_alt(10, 2);
+                    assert!(s.prompt_lines().is_empty(), "{:?}", s.prompt_lines());
+                    assert!(!s.jump_prompt(-1));
+                    assert_eq!(offset(&s), 0);
+                },
+            );
+        }
+
+        /// The alternate screen alone (no resize) keeps the marks, also with the scrollback full.
+        #[test]
+        fn alt_screen_without_resize_keeps_marks() {
+            with_scrollback_64("alt_screen_without_resize_keeps_marks", || {
+                let s = sh(ALT_AFTER_PROMPTS);
+                wait_until("the marks", || s.prompt_lines().len() == 2);
+                s.write(b"\n").unwrap();
+                wait_until("the alternate screen", || s.screen().alt_screen);
+                s.write(b"\n").unwrap();
+                wait_until("the primary screen", || !s.screen().alt_screen);
+                assert_eq!(s.prompt_lines(), vec![-28, 23]);
+                assert!(s.jump_prompt(-1));
+                assert_eq!(top_text(&s), "P2");
+            });
+        }
+
+        /// The scrollback size is read once per process: `body` runs in a child test process
+        /// (the test `name` run again) with `TWENTY2ND_SCROLLBACK_LINES=64`.
+        fn with_scrollback_64(name: &str, body: fn()) {
+            const CHILD: &str = "TWENTY2ND_TEST_SCROLLBACK_64_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                return body();
+            }
+            let path = module_path!().split_once("::").map_or("", |(_, p)| p);
+            let name = format!("{path}::{name}");
+            let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("TWENTY2ND_SCROLLBACK_LINES", "64")
+                .output()
+                .expect("run the child test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn marks_trimmed_with_scrollback() {
+            with_scrollback_64(
+                "marks_trimmed_with_scrollback",
+                marks_trimmed_with_scrollback_child,
+            );
+        }
+
+        fn marks_trimmed_with_scrollback_child() {
+            assert_eq!(crate::scrollback_lines(), 64);
+            // P1 on row 0, P2 on 101, P3 on 142: 119 rows scrolled, 64 kept, so rows from 55 on.
+            let s = sh(
+                r"printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 40; printf '\033]133;A\007P3 '; read -r x",
+            );
+            wait_until("P3", || s.prompt_lines().last() == Some(&23));
+            assert_eq!(s.history_size(), 64);
+            assert_eq!(s.prompt_lines(), vec![-18, 23]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(!s.jump_prompt(-1), "P1 left the scrollback");
+        }
     }
 }
