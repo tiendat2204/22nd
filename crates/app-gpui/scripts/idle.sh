@@ -70,6 +70,7 @@ END="$(last_stats)"
 APP_MB=$(ps -o rss= -p "$APP" | awk '{ printf "%.1f", $1/1024 }')
 D_MB=$(ps -o rss= -p "$DAEMON" | awk '{ printf "%.1f", $1/1024 }')
 echo "RSS: 22nd-gpui $APP_MB MB + daemon $D_MB MB = $(echo "$APP_MB + $D_MB" | bc) MB (budget <= 150 MB)"
+echo "engine: $(spawn_engines)"
 echo "CPU over ${SAMPLE}s (cumulative): 22nd-gpui $(echo "scale=2; ($C_APP1-$C_APP0)*100/$SAMPLE" | bc)%, daemon $(echo "scale=2; ($C_D1-$C_D0)*100/$SAMPLE" | bc)%"
 echo "all report lines:"
 grep '^stats ' "$APP_LOG" | sed 's/^/  /'

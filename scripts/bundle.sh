@@ -10,7 +10,8 @@
 # The daemon is built with `--features ghostty`: new sessions run on libghostty-vt (Ghostty, MIT,
 # linked statically; TWENTY2ND_ENGINE=alacritty is the fallback), so every bundle needs the
 # libghostty-vt prefix (GHOSTTY_VT_PREFIX, default ~/.cache/22nd-ghostty/vt-<version>) made by
-# scripts/ghostty/build-libghostty-vt.sh, and carries its licence texts.
+# scripts/ghostty/build-libghostty-vt.sh, and carries its licence texts. TWENTY2ND_ENGINE does
+# not change what is built here: the bundle always ships the ghostty daemon.
 # The last stdout line is the bundle path; with --install, "installed <path>" precedes it.
 set -euo pipefail
 command -v cargo >/dev/null 2>&1 || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; }
@@ -48,11 +49,10 @@ esac
 
 # libghostty-vt: the archive the daemon links and the licence texts the bundle ships. Checked
 # before any build, so a missing prefix fails at once and names the script that makes it.
-VT_VERSION="$(sed -n 's/^GHOSTTY_VT_VERSION=//p' "$ROOT/scripts/ghostty/versions.env")"
-[ -n "$VT_VERSION" ] || die "scripts/ghostty/versions.env does not set GHOSTTY_VT_VERSION"
-VT_PREFIX="${GHOSTTY_VT_PREFIX:-$HOME/.cache/22nd-ghostty/vt-$VT_VERSION}"
-[ -f "$VT_PREFIX/lib/libghostty-vt.a" ] && [ -f "$VT_PREFIX/share/licenses/LICENSE-ghostty.txt" ] \
-  || die "libghostty-vt not found at $VT_PREFIX: run scripts/ghostty/build-libghostty-vt.sh"
+# The prefix comes back absolute (a relative GHOSTTY_VT_PREFIX is taken from this directory).
+# shellcheck source=ghostty/daemon-build.sh
+. "$ROOT/scripts/ghostty/daemon-build.sh"
+VT_PREFIX="$(ghostty_prefix bundle.sh)" || exit 1
 
 if [ -n "$BIN_DIR" ]; then
   APP_SRC="$BIN_DIR/$APP_BIN"
@@ -60,8 +60,7 @@ if [ -n "$BIN_DIR" ]; then
 else
   MAIN_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
   # The daemon alone gets the feature (one build each, so the app never links libghostty-vt).
-  (cd "$ROOT" && GHOSTTY_VT_PREFIX="$VT_PREFIX" \
-    cargo build --release -p twenty2nd-daemon --bin 22nd-daemon --features ghostty) >&2
+  build_daemon bundle.sh ghostty >&2 || exit 1
   if [ "$FRONTEND" = egui ]; then
     (cd "$ROOT" && cargo build --release -p twenty2nd) >&2
     APP_SRC="$MAIN_TARGET/release/22nd"

@@ -13,7 +13,7 @@ pass() { echo "PASS $1"; }
 VT_VERSION="$(sed -n 's/^GHOSTTY_VT_VERSION=//p' "$ROOT/scripts/ghostty/versions.env")"
 export GHOSTTY_VT_PREFIX="${GHOSTTY_VT_PREFIX:-$HOME/.cache/22nd-ghostty/vt-$VT_VERSION}"
 VT="$GHOSTTY_VT_PREFIX"
-[ -f "$VT/lib/libghostty-vt.a" ] && [ -d "$VT/share/licenses" ] \
+[ -f "$VT/lib/libghostty-vt.a" ] && [ -f "$VT/share/licenses/LICENSE-ghostty.txt" ] \
   || fail setup "no libghostty-vt prefix at $VT: run scripts/ghostty/build-libghostty-vt.sh"
 REAL_CARGO="$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")"
 
@@ -92,6 +92,7 @@ for f in "$VT"/share/licenses/LICENSE-* "$ROOT"/crates/ghostty-vt-sys/licenses/L
 done
 [ "$deps" -gt 0 ] || fail ghostty_licences_bundled "no dependency licences found"
 for f in "$VT"/share/licenses/LICENSE-*; do
+  [ -f "$f" ] || continue
   n="$(basename "$f")"
   case "$n" in LICENSE-ghostty.txt) continue ;; esac
   cmp -s "$f" "$L/$n" || fail ghostty_licences_bundled "$n differs from the prefix's"
@@ -109,6 +110,10 @@ pass missing_ghostty_prefix_fails
 
 # Without --bin-dir, bundle.sh builds the daemon (only) with `--features ghostty` against the
 # prefix. A stub cargo records each build and drops fake binaries; `cargo pkgid` runs for real.
+# bundle.sh runs from the prefix's parent with a RELATIVE GHOSTTY_VT_PREFIX: the daemon build
+# must get it made absolute (cargo runs build.rs elsewhere), which only bundle.sh can do, so the
+# check fails if bundle.sh stops handing the prefix to the daemon build. TWENTY2ND_ENGINE=alacritty
+# is set too: it must not change what a bundle ships.
 STUB="$TMP/stub-bin"; mkdir -p "$STUB"
 cat >"$STUB/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -123,10 +128,12 @@ exec "$REAL_CARGO" "$@"
 EOF
 chmod +x "$STUB/cargo"
 export STUB_LOG="$TMP/cargo.log" REAL_CARGO
-want_daemon="build --release -p twenty2nd-daemon --bin 22nd-daemon --features ghostty GHOSTTY_VT_PREFIX=$VT"
+VT_ABS="$(cd "$VT" && pwd)"
+want_daemon="build --release -p twenty2nd-daemon --bin 22nd-daemon --features ghostty GHOSTTY_VT_PREFIX=$VT_ABS"
 for fe in gpui egui; do
   : >"$STUB_LOG"
-  BAPP="$(PATH="$STUB:$PATH" CARGO_TARGET_DIR="$TMP/tgt-$fe" GPUI_TARGET_DIR="$TMP/gtgt-$fe" \
+  BAPP="$(cd "$(dirname "$VT_ABS")" && PATH="$STUB:$PATH" CARGO_TARGET_DIR="$TMP/tgt-$fe" \
+    GPUI_TARGET_DIR="$TMP/gtgt-$fe" GHOSTTY_VT_PREFIX="$(basename "$VT_ABS")" TWENTY2ND_ENGINE=alacritty \
     "$BUNDLE" --frontend "$fe" --icon "$ICON" --out "$TMP/built-$fe" --no-sign 2>"$TMP/err" | tail -n1)" \
     || fail daemon_built_with_ghostty_feature "$fe: $(cat "$TMP/err")"
   [ "$BAPP" = "$TMP/built-$fe/22nd.app" ] || fail daemon_built_with_ghostty_feature "$fe: last line was '$BAPP'"
@@ -134,6 +141,10 @@ for fe in gpui egui; do
   [ "$(grep -c '^build ' "$STUB_LOG")" = 2 ] || fail daemon_built_with_ghostty_feature "$fe: builds were: $(cat "$STUB_LOG")"
   [ "$(grep -c -e '--features' "$STUB_LOG")" = 1 ] \
     || fail daemon_built_with_ghostty_feature "$fe: the app got features too: $(cat "$STUB_LOG")"
+  [ "$(grep -cF "GHOSTTY_VT_PREFIX=$VT_ABS" "$STUB_LOG")" = 1 ] \
+    || fail daemon_built_with_ghostty_feature "$fe: the prefix reached another build: $(cat "$STUB_LOG")"
+  cmp -s "$BAPP/Contents/Resources/licenses/LICENSE-libghostty-vt.txt" "$VT/share/licenses/LICENSE-ghostty.txt" \
+    || fail daemon_built_with_ghostty_feature "$fe: notice not from the relative prefix"
   [ -s "$BAPP/Contents/Resources/licenses/LICENSE-libghostty-vt.txt" ] \
     || fail daemon_built_with_ghostty_feature "$fe: notice missing"
 done
