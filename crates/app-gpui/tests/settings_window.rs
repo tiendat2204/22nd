@@ -745,20 +745,23 @@ fn osc_dropdown_writes_notify_json() {
     let root = h.paths().root.clone();
     open_on(&mut h, Some(Page::Notifications));
     let osc = |h: &mut Harness| h.core(|c| c.notify.config().osc_notify);
-    assert_eq!(osc(&mut h), OscNotify::Agents);
+    // The default is All (Rex parity).
+    assert_eq!(osc(&mut h), OscNotify::All);
     for (sel, want) in [
         ("terminal-notifications-dd-opt-0", OscNotify::Off),
         ("terminal-notifications-dd-opt-2", OscNotify::All),
         ("terminal-notifications-dd-opt-1", OscNotify::Agents),
         ("terminal-notifications-dd-opt-2", OscNotify::All),
+        ("terminal-notifications-dd-opt-1", OscNotify::Agents),
     ] {
         h.click_on("terminal-notifications-dd-trigger");
         h.click_on(sel);
         assert_eq!(osc(&mut h), want, "{sel}");
     }
+    // Ends on a value other than the default, so a file that was never written cannot pass.
     assert_eq!(
-        saved_notify(&root, |c| c.osc_notify == OscNotify::All).osc_notify,
-        OscNotify::All
+        saved_notify(&root, |c| c.osc_notify == OscNotify::Agents).osc_notify,
+        OscNotify::Agents
     );
 }
 

@@ -999,6 +999,7 @@ mod tests {
     #[test]
     fn notice_agents_only_drops_shell_sessions() {
         let (mut p, t0) = pol();
+        p.config.osc_notify = OscNotify::Agents;
         assert!(p.observe(t0, notice(1, None), BG).is_empty());
         let n = p.observe(t0, notice(2, Some(AgentKind::Codex)), BG);
         assert_eq!(n.len(), 1);
