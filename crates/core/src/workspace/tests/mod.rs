@@ -7,6 +7,7 @@ mod epoch;
 mod focus_history;
 mod groups;
 mod models;
+mod program;
 mod rig;
 mod sessions;
 mod undo_close;

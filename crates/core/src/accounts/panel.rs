@@ -143,6 +143,10 @@ pub struct AccountsPanel {
     targets: Vec<UsageTarget>,
     /// Why the last login could not start, shown on the Accounts page.
     problem: Option<String>,
+    /// Writing the agent hook files (S9), once per run.
+    hooks: Option<JobHandle<Result<(), String>>>,
+    #[cfg_attr(windows, allow(dead_code, reason = "no agent hooks before W3"))]
+    hooks_started: bool,
 }
 
 /// The executable file `name` in one of the directories of `path`: the first one found.
@@ -227,6 +231,8 @@ impl AccountsPanel {
             usage: None,
             targets: Vec::new(),
             problem: None,
+            hooks: None,
+            hooks_started: false,
         }
     }
 
@@ -600,8 +606,42 @@ impl AccountsPanel {
         }
     }
 
+    /// Write `<root>/agent-hooks/` for `hook_exe` (`22nd-daemon`) on the accounts job thread,
+    /// after install; once per run, nothing without accounts. Never touches the owner's config
+    /// (`twenty2nd_accounts::hooks::install_hooks`). A failure is one status-line message.
+    #[cfg(unix)]
+    pub fn install_agent_hooks(&mut self, hook_exe: PathBuf) {
+        let (Some(jobs), Some(home)) = (&self.jobs, self.source.home()) else {
+            return;
+        };
+        if self.hooks_started {
+            return;
+        }
+        self.hooks_started = true;
+        let home = Arc::clone(home);
+        self.hooks = Some(jobs.spawn(move || {
+            twenty2nd_accounts::hooks::install_hooks(home.layout(), &hook_exe)
+                .map_err(|e| format!("agent hooks: {e}"))
+        }));
+    }
+
     /// Collect finished jobs; call once per frame.
     pub fn poll(&mut self) {
+        if let Some(h) = &mut self.hooks {
+            match h.poll() {
+                JobPoll::Pending => {}
+                JobPoll::Ready(r) => {
+                    self.hooks = None;
+                    if let Err(e) = r {
+                        self.messages.push(e);
+                    }
+                }
+                JobPoll::Gone => {
+                    self.hooks = None;
+                    self.messages.push(TASK_FAILED.to_owned());
+                }
+            }
+        }
         if let Some(h) = &mut self.path_job {
             let found = match h.poll() {
                 JobPoll::Pending => None,
@@ -1036,6 +1076,51 @@ mod tests {
         assert!(root.join("bin").join("claude").is_file());
         assert!(root.join("shell").join("zsh").join(".zshenv").is_file());
         assert!(has_shims(&panel, dir.path()));
+    }
+
+    /// S9: the hook files land under `<root>/agent-hooks` only, once per run; the owner's
+    /// `~/.claude`, `~/.codex` and `~/.claude.json` (temp `home`) are never created or touched.
+    #[cfg(unix)]
+    #[test]
+    fn install_agent_hooks_writes_under_the_root_once() {
+        use twenty2nd_accounts::hooks::{claude_settings_path, hook_status, HookStatus};
+        let dir = crate::test_env::tempdir();
+        let root = dir.path().join("root");
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let home = Arc::new(AccountsHome::new(
+            root.clone(),
+            SharedDirs::from_home(&fake_home),
+        ));
+        let mut panel = AccountsPanel::start(
+            Waker::noop(),
+            Arc::clone(&home),
+            Arc::new(|| Some("/fake/bin".into())),
+        );
+        let exe = dir.path().join("app/22nd-daemon");
+        panel.install_agent_hooks(exe.clone());
+        // A second call (set_features after set_accounts) starts nothing more.
+        panel.install_agent_hooks(dir.path().join("other/22nd-daemon"));
+        settle(&mut panel);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.hooks.is_some() && Instant::now() < deadline {
+            panel.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(panel.hooks.is_none(), "hook install never finished");
+        assert!(panel.messages.is_empty(), "{:?}", panel.messages);
+        assert!(claude_settings_path(home.layout()).is_file());
+        assert_eq!(hook_status(home.layout(), &exe), HookStatus::Current);
+        assert_eq!(
+            std::fs::read_dir(&fake_home).unwrap().count(),
+            0,
+            "nothing written to the owner's home"
+        );
+
+        // No accounts: nothing to install into.
+        let mut off = AccountsPanel::disabled();
+        off.install_agent_hooks(exe);
+        assert!(off.hooks.is_none());
     }
 
     /// A real install error (not Windows' quiet `Unsupported`) shows the banner on every

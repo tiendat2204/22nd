@@ -11,6 +11,7 @@ use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionId};
 use crate::accounts::panel::{AccountsPanel, PathProbe, Startup};
 use crate::commands::Command;
 use crate::fake_backend::{lock, Call, FakeBackend, ScopedFake};
+use crate::features::Features;
 use crate::geom::{pos2, Rect};
 use crate::prefs::settings::Settings;
 use crate::waker::Waker;
@@ -72,6 +73,16 @@ pub fn rig_seeded(
     accounts: Option<RigAccounts>,
     seed: impl FnOnce(&Path, &FakeBackend),
 ) -> Rig {
+    rig_featured(ws, accounts, Features::NONE, seed)
+}
+
+/// [`rig_seeded`] with `features` on before the epoch is first bound (as the gpui shell does).
+pub fn rig_featured(
+    ws: Arc<MemoryWorkspace>,
+    accounts: Option<RigAccounts>,
+    features: Features,
+    seed: impl FnOnce(&Path, &FakeBackend),
+) -> Rig {
     crate::test_env::isolate_git();
     let dir = crate::test_env::tempdir();
     let backend = Arc::new(FakeBackend::default());
@@ -93,6 +104,7 @@ pub fn rig_seeded(
     };
     core.set_settings(Arc::new(Mutex::new(settings)), dir.path().to_path_buf());
     core.refresh_prefs();
+    core.set_features(features);
     let epoch_of = Arc::clone(&backend);
     let scope_of = Arc::clone(&backend);
     core.set_epoch_source(

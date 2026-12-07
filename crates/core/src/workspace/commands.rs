@@ -548,6 +548,7 @@ impl WorkspaceCore {
     /// Accounts for this run (default: none, shells are plain login shells).
     pub fn set_accounts(&mut self, accounts: AccountsPanel) {
         self.accounts = accounts;
+        self.start_agent_hooks();
     }
 
     /// An accounts band (add, remove, log out) is open over this window, so it takes the

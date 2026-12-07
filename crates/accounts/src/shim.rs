@@ -4,12 +4,28 @@
 //! per-tool selection (or the one-shot override variable), finds the real binary further down
 //! `PATH` (skipping its own dir and any other 22nd shim), and `exec`s it, with the account's
 //! config dir exported when an account is selected.
+//!
+//! Agent status hooks (S9, see [`crate::hooks`]): before either `exec`, the shim may put
+//! 22nd's own flags in front of the arguments. It does so only in a session the daemon gave a
+//! hook route: `TWENTY2ND_HOOK_SOCKET` and `TWENTY2ND_HOOK_TOKEN` are both set (the daemon
+//! issues them per session when the spawn env asks for hooks, S7). The shim never sets, exports,
+//! changes or unsets those two; the agent and its hooks inherit them from the session. Then:
+//! - `claude`: `TWENTY2ND_AGENT_HOOKS` is exactly `$root/agent-hooks/claude-settings.json`, a
+//!   regular non-symlink file in a non-symlink directory, the first argument is not in
+//!   [`crate::hooks::CLAUDE_SKIP`] and no argument is `--bg` / `--background`; then
+//!   `--settings <file>` goes first.
+//! - `codex`: `TWENTY2ND_CODEX_HOOK=1` (the owner's opt-in) and `$root/agent-hooks/codex-notify`
+//!   is a regular non-symlink file; then `-c notify=<its first line>` goes first.
+//!
+//! Without those variables the arguments and environment are exactly as before. The token is
+//! never put on argv and never printed.
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use crate::hooks::{CLAUDE_SETTINGS, CLAUDE_SKIP, CLAUDE_SKIP_ANY, CODEX_NOTIFY, HOOKS_DIR};
 use crate::layout::Layout;
 use crate::model::{AccountError, Tool};
 
@@ -18,7 +34,7 @@ use crate::model::{AccountError, Tool};
 pub const SHIM_MARKER: &str = "22nd-shim v1";
 
 /// Single-quotes `s` for POSIX `sh` (`'` becomes `'\''`).
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -33,6 +49,7 @@ pub fn shim_script(root: &Path, tool: Tool) -> String {
     } else {
         format!("unset {}\n", tool.auth_env_unset().join(" "))
     };
+    let hooks = hook_block(tool);
     format!(
         r#"#!/bin/sh
 # {SHIM_MARKER} tool={name}
@@ -64,7 +81,7 @@ if [ -z "$real" ]; then
   echo "22nd: {name} not found on PATH" >&2
   exit 127
 fi
-# Empty or `system`: the owner's own login, binary run unchanged.
+{hooks}# Empty or `system`: the owner's own login, binary run unchanged.
 if [ -z "$id" ] || [ "$id" = system ]; then
   exec "$real" "$@"
 fi
@@ -93,6 +110,53 @@ fi
 export {config_env}
 {unset_auth}unset {override_env}
 exec "$real" "$@"
+"#
+    )
+}
+
+/// The agent-hooks part of the shim for `tool` (see the module docs); ends with a newline.
+fn hook_block(tool: Tool) -> String {
+    let flags = match tool {
+        Tool::Claude => {
+            let skip = CLAUDE_SKIP.join(" | ");
+            let skip_any = CLAUDE_SKIP_ANY.join(" | ");
+            format!(
+                r#"    f=${{TWENTY2ND_AGENT_HOOKS-}}
+    if [ "$f" = "$hooks/{CLAUDE_SETTINGS}" ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+      on=1
+      case ${{1-}} in
+        {skip}) on= ;;
+      esac
+      for a in "$@"; do
+        case $a in
+          {skip_any}) on= ;;
+        esac
+      done
+      [ -z "$on" ] || set -- --settings "$f" "$@"
+    fi
+"#
+            )
+        }
+        Tool::Codex => format!(
+            r#"    f=$hooks/{CODEX_NOTIFY}
+    if [ "${{TWENTY2ND_CODEX_HOOK-}}" = 1 ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+      notify=
+      IFS= read -r notify < "$f" || :
+      if [ -n "$notify" ]; then
+        on=1
+        set -- -c "notify=$notify" "$@"
+      fi
+    fi
+"#
+        ),
+    };
+    format!(
+        r#"# Agent status hooks: 22nd's own flags (never the owner's config), only in a session the
+# daemon gave a hook socket and token (inherited as they are; the shim never sets them).
+hooks=$root/{HOOKS_DIR}
+on=
+if [ -n "${{TWENTY2ND_HOOK_SOCKET-}}" ] && [ -n "${{TWENTY2ND_HOOK_TOKEN-}}" ] && [ -d "$hooks" ] && [ ! -L "$hooks" ]; then
+{flags}fi
 "#
     )
 }

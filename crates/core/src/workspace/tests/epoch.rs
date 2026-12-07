@@ -10,18 +10,20 @@ use twenty2nd_proto::{AgentKind, AgentState, AgentStatus, SessionDetail, Session
 
 use twenty2nd_client::Workspace;
 
-use super::rig::{memory_ws, rig_seeded, Rig};
+use super::rig::{memory_ws, rig_featured, rig_seeded, worktree, Rig};
 use crate::accounts::session_accounts::Launched;
 use crate::accounts::view::AccountsView;
 use crate::commands::Command;
 use crate::fake_backend::{lock, Call};
+use crate::features::Features;
 use crate::geom::{vec2, Pos2, Rect};
 use crate::workspace::core::SPAWN_SIZE;
 use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::frame_cache::MIN_GROUP;
 use crate::workspace::groups::{GroupNode, Side, WorktreeTabs};
 use crate::workspace::layout::{self, LayoutFile};
-use crate::workspace::panes::Tab;
+use crate::workspace::panes::{PaneId, Tab};
+use crate::workspace::rebuild::REBUILD_CAP;
 use crate::workspace::spawn::{is_provisional, PendingTyping};
 
 fn shell(id: SessionId, tag: &str) -> SessionInfo {
@@ -501,4 +503,453 @@ fn agents_running_at_startup_count_in_the_warnings_before_the_first_poll() {
         created_unix: 0,
     };
     assert_eq!(v.agents_at_risk(&work), 2);
+}
+
+// ---- R6: rebuild the layout on a new daemon epoch (`Features::rebuild_layout`) ----
+
+/// Worktrees that exist on disk (the rebuild checks directories): `app` (main) and `app-x`.
+struct RealTree {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    app: std::path::PathBuf,
+    app_x: std::path::PathBuf,
+}
+
+impl RealTree {
+    fn new() -> RealTree {
+        let dir = crate::test_env::tempdir();
+        let root = dir.path().to_path_buf();
+        let (app, app_x) = (root.join("app"), root.join("app-x"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&app_x).unwrap();
+        RealTree {
+            _dir: dir,
+            root,
+            app,
+            app_x,
+        }
+    }
+
+    fn ws(&self) -> Arc<twenty2nd_client::MemoryWorkspace> {
+        let s = |p: &Path| p.to_str().unwrap().to_owned();
+        Arc::new(twenty2nd_client::MemoryWorkspace::new(vec![(
+            twenty2nd_client::Repo {
+                name: "app".into(),
+                root: self.app.clone(),
+                kind: twenty2nd_client::RepoKind::Git,
+            },
+            vec![
+                worktree(&s(&self.app), "main", true),
+                worktree(&s(&self.app_x), "x", false),
+            ],
+        )]))
+    }
+}
+
+fn rebuild_on() -> Features {
+    Features {
+        rebuild_layout: true,
+        ..Features::NONE
+    }
+}
+
+/// Every pane's session in the layout, by pane.
+fn sessions_by_pane(r: &Rig) -> std::collections::BTreeMap<PaneId, SessionId> {
+    r.core
+        .layout
+        .worktrees
+        .values()
+        .flat_map(|w| w.tabs().flat_map(|t| t.leaves()).collect::<Vec<_>>())
+        .collect()
+}
+
+fn spawns_since(r: &Rig, mark: usize) -> Vec<String> {
+    r.backend.calls()[mark..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Spawn(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `app-x` with two tabs, the second split, and a second group: built with commands on a rig
+/// with `features`.
+fn built(t: &RealTree, features: Features) -> Rig {
+    let mut r = Rig::started(rig_featured(t.ws(), None, features, |_, _| {}));
+    r.select(t.app_x.to_str().unwrap());
+    r.command(Command::NewTab);
+    r.command(Command::SplitRight);
+    r.command(Command::SplitGroupRight);
+    assert_eq!(r.wt().group_count(), 2);
+    r
+}
+
+/// The daemon restarts (ids start over at `next`) and its new epoch 2 is seen.
+fn restart(r: &mut Rig, next: SessionId, foreign: &[SessionId]) -> usize {
+    r.backend.restart_daemon();
+    for &id in foreign {
+        r.backend.add_session(shell(id, "/elsewhere"));
+    }
+    *lock(&r.backend.next) = next;
+    let mark = r.backend.calls().len();
+    r.backend.set_epoch(Some(2));
+    r.tick();
+    mark
+}
+
+#[test]
+fn new_epoch_rebuilds_groups_tabs_and_splits() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let before = r.core.layout.worktrees.clone();
+    let leaves = sessions_by_pane(&r).len();
+    assert!(leaves >= 4, "{leaves}");
+    let mark = restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.settle();
+    // Same worktrees, groups, tabs, splits, ratios and focus: only the sessions changed.
+    let now = sessions_by_pane(&r);
+    let mut expected = before.clone();
+    for w in expected.values_mut() {
+        for tab in w.tabs_mut() {
+            for (pane, _) in tab.leaves() {
+                assert!(tab.set_session(pane, now[&pane]));
+            }
+        }
+    }
+    assert_eq!(r.core.layout.worktrees, expected);
+    // Each pane got a fresh shell of the new daemon, in its own worktree.
+    let spawns = spawns_since(&r, mark);
+    assert_eq!(spawns.len(), leaves);
+    for (wt, tabs) in &r.core.layout.worktrees {
+        for (_, s) in tabs.tabs().flat_map(|t| t.leaves()) {
+            assert!(!is_provisional(s) && s > 100, "{s}");
+            assert_eq!(lock(&r.backend.infos)[&s].tag, wt.to_str().unwrap());
+        }
+    }
+    let calls = r.backend.calls()[mark..].to_vec();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
+        "{calls:?}"
+    );
+    assert_eq!(r.core.layout.epoch, Some(2));
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some(
+            format!("The daemon restarted: rebuilt {leaves} terminals (agents need restarting)")
+                .as_str()
+        )
+    );
+}
+
+#[test]
+fn rebuild_uses_saved_cwd_or_worktree() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let sub = t.app_x.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let panes: Vec<PaneId> = r.tab().leaves().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(panes.len(), 1);
+    // The first tab of app-x is split: one pane's directory exists, the other's is gone.
+    let first = r
+        .wt()
+        .tabs()
+        .find(|t| t.leaves().len() == 2)
+        .unwrap()
+        .clone();
+    let (a, b) = (first.leaves()[0].0, first.leaves()[1].0);
+    r.core.layout.pane_cwd.insert(a.0, sub.clone());
+    r.core.layout.pane_cwd.insert(b.0, t.root.join("gone"));
+    r.core
+        .layout
+        .pane_cwd
+        .insert(panes[0].0, "relative/dir".into());
+    let n_specs = lock(&r.backend.specs).len();
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    let specs = lock(&r.backend.specs)[n_specs..].to_vec();
+    // One spawn per pane, each in the pane's saved directory when it still exists, else in
+    // its worktree (a gone or relative directory is not used).
+    let mut want: Vec<std::path::PathBuf> = Vec::new();
+    for (wt, tabs) in &r.core.layout.worktrees {
+        for (pane, _) in tabs.tabs().flat_map(|t| t.leaves()) {
+            want.push(if pane == a { sub.clone() } else { wt.clone() });
+        }
+    }
+    let mut got: Vec<std::path::PathBuf> = specs
+        .iter()
+        .map(|s| s.command.cwd.clone().unwrap())
+        .collect();
+    want.sort();
+    got.sort();
+    assert_eq!(got, want);
+    assert!(got.contains(&sub) && !got.contains(&t.root.join("gone")));
+    // Tagged by worktree, as `new_tab`'s shells.
+    assert!(specs
+        .iter()
+        .all(|s| s.tag == t.app_x.to_str().unwrap() || s.tag == t.app.to_str().unwrap()));
+}
+
+#[test]
+fn rebuild_caps_and_reports() {
+    let t = RealTree::new();
+    let (app_x, gone) = (t.app_x.clone(), t.root.join("gone"));
+    let r = Rig::started(rig_featured(t.ws(), None, rebuild_on(), |path, _| {
+        let mut layout = LayoutFile {
+            epoch: Some(7),
+            selected: Some(app_x.clone()),
+            ..LayoutFile::default()
+        };
+        let tabs: Vec<Tab> = (0..REBUILD_CAP as u64 + 1)
+            .map(|i| Tab::new(layout.alloc_pane(), 1000 + i))
+            .collect();
+        layout
+            .worktrees
+            .insert(app_x.clone(), WorktreeTabs::single(tabs, 0));
+        let pane = layout.alloc_pane();
+        layout.pane_cwd.insert(pane.0, gone.clone());
+        layout.worktrees.insert(
+            gone.clone(),
+            WorktreeTabs::single(vec![Tab::new(pane, 5)], 0),
+        );
+        layout::save(path, &layout).unwrap();
+    }));
+    let wt = &r.core.layout.worktrees[&t.app_x];
+    let panes: Vec<u64> = wt.tabs().map(|t| t.leaves()[0].0 .0).collect();
+    assert_eq!(panes, (1..=REBUILD_CAP as u64).collect::<Vec<_>>());
+    assert!(!r.core.layout.worktrees.contains_key(&t.root.join("gone")));
+    assert!(r.core.layout.pane_cwd.is_empty());
+    assert_eq!(spawns_since(&r, 0).len(), REBUILD_CAP);
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some(
+            "The daemon restarted: rebuilt 32 terminals, closed 1 over the limit of 32, \
+             closed 1 whose worktree is gone (agents need restarting)"
+        )
+    );
+}
+
+/// A saved layout (epoch `saved`) whose `app-x` tab is split over sessions 1 | 2, and a daemon
+/// at epoch 1 whose session 1 is another shell, in `app`.
+fn launch_after_reboot(t: &RealTree, saved: Option<u64>, features: Features) -> Rig {
+    let (app, app_x) = (t.app.clone(), t.app_x.clone());
+    Rig::started(rig_featured(
+        t.ws(),
+        None,
+        features,
+        move |path, backend| {
+            let mut layout = LayoutFile {
+                epoch: saved,
+                selected: Some(app_x.clone()),
+                ..LayoutFile::default()
+            };
+            let mut tab = Tab::new(layout.alloc_pane(), 1);
+            let p2 = layout.alloc_pane();
+            let area = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+            assert!(tab.split(
+                crate::workspace::panes::Dir::Right,
+                p2,
+                2,
+                area,
+                vec2(10.0, 10.0)
+            ));
+            layout
+                .worktrees
+                .insert(app_x.clone(), WorktreeTabs::single(vec![tab], 0));
+            layout::save(path, &layout).unwrap();
+            *lock(&backend.next) = 10;
+            backend.add_session(shell(1, app.to_str().unwrap()));
+        },
+    ))
+}
+
+#[test]
+fn launch_with_foreign_epoch_rebuilds() {
+    let t = RealTree::new();
+    for saved in [Some(7), None] {
+        let r = launch_after_reboot(&t, saved, rebuild_on());
+        let tab = r.core.layout.worktrees[&t.app_x]
+            .tabs()
+            .next()
+            .unwrap()
+            .clone();
+        let leaves = tab.leaves();
+        assert_eq!(
+            leaves.iter().map(|(p, _)| p.0).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            leaves.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+            vec![11, 12],
+            "saved {saved:?}"
+        );
+        assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap(); 2]);
+        // The new lineage's own session is adopted as a tab of its worktree, as today.
+        assert_eq!(panes_of(&r, t.app.to_str().unwrap()), vec![1]);
+        assert_eq!(r.core.layout.epoch, Some(1));
+        assert!(r
+            .core
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("rebuilt 2 terminals")));
+    }
+    // The same epoch binds the saved ids as today: nothing is rebuilt.
+    let r = launch_after_reboot(&t, Some(1), rebuild_on());
+    assert_eq!(panes_of(&r, t.app_x.to_str().unwrap()), vec![1]);
+    assert!(spawns_since(&r, 0).is_empty());
+}
+
+#[test]
+fn rebuild_off_keeps_todays_behaviour() {
+    let t = RealTree::new();
+    // A restart while running: the old panes go, the selected worktree gets one fresh shell.
+    let mut r = built(&t, Features::NONE);
+    let mark = restart(&mut r, 100, &[]);
+    r.settle();
+    assert_eq!(spawns_since(&r, mark), vec![t.app_x.to_str().unwrap()]);
+    assert_eq!(sessions_by_pane(&r).len(), 1);
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some("the daemon restarted: earlier terminals are gone")
+    );
+    // A launch after a reboot: the saved panes are dropped, the live session adopted.
+    let r = launch_after_reboot(&t, Some(7), Features::NONE);
+    // (`started` then opens one plain shell in the selected, now empty, worktree.)
+    let shown = panes_of(&r, t.app_x.to_str().unwrap());
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0] > 10 && !is_provisional(shown[0]), "{shown:?}");
+    assert_eq!(panes_of(&r, t.app.to_str().unwrap()), vec![1]);
+    assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap()]);
+    assert_eq!(r.core.message, None);
+}
+
+#[test]
+fn old_epoch_ids_never_bound() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let old: Vec<SessionId> = sessions_by_pane(&r).into_values().collect();
+    // The new daemon already runs other sessions under every id the old panes showed.
+    let mark = restart(&mut r, 100, &old);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.settle();
+    r.until(|c| c.layout.worktrees.contains_key(Path::new("/elsewhere")));
+    let shown = sessions_by_pane(&r);
+    let elsewhere = panes_of(&r, "/elsewhere");
+    for (pane, s) in &shown {
+        if elsewhere.contains(s) {
+            continue;
+        }
+        assert!(!old.contains(s), "pane {pane:?} shows old id {s}");
+    }
+    let mut adopted = elsewhere.clone();
+    adopted.sort();
+    let mut want = old.clone();
+    want.sort();
+    assert_eq!(adopted, want);
+    // Nothing reached the new daemon under an old id but the adoption's own attach.
+    let calls = r.backend.calls()[mark..].to_vec();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Kill(_) | Call::Write(..))),
+        "{calls:?}"
+    );
+}
+
+/// Blocks the accounts install of `launch_waits_for_the_account_shims` until set.
+#[cfg(unix)]
+static INSTALL_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+#[test]
+fn launch_waits_for_the_account_shims() {
+    use std::sync::atomic::Ordering;
+    let t = RealTree::new();
+    let (_home_dir, home) = super::rig::temp_accounts();
+    let accounts = super::rig::RigAccounts {
+        home,
+        startup: crate::accounts::panel::Startup {
+            install: |h| {
+                while !INSTALL_GO.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                twenty2nd_accounts::AccountsHome::install(h)
+            },
+            ..Default::default()
+        },
+        login_path: None,
+    };
+    let (app_x, layout_path) = (t.app_x.clone(), std::cell::RefCell::new(None));
+    let mut r = rig_featured(t.ws(), Some(accounts), rebuild_on(), |path, _| {
+        let mut layout = LayoutFile {
+            epoch: Some(7),
+            selected: Some(app_x.clone()),
+            ..LayoutFile::default()
+        };
+        let pane = layout.alloc_pane();
+        layout.worktrees.insert(
+            app_x.clone(),
+            WorktreeTabs::single(vec![Tab::new(pane, 1)], 0),
+        );
+        layout::save(path, &layout).unwrap();
+        *layout_path.borrow_mut() = Some(path.to_owned());
+    });
+    let saved = std::fs::read(layout_path.borrow().as_ref().unwrap()).unwrap();
+    // Snapshot and epoch are in, the shims are not: nothing spawns, nothing is saved.
+    r.until(|c| c.snapshot.loaded);
+    for _ in 0..20 {
+        r.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(spawns_since(&r, 0).is_empty());
+    assert!(r.core.rebuild.is_due());
+    r.core.save_now();
+    assert_eq!(
+        std::fs::read(layout_path.borrow().as_ref().unwrap()).unwrap(),
+        saved
+    );
+    INSTALL_GO.store(true, Ordering::SeqCst);
+    let r = Rig::started(r);
+    // One shell: the rebuilt pane (the plain start opened none beside it), with the shims.
+    assert_eq!(spawns_since(&r, 0), vec![t.app_x.to_str().unwrap()]);
+    let specs = lock(&r.backend.specs).clone();
+    assert!(specs[0]
+        .command
+        .env
+        .iter()
+        .any(|(k, _)| k == "ZDOTDIR" || k == "TWENTY2ND_SHIM_DIR"));
+    assert_eq!(panes_of(&r, t.app_x.to_str().unwrap()).len(), 1);
+}
+
+#[test]
+fn layout_is_not_saved_while_rebuilt_shells_start() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    r.core.save_now();
+    let path = r.dir.path().join("layout.json");
+    let saved = std::fs::read(&path).unwrap();
+    *lock(&r.backend.delay) = Duration::from_millis(300);
+    restart(&mut r, 100, &[]);
+    assert!(!r.core.pending_spawns.is_empty());
+    r.core.save_now();
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "saved while starting");
+    r.until(|c| c.pending_spawns.is_empty());
+    r.tick();
+    *lock(&r.backend.delay) = Duration::ZERO;
+    r.core.save_now();
+    let on_disk = layout::load(&path);
+    assert_eq!(on_disk.epoch, Some(2));
+    let ids: Vec<SessionId> = on_disk
+        .worktrees
+        .values()
+        .flat_map(|w| w.tabs().flat_map(|t| t.leaves()).collect::<Vec<_>>())
+        .map(|(_, s)| s)
+        .collect();
+    assert!(
+        !ids.is_empty() && ids.iter().all(|s| !is_provisional(*s)),
+        "{ids:?}"
+    );
 }
