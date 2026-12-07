@@ -763,6 +763,9 @@ mod tests {
         fn end_sync(&mut self) {
             self.0.end_sync()
         }
+        fn holds_unparsed(&self) -> bool {
+            self.0.holds_unparsed()
+        }
         fn resize(&mut self, size: crate::screen::Size) {
             self.0.resize(size)
         }

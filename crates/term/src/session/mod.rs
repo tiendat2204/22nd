@@ -3,7 +3,7 @@
 //! The platform-neutral pieces live here; the PTY and process handling is in `unix`, and on
 //! Windows in the port session (`crate::port`) over ConPTY.
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,12 +17,12 @@ use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::TermEngine;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use crate::osc::{OscScanner, ScanEvent, ShellMark, ShellState};
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use crate::program::{ProgramView, Records, Report, TermNotice, QUERY_REPLY};
 use crate::screen::Size;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use crate::search;
 use crate::state;
 
@@ -354,6 +354,10 @@ pub(crate) trait Scan {
     /// Apply one event. The engine has parsed every byte of the chunk before the event's
     /// offset and none after it; runs under the engine lock, so it must not block.
     fn apply(&mut self, event: Self::Event, engine: &dyn TermEngine);
+    /// Every byte so far was written to the engine (the end of a chunk, or a hold released
+    /// at its deadline or when output ended); some may still be held unparsed (see
+    /// [`TermEngine::holds_unparsed`]). Runs under the engine lock, so it must not block.
+    fn written(&mut self, _engine: &dyn TermEngine) {}
     /// The chunk was parsed whole (before the wakeup runs).
     fn chunk_done(&mut self) {}
     /// Output ended (all of it parsed; before the last wakeup).
@@ -428,6 +432,7 @@ pub(crate) fn parse_loop_with<S: Scan>(
                     scan.apply(event, &**engine);
                 }
                 engine.write(&chunk[done..]);
+                scan.written(&**engine);
                 deadline = engine.sync_deadline();
                 drop(engine);
                 scan.chunk_done();
@@ -441,12 +446,16 @@ pub(crate) fn parse_loop_with<S: Scan>(
             Err(RecvTimeoutError::Timeout) => {
                 let mut engine = lock(&term);
                 engine.end_sync();
+                scan.written(&**engine);
                 deadline = engine.sync_deadline();
                 true
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Shows whatever a hold still held (nothing without one).
-                lock(&term).end_sync();
+                let mut engine = lock(&term);
+                engine.end_sync();
+                scan.written(&**engine);
+                drop(engine);
                 scan.ended();
                 notify();
                 return;
@@ -459,26 +468,55 @@ pub(crate) fn parse_loop_with<S: Scan>(
 }
 
 /// Notices a session keeps until they are taken; when full, the oldest is dropped.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) const MAX_SESSION_NOTICES: usize = 8;
 
 /// Prompt marks a session keeps; when full, the oldest is dropped.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) const MAX_PROMPTS: usize = 1000;
 
 /// Where the shell's prompts started (OSC 133;A), as absolute rows (see
 /// [`search::Viewport`]), ascending. Plain row numbers: nothing here refers to the engine's
 /// grid, so marks survive output scrolling the screen and need no engine support.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 #[derive(Debug, Default)]
 pub(crate) struct PromptMarks {
     rows: VecDeque<u64>,
     /// The [`Viewport::lost`](search::Viewport::lost) epoch the rows were taken in.
     lost: u64,
+    /// A prompt started while the engine held output unparsed: recorded once the hold ends.
+    held: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 impl PromptMarks {
+    /// A prompt started (OSC 133;A) with every byte before it written to `engine`: recorded
+    /// at the cursor. While the engine holds output unparsed (alacritty in a synchronized
+    /// update) the cursor is from before the hold, so the mark waits for
+    /// [`settle_held`](Self::settle_held) after the hold ends (G31). An engine that parses
+    /// held output at once (Ghostty) is exact here.
+    pub(crate) fn prompt_start(&mut self, engine: &dyn TermEngine) {
+        self.held = engine.holds_unparsed();
+        if !self.held {
+            if let Some(view) = search::viewport(engine) {
+                self.record(&view);
+            }
+        }
+    }
+
+    /// Record a prompt [`prompt_start`](Self::prompt_start) kept back, once `engine` no
+    /// longer holds output: at the cursor then (the end of the read the hold ended in, or the
+    /// next event in it), as the shell left it after redrawing its prompt. Not on the
+    /// alternate screen.
+    pub(crate) fn settle_held(&mut self, engine: &dyn TermEngine) {
+        if self.held && !engine.holds_unparsed() {
+            self.held = false;
+            if let Some(view) = search::viewport(engine) {
+                self.record(&view);
+            }
+        }
+    }
+
     /// A prompt started at the cursor of `view`. Marks at or below its row are dropped: the
     /// prompt was drawn again over them (a redrawn prompt, or a screen cleared without
     /// scrolling).
@@ -509,6 +547,7 @@ impl PromptMarks {
 
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
+        self.held = false;
     }
 
     #[cfg(test)]
@@ -541,7 +580,7 @@ impl PromptMarks {
 /// 133), program records (OSC 7501 / 9;4) and notices (OSC 9 / 777). Everything here comes
 /// from untrusted output: it is bounded (records by [`MAX_RECORDS`](crate::program::MAX_RECORDS),
 /// notices by [`MAX_SESSION_NOTICES`]) and never logged.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 #[derive(Debug, Default)]
 pub(crate) struct Tracked {
     pub(crate) shell: ShellState,
@@ -563,7 +602,7 @@ pub(crate) struct Tracked {
     pub(crate) marks: PromptMarks,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 impl Tracked {
     /// Apply one event; returns the bytes to write back to the program (only ever the fixed
     /// feature reply, and only for the feature query).
@@ -651,14 +690,14 @@ impl Tracked {
 
 /// The [`Scan`] of a Unix session: OSC events folded into its [`Tracked`] state, the feature
 /// reply queued for the writer.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) struct OscTracking {
     pub(crate) scanner: OscScanner,
     pub(crate) tracked: Arc<Mutex<Tracked>>,
     pub(crate) replies: ReplyQueue,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 impl Scan for OscTracking {
     type Event = ScanEvent;
 
@@ -668,12 +707,13 @@ impl Scan for OscTracking {
 
     fn apply(&mut self, event: ScanEvent, engine: &dyn TermEngine) {
         let mut tracked = lock(&self.tracked);
+        // A prompt kept back by a hold that ended before this event.
+        tracked.marks.settle_held(engine);
         if event == ScanEvent::Shell(ShellMark::PromptStart) {
-            // The engine has parsed up to the mark: the cursor is where the prompt starts. Not
-            // on the alternate screen, whose rows are not counted.
-            if let Some(view) = search::viewport(engine) {
-                tracked.marks.record(&view);
-            }
+            // The engine has been written up to the mark: the cursor is where the prompt
+            // starts, unless a hold keeps it back. Not on the alternate screen, whose rows are
+            // not counted.
+            tracked.marks.prompt_start(engine);
         }
         let reply = tracked.apply(event);
         drop(tracked);
@@ -682,6 +722,10 @@ impl Scan for OscTracking {
             // with them.
             self.replies.send(reply.to_vec());
         }
+    }
+
+    fn written(&mut self, engine: &dyn TermEngine) {
+        lock(&self.tracked).marks.settle_held(engine);
     }
 
     fn chunk_done(&mut self) {
@@ -731,13 +775,11 @@ mod tests {
     }
 
     /// Records where the cursor was when each event was applied.
-    #[cfg(unix)]
     struct CursorAt {
         scanner: OscScanner,
         seen: Vec<(ScanEvent, usize)>,
     }
 
-    #[cfg(unix)]
     impl Scan for CursorAt {
         type Event = ScanEvent;
         fn scan(&mut self, chunk: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
@@ -748,7 +790,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn run_loop<S: Scan>(chunks: &[&[u8]], scan: S) -> Parts {
         let parts = Parts::new(|proxy| {
             let size = Size { cols: 80, rows: 24 };
@@ -771,7 +812,6 @@ mod tests {
 
     /// Each event is applied once the `Term` has parsed exactly the bytes before it, also
     /// when its sequence was cut across chunks.
-    #[cfg(unix)]
     #[test]
     fn events_apply_after_the_bytes_before_them() {
         let mut seen = Vec::new();
@@ -805,7 +845,6 @@ mod tests {
     }
 
     /// The parse loop writes through the engine, which keeps the rows-scrolled count.
-    #[cfg(unix)]
     #[test]
     fn parse_loop_counts_scrolled_through_engine() {
         let out: String = (0..200).map(|i| format!("l{i}\r\n")).collect();
@@ -920,7 +959,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn feature_query_queues_only_the_fixed_reply() {
         let tracked = Arc::new(Mutex::new(Tracked::default()));
@@ -944,7 +982,6 @@ mod tests {
         assert!(t.take_notices().is_empty());
     }
 
-    #[cfg(unix)]
     fn marks_after(chunks: &[&[u8]]) -> Vec<u64> {
         let tracked = Arc::new(Mutex::new(Tracked::default()));
         let (input, _rx) = mpsc::channel();
@@ -960,7 +997,6 @@ mod tests {
 
     /// A prompt redrawn on its own row (or above it) replaces the marks there; RIS drops all;
     /// the alternate screen records none.
-    #[cfg(unix)]
     #[test]
     fn prompt_marks_redraw_reset_and_alt_screen() {
         const A: &[u8] = b"\x1b]133;A\x07";
@@ -972,7 +1008,6 @@ mod tests {
         assert_eq!(marks_after(&[&alt]), [0, 2]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn prompt_ring_caps_and_jump_math() {
         // The cursor at `row`, nothing scrolled off: every row is kept.
@@ -1085,7 +1120,6 @@ mod tests {
         assert!(parts.replies.send(b"x".to_vec()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn tracked_gen_counts_changes_only() {
         let mut t = Tracked::default();
@@ -1130,4 +1164,129 @@ mod tests {
             Some(OsStr::new("C"))
         );
     }
+
+    /// Prompt marks over a synchronized update (DEC 2026) through a session's parse loop, on
+    /// every engine (`prompt_hold_conformance!(name, kind)`; G31).
+    macro_rules! prompt_hold_conformance {
+        ($name:ident, $kind:expr) => {
+            mod $name {
+                use super::*;
+                use crate::engine::conformance::{lines, row_text, test_sink};
+
+                const A: &[u8] = b"\x1b]133;A\x07";
+
+                /// Output in; the engine and the tracked state; the loop's thread.
+                type Running = (
+                    mpsc::SyncSender<Vec<u8>>,
+                    Arc<Mutex<Box<dyn TermEngine>>>,
+                    Arc<Mutex<Tracked>>,
+                    JoinHandle<()>,
+                );
+
+                /// A session's parse loop with its OSC tracking, on a 20x5 engine, on its
+                /// own thread.
+                fn start() -> Running {
+                    let size = Size { cols: 20, rows: 5 };
+                    let engine = new_engine($kind, size, test_sink()).expect("engine");
+                    let term = Arc::new(Mutex::new(engine));
+                    let tracked = Arc::new(Mutex::new(Tracked::default()));
+                    let (input, _) = mpsc::channel();
+                    let scan = OscTracking {
+                        scanner: OscScanner::new(),
+                        tracked: Arc::clone(&tracked),
+                        replies: ReplyQueue::new(input),
+                    };
+                    let (tx, rx) = mpsc::sync_channel(8);
+                    let t = Arc::clone(&term);
+                    let thread = std::thread::spawn(move || {
+                        parse_loop_with(rx, t, Arc::new(Mutex::new(None)), scan)
+                    });
+                    (tx, term, tracked, thread)
+                }
+
+                /// The marks as lines relative to the live screen, each with its row's text.
+                fn marks(
+                    term: &Mutex<Box<dyn TermEngine>>,
+                    tracked: &Mutex<Tracked>,
+                ) -> Vec<(i32, String)> {
+                    let engine = lock(term);
+                    let view = search::viewport(&**engine).expect("the primary screen");
+                    let rows: Vec<u64> = lock(tracked).marks.rows().collect();
+                    rows.into_iter()
+                        .map(|r| (view.line_of(r), row_text(&**engine, view.line_of(r))))
+                        .collect()
+                }
+
+                /// Output up to the bottom row, the cursor after "line 9" on it.
+                fn filled() -> Vec<u8> {
+                    [lines(0..9), b"line 9".to_vec()].concat()
+                }
+
+                /// The shell redraws its prompt inside a hold, with a newline before the
+                /// mark and the cursor on the bottom row: the mark is the prompt's row, also
+                /// with the hold cut across reads.
+                #[test]
+                fn a_prompt_redrawn_inside_a_hold_is_marked_on_its_row() {
+                    let open = &b"\x1b[?2026h\r\n"[..];
+                    let cuts: [&[&[u8]]; 3] = [
+                        &[&[open, A, b"$ \x1b[?2026l"].concat()],
+                        &[open, &[A, b"$ \x1b[?2026l"].concat()],
+                        &[&[open, A].concat(), b"$ ", b"\x1b[?2026l"],
+                    ];
+                    for (i, cut) in cuts.into_iter().enumerate() {
+                        let (tx, term, tracked, thread) = start();
+                        tx.send(filled()).unwrap();
+                        for chunk in cut {
+                            tx.send(chunk.to_vec()).unwrap();
+                        }
+                        drop(tx);
+                        thread.join().unwrap();
+                        assert_eq!(marks(&term, &tracked), [(4, "$".to_owned())], "cut {i}");
+                        assert_eq!(row_text(&**lock(&term), 3), "line 9", "cut {i}");
+                        // Prompts after the hold are marked as before.
+                        let (tx, term, tracked, thread) = start();
+                        tx.send(filled()).unwrap();
+                        for chunk in cut {
+                            tx.send(chunk.to_vec()).unwrap();
+                        }
+                        tx.send([&b"\r\nout\r\n"[..], A, b"$ "].concat()).unwrap();
+                        drop(tx);
+                        thread.join().unwrap();
+                        assert_eq!(
+                            marks(&term, &tracked),
+                            [(2, "$".to_owned()), (4, "$".to_owned())],
+                            "cut {i}, then a prompt"
+                        );
+                    }
+                }
+
+                /// A hold the output never ends is released at its deadline: the mark is the
+                /// prompt's row then.
+                #[test]
+                fn a_prompt_inside_a_hold_that_times_out_is_marked_on_its_row() {
+                    let (tx, term, tracked, thread) = start();
+                    tx.send(filled()).unwrap();
+                    tx.send([&b"\x1b[?2026h\r\n"[..], A, b"$ "].concat())
+                        .unwrap();
+                    let start = Instant::now();
+                    // alacritty marks the prompt when the hold ends, Ghostty at once.
+                    while lock(&term).sync_deadline().is_some()
+                        || lock(&tracked).marks.rows().count() == 0
+                    {
+                        assert!(start.elapsed() < Duration::from_secs(5), "no mark");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // Still connected: only the deadline can have ended the hold.
+                    assert_eq!(marks(&term, &tracked), [(4, "$".to_owned())]);
+                    drop(tx);
+                    thread.join().unwrap();
+                    assert_eq!(marks(&term, &tracked), [(4, "$".to_owned())]);
+                }
+            }
+        };
+    }
+
+    prompt_hold_conformance!(alacritty, EngineKind::Alacritty);
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    prompt_hold_conformance!(ghostty, EngineKind::Ghostty);
 }

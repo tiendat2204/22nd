@@ -82,6 +82,13 @@ pub(crate) trait TermEngine: Send {
     fn sync_deadline(&self) -> Option<Instant>;
     /// The hold's deadline passed: show what it held (nothing when no hold is active).
     fn end_sync(&mut self);
+    /// A hold keeps output written to the engine unparsed (alacritty buffers it in its
+    /// parser), so the cursor, history and count are still from before the hold. `false` on
+    /// an engine that parses held output at once (Ghostty).
+    #[cfg_attr(not(unix), allow(dead_code))] // prompt marks: Unix sessions only
+    fn holds_unparsed(&self) -> bool {
+        false
+    }
     /// `size` is already normalized (`session::normalize`).
     fn resize(&mut self, size: Size);
     fn size(&self) -> Size;

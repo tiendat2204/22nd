@@ -311,7 +311,7 @@ pub(crate) fn line_now(line: i32, base: u32, now: u64) -> i32 {
 /// had, counted with the engine's [`rows_scrolled`](TermEngine::rows_scrolled) count, so output does not
 /// move it. Keeps what callers need of the engine as plain numbers. All live (also during a
 /// hold): the count, history, offset and cursor go together.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Viewport {
     /// Rows ever scrolled into history: the absolute row of the live screen's top line.
@@ -327,7 +327,7 @@ pub(crate) struct Viewport {
     pub(crate) lost: u64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 impl Viewport {
     /// The oldest absolute row still in the scrollback.
     pub(crate) fn oldest(&self) -> u64 {
@@ -354,7 +354,7 @@ impl Viewport {
 
 /// The engine's [`Viewport`]; `None` on the alternate screen (its rows are not counted, and it
 /// has no history).
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) fn viewport(engine: &dyn TermEngine) -> Option<Viewport> {
     if engine.alt_screen() {
         return None;

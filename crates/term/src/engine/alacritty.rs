@@ -168,6 +168,10 @@ impl TermEngine for AlacrittyEngine {
         count_scrolled(&mut self.term, &self.scrolled, |t| parser.stop_sync(t));
     }
 
+    fn holds_unparsed(&self) -> bool {
+        self.sync_deadline().is_some()
+    }
+
     fn resize(&mut self, size: Size) {
         resize_counted(&mut self.term, &self.scrolled, Dims::from(size));
     }
