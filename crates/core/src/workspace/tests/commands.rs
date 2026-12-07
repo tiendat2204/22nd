@@ -916,6 +916,61 @@ fn codex_hook_env_needs_feature_and_opt_in() {
     }
 }
 
+/// E6: Copy Debug Info (palette only, `full_palette`) hands the frontend the report to copy:
+/// versions and counts, never a worktree path, the layout's temp dir or the home dir; an open
+/// CHANGES stays open. Off (the egui app) it does nothing (`gpui_commands_do_nothing_...`).
+#[test]
+fn copy_debug_info_copies_a_report_without_paths() {
+    use crate::features::Features;
+    use twenty2nd_proto::{HANDOFF_VERSION, PROTOCOL_VERSION};
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        full_palette: true,
+        ..Features::NONE
+    });
+    let home = r.dir.path().join("home");
+    r.core.home = Some(home.clone());
+    // A theme id under the home dir: shown as `custom`, never as the path.
+    lock_settings(&r.core.settings).dark_theme =
+        home.join("themes").join("x").display().to_string();
+    r.run(Command::ToggleChanges);
+    let gen = r.core.changes_gen;
+    let fx = r.run(Command::CopyDebugInfo);
+    let text = fx.copy_text.expect("the report");
+    assert_eq!(
+        Effects {
+            copy_text: None,
+            ..fx
+        },
+        Effects::default(),
+        "nothing but the text"
+    );
+    for want in [
+        format!("protocol: {PROTOCOL_VERSION}"),
+        format!("handoff: {HANDOFF_VERSION}"),
+        "epoch: 1".to_owned(),
+        "repos: 1, worktrees: 2".to_owned(),
+        "full_palette: true".to_owned(),
+        "dark_theme: custom".to_owned(),
+    ] {
+        assert!(text.contains(&want), "{want:?} missing from:\n{text}");
+    }
+    let dir = r.dir.path().to_string_lossy().into_owned();
+    for bad in ["/r/app", "app-x", "main", dir.as_str()] {
+        assert!(!text.contains(bad), "{bad:?} leaked into:\n{text}");
+    }
+    assert_eq!(r.core.changes_gen, gen, "CHANGES untouched");
+    assert!(r.core.changes.is_some());
+    // It names no session, so it works while the daemon's epoch is unknown (reconnecting).
+    r.core.epoch_pending = true;
+    let text = r
+        .core
+        .run_shortcut(Command::CopyDebugInfo)
+        .copy_text
+        .expect("the report while reconnecting");
+    assert!(text.contains("daemon: reconnecting"), "{text}");
+}
+
 /// F4: `keybindings.json` in the settings root, read with `Features::keybindings` only.
 mod keybindings {
     use super::*;

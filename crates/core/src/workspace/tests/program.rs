@@ -438,6 +438,98 @@ fn new_epoch_with_reused_ids_and_no_gap_forgets_old_records() {
     assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(5.0));
 }
 
+/// Item 21: a program's 7501 `title` names its tab and pane header while its view carries it
+/// and is live (idle, working, blocked).
+#[test]
+fn program_title_names_the_tab_and_header() {
+    let (mut r, a, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("⠋ osc title".into());
+    tick_away(&mut r);
+    let osc = r.core.pane_title(b);
+    assert_eq!(osc, "osc title");
+    let mut v = view(ProgramState::Working);
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), "Fix the login bug");
+    // `b` is the tab's focused pane: the capsule says it too.
+    assert_eq!(r.core.tab_info(&r.tab()).title, "Fix the login bug");
+    // The other pane keeps its own.
+    assert_eq!(r.core.pane_title(a), r.core.name_of(a));
+    // A blank title is no title.
+    v.title = Some("  ".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+    // The view goes (its live root dropped at a prompt or exit): the title goes with it.
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v.clone()));
+    tick_away(&mut r);
+    r.backend.set_report(
+        b,
+        SessionReport {
+            program: None,
+            cwd: None,
+        },
+    );
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), osc);
+}
+
+/// Item 21, M1: a Done or Error view keeps its mark but its title no longer names the tab.
+#[test]
+fn program_title_ends_with_done_or_error() {
+    let (mut r, _, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("osc title".into());
+    let titled = |state| {
+        let mut v = view(state);
+        v.title = Some("Deploy staging".into());
+        program(v)
+    };
+    for state in [
+        ProgramState::Idle,
+        ProgramState::Working,
+        ProgramState::Blocked,
+    ] {
+        r.backend.set_report(b, titled(state));
+        tick_away(&mut r);
+        assert_eq!(r.core.pane_title(b), "Deploy staging", "{state:?}");
+    }
+    for (state, mark) in [
+        (ProgramState::Done, PaneStatus::Done),
+        (ProgramState::Error, PaneStatus::Error),
+    ] {
+        r.backend.set_report(b, titled(ProgramState::Working));
+        tick_away(&mut r);
+        r.backend.set_report(b, titled(state));
+        tick_away(&mut r);
+        assert_eq!(status(&r, b), mark, "{state:?}");
+        assert_eq!(r.core.pane_title(b), "osc title", "{state:?}");
+        assert_eq!(r.core.tab_info(&r.tab()).title, "osc title", "{state:?}");
+    }
+}
+
+/// Item 21, M3: with the flag off a stored titled view is never used (egui).
+#[test]
+fn program_title_unused_with_the_flag_off() {
+    let (mut r, _, b) = two_panes();
+    r.agent(b, AgentState::Running);
+    r.core.infos.get_mut(&b).unwrap().title = Some("osc title".into());
+    let mut v = view(ProgramState::Working);
+    v.title = Some("Fix the login bug".into());
+    r.backend.set_report(b, program(v));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_title(b), "Fix the login bug");
+    // The view stays stored (`poll_program` stops reading, nothing clears it).
+    r.core.set_features(Features::NONE);
+    tick_away(&mut r);
+    assert_eq!(r.core.program_title(b), None);
+    assert_eq!(r.core.pane_title(b), "osc title");
+    assert_eq!(r.core.tab_info(&r.tab()).title, "osc title");
+}
+
 // N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
 
 mod notices {

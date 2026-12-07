@@ -60,6 +60,9 @@ pub enum Command {
     SplitBestFit,
     /// Read `keybindings.json` again (F4; palette only, no chord).
     ReloadKeybindings,
+    /// Copy a plain-text debug report (versions, daemon, features, settings; no paths) to the
+    /// clipboard (Rex `client.debug.copy`). Palette only: no chord.
+    CopyDebugInfo,
     /// Mute the focused tab's notifications, sounds and badge count, or unmute it (palette
     /// only; the palette says "Unmute tab" while it is muted).
     MuteTab,
@@ -117,6 +120,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::BalanceSplits,
     Command::SplitBestFit,
     Command::ReloadKeybindings,
+    Command::CopyDebugInfo,
     Command::MuteTab,
     Command::MarkTabUnread,
 ];
@@ -155,6 +159,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::BalanceSplits, "Balance splits"),
     (Command::SplitBestFit, "Split pane best fit"),
     (Command::ReloadKeybindings, "Reload keybindings"),
+    (Command::CopyDebugInfo, "Copy debug info"),
     (Command::MuteTab, "Mute tab"),
     (Command::MarkTabUnread, "Mark tab as unread"),
 ];
@@ -200,6 +205,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::NavigateForward => "⌥⌘]",
             Command::BalanceSplits
             | Command::SplitBestFit
+            | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread => "",
         },
@@ -239,6 +245,7 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
+            | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread => "",
         },
@@ -489,6 +496,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::NavigateForward => (Key::CloseBracket, with(cmd, true, false)),
             Command::BalanceSplits
             | Command::SplitBestFit
+            | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread => return None,
         },
@@ -529,6 +537,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::BalanceSplits
             | Command::SplitBestFit
             | Command::ReloadKeybindings
+            | Command::CopyDebugInfo
             | Command::MuteTab
             | Command::MarkTabUnread => return None,
         },
@@ -1341,10 +1350,11 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 5] = [
+    const PALETTE_ONLY: [Command; 6] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
+        Command::CopyDebugInfo,
         Command::MuteTab,
         Command::MarkTabUnread,
     ];

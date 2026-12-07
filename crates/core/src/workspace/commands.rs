@@ -69,6 +69,8 @@ pub struct Effects {
     pub settings_touched: bool,
     /// F4: `keybindings.json` was read again ([`WorkspaceCore::keymap`]): rebind the keys.
     pub keybindings: bool,
+    /// Put this text on the clipboard and say so (Copy Debug Info).
+    pub copy_text: Option<String>,
 }
 
 impl Effects {
@@ -88,6 +90,9 @@ impl Effects {
         self.focus_window |= other.focus_window;
         self.settings_touched |= other.settings_touched;
         self.keybindings |= other.keybindings;
+        if other.copy_text.is_some() {
+            self.copy_text = other.copy_text;
+        }
     }
 }
 
@@ -138,8 +143,10 @@ impl WorkspaceCore {
                 | Command::ToggleActivity
                 | Command::PrevPrompt
                 | Command::NextPrompt
-                | Command::ReloadKeybindings => {}
-                Command::MuteTab | Command::MarkTabUnread => {}
+                | Command::ReloadKeybindings
+                | Command::CopyDebugInfo
+                | Command::MuteTab
+                | Command::MarkTabUnread => {}
                 _ => self.close_changes(),
             }
         }
@@ -230,6 +237,7 @@ impl WorkspaceCore {
                 fx.keybindings = true;
                 fx.repaint = true;
             }
+            Command::CopyDebugInfo => fx.copy_text = Some(self.debug_info()),
             Command::MuteTab => self.toggle_mute_tab(),
             Command::MarkTabUnread => self.mark_tab_unread(),
             Command::NewWorktree => {
@@ -258,13 +266,15 @@ impl WorkspaceCore {
     /// (only Settings and the font size name no session) or the launcher is open (it keeps
     /// the keys: ⌘T / ⌘K close it, the rest do nothing).
     pub fn run_shortcut(&mut self, command: Command) -> Effects {
-        // Settings and the font size name no session: they work while reconnecting.
+        // Settings, the font size and the debug report name no session: they work while
+        // reconnecting.
         let sessionless = matches!(
             command,
             Command::OpenSettings
                 | Command::TermFontBigger
                 | Command::TermFontSmaller
                 | Command::ReloadKeybindings
+                | Command::CopyDebugInfo
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();

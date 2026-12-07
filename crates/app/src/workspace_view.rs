@@ -1280,7 +1280,7 @@ impl WorkspaceView {
         // Idle and no agent show nothing, as on the tab capsule.
         let mark = Option::<twenty2nd_ui::status_mark::MarkKind>::from(status)
             .filter(|_| status.shows_mark());
-        let title = tabs::display_title(info, &self.core.shell);
+        let title = self.core.pane_title(session);
         let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
         let status_font = mono(HEADER_STATUS_SIZE);
         let title_w = draw::width(&painter, &title, title_font.clone());

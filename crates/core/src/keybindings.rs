@@ -72,6 +72,7 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::BalanceSplits, "balance_splits"),
     (Command::SplitBestFit, "split_best_fit"),
     (Command::ReloadKeybindings, "reload_keybindings"),
+    (Command::CopyDebugInfo, "copy_debug_info"),
     (Command::MuteTab, "mute_tab"),
     (Command::MarkTabUnread, "mark_tab_unread"),
 ];
@@ -537,6 +538,7 @@ mod tests {
             "balance_splits",
             "split_best_fit",
             "reload_keybindings",
+            "copy_debug_info",
             "mute_tab",
             "mark_tab_unread",
         ];

@@ -16,7 +16,7 @@ use gpui::{
 use twenty2nd_core::commands::Command;
 use twenty2nd_core::geom::{pos2, vec2, Rect};
 use twenty2nd_core::models::measure::{fit_width, TextStyle};
-use twenty2nd_core::models::tabs::{display_title, Program};
+use twenty2nd_core::models::tabs::Program;
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::models::{
     header_fit, pane_header_right, reserved_status, HeaderButton, HeaderFit, HEADER_BTN,
@@ -92,7 +92,7 @@ pub fn plan_header(
     let status = core.pane_header_status(session);
     let age = core.run_age(session, input.now, input.now_unix);
     let mark = Option::<MarkKind>::from(status).filter(|_| status.shows_mark());
-    let title = display_title(info, &core.shell);
+    let title = core.pane_title(session);
     let title_style = TextStyle::Strong(HEADER_TITLE_SIZE);
     let status_style = TextStyle::Mono(HEADER_STATUS_SIZE);
     let (msg, progress) = pane_extras(core, session, focused);
