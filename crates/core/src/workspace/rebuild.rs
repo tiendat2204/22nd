@@ -2,14 +2,21 @@
 //! kept and each pane gets a fresh shell in its last directory (`LayoutFile::pane_cwd`). Off
 //! (`Features::rebuild_layout`): today's code path.
 //!
-//! Scaffold (A0): empty; R2 / R6 fill it.
+//! R6 wires it into `on_new_epoch` (a daemon restart while the app runs) and a launch-time
+//! `bind_layout` with a foreign epoch (a reboot, or a restart while the app was closed): the
+//! saved tree stays, each planned leaf gets a placeholder id and a shell (shim env as
+//! `new_tab`), and the rest close as an ordinary pane close does. Agents are not resumed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use twenty2nd_proto::SessionId;
+use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
 
-use crate::workspace::layout::LayoutFile;
+use crate::workspace::core::{WorkspaceCore, SPAWN_SIZE};
+use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::panes::PaneId;
+use crate::workspace::snapshot::tag_of;
+use crate::workspace::spawn::Spawned;
 
 /// Most panes rebuilt at once; the rest are dropped (and counted) so a huge saved layout
 /// cannot start hundreds of shells.
@@ -114,6 +121,147 @@ pub fn rebuild_plan(
         }
     }
     out
+}
+
+/// Run `spawn` in `cwd`; when that fails and `cwd` is not `root`, once more in `root` (a saved
+/// directory can pass `is_dir` and still not be enterable).
+pub fn spawn_with_fallback<T>(
+    cwd: &Path,
+    root: &Path,
+    mut spawn: impl FnMut(&Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match spawn(cwd) {
+        Err(_) if cwd != root => spawn(root),
+        r => r,
+    }
+}
+
+/// The status line after a rebuild: how many terminals came back, how many were closed (over
+/// the cap, or with their worktree gone), and that agents need starting again.
+pub fn rebuild_message(plan: &RebuildPlan, cap: usize) -> String {
+    let n = plan.respawn.len();
+    let mut msg = format!(
+        "The daemon restarted: rebuilt {n} terminal{}",
+        if n == 1 { "" } else { "s" }
+    );
+    let dropped = plan.dropped_count();
+    if dropped > 0 {
+        msg.push_str(&format!(", closed {dropped} over the limit of {cap}"));
+    }
+    let skipped = plan.skipped.len();
+    if skipped > 0 {
+        msg.push_str(&format!(", closed {skipped} whose worktree is gone"));
+    }
+    msg.push_str(" (agents need restarting)");
+    msg
+}
+
+impl WorkspaceCore {
+    /// `on_new_epoch`'s rebuild (`Features::rebuild_layout`), after the old lineage's state is
+    /// cleared: keep the saved tree and give each planned pane a fresh shell. False (nothing
+    /// done, today's path runs) with the flag off or nothing to rebuild.
+    pub(crate) fn rebuild_on_new_epoch(&mut self) -> bool {
+        if !self.features.rebuild_layout {
+            return false;
+        }
+        let Some(plan) = self.plan_rebuild() else {
+            return false;
+        };
+        let keep = self.apply_rebuild(&plan);
+        layout::reconcile_keeping(&mut self.layout, &[], &keep);
+        self.layout.epoch = self.epoch;
+        self.mark_changed();
+        self.infos_at = None;
+        self.message = Some(rebuild_message(&plan, REBUILD_CAP));
+        true
+    }
+
+    /// `bind_layout`'s rebuild (`Features::rebuild_layout`) at launch when the layout was saved
+    /// under another (or no) epoch: as [`Self::rebuild_on_new_epoch`], then the live sessions
+    /// of epoch `e` no pane shows are adopted as tabs, as today. False with the flag off, the
+    /// same epoch, or nothing to rebuild.
+    pub(crate) fn rebuild_on_bind(&mut self, e: u64) -> bool {
+        if !self.features.rebuild_layout || self.layout.epoch == Some(e) {
+            return false;
+        }
+        let Some(plan) = self.plan_rebuild() else {
+            return false;
+        };
+        // The epoch is known now: the shells about to start belong to it (a still-set
+        // `epoch_pending` would make `poll_spawns` drop them as stale).
+        self.epoch_pending = false;
+        let keep = self.apply_rebuild(&plan);
+        self.layout.epoch = Some(e);
+        let sessions: Vec<SessionInfo> = self.infos.values().cloned().collect();
+        layout::reconcile_keeping(&mut self.layout, &sessions, &keep);
+        self.bound = true;
+        self.mark_changed();
+        self.message = Some(rebuild_message(&plan, REBUILD_CAP));
+        true
+    }
+
+    /// The plan for the current layout: the selected worktree first, then sidebar order, then
+    /// any other layout key. `None` when no pane would get a shell.
+    fn plan_rebuild(&self) -> Option<RebuildPlan> {
+        let mut order: Vec<PathBuf> = self.layout.selected.iter().cloned().collect();
+        order.extend(self.worktree_order());
+        let plan = rebuild_plan(&self.layout, &order, &|p: &Path| p.is_dir(), REBUILD_CAP);
+        (!plan.respawn.is_empty()).then_some(plan)
+    }
+
+    /// Point each planned pane at a placeholder whose shell is starting, and close the
+    /// dropped and skipped panes as a pane close does (their sibling takes the space, an
+    /// emptied tab goes). Returns the placeholders (to keep through a reconcile).
+    fn apply_rebuild(&mut self, plan: &RebuildPlan) -> BTreeSet<SessionId> {
+        let mut keep = BTreeSet::new();
+        for r in &plan.respawn {
+            let id = self.spawn_rebuilt(&r.worktree, &r.cwd);
+            keep.insert(id);
+            if let Some(tabs) = self.layout.worktrees.get_mut(&r.worktree) {
+                tabs.tabs_mut().any(|t| t.set_session(r.pane, id));
+            }
+        }
+        for (wt, pane) in plan.dropped.iter().chain(&plan.skipped) {
+            if let Some(tabs) = self.layout.worktrees.get_mut(wt) {
+                tabs.retain_tabs(|tab| {
+                    if tab.leaves().iter().any(|(p, _)| p == pane) {
+                        !tab.close(*pane).is_some_and(|c| c.tab_now_empty)
+                    } else {
+                        true
+                    }
+                });
+            }
+            self.layout.pane_cwd.remove(&pane.0);
+        }
+        self.layout.worktrees.retain(|_, w| !w.is_empty());
+        keep
+    }
+
+    /// A shell for a rebuilt pane of `worktree`, started in `cwd` (once more in the worktree
+    /// root if that fails), with the env `new_tab` gives (`feature_env`, `codex_hook_env`). Returns its placeholder id.
+    fn spawn_rebuilt(&mut self, worktree: &Path, cwd: &Path) -> SessionId {
+        let source = self.accounts.source().clone();
+        let mut feature_env = self.feature_env();
+        feature_env.extend(self.codex_hook_env());
+        let (cwd, root) = (cwd.to_owned(), worktree.to_owned());
+        let tag = tag_of(worktree);
+        self.spawn_session(tag.clone(), move |backend| {
+            let id = spawn_with_fallback(&cwd, &root, |dir| {
+                let mut command = source.spec(dir);
+                command.env.extend(feature_env.iter().cloned());
+                let spec = SpawnSpec {
+                    command,
+                    tag: tag.clone(),
+                };
+                backend.spawn(spec, SPAWN_SIZE)
+            })?;
+            Ok(Spawned {
+                id,
+                type_when_ready: None,
+                launch: None,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +457,49 @@ mod tests {
         assert_eq!(panes(&p), vec![3, 1, 2, 4]);
         let p = plan(&l, &[], 1);
         assert_eq!(panes(&p), vec![3]);
+    }
+
+    #[test]
+    fn a_failed_spawn_retries_once_in_the_worktree() {
+        let mut tried = Vec::new();
+        let r = spawn_with_fallback(Path::new("/a/sub"), Path::new("/a"), |d| {
+            tried.push(d.to_owned());
+            if d == Path::new("/a") {
+                Ok(7)
+            } else {
+                Err(anyhow::anyhow!("no such dir"))
+            }
+        });
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(tried, vec![PathBuf::from("/a/sub"), PathBuf::from("/a")]);
+        // Already the worktree, or a first success: one try only.
+        let mut n = 0;
+        let r: anyhow::Result<u8> = spawn_with_fallback(Path::new("/a"), Path::new("/a"), |_| {
+            n += 1;
+            Err(anyhow::anyhow!("x"))
+        });
+        assert!(r.is_err() && n == 1);
+        let mut n = 0;
+        let _ = spawn_with_fallback(Path::new("/a/sub"), Path::new("/a"), |_| {
+            n += 1;
+            Ok(())
+        });
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn message_names_rebuilt_dropped_and_skipped() {
+        let l = sample();
+        assert_eq!(
+            rebuild_message(&plan(&l, &[], 1), 1),
+            "The daemon restarted: rebuilt 2 terminals, closed 2 over the limit of 1 \
+             (agents need restarting)"
+        );
+        let p = rebuild_plan(&l, &[], &|p| p != Path::new("/a"), REBUILD_CAP);
+        assert_eq!(
+            rebuild_message(&p, REBUILD_CAP),
+            "The daemon restarted: rebuilt 1 terminal, closed 3 whose worktree is gone \
+             (agents need restarting)"
+        );
     }
 }

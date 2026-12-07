@@ -410,6 +410,9 @@ impl WorkspaceCore {
     /// unrecorded) epoch means another daemon lineage, whose equal ids name other sessions,
     /// so the saved panes are dropped and the tabs rebuilt from the live sessions' tags.
     pub(crate) fn bind_layout(&mut self, e: u64) {
+        if self.features.rebuild_layout && self.rebuild_on_bind(e) {
+            return;
+        }
         let before = self.layout.clone();
         if self.layout.epoch != Some(e) {
             layout::reconcile(&mut self.layout, &[]);
@@ -490,15 +493,18 @@ impl WorkspaceCore {
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
         self.sessions_gen += 1;
+        // Closed items of the old lineage cannot be reopened (R5).
+        if self.features.undo_close {
+            self.undo_on_new_epoch();
+        }
+        if self.features.rebuild_layout && self.rebuild_on_new_epoch() {
+            return;
+        }
         layout::reconcile(&mut self.layout, &[]);
         self.layout.epoch = self.epoch;
         self.mark_changed();
         self.infos_at = None;
         self.message = Some("the daemon restarted: earlier terminals are gone".to_owned());
-        // Closed items of the old lineage cannot be reopened (R5).
-        if self.features.undo_close {
-            self.undo_on_new_epoch();
-        }
         if let Some(sel) = self.layout.selected.clone() {
             if self.snapshot.find(&sel).is_some() {
                 self.new_tab();
