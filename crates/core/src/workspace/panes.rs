@@ -376,6 +376,21 @@ impl Tab {
         walk(&mut self.root, from, to)
     }
 
+    /// Point pane `pane` at session `to`. False when the tab has no such pane.
+    pub fn set_session(&mut self, pane: PaneId, to: SessionId) -> bool {
+        fn walk(node: &mut Node, pane: PaneId, to: SessionId) -> bool {
+            match node {
+                Node::Leaf { pane: p, session } if *p == pane => {
+                    *session = to;
+                    true
+                }
+                Node::Leaf { .. } => false,
+                Node::Split { a, b, .. } => walk(a, pane, to) || walk(b, pane, to),
+            }
+        }
+        walk(&mut self.root, pane, to)
+    }
+
     /// Session of the focused pane.
     pub fn focused_session(&self) -> Option<SessionId> {
         self.leaves()

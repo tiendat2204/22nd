@@ -1,10 +1,14 @@
 //! `WorkspaceCore` driven without a UI framework (`FakeBackend`, `Waker::noop()`).
 
 mod accounts;
+mod activity;
 mod commands;
 mod dialogs;
 mod epoch;
+mod focus_history;
 mod groups;
 mod models;
+mod program;
 mod rig;
 mod sessions;
+mod undo_close;

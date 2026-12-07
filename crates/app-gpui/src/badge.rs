@@ -41,6 +41,7 @@ pub fn look_of(theme: &Theme, kind: &BadgeKind) -> (BadgeLook, Rgba) {
                 AgentState::Run | AgentState::Done => theme.running,
                 AgentState::Wait => theme.waiting,
                 AgentState::Idle | AgentState::Unknown => theme.faint,
+                AgentState::Error => theme.error,
             };
             let calm = BadgeLook {
                 fill: BadgeFill::None,

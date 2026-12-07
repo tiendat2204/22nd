@@ -1,0 +1,4 @@
+# Task C4 report
+Moved app daemon_link/wiring/bundle_paths into core::daemon::{link,wiring,bundle_paths} (git mv); added scope.rs (EpochFn/ScopeFn/identity_scope), gate.rs (DaemonGate, GateAction, RUN_WITHOUT_DAEMON; act takes Option<&Waker>; added failure_message/failure_kind accessors), quit.rs (QuitGuard, quit_message), stage.rs (Stage<W>, test stage_holds_any_frontend). gate/link modules are cfg(unix). App: daemon_link/wiring/bundle_paths are re-exports; daemon_gate.rs keeps BAND_* + gate_ui/quit_ui + band colour test; main.rs uses core Stage<WorkspaceView>; workspace_view imports scope items from core.
+Tests: core daemon:: 30 pass (4+15+4 moved, gate 4, quit 2, stage 1). Workspace tests pass; app 772 pass (default and light scheme). Clippy x3 (incl. windows) clean, fmt clean, check-standalone ok.
+Flake: first workspace run had 2 app UI test failures under load (outside_click_closes_popover, title_row_shows_tab_capsules); rerun passed.

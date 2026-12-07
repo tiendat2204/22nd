@@ -391,6 +391,8 @@ fn buttons(ui: &mut Ui, p: &Painter) {
 fn badges(ui: &mut Ui, p: &Painter) {
     use AgentState::*;
     use BadgeKind::*;
+    // Beats the globs: `AgentState::Error` (unreachable in egui: Features::NONE) shares the name.
+    use BadgeKind::Error;
     let right = Rangef::new(RIGHT_X, RIGHT_END);
     section(p, right, 76.0, "02", "BADGES", "18 px · colour = meaning");
     let rows: [(&str, &[BadgeKind]); 8] = [

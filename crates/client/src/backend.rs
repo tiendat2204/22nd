@@ -1,8 +1,12 @@
 //! The session backend the app renders from.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use twenty2nd_proto::{SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use anyhow::anyhow;
+use twenty2nd_proto::{
+    SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Match, Screen, SearchOpts, Size};
 
 /// Called on any screen or info change, from a background thread. Must not block.
@@ -33,6 +37,20 @@ pub enum SearchPoll {
     /// Replaced by a newer search, or the connection was lost.
     Lost,
 }
+
+/// `kill` (or `unpark`) failed because the backend itself reported the session absent (it
+/// was already killed, exited and removed, or its park expired): nothing of it is left
+/// running. Any other kill error means the session may still run. `Display` is the daemon's "no such session: N".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSuchSession(pub SessionId);
+
+impl std::fmt::Display for NoSuchSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&twenty2nd_proto::no_such_session(self.0))
+    }
+}
+
+impl std::error::Error for NoSuchSession {}
 
 /// Owner of terminal sessions: in-process (`InProcessBackend`) or the daemon (`DaemonClient`).
 pub trait Backend: Send + Sync {
@@ -89,6 +107,31 @@ pub trait Backend: Send + Sync {
     /// Shell integration state (cwd, prompt phase, last exit) when the shell reports it.
     fn shell_state(&self, _id: SessionId) -> Option<twenty2nd_term::ShellState> {
         None
+    }
+    /// The session's latest program status and working directory (OSC 7501 / 9;4 / 7), as
+    /// last reported. `None` when nothing was reported or the backend does not track it.
+    fn report(&self, _id: SessionId) -> Option<SessionReport> {
+        None
+    }
+    /// Terminal notifications (OSC 9 / 777) received since the last call, oldest first.
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        Vec::new()
+    }
+    /// Keep the session running but hidden for `ttl` (Undo Close); it is killed at the
+    /// deadline unless [`unpark`](Self::unpark)ed. Blocks for the answer: never call it on the
+    /// UI thread. `Err` when refused or unsupported.
+    fn park(&self, _id: SessionId, _ttl: Duration) -> anyhow::Result<()> {
+        Err(anyhow!("parking sessions is not supported by this backend"))
+    }
+    /// Bring a parked session back. Blocks for the answer: never call it on the UI thread.
+    /// `Err` once it expired, or when unsupported.
+    fn unpark(&self, _id: SessionId) -> anyhow::Result<()> {
+        Err(anyhow!("parking sessions is not supported by this backend"))
+    }
+    /// Scroll to the previous (`dir < 0`) or next shell prompt. `true` when asked (daemon) or
+    /// moved (in process); `false` when unsupported.
+    fn jump_prompt(&self, _id: SessionId, _dir: i8) -> bool {
+        false
     }
     fn connection(&self) -> ConnectionState;
     /// Called on any screen or info change.

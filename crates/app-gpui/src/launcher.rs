@@ -17,6 +17,11 @@
 //! Look (decision 11): `card` with `rule` hairlines; the selected row is `selection` with a
 //! 2 pt `fg` edge; hints, details and the footer `faint`; colour only in the agent badges and
 //! an account's status in the submenu.
+//!
+//! The full palette (Rex adopt G6, `Features::full_palette`): SETTINGS rows show the current
+//! value as their detail (a choice's "current", a toggle's "on" / "off"); a TABS row of a
+//! blocked agent is two lines high, its badge beside the label and what it asks under it in
+//! `dim`; ⌃J / ⌃N move down and ⌃K / ⌃P up (`keymap::launcher_bindings`), as ↓ / ↑ do.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -27,8 +32,10 @@ use gpui::{
 use twenty2nd_accounts::Tool;
 use twenty2nd_core::accounts::view::picker_rows;
 use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
-use twenty2nd_core::launcher::{pick_of, LauncherKey, Outcome, Row, Section, WIDTH};
-use twenty2nd_core::workspace::Effects;
+use twenty2nd_core::launcher::{pick_of, LauncherKey, Outcome, Row, Section, Target, WIDTH};
+use twenty2nd_core::prefs::actions::SettingAction;
+use twenty2nd_core::workspace::commands::lock_settings;
+use twenty2nd_core::workspace::{Effects, WorkspaceCore};
 use twenty2nd_design::fonts::{cap_text, chrome_size, ui_text_size};
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::BadgeKind;
@@ -48,6 +55,8 @@ use crate::shared_core::SharedCore;
 pub const SUB_WIDTH: f32 = 248.0;
 const PAD: f32 = 12.0;
 pub const ROW_H: f32 = 26.0;
+/// A blocked tab's row: the label and, under it, what the agent asks.
+pub const ROW_H2: f32 = 40.0;
 pub const HEAD_H: f32 = 24.0;
 const FIELD_H: f32 = 22.0;
 /// The list scrolls past this height.
@@ -78,6 +87,68 @@ pub struct LauncherView {
 }
 
 impl EventEmitter<LauncherEvent> for LauncherView {}
+
+/// How row `i` is drawn beyond its entry: the detail it shows (a toggle's state is not in the
+/// entry, which is searched) and whether the detail is a blocked agent's message, drawn as a
+/// second line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub detail: String,
+    pub msg_line: bool,
+}
+
+impl Shown {
+    fn height(&self) -> f32 {
+        if self.msg_line {
+            ROW_H2
+        } else {
+            ROW_H
+        }
+    }
+}
+
+/// What each row shows (read in the render's one core step; tests read it too).
+pub fn shown(c: &WorkspaceCore, rows: &[Row]) -> Vec<Shown> {
+    rows.iter()
+        .map(|row| match &row.entry.target {
+            Target::Setting(SettingAction::Toggle(k)) => Shown {
+                detail: if k.get(&lock_settings(&c.settings)) {
+                    "on"
+                } else {
+                    "off"
+                }
+                .to_owned(),
+                msg_line: false,
+            },
+            // The row's detail is core's `blocked_msg` exactly when it has one.
+            Target::Tab { worktree, pane } => Shown {
+                detail: row.entry.detail.clone(),
+                msg_line: tab_session(c, worktree, *pane)
+                    .is_some_and(|s| c.blocked_msg(s).is_some()),
+            },
+            _ => Shown {
+                detail: row.entry.detail.clone(),
+                msg_line: false,
+            },
+        })
+        .collect()
+}
+
+/// The session of the tab whose first leaf is `pane` (the tab row's target, as
+/// `launcher_input` makes it).
+fn tab_session(
+    c: &WorkspaceCore,
+    worktree: &std::path::Path,
+    pane: twenty2nd_core::workspace::panes::PaneId,
+) -> Option<twenty2nd_proto::SessionId> {
+    c.layout
+        .worktrees
+        .get(worktree)?
+        .tabs()
+        .filter_map(|t| t.leaves().first().copied())
+        .find(|&(p, _)| p == pane)
+        .map(|(_, s)| s)
+}
 
 /// One element of the list: a section caption or row `i`.
 enum Item {
@@ -251,10 +322,11 @@ impl LauncherView {
 }
 
 /// A caption (section title, submenu title): `cap` letters, tracked, `dim`.
-fn caption(text: &str, width: f32) -> gpui::Div {
+fn caption(text: &'static str, width: f32) -> gpui::Div {
     let theme = t();
     let tracking = FONT_CAP_TRACKING;
     div()
+        .debug_selector(move || format!("launcher-head-{text}"))
         .flex_none()
         .w(px(width))
         .h(px(HEAD_H))
@@ -327,19 +399,24 @@ impl Render for LauncherView {
         let state = self.core.with_mut(|c| {
             let rows = c.launcher_rows();
             let input = c.launcher_input();
+            let shown = shown(c, &rows);
             let l = c.launcher.as_mut()?;
             let reveal = l.reveal_take();
             Some((
-                l.anchor(),
-                l.selected(),
-                l.sub_row(),
-                l.sub_selected(),
-                reveal,
+                (
+                    l.anchor(),
+                    l.selected(),
+                    l.sub_row(),
+                    l.sub_selected(),
+                    reveal,
+                ),
                 rows,
                 input,
+                shown,
             ))
         });
-        let Some((anchor, selected, sub_row, sub_selected, reveal, rows, input)) = state else {
+        let Some(((anchor, selected, sub_row, sub_selected, reveal), rows, input, shown)) = state
+        else {
             self.popup = Rect::NOTHING;
             self.sub = Rect::NOTHING;
             return div().into_any_element();
@@ -372,7 +449,7 @@ impl Render for LauncherView {
             }
             offsets.push((items.len(), content_h));
             items.push(Item::Row(i));
-            content_h += ROW_H;
+            content_h += shown[i].height();
         }
         if rows.is_empty() {
             content_h = ROW_H;
@@ -401,7 +478,8 @@ impl Render for LauncherView {
                 Item::Head(s) => list = list.child(caption(s.title(), width)),
                 Item::Row(i) => {
                     let active = selected == *i || sub_row == Some(*i);
-                    list = list.child(self.row(*i, &rows[*i], width, active, &measure, cx));
+                    let row = self.row(*i, &rows[*i], &shown[*i], width, active, &measure, cx);
+                    list = list.child(row);
                 }
             }
         }
@@ -418,9 +496,9 @@ impl Render for LauncherView {
             );
         }
         let footer = if sub_row.is_some() {
-            "↑↓ move   ↵ run with account   ← back   esc close"
+            "↑↓ ⌃J⌃K move   ↵ run with account   ← back   esc close"
         } else {
-            "↑↓ move   ↵ open   → account   esc close"
+            "↑↓ ⌃J⌃K move   ↵ open   → account   esc close"
         };
         let rule = hsla(theme.rule);
         let popup = div()
@@ -567,11 +645,14 @@ impl Render for LauncherView {
 }
 
 impl LauncherView {
-    /// One list row: icon, label, detail, badge, shortcut hint and (agent rows) the `›`.
+    /// One list row: icon, label, detail, badge, shortcut hint and (agent rows) the `›`. A
+    /// blocked tab's message is a second line under the label instead of a detail.
+    #[allow(clippy::too_many_arguments)]
     fn row(
         &self,
         i: usize,
         row: &Row,
+        shown: &Shown,
         width: f32,
         active: bool,
         measure: &GpuiMeasure,
@@ -588,7 +669,7 @@ impl LauncherView {
             .relative()
             .flex_none()
             .w(px(width))
-            .h(px(ROW_H))
+            .h(px(shown.height()))
             .px(px(PAD))
             .flex()
             .items_center()
@@ -601,33 +682,59 @@ impl LauncherView {
                 let at = f32::from(ev.position().x);
                 this.click_row(i, tool && at > right - CHEVRON_ZONE, cx);
             }))
-            .child(div().w(px(14.)).child(icon(row.entry.icon, 13.0, ink)))
-            .child(
+            .child(div().w(px(14.)).child(icon(row.entry.icon, 13.0, ink)));
+        let label = div()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(hsla(theme.fg))
+            .child(row.entry.label.clone());
+        if shown.msg_line {
+            let msg = format!("launcher-msg-{i}");
+            d = d.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(hsla(theme.fg))
-                    .child(row.entry.label.clone()),
+                    .flex()
+                    .flex_col()
+                    .child(label)
+                    .child(
+                        div()
+                            .debug_selector(move || msg.clone())
+                            .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(hsla(theme.dim))
+                            .child(shown.detail.clone()),
+                    ),
             );
-        if !row.entry.detail.is_empty() {
+        } else {
+            d = d.child(label.flex_1().min_w_0());
+        }
+        if !shown.msg_line && !shown.detail.is_empty() {
+            let name = format!("launcher-detail-{i}");
             d = d.child(
                 div()
+                    .debug_selector(move || name.clone())
                     .flex_none()
                     .max_w(px(width * 0.4))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_color(faint)
-                    .child(row.entry.detail.clone()),
+                    .child(shown.detail.clone()),
             );
         }
         if let Some(state) = row.entry.state {
             let kind = BadgeKind::Agent(state);
             let w = badge_width(measure, theme, &kind);
-            d = d.child(badge(&kind, theme, w).flex_none());
+            let name = format!("launcher-badge-{i}");
+            d = d.child(
+                badge(&kind, theme, w)
+                    .debug_selector(move || name.clone())
+                    .flex_none(),
+            );
         }
         if !row.entry.hint.is_empty() {
             d = d.child(
@@ -641,5 +748,41 @@ impl LauncherView {
             d = d.child(icon(Icon::ChevronRight, 13.0, ink));
         }
         row_bg(d, active).into_any_element()
+    }
+}
+
+/// Rex adopt (G6): the palette rows' text/background pairs for `palette::contrast_pairs`: a
+/// blocked tab's message (`dim`) on the row's three backgrounds. A setting's value is a
+/// detail (`faint`, "launcher detail …" there); the badges are the tab badges' own pairs.
+pub fn contrast_pairs(
+    theme: &twenty2nd_design::theme::Theme,
+) -> Vec<(&'static str, twenty2nd_design::Rgba, twenty2nd_design::Rgba)> {
+    vec![
+        ("palette blocked msg", theme.dim, theme.card),
+        ("palette blocked msg selected", theme.dim, theme.selection),
+        ("palette blocked msg hovered", theme.dim, theme.surface),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twenty2nd_design::theme::{contrast, dark, light};
+
+    #[test]
+    fn palette_pairs_meet_4_5() {
+        for theme in [dark(), light()] {
+            let pairs = contrast_pairs(theme);
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(n, _, _)| n.starts_with("palette blocked msg")),
+                "the blocked msg is listed"
+            );
+            for (name, text, bg) in pairs {
+                let ratio = contrast(text, bg);
+                assert!(ratio >= 4.5, "{} {name}: {ratio:.2}", theme.name);
+            }
+        }
     }
 }

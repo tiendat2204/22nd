@@ -1,0 +1,6 @@
+# FW4 report (branch gp-fw4, worktree 22nd-gp-fw4, base 408fac1)
+
+Commits (6): 9506565 ci (gpui job + check-standalone), a4ec7ef tab_bar COLOR_DESTRUCTIVE, def852f core::models::diff plates/counts (status_letter, status_fill, plate_ink, counts) used by both apps, dbe5d53 docs (KNOWN-GAPS Accounts, P46 budgets: RSS/CPU pass, start time gap), 86908fb bundle.sh version from twenty2nd-core + bundle-test `versions_in_step`, 6438676 theme_store tests (imports first; import_status test unregisters its theme via new design `themes::unregister_imported`).
+
+Gate: main fmt ok; clippy x3 ok; cargo test --workspace: 85 result lines, 0 failed (private target dir); TWENTY2ND_SCHEME=light twenty2nd 423 pass; check-standalone ok; bundle-test ok. app-gpui: fmt, clippy -D warnings ok; test 24 result lines ok.
+Notes: in the shared main target, daemon handoff/detail tests and a ui build failed intermittently (another worktree overwrites target/debug daemon binary and design crates); passed in a private CARGO_TARGET_DIR. CI YAML parsed with ruby (no PyYAML); ci gpui job unrun. New design fn touches crates/design/src/themes.rs (small). egui paint_counts now iterates core counts in reverse; same layout/colours (core test compares old values in both themes).

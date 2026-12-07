@@ -65,6 +65,14 @@ pub const LABELS: &[&str] = &[
     "Quota",
 ];
 
+/// The gpui Accounts page's agent hook rows (Rex adopt G9): each tool's "Status hooks" row and
+/// Codex's opt-in, listed by `settings_nav::extra_labels` (egui draws none of them).
+pub const HOOK_LABELS: &[&str] = &[
+    "Claude status hooks",
+    "Codex status hooks",
+    "Send Codex turns to 22nd",
+];
+
 /// The warning levels the dropdown offers.
 pub const WARNING_LEVELS: [u8; 4] = [60, 70, 80, 90];
 

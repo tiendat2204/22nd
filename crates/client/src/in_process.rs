@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
-use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{
+    AgentStatus, SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Screen, SearchOpts, Session, ShellState, Size};
 
-use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
+use crate::backend::{Backend, ConnectionState, NoSuchSession, SearchPoll, SearchResult, Wakeup};
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -63,6 +65,36 @@ struct Inner {
     sessions: BTreeMap<SessionId, Arc<Entry>>,
     /// A ticker thread is running.
     ticker: bool,
+    /// Closed for Undo Close: running, hidden from `sessions()`, with a deadline and park
+    /// order. Killed at the deadline (by the ticker) and dropped with the backend (the app).
+    parked: BTreeMap<SessionId, (Arc<Entry>, Instant, u64)>,
+    park_seq: u64,
+}
+
+/// Kill a parked session's process tree off the caller's thread; dropping it reaps the child.
+fn release(e: Arc<Entry>) {
+    let spawned = std::thread::Builder::new()
+        .name("22nd-park-kill".into())
+        .spawn({
+            let e = Arc::clone(&e);
+            move || {
+                twenty2nd_term::kill::terminate_session(&e.session, KILL_GRACE);
+            }
+        });
+    // Without a thread, dropping the session still kills its child.
+    drop((spawned, e));
+}
+
+/// Start the ticker unless it runs.
+fn ensure_ticker(inner: &mut Inner, shared: &Arc<Shared>) {
+    if !inner.ticker {
+        let weak = Arc::downgrade(shared);
+        // Without a ticker, status changes still show on the next output or repaint.
+        inner.ticker = std::thread::Builder::new()
+            .name("22nd-status-ticker".into())
+            .spawn(move || tick_loop(weak))
+            .is_ok();
+    }
 }
 
 struct Shared {
@@ -108,8 +140,19 @@ fn tick_loop(shared: Weak<Shared>) {
         let Some(shared) = shared.upgrade() else {
             return;
         };
-        let live: Vec<Arc<Entry>> = {
+        let (live, expired) = {
             let mut inner = lock(&shared.inner);
+            let now = Instant::now();
+            let due: Vec<SessionId> = inner
+                .parked
+                .iter()
+                .filter(|(_, (_, deadline, _))| *deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            let expired: Vec<Arc<Entry>> = due
+                .iter()
+                .filter_map(|id| inner.parked.remove(id).map(|(e, ..)| e))
+                .collect();
             let mut following = false;
             let live: Vec<Arc<Entry>> = inner
                 .sessions
@@ -124,12 +167,15 @@ fn tick_loop(shared: Weak<Shared>) {
                 })
                 .cloned()
                 .collect();
-            if live.is_empty() && !following {
+            if live.is_empty() && !following && inner.parked.is_empty() {
                 inner.ticker = false;
+                drop(inner);
+                expired.into_iter().for_each(release);
                 return;
             }
-            live
+            (live, expired)
         };
+        expired.into_iter().for_each(release);
         let mut changed = false;
         for e in &live {
             let status = e.poll();
@@ -141,6 +187,20 @@ fn tick_loop(shared: Weak<Shared>) {
         }
         if changed {
             fire(&shared.wakeup);
+        }
+    }
+}
+
+/// In-process sessions get no hook token (hooks report to the daemon's socket), and must not
+/// inherit one: an app started from inside a 22nd session has its token and socket in its
+/// environment, and an agent here would report as that other session.
+fn strip_hook_env(cmd: &mut twenty2nd_term::CommandSpec) {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    cmd.env
+        .retain(|(k, _)| k != HOOK_SOCKET_ENV && k != HOOK_TOKEN_ENV);
+    for name in [HOOK_SOCKET_ENV, HOOK_TOKEN_ENV] {
+        if !cmd.env_remove.iter().any(|k| k == name) {
+            cmd.env_remove.push(name.to_owned());
         }
     }
 }
@@ -171,6 +231,8 @@ impl InProcessBackend {
                     next_id: 1,
                     sessions: BTreeMap::new(),
                     ticker: false,
+                    parked: BTreeMap::new(),
+                    park_seq: 0,
                 }),
                 probe_factory: f,
                 wakeup: Arc::new(Mutex::new(None)),
@@ -193,7 +255,8 @@ impl InProcessBackend {
 }
 
 impl Backend for InProcessBackend {
-    fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+    fn spawn(&self, mut spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+        strip_hook_env(&mut spec.command);
         let session = Session::spawn(spec.command, size)?;
         let probe: Probe = Arc::new(Mutex::new((self.shared.probe_factory)()));
         session.set_wakeup(Box::new({
@@ -221,14 +284,7 @@ impl Backend for InProcessBackend {
         let id = inner.next_id;
         inner.next_id += 1;
         inner.sessions.insert(id, entry);
-        if !inner.ticker {
-            let weak = Arc::downgrade(&self.shared);
-            // Without a ticker, status changes still show on the next output or repaint.
-            inner.ticker = std::thread::Builder::new()
-                .name("22nd-status-ticker".into())
-                .spawn(move || tick_loop(weak))
-                .is_ok();
-        }
+        ensure_ticker(&mut inner, &self.shared);
         Ok(id)
     }
 
@@ -273,6 +329,15 @@ impl Backend for InProcessBackend {
     /// concurrent kill waits the same way) until then; one that cannot be confirmed gone stays
     /// listed and the kill is `Err`.
     fn kill(&self, id: SessionId) -> anyhow::Result<()> {
+        // A parked session is forgotten at once; one that survives is SIGKILLed on drop.
+        let parked = self.inner().parked.remove(&id).map(|(e, ..)| e);
+        if let Some(e) = parked {
+            return if twenty2nd_term::kill::terminate_session(&e.session, KILL_GRACE) {
+                Ok(())
+            } else {
+                Err(kill_unconfirmed(id))
+            };
+        }
         let e = self.entry(id)?;
         if !twenty2nd_term::kill::terminate_session(&e.session, KILL_GRACE) {
             return Err(kill_unconfirmed(id));
@@ -281,6 +346,68 @@ impl Backend for InProcessBackend {
         // Dropping the last reference reaps the child.
         drop((e, removed));
         Ok(())
+    }
+
+    /// As the daemon's park, in memory: the session leaves `sessions()` (and every call by id)
+    /// until unparked, is killed at its deadline by the ticker or when the cap pushes it out,
+    /// and dies with the app.
+    fn park(&self, id: SessionId, ttl: Duration) -> anyhow::Result<()> {
+        let mut inner = self.inner();
+        if inner.parked.contains_key(&id) {
+            return Ok(());
+        }
+        let e = inner
+            .sessions
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))?;
+        if e.session.exited().is_some() {
+            anyhow::bail!("session {id} has exited; only a running session can be parked");
+        }
+        inner.sessions.remove(&id);
+        // As the daemon: notices not taken yet are dropped, never brought back by an unpark.
+        drop(e.session.take_notices());
+        let seq = inner.park_seq;
+        inner.park_seq += 1;
+        let ttl = ttl.min(Duration::from_secs(
+            twenty2nd_proto::MAX_PARK_TTL_SECS.into(),
+        ));
+        inner.parked.insert(id, (e, Instant::now() + ttl, seq));
+        let mut evicted = Vec::new();
+        while inner.parked.len() > twenty2nd_proto::MAX_PARKED {
+            let oldest = inner
+                .parked
+                .iter()
+                .min_by_key(|(_, (_, _, seq))| *seq)
+                .map(|(id, _)| *id);
+            if let Some((e, ..)) = oldest.and_then(|o| inner.parked.remove(&o)) {
+                evicted.push(e);
+            }
+        }
+        ensure_ticker(&mut inner, &self.shared);
+        drop(inner);
+        evicted.into_iter().for_each(release);
+        Ok(())
+    }
+
+    fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
+        let mut inner = self.inner();
+        match inner.parked.remove(&id) {
+            Some((e, deadline, _)) if deadline > Instant::now() => {
+                // Notices raised while parked are dropped (the daemon contract).
+                drop(e.session.take_notices());
+                inner.sessions.insert(id, e);
+                drop(inner);
+                fire(&self.shared.wakeup);
+                Ok(())
+            }
+            Some((e, ..)) => {
+                drop(inner);
+                release(e);
+                Err(NoSuchSession(id).into())
+            }
+            None => Err(NoSuchSession(id).into()),
+        }
     }
 
     fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
@@ -328,6 +455,20 @@ impl Backend for InProcessBackend {
         self.get(id).map(|e| e.session.screen())
     }
 
+    /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
+    /// Runs on the caller's thread (the session's own lock only, no I/O); a move wakes the app
+    /// like new output, the in-process twin of the daemon's `Dirty`.
+    fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
+        let Some(e) = self.get(id) else {
+            return false;
+        };
+        let moved = e.session.jump_prompt(dir);
+        if moved {
+            fire(&self.shared.wakeup);
+        }
+        moved
+    }
+
     fn info(&self, id: SessionId) -> Option<SessionInfo> {
         self.get(id).map(|e| e.info(id))
     }
@@ -342,6 +483,30 @@ impl Backend for InProcessBackend {
 
     fn shell_state(&self, id: SessionId) -> Option<ShellState> {
         Some(self.get(id)?.session.shell_state())
+    }
+
+    /// Straight from the session's records (no hooks: they need the daemon's socket). Output
+    /// already wakes the UI, and records change only with output.
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        let e = self.get(id)?;
+        let report = SessionReport {
+            program: e.session.program(),
+            cwd: e.session.cwd(),
+        };
+        (report != SessionReport::default()).then_some(report)
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        let entries: Vec<(SessionId, Arc<Entry>)> = self
+            .inner()
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        entries
+            .into_iter()
+            .flat_map(|(id, e)| e.session.take_notices().into_iter().map(move |n| (id, n)))
+            .collect()
     }
 
     fn connection(&self) -> ConnectionState {
@@ -387,6 +552,163 @@ mod tests {
         }
     }
 
+    fn sh(script: &str) -> SpawnSpec {
+        let mut s = sleeper();
+        s.command.args = vec!["-c".into(), script.into()];
+        s
+    }
+
+    /// A jump with nowhere to go (no marks, unknown session) reports no move.
+    #[test]
+    fn in_process_jump_prompt_without_marks_is_false() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert!(!b.jump_prompt(id, -1));
+        assert!(!b.jump_prompt(id, 1));
+        assert!(!b.jump_prompt(999, -1));
+        assert_eq!(b.screen(id).unwrap().display_offset, 0);
+        b.kill(id).unwrap();
+    }
+
+    /// The moving case through the in-process backend: the viewport goes to the prompt above
+    /// and the backend says so. Needs the term-side marks (P3).
+    #[test]
+    fn in_process_jump_prompt_moves_to_the_prompt_above() {
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]133;A\\007MARK-ONE\\n'; seq 1 100; exec sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let text = |s: &Screen| s.cells.iter().map(|c| c.ch).collect::<String>();
+        let start = Instant::now();
+        while !b.screen(id).is_some_and(|s| text(&s).contains("100")) {
+            assert!(start.elapsed() < Duration::from_secs(5), "output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.jump_prompt(id, -1), "moved to MARK-ONE");
+        let scr = b.screen(id).unwrap();
+        assert!(scr.display_offset > 0);
+        let top: String = scr.cells[..scr.size.cols as usize]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(top.starts_with("MARK-ONE"), "{top:?}");
+        assert!(!b.jump_prompt(id, -1), "no earlier mark");
+        b.kill(id).unwrap();
+    }
+
+    /// A quiet session reports nothing and has no notices.
+    #[test]
+    fn in_process_quiet_session_reports_nothing() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert_eq!(b.report(id), None);
+        assert!(b.take_notices().is_empty());
+        assert_eq!(b.report(999), None);
+        b.kill(id).unwrap();
+    }
+
+    /// Reports and notices come from the session's own records. Needs the Unix session wiring
+    /// (S6): until then sessions keep no records.
+    #[test]
+    fn in_process_serves_reports() {
+        use twenty2nd_proto::ProgramState;
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]7501;state=working:app=x\\033\\\\'; \
+                    printf '\\033]9;hello\\007'; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let start = Instant::now();
+        let mut notices = Vec::new();
+        while b.report(id).and_then(|r| r.program).is_none() || notices.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no report");
+            notices.extend(b.take_notices());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let p = b.report(id).unwrap().program.unwrap();
+        assert_eq!(p.state, ProgramState::Working);
+        assert_eq!(p.app.as_deref(), Some("x"));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, id);
+        assert_eq!(notices[0].1.body, "hello");
+        assert!(b.take_notices().is_empty(), "taken once");
+        b.kill(id).unwrap();
+    }
+
+    /// A parent session's hook token and socket (inherited or passed in the spec) never reach
+    /// an in-process session.
+    #[test]
+    fn in_process_sessions_get_no_hook_token() {
+        let mut spec =
+            sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET] T=[$TWENTY2ND_HOOK_TOKEN]\"; sleep 30");
+        spec.command
+            .env
+            .push(("TWENTY2ND_HOOK_TOKEN".into(), "ab".repeat(16)));
+        spec.command.env.push((
+            "TWENTY2ND_AGENT_HOOKS".into(),
+            "/x/claude-settings.json".into(),
+        ));
+        // The inherited case: strip_hook_env must also list both for removal.
+        let mut probe = spec.command.clone();
+        strip_hook_env(&mut probe);
+        assert!(probe.env_remove.iter().any(|k| k == "TWENTY2ND_HOOK_TOKEN"));
+        assert!(probe
+            .env_remove
+            .iter()
+            .any(|k| k == "TWENTY2ND_HOOK_SOCKET"));
+        let b = InProcessBackend::new();
+        let id = b.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+        let start = Instant::now();
+        loop {
+            let text: String = b
+                .screen(id)
+                .map(|s| s.cells.iter().map(|c| c.ch).collect())
+                .unwrap_or_default();
+            if text.contains("S=[") {
+                assert!(text.contains("S=[] T=[]"), "{}", text.trim());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.kill(id).unwrap();
+    }
+
+    /// As the daemon: notices not taken before a park, or raised while parked, are dropped,
+    /// not delivered after the unpark.
+    #[test]
+    fn park_and_unpark_drop_pending_notices() {
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]9;before\\007'; echo ready; sleep 1; \\
+                    printf '\\033]9;while parked\\007'; echo later; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let text = |b: &InProcessBackend| -> String {
+            b.screen(id)
+                .map(|s| s.cells.iter().map(|c| c.ch).collect())
+                .unwrap_or_default()
+        };
+        let start = Instant::now();
+        while !text(&b).contains("ready") {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.park(id, Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        b.unpark(id).unwrap();
+        assert!(text(&b).contains("later"), "output while parked happened");
+        assert!(b.take_notices().is_empty(), "pending notices dropped");
+        b.kill(id).unwrap();
+    }
+
     fn group_exists(pgid: i32) -> bool {
         // SAFETY: signal 0 only checks existence.
         unsafe { libc::kill(-pgid, 0) == 0 }
@@ -420,6 +742,58 @@ mod tests {
             "kill returned Ok while the process group lived"
         );
         assert!(b.kill(id).is_err(), "a killed session is forgotten");
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn in_process_park_hides_and_unpark_restores() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        b.park(id, Duration::from_secs(30)).unwrap();
+        assert!(b.sessions().unwrap().is_empty(), "parked is hidden");
+        assert!(b.screen(id).is_none());
+        b.unpark(id).unwrap();
+        assert_eq!(b.sessions().unwrap().len(), 1);
+        assert!(b.unpark(id).unwrap_err().is::<NoSuchSession>());
+        b.park(id, Duration::from_secs(30)).unwrap();
+        b.kill(id).unwrap();
+        assert!(b.unpark(id).unwrap_err().is::<NoSuchSession>());
+    }
+
+    #[test]
+    fn in_process_park_expires_and_is_capped() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        let pid = b.get(id).unwrap().session.pid().unwrap();
+        b.park(id, Duration::from_millis(300)).unwrap();
+        let start = Instant::now();
+        while alive(pid) {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "parked child outlived its ttl"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.unpark(id).unwrap_err().is::<NoSuchSession>());
+
+        let ids: Vec<SessionId> = (0..=twenty2nd_proto::MAX_PARKED)
+            .map(|_| b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap())
+            .collect();
+        for id in &ids {
+            b.park(*id, Duration::from_secs(60)).unwrap();
+        }
+        assert!(
+            b.unpark(ids[0]).unwrap_err().is::<NoSuchSession>(),
+            "oldest evicted"
+        );
+        b.unpark(ids[1]).unwrap();
+        for id in &ids[1..] {
+            let _ = b.kill(*id);
+        }
     }
 
     #[test]

@@ -21,8 +21,10 @@ use crate::accounts::panel::AccountsPanel;
 use crate::accounts::session_accounts::AgentAccounts;
 use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
+use crate::features::Features;
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
 use crate::launcher::Launcher;
+use crate::models::activity::ActivityState;
 use crate::notify::NotifyGlue;
 use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
 use crate::prefs::update_check::{self, UpdateChecker};
@@ -31,12 +33,16 @@ use crate::waker::Waker;
 use crate::workspace::closing::Closing;
 use crate::workspace::commands::{ChangesTarget, Effects};
 use crate::workspace::dialogs_flow::Dialog;
+use crate::workspace::focus_history::FocusTrack;
 use crate::workspace::frame_cache::FrameCache;
 use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
+use crate::workspace::program::ProgramTrack;
+use crate::workspace::rebuild::RebuildState;
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
+use crate::workspace::undo_close::UndoState;
 use twenty2nd_client::workspace::DiffStat;
 use twenty2nd_design::theme::Scheme;
 
@@ -115,6 +121,10 @@ pub struct WorkspaceCore {
     pub attached: BTreeSet<SessionId>,
     /// Last error worth showing, in the status line.
     pub message: Option<String>,
+    /// The `message` text when it is neutral information (an Undo Close notice, set by
+    /// `set_info`), shown as `Notice::Info`. Any other text in `message` is a warning, so a
+    /// writer that replaces `message` needs no change.
+    pub info_message: Option<String>,
     pub shell: String,
     pub home: Option<PathBuf>,
     /// The first worktree selection after the snapshot loads also opens its shell.
@@ -226,6 +236,19 @@ pub struct WorkspaceCore {
     pub diff_job: Option<JobHandle<(PathBuf, Option<DiffStat>)>>,
     /// Notifications and keep-awake (inert until `set_notify`).
     pub notify: NotifyGlue,
+    /// The Rex-adopt behaviours that are on; [`Features::NONE`] (today's behaviour) until the
+    /// gpui app calls [`Self::set_features`]. The egui app never does.
+    pub features: Features,
+    /// Program status tracking (`workspace::program`).
+    pub program: ProgramTrack,
+    /// Closed panes and tabs that can be reopened (`workspace::undo_close`).
+    pub undo: UndoState,
+    /// Focus history (`workspace::focus_history`).
+    pub focus_track: FocusTrack,
+    /// A layout rebuild waiting or in progress (`workspace::rebuild`, R6).
+    pub rebuild: RebuildState,
+    /// The Activity sidebar mode (`models::activity`).
+    pub activity: ActivityState,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -265,6 +288,7 @@ impl WorkspaceCore {
             terminals: HashMap::new(),
             attached: BTreeSet::new(),
             message: None,
+            info_message: None,
             shell,
             home: std::env::var_os("HOME").map(PathBuf::from),
             started: false,
@@ -321,6 +345,12 @@ impl WorkspaceCore {
             diff: None,
             diff_job: None,
             notify: NotifyGlue::inert(),
+            features: Features::NONE,
+            program: ProgramTrack::default(),
+            undo: UndoState::default(),
+            focus_track: FocusTrack::default(),
+            rebuild: RebuildState::default(),
+            activity: ActivityState::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -339,6 +369,74 @@ impl WorkspaceCore {
             .collect();
         core.agent_accounts.adopt(running);
         core
+    }
+
+    /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
+    pub fn set_features(&mut self, f: Features) {
+        if f.osc_notices && !self.features.osc_notices {
+            // Notices raised while they were off are not announced now (`poll_program`, which
+            // takes them, may not have run: it needs `program_status` or `osc_notices`).
+            self.scoped.take_notices();
+        }
+        self.features = f;
+        // G7: the Activity mode ends with its feature.
+        if !f.activity {
+            self.leave_activity();
+        }
+        // The glue follows (N2: the per-state matrix with `program_status`).
+        self.notify.set_features(&f);
+        self.start_agent_hooks();
+    }
+
+    /// Variables every spawned session gets for the features that are on (none with
+    /// [`Features::NONE`]); appended to the shell's env at spawn. S3 adds
+    /// `TWENTY2ND_SHELL_MARKS`, S9 `TWENTY2ND_AGENT_HOOKS` only: the hook socket and token are
+    /// the daemon's (issued per session at spawn when this variable or `TWENTY2ND_CODEX_HOOK`
+    /// is in the spawn env, S7) and inherited untouched by the shim and the agent (plan ruling
+    /// 2026-12-07, hook transport); never set here.
+    pub fn feature_env(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        if self.features.shell_marks {
+            env.push(("TWENTY2ND_SHELL_MARKS".to_owned(), "1".to_owned()));
+        }
+        if let Some(file) = self.agent_hooks_file() {
+            env.push(("TWENTY2ND_AGENT_HOOKS".to_owned(), file));
+        }
+        env
+    }
+
+    /// `<root>/agent-hooks/claude-settings.json` of the accounts home (where the shims are)
+    /// when `Features::agent_hooks` is on; `None` without accounts or with a root that is not
+    /// UTF-8 (the shim compares the path byte for byte). The shim checks the file is there.
+    #[cfg(unix)]
+    fn agent_hooks_file(&self) -> Option<String> {
+        if !self.features.agent_hooks {
+            return None;
+        }
+        let home = self.accounts.source().home()?;
+        let file = twenty2nd_accounts::hooks::claude_settings_path(home.layout());
+        file.to_str().map(str::to_owned)
+    }
+
+    /// Windows: no shims yet (W3), so no hook file.
+    #[cfg(windows)]
+    fn agent_hooks_file(&self) -> Option<String> {
+        None
+    }
+
+    /// With `Features::agent_hooks` and accounts: write the hook files for the daemon binary
+    /// beside this app (`22nd-daemon hook …`) on the accounts job thread. Once per run; does
+    /// nothing when the daemon binary is not there (tests, a broken bundle).
+    pub(crate) fn start_agent_hooks(&mut self) {
+        #[cfg(unix)]
+        if self.features.agent_hooks {
+            if let Some(exe) = crate::daemon::wiring::daemon_exe()
+                .ok()
+                .filter(|p| p.is_file())
+            {
+                self.accounts.install_agent_hooks(exe);
+            }
+        }
     }
 
     /// Terminals open in this view (live or starting): what quitting closes when they run
@@ -370,6 +468,9 @@ impl WorkspaceCore {
     /// unrecorded) epoch means another daemon lineage, whose equal ids name other sessions,
     /// so the saved panes are dropped and the tabs rebuilt from the live sessions' tags.
     pub(crate) fn bind_layout(&mut self, e: u64) {
+        if self.features.rebuild_layout {
+            self.rebuild_on_bind(e);
+        }
         let before = self.layout.clone();
         if self.layout.epoch != Some(e) {
             layout::reconcile(&mut self.layout, &[]);
@@ -450,6 +551,13 @@ impl WorkspaceCore {
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
         self.sessions_gen += 1;
+        // Closed items of the old lineage cannot be reopened (R5).
+        if self.features.undo_close {
+            self.undo_on_new_epoch();
+        }
+        if self.features.rebuild_layout && self.rebuild_on_new_epoch() {
+            return;
+        }
         layout::reconcile(&mut self.layout, &[]);
         self.layout.epoch = self.epoch;
         self.mark_changed();
@@ -516,6 +624,9 @@ impl WorkspaceCore {
     }
 
     pub fn save_now(&mut self) {
+        if self.rebuild.holds_save() {
+            return;
+        }
         if let Err(e) = layout::save(&self.layout_path, &self.layout) {
             eprintln!("22nd: saving layout failed: {e}");
         }
@@ -567,6 +678,9 @@ impl WorkspaceCore {
             if !next.contains_key(id) {
                 self.pane_tracker.forget(*id);
             }
+        }
+        if self.features.program_status {
+            self.apply_program_statuses(&mut next, focused, now);
         }
         for (id, s) in &next {
             if *s == PaneStatus::Running {
@@ -625,6 +739,9 @@ impl WorkspaceCore {
     /// The first selection (and its shell) once the snapshot is in, the epoch known and the
     /// account shims settled, so the first shell gets them too. Runs once.
     pub fn maybe_start(&mut self) {
+        if self.features.rebuild_layout {
+            self.run_due_rebuild();
+        }
         if self.snapshot.loaded && !self.started && !self.epoch_pending && self.accounts.settled() {
             self.started = true;
             self.initial_selection();
@@ -668,9 +785,12 @@ impl WorkspaceCore {
     /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
     /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
     /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
-    /// accounts' agent counts, [`Self::update_pane_statuses`] (the watched session is
-    /// [`Self::focused_session_now`], and only while the window is focused), a finished update
-    /// check, then the settings and layout saves. The run clock is [`Self::clock`].
+    /// accounts' agent counts, the program reports (`poll_program`),
+    /// [`Self::update_pane_statuses`] (the watched session is [`Self::focused_session_now`],
+    /// and only while the window is focused), the focus history (`track_focus`) and Undo Close
+    /// expiry (`expire_undo`), a finished update check, then the settings and layout saves.
+    /// The run clock is [`Self::clock`]. The Rex-adopt steps act only with their `Features`
+    /// flag on, and only here: the egui frame never runs them.
     ///
     /// Not run here, because they belong to drawing: the frontend wires them itself.
     /// - [`Self::changes_follow`] while it shows CHANGES (then follow `changes_gen`);
@@ -704,9 +824,19 @@ impl WorkspaceCore {
         }
         self.maybe_start();
         self.sync_agent_counts();
+        // Each Rex-adopt step runs only with its flag (S8 reports, N3 notices).
+        if self.features.program_status || self.features.osc_notices {
+            self.poll_program(now, window_focused);
+        }
         let clock = self.clock(now);
         let focused = self.focused_session_now().filter(|_| window_focused);
         self.update_pane_statuses(focused, clock);
+        if self.features.focus_history {
+            self.track_focus();
+        }
+        if self.features.undo_close {
+            tick.wait(self.expire_undo(now));
+        }
         self.save_finished_update_check();
         tick.wait(self.maybe_save_settings(now));
         tick.wait(self.maybe_save(now));

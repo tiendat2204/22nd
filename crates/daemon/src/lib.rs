@@ -11,10 +11,16 @@ pub mod fdpass;
 #[cfg(unix)]
 pub mod handoff;
 #[cfg(unix)]
+pub mod hook;
+#[cfg(unix)]
 pub mod kill;
 #[cfg(unix)]
 pub mod lockfile;
 #[cfg(unix)]
+pub mod park;
+#[cfg(unix)]
 pub mod registry;
+#[cfg(unix)]
+pub mod report;
 #[cfg(unix)]
 pub mod server;

@@ -4,6 +4,8 @@
 //! `home` re-exports).
 
 pub mod home;
+#[cfg(unix)]
+pub mod hooks;
 pub mod layout;
 #[cfg(unix)]
 pub mod link;

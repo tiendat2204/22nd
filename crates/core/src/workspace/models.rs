@@ -13,7 +13,8 @@ use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::{AgentState, MarkKind};
 use twenty2nd_design::theme::t;
 use twenty2nd_design::tokens::{LAYOUT_PANE_PAD, LAYOUT_PANE_PAD_X};
-use twenty2nd_proto::{AgentKind, SessionId};
+use twenty2nd_notify::Phase;
+use twenty2nd_proto::{AgentKind, ProgramState, SessionId};
 
 use crate::accounts::quota;
 use crate::accounts::session_accounts::Launched;
@@ -23,7 +24,7 @@ use crate::launcher;
 use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
-use crate::notify::{NotifyGlue, SessionFacts, StatusAction};
+use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
 use crate::prefs::settings::{PaneStyle, TabBarPosition, Visibility};
 use crate::settings_nav::{DaemonRow, DaemonState};
 use crate::workspace::core::WorkspaceCore;
@@ -46,7 +47,7 @@ pub fn dir_name(path: &Path) -> String {
 
 /// The agent badge for a pane or worktree, from its [`PaneStatus`] (ruling R7, the same
 /// vocabulary as the sidebar marks): needs you → WAIT, running → RUN, finished unwatched →
-/// DONE, quiet → IDLE, no agent → no badge.
+/// DONE, quiet → IDLE, a reported error → ERR (gpui only), no agent → no badge.
 pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
     match status {
         PaneStatus::None => None,
@@ -54,6 +55,7 @@ pub fn agent_badge(status: PaneStatus) -> Option<AgentState> {
         PaneStatus::Waiting => Some(AgentState::Wait),
         PaneStatus::Done => Some(AgentState::Done),
         PaneStatus::Idle => Some(AgentState::Idle),
+        PaneStatus::Error => Some(AgentState::Error),
     }
 }
 
@@ -88,7 +90,8 @@ impl WorkspaceCore {
                 PaneStatus::Running => c.running += 1,
                 PaneStatus::Waiting => c.waiting += 1,
                 PaneStatus::Done => c.done += 1,
-                PaneStatus::Idle | PaneStatus::None => {}
+                // Error is counted by `phase_counts` (S8).
+                PaneStatus::Error | PaneStatus::Idle | PaneStatus::None => {}
             }
         }
         c
@@ -205,6 +208,19 @@ impl WorkspaceCore {
             .is_some_and(|wt| self.header_parts(wt).2)
     }
 
+    /// The message of a blocked program in `session` (full palette only), from its
+    /// [`Attention`](crate::workspace::program::Attention) while it is `Waiting`. The palette
+    /// draws a tab row with this as a second line.
+    pub fn blocked_msg(&self, session: SessionId) -> Option<String> {
+        if !self.features.full_palette {
+            return None;
+        }
+        self.attention(session)
+            .filter(|a| a.status == PaneStatus::Waiting)
+            .and_then(|a| a.msg)
+            .filter(|m| !m.is_empty())
+    }
+
     /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
     pub fn launcher_input(&self) -> launcher::Input {
         let mut order = self.worktree_order();
@@ -228,6 +244,8 @@ impl WorkspaceCore {
                         continue;
                     };
                     let state = self.pane_badge(session);
+                    // The full palette shows what a blocked agent asks, in place of the place.
+                    let detail = self.blocked_msg(session).unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
                         target: launcher::Target::Tab {
                             worktree: path.clone(),
@@ -235,7 +253,7 @@ impl WorkspaceCore {
                         },
                         icon: tabs::tab_icon(&info),
                         label: info.name,
-                        detail: place.clone(),
+                        detail,
                         hint: String::new(),
                         state,
                     });
@@ -394,13 +412,16 @@ impl WorkspaceCore {
         if let ConnectionState::Lost(why) = self.backend.connection() {
             m.notices.push(Notice::Lost(why));
         }
-        for text in [
-            self.message.as_deref(),
-            self.banner.as_deref(),
-            self.accounts.banner(),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(text) = &self.message {
+            m.notices.push(if self.info_message.as_ref() == Some(text) {
+                Notice::Info(text.clone())
+            } else {
+                Notice::Warning(text.clone())
+            });
+        }
+        for text in [self.banner.as_deref(), self.accounts.banner()]
+            .into_iter()
+            .flatten()
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }
@@ -454,6 +475,8 @@ impl WorkspaceCore {
     /// Notifications and keep-awake from now on (inert until set).
     pub fn set_notify(&mut self, glue: NotifyGlue) {
         self.notify = glue;
+        // The new glue learns the features (set before or after it is installed).
+        self.notify.set_features(&self.features);
     }
 
     /// Feed `notify` from the sessions, the focused pane and the window focus. Returns when
@@ -488,8 +511,55 @@ impl WorkspaceCore {
         }
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
-        self.notify
-            .tick_cached(now, focused, selected.as_deref(), window_focused)
+        let deadline = self
+            .notify
+            .tick_cached(now, focused, selected.as_deref(), window_focused);
+        if !self.features.program_status {
+            return deadline;
+        }
+        // Program phases: notifications by the matrix, and the sound queue.
+        let facts = self.phase_facts();
+        let phases = self
+            .notify
+            .tick_phases(now, &facts, focused, window_focused);
+        [deadline, phases].into_iter().flatten().min()
+    }
+
+    /// The program phase of every session with a program report (OSC 7501 / 9;4,
+    /// `Backend::report`; the daemon broadcasts reports to every subscriber, attached or
+    /// not), for the notify glue. Raw reports, not the pane status: a phase change is what
+    /// notifies, and the pane's Done latch is not one. Empty without
+    /// `Features::program_status`.
+    pub fn phase_facts(&self) -> Vec<PhaseFact> {
+        if !self.features.program_status {
+            return Vec::new();
+        }
+        self.infos
+            .values()
+            .filter_map(|info| {
+                let view = self.scoped.report(info.id)?.program?;
+                let phase = match view.state {
+                    ProgramState::Idle => None,
+                    ProgramState::Working => Some(Phase::Working),
+                    ProgramState::Blocked => Some(Phase::Blocked),
+                    ProgramState::Error => Some(Phase::Error),
+                    ProgramState::Done => Some(Phase::Done),
+                };
+                let kind = info.status.agent.or(match view.app.as_deref() {
+                    Some(a) if a.eq_ignore_ascii_case("claude") => Some(AgentKind::Claude),
+                    Some(a) if a.eq_ignore_ascii_case("codex") => Some(AgentKind::Codex),
+                    _ => None,
+                });
+                Some(PhaseFact {
+                    id: info.id,
+                    worktree: info.tag.clone(),
+                    label: self.worktree_label(&info.tag),
+                    kind,
+                    phase,
+                    msg: view.msg,
+                })
+            })
+            .collect()
     }
 
     /// The session with keyboard focus in the selected worktree (the one place that knows
@@ -697,6 +767,7 @@ pub fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(S
         )),
         PaneStatus::Waiting => Some(("needs you".to_owned(), t().waiting)),
         PaneStatus::Done => Some(("done".to_owned(), t().running)),
+        PaneStatus::Error => Some(("error".to_owned(), t().error)),
         PaneStatus::Idle | PaneStatus::None => None,
     }
 }
@@ -716,7 +787,7 @@ pub fn reserved_status(text: &str) -> &str {
     }
 }
 
-/// `42s`, `4m`, `1h 2m`.
+/// `42s`, `4m`, `1h 2m`: two units for hours; unlike `clock::age_short` (one unit, `now`, days).
 pub fn short_age(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     match s {

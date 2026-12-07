@@ -271,7 +271,12 @@ fn row_text(sc: &Screen, row: usize) -> String {
 /// client must hear it (Find refreshes on it).
 #[test]
 fn a_screen_update_carries_a_scrolled_count_that_moved_alone() {
-    let d = Daemon::start_with(&[("TWENTY2ND_SCROLLBACK_LINES", "100")]);
+    // Needs a history trimmed to exactly 100 rows (alacritty); Ghostty trims whole pages. Its
+    // count past a full history is GE6's `rows_scrolled_counts_past_full_history`.
+    let d = Daemon::start_with(&[
+        ("TWENTY2ND_SCROLLBACK_LINES", "100"),
+        ("TWENTY2ND_ENGINE", "alacritty"),
+    ]);
     let mut s = d.connect();
     let id = spawn(
         &mut s,

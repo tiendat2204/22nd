@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use twenty2nd_term::{CommandSpec, Exit, Screen, Session, Size};
+use twenty2nd_term::{CommandSpec, EngineKind, Exit, Screen, Session, Size};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -115,6 +115,16 @@ fn start(script: &str) -> Child {
 
 fn file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
     dir.path().join(name)
+}
+
+/// Rows a full history holds at least: alacritty keeps exactly `scrollback_lines()`, Ghostty
+/// trims whole pages (spike: a 5000-line limit kept 4813 lines).
+fn full_history(s: &Session) -> usize {
+    let lines = twenty2nd_term::scrollback_lines();
+    match s.engine() {
+        EngineKind::Alacritty => lines,
+        EngineKind::Ghostty => lines * 4 / 5,
+    }
 }
 
 fn handoff(s: Session) -> Session {
@@ -263,8 +273,9 @@ fn adopt_restores_title() {
 }
 
 /// Freezes a live child, replaces the state with `state`, adopts: adopt must succeed on a
-/// blank screen, report the restore error, and keep the child alive and reachable.
-fn adopt_with_state(state: Vec<u8>) -> String {
+/// blank screen, report the restore error, and keep the child alive and reachable. Returns the
+/// error and the engine the blank screen runs on.
+fn adopt_with_state(state: Vec<u8>) -> (String, EngineKind) {
     let c = start("trap 'echo HUP > G' HUP TERM; echo $$ > F; read x; printf \"got:$x\"; sleep 5");
     let mut frozen = c.session.freeze().expect("freeze");
     frozen.state = state;
@@ -275,20 +286,103 @@ fn adopt_with_state(state: Vec<u8>) -> String {
     wait_for(&s, |scr| screen_text(scr).contains("got:yo"), TIMEOUT);
     assert!(!file(&c.dir, "G").exists(), "child was signalled");
     assert!(alive(c.pid));
-    err
+    (err, s.engine())
+}
+
+/// A state envelope (state v2) as another build would write it.
+fn envelope(tag: &str, inner: &[u8]) -> Vec<u8> {
+    postcard::to_stdvec(&(twenty2nd_term::state::STATE_VERSION, tag, inner)).expect("encode")
 }
 
 #[test]
 fn state_rejects_unknown_version() {
-    let err = adopt_with_state(postcard::to_stdvec(&99u32).expect("encode"));
+    let (err, engine) = adopt_with_state(postcard::to_stdvec(&99u32).expect("encode"));
     assert!(err.contains("state version"), "unexpected error: {err}");
+    assert_eq!(engine, EngineKind::Alacritty);
 }
 
 #[test]
 fn adopt_with_bad_state_keeps_child() {
-    let mut garbage = postcard::to_stdvec(&twenty2nd_term::state::STATE_VERSION).expect("encode");
-    garbage.extend((0..4096u32).map(|i| (i * 31 % 256) as u8));
-    adopt_with_state(garbage);
+    // A corrupt envelope (state v2) and a corrupt bare alacritty payload (v1, as a v3 handoff
+    // sends it): both start blank on alacritty and keep the child.
+    for version in [
+        twenty2nd_term::state::STATE_VERSION,
+        twenty2nd_term::state::V1_VERSION,
+    ] {
+        let mut garbage = postcard::to_stdvec(&version).expect("encode");
+        garbage.extend((0..4096u32).map(|i| (i * 31 % 256) as u8));
+        let (err, engine) = adopt_with_state(garbage);
+        assert!(!err.is_empty());
+        assert_eq!(engine, EngineKind::Alacritty, "version {version}");
+    }
+}
+
+/// Review Focus 2: a Ghostty state reaching a build that cannot read it (rolled back to a
+/// build without the engine, or a corrupt snapshot on one with it). The child and PTY are
+/// kept, the screen starts blank (on alacritty without the engine), and the restore error
+/// names the engine tag.
+#[test]
+fn ghostty_state_without_ghostty_starts_blank() {
+    let tag = EngineKind::Ghostty.tag();
+    let (err, engine) = adopt_with_state(envelope(tag, b"not a libghostty-vt snapshot"));
+    assert!(err.contains(tag), "unexpected error: {err}");
+    if EngineKind::Ghostty.available() {
+        assert_eq!(engine, EngineKind::Ghostty);
+    } else {
+        assert!(err.contains("this build runs alacritty_terminal"), "{err}");
+        assert_eq!(engine, EngineKind::Alacritty);
+    }
+}
+
+/// A different libghostty-vt's snapshot is not read by any build of this version.
+#[test]
+fn other_ghostty_version_starts_blank_on_alacritty() {
+    let (err, engine) = adopt_with_state(envelope("libghostty-vt 1.0.1 snapshot v1", b"bytes"));
+    assert!(
+        err.starts_with("terminal state from libghostty-vt 1.0.1 snapshot v1, this build runs"),
+        "{err}"
+    );
+    assert_eq!(engine, EngineKind::Alacritty);
+}
+
+/// An envelope without bytes (the sender could not fit the state) is a blank screen on the
+/// tagged engine when this build has it, with no restore error.
+#[test]
+fn empty_envelope_starts_blank_on_its_engine() {
+    for kind in [EngineKind::Alacritty, EngineKind::Ghostty] {
+        let c = start("echo $$ > F; read x; printf \"got:$x\"; sleep 5");
+        let mut frozen = c.session.freeze().expect("freeze");
+        frozen.state = envelope(kind.tag(), &[]);
+        let s = Session::adopt(frozen).expect("adopt");
+        assert_eq!(s.state_restore_error(), None);
+        let want = if kind.available() {
+            kind
+        } else {
+            EngineKind::Alacritty
+        };
+        assert_eq!(s.engine(), want);
+        s.write(b"yo\r").expect("write");
+        wait_for(&s, |scr| screen_text(scr).contains("got:yo"), TIMEOUT);
+    }
+}
+
+/// The state a freeze hands over is a v2 envelope naming the session's engine (the one
+/// `TWENTY2ND_ENGINE` picked for new sessions), and the adopter runs that engine again.
+#[test]
+fn frozen_state_is_an_engine_tagged_envelope() {
+    let c = start("echo $$ > F; read x");
+    let engine = c.session.engine();
+    assert_eq!(engine, twenty2nd_term::engine_for_new_sessions());
+    let frozen = c.session.freeze().expect("freeze");
+    let (version, _) = postcard::take_from_bytes::<u32>(&frozen.state).expect("version");
+    assert_eq!(version, 2);
+    assert_eq!(
+        twenty2nd_term::state::engine_of(&frozen.state),
+        Some(engine)
+    );
+    let s = Session::adopt(frozen).expect("adopt");
+    assert_eq!(s.state_restore_error(), None);
+    assert_eq!(s.engine(), engine);
 }
 
 #[test]
@@ -429,10 +523,7 @@ fn local_readopt_keeps_history_the_wire_state_trimmed() {
         Duration::from_secs(60),
     );
     let history = session.history_size();
-    assert!(
-        history >= twenty2nd_term::scrollback_lines(),
-        "history {history}"
-    );
+    assert!(history >= full_history(&session), "history {history}");
     let frozen = session.freeze().expect("freeze");
     assert!(
         frozen.state.len() <= twenty2nd_term::state::MAX_STATE_BYTES,
@@ -468,7 +559,7 @@ fn rollback_copy_of_a_huge_linked_scrollback_is_bounded() {
         |scr| screen_text(scr).lines().any(|l| l.trim_end() == "done"),
         Duration::from_secs(60),
     );
-    assert!(session.history_size() >= twenty2nd_term::scrollback_lines());
+    assert!(session.history_size() >= full_history(&session));
     let frozen = session.freeze().expect("freeze");
     let max = twenty2nd_term::state::MAX_STATE_BYTES;
     assert!(frozen.state.len() <= max, "{} bytes", frozen.state.len());

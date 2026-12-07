@@ -180,6 +180,35 @@ pub fn bar_tools(
     tools
 }
 
+/// The sidebar title cell's tools, left to right: eye, ⌘, + (see `frame::title_tools_rects`).
+pub fn title_cell_tools(changes_dot: bool, p: Platform) -> [Tool; 3] {
+    let tip = |what: &str, c: Command| match hint(p, c) {
+        "" => what.to_owned(),
+        key => format!("{what} {key}"),
+    };
+    [
+        Tool {
+            icon: Icon::Eye,
+            tip: tip("Changes", Command::ToggleChanges),
+            action: TabAction::Changes,
+            dot: changes_dot,
+        },
+        Tool {
+            icon: Icon::Command,
+            tip: tip("Open launcher", Command::OpenLauncher),
+            action: TabAction::Launcher,
+            dot: false,
+        },
+        Tool {
+            icon: Icon::Plus,
+            // `+` opens the launcher (⌘T), it does not run `Command::NewTab`.
+            tip: NEW_TAB_TIP.to_owned(),
+            action: TabAction::New,
+            dot: false,
+        },
+    ]
+}
+
 /// The `+` as an entry of the `…` menu, when the bar is too narrow for both plates.
 pub fn new_tab_tool() -> Tool {
     Tool {
@@ -269,5 +298,16 @@ mod tests {
             )
         );
         assert!(bar_tools(false, None, Platform::Mac).is_empty());
+    }
+
+    #[test]
+    fn tool_tips_name_shortcuts() {
+        let t = title_cell_tools(true, Platform::Mac);
+        let a: Vec<_> = t.iter().map(|t| t.action).collect();
+        assert_eq!(a, [TabAction::Changes, TabAction::Launcher, TabAction::New]);
+        assert!(t[0].dot && !t[1].dot && !t[2].dot);
+        assert_eq!(t[0].tip, "Changes ⌘⇧C");
+        assert_eq!(t[1].tip, "Open launcher ⌘T");
+        assert_eq!(t[2].tip, NEW_TAB_TIP);
     }
 }

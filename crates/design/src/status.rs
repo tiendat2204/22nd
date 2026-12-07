@@ -8,6 +8,8 @@ pub enum MarkKind {
     Waiting,
     Done,
     Idle,
+    /// The program reported an error (gpui only: needs `Features::program_status`).
+    Error,
 }
 
 /// An agent's state as the sidebar and status line show it.
@@ -19,12 +21,14 @@ pub enum AgentState {
     Done,
     Idle,
     Unknown,
+    /// The program reported an error (`ERR`; gpui only).
+    Error,
 }
 
 /// What a badge reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BadgeKind<'a> {
-    /// `RUN` / `WAIT` / `DONE` / `IDLE` / `UNKNOWN`.
+    /// `RUN` / `WAIT` / `DONE` / `IDLE` / `UNKNOWN` / `ERR`.
     Agent(AgentState),
     /// Status-line count of agents in a state: icon + `n` on the state's plate.
     AgentCount(AgentState, u32),
@@ -81,6 +85,7 @@ pub fn badge_text(kind: &BadgeKind) -> String {
         BadgeKind::Agent(AgentState::Wait) => "wait".to_owned(),
         BadgeKind::Agent(AgentState::Done) => "done".to_owned(),
         BadgeKind::Agent(AgentState::Idle) => "idle".to_owned(),
+        BadgeKind::Agent(AgentState::Error) => "err".to_owned(),
         BadgeKind::Agent(AgentState::Unknown) | BadgeKind::AccountUnknown => "unknown".to_owned(),
         BadgeKind::AgentCount(_, n) | BadgeKind::Ahead(n) | BadgeKind::Behind(n) => n.to_string(),
         BadgeKind::Dirty(n) => format!("Δ{n}"),
@@ -173,6 +178,7 @@ fn agent_look(
         ),
         AgentState::Idle => (BadgeFill::Solid(t.surface), t.dim, Icon::CircleDashed),
         AgentState::Unknown => (BadgeFill::Hatch, t.faint, Icon::CircleHelp),
+        AgentState::Error => (BadgeFill::Solid(t.error), t.ink_on(t.error), Icon::OctagonX),
     }
 }
 
@@ -258,6 +264,15 @@ pub fn badge_look_in(t: &crate::theme::Theme, kind: &BadgeKind) -> BadgeLook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_badge_reads_err() {
+        assert_eq!(badge_text(&BadgeKind::Agent(AgentState::Error)), "ERR");
+        let t = crate::theme::dark();
+        let look = badge_look_in(t, &BadgeKind::Agent(AgentState::Error));
+        assert_eq!(look.fill, BadgeFill::Solid(t.error));
+        assert!(look.font.caps);
+    }
 
     #[test]
     fn badge_caps_follow_their_font() {

@@ -1,7 +1,7 @@
 //! Every session the daemon owns, and the events clients mirror them by.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail};
 use twenty2nd_agent::{ProbeFactory, StatusProbe};
 use twenty2nd_proto::diff::clamp_size;
-use twenty2nd_proto::{SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice};
 use twenty2nd_term::{Frozen, Screen, Session, Size};
 
 use crate::kill;
@@ -26,7 +26,19 @@ pub enum RegistryEvent {
     /// Spawned, or title, agent status or exit changed.
     Info(SessionInfo),
     Removed(SessionId),
+    /// The session's [`SessionReport`] changed: clients send the latest
+    /// ([`Registry::report`]). Coalesced like `Dirty`.
+    Report(SessionId),
+    /// A one-shot terminal notice (OSC 9 / 777). A coalesced subscriber gets at most
+    /// [`MAX_QUEUED_NOTICES`] queued at once; more are dropped.
+    Notice(SessionId, TermNotice),
+    /// Frames for one connection only, written in order after everything queued on it before
+    /// (an `Unpark` answer must follow the `Removed` its park queued). Never broadcast.
+    Frames(Vec<twenty2nd_proto::DaemonMsg>),
 }
+
+/// Notices a coalesced subscriber may have queued but not taken; later ones are dropped.
+pub const MAX_QUEUED_NOTICES: usize = 8;
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -34,14 +46,16 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type Probe = Arc<Mutex<Box<dyn StatusProbe>>>;
 
-struct Entry {
-    session: Session,
+pub(crate) struct Entry {
+    pub(crate) session: Session,
     tag: String,
     size: Mutex<Size>,
     probe: Probe,
     /// Last info broadcast; the ticker compares against it.
     last_info: Mutex<Option<SessionInfo>>,
     exit_logged: Mutex<bool>,
+    /// Program report, hook records and hook token (see `report` and `hook`).
+    pub(crate) report: Mutex<crate::report::ReportState>,
 }
 
 impl Entry {
@@ -79,6 +93,9 @@ impl Entry {
 struct Queued {
     dirty: HashSet<SessionId>,
     info: HashMap<SessionId, SessionInfo>,
+    report: HashSet<SessionId>,
+    /// `Notice` events sent and not yet taken.
+    notices: usize,
 }
 
 /// The consumer side of [`Registry::subscribe_coalesced`]: at most one `Dirty` and one `Info`
@@ -97,6 +114,18 @@ impl Coalescer {
     /// `None` when the session was removed meanwhile.
     pub fn take_info(&self, id: SessionId) -> Option<SessionInfo> {
         lock(&self.0).info.remove(&id)
+    }
+
+    /// Call on receiving `Report(id)`, before reading the report: a later change queues a new
+    /// one.
+    pub fn take_report(&self, id: SessionId) {
+        lock(&self.0).report.remove(&id);
+    }
+
+    /// Call on receiving a `Notice`: frees its place in the queue.
+    pub fn take_notice(&self) {
+        let mut q = lock(&self.0);
+        q.notices = q.notices.saturating_sub(1);
     }
 }
 
@@ -120,8 +149,18 @@ impl Subscriber {
                         RegistryEvent::Removed(id) => {
                             q.dirty.remove(id);
                             q.info.remove(id);
+                            q.report.remove(id);
                             true
                         }
+                        RegistryEvent::Report(id) => q.report.insert(*id),
+                        RegistryEvent::Notice(..) => {
+                            let room = q.notices < MAX_QUEUED_NOTICES;
+                            if room {
+                                q.notices += 1;
+                            }
+                            room
+                        }
+                        RegistryEvent::Frames(_) => false,
                     }
                 };
                 // A failed send means the receiver is gone; a skipped one is still alive.
@@ -136,10 +175,12 @@ type KillDone = Box<dyn FnOnce(bool) + Send>;
 
 /// A session taken out of `sessions` by a kill whose process tree is not confirmed gone yet.
 struct Terminating {
-    /// Last info, still answered by `list`.
+    /// Last info, still answered by `list` (unless parked).
     info: SessionInfo,
     /// Every kill of it so far; all get the one result.
     waiters: Vec<KillDone>,
+    /// It was parked: hidden from `list`, and parked again if the kill is not confirmed.
+    parked: Option<crate::park::Slot>,
 }
 
 /// How a scrollback search ended.
@@ -195,6 +236,8 @@ struct Inner {
     /// Spawns that took an id but are not inserted yet; `freeze_all` waits for them.
     spawning: usize,
     frozen_list: Vec<SessionInfo>,
+    /// Closed for Undo Close: running, but out of `sessions` (see `park.rs`).
+    parked: crate::park::Parking<Arc<Entry>>,
 }
 
 /// Sessions by id. Never waits on a client: events go out through unbounded channels.
@@ -204,6 +247,9 @@ pub struct Registry {
     subscribers: Mutex<Vec<Subscriber>>,
     probe_factory: ProbeFactory,
     searches: Mutex<Searches>,
+    /// The socket agent hooks report to (exported to sessions that ask for hooks); `None`
+    /// until the server set it, and then no session gets a hook token.
+    hook_socket: Mutex<Option<PathBuf>>,
     /// Test hook: runs before every search chunk.
     #[cfg(test)]
     search_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -234,10 +280,12 @@ impl Registry {
                 draining: false,
                 spawning: 0,
                 frozen_list: Vec::new(),
+                parked: crate::park::Parking::default(),
             }),
             subscribers: Mutex::new(Vec::new()),
             probe_factory,
             searches: Mutex::default(),
+            hook_socket: Mutex::new(None),
             #[cfg(test)]
             search_hook: Mutex::new(None),
             #[cfg(test)]
@@ -261,12 +309,81 @@ impl Registry {
         c
     }
 
-    fn broadcast(&self, event: RegistryEvent) {
+    /// Live subscriptions (client connections and tests).
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        lock(&self.subscribers).len()
+    }
+
+    pub(crate) fn broadcast(&self, event: RegistryEvent) {
         lock(&self.subscribers).retain(|s| s.deliver(&event));
     }
 
-    fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
+    pub(crate) fn get(&self, id: SessionId) -> Option<Arc<Entry>> {
         lock(&self.inner).sessions.get(&id).cloned()
+    }
+
+    /// Every session a hook report may be for: the live ones and the parked ones (a report
+    /// while parked is applied and shows once it is unparked).
+    pub(crate) fn hook_entries(&self) -> Vec<(SessionId, Arc<Entry>)> {
+        let inner = lock(&self.inner);
+        let mut all: Vec<(SessionId, Arc<Entry>)> = inner
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        for id in inner.parked.ids() {
+            if let Some(e) = inner.parked.get(id) {
+                all.push((id, Arc::clone(e)));
+            }
+        }
+        all
+    }
+
+    /// Broadcast `events` only while `entry` is still the live session `id` (checked under
+    /// the registry lock, under which park and kill broadcast `Removed`): nothing of a session
+    /// follows its `Removed`.
+    pub(crate) fn broadcast_if_live(
+        &self,
+        id: SessionId,
+        entry: &Entry,
+        events: Vec<RegistryEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let inner = lock(&self.inner);
+        let live = inner
+            .sessions
+            .get(&id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), entry));
+        if live {
+            for e in events {
+                self.broadcast(e);
+            }
+        }
+        drop(inner);
+    }
+
+    /// A parked session's entry (tests).
+    #[cfg(test)]
+    pub(crate) fn parked_entry_for_test(&self, id: SessionId) -> Option<Arc<Entry>> {
+        lock(&self.inner).parked.get(id).cloned()
+    }
+
+    /// Where agent hooks report (`daemon.sock`); set once by the server.
+    pub fn set_hook_socket(&self, socket: PathBuf) {
+        *lock(&self.hook_socket) = Some(socket);
+    }
+
+    fn hook_socket(&self) -> Option<PathBuf> {
+        lock(&self.hook_socket).clone()
+    }
+
+    /// The session's latest program report, as last sent to clients; `None` for an unknown
+    /// session.
+    pub fn report(&self, id: SessionId) -> Option<SessionReport> {
+        self.get(id).map(|e| crate::report::current(&e))
     }
 
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
@@ -285,17 +402,20 @@ impl Registry {
         inner.next_id = inner.next_id.max(id);
     }
 
-    /// No sessions (none being killed either) and no takeover in progress.
+    /// No sessions (none being killed or parked either) and no takeover in progress.
     pub fn is_empty(&self) -> bool {
         let inner = lock(&self.inner);
-        inner.sessions.is_empty() && inner.terminating.is_empty() && !inner.draining
+        inner.sessions.is_empty()
+            && inner.terminating.is_empty()
+            && inner.parked.is_empty()
+            && !inner.draining
     }
 
     pub fn contains(&self, id: SessionId) -> bool {
         lock(&self.inner).sessions.contains_key(&id)
     }
 
-    pub fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
+    pub fn spawn(&self, mut spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId> {
         let id = {
             let mut inner = lock(&self.inner);
             if inner.draining {
@@ -309,6 +429,7 @@ impl Registry {
         let size = clamp_size(size);
         // The basename is the only part of the command we ever log.
         let program = basename(&spec.command.program);
+        let token = crate::hook::prepare_spawn(&mut spec.command, self.hook_socket().as_deref());
         let session = match Session::spawn(spec.command, size) {
             Ok(s) => s,
             Err(e) => {
@@ -316,16 +437,22 @@ impl Registry {
                 return Err(e);
             }
         };
-        log(format_args!("spawn id={id} program={program}"));
+        log(format_args!(
+            "spawn id={id} program={program} engine={}",
+            session.engine().tag()
+        ));
         let entry = self.entry_for(id, session, spec.tag, size);
+        crate::hook::set_token(&entry, token);
         let info = entry.info(id);
         *lock(&entry.last_info) = Some(info.clone());
         {
             let mut inner = lock(&self.inner);
-            inner.sessions.insert(id, entry);
+            inner.sessions.insert(id, Arc::clone(&entry));
             inner.spawning -= 1;
         }
         self.broadcast(RegistryEvent::Info(info));
+        // Clients drop a report for a session they have no info of: reports go out from here.
+        crate::report::announce(self, id, &entry);
         Ok(id)
     }
 
@@ -353,6 +480,7 @@ impl Registry {
             probe,
             last_info: Mutex::new(None),
             exit_logged: Mutex::new(false),
+            report: Mutex::default(),
         })
     }
 
@@ -377,6 +505,9 @@ impl Registry {
             inner.sessions.insert(id, entry);
         }
         self.tick_one(id);
+        if let Some(entry) = self.get(id) {
+            crate::report::announce(self, id, &entry);
+        }
         self.broadcast(RegistryEvent::Dirty(id));
     }
 
@@ -388,6 +519,8 @@ impl Registry {
     /// abandoned, not killed, and left out.
     pub fn freeze_all(&self) -> Vec<(SessionInfo, Frozen)> {
         lock(&self.inner).draining = true;
+        // Parked sessions never cross a takeover: killed now, then waited for below.
+        self.kill_all_parked();
         // From here on `kill_then` refuses new kills. Kills in progress finish first (at most `KILL_GRACE` + `KILL_CONFIRM`): the old
         // daemon `_exit`s once the handoff is done, and a kill thread dying with it would
         // never SIGKILL a child that ignores SIGHUP. An unconfirmed kill puts its session back,
@@ -431,6 +564,11 @@ impl Registry {
             };
             match session.freeze() {
                 Ok(frozen) => {
+                    if let Some(e) = &frozen.state_error {
+                        log(format_args!(
+                            "freeze id={id}: screen not saved, handing over a blank one: {e}"
+                        ));
+                    }
                     info.exit = frozen.exit.or(info.exit);
                     out.push((info, frozen));
                 }
@@ -464,8 +602,12 @@ impl Registry {
             .filter(|s| !inner.sessions.contains_key(&s.id))
             .cloned()
             .collect();
-        let terminating: Vec<SessionInfo> =
-            inner.terminating.values().map(|t| t.info.clone()).collect();
+        let terminating: Vec<SessionInfo> = inner
+            .terminating
+            .values()
+            .filter(|t| t.parked.is_none())
+            .map(|t| t.info.clone())
+            .collect();
         drop(inner);
         let mut list: Vec<SessionInfo> = entries.iter().map(|(id, e)| e.info(*id)).collect();
         list.extend(frozen);
@@ -674,43 +816,70 @@ impl Registry {
         id: SessionId,
         done: impl FnOnce(bool) + Send + 'static,
     ) -> anyhow::Result<()> {
-        let entry = {
-            let mut inner = lock(&self.inner);
-            if let Some(t) = inner.terminating.get_mut(&id) {
-                t.waiters.push(Box::new(done));
-                return Ok(());
-            }
-            // While draining, the session is (or is about to be) frozen for the new daemon,
-            // and `freeze_all` only waits for kills that started before it.
-            if inner.draining
-                && (inner.sessions.contains_key(&id)
-                    || inner.frozen_list.iter().any(|s| s.id == id))
-            {
-                bail!("session {id} is being handed over to a new daemon; try again");
-            }
-            let entry = match inner.sessions.remove(&id) {
-                Some(entry) => entry,
-                None => bail!(twenty2nd_proto::no_such_session(id)),
-            };
-            let info = lock(&entry.last_info)
-                .clone()
-                .unwrap_or_else(|| SessionInfo {
-                    id,
-                    tag: entry.tag.clone(),
-                    title: None,
-                    size: *lock(&entry.size),
-                    exit: None,
-                    status: Default::default(),
-                });
-            inner.terminating.insert(
-                id,
-                Terminating {
-                    info,
-                    waiters: vec![Box::new(done)],
-                },
-            );
-            entry
+        let entry = Self::begin_kill(&mut lock(&self.inner), id, false, Box::new(done))?;
+        match entry {
+            Some(entry) => self.run_kill(id, entry),
+            None => Ok(()),
+        }
+    }
+
+    /// Under the registry lock: move `id` (a live or, with `parked_only`, only a parked
+    /// session) into `terminating` with `done` as its first waiter, and return its entry for
+    /// [`run_kill`](Self::run_kill). `None` when a kill of it is already running (`done` then
+    /// waits for that one).
+    fn begin_kill(
+        inner: &mut Inner,
+        id: SessionId,
+        parked_only: bool,
+        done: KillDone,
+    ) -> anyhow::Result<Option<Arc<Entry>>> {
+        if let Some(t) = inner.terminating.get_mut(&id) {
+            t.waiters.push(done);
+            return Ok(None);
+        }
+        // While draining, the session is (or is about to be) frozen for the new daemon,
+        // and `freeze_all` only waits for kills that started before it.
+        if inner.draining
+            && (inner.sessions.contains_key(&id) || inner.frozen_list.iter().any(|s| s.id == id))
+        {
+            bail!("session {id} is being handed over to a new daemon; try again");
+        }
+        let live = if parked_only {
+            None
+        } else {
+            inner.sessions.remove(&id)
         };
+        let (entry, parked) = match live {
+            Some(entry) => (entry, None),
+            None => match inner.parked.take(id) {
+                Some((entry, slot)) => (entry, Some(slot)),
+                None => bail!(twenty2nd_proto::no_such_session(id)),
+            },
+        };
+        let info = lock(&entry.last_info)
+            .clone()
+            .unwrap_or_else(|| SessionInfo {
+                id,
+                tag: entry.tag.clone(),
+                title: None,
+                size: *lock(&entry.size),
+                exit: None,
+                status: Default::default(),
+            });
+        inner.terminating.insert(
+            id,
+            Terminating {
+                info,
+                waiters: vec![done],
+                parked,
+            },
+        );
+        Ok(Some(entry))
+    }
+
+    /// Terminate an entry [`begin_kill`](Self::begin_kill) moved into `terminating`, on a kill
+    /// thread that ends in `finish_kill`.
+    fn run_kill(&self, id: SessionId, entry: Arc<Entry>) -> anyhow::Result<()> {
         let me = self.me.clone();
         #[cfg(test)]
         let hook = lock(&self.terminate_hook).clone();
@@ -758,19 +927,50 @@ impl Registry {
     /// the session goes back to the live ones, still listed and killable again, as the
     /// in-process backend does; dropping it here would hide a running process from the client
     /// and let a retried delete go ahead. During a takeover it is then handed over.
+    ///
+    /// A parked session whose kill is not confirmed is parked again (its deadline retries
+    /// the kill), or, during a takeover, put back with the live ones to be handed over rather
+    /// than abandoned.
     fn finish_kill(&self, id: SessionId, confirmed: bool, entry: Arc<Entry>) {
-        let waiters = {
+        let (waiters, reparked) = {
             let mut inner = lock(&self.inner);
-            if !confirmed {
-                inner.sessions.insert(id, Arc::clone(&entry));
-            }
-            inner
+            let (waiters, parked) = inner
                 .terminating
                 .remove(&id)
-                .map(|t| t.waiters)
-                .unwrap_or_default()
+                .map(|t| (t.waiters, t.parked))
+                .unwrap_or_default();
+            // `Some(true)`: parked again to retry later; `Some(false)`: given up.
+            let mut reparked = None;
+            if !confirmed {
+                match parked {
+                    Some(slot) if !inner.draining => match slot.after_failed_kill(Instant::now()) {
+                        Some(slot) => {
+                            inner.parked.restore(id, Arc::clone(&entry), slot);
+                            reparked = Some(true);
+                        }
+                        None => reparked = Some(false),
+                    },
+                    _ => {
+                        inner.sessions.insert(id, Arc::clone(&entry));
+                    }
+                }
+            }
+            (waiters, reparked)
         };
-        if confirmed {
+        if let Some(retry) = reparked {
+            if retry {
+                log(format_args!(
+                    "kill id={id} not confirmed, kept parked to retry"
+                ));
+            } else {
+                log(format_args!(
+                    "kill id={id} not confirmed after {} tries, parked session dropped",
+                    crate::park::PARK_KILL_TRIES
+                ));
+            }
+            // Given up: dropping the last reference SIGKILLs and reaps the leader off-thread.
+            drop(entry);
+        } else if confirmed {
             // Dropping the session reaps the child (or SIGKILLs and reaps it off-thread).
             drop(entry);
             self.broadcast(RegistryEvent::Removed(id));
@@ -797,8 +997,10 @@ impl Registry {
         Some((screen, scrolled as u32))
     }
 
-    /// Poll exit, title and agent status of every session; broadcast `Info` for changes.
+    /// Kill parked sessions whose deadline passed; poll exit, title and agent status of every
+    /// session; broadcast `Info` for changes.
     pub fn tick(&self) {
+        self.expire_parked(Instant::now());
         let ids: Vec<SessionId> = lock(&self.inner).sessions.keys().copied().collect();
         for id in ids {
             self.tick_one(id);
@@ -809,6 +1011,7 @@ impl Registry {
         let Some(e) = self.get(id) else {
             return;
         };
+        crate::report::on_tick(self, id, &e);
         let info = e.info(id);
         if info.exit.is_some() {
             e.log_exit_once(id);
@@ -826,8 +1029,174 @@ impl Registry {
             }
         };
         drop(e);
-        if changed && self.contains(id) {
-            self.broadcast(RegistryEvent::Info(info));
+        if changed {
+            // Checked and sent under the registry lock: a park in between would otherwise
+            // send `Removed` before this `Info`, bringing the session back on every client.
+            let inner = lock(&self.inner);
+            if inner.sessions.contains_key(&id) {
+                self.broadcast(RegistryEvent::Info(info));
+            }
+        }
+    }
+}
+
+/// Parking for Undo Close (see `park.rs`).
+impl Registry {
+    /// Park a live session for `ttl` (clamped to `park::MAX_PARK_TTL`): it keeps running, but
+    /// leaves `sessions` (so `list`, attach, input, ticks and its `Info` skip it) and every
+    /// client is told `Removed`. Past `park::MAX_PARKED` the oldest parked session is killed
+    /// (its whole process tree, through the shared kill path).
+    /// `Err` for an unknown or exited session or while a takeover drains the daemon; `Ok`
+    /// again for one already parked (a retried request; its deadline is kept).
+    pub fn park(&self, id: SessionId, ttl: Duration) -> anyhow::Result<()> {
+        let entry = {
+            let inner = lock(&self.inner);
+            if inner.draining {
+                bail!(twenty2nd_proto::DAEMON_DRAINING);
+            }
+            if inner.parked.contains(id) {
+                return Ok(());
+            }
+            inner.sessions.get(&id).cloned()
+        };
+        let entry = entry.ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))?;
+        // Outside the registry lock, as every other session call.
+        if entry.session.exited().is_some() {
+            bail!("session {id} has exited; only a running session can be parked");
+        }
+        let evicted = {
+            let mut inner = lock(&self.inner);
+            if inner.draining {
+                bail!(twenty2nd_proto::DAEMON_DRAINING);
+            }
+            // Still the same live session (not killed or re-parked meanwhile).
+            if !inner
+                .sessions
+                .get(&id)
+                .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            {
+                bail!(twenty2nd_proto::no_such_session(id));
+            }
+            // Only once the park is certain: a refused park keeps its notices.
+            crate::report::on_park(&entry);
+            inner.sessions.remove(&id);
+            let over = inner.parked.insert(id, entry, ttl, Instant::now());
+            // Under the lock, so no `Info` of it (sent under the lock too) can follow.
+            self.broadcast(RegistryEvent::Removed(id));
+            Self::begin_parked_kills(&mut inner, over)
+        };
+        log(format_args!(
+            "park id={id} ttl={}s",
+            crate::park::clamp_ttl(ttl).as_secs()
+        ));
+        self.run_parked_kills(evicted, "evicted");
+        Ok(())
+    }
+
+    /// Bring a parked session back to the live ones, and broadcast its fresh `Info`. Returns
+    /// that info, which the asking connection sends before `Unparked`. `no_such_session` for
+    /// an id that is not parked, being killed, or past its deadline (then killed now) and
+    /// while a takeover drains the daemon (parked sessions are killed then).
+    pub fn unpark(&self, id: SessionId) -> anyhow::Result<SessionInfo> {
+        let entry = {
+            let mut inner = lock(&self.inner);
+            let deadline = match inner.parked.deadline(id) {
+                Some(d) if !inner.draining => d,
+                _ => bail!(twenty2nd_proto::no_such_session(id)),
+            };
+            if deadline <= Instant::now() {
+                let kill = Self::begin_parked_kills(&mut inner, vec![id]);
+                drop(inner);
+                self.run_parked_kills(kill, "expired");
+                bail!(twenty2nd_proto::no_such_session(id));
+            }
+            let (entry, _) = inner
+                .parked
+                .take(id)
+                .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))?;
+            // Before it is live again: the ticker must not send notices raised while parked.
+            crate::report::on_unpark(&entry);
+            inner.sessions.insert(id, Arc::clone(&entry));
+            entry
+        };
+        // Outside the registry lock, as every other `info`.
+        let info = entry.info(id);
+        *lock(&entry.last_info) = Some(info.clone());
+        {
+            let inner = lock(&self.inner);
+            // Parked or killed again meanwhile (another client): it is not back.
+            if !inner
+                .sessions
+                .get(&id)
+                .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            {
+                bail!(twenty2nd_proto::no_such_session(id));
+            }
+            // Under the lock: a park right after sends its `Removed` after this `Info`.
+            self.broadcast(RegistryEvent::Info(info.clone()));
+            // Its report after the `Info`, so other clients take it.
+            self.broadcast(RegistryEvent::Report(id));
+        }
+        log(format_args!("unpark id={id}"));
+        Ok(info)
+    }
+
+    /// Kill every parked session whose deadline is at or before `now` (from `tick`).
+    pub fn expire_parked(&self, now: Instant) {
+        let kills = {
+            let mut inner = lock(&self.inner);
+            let due = inner.parked.due(now);
+            if due.is_empty() {
+                return;
+            }
+            Self::begin_parked_kills(&mut inner, due)
+        };
+        self.run_parked_kills(kills, "expired");
+    }
+
+    /// Kill every parked session (a takeover is starting).
+    fn kill_all_parked(&self) {
+        let kills = {
+            let mut inner = lock(&self.inner);
+            let ids = inner.parked.ids();
+            Self::begin_parked_kills(&mut inner, ids)
+        };
+        if !kills.is_empty() {
+            log(format_args!("takeover: killing {} parked", kills.len()));
+        }
+        self.run_parked_kills(kills, "takeover");
+    }
+
+    /// Under the registry lock: move these parked sessions into `terminating` (one taken by
+    /// an unpark meanwhile is left alone). Start them with
+    /// [`run_parked_kills`](Self::run_parked_kills) once the lock is released.
+    fn begin_parked_kills(inner: &mut Inner, ids: Vec<SessionId>) -> Vec<(SessionId, Arc<Entry>)> {
+        ids.into_iter()
+            .filter_map(
+                |id| match Self::begin_kill(inner, id, true, Box::new(|_| {})) {
+                    Ok(Some(entry)) => Some((id, entry)),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    fn run_parked_kills(&self, kills: Vec<(SessionId, Arc<Entry>)>, why: &str) {
+        for (id, entry) in kills {
+            log(format_args!("park id={id} {why}, killing"));
+            if let Err(e) = self.run_kill(id, entry) {
+                log(format_args!("park id={id} kill failed: {e:#}"));
+            }
+        }
+    }
+
+    /// The pid of a live or parked session's leader.
+    #[cfg(test)]
+    pub(crate) fn pid_of(&self, id: SessionId) -> Option<i32> {
+        let inner = lock(&self.inner);
+        match inner.sessions.get(&id) {
+            Some(e) => e.session.pid(),
+            None => inner.parked.get(id)?.session.pid(),
         }
     }
 }

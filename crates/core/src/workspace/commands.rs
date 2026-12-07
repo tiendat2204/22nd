@@ -64,6 +64,9 @@ pub struct Effects {
     pub toggle_popover: bool,
     /// Bring the main window in front (a login tab opened in it).
     pub focus_window: bool,
+    /// The operation changed the shared settings (a palette setting pick): the frontend tells
+    /// whatever watches them (gpui's `SettingsStore` observers: the Settings window, the theme).
+    pub settings_touched: bool,
 }
 
 impl Effects {
@@ -81,6 +84,7 @@ impl Effects {
         self.close_popover |= other.close_popover;
         self.toggle_popover |= other.toggle_popover;
         self.focus_window |= other.focus_window;
+        self.settings_touched |= other.settings_touched;
     }
 }
 
@@ -105,6 +109,11 @@ impl WorkspaceCore {
 
     fn run_inner(&mut self, command: Command) -> Effects {
         let mut fx = Effects::default();
+        // The gpui-only commands do nothing at all (not even close CHANGES) with their
+        // feature off: the egui app never turns one on.
+        if !self.features.enables(command) {
+            return fx;
+        }
         // CHANGES hides the panes: a close shortcut only dismisses it (never closes a pane
         // the user cannot see), and other pane commands reveal the panes they act on.
         if self.changes.is_some() {
@@ -122,7 +131,10 @@ impl WorkspaceCore {
                 | Command::OpenSettings
                 | Command::TermFontBigger
                 | Command::TermFontSmaller
-                | Command::ToggleSidebar => {}
+                | Command::ToggleSidebar
+                | Command::ToggleActivity
+                | Command::PrevPrompt
+                | Command::NextPrompt => {}
                 _ => self.close_changes(),
             }
         }
@@ -182,11 +194,20 @@ impl WorkspaceCore {
                 }
             }
             Command::ToggleSidebar => {
-                self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                // G7: a sidebar shown only for Activity mode hides without a layout change.
+                if !self.activity_hide_sidebar() {
+                    self.layout.sidebar_hidden = !self.layout.sidebar_hidden;
+                    self.mark_changed();
+                }
                 // The ⚙ popover hangs off the sidebar's footer.
                 fx.close_popover = true;
-                self.mark_changed();
             }
+            Command::UndoClose => fx.merge(self.undo_close()),
+            Command::ToggleActivity => self.toggle_activity(),
+            Command::PrevPrompt => self.prompt_jump(-1),
+            Command::NextPrompt => self.prompt_jump(1),
+            Command::NavigateBack => self.navigate(-1),
+            Command::NavigateForward => self.navigate(1),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -310,10 +331,24 @@ impl WorkspaceCore {
         }
     }
 
+    /// What the launcher lists: today's rows, or with `Features::full_palette` every command,
+    /// the settings and tabs needing the owner first. The one place the rows are configured,
+    /// so ranking, keys and accept all index the same list.
+    fn rows_options(&self) -> launcher::RowsOptions {
+        if !self.features.full_palette {
+            return launcher::RowsOptions::default();
+        }
+        launcher::RowsOptions {
+            commands: crate::commands::PALETTE,
+            settings: crate::prefs::actions::setting_entries(&lock_settings(&self.settings)),
+            status_first: true,
+        }
+    }
+
     /// The open launcher's rows for its query (none while closed).
     pub fn launcher_rows(&self) -> Vec<launcher::Row> {
         match &self.launcher {
-            Some(l) => launcher::rows(l.query(), &self.launcher_input()),
+            Some(l) => launcher::rows_with(l.query(), &self.launcher_input(), &self.rows_options()),
             None => Vec::new(),
         }
     }
@@ -322,9 +357,10 @@ impl WorkspaceCore {
     /// once, so a key or Enter that follows acts on the new rows.
     pub fn launcher_set_query(&mut self, q: &str) {
         let input = self.launcher_input();
+        let options = self.rows_options();
         if let Some(l) = &mut self.launcher {
             l.set_query(q);
-            let rows = launcher::rows(l.query(), &input);
+            let rows = launcher::rows_with(l.query(), &input, &options);
             l.rank(&rows);
         }
     }
@@ -333,10 +369,11 @@ impl WorkspaceCore {
     /// [`Launcher::key`] requires). Escape closes it.
     pub fn launcher_key(&mut self, key: launcher::LauncherKey, caret_at_end: bool) -> Effects {
         let input = self.launcher_input();
+        let options = self.rows_options();
         let Some(l) = &mut self.launcher else {
             return Effects::default();
         };
-        let rows = launcher::rows(l.query(), &input);
+        let rows = launcher::rows_with(l.query(), &input, &options);
         l.rank(&rows);
         let out = l.key(key, caret_at_end, &rows, &input);
         self.launcher_outcome(out)
@@ -346,10 +383,11 @@ impl WorkspaceCore {
     /// the query first, as [`Launcher::accept`] requires).
     pub fn launcher_accept(&mut self) -> Effects {
         let input = self.launcher_input();
+        let options = self.rows_options();
         let Some(l) = &mut self.launcher else {
             return Effects::default();
         };
-        let rows = launcher::rows(l.query(), &input);
+        let rows = launcher::rows_with(l.query(), &input, &options);
         l.rank(&rows);
         let out = l.accept(&rows, &input).map(launcher::Outcome::Pick);
         self.launcher_outcome(out)
@@ -374,6 +412,7 @@ impl WorkspaceCore {
                 self.new_tab();
             }
             Pick::Target(Target::Quick(Quick::Agent(tool))) => self.launch_agent(tool, None),
+            Pick::Target(Target::Setting(a)) => fx.merge(self.apply_setting(a)),
             Pick::Account(tool, account) => self.launch_agent(tool, Some(account)),
         }
         fx.toggle_changes |= self.changes_gen != gen;
@@ -516,6 +555,7 @@ impl WorkspaceCore {
     /// Accounts for this run (default: none, shells are plain login shells).
     pub fn set_accounts(&mut self, accounts: AccountsPanel) {
         self.accounts = accounts;
+        self.start_agent_hooks();
     }
 
     /// An accounts band (add, remove, log out) is open over this window, so it takes the
@@ -587,9 +627,9 @@ impl WorkspaceCore {
         Ok(())
     }
 
-    /// The sidebar is hidden (saved in `layout.json`).
+    /// The sidebar is hidden (saved in `layout.json`), unless Activity mode shows it (G7).
     pub fn sidebar_hidden(&self) -> bool {
-        self.layout.sidebar_hidden
+        self.layout.sidebar_hidden && !self.activity_shows_sidebar()
     }
 
     /// Use `settings` (loaded from `root/settings.json`) from the next frame on.

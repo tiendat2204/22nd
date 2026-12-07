@@ -10,10 +10,10 @@ use twenty2nd_core::commands::Command;
 use twenty2nd_core::fake_backend::{lock, Call};
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::frame::{
-    hidden_title_width, placed_lights_rect, HIDDEN_STRIP_H, PLACED_LIGHTS_ORIGIN,
-    PLACED_LIGHTS_ROOM, TRAFFIC_LIGHT_SIZE,
+    hidden_title_width, placed_lights_rect, title_tools_rects, HIDDEN_STRIP_H,
+    PLACED_LIGHTS_ORIGIN, PLACED_LIGHTS_ROOM, TRAFFIC_LIGHT_SIZE,
 };
-use twenty2nd_core::models::tabs::{BarFocus, ToolsMode, MIN_TAB_W};
+use twenty2nd_core::models::tabs::{BarFocus, TabAction, ToolsMode, MIN_TAB_W};
 use twenty2nd_core::prefs::settings::{TabBarPosition, TabIcons, Visibility};
 use twenty2nd_core::workspace::frame_cache::min_group_w;
 use twenty2nd_core::workspace::groups::{GroupId, GroupNode};
@@ -317,8 +317,9 @@ fn hidden_sidebar_keeps_traffic_lights_room() {
     );
 }
 
-/// UX1, as Rex: the title cell holds the traffic lights' room and the sidebar toggle only (no
-/// `22nd` wordmark, no version), the toggle centred on the lights' row.
+/// UX1, as Rex: the title cell holds the traffic lights' room and the sidebar toggle (no
+/// `22nd` wordmark, no version), the toggle centred on the lights' row; G8 adds the eye / ⌘ /
+/// + at its right edge while the sidebar shows.
 #[test]
 fn title_cell_has_only_the_lights_and_the_toggle() {
     let mut h = Harness::new();
@@ -337,7 +338,20 @@ fn title_cell_has_only_the_lights_and_the_toggle() {
             .filter(|(_, r, _)| cell.contains_rect(*r))
             .map(|(n, _, _)| n.as_str())
             .collect();
-        assert_eq!(in_cell, ["sidebar-toggle"], "{hidden}");
+        // G8: with the sidebar shown, the eye / ⌘ / + sit at the cell's right edge.
+        let want: &[&str] = if hidden {
+            &["sidebar-toggle"]
+        } else {
+            &[
+                "sidebar-toggle",
+                "title-tool-changes",
+                "title-tool-launcher",
+                "title-tool-new",
+            ]
+        };
+        let mut in_cell = in_cell;
+        in_cell.sort_unstable();
+        assert_eq!(in_cell, want, "{hidden}");
         let toggle = frame.button("sidebar-toggle").unwrap().1;
         let lights_y = PLACED_LIGHTS_ORIGIN.1 + TRAFFIC_LIGHT_SIZE / 2.0;
         assert_eq!(toggle.center().y, lights_y, "{hidden}");
@@ -676,4 +690,176 @@ fn sidebar_menu_closes_when_the_sidebar_hides() {
     let before = h.backend().calls().len();
     h.type_text("k");
     assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
+}
+
+// Rex adopt (G8): the eye / ⌘ / + at the right edge of the sidebar's title cell.
+
+const TITLE_TOOLS: [&str; 3] = [
+    "title-tool-changes",
+    "title-tool-launcher",
+    "title-tool-new",
+];
+
+fn set_sidebar(h: &mut Harness, hidden: bool) {
+    if h.core(|c| c.sidebar_hidden()) != hidden {
+        h.command(Command::ToggleSidebar);
+    }
+}
+
+/// Every eye or ⌘ the bars and the title strip draw (by button name).
+fn bar_eyes_and_launchers(h: &mut Harness) -> Vec<String> {
+    h.frame()
+        .buttons
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .filter(|n| {
+            (n.starts_with("bar-tool-") || n.starts_with("strip-tool-"))
+                && (n.ends_with("-changes") || n.ends_with("-launcher"))
+        })
+        .collect()
+}
+
+#[test]
+fn title_tools_at_sidebar_right_edge() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let cell = h.layout().frame.title_cell;
+    let want = title_tools_rects(cell, PLACED_LIGHTS_ROOM).expect("room beside the toggle");
+    let frame = h.frame();
+    for (name, r) in TITLE_TOOLS.iter().zip(want) {
+        let (_, at, tip) = frame.button(name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(*at, r, "{name}");
+        assert!(cell.contains_rect(*at), "{name} inside the cell");
+        assert!(tip.as_deref().is_some_and(|t| !t.is_empty()), "{name} tip");
+    }
+    // As Rex: the `+` is 8 pt inside the cell's 1 pt right rule.
+    assert_eq!(want[2].max.x, cell.max.x - 1.0 - 8.0);
+    let toggle = frame.button("sidebar-toggle").unwrap().1;
+    assert!(want[0].min.x > toggle.max.x, "clear of the toggle");
+    let tips: Vec<_> = TITLE_TOOLS
+        .iter()
+        .map(|n| frame.button(n).unwrap().2.clone().unwrap())
+        .collect();
+    assert!(tips[0].starts_with("Changes"), "{tips:?}");
+    assert!(tips[1].starts_with("Open launcher"), "{tips:?}");
+}
+
+#[test]
+fn bar_loses_eye_and_launcher_when_title_has_them() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    for p in [
+        TabBarPosition::Above,
+        TabBarPosition::Below,
+        TabBarPosition::Left,
+    ] {
+        h.set_settings(|s| s.tab_bar_position = p);
+        assert!(h.frame().button(TITLE_TOOLS[0]).is_some(), "{p:?}");
+        assert_eq!(
+            bar_eyes_and_launchers(&mut h),
+            Vec::<String>::new(),
+            "{p:?}"
+        );
+        for g in h.layout().groups {
+            let bar = g.bar.unwrap();
+            assert!(
+                !bar.tools
+                    .iter()
+                    .any(|t| matches!(t.action, TabAction::Changes | TabAction::Launcher)),
+                "{p:?} {:?}",
+                g.id
+            );
+        }
+    }
+    // The bars keep their own `+` and close-group.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Above);
+    let frame = h.frame();
+    for g in group_ids(&mut h) {
+        assert!(frame.button(&format!("bar-new-{}", g.0)).is_some());
+        assert!(frame
+            .button(&format!("bar-tool-{}-close-group", g.0))
+            .is_some());
+    }
+}
+
+#[test]
+fn hidden_sidebar_restores_bar_buttons() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    set_sidebar(&mut h, true);
+    let corner = *group_ids(&mut h).last().unwrap();
+    let frame = h.frame();
+    for name in TITLE_TOOLS {
+        assert!(frame.button(name).is_none(), "{name}");
+    }
+    for tool in ["changes", "launcher"] {
+        assert!(
+            frame
+                .button(&format!("bar-tool-{}-{tool}", corner.0))
+                .is_some(),
+            "{tool}"
+        );
+    }
+    // The title strip (bars at the side) gets them back too.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    assert_eq!(
+        bar_eyes_and_launchers(&mut h),
+        ["strip-tool-changes", "strip-tool-launcher"]
+    );
+    // Shown again: the title cell has them, the strip not.
+    set_sidebar(&mut h, false);
+    assert!(h.frame().button(TITLE_TOOLS[2]).is_some());
+    assert_eq!(bar_eyes_and_launchers(&mut h), Vec::<String>::new());
+}
+
+#[test]
+fn drag_region_excludes_title_tools() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let cell = h.layout().frame.title_cell;
+    let frame = h.frame();
+    let tools: Vec<Rect> = TITLE_TOOLS
+        .iter()
+        .map(|n| frame.button(n).unwrap().1)
+        .collect();
+    for d in &frame.drag {
+        for t in &tools {
+            assert!(!overlaps(*d, *t), "drag {d:?} covers {t:?}");
+        }
+    }
+    // The room between the toggle and the eye still drags the window.
+    let toggle = frame.button("sidebar-toggle").unwrap().1;
+    let gap = pos2((toggle.max.x + tools[0].min.x) / 2.0, cell.center().y);
+    assert!(
+        frame.drag.iter().any(|d| d.contains(gap)),
+        "{gap:?} drags: {:?}",
+        frame.drag
+    );
+    // So does the room right of the `+`.
+    let right = pos2((tools[2].max.x + cell.max.x - 1.0) / 2.0, cell.center().y);
+    assert!(frame.drag.iter().any(|d| d.contains(right)), "{right:?}");
+}
+
+#[test]
+fn plus_opens_new_tab_in_focused_group() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    // The second group (focused after the split), not the fallback `GroupId(1)`.
+    let second = group_ids(&mut h)[1];
+    assert_eq!(focused_group(&mut h), second);
+    assert_ne!(second, GroupId(1));
+    let plus = h.button(TITLE_TOOLS[2]);
+    h.click_rect(plus);
+    assert!(h.core(|c| c.launcher.is_some()), "the launcher opened");
+    assert_eq!(
+        h.core(|c| c.launcher_group),
+        Some(second),
+        "in the focused group"
+    );
+    // The ⌘ opens the launcher too (window-wide).
+    h.keys("escape");
+    assert!(h.core(|c| c.launcher.is_none()));
+    let launcher = h.button(TITLE_TOOLS[1]);
+    h.click_rect(launcher);
+    assert!(h.core(|c| c.launcher.is_some()), "⌘ opens the launcher");
 }

@@ -357,7 +357,7 @@ fn welcome_reports_protocol_and_build() {
             build,
             pid,
         } => {
-            assert_eq!(protocol, 6);
+            assert_eq!(protocol, 7);
             assert!(!build.is_empty());
             assert_eq!(pid, d.pid());
         }
@@ -439,7 +439,7 @@ fn protocol_mismatch_is_rejected() {
         DaemonMsg::Error { req, message } => {
             assert_eq!(req, None);
             assert!(message.contains("protocol mismatch"), "{message}");
-            assert!(message.contains("daemon 6, client 999"), "{message}");
+            assert!(message.contains("daemon 7, client 999"), "{message}");
         }
         other => panic!("expected Error, got {other:?}"),
     }
@@ -544,6 +544,283 @@ fn spawn_list_kill() {
         matches!(m, DaemonMsg::Removed { session } if *session == id).then_some(())
     });
     assert!(c.list().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// P4: prompt jumps
+
+impl Client {
+    /// Every message that arrives before the answer to a `List` sent now (the connection's
+    /// replies are in order, so anything a frame sent earlier caused is among them).
+    fn until_list(&mut self) -> Vec<DaemonMsg> {
+        let req = self.req();
+        self.send(ClientMsg::List { req });
+        let mut seen = Vec::new();
+        self.wait_for("Sessions", |m| match m {
+            DaemonMsg::Sessions { req: r, .. } if *r == req => Some(()),
+            other => {
+                seen.push(other.clone());
+                None
+            }
+        });
+        seen
+    }
+}
+
+/// `JumpPrompt` has no answer: an unknown, parked or mark-less session is ignored (no `Error`,
+/// no screen), and the session is untouched.
+#[test]
+fn jump_prompt_unknown_session_is_ignored() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    c.wait_screen(id, "first screen", |_| true);
+    c.until_list();
+    for (session, dir) in [(id + 1000, -1), (id + 1000, 1), (id, -1), (id, 1)] {
+        c.send(ClientMsg::JumpPrompt { session, dir });
+    }
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            DaemonMsg::Error { .. } | DaemonMsg::Screen { .. } | DaemonMsg::Removed { .. }
+        )),
+        "a jump that went nowhere must stay silent: {seen:?}"
+    );
+    assert!(c
+        .drain(Duration::from_millis(300))
+        .iter()
+        .all(|m| !matches!(m, DaemonMsg::Error { .. } | DaemonMsg::Screen { .. })));
+    let list = c.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+}
+
+/// `JumpPrompt` scrolls the session to its OSC 133 prompt marks, and every attached client
+/// gets the moved screen (the daemon broadcasts `Dirty`). Needs the term-side marks (P3).
+#[test]
+fn jump_prompt_moves_viewport_end_to_end() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let mut other = d.client();
+    let id = c.spawn(
+        sh("printf '\\033]133;A\\007MARK-ONE\\n'; seq 1 100; \
+            printf '\\033]133;A\\007MARK-TWO\\n'; seq 101 200; exec sleep 1000"),
+        SIZE,
+    );
+    c.attach(id);
+    other.attach(id);
+    let live = |s: &Screen| s.display_offset == 0 && screen_text(s).contains("200");
+    c.wait_screen(id, "all output", live);
+    other.wait_screen(id, "all output", live);
+    let top_is = |mark: &'static str| move |s: &Screen| row_text(s, 0) == mark;
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    c.wait_screen(id, "MARK-TWO at the top", top_is("MARK-TWO"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-TWO"));
+    assert!(c.screen(id).unwrap().display_offset > 0);
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    c.wait_screen(id, "MARK-ONE at the top", top_is("MARK-ONE"));
+    other.wait_screen(id, "the other client follows", top_is("MARK-ONE"));
+
+    // Nothing above the first mark: no screen, no error.
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: -1,
+    });
+    let seen = c.until_list();
+    assert!(
+        !seen.iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(row_text(c.screen(id).unwrap(), 0), "MARK-ONE");
+
+    c.send(ClientMsg::JumpPrompt {
+        session: id,
+        dir: 1,
+    });
+    c.wait_screen(id, "back to MARK-TWO", top_is("MARK-TWO"));
+    c.send(ClientMsg::Kill { session: id });
+}
+
+// ---------------------------------------------------------------------------------------
+// R4: parking for Undo Close
+
+impl Client {
+    fn park(&mut self, id: SessionId, ttl_secs: u32) -> Result<(), String> {
+        let req = self.req();
+        self.send(ClientMsg::Park {
+            req,
+            session: id,
+            ttl_secs,
+        });
+        self.wait_for("Park answer", |m| match m {
+            DaemonMsg::Parked { req: r, session } if *r == req => {
+                assert_eq!(*session, id);
+                Some(Ok(()))
+            }
+            DaemonMsg::Error {
+                req: Some(r),
+                message,
+            } if *r == req => Some(Err(message.clone())),
+            _ => None,
+        })
+    }
+
+    /// Unpark; `Ok` with the frames seen up to `Unparked` (inclusive).
+    fn unpark(&mut self, id: SessionId) -> Result<Vec<DaemonMsg>, String> {
+        let req = self.req();
+        self.send(ClientMsg::Unpark { req, session: id });
+        let mut seen = Vec::new();
+        self.wait_for("Unpark answer", |m| {
+            seen.push(m.clone());
+            match m {
+                DaemonMsg::Unparked { req: r, .. } if *r == req => Some(Ok(())),
+                DaemonMsg::Error {
+                    req: Some(r),
+                    message,
+                } if *r == req => Some(Err(message.clone())),
+                _ => None,
+            }
+        })?;
+        Ok(seen)
+    }
+}
+
+#[test]
+fn parked_session_killed_at_deadline() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("parked.pid");
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > \"{}\"; exec sleep 1000",
+            file.display()
+        )),
+        SIZE,
+    );
+    let pid = read_pid_file(&file);
+    c.park(id, 1).expect("park");
+    let parked = Instant::now();
+    assert!(pid_alive(pid), "parked session keeps running");
+    assert!(c.list().is_empty(), "parked session is not listed");
+    while pid_alive(pid) {
+        assert!(
+            // ttl + two ticks + the kill grace.
+            parked.elapsed() <= Duration::from_millis(2500),
+            "parked session outlived its 1 s deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = c.unpark(id).unwrap_err();
+    assert_eq!(err, twenty2nd_proto::no_such_session(id));
+}
+
+#[test]
+fn unpark_restores_info_and_screen() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let mut other = d.client();
+    let id = c.spawn(spec("/bin/cat", &[], "/w"), SIZE);
+    c.attach(id);
+    other.attach(id);
+    c.input(id, "before\r");
+    c.wait_screen(id, "before", |s| screen_text(s).contains("before"));
+    other.wait_screen(id, "before (other)", |s| screen_text(s).contains("before"));
+
+    c.park(id, 30).expect("park");
+    other.wait_for("Removed on the other connection", |m| match m {
+        DaemonMsg::Removed { session } if *session == id => Some(()),
+        _ => None,
+    });
+    assert!(other.list().is_empty(), "hidden from every client");
+    // Detached: attach and input are refused while parked.
+    other.attach(id);
+    other.wait_for("attach refused", |m| match m {
+        DaemonMsg::Error { req: None, message } => {
+            assert_eq!(*message, twenty2nd_proto::no_such_session(id));
+            Some(())
+        }
+        _ => None,
+    });
+    // Retried park answers the same.
+    c.park(id, 30).expect("park again");
+
+    let seen = c.unpark(id).expect("unpark");
+    let info_at = seen
+        .iter()
+        .position(|m| matches!(m, DaemonMsg::Info { info } if info.id == id))
+        .expect("Info before Unparked");
+    assert!(info_at < seen.len() - 1);
+    assert!(!seen[info_at..]
+        .iter()
+        .any(|m| matches!(m, DaemonMsg::Removed { session } if *session == id)));
+    assert_eq!(c.list().iter().map(|s| s.id).collect::<Vec<_>>(), vec![id]);
+    other.wait_for("Info on the other connection", |m| match m {
+        DaemonMsg::Info { info } if info.id == id => Some(()),
+        _ => None,
+    });
+    // A fresh client attaching sees what was on screen before the park, and input works.
+    let mut fresh = d.client();
+    fresh.attach(id);
+    fresh.wait_screen(id, "screen kept", |s| screen_text(s).contains("before"));
+    c.attach(id);
+    c.input(id, "after\r");
+    fresh.wait_screen(id, "after", |s| screen_text(s).contains("after"));
+}
+
+#[test]
+fn kill_of_parked_session_is_answered() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let file = d.home.path().join("k.pid");
+    let id = c.spawn(
+        sh(&format!(
+            "echo $$ > \"{}\"; exec sleep 1000",
+            file.display()
+        )),
+        SIZE,
+    );
+    let pid = read_pid_file(&file);
+    c.park(id, 60).expect("park");
+    let req = c.req();
+    c.send(ClientMsg::KillReq { req, session: id });
+    c.wait_for("Killed", |m| match m {
+        DaemonMsg::Killed { req: r, session } if *r == req && *session == id => Some(()),
+        DaemonMsg::Error {
+            req: Some(r),
+            message,
+        } if *r == req => panic!("{message}"),
+        _ => None,
+    });
+    assert!(!pid_alive(pid));
+    assert_eq!(
+        c.unpark(id).unwrap_err(),
+        twenty2nd_proto::no_such_session(id)
+    );
+}
+
+#[test]
+fn exited_session_park_is_refused_on_the_wire() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(sh("exit 0"), SIZE);
+    let start = Instant::now();
+    while c.list().iter().all(|s| s.exit.is_none()) {
+        assert!(start.elapsed() < TIMEOUT, "never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = c.park(id, 30).unwrap_err();
+    assert!(err.contains("exited"), "{err}");
+    assert_eq!(c.list().len(), 1);
 }
 
 #[test]
@@ -913,4 +1190,629 @@ fn status_change_sent_once() {
         .filter(|m| matches!(m, DaemonMsg::Info { info } if info.id == id))
         .collect();
     assert!(infos.is_empty(), "duplicate Info frames: {infos:?}");
+}
+
+/// A connection whose first frame is `HookReport` (sent by the client helper the hook uses) is
+/// accepted on `daemon.sock`, gets nothing back and is closed; it never becomes a client, and
+/// the daemon goes on serving. A raw `HookReport` reads back as a clean close with no bytes.
+#[test]
+fn hello_less_hook_frame_is_accepted_only_as_first_frame() {
+    use twenty2nd_proto::{HookReportBody, HookToken};
+    let d = Daemon::start();
+    let token = HookToken::from_bytes([1; 16]);
+    twenty2nd_client::hook::send_report(
+        &d.paths().socket(),
+        &token,
+        "state=working",
+        Duration::from_secs(1),
+    )
+    .expect("hook report sent");
+
+    let mut s = UnixStream::connect(d.paths().socket()).expect("connect");
+    write_frame(
+        &mut s,
+        &ClientMsg::HookReport {
+            token,
+            report: HookReportBody::new("state=done").unwrap(),
+        },
+    )
+    .expect("hook frame");
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert!(
+        matches!(
+            read_frame::<DaemonMsg>(&mut s, MAX_FRAME),
+            Err(twenty2nd_proto::frame::FrameError::Closed)
+        ),
+        "no Welcome, no reply, then closed"
+    );
+
+    // Any other first frame is still refused.
+    let mut s = UnixStream::connect(d.paths().socket()).expect("connect");
+    write_frame(&mut s, &ClientMsg::List { req: 1 }).expect("list");
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    match read_frame::<DaemonMsg>(&mut s, MAX_FRAME).expect("error frame") {
+        DaemonMsg::Error { req: None, message } => assert_eq!(message, "expected Hello"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    // After `Hello`, a `HookReport` is refused and the client connection stays usable.
+    let mut c = d.client();
+    c.send(ClientMsg::HookReport {
+        token,
+        report: HookReportBody::new("state=done").unwrap(),
+    });
+    c.wait_for("hook refusal", |m| match m {
+        DaemonMsg::Error { req: None, message } if message.contains("first frame") => Some(()),
+        _ => None,
+    });
+    assert!(c.list().is_empty());
+}
+
+/// Run `22nd-daemon hook <args>` with `stdin` and exactly the given hook env (the inherited
+/// `TWENTY2ND_HOOK_*` are removed). Returns (status, stdout, stderr, wall time).
+fn run_hook(
+    args: &[&str],
+    stdin: &[u8],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> (ExitStatus, Vec<u8>, Vec<u8>, Duration) {
+    use std::io::Write;
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    // A data root that must never be created: the hook touches nothing on disk.
+    let home = temp_home();
+    let root = home.path().join("never");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_22nd-daemon"));
+    cmd.arg("hook")
+        .args(args)
+        .env("TWENTY2ND_HOME", &root)
+        .env_remove(HOOK_SOCKET_ENV)
+        .env_remove(HOOK_TOKEN_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let start = Instant::now();
+    let mut child = cmd.spawn().expect("spawn hook");
+    // The hook always reads or drains stdin to its end: the whole write must succeed (an agent
+    // would see EPIPE otherwise).
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("the hook took the whole event");
+    let out = child.wait_with_output().expect("hook output");
+    let took = start.elapsed();
+    assert!(!root.exists(), "the hook created the data root");
+    (out.status, out.stdout, out.stderr, took)
+}
+
+fn assert_silent_zero(
+    what: &str,
+    (status, out, err, took): (ExitStatus, Vec<u8>, Vec<u8>, Duration),
+) {
+    assert!(status.success(), "{what}: status {status:?}");
+    assert!(out.is_empty(), "{what}: stdout {out:?}");
+    assert!(err.is_empty(), "{what}: stderr {err:?}");
+    assert!(took < Duration::from_secs(1), "{what}: took {took:?}");
+}
+
+#[test]
+fn hook_subcommand_is_silent_and_exits_zero() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let token = twenty2nd_proto::HookToken::from_bytes([7; 16]).to_hex();
+    let dir = temp_home();
+    let missing = dir.path().join("no-daemon.sock");
+    let event = br#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#;
+    let full_env = [
+        (HOOK_SOCKET_ENV, missing.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&token)),
+    ];
+
+    assert_silent_zero(
+        "no env, garbage",
+        run_hook(&["claude"], b"\x00garbage\xff", &[]),
+    );
+    assert_silent_zero("no env, event", run_hook(&["claude"], event, &[]));
+    assert_silent_zero("no args", run_hook(&[], event, &full_env));
+    assert_silent_zero("unknown tool", run_hook(&["vim"], event, &full_env));
+    assert_silent_zero(
+        "garbage, daemon down",
+        run_hook(&["claude"], b"\x00garbage\xff", &full_env),
+    );
+    assert_silent_zero(
+        "event, daemon down",
+        run_hook(&["claude"], event, &full_env),
+    );
+    assert_silent_zero(
+        "oversized stdin",
+        run_hook(&["claude"], &vec![b' '; 200_000], &full_env),
+    );
+    assert_silent_zero(
+        "codex, daemon down",
+        run_hook(
+            &["codex", r#"{"type":"agent-turn-complete"}"#],
+            b"",
+            &full_env,
+        ),
+    );
+    let bad_token = [
+        (HOOK_SOCKET_ENV, missing.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new("not-a-token")),
+    ];
+    assert_silent_zero("bad token", run_hook(&["claude"], event, &bad_token));
+}
+
+#[test]
+fn hook_subcommand_sends_one_report_frame() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    use twenty2nd_proto::HookToken;
+    use twenty2nd_term::program::{parse_report, BlockKind, ProgramState, Report};
+
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let token = HookToken::from_bytes([0xa5; 16]);
+    let hex = token.to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    let receive = |listener: &UnixListener| {
+        let (mut s, _) = listener.accept().expect("accept");
+        // macOS refuses socket options (EINVAL) once the peer has closed; the hook has exited
+        // by now, so its frame is already buffered and the read cannot hang.
+        let _ = s.set_read_timeout(Some(TIMEOUT));
+        let msg = read_frame::<ClientMsg>(&mut s, MAX_FRAME).expect("hook frame");
+        assert!(
+            matches!(
+                read_frame::<ClientMsg>(&mut s, MAX_FRAME),
+                Err(twenty2nd_proto::frame::FrameError::Closed)
+            ),
+            "exactly one frame, then closed"
+        );
+        match msg {
+            ClientMsg::HookReport { token: got, report } => {
+                assert_eq!(got, token);
+                parse_report(report.as_str()).expect("report parses")
+            }
+            other => panic!("expected HookReport, got {other:?}"),
+        }
+    };
+
+    let (status, out, err, took) = run_hook(
+        &["claude"],
+        br#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        &env,
+    );
+    assert_silent_zero("claude permission", (status, out, err, took));
+    match receive(&listener) {
+        Report::Set(rec) => {
+            assert_eq!(rec.state, ProgramState::Blocked);
+            assert_eq!(rec.kind, Some(BlockKind::Permission));
+            assert_eq!(rec.app.as_deref(), Some("claude"));
+            assert_eq!(rec.msg.as_deref(), Some("Allow Bash?"));
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // The optional event argument names the event; Codex reads its JSON from argv.
+    assert_silent_zero(
+        "claude event arg",
+        run_hook(&["claude", "SessionEnd"], b"{}", &env),
+    );
+    assert_eq!(receive(&listener), Report::Clear { id: None });
+    assert_silent_zero(
+        "codex notify",
+        run_hook(
+            &["codex", r#"{"type":"agent-turn-complete","thread-id":"t"}"#],
+            b"",
+            &env,
+        ),
+    );
+    match receive(&listener) {
+        Report::Set(rec) => {
+            assert_eq!(rec.state, ProgramState::Done);
+            assert_eq!(rec.app.as_deref(), Some("codex"));
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // An event that reports nothing (idle_prompt) never connects.
+    assert_silent_zero(
+        "idle prompt",
+        run_hook(
+            &["claude"],
+            br#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"m"}"#,
+            &env,
+        ),
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "idle_prompt must not connect");
+}
+
+#[test]
+fn hook_subcommand_reports_to_a_running_daemon() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let d = Daemon::start();
+    let socket = d.paths().socket();
+    let hex = twenty2nd_proto::HookToken::from_bytes([3; 16]).to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, socket.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    assert_silent_zero(
+        "real daemon",
+        run_hook(&["claude"], br#"{"hook_event_name":"Stop"}"#, &env),
+    );
+    // The daemon is unaffected and still serves clients.
+    assert!(d.client().list().is_empty());
+}
+
+#[test]
+fn hook_subcommand_drains_a_large_event() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    // A PostToolUse with a tool response far larger than a pipe buffer and the parse cap.
+    let event = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"{}"}}"#,
+        "x".repeat(200_000)
+    );
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    let env = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+    ];
+    assert_silent_zero("200 KB, env", run_hook(&["claude"], event.as_bytes(), &env));
+    // Over the parse cap: drained, but nothing is reported.
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an oversized event must not report"
+    );
+    assert_silent_zero(
+        "200 KB, no env",
+        run_hook(&["claude"], event.as_bytes(), &[]),
+    );
+    let bad = [
+        (HOOK_SOCKET_ENV, sock.as_os_str()),
+        (HOOK_TOKEN_ENV, std::ffi::OsStr::new("zz")),
+    ];
+    assert_silent_zero(
+        "200 KB, bad token",
+        run_hook(&["claude"], event.as_bytes(), &bad),
+    );
+    assert_silent_zero("200 KB, no args", run_hook(&[], event.as_bytes(), &env));
+    assert_silent_zero(
+        "200 KB, codex",
+        run_hook(&["codex", r#"{"type":"x"}"#], event.as_bytes(), &env),
+    );
+}
+
+#[test]
+fn hook_subcommand_gives_up_on_stdin_that_never_ends() {
+    use std::io::Write;
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let sock = dir.path().join("hook.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for env in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_22nd-daemon"));
+        cmd.args(["hook", "claude"])
+            .env("TWENTY2ND_HOME", dir.path().join("never"))
+            .env_remove(HOOK_SOCKET_ENV)
+            .env_remove(HOOK_TOKEN_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if env {
+            cmd.env(HOOK_SOCKET_ENV, &sock).env(HOOK_TOKEN_ENV, &hex);
+        }
+        let start = Instant::now();
+        let mut child = cmd.spawn().expect("spawn hook");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(br#"{"hook_event_name":"Stop""#)
+            .expect("partial event");
+        // Keep stdin open: the hook must give up on its own.
+        let status = wait_exit(&mut child, Duration::from_secs(5)).expect("hook exits");
+        let took = start.elapsed();
+        drop(stdin);
+        let out = child.wait_with_output().expect("output");
+        assert!(status.success(), "env {env}: {status:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "env {env}");
+        // The hook gives stdin 700 ms (about 0.70 s alone); the slack is process start under
+        // parallel test load. The budget is 1 s plus start.
+        assert!(
+            took < Duration::from_millis(1500),
+            "env {env}: took {took:?}"
+        );
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "an unfinished event must not report"
+    );
+    assert!(!dir.path().join("never").exists());
+}
+
+#[test]
+fn hook_subcommand_with_a_non_socket_path_is_silent() {
+    use twenty2nd_proto::hook::{HOOK_SOCKET_ENV, HOOK_TOKEN_ENV};
+    let dir = temp_home();
+    let file = dir.path().join("plain-file");
+    std::fs::write(&file, b"not a socket").unwrap();
+    let hex = twenty2nd_proto::HookToken::from_bytes([9; 16]).to_hex();
+    for path in [file.as_path(), dir.path()] {
+        let env = [
+            (HOOK_SOCKET_ENV, path.as_os_str()),
+            (HOOK_TOKEN_ENV, std::ffi::OsStr::new(&hex)),
+        ];
+        assert_silent_zero(
+            "non-socket",
+            run_hook(&["claude"], br#"{"hook_event_name":"Stop"}"#, &env),
+        );
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+}
+
+// ---------------------------------------------------------------------------------------
+// S7: program reports and notices
+
+/// A session that asked for hooks (`TWENTY2ND_AGENT_HOOKS` in its env) has the hook socket
+/// and token in its environment; print them so the test can play the hook.
+fn hooked_session(c: &mut Client) -> (SessionId, String, String) {
+    let mut s =
+        sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET]\"; echo \"T=[$TWENTY2ND_HOOK_TOKEN]\"; exec cat");
+    s.command.env.push((
+        "TWENTY2ND_AGENT_HOOKS".into(),
+        "/x/claude-settings.json".into(),
+    ));
+    let id = c.spawn(s, SIZE);
+    c.attach(id);
+    c.wait_screen(id, "token printed", |s| row_text(s, 1).ends_with(']'));
+    let scr = c.screen(id).unwrap();
+    let field = |row: usize| {
+        let t = row_text(scr, row);
+        t[3..t.len() - 1].to_owned()
+    };
+    (id, field(0), field(1))
+}
+
+fn wait_report(c: &mut Client, id: SessionId) -> twenty2nd_proto::SessionReport {
+    c.wait_for("Report", |m| match m {
+        DaemonMsg::Report { session, report } if *session == id => Some(report.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn client_sees_report_after_attach_and_change() {
+    use twenty2nd_client::hook::send_report;
+    use twenty2nd_proto::{BlockKind, HookToken, ProgramState};
+
+    let d = Daemon::start();
+    let mut a = d.client();
+    let (id, socket, hex) = hooked_session(&mut a);
+    assert_eq!(PathBuf::from(&socket), d.paths().socket());
+    let token = HookToken::from_hex(&hex).expect("32 hex digits");
+
+    // A session that did not ask for hooks gets neither variable.
+    let plain = a.spawn(
+        sh("echo \"S=[$TWENTY2ND_HOOK_SOCKET] T=[$TWENTY2ND_HOOK_TOKEN]\"; exec cat"),
+        SIZE,
+    );
+    a.attach(plain);
+    a.wait_screen(plain, "plain env", |s| row_text(s, 0) == "S=[] T=[]");
+
+    // Change: the hook's report reaches the attached client.
+    send_report(
+        socket.as_ref(),
+        &token,
+        "state=working:app=claude",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let r = wait_report(&mut a, id);
+    let p = r.program.expect("program");
+    assert_eq!(p.state, ProgramState::Working);
+    assert_eq!(p.app.as_deref(), Some("claude"));
+
+    // Attach: a second client gets the latest report at once, after it knows the session.
+    let mut b = d.client();
+    let listed = b.list();
+    assert!(listed.iter().any(|s| s.id == id));
+    b.attach(id);
+    assert_eq!(
+        wait_report(&mut b, id).program.map(|p| p.state),
+        Some(ProgramState::Working)
+    );
+
+    // A third client that only lists, never attaches: reports go to every client.
+    let mut lister = d.client();
+    assert!(lister.list().iter().any(|s| s.id == id));
+
+    // Another change reaches all three.
+    send_report(
+        socket.as_ref(),
+        &token,
+        "state=blocked:kind=permission:msg=QWxsb3cgQmFzaD8=",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    for c in [&mut a, &mut b, &mut lister] {
+        // An earlier report may still be in flight (a report is the latest when it was sent).
+        let p = c.wait_for("Blocked report", |m| match m {
+            DaemonMsg::Report { session, report } if *session == id => report
+                .program
+                .clone()
+                .filter(|p| p.state == ProgramState::Blocked),
+            _ => None,
+        });
+        assert_eq!(p.kind, Some(BlockKind::Permission));
+        assert_eq!(p.msg.as_deref(), Some("Allow Bash?"));
+    }
+
+    // A wrong token changes nothing.
+    send_report(
+        socket.as_ref(),
+        &HookToken::from_bytes([7; 16]),
+        "state=done",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let stray = a.drain(Duration::from_millis(600));
+    assert!(
+        !stray
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::Report { session, .. } if *session == id)),
+        "{stray:?}"
+    );
+    assert_eq!(a.list().len(), 2);
+}
+
+/// S9 end to end: a real daemon spawns a shell that asked for hooks (`TWENTY2ND_AGENT_HOOKS`);
+/// `claude` there is 22nd's shim, which puts `--settings <claude-settings.json>` first; the fake
+/// agent runs the settings file's own hook command (`22nd-daemon hook claude`) with each event
+/// on stdin, and the client sees Working, then Blocked (permission), then Done. Temp data root
+/// and HOME only; nothing reads or writes the owner's `~/.claude`.
+#[test]
+fn shim_hooks_reach_the_client_working_blocked_done() {
+    use twenty2nd_accounts::hooks::{claude_settings_path, install_hooks};
+    use twenty2nd_accounts::shim::install_shims;
+    use twenty2nd_accounts::Layout;
+    use twenty2nd_proto::{BlockKind, ProgramState};
+
+    let d = Daemon::start();
+    let layout = Layout::new(d.paths().root);
+    install_shims(&layout).unwrap();
+    let hook_exe = PathBuf::from(env!("CARGO_BIN_EXE_22nd-daemon"));
+    install_hooks(&layout, &hook_exe).unwrap();
+
+    let dir = tmp_dir();
+    let real = dir.path().join("real");
+    let go = dir.path().join("go");
+    let home = dir.path().join("home");
+    for p in [&real, &go, &home] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    // The fake agent: checks the shim's flag, then plays Claude Code running the settings
+    // file's hook command for three events, each once the test saw the previous report.
+    let agent = real.join("claude");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+[ "$1" = --settings ] && [ -f "$2" ] || { echo "NO-SETTINGS"; exec cat; }
+echo "ARG1=$1"
+cmd=$(/usr/bin/sed -n 's/^ *"command": "\(.*\)",$/\1/p' "$2" | /usr/bin/head -n 1)
+step() {
+  printf '%s' "$2" | eval "$cmd"
+  echo "SENT-$1"
+  while [ ! -e "$GO/$1" ]; do sleep 0.05; done
+}
+step 1 '{"hook_event_name":"UserPromptSubmit","session_id":"s"}'
+step 2 '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{}}'
+step 3 '{"hook_event_name":"Stop"}'
+echo "AGENT-DONE"
+exec cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = sh("claude");
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        layout.bin_dir().display(),
+        real.display()
+    );
+    let settings = claude_settings_path(&layout).display().to_string();
+    s.command.env.extend([
+        ("PATH".to_owned(), path),
+        ("HOME".to_owned(), home.display().to_string()),
+        ("GO".to_owned(), go.display().to_string()),
+        ("TWENTY2ND_AGENT_HOOKS".to_owned(), settings),
+    ]);
+    s.command.env_remove.extend([
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "TWENTY2ND_CLAUDE_ACCOUNT".to_owned(),
+    ]);
+
+    let mut c = d.client();
+    let id = c.spawn(s, SIZE);
+    c.attach(id);
+    c.wait_screen(id, "the shim added --settings", |scr| {
+        let t = screen_text(scr);
+        assert!(!t.contains("NO-SETTINGS"), "{t}");
+        t.contains("ARG1=--settings")
+    });
+
+    let wait_state = |c: &mut Client, want: ProgramState| {
+        c.wait_for("hook report", |m| match m {
+            DaemonMsg::Report { session, report } if *session == id => {
+                report.program.clone().filter(|p| p.state == want)
+            }
+            _ => None,
+        })
+    };
+    let p = wait_state(&mut c, ProgramState::Working);
+    assert_eq!(p.app.as_deref(), Some("claude"));
+    std::fs::write(go.join("1"), b"").unwrap();
+    let p = wait_state(&mut c, ProgramState::Blocked);
+    assert_eq!(p.kind, Some(BlockKind::Permission));
+    assert_eq!(p.msg.as_deref(), Some("Allow Bash?"));
+    std::fs::write(go.join("2"), b"").unwrap();
+    wait_state(&mut c, ProgramState::Done);
+    std::fs::write(go.join("3"), b"").unwrap();
+    c.wait_screen(id, "agent finished", |scr| {
+        screen_text(scr).contains("AGENT-DONE")
+    });
+    // The hook printed nothing into the terminal, and no owner config appeared.
+    let text = screen_text(c.screen(id).unwrap());
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        [
+            "ARG1=--settings",
+            "SENT-1",
+            "SENT-2",
+            "SENT-3",
+            "AGENT-DONE"
+        ],
+        "{text}"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+}
+
+/// Terminal-scanned reports and notices (OSC 7501 / 9) reach clients, bounded.
+#[test]
+fn terminal_report_and_notices_reach_client_bounded() {
+    use twenty2nd_proto::ProgramState;
+
+    let d = Daemon::start();
+    let mut c = d.client();
+    let id = c.spawn(
+        sh("printf '\\033]7501;state=working\\033\\\\'; \
+            i=0; while [ $i -lt 20 ]; do printf '\\033]9;n%s\\007' $i; i=$((i+1)); done; \
+            exec cat"),
+        SIZE,
+    );
+    c.attach(id);
+    let msgs = c.drain(Duration::from_secs(2));
+    let working = msgs.iter().any(|m| {
+        matches!(m, DaemonMsg::Report { session, report }
+            if *session == id
+                && report.program.as_ref().map(|p| p.state) == Some(ProgramState::Working))
+    });
+    assert!(working, "no Working report: {msgs:?}");
+    let notices = msgs
+        .iter()
+        .filter(|m| matches!(m, DaemonMsg::Notice { session, .. } if *session == id))
+        .count();
+    // The session keeps at most 8, a connection queues at most 8.
+    assert!((1..=8).contains(&notices), "{notices}");
 }

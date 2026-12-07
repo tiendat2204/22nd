@@ -15,6 +15,7 @@ use twenty2nd_design::status::AgentState;
 use crate::accounts::view::{picker_rows, selected_label, ToolState};
 use crate::commands::{hint, Command, Platform, LISTED};
 use crate::geom::Rect;
+use crate::prefs::actions::SettingAction;
 use crate::workspace::panes::PaneId;
 
 /// Popup width.
@@ -43,6 +44,8 @@ pub enum Target {
     },
     Worktree(PathBuf),
     Command(Command),
+    /// A setting change (the full palette's SETTINGS rows; P1 adds the actions).
+    Setting(SettingAction),
 }
 
 /// What the view should do about a pick.
@@ -65,6 +68,8 @@ pub enum Section {
     Tabs,
     Worktrees,
     Commands,
+    /// The full palette's setting actions (after COMMANDS).
+    Settings,
 }
 
 impl Section {
@@ -74,6 +79,7 @@ impl Section {
             Section::Tabs => "TABS",
             Section::Worktrees => "WORKTREES",
             Section::Commands => "COMMANDS",
+            Section::Settings => "SETTINGS",
         }
     }
 }
@@ -205,8 +211,12 @@ fn command_icon(c: Command) -> Icon {
 
 /// Every app command as a launcher entry.
 pub fn command_entries() -> Vec<Entry> {
-    LISTED
-        .iter()
+    command_entries_of(LISTED)
+}
+
+/// The commands of `list` (labels as given) as launcher entries.
+pub fn command_entries_of(list: &[(Command, &str)]) -> Vec<Entry> {
+    list.iter()
         .map(|&(c, label)| Entry {
             target: Target::Command(c),
             icon: command_icon(c),
@@ -245,13 +255,61 @@ pub fn quick_entries(input: &Input) -> Vec<Entry> {
     out
 }
 
-/// The rows for `query`. Empty: the quick-open list alone. Otherwise each section's best
-/// matches, best first, in the order QUICK OPEN, TABS, WORKTREES, COMMANDS.
+/// What the launcher lists beyond today's quick-open launcher (the full palette).
+#[derive(Debug, Clone)]
+pub struct RowsOptions {
+    /// The COMMANDS section's commands ([`LISTED`]; the full palette: `PALETTE`).
+    pub commands: &'static [(Command, &'static str)],
+    /// The SETTINGS section's entries (`prefs::actions::setting_entries`; empty: no section).
+    pub settings: Vec<Entry>,
+    /// Tabs that need the owner come first: an empty query lists them under QUICK OPEN, and a
+    /// query breaks score ties by status (Wait, Error, Done, the rest).
+    pub status_first: bool,
+}
+
+impl Default for RowsOptions {
+    /// Today's launcher.
+    fn default() -> Self {
+        RowsOptions {
+            commands: LISTED,
+            settings: Vec::new(),
+            status_first: false,
+        }
+    }
+}
+
+/// Where a tab's state sorts when tabs needing the owner come first: Wait, Error, Done, then
+/// the rest (`None`: it does not need the owner).
+fn needs_you(state: Option<AgentState>) -> Option<u8> {
+    match state? {
+        AgentState::Wait => Some(0),
+        AgentState::Error => Some(1),
+        AgentState::Done => Some(2),
+        AgentState::Run | AgentState::Idle | AgentState::Unknown => None,
+    }
+}
+
+/// The rows for `query` in today's launcher: [`rows_with`] and [`RowsOptions::default`].
 pub fn rows(query: &str, input: &Input) -> Vec<Row> {
+    rows_with(query, input, &RowsOptions::default())
+}
+
+/// The rows for `query`. Empty: the quick-open list, then (`status_first`) up to
+/// [`PER_SECTION`] tabs in state Wait, Error or Done, in that order. Otherwise each section's
+/// best matches, best first (`status_first`: a tie goes to the tab needing the owner more), in
+/// the order QUICK OPEN, TABS, WORKTREES, COMMANDS, SETTINGS.
+pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
     let query = query.trim();
     let tool_of = |e: &Entry| match e.target {
         Target::Quick(Quick::Agent(t)) => Some(t),
         _ => None,
+    };
+    let rank = |e: &Entry| {
+        if o.status_first {
+            needs_you(e.state).unwrap_or(u8::MAX)
+        } else {
+            0
+        }
     };
     let mut out = Vec::new();
     if query.is_empty() {
@@ -262,6 +320,20 @@ pub fn rows(query: &str, input: &Input) -> Vec<Row> {
                 score: 0,
                 entry,
             });
+        }
+        if o.status_first {
+            let mut tabs: Vec<(u8, &Entry)> = input
+                .tabs
+                .iter()
+                .filter_map(|e| Some((needs_you(e.state)?, e)))
+                .collect();
+            tabs.sort_by_key(|&(r, _)| r);
+            out.extend(tabs.into_iter().take(PER_SECTION).map(|(_, e)| Row {
+                section: Section::Tabs,
+                tool: None,
+                score: 0,
+                entry: e.clone(),
+            }));
         }
         return out;
     }
@@ -278,13 +350,14 @@ pub fn rows(query: &str, input: &Input) -> Vec<Row> {
                 })
             })
             .collect();
-        hits.sort_by_key(|r| std::cmp::Reverse(r.score));
+        hits.sort_by_key(|r| (std::cmp::Reverse(r.score), rank(&r.entry)));
         out.extend(hits.into_iter().take(PER_SECTION));
     };
     section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
     section(Section::Tabs, input.tabs.clone(), 0);
     section(Section::Worktrees, input.worktrees.clone(), 0);
-    section(Section::Commands, command_entries(), 0);
+    section(Section::Commands, command_entries_of(o.commands), 0);
+    section(Section::Settings, o.settings.clone(), 0);
     out
 }
 
@@ -635,6 +708,7 @@ mod tests {
             Section::Tabs => 1,
             Section::Worktrees => 2,
             Section::Commands => 3,
+            Section::Settings => 4,
         });
         assert_eq!(sections, sorted);
         // Within TABS the better match comes first.
@@ -811,5 +885,242 @@ mod tests {
         l.rank(&rows(l.query(), &input));
         assert_eq!(l.selected(), 0);
         assert_eq!(l.accept(&[], &input), None);
+    }
+
+    // Full palette (P1).
+
+    /// Today's `rows`, frozen before `rows_with` existed: the default options must equal it.
+    fn rows_today(query: &str, input: &Input) -> Vec<Row> {
+        let query = query.trim();
+        let tool_of = |e: &Entry| match e.target {
+            Target::Quick(Quick::Agent(t)) => Some(t),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if query.is_empty() {
+            for entry in quick_entries(input) {
+                out.push(Row {
+                    section: Section::QuickOpen,
+                    tool: tool_of(&entry),
+                    score: 0,
+                    entry,
+                });
+            }
+            return out;
+        }
+        let mut section = |s: Section, entries: Vec<Entry>, penalty: i32| {
+            let mut hits: Vec<Row> = entries
+                .into_iter()
+                .filter_map(|e| {
+                    let score = score_entry(query, &e.label, &e.detail)? - penalty;
+                    Some(Row {
+                        section: s,
+                        tool: tool_of(&e),
+                        score,
+                        entry: e,
+                    })
+                })
+                .collect();
+            hits.sort_by_key(|r| std::cmp::Reverse(r.score));
+            out.extend(hits.into_iter().take(PER_SECTION));
+        };
+        section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
+        section(Section::Tabs, input.tabs.clone(), 0);
+        section(Section::Worktrees, input.worktrees.clone(), 0);
+        section(Section::Commands, command_entries(), 0);
+        out
+    }
+
+    #[test]
+    fn rows_default_equals_today() {
+        let o = RowsOptions::default();
+        assert!(o.settings.is_empty() && !o.status_first);
+        assert_eq!(o.commands, LISTED);
+        let mut with_states = tools_input();
+        with_states.tabs[0].state = Some(AgentState::Done);
+        with_states.tabs[1].state = Some(AgentState::Wait);
+        let queries = [
+            "",
+            " ",
+            "x",
+            "feature",
+            "main",
+            "split group",
+            "settings",
+            "terminal text",
+            "qqqqzzzz",
+            "claude",
+            "c",
+            "new",
+            "app",
+            "codex",
+            "undo",
+            "pane header",
+        ];
+        for input in [input(), tools_input(), with_states] {
+            for q in queries {
+                assert_eq!(rows_with(q, &input, &o), rows_today(q, &input), "{q:?}");
+                assert_eq!(rows(q, &input), rows_today(q, &input), "{q:?}");
+            }
+        }
+        // Every test above runs through `rows`, which is `rows_with` with the defaults; no
+        // GPUI-only command, setting or status-first tab shows.
+        for q in ["undo close", "activity", "prompt", "navigate", "toggle"] {
+            assert!(rows(q, &input()).iter().all(|r| !matches!(
+                r.entry.target,
+                Target::Setting(_)
+            ) && !matches!(
+                r.entry.target,
+                Target::Command(c) if crate::commands::GPUI_ONLY.contains(&c)
+            )));
+        }
+    }
+
+    fn tab(pane: u64, label: &str, state: Option<AgentState>) -> Entry {
+        Entry {
+            state,
+            ..entry(
+                Target::Tab {
+                    worktree: "/r/app".into(),
+                    pane: PaneId(pane),
+                },
+                label,
+                "app:main",
+            )
+        }
+    }
+
+    fn status_input() -> Input {
+        Input {
+            tabs: vec![
+                tab(1, "agent", Some(AgentState::Done)),
+                tab(2, "agent", Some(AgentState::Run)),
+                tab(3, "agent", Some(AgentState::Error)),
+                tab(4, "agent", None),
+                tab(5, "agent", Some(AgentState::Wait)),
+                tab(6, "agent", Some(AgentState::Idle)),
+            ],
+            worktrees: Vec::new(),
+            tools: Vec::new(),
+        }
+    }
+
+    fn panes(rows: &[Row]) -> Vec<u64> {
+        rows.iter()
+            .filter_map(|r| match r.entry.target {
+                Target::Tab { pane, .. } => Some(pane.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn palette() -> RowsOptions {
+        RowsOptions {
+            commands: crate::commands::PALETTE,
+            settings: crate::prefs::actions::setting_entries(&Default::default()),
+            status_first: true,
+        }
+    }
+
+    #[test]
+    fn empty_query_lists_needs_you_tabs_first() {
+        let r = rows_with("", &status_input(), &palette());
+        assert_eq!(r[0].entry.target, Target::Quick(Quick::Terminal));
+        assert_eq!(r[0].section, Section::QuickOpen);
+        // Wait, then Error, then Done; running, idle and plain tabs are not listed.
+        assert_eq!(panes(&r), [5, 3, 1]);
+        assert!(r[1..].iter().all(|r| r.section == Section::Tabs));
+        assert_eq!(best(&r), 0, "Enter still opens a terminal");
+        // At most PER_SECTION, the most urgent kept.
+        let many = Input {
+            tabs: (0..10)
+                .map(|i| {
+                    let s = if i < 3 {
+                        AgentState::Done
+                    } else {
+                        AgentState::Wait
+                    };
+                    tab(i, "agent", Some(s))
+                })
+                .collect(),
+            ..Input::default()
+        };
+        let r = rows_with("", &many, &palette());
+        assert_eq!(panes(&r), [3, 4, 5, 6, 7, 8]);
+        // Without status_first, the empty query is today's.
+        let o = RowsOptions {
+            status_first: false,
+            ..palette()
+        };
+        assert!(panes(&rows_with("", &status_input(), &o)).is_empty());
+    }
+
+    #[test]
+    fn ties_break_by_status() {
+        // Six tabs with the same label: equal scores.
+        let r = rows_with("agent", &status_input(), &palette());
+        assert_eq!(panes(&r), [5, 3, 1, 2, 4, 6]);
+        assert_eq!(r[best(&r)].entry.target, r[0].entry.target);
+        // A better match still wins over a needing tab.
+        let mut input = status_input();
+        input.tabs[1].label = "agent-x".to_owned();
+        input.tabs[3].label = "agents".to_owned();
+        input.tabs[0].label = "the agent".to_owned();
+        let r = rows_with("agent", &input, &palette());
+        let order = panes(&r);
+        assert_eq!(
+            &order[..3],
+            [5, 3, 6],
+            "equal labels: Wait, Error, then the rest"
+        );
+        // Off: ties keep the input order.
+        let o = RowsOptions {
+            status_first: false,
+            ..palette()
+        };
+        assert_eq!(
+            panes(&rows_with("agent", &status_input(), &o)),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn palette_lists_gpui_only_commands() {
+        let o = palette();
+        for &c in crate::commands::GPUI_ONLY {
+            let label = crate::commands::PALETTE
+                .iter()
+                .find(|(p, _)| *p == c)
+                .map(|(_, l)| *l)
+                .unwrap();
+            let r = rows_with(label, &input(), &o);
+            assert!(
+                r.iter().any(|r| r.section == Section::Commands
+                    && r.entry.target == Target::Command(c)),
+                "{c:?} ({label})"
+            );
+        }
+        assert_eq!(
+            command_entries_of(crate::commands::PALETTE).len(),
+            crate::commands::PALETTE.len()
+        );
+    }
+
+    #[test]
+    fn settings_section_comes_last() {
+        assert_eq!(Section::Settings.title(), "SETTINGS");
+        let r = rows_with("pane header", &input(), &palette());
+        let settings: Vec<&str> = r
+            .iter()
+            .filter(|r| r.section == Section::Settings)
+            .map(|r| r.entry.label.as_str())
+            .collect();
+        assert!(settings.contains(&"Pane header: On hover"), "{settings:?}");
+        let last_other = r.iter().rposition(|r| r.section != Section::Settings);
+        let first_setting = r.iter().position(|r| r.section == Section::Settings);
+        assert!(last_other < first_setting);
+        // Toggle rows are found by the setting's name.
+        let r = rows_with("status on tabs", &input(), &palette());
+        assert!(r.iter().any(|r| r.entry.label == "Toggle status on tabs"));
     }
 }

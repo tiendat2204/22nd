@@ -30,6 +30,15 @@ Get the latest build from **[Releases](https://github.com/tiendat2204/22nd/relea
 - **Accounts (⌘,).** Several Claude and Codex logins side by side, selected per new session through shims on `PATH`; `~/.claude` and `~/.codex` are not edited. Shows quota per account (see the note below).
 - **Notifications and keep-awake.** A macOS notification when an agent finishes or waits on you (only while 22nd or that tab is not in front), and the Mac stays awake while an agent runs. Both have switches in the status line.
 
+The macOS build (gpui) also has:
+
+- **Agent status on tabs.** Claude reports Working, Blocked and Done through 22nd's own hooks, which the shim passes to `claude` as `--settings` (`~/.claude` is not edited). Any program can report its state with OSC 7501. A blocked agent's question ("Allow …?") becomes its tab title; an error gets a red mark and progress a small pie. Codex reports Done once you opt in under Accounts. Hook status and Install / Repair are in Accounts.
+- **Activity (⌘.).** Swaps the sidebar list for the tabs that need you: blocked, error, done, then working. Enter or a click opens the pane.
+- **Notifications that open their pane, Dock badge, sounds.** In the app bundle, a click on a notification opens the pane that raised it. Settings → Notifications sets, per state (Working, Blocked, Error, Done), whether it shows on the tab, notifies, counts in the Dock badge and plays a sound (sounds are off by default). Notifications that programs send (OSC 9 / 777) can pass through for agent tabs or all tabs.
+- **Undo Close (⇧⌘T).** A closed pane or tab keeps running for 30 s (Settings → Interface → Undo close) and comes back in its place with the same session.
+- **Layout rebuild.** After the daemon restarts or the Mac reboots, groups, tabs and splits come back with a fresh shell in each pane's last directory. Agents need restarting.
+- **Palette, prompt jumps, back / forward.** The launcher also changes settings ("Toggle status on tabs") and lists the tabs that need you first. ⌘↑ / ⌘↓ jump between shell prompts (zsh only). ⌥⌘[ / ⌥⌘] go back and forward through the panes you focused.
+
 | | |
 |---|---|
 | ![Launcher](docs/screens/launcher.png) | ![Find](docs/screens/find-bar.png) |
@@ -100,6 +109,8 @@ scripts/bundle.sh                    # writes target/bundle/22nd.app
 scripts/bundle.sh --install          # also copies it to /Applications (replaces only a 22nd bundle)
 ```
 
+Bundling needs the libghostty-vt prefix, because the bundled daemon links libghostty-vt (Ghostty, MIT) statically. Run `scripts/ghostty/build-libghostty-vt.sh` once per Mac first. It downloads the pinned Zig and libghostty-vt tarballs, checks them, and builds into `~/.cache/22nd-ghostty/vt-<version>` (about 18 MB; it needs 2 GiB free while it builds). `GHOSTTY_VT_PREFIX` points elsewhere. Without the prefix, `bundle.sh` stops and names that script.
+
 Because the bundle is not notarised, a downloaded copy needs right-click, Open the first time. Options for `bundle.sh`: `--frontend egui|gpui`, `--out DIR`, `--install-dir DIR`, `--no-sign`, `--bin-dir DIR`, `--icon FILE`.
 
 ### The gpui frontend (macOS daily build)
@@ -127,6 +138,13 @@ Options:
 - If the daemon cannot be reached, the app never falls back on its own: it shows an error band with Retry and "Run without daemon (terminals close when the app quits)".
 - `TWENTY2ND_HOME=/tmp/some-dir` uses another data root instead of `~/Library/Application Support/22nd/`. Keep it short: the socket path must fit in 104 bytes.
 - Scrollback: 5000 lines per terminal by default. `TWENTY2ND_SCROLLBACK_LINES=N` (0 to 100000) in the environment the daemon starts with overrides it.
+- Terminal engine (macOS): the bundled daemon runs new terminals on libghostty-vt. `TWENTY2ND_ENGINE=alacritty` in the environment the daemon starts with falls back to alacritty. Running terminals keep the engine they started with. For the app opened from Finder or the Dock:
+  1. Run `launchctl setenv TWENTY2ND_ENGINE alacritty`.
+  2. Quit 22nd.
+  3. Stop the running daemon with `pkill -x 22nd-daemon`. Its terminals end, and the layout comes back with fresh shells.
+  4. Reopen 22nd.
+
+  `launchctl unsetenv TWENTY2ND_ENGINE`, followed by the same restart, switches back. The setting does not survive a reboot. Windows always uses alacritty.
 - `TWENTY2ND_SCHEME=light|dark|auto` picks 22nd Light, 22nd Dark, or the system appearance (`auto`, the default). A temporary override until the Settings window chooses the scheme.
 
 ## Status

@@ -37,3 +37,9 @@ pub mod app_icon;
 pub mod glass;
 #[cfg(target_os = "macos")]
 pub mod glass_mac;
+// Rex adopt (A2 scaffold; G1, G3, G7, G8 fill them).
+pub mod activity_view;
+pub mod notify_mac;
+pub mod sound;
+pub mod tab_status;
+pub mod title_tools;

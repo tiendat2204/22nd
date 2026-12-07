@@ -25,6 +25,8 @@ pub enum PaneStatus {
     /// The agent stopped while the pane was unfocused; cleared once the pane is focused.
     Done,
     Idle,
+    /// The program reported an error (gpui only: needs `Features::program_status`).
+    Error,
 }
 
 impl From<PaneStatus> for Option<MarkKind> {
@@ -35,27 +37,30 @@ impl From<PaneStatus> for Option<MarkKind> {
             PaneStatus::Waiting => Some(MarkKind::Waiting),
             PaneStatus::Done => Some(MarkKind::Done),
             PaneStatus::Idle => Some(MarkKind::Idle),
+            PaneStatus::Error => Some(MarkKind::Error),
         }
     }
 }
 
 impl PaneStatus {
-    /// A tab capsule shows a mark for it: Running, Waiting or Done (not Idle or no agent).
+    /// A tab capsule shows a mark for it: Running, Waiting, Error or Done (not Idle or no
+    /// agent).
     pub fn shows_mark(self) -> bool {
         matches!(
             self,
-            PaneStatus::Running | PaneStatus::Waiting | PaneStatus::Done
+            PaneStatus::Running | PaneStatus::Waiting | PaneStatus::Error | PaneStatus::Done
         )
     }
 
-    /// Higher is more urgent: Waiting > Running > Done > Idle > None.
+    /// Higher is more urgent: Waiting > Error > Running > Done > Idle > None.
     fn urgency(self) -> u8 {
         match self {
             PaneStatus::None => 0,
             PaneStatus::Idle => 1,
             PaneStatus::Done => 2,
             PaneStatus::Running => 3,
-            PaneStatus::Waiting => 4,
+            PaneStatus::Error => 4,
+            PaneStatus::Waiting => 5,
         }
     }
 }
@@ -143,6 +148,27 @@ mod tests {
     }
     fn quiet() -> AgentStatus {
         st(AgentState::Waiting, false)
+    }
+
+    #[test]
+    fn error_is_more_urgent_than_running() {
+        use PaneStatus as P;
+        assert_eq!(most_urgent([P::Running, P::Error, P::Done]), P::Error);
+        assert_eq!(most_urgent([P::Error, P::Waiting]), P::Waiting);
+        assert_eq!(most_urgent([P::Idle, P::Error, P::None]), P::Error);
+        let order = [P::None, P::Idle, P::Done, P::Running, P::Error, P::Waiting];
+        for w in order.windows(2) {
+            assert!(w[0].urgency() < w[1].urgency(), "{:?} < {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn error_maps_to_error_mark() {
+        assert_eq!(
+            Option::<MarkKind>::from(PaneStatus::Error),
+            Some(MarkKind::Error)
+        );
+        assert!(PaneStatus::Error.shows_mark());
     }
 
     #[test]

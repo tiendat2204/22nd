@@ -3,22 +3,21 @@
 //! with a fake port over pipes.
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::Term;
 use anyhow::Context;
 
+use crate::engine::{new_engine, EngineKind, TermEngine};
 use crate::osc::{OscScanner, ShellState};
-use crate::screen::{self, Screen, Size};
+use crate::program::{ProgramView, TermNotice};
+use crate::screen::{Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::session::{
-    lock, normalize, parse_loop_with, spawn_thread, Dims, EventHook, EventProxy, Exit, Parts,
-    TermEvent, Wakeup, WriterMsg,
+    lock, normalize, parse_loop_with, spawn_thread, EventHook, Exit, Parts, PreScan, TermEvent,
+    Wakeup, WriterMsg,
 };
 
 #[cfg(windows)]
@@ -151,7 +150,7 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
     pid.and_then(|p| i32::try_from(p).ok())
 }
 
-/// A child on a [`PtyPort`], parsed into an alacritty `Term`.
+/// A child on a [`PtyPort`], parsed by a [`TermEngine`].
 ///
 /// Threads: `22nd-pty-reader` (blocking read -> bounded channel, [`READ_QUEUE_CHUNKS`]),
 /// `22nd-pty-parser` ([`OscScanner`] then the shared parse loop), `22nd-pty-writer` (owns the
@@ -164,8 +163,10 @@ fn pid_i32(pid: Option<u32>) -> Option<i32> {
 /// the child or a pipe read never ends: on Windows that closes the job, which kills the tree.
 #[doc(hidden)]
 pub struct PortSession<P: PtyPort> {
-    term: Arc<Mutex<Term<EventProxy>>>,
-    scrolled: Arc<AtomicU64>,
+    /// The emulator; it also keeps the rows-scrolled count.
+    term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     port: Arc<P>,
     pid: Option<i32>,
     input: Sender<WriterMsg>,
@@ -182,31 +183,30 @@ pub struct PortSession<P: PtyPort> {
 impl<P: PtyPort> PortSession<P> {
     /// Run the session on `port`, whose child was just spawned at `size` (clamped as on Unix).
     /// On error the port is terminated and closed, as on drop.
+    ///
+    /// Always alacritty: Ghostty is macOS only (owner decision 2), so a port session never
+    /// asks [`engine_for_new_sessions`](crate::engine_for_new_sessions).
     pub(crate) fn start(mut port: P, size: Size) -> anyhow::Result<Self> {
         let size = normalize(size);
         let split = port.split().context("split pty port");
         let pid = pid_i32(port.pid());
         let port = Arc::new(port);
-        let parts = match Parts::new(|proxy| {
-            Ok((
-                Term::new(crate::term_config(), &Dims::from(size), proxy),
-                None,
-            ))
-        }) {
-            Ok(parts) => parts,
-            Err(e) => {
-                // The pipes first: nothing drains the output now, and with the read end closed
-                // a pseudoconsole's final frame cannot block its close.
-                drop(split);
-                reap(port.as_ref(), None);
-                return Err(e);
-            }
-        };
-        let history = lock(&parts.term).grid().history_size() as u64;
+        let parts =
+            match Parts::new(|proxy| Ok((new_engine(EngineKind::Alacritty, size, proxy)?, None))) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    // The pipes first: nothing drains the output now, and with the read end closed
+                    // a pseudoconsole's final frame cannot block its close.
+                    drop(split);
+                    reap(port.as_ref(), None);
+                    return Err(e);
+                }
+            };
         // Built before any thread starts: an early return drops it, and `Drop` cleans up
         // whatever was started.
+        let engine = lock(&parts.term).kind();
         let mut session = PortSession {
-            scrolled: Arc::new(AtomicU64::new(history)),
+            engine,
             term: parts.term,
             port,
             pid,
@@ -230,12 +230,11 @@ impl<P: PtyPort> PortSession<P> {
 
         let term = Arc::clone(&session.term);
         let wakeup = Arc::clone(&session.wakeup);
-        let scrolled = Arc::clone(&session.scrolled);
         let shell = Arc::clone(&session.shell);
         spawn_thread("22nd-pty-parser", move || {
             let mut scanner = OscScanner::new();
             let mut marks = Vec::new();
-            parse_loop_with(chunk_rx, term, wakeup, scrolled, |chunk| {
+            let scan = PreScan(|chunk: &[u8]| {
                 scanner.feed(chunk, &mut marks);
                 if !marks.is_empty() {
                     let mut shell = lock(&shell);
@@ -244,6 +243,7 @@ impl<P: PtyPort> PortSession<P> {
                     }
                 }
             });
+            parse_loop_with(chunk_rx, term, wakeup, scan);
         })?;
 
         let on_exit = OnExit {
@@ -273,18 +273,18 @@ impl<P: PtyPort> PortSession<P> {
     /// Resize both the emulator grid and the pseudoconsole. `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        lock(&self.term).resize(Dims::from(size));
+        lock(&self.term).resize(size);
         self.port.resize(size).context("resize pty")
     }
 
     /// Snapshot of the visible viewport.
     pub fn screen(&self) -> Screen {
-        screen::snapshot(&lock(&self.term))
+        lock(&self.term).snapshot()
     }
 
     /// Scroll the viewport through history; positive moves up (older output).
     pub fn scroll(&self, lines: i32) {
-        lock(&self.term).scroll_display(Scroll::Delta(lines));
+        lock(&self.term).scroll_display(lines);
     }
 
     /// Search the visible screen and scrollback; see [`crate::search`].
@@ -299,32 +299,29 @@ impl<P: PtyPort> PortSession<P> {
         opts: SearchOpts,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Vec<Match>, u64)> {
-        search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
+        search::search_term_until(&self.term, query, opts, cancelled)
     }
 
-    /// Rows ever scrolled into history; see `Session::scrolled_rows`.
+    /// Rows ever scrolled into history, as the screen shows them; see `Session::scrolled_rows`.
     pub fn scrolled_rows(&self) -> u64 {
-        self.scrolled.load(Ordering::SeqCst)
+        lock(&self.term).shown_rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size).
     pub fn history_size(&self) -> usize {
-        lock(&self.term).grid().history_size()
+        lock(&self.term).history_size()
     }
 
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
-        search::scroll_term_to(&mut lock(&self.term), line);
+        lock(&self.term).scroll_to(line);
     }
 
     /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (
-            screen::snapshot(&term),
-            self.scrolled.load(Ordering::SeqCst),
-        )
+        (term.snapshot(), term.shown_rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
@@ -332,8 +329,8 @@ impl<P: PtyPort> PortSession<P> {
     /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
     pub fn scroll_to_since(&self, line: i32, base: u32) {
         let mut term = lock(&self.term);
-        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
-        search::scroll_term_to(&mut term, line);
+        let line = search::line_now(line, base, term.rows_scrolled());
+        term.scroll_to(line);
     }
 
     /// How the child ended, once the waiter has seen it exit.
@@ -361,9 +358,45 @@ impl<P: PtyPort> PortSession<P> {
         lock(&self.shell).clone()
     }
 
-    /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
-    /// must not block, must not call back into this session, and must never cause the session
-    /// to be dropped.
+    /// The program status folded from the OSC 7501 / 9;4 records (scaffold: `None` until the
+    /// records are kept).
+    pub fn program(&self) -> Option<ProgramView> {
+        None
+    }
+
+    /// Last OSC 7 directory reported by the shell.
+    pub fn cwd(&self) -> Option<String> {
+        self.shell_state().cwd
+    }
+
+    /// Notices (OSC 9 / 777) queued since the last call, oldest first.
+    pub fn take_notices(&self) -> Vec<TermNotice> {
+        Vec::new()
+    }
+
+    /// Bumped whenever [`program`](Self::program) or [`cwd`](Self::cwd) changes.
+    pub fn report_gen(&self) -> u64 {
+        0
+    }
+
+    /// Drop live records (idle, working, blocked), as when the program exits: for a foreground
+    /// program that ended without a prompt mark.
+    pub fn drop_live_records(&self) {}
+
+    /// Scroll to the previous (`dir < 0`) or next prompt mark; `true` when the viewport moved.
+    pub fn jump_prompt(&self, _dir: i8) -> bool {
+        false
+    }
+
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
+    /// must not block, must not call back into this session (in particular nothing that reads
+    /// the engine, such as [`screen`](Self::screen) or [`scrolled_rows`](Self::scrolled_rows):
+    /// that would deadlock), and must never cause the session to be dropped.
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }
@@ -454,10 +487,11 @@ impl<P: PtyPort> Drop for OnExit<P> {
 /// when every sender is gone, or once the pipe stops accepting writes.
 fn write_loop(mut w: impl Write, input: Receiver<WriterMsg>) {
     for msg in input {
-        let WriterMsg::Bytes(bytes) = msg else {
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
             return;
         };
-        if w.write_all(&bytes).and_then(|()| w.flush()).is_err() {
+        if w.write_all(bytes).and_then(|()| w.flush()).is_err() {
             return;
         }
     }

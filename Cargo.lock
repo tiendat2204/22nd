@@ -3690,6 +3690,7 @@ dependencies = [
 name = "twenty2nd-accounts"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -3701,7 +3702,9 @@ dependencies = [
 name = "twenty2nd-agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "libc",
+ "serde_json",
  "tempfile",
  "twenty2nd-proto",
  "twenty2nd-term",
@@ -3747,6 +3750,7 @@ dependencies = [
  "anyhow",
  "libc",
  "tempfile",
+ "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
  "twenty2nd-proto",
@@ -3759,6 +3763,10 @@ version = "0.1.0"
 dependencies = [
  "resvg",
 ]
+
+[[package]]
+name = "twenty2nd-ghostty-vt-sys"
+version = "0.1.0"
 
 [[package]]
 name = "twenty2nd-git"
@@ -3806,12 +3814,14 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64",
  "libc",
  "portable-pty",
  "postcard",
  "serde",
  "serde_json",
  "tempfile",
+ "twenty2nd-ghostty-vt-sys",
  "twenty2nd-os",
  "unicode-normalization",
 ]

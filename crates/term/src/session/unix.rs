@@ -2,25 +2,25 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::Term;
 use anyhow::Context;
 use portable_pty::{native_pty_system, Child, PtySize};
 
 use super::{
-    lock, normalize, parse_loop, spawn_thread, CommandSpec, Dims, EventHook, EventProxy, Exit,
-    Parts, TermEvent, Wakeup, WriterMsg,
+    lock, normalize, parse_loop_with, spawn_thread, CommandSpec, EventHook, Exit, OscTracking,
+    Parts, TermEvent, Tracked, Wakeup, WriterMsg,
 };
-use crate::screen::{self, Screen, Size};
+use crate::engine::{new_engine, EngineKind, TermEngine};
+use crate::program::{ProgramView, TermNotice};
+use crate::screen::{Screen, Size};
 use crate::search::{self, Match, SearchOpts};
 use crate::state;
-use crate::ShellState;
+use crate::{OscScanner, ShellState};
 
 /// A session taken out of its threads for handing to another process: the PTY master, the
 /// child's pid and the serialized terminal state. Produced and consumed by
@@ -41,6 +41,10 @@ pub struct Frozen {
     /// untrimmed state would exceed [`MAX_ROLLBACK_STATE_BYTES`](crate::state::MAX_ROLLBACK_STATE_BYTES):
     /// a rollback then restores the trimmed `state`.
     pub local_state: Option<Vec<u8>>,
+    /// Why `state` is a blank screen (an envelope with no bytes, same engine) although the
+    /// session had one: its export failed. For the freezing side's log; it names what
+    /// failed, never any state contents. `adopt` ignores it.
+    pub state_error: Option<String>,
     pub exit: Option<Exit>,
     /// [`Session::leader_group_owned`] at freeze time. Once false it stays false in the
     /// adopter: the pgid may by then name an unrelated group.
@@ -266,16 +270,17 @@ impl Threads {
 /// A running child process attached to a terminal emulator.
 ///
 /// Threads: `22nd-pty-reader` polls the PTY master (and a stop pipe) and reads it,
-/// `22nd-pty-parser` feeds the output into the `Term` (and times out synchronized updates),
+/// `22nd-pty-parser` feeds the output into the engine (and times out synchronized updates),
 /// `22nd-pty-writer` owns all PTY writes. All three use their own `dup` of the master.
 ///
 /// A session is either spawned (its child is ours: exit codes are known) or adopted from a
 /// [`Frozen`] one handed over by another process (the child is not ours: exit code unknown).
 pub struct Session {
-    term: Arc<Mutex<Term<EventProxy>>>,
-    /// Rows ever scrolled into history (updated under the `term` lock by the parser; starts at
-    /// the history size, so adopted sessions start where their scrollback is).
-    scrolled: Arc<AtomicU64>,
+    /// The emulator; it also keeps the rows-scrolled count (an adopted session's starts at its
+    /// restored history size).
+    term: Arc<Mutex<Box<dyn TermEngine>>>,
+    /// `term`'s kind, read once when the session is built.
+    engine: EngineKind,
     /// Always `Some` until `freeze` moves it out.
     master: Option<OwnedFd>,
     input: Sender<WriterMsg>,
@@ -308,11 +313,26 @@ pub struct Session {
     disarmed: bool,
     /// Why the handed-over terminal state could not be restored (adopted sessions only).
     restore_error: Option<String>,
+    /// Shell marks, program records and notices from the output, kept by the parser thread.
+    /// Not handed over: a frozen session's adopter starts with none (the next prompt or report
+    /// rebuilds them).
+    tracked: Arc<Mutex<Tracked>>,
 }
 
 impl Session {
     /// Spawn `cmd` on a new PTY of `size` (clamped to at least 2x1) and start reading its output.
+    /// The terminal runs the engine [`engine_for_new_sessions`](crate::engine_for_new_sessions)
+    /// picks.
     pub fn spawn(cmd: CommandSpec, size: Size) -> anyhow::Result<Session> {
+        Session::spawn_on(cmd, size, crate::engine_for_new_sessions())
+    }
+
+    /// [`spawn`](Self::spawn) on the engine `kind`.
+    pub(crate) fn spawn_on(
+        cmd: CommandSpec,
+        size: Size,
+        kind: EngineKind,
+    ) -> anyhow::Result<Session> {
         let size = normalize(size);
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -346,12 +366,7 @@ impl Session {
         drop(pair.slave);
         drop(pair.master);
 
-        let parts = Parts::new(|proxy| {
-            Ok((
-                Term::new(crate::term_config(), &Dims::from(size), proxy),
-                None,
-            ))
-        })?;
+        let parts = Parts::new(|proxy| Ok((new_engine(kind, size, proxy)?, None)))?;
         Session::start(master, parts, Some(child), pid, None, false)
     }
 
@@ -391,27 +406,28 @@ impl Session {
         let exit = self.exited();
         let leader_group_owned = self.leader_group_owned();
         let title = self.title();
-        // Encoding in-memory grids cannot realistically fail; if it ever does, hand over a
-        // blank screen rather than lose (and kill) the child.
+        // Encoding in-memory grids cannot realistically fail; a Ghostty snapshot can (an
+        // unfinished sequence past the tracked continuation: see `engine/ghostty/state.rs`).
+        // Then a blank screen of the same engine is handed over rather than lose (and kill)
+        // the child, and the reason travels in `Frozen::state_error`. Both states are
+        // engine-tagged envelopes (state v2).
         //
         // When the wire state had to be trimmed, the untrimmed state is kept for a rollback in
         // this process, but only if it fits `MAX_ROLLBACK_STATE_BYTES` whole: its encoding is
         // not bounded by the grids (each linked cell carries its own copy of the URI), and an
         // upgrade freezes every session before the new daemon takes any. Past the cap no copy
-        // is kept and a rollback restores the trimmed state. Both exports measure before they
-        // encode, so no buffer on this path is larger than its cap.
-        let (state, local_state) = {
-            let mut term = lock(&self.term);
-            match state::export_within(&mut term, title.as_deref(), Some(state::MAX_STATE_BYTES)) {
-                Ok((state, true)) => {
-                    let cap = state::MAX_ROLLBACK_STATE_BYTES;
-                    let full = state::export_whole(&mut term, title.as_deref(), cap);
-                    (state, full.ok().flatten())
-                }
-                Ok((state, false)) => (state, None),
-                Err(_) => (Vec::new(), None),
-            }
-        };
+        // is kept and a rollback restores the trimmed state.
+        //
+        // Memory: alacritty measures before it encodes, so no buffer here is larger than its
+        // cap. Ghostty measures too, but trimming has to encode the whole snapshot once and
+        // restore it into a scratch terminal (libghostty-vt cannot encode less history), so
+        // for an over-budget Ghostty session this holds about twice its full state for a
+        // moment, one session at a time.
+        let state::Handover {
+            state,
+            local_state,
+            error: state_error,
+        } = state::handover(&mut **lock(&self.term), title.as_deref());
         self.disarmed = true;
         if let Some(child) = lock(&self.child).take() {
             // Dropping portable-pty's child would not signal it either, but it must not be
@@ -423,6 +439,7 @@ impl Session {
             pid,
             state,
             local_state,
+            state_error,
             exit,
             leader_group_owned,
         })
@@ -446,9 +463,11 @@ impl Session {
     /// adopted session that is not the child's parent reports its exit code as unknown; one
     /// that is (the process that spawned it takes it back) reaps it and reports the code.
     ///
-    /// An empty `state` starts a blank terminal of the PTY's current size. A state that cannot
-    /// be restored (other version or alacritty build, corrupt bytes) does the same: the child
-    /// is kept and the reason is available from [`Session::state_restore_error`].
+    /// An empty `state` (or an envelope with no bytes) starts a blank terminal of the PTY's
+    /// current size. A state that cannot be restored (other version, engine or alacritty
+    /// build, corrupt bytes) does the same: the child is kept and the reason is available from
+    /// [`Session::state_restore_error`]. The blank terminal runs the engine the state names
+    /// when this build has it, else alacritty.
     ///
     /// If this fails, `frozen.master` is closed: the old side must still hold its own copy
     /// (see [`Frozen`]) so the child is not hung up.
@@ -478,21 +497,26 @@ impl Session {
             pid,
             state,
             local_state,
+            state_error: _,
             exit,
             leader_group_owned,
         } = frozen;
         let state = local_state.unwrap_or(state);
+        let kind = state::engine_of(&state)
+            .filter(|k| k.available())
+            .unwrap_or(EngineKind::Alacritty);
         let blank = |fd: BorrowedFd<'_>| {
             let size = normalize(get_winsize(fd).unwrap_or(Size { cols: 80, rows: 24 }));
             Parts::new(|proxy| {
-                Ok((
-                    Term::new(crate::term_config(), &Dims::from(size), proxy),
-                    None,
-                ))
+                // A blank engine of the tagged kind cannot realistically fail; alacritty
+                // keeps the child if it ever does.
+                let engine = new_engine(kind, size, proxy.clone())
+                    .or_else(|_| new_engine(EngineKind::Alacritty, size, proxy))?;
+                Ok((engine, None))
             })
         };
         let mut restore_error = None;
-        let parts = if state.is_empty() {
+        let parts = if state::is_blank(&state) {
             blank(master.as_fd())?
         } else {
             match Parts::new(|proxy| state::import(&state, proxy)) {
@@ -554,9 +578,6 @@ impl Session {
         let hung_up = Arc::new(AtomicBool::new(false));
         let wakeup: Arc<Mutex<Option<Wakeup>>> = Arc::new(Mutex::new(None));
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
-        let scrolled = Arc::new(AtomicU64::new(
-            lock(&parts.term).grid().history_size() as u64
-        ));
 
         // If a later thread fails to start, stop the ones already running before returning.
         let writer = spawn_thread("22nd-pty-writer", {
@@ -583,20 +604,26 @@ impl Session {
             }
         })
         .inspect_err(|_| stop_writer())?;
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
         let parser = spawn_thread("22nd-pty-parser", {
             let term = Arc::clone(&parts.term);
             let wakeup = Arc::clone(&wakeup);
-            let scrolled = Arc::clone(&scrolled);
-            move || parse_loop(chunk_rx, term, wakeup, scrolled)
+            let scan = OscTracking {
+                scanner: OscScanner::new(),
+                tracked: Arc::clone(&tracked),
+                replies: parts.replies.clone(),
+            };
+            move || parse_loop_with(chunk_rx, term, wakeup, scan)
         })
         .inspect_err(|_| {
             read_stop.signal();
             stop_writer();
         })?;
 
+        let engine = lock(&parts.term).kind();
         Ok(Session {
+            engine,
             term: parts.term,
-            scrolled,
             master: Some(master),
             input: parts.input,
             child: Mutex::new(child),
@@ -623,6 +650,7 @@ impl Session {
             hook: parts.hook,
             disarmed: false,
             restore_error: None,
+            tracked,
         })
     }
 
@@ -645,19 +673,19 @@ impl Session {
     /// `size` is clamped to at least 2x1.
     pub fn resize(&self, size: Size) -> anyhow::Result<()> {
         let size = normalize(size);
-        lock(&self.term).resize(Dims::from(size));
+        lock(&self.term).resize(size);
         set_winsize(self.master_fd(), size).context("resize pty")?;
         Ok(())
     }
 
     /// Snapshot of the visible viewport.
     pub fn screen(&self) -> Screen {
-        screen::snapshot(&lock(&self.term))
+        lock(&self.term).snapshot()
     }
 
     /// Scroll the viewport through history; positive moves up (older output).
     pub fn scroll(&self, lines: i32) {
-        lock(&self.term).scroll_display(Scroll::Delta(lines));
+        lock(&self.term).scroll_display(lines);
     }
 
     /// Search the visible screen and scrollback; see [`crate::search`].
@@ -668,41 +696,40 @@ impl Session {
     /// [`search`](Self::search) that asks `cancelled` before every chunk (`None` once it says
     /// yes). Also returns the base the match lines are relative to: the rows ever scrolled
     /// into history, sampled with the first chunk, so `line + base` is a position that output
-    /// does not move, also once the scrollback is full (see [`search::advance_counted`]).
+    /// does not move, also once the scrollback is full (see [`scrolled_rows`](Self::scrolled_rows)).
     pub fn search_until(
         &self,
         query: &str,
         opts: SearchOpts,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Vec<Match>, u64)> {
-        search::search_term_until(&self.term, Some(&self.scrolled), query, opts, cancelled)
+        search::search_term_until(&self.term, query, opts, cancelled)
     }
 
     /// Rows ever scrolled into history (wraps like the `history` of a search result): it grows
     /// with output also once the scrollback is full, unlike [`history_size`](Self::history_size).
+    /// The count the [`screen`](Self::screen) shows (during a hold on Ghostty, the one kept
+    /// with the screen from before it), so a frontend can place hits on that screen.
     pub fn scrolled_rows(&self) -> u64 {
-        self.scrolled.load(Ordering::SeqCst)
+        lock(&self.term).shown_rows_scrolled()
     }
 
     /// Rows of scrollback above the live screen (capped at the scrollback size; anchor a
     /// match with the base [`search_until`](Self::search_until) returns instead).
     pub fn history_size(&self) -> usize {
-        lock(&self.term).grid().history_size()
+        lock(&self.term).history_size()
     }
 
     /// Scroll so the absolute `line` (negative = history) is visible, centred when it was not.
     pub fn scroll_to(&self, line: i32) {
-        search::scroll_term_to(&mut lock(&self.term), line);
+        lock(&self.term).scroll_to(line);
     }
 
     /// [`screen`](Self::screen) with the [`scrolled_rows`](Self::scrolled_rows) it was taken
     /// at (both under the one lock the parser holds while it adds rows).
     pub fn screen_counted(&self) -> (Screen, u64) {
         let term = lock(&self.term);
-        (
-            screen::snapshot(&term),
-            self.scrolled.load(Ordering::SeqCst),
-        )
+        (term.snapshot(), term.shown_rows_scrolled())
     }
 
     /// [`scroll_to`](Self::scroll_to) a `line` that was live-relative when
@@ -710,8 +737,8 @@ impl Session {
     /// it is moved up by the rows scrolled since, so output in flight does not shift the target.
     pub fn scroll_to_since(&self, line: i32, base: u32) {
         let mut term = lock(&self.term);
-        let line = search::line_now(line, base, self.scrolled.load(Ordering::SeqCst));
-        search::scroll_term_to(&mut term, line);
+        let line = search::line_now(line, base, term.rows_scrolled());
+        term.scroll_to(line);
     }
 
     /// How the child ended, once it has exited. For an adopted session the code is `None`:
@@ -747,6 +774,7 @@ impl Session {
             }
         }
         if was_running && exit.is_some() {
+            lock(&self.tracked).on_exit();
             // Right after the leader was reaped (or seen gone) its pid is not reused yet: if
             // its group is already empty, it is never ours again.
             if !self.pid.is_some_and(group_exists) {
@@ -803,14 +831,86 @@ impl Session {
         lock(&self.title).clone()
     }
 
-    /// Shell integration state. Unix sessions do not track it yet (it is read by the Windows
-    /// session), so this is always the default.
+    /// Shell integration state from the OSC 7 / 133 marks in the output (default until the
+    /// shell sends any; an adopted session starts from the default again).
     pub fn shell_state(&self) -> ShellState {
-        ShellState::default()
+        lock(&self.tracked).shell.clone()
     }
 
-    /// Called for bell and title changes. Runs on the parser thread under the `Term` lock: it
-    /// must not block and must not call back into this session.
+    /// The program status folded from the OSC 7501 / 9;4 records, as of the last chunk of
+    /// output; `None` when there is nothing to show.
+    pub fn program(&self) -> Option<ProgramView> {
+        lock(&self.tracked).view()
+    }
+
+    /// Last OSC 7 directory reported by the shell.
+    pub fn cwd(&self) -> Option<String> {
+        lock(&self.tracked).shell.cwd.clone()
+    }
+
+    /// Notices (OSC 9 / 777) queued since the last call, oldest first; at most
+    /// [`MAX_SESSION_NOTICES`](super::MAX_SESSION_NOTICES), the oldest dropped first.
+    pub fn take_notices(&self) -> Vec<TermNotice> {
+        lock(&self.tracked).take_notices()
+    }
+
+    /// Bumped whenever [`program`](Self::program) or [`cwd`](Self::cwd) changes (checked once
+    /// per chunk of output, and on exit or [`drop_live_records`](Self::drop_live_records)).
+    pub fn report_gen(&self) -> u64 {
+        lock(&self.tracked).gen()
+    }
+
+    /// Drop live records (idle, working, blocked), as when the program exits: for a foreground
+    /// program that ended without a prompt mark.
+    pub fn drop_live_records(&self) {
+        lock(&self.tracked).drop_live();
+    }
+
+    /// Scroll so the previous (`dir < 0`) or next (`dir > 0`) prompt mark (OSC 133;A) above
+    /// or below the viewport's top sits at the top; going forward onto a prompt on the live
+    /// screen returns to it. `true` when the viewport moved; `false` when there is no such
+    /// prompt, `dir` is 0, or the alternate screen is up. Marks are kept for the last
+    /// [`MAX_PROMPTS`](super::MAX_PROMPTS) prompts still in the scrollback.
+    pub fn jump_prompt(&self, dir: i8) -> bool {
+        let mut term = lock(&self.term);
+        let Some(view) = search::viewport(&**term) else {
+            return false;
+        };
+        let offset = {
+            let mut tracked = lock(&self.tracked);
+            tracked.marks.trim(&view);
+            tracked.marks.jump(&view, dir)
+        };
+        match offset {
+            Some(offset) => {
+                search::scroll_to_offset(&mut **term, offset);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The prompt marks kept, as lines relative to the live screen (negative = history).
+    #[cfg(test)]
+    fn prompt_lines(&self) -> Vec<i32> {
+        let term = lock(&self.term);
+        let Some(view) = search::viewport(&**term) else {
+            return Vec::new();
+        };
+        let mut tracked = lock(&self.tracked);
+        tracked.marks.trim(&view);
+        tracked.marks.rows().map(|r| view.line_of(r)).collect()
+    }
+
+    /// Which emulator runs this session (fixed when it is built; takes no lock).
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    /// Called for bell and title changes. Runs on the parser thread under the engine lock: it
+    /// must not block and must not call back into this session (in particular nothing that
+    /// reads the engine, such as [`screen`](Self::screen) or
+    /// [`scrolled_rows`](Self::scrolled_rows): that would deadlock).
     pub fn set_event_hook(&self, f: Box<dyn Fn(TermEvent) + Send + Sync>) {
         *lock(&self.hook) = Some(f);
     }
@@ -876,9 +976,9 @@ impl Drop for Session {
 /// every sender is gone, on the stop pipe, or once the PTY stops accepting writes.
 fn write_loop(fd: OwnedFd, stop: &StopPipe, input: Receiver<WriterMsg>) {
     for msg in input {
-        let bytes = match msg {
-            WriterMsg::Bytes(b) => b,
-            WriterMsg::Stop => return,
+        // A reply stays counted as pending until written (`msg` drops at the end).
+        let Some(bytes) = msg.bytes() else {
+            return;
         };
         let mut off = 0;
         while off < bytes.len() {
@@ -937,6 +1037,359 @@ fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::{BlockKind, ProgramState, QUERY_REPLY};
+    use crate::ShellPhase;
+
+    /// Generous: it only matters when the condition never comes.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn sh(script: &str) -> Session {
+        sh_in(script, None)
+    }
+
+    fn sh_in(script: &str, cwd: Option<&std::path::Path>) -> Session {
+        Session::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: cwd.map(|p| p.to_path_buf()),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .expect("spawn")
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn state(s: &Session) -> Option<ProgramState> {
+        s.program().map(|v| v.state)
+    }
+
+    #[test]
+    fn unix_shell_state_tracks_osc7_and_133() {
+        let s = sh(
+            r"printf '\033]7;file://localhost/tmp/a%%20b\007\033]133;A;aid=22nd\007\033]133;B\007'; read -r x; printf '\033]133;C\007\033]133;D;3\007'; read -r x",
+        );
+        wait_until("input phase", || s.shell_state().phase == ShellPhase::Input);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/a b"));
+        assert!(s.shell_state().integrated);
+        s.write(b"\n").unwrap();
+        wait_until("exit status", || s.shell_state().last_exit == Some(3));
+        assert_eq!(s.shell_state().phase, ShellPhase::Unknown);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/a b"));
+    }
+
+    #[test]
+    fn program_report_reaches_view() {
+        let s =
+            sh(r"printf '\033]7501;state=working:progress=40:app=claude:msg=aGk=\007'; read -r x");
+        wait_until("a report", || s.program().is_some());
+        let v = s.program().unwrap();
+        assert_eq!(v.state, ProgramState::Working);
+        assert_eq!(v.progress, Some(40));
+        assert_eq!(v.app.as_deref(), Some("claude"));
+        assert_eq!(v.msg.as_deref(), Some("hi"));
+        assert!(s.report_gen() > 0);
+    }
+
+    /// The child asks the feature query and sends a report whose `msg` decodes to a cursor
+    /// position request: it reads back exactly the feature reply, nothing from the report.
+    #[test]
+    fn only_the_feature_reply_is_written_back() {
+        let dir = tempfile::Builder::new()
+            .prefix("22nd-reply-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        // `min 0 time 50`: a read returns what is there, or nothing after 5 s of quiet, which
+        // ends `dd`.
+        let s = sh_in(
+            r"stty raw -echo min 0 time 50; printf '\033]7501;?\033\\\033]7501;state=working:msg=G1s2bg==\007'; dd bs=1 count=4096 of=R 2>/dev/null; : > done; read -r x",
+            Some(dir.path()),
+        );
+        wait_until("the child to finish reading", || {
+            dir.path().join("done").exists()
+        });
+        let got = std::fs::read(dir.path().join("R")).expect("read R");
+        assert_eq!(got, QUERY_REPLY, "{:?}", String::from_utf8_lossy(&got));
+        assert_eq!(s.program(), None, "a report with a control char is dropped");
+    }
+
+    #[test]
+    fn prompt_start_drops_working_keeps_done() {
+        let s = sh(
+            r"printf '\033]7501;state=working:id=a\007\033]7501;state=done:id=b\007'; read -r x; printf '\033]133;A\007'; read -r x",
+        );
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        s.write(b"\n").unwrap();
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+    }
+
+    #[test]
+    fn exit_drops_blocked() {
+        let s = sh(r"printf '\033]7501;state=blocked:kind=permission\007'; read -r x");
+        wait_until("blocked", || state(&s) == Some(ProgramState::Blocked));
+        assert_eq!(s.program().unwrap().kind, Some(BlockKind::Permission));
+        let gen = s.report_gen();
+        s.write(b"\n").unwrap();
+        wait_until("exit", || s.exited().is_some());
+        wait_until("no records", || s.program().is_none());
+        assert!(s.report_gen() > gen);
+    }
+
+    #[test]
+    fn exit_keeps_done() {
+        let s = sh(
+            r"printf '\033]7501;state=done:id=d\007\033]7501;state=working:id=w\007'; read -r x",
+        );
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        s.write(b"\n").unwrap();
+        wait_until("exit", || s.exited().is_some());
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+    }
+
+    #[test]
+    fn drop_live_records_is_exit_semantics() {
+        let s = sh(
+            r"printf '\033]7501;state=done:id=d\007\033]7501;state=blocked:id=w\007'; read -r x",
+        );
+        wait_until("blocked", || state(&s) == Some(ProgramState::Blocked));
+        s.drop_live_records();
+        assert_eq!(state(&s), Some(ProgramState::Done));
+        assert!(s.exited().is_none());
+    }
+
+    #[test]
+    fn notice_queue_caps_at_8() {
+        let s = sh(
+            r"i=0; while [ $i -lt 10 ]; do printf '\033]9;n%d\007' $i; i=$((i+1)); done; printf '\033]777;notify;T;B\007\033]7;file:///tmp/end\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/end"));
+        let got = s.take_notices();
+        let bodies: Vec<&str> = got.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            ["n3", "n4", "n5", "n6", "n7", "n8", "n9", "B"],
+            "the oldest are dropped"
+        );
+        assert_eq!(got[7].title.as_deref(), Some("T"));
+        assert!(s.take_notices().is_empty());
+    }
+
+    /// Sequences cut across PTY reads still apply in output order: working, then the prompt
+    /// (which ends it), then done.
+    #[test]
+    fn marks_split_across_chunks_apply_in_order() {
+        let s = sh(
+            r"printf '\033]7501;state=work'; sleep 0.3; printf 'ing\007\033]13'; sleep 0.3; printf '3;A\007\033]7501;sta'; sleep 0.3; printf 'te=done:id=b\007\033]7;file:///tmp/split\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/split"));
+        wait_until("done", || state(&s) == Some(ProgramState::Done));
+        assert_eq!(s.shell_state().phase, ShellPhase::Prompt);
+    }
+
+    /// Records, notices and shell marks are not handed over: an adopted session starts
+    /// without them.
+    #[test]
+    fn adopted_session_starts_with_empty_records() {
+        let s = sh(
+            r"printf '\033]7501;state=blocked\007\033]9;hi\007\033]7;file:///tmp/f\007'; read -r x",
+        );
+        wait_until("the marker", || s.cwd().as_deref() == Some("/tmp/f"));
+        assert_eq!(state(&s), Some(ProgramState::Blocked));
+        let frozen = s.freeze().expect("freeze");
+        let pid = frozen.pid;
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.program(), None);
+        assert_eq!(a.cwd(), None);
+        assert!(a.take_notices().is_empty());
+        assert_eq!(a.report_gen(), 0);
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    /// A Ghostty session handed over comes back on Ghostty, with its screen and title; the
+    /// state names the engine.
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    #[test]
+    fn adopted_session_keeps_engine() {
+        let s = Session::spawn_on(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r"printf '\033]2;gt\007one\r\ntwo \033[31mred\033[0m'; read -r x; printf 'got:%s' $x; read -r x".into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+            EngineKind::Ghostty,
+        )
+        .expect("spawn on ghostty");
+        assert_eq!(s.engine(), EngineKind::Ghostty);
+        let red = |s: &Session| {
+            let scr = s.screen();
+            scr.cells.iter().any(|c| c.ch == 'r') && s.title().as_deref() == Some("gt")
+        };
+        wait_until("the screen", || red(&s));
+        let before = s.screen();
+        let frozen = s.freeze().expect("freeze");
+        let pid = frozen.pid;
+        assert_eq!(state::engine_of(&frozen.state), Some(EngineKind::Ghostty));
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.state_restore_error(), None);
+        assert_eq!(a.engine(), EngineKind::Ghostty);
+        assert_eq!(a.title().as_deref(), Some("gt"));
+        assert_eq!(a.screen(), before);
+        a.write(b"yo\n").unwrap();
+        wait_until("the child's reply", || {
+            a.screen().cells.chunks(80).any(|row| {
+                row.iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .contains("got:yo")
+            })
+        });
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    /// GE9 (before `TWENTY2ND_ENGINE=ghostty` is offered): a Ghostty session works end to end
+    /// through the public session API: screen, history (scroll, search, rows-scrolled count)
+    /// and export (freeze, then adopt on Ghostty with all of it intact).
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    #[test]
+    fn ghostty_session_screen_history_and_export_work() {
+        fn row(s: &Session, r: usize) -> String {
+            let scr = s.screen();
+            let cols = scr.size.cols as usize;
+            scr.cells[r * cols..(r + 1) * cols]
+                .iter()
+                .filter(|c| !c.wide_spacer)
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        }
+        fn hits(s: &Session, q: &str) -> Vec<Match> {
+            let mut m = s.search(q, SearchOpts::default());
+            m.sort_by_key(|m| m.line);
+            m
+        }
+        let s = Session::spawn_on(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r"seq 1 200; printf '\033[31mEND\033[0m'; read -r x; printf 'got:%s' $x; read -r x"
+                        .into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+            },
+            Size { cols: 80, rows: 24 },
+            EngineKind::Ghostty,
+        )
+        .expect("spawn on ghostty");
+        assert_eq!(s.engine(), EngineKind::Ghostty);
+        let pid = s.pid().expect("pid");
+        wait_until("END", || row(&s, 23) == "END");
+
+        // Screen: the last 23 numbers, then END in red.
+        let scr = s.screen();
+        assert_eq!(row(&s, 0), "178");
+        assert_eq!(row(&s, 22), "200");
+        assert_eq!(scr.cells[23 * 80].fg, crate::palette::ANSI[1]);
+        assert_eq!(scr.display_offset, 0);
+        assert!(!scr.alt_screen);
+
+        // History: 201 rows used, 24 on screen.
+        assert_eq!(s.history_size(), 177);
+        assert_eq!(s.scrolled_rows(), 177);
+        assert_eq!(s.screen_counted().1, 177);
+        s.scroll(1000);
+        assert_eq!(s.screen().display_offset, 177);
+        assert_eq!(row(&s, 0), "1");
+        s.scroll(-1000);
+        assert_eq!(s.screen().display_offset, 0);
+        assert_eq!(row(&s, 0), "178");
+        // Search reads history rows: "42" (row 41) and "142" (row 141), 177 rows up.
+        let m = |line, col_start, col_end| Match {
+            line,
+            col_start,
+            col_end,
+            end_line: line,
+        };
+        assert_eq!(hits(&s, "42"), vec![m(-136, 0, 2), m(-36, 1, 3)]);
+        assert_eq!(hits(&s, "END"), vec![m(23, 0, 3)]);
+        s.scroll_to(-136);
+        assert!(
+            s.screen().display_offset > 0,
+            "scroll_to moved into history"
+        );
+        let before_scroll = s.screen().display_offset;
+        s.scroll(-1000);
+
+        // Export: freeze and adopt keep the engine, the screen, the history and the count.
+        let before = s.screen();
+        let frozen = s.freeze().expect("freeze");
+        assert_eq!(frozen.state_error, None);
+        assert_eq!(state::engine_of(&frozen.state), Some(EngineKind::Ghostty));
+        let a = Session::adopt(frozen).expect("adopt");
+        assert_eq!(a.state_restore_error(), None);
+        assert_eq!(a.engine(), EngineKind::Ghostty);
+        assert_eq!(a.screen(), before);
+        assert_eq!(a.history_size(), 177);
+        assert_eq!(a.scrolled_rows(), 177);
+        assert_eq!(hits(&a, "42"), vec![m(-136, 0, 2), m(-36, 1, 3)]);
+        a.scroll_to(-136);
+        assert_eq!(a.screen().display_offset, before_scroll);
+        a.scroll(-1000);
+        a.write(b"yo\n").unwrap();
+        wait_until("the child's reply", || {
+            (0..24).any(|r| row(&a, r).contains("got:yo"))
+        });
+        drop(a);
+        // SAFETY: reap our own child, which the adopted session's drop signals.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn report_gen_bumps_only_on_change() {
+        let s = sh(
+            r"read -r x; printf '\033]7501;state=working\007'; read -r x; printf '\033]7501;state=working\007\033]9;hi\007\033]133;B\007X'; read -r x; printf '\033]7;file:///tmp/g\007'; read -r x",
+        );
+        assert_eq!(s.report_gen(), 0, "nothing printed before the first line");
+        s.write(b"\n").unwrap();
+        wait_until("working", || state(&s) == Some(ProgramState::Working));
+        let g = s.report_gen();
+        assert_eq!(g, 1);
+        s.write(b"\n").unwrap();
+        wait_until("X", || s.screen().cells.iter().any(|c| c.ch == 'X'));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            s.report_gen(),
+            g,
+            "same view, a notice and a 133 mark: no bump"
+        );
+        s.write(b"\n").unwrap();
+        wait_until("cwd", || s.report_gen() == g + 1);
+        assert_eq!(s.cwd().as_deref(), Some("/tmp/g"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.report_gen(), g + 1);
+    }
 
     /// A failed `freeze` must neither signal the child nor hang up its PTY.
     #[test]
@@ -979,5 +1432,261 @@ mod tests {
         }
         assert!(!signalled, "child was signalled by a failed freeze");
         assert!(alive, "child died after a failed freeze");
+    }
+
+    /// Prompt marks (OSC 133;A) and jumps.
+    mod prompt {
+        use super::*;
+
+        /// The text of the viewport's top row.
+        fn top_text(s: &Session) -> String {
+            let screen = s.screen();
+            let cols = screen.size.cols as usize;
+            screen.cells[..cols]
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+
+        fn offset(s: &Session) -> usize {
+            s.screen().display_offset
+        }
+
+        /// Three prompts with output between them: P1, 100 lines, P2, 50 lines, P3 (waiting).
+        const THREE_PROMPTS: &str = r"printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A;aid=22nd\007P3 '; read -r x; seq 1 10; read -r x";
+
+        #[test]
+        fn prompt_marks_survive_scrolling() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            // P1 on row 0, P2 on 101, P3 on 152 (the cursor's row): 129 rows scrolled.
+            assert_eq!(s.prompt_lines(), vec![-129, -28, 23]);
+            let before = s.scrolled_rows();
+            s.write(b"\n").unwrap();
+            wait_until("more output", || s.scrolled_rows() >= before + 11);
+            assert_eq!(s.prompt_lines(), vec![-140, -39, 12]);
+        }
+
+        #[test]
+        fn jump_prev_then_next() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            // P3 is on the live screen, by the cursor: the previous prompt is P2.
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+            assert!(!s.jump_prompt(-1), "nothing above P1");
+            assert_eq!(top_text(&s), "P1");
+            assert!(s.jump_prompt(1));
+            assert_eq!(top_text(&s), "P2");
+            // P3 is on the live screen: the jump ends there.
+            assert!(s.jump_prompt(1));
+            assert_eq!(offset(&s), 0);
+            assert!(!s.jump_prompt(1), "nothing below the live screen");
+            assert!(!s.jump_prompt(0));
+        }
+
+        #[test]
+        fn no_marks_returns_false() {
+            let s = sh("seq 1 100; read -r x");
+            wait_until("output", || s.scrolled_rows() >= 77);
+            assert!(!s.jump_prompt(-1));
+            assert!(!s.jump_prompt(1));
+            assert_eq!(offset(&s), 0);
+            assert!(s.prompt_lines().is_empty());
+        }
+
+        fn size(rows: u16) -> Size {
+            Size { cols: 80, rows }
+        }
+
+        /// A shorter screen pushes rows into history (the cursor is at the bottom): marks keep
+        /// their rows, and jumps still land on them.
+        #[test]
+        fn resize_shrink_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(10)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+            assert!(s.jump_prompt(1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A taller screen pulls rows back from history.
+        #[test]
+        fn resize_grow_then_jump() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(40)).unwrap();
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn repeated_resizes_do_not_drift() {
+            let s = sh(THREE_PROMPTS);
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            for _ in 0..5 {
+                s.resize(size(10)).unwrap();
+                s.resize(size(37)).unwrap();
+                s.resize(size(3)).unwrap();
+                s.resize(size(24)).unwrap();
+            }
+            assert_eq!(s.prompt_lines(), vec![-129, -28, 23]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// A shell redraws its prompt (and sends 133;A again) after a resize: the earlier marks
+        /// stay.
+        #[test]
+        fn resize_and_resent_mark_keep_earlier_marks() {
+            let s = sh(
+                r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; while read -r x; do printf '\r\033]133;A\007P3b '; done",
+            );
+            wait_until("three marks", || s.prompt_lines().len() == 3);
+            s.resize(size(5)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the redrawn prompt", || {
+                s.screen()
+                    .cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .contains("P3b")
+            });
+            assert_eq!(s.prompt_lines(), vec![-148, -47, 4]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+        }
+
+        /// Three prompts (as [`THREE_PROMPTS`], no echo), then each line of input: enter the
+        /// alternate screen, leave it.
+        const ALT_AFTER_PROMPTS: &str = r"stty -echo; printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 50; printf '\033]133;A\007P3 '; read -r x; printf '\033[?1049hALT'; read -r x; printf '\033[?1049l'; read -r x";
+
+        /// Start [`ALT_AFTER_PROMPTS`], go to the alternate screen, resize to `rows` there and
+        /// come back.
+        fn resize_in_alt(rows: u16, marks: usize) -> Session {
+            let s = sh(ALT_AFTER_PROMPTS);
+            wait_until("the marks", || s.prompt_lines().len() == marks);
+            s.write(b"\n").unwrap();
+            wait_until("the alternate screen", || s.screen().alt_screen);
+            s.resize(size(rows)).unwrap();
+            s.write(b"\n").unwrap();
+            wait_until("the primary screen", || !s.screen().alt_screen);
+            s
+        }
+
+        /// A shorter screen while the alternate screen is up pushes the hidden primary
+        /// screen's rows into history: counted on leaving it.
+        #[test]
+        fn alt_screen_shrink_then_exit_then_jump() {
+            let s = resize_in_alt(10, 3);
+            assert_eq!(s.prompt_lines(), vec![-143, -42, 9]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        #[test]
+        fn alt_screen_grow_then_exit_then_jump() {
+            let s = resize_in_alt(40, 3);
+            assert_eq!(s.prompt_lines(), vec![-113, -12, 39]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P1");
+        }
+
+        /// With the scrollback full, how many rows a resize on the alternate screen pushed is
+        /// unknown: the marks are dropped rather than left on the wrong rows.
+        #[test]
+        fn alt_screen_resize_with_full_scrollback_clears_marks() {
+            with_scrollback_64(
+                "alt_screen_resize_with_full_scrollback_clears_marks",
+                || {
+                    // P1 is already out of the 64-row scrollback.
+                    let s = resize_in_alt(10, 2);
+                    assert!(s.prompt_lines().is_empty(), "{:?}", s.prompt_lines());
+                    assert!(!s.jump_prompt(-1));
+                    assert_eq!(offset(&s), 0);
+                },
+            );
+        }
+
+        /// The alternate screen alone (no resize) keeps the marks, also with the scrollback full.
+        #[test]
+        fn alt_screen_without_resize_keeps_marks() {
+            with_scrollback_64("alt_screen_without_resize_keeps_marks", || {
+                let s = sh(ALT_AFTER_PROMPTS);
+                wait_until("the marks", || s.prompt_lines().len() == 2);
+                s.write(b"\n").unwrap();
+                wait_until("the alternate screen", || s.screen().alt_screen);
+                s.write(b"\n").unwrap();
+                wait_until("the primary screen", || !s.screen().alt_screen);
+                assert_eq!(s.prompt_lines(), vec![-28, 23]);
+                assert!(s.jump_prompt(-1));
+                assert_eq!(top_text(&s), "P2");
+            });
+        }
+
+        /// The scrollback size is read once per process: `body` runs in a child test process
+        /// (the test `name` run again) with `TWENTY2ND_SCROLLBACK_LINES=64`. On alacritty:
+        /// these tests need a history trimmed to exactly 64 rows, and alacritty's uncounted
+        /// resize on the alternate screen; Ghostty trims whole pages.
+        fn with_scrollback_64(name: &str, body: fn()) {
+            const CHILD: &str = "TWENTY2ND_TEST_SCROLLBACK_64_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                return body();
+            }
+            let path = module_path!().split_once("::").map_or("", |(_, p)| p);
+            let name = format!("{path}::{name}");
+            let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("TWENTY2ND_SCROLLBACK_LINES", "64")
+                .env("TWENTY2ND_ENGINE", "alacritty")
+                .output()
+                .expect("run the child test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn marks_trimmed_with_scrollback() {
+            with_scrollback_64(
+                "marks_trimmed_with_scrollback",
+                marks_trimmed_with_scrollback_child,
+            );
+        }
+
+        fn marks_trimmed_with_scrollback_child() {
+            assert_eq!(crate::scrollback_lines(), 64);
+            // P1 on row 0, P2 on 101, P3 on 142: 119 rows scrolled, 64 kept, so rows from 55 on.
+            let s = sh(
+                r"printf '\033]133;A\007P1\n'; seq 1 100; printf '\033]133;A\007P2\n'; seq 1 40; printf '\033]133;A\007P3 '; read -r x",
+            );
+            wait_until("P3", || s.prompt_lines().last() == Some(&23));
+            assert_eq!(s.history_size(), 64);
+            assert_eq!(s.prompt_lines(), vec![-18, 23]);
+            assert!(s.jump_prompt(-1));
+            assert_eq!(top_text(&s), "P2");
+            assert!(!s.jump_prompt(-1), "P1 left the scrollback");
+        }
     }
 }

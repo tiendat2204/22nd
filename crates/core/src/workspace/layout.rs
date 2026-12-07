@@ -27,9 +27,31 @@ pub struct LayoutFile {
     pub epoch: Option<u64>,
     /// The sidebar is hidden (the toggle-sidebar command); `false` in older files.
     pub sidebar_hidden: bool,
+    /// Pane id → the pane's last OSC 7 directory (gpui only, with `Features::program_status`):
+    /// where a rebuilt layout starts each shell. Absent in older files and never written
+    /// empty, so older builds ignore it and the egui app's files are unchanged. A malformed
+    /// value loads as an empty map (`lenient_pane_cwd`), never failing the whole layout.
+    /// S8 prunes it to live leaf ids.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "lenient_pane_cwd"
+    )]
+    pub pane_cwd: BTreeMap<u64, PathBuf>,
     /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
     #[serde(skip)]
     pub keep_newer_file: bool,
+}
+
+/// `pane_cwd` as saved, or empty when it is not a map of pane ids to paths: losing the
+/// directories only costs a rebuild its starting dirs, while a parse error would drop the
+/// whole layout.
+fn lenient_pane_cwd<'de, D>(d: D) -> Result<BTreeMap<u64, PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl Default for LayoutFile {
@@ -42,6 +64,7 @@ impl Default for LayoutFile {
             next_pane: 1,
             epoch: None,
             sidebar_hidden: false,
+            pane_cwd: BTreeMap::new(),
             keep_newer_file: false,
         }
     }
@@ -251,6 +274,51 @@ mod tests {
         assert!(l.sidebar_hidden);
         save(&path, &l).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn layout_pane_cwd_is_optional() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        // A v2 file without the key loads with an empty map and is not given one on save.
+        let fixture = include_bytes!("../../tests/fixtures/layout-v2.json");
+        assert!(!std::str::from_utf8(fixture).unwrap().contains("pane_cwd"));
+        std::fs::write(&path, fixture).unwrap();
+        let l = load(&path);
+        assert!(l.pane_cwd.is_empty());
+        save(&path, &l).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), fixture);
+        // A filled map is written and read back.
+        let mut l = sample();
+        l.pane_cwd.insert(1, "/a/src".into());
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("pane_cwd"), "{text}");
+        assert_eq!(load(&path).pane_cwd, l.pane_cwd);
+    }
+
+    /// A malformed `pane_cwd` (wrong type, a non-numeric key, a non-path value) loads as an
+    /// empty map; the rest of the layout is kept.
+    #[test]
+    fn malformed_pane_cwd_loads_empty_and_keeps_layout() {
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        let good = serde_json::to_value(sample()).unwrap();
+        for bad in [
+            serde_json::json!(5),
+            serde_json::json!("x"),
+            serde_json::json!([1, 2]),
+            serde_json::json!({"one": "/a"}),
+            serde_json::json!({"1": 7}),
+        ] {
+            let mut v = good.clone();
+            v["pane_cwd"] = bad.clone();
+            std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+            let l = load(&path);
+            assert!(l.pane_cwd.is_empty(), "{bad}");
+            assert_eq!(l.worktrees, sample().worktrees, "{bad}");
+            assert_eq!(l.epoch, Some(0xfeed), "{bad}");
+        }
     }
 
     #[test]

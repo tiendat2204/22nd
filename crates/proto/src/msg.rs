@@ -5,6 +5,7 @@
 //! Postcard encodes enum variants by index and struct fields by position, with no names. So:
 //! - `ClientMsg::Hello` and `ClientMsg::Takeover` must stay variants 0 and 1 with their current
 //!   fields: they are the first frame any daemon reads, from clients of any version.
+//!   `ClientMsg::HookReport` (17) is the only other first frame a daemon accepts.
 //! - `DaemonMsg::Welcome` (index 0) and `DaemonMsg::Error` (index 6) keep their index and
 //!   layout: an old daemon answers a newer client with one of them.
 //! - Any other change to `ClientMsg`/`DaemonMsg` (new variant in the middle, reordered or
@@ -26,16 +27,24 @@
 //!
 //! # Debug output
 //!
-//! `Debug` never shows input bytes, argv, env values or handoff state: `{msg:?}` is safe to
-//! log. `ClientMsg::Input` and `HandoffMsg::Session` print only byte counts; `SpawnSpec`
-//! delegates to `CommandSpec`'s redacting `Debug`.
+//! `Debug` never shows input bytes, argv, env values, handoff state or program text: `{msg:?}`
+//! is safe to log. `ClientMsg::Input` and `HandoffMsg::Session` print only byte counts;
+//! `SpawnSpec` delegates to `CommandSpec`'s redacting `Debug`; the `title` / `msg` / `body` of
+//! `DaemonMsg::Report` / `Notice` print as lengths (`twenty2nd_term::program`);
+//! `ClientMsg::HookReport` hides its token and prints the report's length.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+/// The program-status types carried by `DaemonMsg::Report` / `Notice`, re-exported so wire
+/// users need only this crate.
+pub use twenty2nd_term::program::{
+    BlockKind, ProgramState, ProgramView, Progress94, SessionReport, TermNotice,
+};
 use twenty2nd_term::{CommandSpec, Exit, Match, Size};
 
 use crate::diff::ScreenUpdate;
+pub use crate::hook::{HookReportBody, HookToken};
 
 /// Version of `ClientMsg`/`DaemonMsg`; checked in `Hello`.
 ///
@@ -46,12 +55,18 @@ use crate::diff::ScreenUpdate;
 /// 6: `ScreenUpdate::scrolled` (rows ever scrolled into history, sent also when only it
 ///    changed) and `ClientMsg::ScrollTo::history` (the line's base, so output in flight does
 ///    not move the target).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 7: `ClientMsg::Park` / `Unpark` (answered by `DaemonMsg::Parked` / `Unparked` or
+///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
+///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
+///    `Hello`, from an agent hook). Nothing reachable from `HandoffMsg` changed.
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
 /// 2: `HandoffMsg::Begin` carries the daemon epoch, plus the lock and listening socket fds.
 /// 3: `HandoffMsg::Session` carries `leader_group_owned`.
-pub const HANDOFF_VERSION: u32 = 3;
+/// 4: frozen state is the engine-tagged envelope (state v2); a v4 daemon also serves and
+///    takes v3.
+pub const HANDOFF_VERSION: u32 = 4;
 
 /// Daemon-assigned session id: starts at 1, never reused, survives takeover.
 pub type SessionId = u64;
@@ -65,6 +80,13 @@ pub fn no_such_session(id: SessionId) -> String {
 /// The `DaemonMsg::Error` message for a spawn refused while a takeover drains the daemon.
 /// Clients compare against it to retry the spawn once the takeover is over.
 pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
+
+/// Most sessions one daemon keeps parked for Undo Close (`ClientMsg::Park`); parking one more
+/// kills the oldest parked one. The core's undo stack uses the same cap.
+pub const MAX_PARKED: usize = 16;
+
+/// Longest a session stays parked: a longer `ClientMsg::Park::ttl_secs` is clamped to it.
+pub const MAX_PARK_TTL_SECS: u32 = 600;
 
 /// What to spawn and where it belongs. `Debug` is redacted (see the module docs).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +217,40 @@ pub enum ClientMsg {
         line: i32,
         history: u32,
     },
+    /// Keep the session running but hidden (Undo Close) for `ttl_secs` (clamped to
+    /// `MAX_PARK_TTL_SECS`), detached from every client (they get `Removed`) and left out of
+    /// `List`; killed at the deadline, or to make room past `MAX_PARKED`.
+    /// Answered by `DaemonMsg::Parked` or `Error { req: Some(req) }`.
+    Park {
+        req: u32,
+        session: SessionId,
+        ttl_secs: u32,
+    },
+    /// Bring a parked session back. Answered by `DaemonMsg::Unparked` or
+    /// `Error { req: Some(req) }` (`no_such_session` once it expired). Ordering contract: on
+    /// success the daemon first sends the session's `Info` (and its `Report`) on this same
+    /// connection, then `Unparked`, so a client that waits for `Unparked` already knows the
+    /// session and can attach to it at once.
+    Unpark {
+        req: u32,
+        session: SessionId,
+    },
+    /// Scroll the viewport to the previous (`dir < 0`) or next shell prompt mark. No answer;
+    /// the new screen follows as usual.
+    JumpPrompt {
+        session: SessionId,
+        dir: i8,
+    },
+    /// An agent hook's program-status report (`22nd-daemon hook`). Accepted only as the
+    /// **first frame of a connection, in place of `Hello`**: the daemon routes `report` (an
+    /// OSC 7501 body) to the session that owns `token`, sends nothing back and closes. Such a
+    /// connection never becomes a client. An unknown token, an oversized report, or a
+    /// `HookReport` on a connection that already said `Hello` is dropped. An older daemon
+    /// cannot decode it and simply closes. `Debug` redacts both fields.
+    HookReport {
+        token: HookToken,
+        report: HookReportBody,
+    },
 }
 
 /// Daemon → app. Variant order is wire format (see module docs).
@@ -257,6 +313,27 @@ pub enum DaemonMsg {
         session: SessionId,
         matches: Vec<Match>,
         history: u32,
+    },
+    /// The session's program status and working directory: on attach and on change.
+    Report {
+        session: SessionId,
+        report: SessionReport,
+    },
+    /// A one-shot terminal notification (OSC 9 / 777) from the session.
+    Notice {
+        session: SessionId,
+        notice: TermNotice,
+    },
+    /// Answer to `Park`.
+    Parked {
+        req: u32,
+        session: SessionId,
+    },
+    /// Answer to `Unpark`. Always preceded, on the same connection, by the session's `Info`
+    /// (and `Report`): see `ClientMsg::Unpark`.
+    Unparked {
+        req: u32,
+        session: SessionId,
     },
 }
 
@@ -394,6 +471,31 @@ impl fmt::Debug for ClientMsg {
                 .field("session", session)
                 .field("line", line)
                 .field("history", history)
+                .finish(),
+            ClientMsg::Park {
+                req,
+                session,
+                ttl_secs,
+            } => f
+                .debug_struct("Park")
+                .field("req", req)
+                .field("session", session)
+                .field("ttl_secs", ttl_secs)
+                .finish(),
+            ClientMsg::Unpark { req, session } => f
+                .debug_struct("Unpark")
+                .field("req", req)
+                .field("session", session)
+                .finish(),
+            ClientMsg::JumpPrompt { session, dir } => f
+                .debug_struct("JumpPrompt")
+                .field("session", session)
+                .field("dir", dir)
+                .finish(),
+            ClientMsg::HookReport { token, report } => f
+                .debug_struct("HookReport")
+                .field("token", token)
+                .field("report", report)
                 .finish(),
         }
     }

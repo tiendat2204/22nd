@@ -1,0 +1,793 @@
+//! S8: program reports → pane status, attention, `pane_cwd` (FakeBackend `set_report`).
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use twenty2nd_proto::{AgentState, BlockKind, ProgramState, ProgramView, SessionId, SessionReport};
+
+use super::rig::Rig;
+use crate::commands::Command;
+use crate::features::Features;
+use crate::workspace::pane_status::PaneStatus;
+
+fn view(state: ProgramState) -> ProgramView {
+    ProgramView {
+        state,
+        kind: None,
+        progress: None,
+        app: None,
+        title: None,
+        msg: None,
+    }
+}
+
+fn program(v: ProgramView) -> SessionReport {
+    SessionReport {
+        program: Some(v),
+        cwd: None,
+    }
+}
+
+fn on(r: &mut Rig) {
+    r.core.set_features(Features {
+        program_status: true,
+        ..Features::NONE
+    });
+}
+
+/// `/r/app` with two panes side by side (the right one focused), program status on.
+fn two_panes() -> (Rig, SessionId, SessionId) {
+    let mut r = Rig::new();
+    on(&mut r);
+    r.command(Command::SplitRight);
+    let s = r.tab_sessions();
+    assert_eq!(s.len(), 2);
+    (r, s[0], s[1])
+}
+
+/// Tick with the window unfocused (no pane is watched).
+fn tick_away(r: &mut Rig) {
+    r.core.tick(Instant::now(), false);
+}
+
+fn status(r: &Rig, id: SessionId) -> PaneStatus {
+    r.core.pane_statuses[&id]
+}
+
+fn pane_of(r: &Rig, id: SessionId) -> u64 {
+    r.tab()
+        .leaves()
+        .into_iter()
+        .find(|(_, s)| *s == id)
+        .unwrap()
+        .0
+         .0
+}
+
+#[test]
+fn report_overrides_detector_when_on() {
+    let (mut r, a, b) = two_panes();
+    r.agent(a, AgentState::Running);
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Running);
+    r.backend
+        .set_report(a, program(view(ProgramState::Blocked)));
+    // A plain shell (no agent for the detector) that reports is shown from its report too.
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Waiting);
+    assert_eq!(status(&r, b), PaneStatus::Running);
+    r.backend.set_report(a, program(view(ProgramState::Idle)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Idle);
+}
+
+#[test]
+fn detector_used_when_off_or_no_report() {
+    let (mut r, a, b) = two_panes();
+    r.agent(a, AgentState::Running);
+    // On, but no report for `a`, and `b`'s report has no program view: the detector's.
+    r.backend.set_report(
+        b,
+        SessionReport {
+            program: None,
+            cwd: None,
+        },
+    );
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Running);
+    assert_eq!(status(&r, b), PaneStatus::None);
+    // Off (egui): a report changes nothing, and attention carries nothing from it.
+    r.core.set_features(Features::NONE);
+    let mut v = view(ProgramState::Blocked);
+    v.msg = Some("allow?".into());
+    r.backend.set_report(a, program(v));
+    r.backend.set_report(b, program(view(ProgramState::Error)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Running);
+    assert_eq!(status(&r, b), PaneStatus::None);
+    assert_eq!(r.core.phase_counts(), [0, 0, 0, 1]);
+    let at = r.core.attention(a).unwrap();
+    assert_eq!((at.status, at.msg), (PaneStatus::Running, None));
+    assert_eq!(r.core.attention(b), None);
+    // The report's directory is not saved either.
+    assert!(r.core.layout.pane_cwd.is_empty());
+}
+
+#[test]
+fn blocked_carries_kind_and_msg() {
+    let (mut r, a, _) = two_panes();
+    let mut v = view(ProgramState::Blocked);
+    v.kind = Some(BlockKind::Permission);
+    v.msg = Some("Allow Bash(rm -rf build)?".into());
+    v.title = Some("claude".into());
+    r.backend.set_report(a, program(v));
+    tick_away(&mut r);
+    let at = r.core.attention(a).unwrap();
+    assert_eq!(at.status, PaneStatus::Waiting);
+    assert_eq!(at.kind, Some(BlockKind::Permission));
+    assert_eq!(at.msg.as_deref(), Some("Allow Bash(rm -rf build)?"));
+    assert_eq!(at.title.as_deref(), Some("claude"));
+    let since = at.since.expect("since stamped");
+    // `since` stays while the status does.
+    tick_away(&mut r);
+    assert_eq!(r.core.attention(a).unwrap().since, Some(since));
+    // Not blocked any more: no kind.
+    let mut w = view(ProgramState::Working);
+    w.kind = Some(BlockKind::Auth);
+    r.backend.set_report(a, program(w));
+    tick_away(&mut r);
+    let at = r.core.attention(a).unwrap();
+    assert_eq!((at.status, at.kind), (PaneStatus::Running, None));
+    assert!(at.since.unwrap() >= since);
+}
+
+#[test]
+fn error_status_and_urgency() {
+    let (mut r, a, b) = two_panes();
+    let wt = Path::new("/r/app");
+    r.backend.set_report(a, program(view(ProgramState::Error)));
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Error);
+    assert_eq!(r.core.attention(a).unwrap().status, PaneStatus::Error);
+    // Error outranks Running in the worktree mark, and Waiting outranks Error.
+    assert_eq!(r.core.status_of(wt), PaneStatus::Error);
+    r.backend
+        .set_report(b, program(view(ProgramState::Blocked)));
+    tick_away(&mut r);
+    assert_eq!(r.core.status_of(wt), PaneStatus::Waiting);
+    // The status line's counts leave Error out (egui's `StatusCounts` is unchanged).
+    let c = r.core.status_counts();
+    assert_eq!((c.running, c.waiting, c.done), (0, 1, 0));
+}
+
+#[test]
+fn done_latches_until_focused() {
+    let (mut r, a, b) = two_panes();
+    // `b` is the focused pane.
+    assert_eq!(r.core.focused_session_now(), Some(b));
+    // Seen working first: a Done that is the first view seen counts as seen (below).
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    r.backend.set_report(b, program(view(ProgramState::Done)));
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, b), PaneStatus::Done);
+    tick_away(&mut r);
+    assert_eq!(status(&r, b), PaneStatus::Done);
+    // Seen (focused in a focused window): Idle, and it stays Idle once unwatched.
+    r.tick();
+    assert_eq!(status(&r, b), PaneStatus::Idle);
+    tick_away(&mut r);
+    assert_eq!(status(&r, b), PaneStatus::Idle);
+    // The unfocused pane keeps its latch.
+    assert_eq!(status(&r, a), PaneStatus::Done);
+    // A new run, then Done again while away: latched again.
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, b), PaneStatus::Running);
+    r.backend.set_report(b, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, b), PaneStatus::Done);
+    // Done reported while watched is Idle at once.
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    r.tick();
+    r.backend.set_report(b, program(view(ProgramState::Done)));
+    r.tick();
+    assert_eq!(status(&r, b), PaneStatus::Idle);
+}
+
+#[test]
+fn progress_passed_through() {
+    let (mut r, a, _) = two_panes();
+    let mut v = view(ProgramState::Working);
+    v.progress = Some(42);
+    r.backend.set_report(a, program(v));
+    tick_away(&mut r);
+    let at = r.core.attention(a).unwrap();
+    assert_eq!((at.status, at.progress), (PaneStatus::Running, Some(42)));
+    let mut v = view(ProgramState::Blocked);
+    v.progress = Some(70);
+    r.backend.set_report(a, program(v));
+    tick_away(&mut r);
+    assert_eq!(r.core.attention(a).unwrap().progress, Some(70));
+    // Without a progress: none.
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    assert_eq!(r.core.attention(a).unwrap().progress, None);
+}
+
+#[test]
+fn cwd_saved_per_pane_only_on_change() {
+    let (mut r, a, b) = two_panes();
+    let (pa, pb) = (pane_of(&r, a), pane_of(&r, b));
+    r.core.changed_at = None;
+    r.backend.set_report(
+        a,
+        SessionReport {
+            program: None,
+            cwd: Some("/r/app/src".into()),
+        },
+    );
+    r.backend.set_report(
+        b,
+        SessionReport {
+            program: Some(view(ProgramState::Working)),
+            cwd: Some("/r/app/docs".into()),
+        },
+    );
+    tick_away(&mut r);
+    assert_eq!(
+        r.core.layout.pane_cwd.get(&pa),
+        Some(&PathBuf::from("/r/app/src"))
+    );
+    assert_eq!(
+        r.core.layout.pane_cwd.get(&pb),
+        Some(&PathBuf::from("/r/app/docs"))
+    );
+    assert!(r.core.changed_at.is_some());
+    // Same directories: nothing to save.
+    r.core.changed_at = None;
+    tick_away(&mut r);
+    tick_away(&mut r);
+    assert!(r.core.changed_at.is_none());
+    // One pane moves.
+    r.backend.set_report(
+        a,
+        SessionReport {
+            program: None,
+            cwd: Some("/r/app/lib".into()),
+        },
+    );
+    tick_away(&mut r);
+    assert!(r.core.changed_at.is_some());
+    assert_eq!(
+        r.core.layout.pane_cwd.get(&pa),
+        Some(&PathBuf::from("/r/app/lib"))
+    );
+    assert_eq!(r.core.layout.pane_cwd.len(), 2);
+}
+
+#[test]
+fn pane_cwd_pruned_to_live_leaves() {
+    let (mut r, a, b) = two_panes();
+    let (pa, pb) = (pane_of(&r, a), pane_of(&r, b));
+    for (id, dir) in [(a, "/r/app/a"), (b, "/r/app/b")] {
+        r.backend.set_report(
+            id,
+            SessionReport {
+                program: None,
+                cwd: Some(dir.into()),
+            },
+        );
+    }
+    tick_away(&mut r);
+    assert_eq!(r.core.layout.pane_cwd.len(), 2);
+    // An entry for a pane that is not in the layout goes, and that is a change to save.
+    r.core.layout.pane_cwd.insert(999, "/gone".into());
+    r.core.changed_at = None;
+    tick_away(&mut r);
+    assert_eq!(
+        r.core.layout.pane_cwd.keys().copied().collect::<Vec<_>>(),
+        vec![pa.min(pb), pa.max(pb)]
+    );
+    assert!(r.core.changed_at.is_some());
+    // Nothing more to prune: no change.
+    r.core.changed_at = None;
+    tick_away(&mut r);
+    assert!(r.core.changed_at.is_none());
+    // Close the focused pane (`b`): its entry goes.
+    assert_eq!(r.core.focused_session_now(), Some(b));
+    r.command(Command::ClosePane);
+    r.until(|c| c.focused_session_now() == Some(a));
+    tick_away(&mut r);
+    assert_eq!(
+        r.core.layout.pane_cwd.keys().copied().collect::<Vec<_>>(),
+        vec![pa]
+    );
+}
+
+#[test]
+fn phase_counts_match_panes() {
+    let (mut r, _, _) = two_panes();
+    r.command(Command::SplitDown);
+    r.command(Command::NewTab);
+    r.select("/r/app-x");
+    r.command(Command::SplitRight);
+    let all: Vec<SessionId> = r.core.infos.keys().copied().collect();
+    assert_eq!(all.len(), 6, "{all:?}");
+    assert_eq!(r.core.phase_counts(), [0; 4]);
+    let states = [
+        ProgramState::Blocked,
+        ProgramState::Error,
+        ProgramState::Done,
+        ProgramState::Working,
+        ProgramState::Idle,
+        ProgramState::Blocked,
+    ];
+    for id in &all {
+        r.backend
+            .set_report(*id, program(view(ProgramState::Working)));
+    }
+    tick_away(&mut r);
+    for (id, s) in all.iter().zip(states) {
+        r.backend.set_report(*id, program(view(s)));
+    }
+    tick_away(&mut r);
+    // Blocked panes in both worktrees count (the selected one's and `/r/app`'s).
+    assert_eq!(r.core.phase_counts(), [2, 1, 1, 1]);
+    let by_status =
+        |s: PaneStatus| r.core.pane_statuses.values().filter(|x| **x == s).count() as u32;
+    assert_eq!(
+        r.core.phase_counts(),
+        [
+            by_status(PaneStatus::Waiting),
+            by_status(PaneStatus::Error),
+            by_status(PaneStatus::Done),
+            by_status(PaneStatus::Running),
+        ]
+    );
+}
+
+/// Controller ruling: a Done that is the first view seen for a session (attach, app start,
+/// reconnect, a new daemon epoch) counts as seen, so a restart does not flood the badge.
+#[test]
+fn done_first_seen_at_attach_or_new_epoch_counts_as_seen() {
+    let (mut r, a, b) = two_panes();
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Idle);
+    assert_eq!(r.core.phase_counts(), [0; 4]);
+    // A run seen after that is announced as usual.
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    tick_away(&mut r);
+    assert_eq!(status(&r, a), PaneStatus::Done);
+    assert_eq!(r.core.phase_counts(), [0, 0, 1, 0]);
+    // A new daemon epoch: its ids name other sessions, and a Done seen first there is seen,
+    // even under an id whose old session was a latched Done.
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    tick_away(&mut r);
+    r.backend.restart_daemon();
+    r.tick();
+    r.backend.set_epoch(Some(2));
+    r.until(|c| c.epoch == Some(2) && !c.infos.is_empty());
+    r.settle();
+    let ids: Vec<SessionId> = r.core.infos.keys().copied().collect();
+    assert!(
+        ids.contains(&a) || ids.contains(&b),
+        "ids start over: {ids:?}"
+    );
+    for id in &ids {
+        r.backend.set_report(*id, program(view(ProgramState::Done)));
+    }
+    tick_away(&mut r);
+    for id in &ids {
+        assert_eq!(status(&r, *id), PaneStatus::Idle, "{id}");
+    }
+    assert_eq!(r.core.phase_counts()[2], 0);
+}
+
+/// `tick`'s program steps alone, on run clock `t` (window unfocused): the reports read, then
+/// the pane statuses. No epoch check and no sessions poll in between.
+fn program_step(r: &mut Rig, t: f64) {
+    r.core.poll_program(Instant::now(), false);
+    r.core.update_pane_statuses(None, t);
+}
+
+/// G04: the epoch reset itself. A full tick into a new epoch drops `infos` first, so a step
+/// with no views goes by and hides a missing reset (the test above). Here the new epoch's
+/// sessions come back under the old ids with no step between: nothing the old epoch's
+/// program records said (a seen view, a status start) may show on the new sessions.
+#[test]
+fn new_epoch_with_reused_ids_and_no_gap_forgets_old_records() {
+    let (mut r, a, b) = two_panes();
+    r.backend
+        .set_report(a, program(view(ProgramState::Working)));
+    r.backend
+        .set_report(b, program(view(ProgramState::Working)));
+    program_step(&mut r, 1.0);
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    program_step(&mut r, 2.0);
+    // Epoch 1: `a` a latched Done (it ran while we looked), `b` running since 1.0.
+    assert_eq!(status(&r, a), PaneStatus::Done);
+    assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(1.0));
+    // Epoch 2, scoped at once, its sessions listed under the same ids, `a` reporting Done.
+    r.backend.set_epoch(Some(2));
+    r.core.set_epoch(Some(2));
+    assert!(r.core.infos.contains_key(&a) && r.core.infos.contains_key(&b));
+    r.backend.set_report(a, program(view(ProgramState::Done)));
+    program_step(&mut r, 5.0);
+    // The new `a`'s Done is the first view of it: seen, not a latched Done of the old one.
+    assert_eq!(status(&r, a), PaneStatus::Idle);
+    assert_eq!(r.core.phase_counts(), [0, 0, 0, 1]);
+    // The new `b` started running in epoch 2, not when the old `b` did.
+    assert_eq!(status(&r, b), PaneStatus::Running);
+    assert_eq!(r.core.attention(b).and_then(|x| x.since), Some(5.0));
+}
+
+// N3: terminal notices (OSC 9 / 777) into notifications, end to end through the glue.
+
+mod notices {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use twenty2nd_notify::config::OscNotify;
+    use twenty2nd_notify::{FakeNotifier, Reason};
+    use twenty2nd_proto::{AgentState, SessionId, TermNotice};
+
+    use super::super::rig::Rig;
+    use crate::commands::Command;
+    use crate::features::Features;
+    use crate::notify::fakes::{rig as glue_rig, wait_sent};
+
+    fn notice(title: Option<&str>, body: &str) -> TermNotice {
+        TermNotice {
+            title: title.map(str::to_owned),
+            body: body.to_owned(),
+        }
+    }
+
+    fn osc_on() -> Features {
+        Features {
+            osc_notices: true,
+            ..Features::NONE
+        }
+    }
+
+    /// `/r/app` with `n` panes side by side, the fake notifier installed, `f` in force.
+    fn panes(n: usize, f: Features) -> (Rig, Vec<SessionId>, Arc<FakeNotifier>) {
+        let mut r = Rig::new();
+        for _ in 1..n {
+            r.command(Command::SplitRight);
+        }
+        let ids = r.tab_sessions();
+        assert_eq!(ids.len(), n);
+        let fake = glue_rig();
+        let notifier = Arc::clone(&fake.notifier);
+        r.core.set_notify(fake.glue);
+        r.core.set_features(f);
+        (r, ids, notifier)
+    }
+
+    #[test]
+    fn notice_from_agent_session_notifies() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend
+            .push_notice(a, notice(Some("Build"), "tests passed"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        let n = notifier.sent.lock().unwrap()[0].clone();
+        let wt = r.core.infos[&a].tag.clone();
+        let label = r.core.worktree_label(&wt);
+        assert_eq!(n.session, a);
+        assert_eq!(n.reason, Reason::Notice);
+        assert_eq!(n.worktree, wt);
+        assert_eq!(n.title, format!("claude · {label}"));
+        assert_eq!(n.body, "Build: tests passed");
+        // An OSC 9 notice (no title) is its body; the focused, watched pane is never told.
+        r.backend.push_notice(a, notice(None, "again"));
+        r.core.tick(t0 + Duration::from_secs(20), true);
+        assert_ne!(r.core.focused_session_now(), Some(a), "b is focused");
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        assert_eq!(notifier.sent.lock().unwrap()[1].body, "again");
+        r.agent(b, AgentState::Running);
+        r.backend.push_notice(b, notice(None, "watched"));
+        r.core.tick(t0 + Duration::from_secs(40), true);
+        assert_eq!(
+            wait_sent(&notifier, 2),
+            2,
+            "the watched pane's notice is dropped"
+        );
+    }
+
+    #[test]
+    fn notice_from_shell_dropped_under_agents_only() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, shell) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Default `osc_notify` is Agents: a plain shell's notice goes nowhere.
+        r.backend.push_notice(shell, notice(None, "from the shell"));
+        r.backend.push_notice(a, notice(None, "from claude"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].session, a);
+        // `All`: the shell's notice comes through too.
+        r.core
+            .notify
+            .update_config(|c| c.osc_notify = OscNotify::All);
+        r.backend.push_notice(shell, notice(None, "from the shell"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        let n = notifier.sent.lock().unwrap()[1].clone();
+        assert_eq!((n.session, n.body.as_str()), (shell, "from the shell"));
+    }
+
+    /// Review Focus 5: a flood of notices from 3 sessions gives one each, and at most 6 in a
+    /// minute however long it goes on.
+    #[test]
+    fn notice_flood_is_rate_limited() {
+        let (mut r, ids, notifier) = panes(3, osc_on());
+        for &id in &ids {
+            r.agent(id, AgentState::Running);
+        }
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.core.tick(at(0), false);
+        // 100 notices within a second.
+        for i in 0..100u64 {
+            let id = ids[(i % 3) as usize];
+            r.backend.push_notice(id, notice(None, &format!("n{i}")));
+            if i % 10 == 9 {
+                r.core.tick(at(i * 10), false);
+            }
+        }
+        assert_eq!(wait_sent(&notifier, 3), 3, "one per session");
+        // A minute later, a notice from each session every 10 s for 30 s: the global cap (6
+        // a minute) stops it at 6 more.
+        let mut expected = 3;
+        for (k, s) in [61_000u64, 71_000, 81_000].into_iter().enumerate() {
+            for &id in &ids {
+                for j in 0..5 {
+                    r.backend.push_notice(id, notice(None, &format!("m{k}{j}")));
+                }
+            }
+            r.core.tick(at(s), false);
+            expected = (expected + 3).min(9);
+            assert_eq!(wait_sent(&notifier, expected), expected, "at {s} ms");
+        }
+        assert_eq!(notifier.sent.lock().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn notice_off_without_feature() {
+        // egui (Features::NONE) and the gpui app with `osc_notices` off but program status on:
+        // notices are taken and dropped, never delivered, never kept for later.
+        for f in [
+            Features::NONE,
+            Features {
+                program_status: true,
+                ..Features::NONE
+            },
+        ] {
+            let (mut r, ids, notifier) = panes(1, f);
+            let a = ids[0];
+            r.agent(a, AgentState::Running);
+            let t0 = Instant::now();
+            r.core.tick(t0, false);
+            r.backend.push_notice(a, notice(None, "hello"));
+            r.core.tick(t0 + Duration::from_millis(100), false);
+            assert_eq!(wait_sent(&notifier, 0), 0, "{f:?}");
+            // The glue alone drops them too while its feature is off.
+            r.core.notify.notices(
+                t0,
+                vec![crate::notify::NoticeFact {
+                    id: a,
+                    worktree: "/r/app".into(),
+                    label: "claude · app".into(),
+                    kind: Some(twenty2nd_proto::AgentKind::Claude),
+                    text: "direct".into(),
+                }],
+                None,
+                false,
+            );
+            assert_eq!(wait_sent(&notifier, 0), 0, "{f:?}");
+            if f.program_status {
+                // Taken (not left queued for when the feature comes on).
+                assert!(r.backend.notices.lock().unwrap().is_empty());
+                r.core.set_features(Features {
+                    osc_notices: true,
+                    ..f
+                });
+                r.core.tick(t0 + Duration::from_secs(1), false);
+                assert_eq!(wait_sent(&notifier, 0), 0, "an old notice is not replayed");
+            }
+        }
+    }
+
+    fn report(state: twenty2nd_proto::ProgramState) -> twenty2nd_proto::SessionReport {
+        twenty2nd_proto::SessionReport {
+            program: Some(twenty2nd_proto::ProgramView {
+                state,
+                kind: None,
+                progress: None,
+                app: Some("codex".into()),
+                title: None,
+                msg: Some("Allow Bash?".into()),
+            }),
+            cwd: None,
+        }
+    }
+
+    fn reasons(notifier: &FakeNotifier) -> Vec<(SessionId, Reason)> {
+        notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| (n.session, n.reason))
+            .collect()
+    }
+
+    /// FU1 (N3 follow-up 5): a notice whose text is only blanks says nothing.
+    #[test]
+    fn blank_notice_is_dropped() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend.push_notice(a, notice(None, "  \t "));
+        r.backend.push_notice(a, notice(Some("   "), " "));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        // A real one still comes through (the blank ones used no rate slot).
+        r.backend.push_notice(a, notice(Some("  "), "done"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "done");
+    }
+
+    /// FU1 (N3 follow-up 7): a notice of a session the workspace no longer has (closed, or
+    /// never known) is dropped.
+    #[test]
+    fn notice_of_a_session_not_in_infos_is_dropped() {
+        let (mut r, ids, notifier) = panes(2, osc_on());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        // `b` is a plain shell (closing it asks nothing); `All` would announce it.
+        r.core
+            .notify
+            .update_config(|c| c.osc_notify = OscNotify::All);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Close `b` (the focused pane).
+        assert_eq!(r.core.focused_session_now(), Some(b));
+        r.command(Command::ClosePane);
+        r.until(|c| !c.infos.contains_key(&b));
+        r.backend.push_notice(b, notice(None, "from a closed pane"));
+        r.backend
+            .push_notice(a + 1000, notice(None, "from nowhere"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        r.backend.push_notice(a, notice(None, "from a"));
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(reasons(&notifier), [(a, Reason::Notice)]);
+    }
+
+    /// FU1 (N3 follow-up 6): notices raised while `osc_notices` was off (and program status
+    /// off too, so `poll_program` never ran) are not replayed when it comes on.
+    #[test]
+    fn turning_osc_on_never_replays_old_notices() {
+        let (mut r, ids, notifier) = panes(1, Features::NONE);
+        let a = ids[0];
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        r.backend.push_notice(a, notice(None, "old"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        r.core.set_features(osc_on());
+        r.core.tick(t0 + Duration::from_millis(200), false);
+        assert_eq!(wait_sent(&notifier, 0), 0, "{:?}", reasons(&notifier));
+        r.backend.push_notice(a, notice(None, "new"));
+        r.core.tick(t0 + Duration::from_millis(300), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "new");
+    }
+
+    fn both() -> Features {
+        Features {
+            program_status: true,
+            osc_notices: true,
+            ..Features::NONE
+        }
+    }
+
+    /// FU1 (N3 follow-up 4): Codex sends OSC 9 when it asks for approval, and its report says
+    /// Blocked: one approval is one banner, whichever comes first. A notice more than 5 s
+    /// later is a new event.
+    #[test]
+    fn reported_block_and_its_notice_are_one_banner() {
+        use twenty2nd_proto::ProgramState as P;
+        let (mut r, ids, notifier) = panes(2, both());
+        let (a, b) = (ids[0], ids[1]);
+        r.agent(a, AgentState::Running);
+        r.agent(b, AgentState::Running);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.backend.set_report(a, report(P::Working));
+        r.backend.set_report(b, report(P::Working));
+        r.core.tick(at(0), false);
+        // a: the report first, then the notice.
+        r.backend.set_report(a, report(P::Blocked));
+        r.core.tick(at(1_000), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        r.backend.push_notice(a, notice(None, "Approval requested"));
+        r.core.tick(at(3_000), false);
+        // b: the notice first, then the report.
+        r.backend.push_notice(b, notice(None, "Approval requested"));
+        r.core.tick(at(4_000), false);
+        assert_eq!(wait_sent(&notifier, 2), 2);
+        r.backend.set_report(b, report(P::Blocked));
+        r.core.tick(at(5_000), false);
+        assert_eq!(
+            wait_sent(&notifier, 2),
+            2,
+            "one banner per approval: {:?}",
+            reasons(&notifier)
+        );
+        assert_eq!(
+            reasons(&notifier),
+            [(a, Reason::Blocked), (b, Reason::Notice)]
+        );
+        // 20 s on (past the 5 s window and the notice's 10 s limit): a new notice of a is told.
+        r.backend.push_notice(a, notice(None, "Build finished"));
+        r.core.tick(at(21_000), false);
+        assert_eq!(wait_sent(&notifier, 3), 3);
+    }
+
+    /// FU1 (N3 follow-up 4): the detector's WAIT and the agent's own notice for it are one
+    /// banner.
+    #[test]
+    fn detector_wait_and_its_notice_are_one_banner() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        r.agent(a, AgentState::Running);
+        r.core.tick(at(0), false);
+        r.agent(a, AgentState::Waiting);
+        r.core.tick(at(3_000), false);
+        r.core.tick(at(5_000), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(reasons(&notifier), [(a, Reason::Waiting)]);
+        r.backend.push_notice(a, notice(None, "Approval requested"));
+        r.core.tick(at(6_000), false);
+        assert_eq!(
+            wait_sent(&notifier, 1),
+            1,
+            "one banner: {:?}",
+            reasons(&notifier)
+        );
+    }
+}

@@ -203,6 +203,7 @@ fn serve(
         probe_factory: _,
     } = config;
     let socket = paths.socket();
+    registry.set_hook_socket(socket.clone());
     let daemon = Arc::new(Daemon {
         registry: Arc::clone(&registry),
         build,
@@ -324,17 +325,20 @@ fn accept_one(stream: io::Result<UnixStream>, daemon: &Arc<Daemon>, clients: &Ar
         log(format_args!("rejected a peer with another uid"));
         return;
     }
+    // Taken here, in accept order (connection threads may run in any order).
+    let stamp = crate::hook::accept_stamp();
     let guard = ClientGuard::new(clients);
     let daemon = Arc::clone(daemon);
     let spawned = std::thread::Builder::new()
         .name("22nd-conn".into())
         .spawn(move || {
             let _guard = guard;
-            conn::serve(
+            conn::serve_stamped(
                 stream,
                 Arc::clone(&daemon.registry),
                 &daemon.build,
                 daemon.epoch,
+                stamp,
                 &|s, version| takeover(&daemon, s, version),
             );
         });

@@ -574,3 +574,344 @@ fn start_opens_one_shell_in_first_worktree() {
         .collect();
     assert_eq!(spawns, vec![Call::Spawn("/r/app".into())]);
 }
+
+/// Rex-adopt scaffold (A0): with `Features::NONE` (the egui app) the gpui-only commands leave
+/// the layout, the focus, the backend and an open CHANGES exactly as they were.
+#[test]
+fn gpui_commands_do_nothing_without_features() {
+    use crate::commands::GPUI_ONLY;
+    use crate::features::Features;
+    let mut r = Rig::new();
+    r.settle();
+    assert_eq!(r.core.features, Features::NONE);
+    for &c in GPUI_ONLY {
+        for changes in [false, true] {
+            if changes && r.core.changes.is_none() {
+                r.run(Command::ToggleChanges);
+            }
+            let layout = r.core.layout.clone();
+            let focused = r.core.focused_pane_session();
+            let calls = r.backend.calls();
+            let gen = r.core.changes_gen;
+            let fx = r.run(c);
+            assert_eq!(fx, Effects::default(), "{c:?}");
+            assert_eq!(r.core.layout, layout, "{c:?}");
+            assert_eq!(r.core.focused_pane_session(), focused, "{c:?}");
+            assert_eq!(r.core.changes_gen, gen, "{c:?}: CHANGES untouched");
+            assert_eq!(r.core.changes.is_some(), changes, "{c:?}");
+            assert!(!r.core.activity_mode(), "{c:?}");
+            r.tick();
+            assert_eq!(r.backend.calls(), calls, "{c:?}: no backend call");
+        }
+        r.core.close_changes();
+    }
+}
+
+#[test]
+fn feature_env_sets_shell_marks_only_when_on() {
+    let mut r = Rig::new();
+    r.core.set_features(crate::features::Features {
+        shell_marks: true,
+        ..crate::features::Features::NONE
+    });
+    assert_eq!(
+        r.core.feature_env(),
+        vec![("TWENTY2ND_SHELL_MARKS".to_owned(), "1".to_owned())]
+    );
+}
+
+/// S9: `TWENTY2ND_AGENT_HOOKS` names `<root>/agent-hooks/claude-settings.json` of the accounts
+/// home, only with `agent_hooks` on and accounts present; the core never sets the hook socket or
+/// token (the daemon issues those per session).
+#[cfg(unix)]
+#[test]
+fn feature_env_names_hook_file_only_when_on() {
+    use crate::fake_backend::lock;
+    use crate::features::Features;
+    let hooks_of = |env: &[(String, String)]| {
+        assert!(
+            env.iter()
+                .all(|(k, _)| k != "TWENTY2ND_HOOK_SOCKET" && k != "TWENTY2ND_HOOK_TOKEN"),
+            "the core never sets the socket or token"
+        );
+        env.iter()
+            .find(|(k, _)| k == "TWENTY2ND_AGENT_HOOKS")
+            .map(|(_, v)| v.clone())
+    };
+    let (_dir, home) = super::rig::temp_accounts();
+    let expected = twenty2nd_accounts::hooks::claude_settings_path(home.layout());
+    let mut r = Rig::with_accounts(super::rig::memory_ws(), home);
+    assert_eq!(hooks_of(&r.core.feature_env()), None, "off by default");
+    r.core.set_features(Features {
+        agent_hooks: false,
+        ..Features::GPUI
+    });
+    assert_eq!(hooks_of(&r.core.feature_env()), None);
+    r.core.set_features(Features {
+        agent_hooks: true,
+        ..Features::NONE
+    });
+    assert_eq!(
+        hooks_of(&r.core.feature_env()).as_deref(),
+        expected.to_str()
+    );
+    r.command(Command::NewTab);
+    {
+        let specs = lock(&r.backend.specs);
+        let spec = specs.last().expect("a spawn");
+        assert_eq!(
+            hooks_of(&spec.command.env).as_deref(),
+            expected.to_str(),
+            "a new shell gets the hook file"
+        );
+    }
+    // Without accounts there are no shims to read it.
+    let mut r = Rig::new();
+    r.core.set_features(Features::GPUI);
+    assert_eq!(hooks_of(&r.core.feature_env()), None);
+}
+
+#[test]
+fn feature_env_is_empty_without_features() {
+    use crate::fake_backend::lock;
+    let mut r = Rig::new();
+    assert!(r.core.feature_env().is_empty());
+    r.command(Command::NewTab);
+    let specs = lock(&r.backend.specs);
+    let spec = specs.last().expect("a spawn");
+    for key in [
+        "TWENTY2ND_SHELL_MARKS",
+        "TWENTY2ND_AGENT_HOOKS",
+        "TWENTY2ND_CODEX_HOOK",
+        "TWENTY2ND_HOOK_SOCKET",
+        "TWENTY2ND_HOOK_TOKEN",
+    ] {
+        assert!(
+            spec.command.env.iter().all(|(k, _)| k != key),
+            "{key} set without its feature"
+        );
+    }
+}
+
+/// P2: the launcher as a full palette (`Features::full_palette`).
+mod palette {
+    use super::*;
+    use crate::features::Features;
+    use crate::launcher::{self, Section};
+    use crate::prefs::actions::{BoolKey, EnumValue, SettingAction};
+    use crate::prefs::settings::CursorStyle;
+    use twenty2nd_proto::AgentState as ProtoState;
+    use twenty2nd_term::program::{ProgramState, ProgramView, SessionReport};
+
+    fn full(r: &mut Rig) {
+        r.core.set_features(Features::GPUI);
+    }
+
+    fn section(rows: &[launcher::Row], s: Section) -> Vec<&launcher::Row> {
+        rows.iter().filter(|r| r.section == s).collect()
+    }
+
+    #[test]
+    fn palette_lists_settings_and_gpui_commands_when_on() {
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("undo close");
+        let rows = r.core.launcher_rows();
+        assert!(section(&rows, Section::Commands)
+            .iter()
+            .any(|x| x.entry.target == Target::Command(Command::UndoClose)));
+        assert!(!section(&rows, Section::Settings).is_empty());
+        r.core.launcher_set_query("pane header");
+        assert_eq!(section(&r.core.launcher_rows(), Section::Settings).len(), 3);
+    }
+
+    #[test]
+    fn palette_off_equals_today() {
+        let mut r = Rig::new();
+        assert_eq!(r.core.features, Features::NONE);
+        r.run(Command::OpenLauncher);
+        for q in [
+            "",
+            "undo close",
+            "pane header",
+            "split",
+            "blink",
+            "settings",
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let today = launcher::rows(q, &r.core.launcher_input());
+            assert_eq!(rows.len(), today.len(), "{q}");
+            for (a, b) in rows.iter().zip(&today) {
+                assert_eq!((a.section, &a.entry.target), (b.section, &b.entry.target));
+            }
+            assert!(section(&rows, Section::Settings).is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn picking_a_setting_applies_and_saves() {
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        // Accept by index: ranking, keys and accept all see the same (SETTINGS-bearing) list.
+        r.core.launcher_set_query("cursor underline");
+        let rows = r.core.launcher_rows();
+        let idx = rows
+            .iter()
+            .position(|x| {
+                x.entry.target
+                    == Target::Setting(SettingAction::Set(EnumValue::CursorStyle(
+                        CursorStyle::Underline,
+                    )))
+            })
+            .expect("a SETTINGS row for it");
+        assert_eq!(rows[idx].section, Section::Settings);
+        let mut guard = 0;
+        while r.core.launcher.as_ref().unwrap().selected() != idx {
+            r.core.launcher_key(LauncherKey::Down, true);
+            guard += 1;
+            assert!(guard < 200, "never reached the row");
+        }
+        r.core.launcher_accept();
+        assert!(r.core.launcher.is_none());
+        assert_eq!(
+            lock_settings(&r.core.settings).cursor_style,
+            CursorStyle::Underline
+        );
+        assert_eq!(r.core.prefs.cursor_style, CursorStyle::Underline);
+        assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+        r.core.settings_changed_at = Some(Instant::now() - SETTINGS_SAVE_DEBOUNCE);
+        r.core.maybe_save_settings(Instant::now());
+        assert!(r.core.settings_changed_at.is_none());
+    }
+
+    #[test]
+    fn picking_a_toggle_flips_it() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let before = lock_settings(&r.core.settings).cursor_blink;
+        let fx = r
+            .core
+            .apply_setting(SettingAction::Toggle(BoolKey::CursorBlink));
+        assert!(fx.repaint);
+        assert_eq!(lock_settings(&r.core.settings).cursor_blink, !before);
+    }
+
+    /// G6 carry-over: a setting picked in the palette tells the frontend, which notifies its
+    /// settings observers (gpui's `SettingsStore`); other picks do not.
+    #[test]
+    fn a_setting_pick_says_settings_touched() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let fx = r
+            .core
+            .apply_setting(SettingAction::Toggle(BoolKey::CursorBlink));
+        assert!(fx.settings_touched);
+        r.run(Command::OpenLauncher);
+        let fx = r
+            .core
+            .launcher_outcome(Some(launcher::Outcome::Pick(launcher::Pick::Target(
+                Target::Setting(SettingAction::Set(EnumValue::CursorStyle(CursorStyle::Bar))),
+            ))));
+        assert!(fx.settings_touched, "through the launcher's pick too");
+        assert!(!r.run(Command::NewTab).settings_touched);
+        let mut a = Effects::default();
+        a.merge(Effects {
+            settings_touched: true,
+            ..Effects::default()
+        });
+        assert!(a.settings_touched, "merge keeps it");
+    }
+
+    #[test]
+    fn picking_the_update_channel_checks_now() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let source = with_source(&mut r, "v999.0.0");
+        r.core
+            .apply_setting(SettingAction::Set(EnumValue::UpdateChannel(
+                UpdateChannel::Preview,
+            )));
+        settle(&r.core.updates);
+        assert_eq!(source.urls().len(), 1);
+        assert!(source.urls()[0].contains(endpoint(UpdateChannel::Preview)));
+    }
+
+    #[test]
+    fn blocked_tab_row_shows_msg() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let id = r.core.focused_pane_session().unwrap();
+        r.agent(id, ProtoState::Running);
+        r.backend.set_report(
+            id,
+            SessionReport {
+                program: Some(ProgramView {
+                    state: ProgramState::Blocked,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    msg: Some("Allow rm -rf?".into()),
+                }),
+                cwd: None,
+            },
+        );
+        let mut status = r.core.infos[&id].status;
+        status.attention = true;
+        r.core.infos.get_mut(&id).unwrap().status = status;
+        crate::fake_backend::lock(&r.backend.infos)
+            .get_mut(&id)
+            .unwrap()
+            .status = status;
+        r.tick();
+        let tab = r
+            .core
+            .launcher_input()
+            .tabs
+            .into_iter()
+            .find(|e| e.state.is_some())
+            .expect("the waiting tab");
+        assert_eq!(tab.detail, "Allow rm -rf?");
+        // Off: the place stays.
+        r.core.set_features(Features::NONE);
+        let tab = r
+            .core
+            .launcher_input()
+            .tabs
+            .into_iter()
+            .find(|e| e.state.is_some())
+            .unwrap();
+        assert_ne!(tab.detail, "Allow rm -rf?");
+    }
+}
+
+/// Codex hooks are the owner's opt-in: `TWENTY2ND_CODEX_HOOK=1` reaches a new shell only with
+/// `agent_hooks` on and `Settings::codex_hook` set, never with one of the two alone.
+#[test]
+fn codex_hook_env_needs_feature_and_opt_in() {
+    use crate::fake_backend::lock;
+    use crate::features::Features;
+    let cases = [
+        (Features::NONE, false, false),
+        (Features::NONE, true, false),
+        (Features::GPUI, false, false),
+        (Features::GPUI, true, true),
+    ];
+    for (features, opted_in, expect) in cases {
+        let mut r = Rig::new();
+        r.core.set_features(features);
+        lock_settings(&r.core.settings).codex_hook = opted_in;
+        r.command(Command::NewTab);
+        let specs = lock(&r.backend.specs);
+        let spec = specs.last().expect("a spawn");
+        let set = spec
+            .command
+            .env
+            .iter()
+            .any(|(k, v)| k == "TWENTY2ND_CODEX_HOOK" && v == "1");
+        assert_eq!(set, expect, "{features:?} opted_in={opted_in}");
+    }
+}

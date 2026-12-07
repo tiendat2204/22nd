@@ -4,6 +4,7 @@
 pub mod build_id;
 pub mod diff;
 pub mod frame;
+pub mod hook;
 pub mod msg;
 pub mod paths;
 

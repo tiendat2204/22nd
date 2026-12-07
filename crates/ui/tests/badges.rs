@@ -57,6 +57,8 @@ fn run(ctx: &egui::Context, ui_fn: impl FnMut(&mut Ui)) -> FullOutput {
 fn all() -> Vec<BadgeKind<'static>> {
     use AgentState::*;
     use BadgeKind::*;
+    // Beats the globs: `AgentState::Error` (unreachable in egui: Features::NONE) shares the name.
+    use BadgeKind::Error;
     vec![
         Agent(Run),
         Agent(Wait),
@@ -91,6 +93,8 @@ fn all() -> Vec<BadgeKind<'static>> {
 fn colours_by_meaning_match_readme_table() {
     use AgentState::*;
     use BadgeKind::*;
+    // Beats the globs: `AgentState::Error` (unreachable in egui: Features::NONE) shares the name.
+    use BadgeKind::Error;
     let solid = |c| BadgeFill::Solid(hex(c));
     // Theme colours come from the current theme: 22nd Dark (nothing here changes it).
     let d = twenty2nd_ui::theme::dark();
@@ -178,6 +182,8 @@ fn colours_by_meaning_match_readme_table() {
 fn texts_and_case() {
     use AgentState::*;
     use BadgeKind::*;
+    // Beats the globs: `AgentState::Error` (unreachable in egui: Features::NONE) shares the name.
+    use BadgeKind::Error;
     let shown = |k: BadgeKind| badge_text(&k);
     assert_eq!(shown(Agent(Run)), "RUN");
     assert_eq!(shown(Agent(Unknown)), "UNKNOWN");

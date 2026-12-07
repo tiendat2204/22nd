@@ -19,10 +19,19 @@ anyhow = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `22nd-daemon hook` sends its report with `twenty2nd_client::hook::send_report`.
+twenty2nd-client = { path = "../client" }
 
 [dev-dependencies]
 twenty2nd-client = { path = "../client" }
+# S9 end-to-end test: the real shim and hook settings file.
+twenty2nd-accounts = { path = "../accounts" }
 tempfile = "3.27"
+
+[features]
+# Run new sessions on libghostty-vt (macOS only; needs the prefix from scripts/ghostty). Never
+# default: scripts/bundle.sh builds the bundled daemon with it.
+ghostty = ["twenty2nd-term/ghostty"]
 
 [lints]
 workspace = true
