@@ -719,7 +719,7 @@ pub fn reserved_status(text: &str) -> &str {
     }
 }
 
-/// `42s`, `4m`, `1h 2m`.
+/// `42s`, `4m`, `1h 2m`: two units for hours; unlike `clock::age_short` (one unit, `now`, days).
 pub fn short_age(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     match s {
