@@ -30,8 +30,8 @@ struct Env {
     exe: PathBuf,
 }
 
-/// A fake tool that prints each argument on its own line (`ARG=`), plus whether the hook
-/// variables reached it (never their values).
+/// A fake tool that prints each argument on its own line (`ARG=`), the socket, and whether
+/// the token reached it unchanged (`TOKEN=same`; never its value).
 fn fake_tool(dir: &Path, name: &str) {
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
@@ -41,7 +41,11 @@ fn fake_tool(dir: &Path, name: &str) {
          echo \"ARGC=$#\"\n\
          for a in \"$@\"; do echo \"ARG=$a\"; done\n\
          echo \"SOCK=${{TWENTY2ND_HOOK_SOCKET-none}}\"\n\
-         echo \"TOKEN=${{TWENTY2ND_HOOK_TOKEN+set}}\"\n\
+         case ${{TWENTY2ND_HOOK_TOKEN+x}}${{TWENTY2ND_HOOK_TOKEN-}} in\n\
+           x{TOKEN}) echo TOKEN=same ;;\n\
+           x*) echo TOKEN=changed ;;\n\
+           *) echo TOKEN= ;;\n\
+         esac\n\
          echo \"CFG=${{CLAUDE_CONFIG_DIR-none}}\"\n\
          exit 0\n"
     );
@@ -353,8 +357,27 @@ fn shim_without_env_execs_unchanged() {
         assert_eq!(out.get("SOCK"), "none");
         assert_eq!(out.get("TOKEN"), "");
     }
+    // The shim never sets, exports or unsets the daemon's hook variables (S7 owns them).
+    for tool in Tool::ALL {
+        let text = twenty2nd_accounts::shim::shim_script(&env.layout.root, tool);
+        for var in ["TWENTY2ND_HOOK_SOCKET", "TWENTY2ND_HOOK_TOKEN"] {
+            for bad in [
+                format!("{var}="),
+                format!("export {var}"),
+                format!("unset {var}"),
+            ] {
+                assert!(!text.contains(&bad), "{}: {bad}", tool.name());
+            }
+            assert!(
+                !text.contains(&format!(" {var} ")),
+                "{}: {var}",
+                tool.name()
+            );
+        }
+    }
     // The settings path alone (no daemon socket or token, e.g. an in-process session) changes
-    // nothing, and the token alone is not passed on.
+    // nothing; a socket and token alone change no argument and pass through untouched (the
+    // daemon owns them, the shim never sets or unsets them).
     let only_file = [(
         "TWENTY2ND_AGENT_HOOKS",
         claude_settings_path(&env.layout).display().to_string(),
@@ -368,8 +391,13 @@ fn shim_without_env_execs_unchanged() {
     for tool in Tool::ALL {
         let out = env.run_with(tool, &args, &only_token);
         assert_eq!(out.args(), args);
-        assert_eq!(out.get("SOCK"), "none", "{}", tool.name());
-        assert_eq!(out.get("TOKEN"), "", "{}", tool.name());
+        assert_eq!(
+            out.get("SOCK"),
+            env.socket().display().to_string(),
+            "{}",
+            tool.name()
+        );
+        assert_eq!(out.get("TOKEN"), "same", "{}", tool.name());
     }
 }
 
@@ -381,7 +409,7 @@ fn shim_adds_settings_for_claude_with_env() {
     let out = env.run_with(Tool::Claude, &["-p", "hi there"], &env.hook_env());
     assert_eq!(out.args(), ["--settings", file.as_str(), "-p", "hi there"]);
     assert_eq!(out.get("SOCK"), env.socket().display().to_string());
-    assert_eq!(out.get("TOKEN"), "set");
+    assert_eq!(out.get("TOKEN"), "same");
     // No args: a plain interactive session.
     let out = env.run_with(Tool::Claude, &[], &env.hook_env());
     assert_eq!(out.args(), ["--settings", file.as_str()]);
@@ -394,7 +422,7 @@ fn shim_adds_settings_for_claude_with_env() {
     let out = env.run_with(Tool::Claude, &["x"], &env.hook_env());
     assert_eq!(out.get("CFG"), dir.display().to_string());
     assert_eq!(out.args(), ["--settings", file.as_str(), "x"]);
-    assert_eq!(out.get("TOKEN"), "set");
+    assert_eq!(out.get("TOKEN"), "same");
 
     // A user `--settings` still comes later on the line (and so wins for that run).
     let out = env.run_with(Tool::Claude, &["--settings", "mine.json"], &env.hook_env());
@@ -433,7 +461,7 @@ fn shim_ignores_hooks_path_outside_root() {
         vars[0].1 = c.clone();
         let out = env.run_with(Tool::Claude, &["x"], &vars);
         assert_eq!(out.args(), ["x"], "{c}");
-        assert_eq!(out.get("TOKEN"), "", "{c}: token passed on without hooks");
+        assert_eq!(out.get("TOKEN"), "same", "{c}: token inherited untouched");
     }
 
     // The right path, but a symlink in place of the file, or of the directory.
@@ -464,7 +492,7 @@ fn shim_skips_listed_subcommands() {
     for sub in CLAUDE_SKIP {
         let out = env.run_with(Tool::Claude, &[sub, "y"], &env.hook_env());
         assert_eq!(out.args(), [sub, "y"], "{sub}");
-        assert_eq!(out.get("TOKEN"), "", "{sub}");
+        assert_eq!(out.get("TOKEN"), "same", "{sub}");
     }
     for args in [
         &["--bg"][..],
@@ -491,10 +519,10 @@ fn codex_hook_needs_opt_in() {
     let env = setup();
     install_hooks(&env.layout, &env.exe).unwrap();
     let mut vars = env.hook_env();
-    // Hooks on but no opt-in: Codex runs unchanged, and the token stays away from it.
+    // Hooks on but no opt-in: Codex runs unchanged (the token is inherited untouched).
     let out = env.run_with(Tool::Codex, &["exec", "hi"], &vars);
     assert_eq!(out.args(), ["exec", "hi"]);
-    assert_eq!(out.get("TOKEN"), "");
+    assert_eq!(out.get("TOKEN"), "same");
     for v in ["0", "", "true", "yes"] {
         let mut with = vars.clone();
         with.push(("TWENTY2ND_CODEX_HOOK", v.to_owned()));
@@ -506,7 +534,7 @@ fn codex_hook_needs_opt_in() {
     let out = env.run_with(Tool::Codex, &["exec", "hi"], &vars);
     let notify = format!("notify=[\"{}\", \"hook\", \"codex\"]", env.exe.display());
     assert_eq!(out.args(), ["-c", notify.as_str(), "exec", "hi"]);
-    assert_eq!(out.get("TOKEN"), "set");
+    assert_eq!(out.get("TOKEN"), "same");
     assert_eq!(out.get("SOCK"), env.socket().display().to_string());
     // The opt-in never touches Claude's argv.
     let file = claude_settings_path(&env.layout).display().to_string();

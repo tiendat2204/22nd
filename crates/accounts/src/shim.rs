@@ -6,10 +6,10 @@
 //! config dir exported when an account is selected.
 //!
 //! Agent status hooks (S9, see [`crate::hooks`]): before either `exec`, the shim may put
-//! 22nd's own flags in front of the arguments, and only then exports the daemon's
-//! `TWENTY2ND_HOOK_SOCKET` / `TWENTY2ND_HOOK_TOKEN` to the agent (otherwise it unsets them, so
-//! the session token reaches only an agent whose hooks are 22nd's). Both need the socket and
-//! the token in the environment, and:
+//! 22nd's own flags in front of the arguments. It does so only in a session the daemon gave a
+//! hook route: `TWENTY2ND_HOOK_SOCKET` and `TWENTY2ND_HOOK_TOKEN` are both set (the daemon
+//! issues them per session when the spawn env asks for hooks, S7). The shim never sets, exports,
+//! changes or unsets those two; the agent and its hooks inherit them from the session. Then:
 //! - `claude`: `TWENTY2ND_AGENT_HOOKS` is exactly `$root/agent-hooks/claude-settings.json`, a
 //!   regular non-symlink file in a non-symlink directory, the first argument is not in
 //!   [`crate::hooks::CLAUDE_SKIP`] and no argument is `--bg` / `--background`; then
@@ -151,17 +151,12 @@ fn hook_block(tool: Tool) -> String {
         ),
     };
     format!(
-        r#"# Agent status hooks: 22nd's own flags (never the owner's config); the daemon's socket and
-# session token reach the agent only with them.
+        r#"# Agent status hooks: 22nd's own flags (never the owner's config), only in a session the
+# daemon gave a hook socket and token (inherited as they are; the shim never sets them).
 hooks=$root/{HOOKS_DIR}
 on=
 if [ -n "${{TWENTY2ND_HOOK_SOCKET-}}" ] && [ -n "${{TWENTY2ND_HOOK_TOKEN-}}" ] && [ -d "$hooks" ] && [ ! -L "$hooks" ]; then
 {flags}fi
-if [ -n "$on" ]; then
-  export TWENTY2ND_HOOK_SOCKET TWENTY2ND_HOOK_TOKEN
-else
-  unset TWENTY2ND_HOOK_SOCKET TWENTY2ND_HOOK_TOKEN
-fi
 "#
     )
 }

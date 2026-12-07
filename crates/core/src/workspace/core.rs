@@ -373,8 +373,9 @@ impl WorkspaceCore {
     /// Variables every spawned session gets for the features that are on (none with
     /// [`Features::NONE`]); appended to the shell's env at spawn. S3 adds
     /// `TWENTY2ND_SHELL_MARKS`, S9 `TWENTY2ND_AGENT_HOOKS` only: the hook socket and token are
-    /// the daemon's (issued per session at spawn when this variable is in the spawn env) and
-    /// the shim passes them on (plan ruling 2026-12-07, hook transport); never set here.
+    /// the daemon's (issued per session at spawn when this variable or `TWENTY2ND_CODEX_HOOK`
+    /// is in the spawn env, S7) and inherited untouched by the shim and the agent (plan ruling
+    /// 2026-12-07, hook transport); never set here.
     pub fn feature_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
         if self.features.shell_marks {
