@@ -1232,6 +1232,7 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        crate::probe::count(crate::probe::Site::Terminal);
         if self.activation.is_none() {
             self.window_active = window.is_window_active();
             self.activation = Some(cx.observe_window_activation(window, |v, window, cx| {

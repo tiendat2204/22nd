@@ -17,6 +17,8 @@ pub mod launcher;
 pub mod menu;
 pub mod palette;
 pub mod popover;
+// G11: the shot / idle scripts' probes.
+pub mod probe;
 pub mod running;
 pub mod settings_store;
 pub mod settings_window;

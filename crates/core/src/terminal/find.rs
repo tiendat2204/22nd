@@ -32,6 +32,11 @@ pub const CAP: usize = 1000;
 pub const LOST_RETRY: f64 = 1.0;
 pub const LOST_RETRIES: u8 = 5;
 
+/// The shortest frame a bar asks for. The clock is `f64` seconds, so a frame a rounding error
+/// short of a deadline would ask for a zero wait and find the deadline still ahead, again and
+/// again (a busy loop; forever on a test clock that does not move by itself).
+pub const MIN_WAIT: Duration = Duration::from_millis(1);
+
 /// What a frame of the bar asks the terminal view to do.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -533,6 +538,7 @@ impl FindBar {
         let mut out = Outcome::default();
         let mut repaint_after: Option<Duration> = None;
         let mut repaint = |d: Duration| {
+            let d = d.max(MIN_WAIT);
             repaint_after = Some(repaint_after.map_or(d, |r| r.min(d)));
         };
         self.track_focus(frame.focused);
@@ -1095,6 +1101,20 @@ mod tests {
             "the search starts once the quiet period has passed"
         );
         assert_eq!(up.repaint_after, None, "answered: nothing left to wait for");
+    }
+
+    /// A frame a float hair before the debounce ends asks for a real wait, never a zero one
+    /// (which would come back to the same frame without the clock moving).
+    #[test]
+    fn a_frame_just_short_of_the_debounce_never_asks_for_a_zero_wait() {
+        let mut r = rig(GRID, Some(Vec::new()));
+        r.cmd_f();
+        r.wait(0.3);
+        r.bar.query_mut().push_str("foo");
+        r.frame_at(10.0, INPUT);
+        let up = r.frame_at(10.0 + DEBOUNCE - 1e-12, Ev::default());
+        assert_eq!(r.searches(), 0, "still debouncing");
+        assert!(up.repaint_after.unwrap() >= MIN_WAIT, "{up:?}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idle memory, idle CPU and start time of 22nd + 22nd-daemon.
+# Idle memory, idle CPU and start time of 22nd (or 22nd-gpui) + 22nd-daemon.
 #
 # Spec target: idle RSS of `22nd` + `22nd-daemon` <= 150 MB with 9 repos registered and
 # 3 terminals open; startup < 1 s. Shells are reported on their own line, not in the sum.
@@ -7,7 +7,10 @@
 # Everything runs under a fresh TWENTY2ND_HOME in /tmp; the owner's data root is never
 # touched, and only the processes this script starts are stopped.
 #
-# Usage: scripts/measure-rss.sh [--owner-repos FILE] [--no-build] [--idle SECONDS] [--keep]
+# Usage: scripts/measure-rss.sh [--app egui|gpui] [--owner-repos FILE] [--no-build] [--idle SECONDS] [--keep]
+#   --app egui|gpui     the frontend to measure (default egui). gpui builds through
+#                       crates/app-gpui/scripts/cargo.sh build --release and runs 22nd-gpui
+#                       from a temp directory with the release daemon copied next to it
 #   --owner-repos FILE  register the paths listed in FILE (one per line) instead of 9 temp
 #                       git repos (read only: nothing is written into them)
 #   --no-build          use target/release as it is
@@ -23,28 +26,53 @@ OWNER_REPOS=""
 BUILD=1
 IDLE=10
 KEEP=0
+APP_KIND=egui
 while [ $# -gt 0 ]; do
   case "$1" in
+    --app) APP_KIND="$2"; shift 2 ;;
     --owner-repos) OWNER_REPOS="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     --idle) IDLE="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
+case "$APP_KIND" in egui|gpui) ;; *) echo "--app: egui or gpui, not $APP_KIND" >&2; exit 2 ;; esac
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/target/release"
+# The main workspace's target (CARGO_TARGET_DIR when set, as cargo uses it).
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release"
 if [ "$BUILD" = 1 ]; then
-  (cd "$ROOT" && CARGO_INCREMENTAL=0 cargo build --release -q)
+  if [ "$APP_KIND" = gpui ]; then
+    (cd "$ROOT" && CARGO_INCREMENTAL=0 cargo build --release -q -p twenty2nd-daemon --bin 22nd-daemon)
+    CARGO_INCREMENTAL=0 "$ROOT/crates/app-gpui/scripts/cargo.sh" build --release -q --bin 22nd-gpui
+  else
+    (cd "$ROOT" && CARGO_INCREMENTAL=0 cargo build --release -q)
+  fi
 fi
-[ -x "$BIN/22nd" ] && [ -x "$BIN/22nd-daemon" ] || { echo "no release build in $BIN" >&2; exit 1; }
+APP_NAME=22nd
+if [ "$APP_KIND" = gpui ]; then
+  APP_NAME=22nd-gpui
+  GPUI_BIN="${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}/release"
+  [ -x "$GPUI_BIN/22nd-gpui" ] && [ -x "$BIN/22nd-daemon" ] \
+    || { echo "no release build in $GPUI_BIN / $BIN" >&2; exit 1; }
+else
+  [ -x "$BIN/22nd" ] && [ -x "$BIN/22nd-daemon" ] || { echo "no release build in $BIN" >&2; exit 1; }
+fi
 
 # Short: the daemon socket path must stay under 104 bytes.
 WORK="$(mktemp -d /tmp/22rss.XXXXXX)"
 export TWENTY2ND_HOME="$WORK/h"
 mkdir -m 700 "$TWENTY2ND_HOME"
+if [ "$APP_KIND" = gpui ]; then
+  # The app finds `22nd-daemon` next to itself: both copied into this run's own directory
+  # (never the shared target dirs, which other worktrees use).
+  mkdir "$WORK/bin"
+  cp "$GPUI_BIN/22nd-gpui" "$BIN/22nd-daemon" "$WORK/bin/"
+  BIN="$WORK/bin"
+fi
 
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
 json_str() { perl -e '$_=shift; s/(["\\])/\\$1/g; print "\"$_\""' "$1"; }
@@ -109,7 +137,7 @@ mkdir -p "$WORK/home"
 # A short prompt without user or host names (screenshots).
 printf "PROMPT='%%1~ %%# '\n" > "$WORK/home/.zshrc"
 T0=$(now_ms)
-HOME="$WORK/home" "$BIN/22nd" > "$WORK/app.log" 2>&1 &
+HOME="$WORK/home" "$BIN/$APP_NAME" > "$WORK/app.log" 2>&1 &
 APP=$!
 wait_for 10000 test -S "$TWENTY2ND_HOME/daemon.sock" || { echo "daemon never listened" >&2; exit 1; }
 T_SOCK=$(now_ms)
@@ -151,13 +179,14 @@ for pid in $(pgrep -P "$DAEMON" || true); do
   SHELLS_KB=$(( SHELLS_KB + $(ps -o rss= -p "$pid" | tr -d ' ') ))
 done
 
+echo "app:                $APP_NAME"
 echo "repos registered:   ${#REPOS[@]}"
 echo "terminals open:     $TERMS"
-echo "22nd RSS:           $APP_MB MB"
+echo "$(printf '%-19s' "$APP_NAME RSS:")$APP_MB MB"
 echo "22nd-daemon RSS:    $D_MB MB"
 echo "sum:                $(echo "$APP_MB + $D_MB" | bc) MB (target <= 150 MB)"
 echo "shells RSS:         $(echo "scale=1; $SHELLS_KB/1024" | bc) MB (not in the sum)"
-echo "idle CPU over ${IDLE}s: 22nd $(echo "scale=2; ($C_APP1-$C_APP0)*100/$IDLE" | bc)%, daemon $(echo "scale=2; ($C_D1-$C_D0)*100/$IDLE" | bc)%"
+echo "idle CPU over ${IDLE}s: $APP_NAME $(echo "scale=2; ($C_APP1-$C_APP0)*100/$IDLE" | bc)%, daemon $(echo "scale=2; ($C_D1-$C_D0)*100/$IDLE" | bc)%"
 echo "launch -> daemon listening: $(( T_SOCK - T0 )) ms"
 echo "launch -> first shell spawned: $(( T_SHELL - T0 )) ms (start-time proxy, target < 1000 ms)"
 if [ "$KEEP" = 1 ]; then
