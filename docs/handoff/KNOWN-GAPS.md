@@ -12,6 +12,9 @@ the X1 brief, the X1a–X1h task reports and the session handoff
   so you can still find it when lines move.
 - The Rex parity batch (E1–E7, F1–F7, 2026-12-07 night) added G44–G85. Its references point at gpui-port f3cf7b6
   and its sources are in `.superpowers/sdd/rex-parity-2/`.
+- F3 and F5 (merged later that night) added G86–G97, and Rex parity batch G (2026-12-08 night) added G98–G117. Their
+  references point at gpui-port 7516397. Batch G's sources are in `.superpowers/sdd/rex-parity-3/`. Task names G1–G8
+  there are not gap ids G01–G08 here.
 - The gaps of the gpui frontend itself (accessibility, IME, gpui limits) are in
   `crates/app-gpui/KNOWN-GAPS.md`.
 - The task reports cited here (`task-<ID>-report.md`) are in `.superpowers/sdd/2026-12-07-rex-adopt/`.
@@ -226,7 +229,8 @@ on Windows; the gpui and Ghostty halves are written and cross-checked, and run o
 
 ### Rex parity batch (E1–E7, F1–F7): gaps left
 
-Built on Windows on 2026-12-07, merged into `gpui-port` (E1–E7, F1, F2, F4, F6, F7), not yet run on the Mac. Sources
+Built on Windows on 2026-12-07, merged into `gpui-port` (E1–E7, F1–F7; F3 and F5 last, with their Codex rounds), not
+yet run on the Mac. Sources
 are in `.superpowers/sdd/rex-parity-2/` (`task-<ID>-report.md`, `task-<ID>-review.md`, `progress.md`); "E4 review N1"
 means `rex-parity-2/task-E4-review.md`, finding N1. The ordered Mac run list and every hand check for the batch are in
 `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch".
@@ -266,7 +270,8 @@ E4, file drops type escaped paths
 - **G49: fish's internal marker code points pass through.** `dropped_paths_text`
   (`crates/core/src/terminal/input.rs`). Scenario: a name holding U+FDD1 (fish's `ANY_CHAR` marker) might glob inside
   its own word, so `rm <drop>` could match siblings; it cannot start a command. Fix: refuse U+FDD0–U+FDEF, U+FFFE and
-  U+FFFF as control characters are refused, with a test. Source: E4 review N1.
+  U+FFFF as control characters are refused, with a test. Source: E4 review N1. Since batch G task G2, pasted file
+  names go through the same function (G104).
 - **G50: bidi format characters pass through.** Same function. Scenario: U+202E in a name makes the typed path
   look like another path; parsing is unchanged. Fix: optionally refuse U+202A–U+202E and U+2066–U+2069 with G49.
   Source: E4 review N2.
@@ -286,7 +291,8 @@ E5, copy on selection
 - **G54: releasing the drag outside the pane is untested.** `on_mouse_up_out` (`crates/app-gpui/src/terminal/view.rs`).
   Scenario: the report says a release outside copies once; nothing checks it. Fix: copy
   `drag_outside_the_pane_selects_to_the_clamped_edge` with copy on and assert the clipboard. Source: E5 review M2.
-- **G55: no double-click word or triple-click line select.** `crates/app-gpui/src/terminal/view.rs` (gpui and egui
+- **G55 (closed for gpui by batch G task G4, c16c138, once its Mac tests pass; egui still has none): no double-click
+  word or triple-click line select.** `crates/app-gpui/src/terminal/view.rs` (gpui and egui
   have neither). Scenario: a Rex user double-clicks a path and expects it on the clipboard. Fix: when word and line
   select land, create the selection on press and set `press`, so the same mouse-up path copies it. Source: E5 review
   M3 (Rex parity).
@@ -412,7 +418,7 @@ F7, macOS menu bar
   the held-⌘W Mac check closes exactly one pane, switch the three items to their command actions (steps in
   `task-F7-report.md` fix round 1). Source: F7 review M1.
 - **G84: later.** The Services submenu (`MenuItem::os_submenu`); Bring All to Front is approximated (gpui has no
-  `arrangeInFront:`); no zoom reset (no command), no New Window (single window), no Cut/Undo/Redo; more command items
+  `arrangeInFront:`); no zoom reset (no command; batch G task G5 added View → Reset Font Size, ⌘0), no New Window (single window), no Cut/Undo/Redo; more command items
   (Undo Close, Add Repo, New Worktree, splits, CHANGES, Zoom Pane, the palette). Source: `task-F7-report.md` "Left for
   later".
 
@@ -422,9 +428,170 @@ Docs
   after the Mac run. Source: E3 review M4, E5 review M6, `task-E4-report.md`, `task-F6-report.md`,
   `task-F2-report.md`.
 
-Still being built
-- **F3 (copy mode): TODO(controller): gaps go here after F3 merges.**
-- **F5 (Quick Terminal): TODO(controller): gaps go here after F5 merges.**
+F3, copy mode (merged 4d05990 and rx-f3b 487e8d0)
+- **G86: a false history top can refuse a valid yank with "Copy cancelled: N lines were not available".**
+  `CopyMode` top tracking (`cap`, `top_shown`, `seen_top`) in `crates/core/src/terminal/copy_mode.rs`. Scenarios:
+  on Ghostty the history grows between page trims; if the view was away from the top meanwhile, `cap` is stale, and a
+  frame the user places (key or wheel) at exactly that offset is taken for the top, so the yank warns about lines that
+  still exist. A daemon that does not answer an upward scroll for 1 s or more also looks like the top (the yank warns
+  `Gone(n)` rather than "could not be read"). After a Ghostty page trim with the view at the top, the cursor can sit
+  invisibly above the view for up to 1 s. Rare; the clipboard is never touched, and re-entering copy mode clears it.
+  Fix: forget `cap` when the count advanced while the previous frame was not at the top, with a rig test of the
+  review's scenario. Source: F3 re-review 2 minor 1, `task-F3-report.md` fix round 2 "Still open".
+- **G87: `w`, `b` and `e` stop at rows copy mode has not kept.** `next_pos` / `prev_pos` in `copy_mode.rs`. Scenario:
+  `g`, `G`, `H`, then `b`: the line above the view was never shown, so `b` does nothing and does not scroll, where vim
+  goes to the previous word. Fix: on a view edge with an unseen neighbour, scroll there and replay the motion when the
+  frame lands (the round-3 queue could carry it). Source: F3 review minor 2, fix round 1 minor 2.
+- **G88: a big yank is slow, heavy and silent.** `remember`, `MAX_YANK_LINES` (10,000) in `copy_mode.rs`. Scenario:
+  `g V G y` over the daemon takes one frame per screen of rows it never saw (about 250 round trips for 10,000 lines on
+  a 40-row pane), holds up to about 40 MB of cells at 80 columns (about 100 MB at 200) until it ends, shows no
+  "Copying…" sign, and swallows keys other than Esc, `q` and ⌃C meanwhile; more than 10,000 lines are refused at `y`.
+  Fix: keep slim rows or text in the cache, and a header mark while collecting. Source: F3 re-review minor 4,
+  `task-F3-report.md` fix round 2 minor 4 and "Still open".
+- **G89: edges of the key queue and of a scrollback clear.** `copy_mode.rs` (round-3 queue, `MAX_QUEUED` 32).
+  Scenarios: `g` on a trimmed history whose view is already at the top, before that top was found, cannot move the
+  view, so after 1 s the queued keys are dropped (a queued yank warns "Copy cancelled"; retyping works); keys past 32
+  are dropped silently (harmless for held motions); a `CSI 3J` during copy mode can leave the cursor on a cleared line
+  for up to 1 s. Fix: none planned. Source: `task-F3-report.md` fix round 3 "Left for later", "Left for later".
+- **G90: notice wording.** `cancel_notice` in `copy_mode.rs`. Scenario: "a copy takes at most 10000 lines" has no
+  separator, and an interrupted yank says only "Copy cancelled", with no reason. Fix: "10,000"; "Copy cancelled: the
+  pane changed" or "the session ended". Source: F3 re-review 2 minor 2.
+- **G91: later.** Counts (`5j`), `gg` as two keys, `f`/`t`/`%`, `W B E`, `{ }`, `zz`, block selection, `o`; `/` and
+  `?` hand off to the find bar instead of searching in the mode, and `n`/`N` do not move the copy cursor; leaving does
+  not scroll back to where the view was (Rex does, `research.md` §3); `j`/`k` past the edge centre the line instead of
+  scrolling one row; no menu-bar item; the header's `COPY` mark has no tooltip. Source: `task-F3-report.md` "Left for
+  later".
+
+F5, Quick Terminal (merged db69eff, rx-f5b 76aaa22, rx-f5c cc41218)
+- **G92: the global hotkey uses ANSI key positions.** `carbon_hotkey` (`crates/core/src/quick_terminal.rs`) and the
+  `RegisterEventHotKey` call in `crates/app-gpui/src/quick_mac.rs`. Scenario: on AZERTY, `ctrl-a` registers the key in
+  the ANSI A position, which is Q; on any non-US layout ⌃` means the key in the ` position. Fix: a layout-aware lookup
+  (`TISCopyCurrentKeyboardLayoutInputSource` plus `UCKeyTranslate`) to find the key code for a character, Mac-only,
+  after the Mac run. Source: Codex round 1 #2 (rejected for now), `task-F5-report.md` "Left for later".
+- **G93: ⌘H, then the hotkey, brings the main window back.** `NativeWindow::present` (`quick_mac.rs`). Scenario:
+  `unhideWithoutActivation` unhides every 22nd window, so hiding the panel afterwards leaves the main window up and the
+  user's ⌘H is undone. Fix: if the Mac check confirms it, send the panel `setCanHide:NO` and drop the unhide (keep it
+  only as a fallback when the panel is still not visible). Source: F5 re-review minor 2, Mac check 10.
+- **G94: kept quick shells cannot be seen.** `QuickState::kept` (`crates/core/src/workspace/quick.rs`). Scenario: a
+  second live `22nd:quick` session (from a pre-fix build, a spawn that landed in a lineage change, or a hand-made tag)
+  holds a PTY in the daemon with no sign; it comes back only when the shown shell exits, one per exit. Rare, no data
+  loss. Fix (optional): a status line note "N earlier Quick Terminal shells kept". Source: F5 re-review minor 5.
+- **G95: the hotkey is `settings.json` only.** `quick_terminal_hotkey` is on `LEFT_OUT` in
+  `crates/core/src/prefs/actions.rs`. Scenario: there is no Settings row or chord recorder, and an outside edit of
+  `settings.json` is read only at launch, so changing the hotkey means quit, edit, relaunch. Fix: a Settings row once a
+  chord field exists. Source: `task-F5-report.md` "Left for later".
+- **G96: the native panel has no automated test.** `crates/app-gpui/src/quick_mac.rs`, `crates/app-gpui/src/menu.rs`.
+  Scenario: `tests/quick.rs` runs through `FakeHotkeys` and the test platform, so the Carbon hotkey, the frame, the
+  ⌘H path, `hidesOnDeactivate:NO` and the Bring All to Front / Minimize / Zoom skips are covered only by hand checks.
+  Fix: a gpui test for the Bring All to Front skip at least. Source: F5 re-review minor 6, "Tests".
+- **G97: later.** Hiding during screen sharing (`NSWindowSharingNone`); a slide animation; height, edge and display
+  settings (Rex: pin to top, left, right or bottom, width, height, display); no ports chip (no header); none on Windows
+  or egui, as specified. Source: `task-F5-report.md` "Left for later", `research.md` §3.
+
+### Rex parity batch G: gaps left
+
+Built on Windows on 2026-12-08 and merged into `gpui-port` (tasks G1 2a737a4 + b014cd5, G4 c16c138, G7 7549ba3, G2
+c61bb9e, G5 8d42163, G6 620cb18), not yet run on the Mac. Sources are in `.superpowers/sdd/rex-parity-3/`
+(`task-G<n>-report.md` with its fix rounds, `task-G<n>-review.md`, `progress.md`, `g-batch.md`, `research.md`);
+"G2 review M2" means `rex-parity-3/task-G2-review.md`, finding M2. The Mac run list and hand checks are in
+`docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-08: Rex parity batch G".
+
+Closed by the batch, pending the Mac run: G55 for gpui (task G4); G84's zoom reset (task G5).
+
+Task G1, text-editing keys
+- **G98: no opt-out for the typed bytes (owner call).** `TEXT_EDIT` and `EditKeys::effective`
+  (`crates/core/src/terminal/input.rs`). Scenario: in vim normal mode ⌘← sends ^A and silently turns `port = 8080`
+  into `8081`; with a C-a tmux or screen prefix ⌘← starts a prefix sequence; ⌥→ in vim insert mode sends ESC f, which
+  leaves insert mode. iTerm2 and Ghostty send the same bytes but let the user unbind them; in 22nd the only way is to
+  bind the chord to some command in `keybindings.json`. Fix: let `keybindings.json` free a text-edit chord, or a
+  Settings toggle. Source: G1 review M1.
+- **G99: nothing pins copy mode's precedence over the five chords.** `on_key_down`
+  (`crates/app-gpui/src/terminal/view.rs`). Scenario: a refactor moves `key_down_with` above the copy-mode branch;
+  then ⌥← types ESC b and ⌘⌫ types ^U into the shell during copy mode, and every test stays green
+  (`copy_mode_keys_never_reach_the_session` uses a standalone view whose `edit_keys` are `NONE`). Fix: a `flows.rs`
+  test that enters copy mode with ⇧⌘X and presses the five chords, asserting no writes. Source: G1 review M2.
+- **G100: later.** ⌥←/→ as CSI 1;3D/1;3C, or a setting for full-screen programs; ⇧⌘←/→ and ⌥⇧ arrows to select;
+  ⌘⌦ and ⌥⌦ forward kills; an "Option sends Alt" setting for letters. Source: `task-G1-report.md` "Later".
+
+Task G2, paste files and images
+- **G101: a TIFF-only image is pasted as `.tiff`.** `write_paste_image` (`crates/core/src/terminal/paste.rs`).
+  Scenario: an app that puts only TIFF on the pasteboard gives `paste-<ms>.tiff`, which Claude may not read (it reads
+  PNG, JPEG, GIF, WebP). Fix: convert to PNG (needs the `image` crate in app-gpui). Source: `task-G2-report.md`
+  "Later".
+- **G102: an image that comes with a string is never seen.** gpui's `Pasteboard::read` stops at the string. Scenario:
+  a browser "Copy Image" that adds the URL or alt text pastes that text. Fix: a gpui change or our own NSPasteboard
+  read. Source: `task-G2-report.md` "Later".
+- **G103: the image is written on the UI thread.** `on_paste` → `resolve_paste`
+  (`crates/app-gpui/src/terminal/view.rs`). Scenario: ⌘V of a large Retina screenshot writes up to 50 MB inside the
+  frame; usually a few MB and unnoticed. Fix: `write_paste_image` in `cx.background_spawn`, feed the path when done.
+  Source: G2 review M2.
+- **G104: E4's open N1/N2 now cover pastes too.** `dropped_paths_text` (`crates/core/src/terminal/input.rs`).
+  Scenario: G49 (fish marker code points) and G50 (bidi characters) apply to copied Finder names as well as drops.
+  Fix: refuse those code points there; that covers both. Source: G2 review M5.
+- **G105: the paste dir's owner check has no test.** `check_dir` (`paste.rs`). Scenario: refusing a dir owned by
+  another uid needs a second uid or root, so only mode, symlink and sticky-parent rules are unit-tested. Also by design:
+  the sweep runs only at launch, so a long-running app keeps the day's images. Fix: the `sudo` hand check in the
+  handoff. Source: `task-G2-report.md` fix round 1 M4, "Later".
+
+Task G4, double- and triple-click
+- **G106: on alacritty a word stops where a wide character wrapped.** `word_at`
+  (`crates/core/src/terminal/selection.rs`). Scenario: 79 `x` then `中` in 80 columns: Ghostty's spacer head is
+  stepped over, but alacritty's leading wide-char spacer reaches `Screen` as a plain space, so the word breaks there.
+  Fix: a `Screen` field or a term snapshot change (which would change egui's copy). Source: `task-G4-report.md`
+  "Later", G4 review "The alacritty limit".
+- **G107: a trailing `.`, `:` or `?` is part of the word.** The word set in `selection.rs`. Scenario: double-clicking
+  `/tmp/foo` in `see /tmp/foo.` selects `/tmp/foo.`. Fix: trim trailing punctuation as link detection does, or a
+  setting for word characters (Ghostty's `selection-word-chars`). Source: `task-G4-report.md` Design and "Later".
+- **G108: later.** A word or line is cut at the viewport edge (scrollback, or a wrapped line taller than the screen):
+  `word_at`/`line_at` see only the snapshot; the word set is a constant; no shift-click extend; 4+ clicks act as a
+  triple-click; egui has no multi-click selection; no gpui test streams output during a unit drag. Source:
+  `task-G4-report.md` "Later", G4 review "Test quality".
+
+Task G5, scrollback and standard chords
+- **G109: no engine test sends the ±2^30 scroll.** `scroll_display_and_scroll_to_move_the_offset`
+  (`crates/term/src/engine/conformance.rs`). Scenario: ⌘Home / ⌘End send `±SCROLL_ALL` (`1 << 30`); alacritty's sum
+  is covered by a `const` assert, but nothing runs either engine with that delta (the tests use ±1000). Fix: add
+  `scroll_display(1 << 30)` (offset = history) and `scroll_display(-(1 << 30))` (offset 0); Ghostty runs it on the Mac.
+  Source: G5 review #5.
+- **G110: later.** Select All in Pane covers the visible screen only (scrollback needs a history read the backend
+  does not offer); no Scroll Line Up/Down (Rex lists them without a chord); ⌃Tab would need unbinding if 22nd ever
+  speaks the kitty keyboard protocol. Source: `task-G5-report.md` "Later".
+
+Task G6, Rename Tab / Rename Pane
+- **G111: the prompt field takes unlimited text.** `prompt_popup` (`crates/app-gpui/src/launcher.rs`),
+  `crates/app-gpui/src/kit/text_field.rs`. Scenario: paste a 10,000-character line: the field shows and scrolls all of
+  it, and Enter keeps the first 64 with no hint. Fix: a `max_chars` on `TextField` in prompt mode, or a "max 64" footer.
+  Source: G6 review M5.
+- **G112: labels are not used in Activity, notification titles, the Undo Close notice or a pane-only label in the
+  palette.** `crates/core/src/models/activity.rs`, `name_of` (`crates/core/src/workspace/program.rs`),
+  `crates/core/src/workspace/undo_close.rs`, `crates/core/src/workspace/models.rs`. Scenario: a pane renamed "server"
+  still reads "zsh" in Activity, its banner and "Reopened zsh". Fix: use `pane_title` / `tab_label` there; Activity and
+  notifications are the owner's call (Rex's docs are silent). Source: G6 review M6.
+- **G113: later.** A context-menu "Rename…" on the capsule and the header (G9, owner); double-click a capsule to
+  rename (not in Rex's docs); no menu-bar items. Source: `task-G6-report.md` "Later".
+
+Task G7, theme rows
+- **G114: no "Change Theme…" picker (owner call).** `PER_SECTION` (`crates/core/src/launcher.rs`). Scenario: a query
+  shows at most 6 rows per section, so `theme` lists the dark built-ins and 22nd Light, and Paper, Mint, Mist and every
+  imported theme are cut; "dark theme" or "light theme" lists one whole list. Fix: a second-step picker listing every
+  theme, as Rex also offers. Source: G7 review minor 2, `task-G7-report.md` "Later".
+- **G115: invisible characters in imported theme names.** `clean_name` (`crates/core/src/prefs/theme_store.rs`).
+  Scenario: `char::is_control` drops only Cc, so `22nd\u{200B} Dark.theme` shows a second row that reads like 22nd Dark
+  (the Themes page too). Fix: also drop format characters (bidi and zero-width ranges). Source: G7 review minor 1.
+- **G116: later.** No theme swatch on the rows; two imported themes with the same display name give two identical
+  rows (the ids differ, so picking works). Source: `task-G7-report.md` "Later".
+
+Task G3, clickable URLs
+- **TODO(controller): G3 … gaps go here after G3 merges.**
+
+Task G8, autobalance splits
+- **TODO(controller): G8 … gaps go here after G8 merges.**
+
+Docs
+- **G117: no parity rows for F3, F5 and batch G.** `docs/handoff/gpui-parity.md`. Scenario: copy mode, Quick Terminal
+  and tasks G1, G2, G4–G7 have no row, so the Mac run has nowhere to record a result. Fix: add the rows with the tests
+  the reports list (plus G3 and G8 once merged), then set Result after the Mac run. Source: `task-G1-report.md` and
+  `task-G2-report.md` "Later".
 
 ## Left for the Mac
 
@@ -458,7 +625,16 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
 - **Branch-review fixes** (BR1, BR2a–c, `.superpowers/sdd/branch-review/`): the Ghostty hold and prompt-mark
   tests and the four BR2b gpui tests run on the Mac.
 - **Rex parity batch** (E1–E7, F1–F7): none of its gpui, daemon or `twenty2nd-agent ports` code has run. The ordered
-  test list is in `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch".
+  test list is in `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-07: Rex parity batch". F3 (copy
+  mode) and F5 (Quick Terminal) are in that list too: `--test copy_mode`, `--test quick`, and the Quick Terminal's
+  native panel and Carbon hotkey, which only hand checks cover (G96).
+- **Rex parity batch G** (tasks G1, G2, G4–G7; G3 and G8 still being built): none of its gpui code has run. On the Mac
+  only: G2's `cfg(unix)` paste-dir tests (`cargo test -p twenty2nd-core terminal::paste`), G6's layout fixture tests on
+  an LF checkout, and every new gpui test (`text_edit_keys_reach_the_focused_pty`, `ctrl_tab_steps_tabs_and_types_nothing`,
+  the double-click and paste tests in `terminal_input.rs`, `rename_tab_and_pane_through_the_prompt`,
+  `enter_on_theme_row_applies_and_repaints`, the menu tests). The ordered list and hand checks are in
+  `docs/handoff/2026-12-07-session-handoff.md`, "Night of 2026-12-08: Rex parity batch G".
+  TODO(controller): G3 … and G8 … Mac tests.
 
 ## Windows (later, owner: macOS first)
 
@@ -488,7 +664,8 @@ Windows. The macOS-from-Windows rules are in `.superpowers/sdd/mac-from-windows.
 
 Most need a bundled gpui build on macOS. The task reports have the exact steps.
 The Rex parity batch's hand checks (E1–E7, F1–F7) are a checklist in `docs/handoff/2026-12-07-session-handoff.md`,
-"Night of 2026-12-07: Rex parity batch", and are not repeated here.
+"Night of 2026-12-07: Rex parity batch", and batch G's are in "Night of 2026-12-08: Rex parity batch G". They are not
+repeated here.
 
 Shell and terminal
 - [ ] Real p10k and oh-my-zsh with instant prompt: the prompt looks normal, no stray text, and cwd and
@@ -618,3 +795,26 @@ Analysis and reviews: `.superpowers/sdd/owner-decisions/`.
     and Error fall back (E1 M1); a pane moved into a tab takes that tab's mute (E2 M2); every new command is
     palette-only with no chord (`progress.md`); the batch F designs (`resume_agents` and `sidebar_tabs` default on,
     keybindings reload by command rather than a watcher, ports read with `proc_pidinfo`) are in `f-batch.md`.
+  - **F3: copy mode on ⇧⌘X, not Rex's ⇧⌘C.** ⇧⌘C is Show Changes in core's macOS table, which egui shares, so moving
+    it changes egui. Either keep ⇧⌘X (WezTerm's copy-mode key is Ctrl+Shift+X), or move Show Changes. The owner can
+    already rebind with `{"command":"copy_mode","keys":"cmd-shift-c"}` in `keybindings.json` (Show Changes then loses
+    ⇧⌘C, with a warning) (`task-F3-report.md` Design).
+  - **F5: ⌘H, then the hotkey** (G93): keep `unhideWithoutActivation`, or switch to `setCanHide:NO` after the Mac check.
+- Rex parity batch G (`.superpowers/sdd/rex-parity-3/`):
+  - **G9: right-click menus on tab capsules and pane headers.** Skipped tonight: Rex's docs do not describe context
+    menus (`research.md` row 10, `g-batch.md`). The design is ready in `research.md` §5 G9 (Rename, Mute, Mark as
+    Unread, splits, Balance, Zoom, Close, through the existing commands and sidebar menu kit).
+  - **G1: ⌘⌫ sends ^U, which kills the whole line in zsh** (`kill-whole-line` in the default emacs keymap; iTerm does
+    the same; fish and bash delete to the line start). Options: keep it, a zsh-specific binding, or a Settings choice
+    (`task-G1-report.md` "Later"). With it, the opt-out for all five chords (G98).
+  - **G5: Select All in Pane does not copy, even with `copy_on_select` on.** Copy on select fires only on a drag's
+    mouse-up; Rex documents neither behaviour, so today the user presses ⌘C (G5 review #6).
+  - **G6: labels in Activity and notification titles** (G112). **G7: a "Change Theme…" picker** (G114).
+  - **Built differently from Rex, kept as they are** (`research.md` §3, `g-batch.md`):
+    - Toggle Sidebar is ⌘B (Rex: ⌘/).
+    - Close Tab is ⇧⌘W (Rex: ⌥⌘W; Rex's ⇧⌘W is Close Window).
+    - ⌥⌘←/→ focus a group and ⌥⌘↑/↓ change worktree (Rex: directional pane focus), so a Rex habit lands on a group or
+      worktree switch.
+    - ⌘T opens the launcher and Enter makes a terminal (Rex: a new tab at once).
+    - Program resume keeps only the conversation id, so flags such as `--model opus` are lost (Rex keeps 44
+      allowlisted flags; G68).
