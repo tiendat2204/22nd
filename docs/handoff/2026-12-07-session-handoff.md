@@ -9,7 +9,7 @@ directory there has a `progress.md` ledger, one `task-<ID>-brief.md` per task, a
 ## Windows session, 2026-12-07 evening: read this first on the Mac
 
 The owner chose to have macOS work written on a Windows machine and tested on the Mac the next day.
-Everything below is merged into `gpui-port` (tip after this note), reviewed task by task, **not pushed**.
+Everything below is merged into `gpui-port` (tip after this note), reviewed task by task, pushed to `origin/gpui-port` with the owner's OK (2026-12-07). On the Mac: `git fetch && git checkout gpui-port && git pull`.
 Nothing gpui or ghostty has run yet: it is written and cross-checked only.
 
 **What was checked on Windows**

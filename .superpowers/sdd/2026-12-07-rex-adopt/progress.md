@@ -115,3 +115,5 @@ X1d review Ready (minor: no-gap state unreachable via tick today, guards future 
 X1c review Ready (minor: no test that 'could not reopen' stays Warning; info_message outlives a cleared message, harmless) → merged 6632a84. X1a–X1d all merged. G30 now 11 Windows failures. X1e: section 2 to be updated to 'Fixed', then merge.
 X1e round 3 8964128 (X1a–d merged; Fixed in X1; Windows G30 section) + controller fix P53 stale G14 note → merged 0b85422. X1 Windows part COMPLETE; X1 overall waits for the Mac run (GPUI gate, X1g tests, RSS budgets, shots).
 MAIN GATE on gpui-port b5f351d (Windows host): fmt ok; workspace clippy -D warnings clean; cargo test --workspace: 12 failures, all Windows-only pre-existing (G30: core 8, egui app 2, ui fonts 1, git glob-name 1), none in code X1 touched. macOS cross-clippy: workspace --all-targets clean, term --features ghostty clean, app-gpui --all-targets clean.
+
+- 2026-12-07: owner OK to push. `gpui-port` pushed to origin (7efe02d..485bb49, fast-forward). Handoff note updated to match.
