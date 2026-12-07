@@ -3,6 +3,7 @@
 
 use crate::commands::{view_key_on, Platform, ViewKey};
 use crate::input::{ImeEvent, InputEvent, Key, Modifiers, WheelUnit};
+use std::path::PathBuf;
 use twenty2nd_term::{
     encode_key, encode_paste, encode_text, Key as TermKey, Mods as TermMods, Screen,
 };
@@ -197,6 +198,35 @@ pub fn translate(
         }
     }
     input
+}
+
+/// What dropping `paths` (Finder files or folders) on a pane types: each path as one shell word,
+/// space-joined, with one trailing space so the next word can follow (Terminal.app, iTerm2,
+/// Rex's Insert File). It goes out as a paste, so bracketed paste applies.
+///
+/// A path of only `A-Z a-z 0-9 @ % + : , . / _ -` is typed bare, as Terminal.app types a plain
+/// path (and Python's `shlex.quote`, less `=`, which zsh expands at a word's start); anything
+/// else is POSIX single-quoted, `'` as `'\''`. Single quotes keep spaces, `$`, `\`, `!`,
+/// unicode and even a newline literal in sh, bash and zsh (fish reads them too, but folds a
+/// `\\` in a name to `\`).
+pub fn dropped_paths_text(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        let path = path.to_string_lossy();
+        let safe = !path.is_empty()
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@%+:,./_-".contains(c));
+        if safe {
+            out.push_str(&path);
+        } else {
+            out.push('\'');
+            out.push_str(&path.replace('\'', r"'\''"));
+            out.push('\'');
+        }
+        out.push(' ');
+    }
+    out
 }
 
 pub fn mods(m: Modifiers) -> TermMods {
@@ -710,5 +740,97 @@ mod tests {
             .wheel_lines,
             0.0
         );
+    }
+
+    fn dropped(paths: &[&str]) -> String {
+        let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+        dropped_paths_text(&paths)
+    }
+
+    #[test]
+    fn a_safe_path_is_typed_bare_with_a_trailing_space() {
+        // Terminal.app types a plain path as is; Claude Code reads it as an image path.
+        assert_eq!(dropped(&["/Users/me/shot.png"]), "/Users/me/shot.png ");
+        assert_eq!(
+            dropped(&["/tmp/a-b_c.d/x+y@z%1,2:3"]),
+            "/tmp/a-b_c.d/x+y@z%1,2:3 "
+        );
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_single_quoted() {
+        assert_eq!(
+            dropped(&["/Users/me/Screen Shot 2026.png"]),
+            "'/Users/me/Screen Shot 2026.png' "
+        );
+    }
+
+    #[test]
+    fn a_single_quote_is_closed_escaped_and_reopened() {
+        assert_eq!(dropped(&["/tmp/it's.png"]), r"'/tmp/it'\''s.png' ");
+        assert_eq!(dropped(&["/tmp/'"]), r"'/tmp/'\''' ");
+    }
+
+    #[test]
+    fn shell_metacharacters_are_quoted() {
+        for name in [
+            "/tmp/$HOME",
+            "/tmp/a\"b",
+            r"/tmp/a\b",
+            "/tmp/a*b",
+            "/tmp/a;b",
+            "/tmp/a&b",
+            "/tmp/(a)",
+            "/tmp/`a`",
+            "/tmp/a!b",
+            "/tmp/~a",
+            "/tmp/a#b",
+            "/tmp/a=b",
+            "/tmp/a|b",
+        ] {
+            assert_eq!(dropped(&[name]), format!("'{name}' "), "{name}");
+        }
+    }
+
+    #[test]
+    fn unicode_names_are_quoted_and_kept_whole() {
+        // Vietnamese (precomposed and decomposed, as APFS may hand back) and an emoji.
+        assert_eq!(dropped(&["/tmp/ảnh chụp.png"]), "'/tmp/ảnh chụp.png' ");
+        assert_eq!(dropped(&["/tmp/a\u{300}nh.png"]), "'/tmp/a\u{300}nh.png' ");
+        assert_eq!(dropped(&["/tmp/🐱.png"]), "'/tmp/🐱.png' ");
+    }
+
+    #[test]
+    fn a_newline_in_a_name_stays_inside_the_quotes() {
+        assert_eq!(dropped(&["/tmp/two\nlines.png"]), "'/tmp/two\nlines.png' ");
+    }
+
+    #[test]
+    fn several_paths_are_space_joined_with_one_trailing_space() {
+        assert_eq!(
+            dropped(&["/tmp/a.png", "/tmp/b c.png", "/tmp/dir"]),
+            "/tmp/a.png '/tmp/b c.png' /tmp/dir "
+        );
+    }
+
+    #[test]
+    fn no_paths_type_nothing_and_an_empty_path_is_an_empty_word() {
+        assert_eq!(dropped(&[]), "");
+        assert_eq!(dropped(&[""]), "'' ");
+    }
+
+    #[test]
+    fn dropped_paths_go_out_as_one_bracketed_paste() {
+        let text = dropped(&["/tmp/a b.png"]);
+        let out = translate(
+            Platform::Mac,
+            &[InputEvent::Paste(text)],
+            Modifiers::NONE,
+            &screen(),
+            false,
+            false,
+            16.0,
+        );
+        assert_eq!(out.bytes, b"\x1b[200~'/tmp/a b.png' \x1b[201~");
     }
 }

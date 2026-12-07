@@ -534,3 +534,53 @@ fn drag_outside_the_pane_selects_to_the_clamped_edge() {
         "the release ends the drag"
     );
 }
+
+#[test]
+fn dropped_files_type_their_quoted_paths_as_one_paste() {
+    // E4 (Rex's Insert File): Finder files dropped on the pane.
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.drop_files(
+        400.,
+        300.,
+        vec![
+            "/Users/me/shot.png".into(),
+            "/Users/me/ảnh chụp 1.png".into(),
+        ],
+    );
+    assert_eq!(
+        written(&h, id),
+        "\x1b[200~/Users/me/shot.png '/Users/me/ảnh chụp 1.png' \x1b[201~".as_bytes()
+    );
+    // Off the pane: nothing.
+    h.drop_files(2000., 2000., vec!["/tmp/x.png".into()]);
+    assert_eq!(
+        written(&h, id),
+        "\x1b[200~/Users/me/shot.png '/Users/me/ảnh chụp 1.png' \x1b[201~".as_bytes()
+    );
+}
+
+#[test]
+fn files_dropped_on_an_unfocused_pane_go_there_and_focus_it() {
+    let mut h = Harness::new();
+    let (ia, ib) = (session(&h), session(&h));
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| TwoPanes::new(backend, (ia, ib), cx)));
+    h.set_window_active(true);
+    let (a, b) = h.read_entity(&host, |p| (p.a.clone(), p.b.clone()));
+    let fa = focus_handle(&mut h, &a);
+    h.focus(&fa);
+    h.update_in(&a, |v, cx| v.set_focused(true, cx));
+
+    h.drop_files(960., 400., vec!["/tmp/it's.png".into()]);
+    assert_eq!(written(&h, ib), br"'/tmp/it'\''s.png' ");
+    assert_eq!(written(&h, ia), b"");
+    assert!(
+        h.read_entity(&b, |v| v.is_focused()),
+        "the drop pane takes the keys"
+    );
+    assert!(!h.read_entity(&a, |v| v.is_focused()));
+    h.type_text("x");
+    assert_eq!(written(&h, ib), br"'/tmp/it'\''s.png' x");
+}

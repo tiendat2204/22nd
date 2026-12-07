@@ -535,3 +535,74 @@ fn window_deactivation_stops_a_drag() {
     h.release_at(to);
     assert_eq!(group_sessions(&mut h), before);
 }
+
+/// Bytes written to `id`'s PTY so far.
+fn written_to(h: &Harness, id: SessionId) -> Vec<u8> {
+    h.backend()
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Write(s, b) if s == id => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The session of group `g`'s active tab.
+fn active_session(h: &mut Harness, g: GroupId) -> SessionId {
+    h.core(|c| {
+        let group = wt(c).groups().into_iter().find(|x| x.id == g).unwrap();
+        group.tabs[group.active].leaves()[0].1
+    })
+}
+
+#[test]
+fn files_dropped_on_a_body_type_paths_and_move_no_tab() {
+    // E4: Finder files are `ExternalPaths`, never a `DraggedTab`.
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let before = group_sessions(&mut h);
+    let left = active_session(&mut h, ids[0]);
+    let right = active_session(&mut h, ids[1]);
+    let (left_before, right_before) = (written_to(&h, left), written_to(&h, right));
+    // On the left body (the right group is focused): typed there, and the left takes the keys.
+    let to = body_of(&mut h, ids[0]).center();
+    h.drop_files(to.x, to.y, vec!["/tmp/a b.png".into()]);
+    h.settle();
+    let typed = written_to(&h, left)[left_before.len()..].to_vec();
+    assert!(
+        typed.windows(14).any(|w| w == b"'/tmp/a b.png'"),
+        "{:?}",
+        String::from_utf8_lossy(&typed)
+    );
+    assert_eq!(written_to(&h, right), right_before);
+    assert_eq!(focused_group(&mut h), ids[0]);
+    assert_eq!(group_sessions(&mut h), before, "no tab moved");
+    assert_eq!(drop_state(&mut h), DropState::default());
+    assert_eq!(h.frame().drop, None);
+    // On a tab bar: nothing typed, nothing moved.
+    let (l, r) = (written_to(&h, left), written_to(&h, right));
+    let on_tab = tab(&mut h, ids[1], 0).center();
+    h.drop_files(on_tab.x, on_tab.y, vec!["/tmp/c.png".into()]);
+    h.settle();
+    assert_eq!((written_to(&h, left), written_to(&h, right)), (l, r));
+    assert_eq!(group_sessions(&mut h), before);
+    assert!(!dragging(&mut h));
+}
+
+#[test]
+fn a_tab_dropped_on_a_body_types_nothing() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    let ids = group_ids(&mut h);
+    let right = active_session(&mut h, ids[1]);
+    let left = active_session(&mut h, ids[0]);
+    let (l, r) = (written_to(&h, left), written_to(&h, right));
+    let from = tab(&mut h, ids[0], 0).center();
+    let to = body_of(&mut h, ids[1]).center();
+    h.drag_pos(from, to);
+    h.settle();
+    assert_eq!((written_to(&h, left), written_to(&h, right)), (l, r));
+}

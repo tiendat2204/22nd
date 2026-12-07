@@ -18,6 +18,11 @@
 //! (committed where it was typed) on blur, on window deactivation, when the pane loses the
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
+//!
+//! Files or folders dropped from Finder (E4, Rex's Insert File) type their quoted paths
+//! (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that pane
+//! takes the keys as on a click. Only gpui's `ExternalPaths` drops land here: a tab drag is a
+//! `DraggedTab`, which the shell's root takes.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,8 +31,8 @@ use std::ops::Range;
 
 use gpui::{
     point, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, Subscription, Task,
     UTF16Selection, Window,
 };
@@ -37,7 +42,7 @@ use twenty2nd_core::geom::{vec2, Pos2};
 use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
 use twenty2nd_core::terminal::find::{spans, FindBar};
-use twenty2nd_core::terminal::input::translate;
+use twenty2nd_core::terminal::input::{dropped_paths_text, translate};
 use twenty2nd_core::terminal::selection::{Anchored, Point};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
@@ -655,7 +660,15 @@ impl TerminalView {
     }
 
     fn feed_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
-        if !self.focused || events.is_empty() {
+        if self.focused {
+            self.send_with(st, events, cx);
+        }
+    }
+
+    /// `feed_with` without the focus check: for a drop, whose pane takes the keys only once the
+    /// shell has handled its `Pressed`.
+    fn send_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
+        if events.is_empty() {
             return;
         }
         if st.find.is_some() {
@@ -822,9 +835,20 @@ impl TerminalView {
         ))
     }
 
-    /// A left press takes the keyboard (the owner focuses the pane on `Pressed`), ends a
-    /// composition and the selection; a drag from it selects (egui's press-drag-release).
+    /// A left press takes the keyboard, ends a composition and the selection; a drag from it
+    /// selects (egui's press-drag-release).
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_keys(window, cx);
+        self.press = self
+            .backend
+            .screen(self.id)
+            .and_then(|s| self.cell_under(ev.position, &s));
+        cx.notify();
+    }
+
+    /// The pane takes the keyboard, as on a press (the owner focuses it on `Pressed`): a
+    /// composition ends, the selection goes, and an open find bar hands the keys back.
+    fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_composition(cx);
         window.focus(&self.focus, cx);
         cx.emit(TerminalEvent::Pressed);
@@ -838,10 +862,25 @@ impl TerminalView {
         if find_open {
             self.find_in.user_input = true;
         }
-        self.press = self
-            .backend
-            .screen(self.id)
-            .and_then(|s| self.cell_under(ev.position, &s));
+    }
+
+    /// Files or folders dropped from Finder: the pane takes the keys and their quoted paths go
+    /// in as one paste (bracketed paste applies), as Terminal.app and Rex's Insert File. The
+    /// pane may not be focused yet (the shell focuses it on `Pressed`), so this skips the
+    /// focus check `feed` makes.
+    fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = dropped_paths_text(paths.paths());
+        if text.is_empty() {
+            return;
+        }
+        self.take_keys(window, cx);
+        let paste = [InputEvent::Paste(text)];
+        self.with_state(|this, st| this.send_with(st, &paste, cx));
         cx.notify();
     }
 
@@ -1267,7 +1306,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_find_prev))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_drop(cx.listener(Self::on_drop_paths));
         // The caller paints the pane's surface when it set one; else the terminal background.
         if self.read_state(|s| s.surface.is_none()) {
             pane = pane.bg(hsla(t().term_bg));
