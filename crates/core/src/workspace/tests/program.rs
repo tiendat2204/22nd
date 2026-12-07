@@ -518,6 +518,32 @@ mod notices {
         );
     }
 
+    /// G43 fix round 1 (review M5): a new daemon epoch forgets the agent each session was last
+    /// known to run, even when the new lineage's sessions are back under the same ids before
+    /// the next notify tick: a shell there is not muted by the old session's Claude switch.
+    #[test]
+    fn a_new_epoch_forgets_the_last_known_agent() {
+        let (mut r, ids, notifier) = panes(1, osc_on());
+        let a = ids[0];
+        r.core.notify.update_config(|c| c.notify_claude = false);
+        r.agent(a, AgentState::Running);
+        let t0 = Instant::now();
+        r.core.tick(t0, false);
+        // Epoch 2 reuses the id for a plain shell, listed before any notify tick.
+        let mut shell = r.core.infos[&a].clone();
+        shell.status.agent = None;
+        shell.status.state = AgentState::NoAgent;
+        r.core.on_new_epoch();
+        r.core.infos.insert(a, shell.clone());
+        if let Some(i) = crate::fake_backend::lock(&r.backend.infos).get_mut(&a) {
+            i.status = shell.status;
+        }
+        r.backend.push_notice(a, notice(None, "from the new shell"));
+        r.core.tick(t0 + Duration::from_millis(100), false);
+        assert_eq!(wait_sent(&notifier, 1), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].body, "from the new shell");
+    }
+
     #[test]
     fn notice_from_shell_dropped_under_agents_only() {
         let (mut r, ids, notifier) = panes(2, osc_on());

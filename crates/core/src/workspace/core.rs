@@ -550,6 +550,8 @@ impl WorkspaceCore {
         self.closing.clear();
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
+        // Nor what notifications knew of them (the agent each last ran: G43).
+        self.notify.forget_sessions();
         self.sessions_gen += 1;
         // Closed items of the old lineage cannot be reopened (R5).
         if self.features.undo_close {

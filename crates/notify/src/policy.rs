@@ -150,9 +150,10 @@ struct Track {
     run_since: Option<Instant>,
     /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
     pending_wait: Option<Instant>,
-    /// The last phase the debounce held back (with its message); fires when the debounce
-    /// ends, unless a later phase or a reported change replaces it first (G10).
-    pending_phase: Option<(Reason, Option<String>)>,
+    /// The last phase the debounce held back, with its message and the agent it was about;
+    /// fires when the debounce ends, unless a later phase or a reported change replaces it
+    /// first (G10).
+    pending_phase: Option<(Reason, Option<String>, AgentKind)>,
     last_notified: [Option<Instant>; 5],
 }
 
@@ -369,7 +370,7 @@ impl Policy {
                 let held = matches!(self.verdict(now, session, reason, ctx), Verdict::Defer)
                     && !ctx.suppresses(session);
                 let t = self.tracks.get_mut(&session).expect("just touched");
-                t.pending_phase = held.then(|| (reason, msg.clone()));
+                t.pending_phase = t.kind.filter(|_| held).map(|k| (reason, msg.clone(), k));
                 self.fire(now, session, reason, ctx, msg)
             }
             Event::Notice {
@@ -551,17 +552,26 @@ impl Policy {
                 Verdict::Defer => {}
             }
         }
-        let mut held: Vec<(SessionId, Reason)> = self
+        let mut held: Vec<(SessionId, Reason, AgentKind)> = self
             .tracks
             .iter()
-            .filter_map(|(id, t)| Some((*id, t.pending_phase.as_ref()?.0)))
+            .filter_map(|(id, t)| {
+                let (reason, _, kind) = t.pending_phase.as_ref()?;
+                Some((*id, *reason, *kind))
+            })
             .collect();
-        held.sort_unstable_by_key(|(id, _)| *id);
-        for (id, reason) in held {
+        held.sort_unstable_by_key(|(id, ..)| *id);
+        for (id, reason, kind) in held {
+            // The detector may not know the agent the report named (its state touched the
+            // track with no kind since): judge and announce under the kind it was held with,
+            // as a run's Done does.
+            let t = self.tracks.get_mut(&id).expect("listed");
+            let now_kind = t.kind;
+            t.kind = now_kind.or(Some(kind));
             match self.verdict(now, id, reason, ctx) {
                 Verdict::Fire { .. } => {
                     let t = self.tracks.get_mut(&id).expect("listed");
-                    let msg = t.pending_phase.take().and_then(|(_, m)| m);
+                    let msg = t.pending_phase.take().and_then(|(_, m, _)| m);
                     out.extend(self.fire(now, id, reason, ctx, msg));
                 }
                 Verdict::Drop => self.tracks.get_mut(&id).expect("listed").pending_phase = None,
@@ -573,6 +583,7 @@ impl Policy {
                     }
                 }
             }
+            self.tracks.get_mut(&id).expect("listed").kind = now_kind;
         }
         out
     }
@@ -595,7 +606,7 @@ impl Policy {
             .iter()
             .filter(|(id, _)| !ctx.suppresses(**id))
             .filter_map(|(_, t)| {
-                let (reason, _) = t.pending_phase.as_ref()?;
+                let (reason, ..) = t.pending_phase.as_ref()?;
                 Some(t.last_notified[reason.group()]? + DEBOUNCE)
             });
         waits.chain(phases).min()
@@ -612,6 +623,14 @@ impl Policy {
     /// The user focused this worktree: clear its unread set.
     pub fn focus_worktree(&mut self, worktree: &str) {
         self.unread.remove(worktree);
+    }
+
+    /// Every session is gone (a new daemon epoch, whose ids name other sessions): as
+    /// [`Self::forget`] for each, the last known agents included.
+    pub fn forget_all(&mut self) {
+        self.tracks.clear();
+        self.muted.clear();
+        self.unread.clear();
     }
 
     /// The session closed: drop its state and unread mark under every worktree key.
