@@ -854,3 +854,42 @@ mod palette {
         assert_eq!(query(&mut h), "spl", "typing still reaches the field");
     }
 }
+
+/// F4: a chord rebound in `keybindings.json` (then Reload Keybindings) runs its command, once
+/// while held, as the default chord did (the held-key interceptor reads the live bindings);
+/// the old chord no longer closes anything, and the palette shows the new chord.
+#[test]
+fn rebound_close_pane_fires_once_held() {
+    use twenty2nd_gpui::keymap::effective_chord;
+    let mut h = rig();
+    std::fs::write(
+        h.paths().root.join("keybindings.json"),
+        r#"[{ "command": "close_pane", "keys": "cmd-shift-x" }]"#,
+    )
+    .unwrap();
+    h.command(Command::ReloadKeybindings);
+    h.settle();
+    let chord = h.app(|cx| effective_chord(cx, Command::ClosePane));
+    assert_eq!(
+        chord.map(twenty2nd_gpui::keymap::keystroke).as_deref(),
+        Some("cmd-shift-x")
+    );
+    h.command(Command::SplitRight);
+    h.command(Command::SplitRight);
+    h.wait_core("the splits", |c| c.pending_spawns.is_empty());
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 3);
+    h.hold("cmd-w", 2);
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 3, "⌘W is unbound now");
+    h.hold("cmd-shift-x", 3);
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 2, "one pane closed");
+    h.command(Command::OpenLauncher);
+    h.core_mut(|c| c.launcher_set_query("close pane"));
+    let hint = rows(&mut h)
+        .into_iter()
+        .find(|r| r.entry.target == Target::Command(Command::ClosePane))
+        .map(|r| r.entry.hint);
+    assert_eq!(hint.as_deref(), Some("⇧⌘X"));
+}

@@ -54,6 +54,8 @@ pub enum Command {
     /// Walk the focus history back / forward (⌥⌘[ / ⌥⌘]).
     NavigateBack,
     NavigateForward,
+    /// Read `keybindings.json` again (F4; palette only, no chord).
+    ReloadKeybindings,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -103,6 +105,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::NextPrompt,
     Command::NavigateBack,
     Command::NavigateForward,
+    Command::ReloadKeybindings,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -136,13 +139,14 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::NextPrompt, "Next prompt"),
     (Command::NavigateBack, "Navigate back"),
     (Command::NavigateForward, "Navigate forward"),
+    (Command::ReloadKeybindings, "Reload keybindings"),
 ];
 
 /// Launcher hint text for `c` on `p` (empty when it has no shortcut).
 pub fn hint(p: Platform, c: Command) -> &'static str {
     match p {
         Platform::Mac => match c {
-            Command::NewTab | Command::SelectTab(_) => "",
+            Command::NewTab | Command::SelectTab(_) | Command::ReloadKeybindings => "",
             Command::CloseTab => "⌘⇧W",
             Command::ClosePane => "⌘W",
             Command::SplitRight => "⌘D",
@@ -207,7 +211,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => "",
+            | Command::NavigateForward
+            | Command::ReloadKeybindings => "",
         },
     }
 }
@@ -421,7 +426,7 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
     };
     Some(match p {
         Platform::Mac => match c {
-            Command::NewTab => return None,
+            Command::NewTab | Command::ReloadKeybindings => return None,
             Command::OpenLauncher => (Key::T, cmd),
             Command::NewClaudeTab => (Key::T, with(cmd, true, false)),
             Command::NewCodexTab => (Key::C, with(cmd, true, false)),
@@ -488,7 +493,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::PrevPrompt
             | Command::NextPrompt
             | Command::NavigateBack
-            | Command::NavigateForward => return None,
+            | Command::NavigateForward
+            | Command::ReloadKeybindings => return None,
         },
     })
 }
@@ -1275,7 +1281,11 @@ mod gpui_only_tests {
             (Command::NavigateBack, (Key::OpenBracket, cmd_alt)),
             (Command::NavigateForward, (Key::CloseBracket, cmd_alt)),
         ];
-        assert_eq!(want.len(), GPUI_ONLY.len());
+        // F4: Reload Keybindings is palette-only (no chord on either platform).
+        assert_eq!(chord_for(M, Command::ReloadKeybindings), None);
+        assert_eq!(chord_for(W, Command::ReloadKeybindings), None);
+        assert_eq!(hint(M, Command::ReloadKeybindings), "");
+        assert_eq!(want.len() + 1, GPUI_ONLY.len());
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");

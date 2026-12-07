@@ -23,6 +23,7 @@ use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::features::Features;
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::keybindings::Keymap;
 use crate::launcher::Launcher;
 use crate::models::activity::ActivityState;
 use crate::notify::NotifyGlue;
@@ -249,6 +250,9 @@ pub struct WorkspaceCore {
     pub rebuild: RebuildState,
     /// The Activity sidebar mode (`models::activity`).
     pub activity: ActivityState,
+    /// F4: the effective shortcuts (`keybindings.json` over the macOS table; the table alone
+    /// until [`Self::load_keymap`] runs with `Features::keybindings`).
+    pub keymap: Arc<Keymap>,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -351,6 +355,7 @@ impl WorkspaceCore {
             focus_track: FocusTrack::default(),
             rebuild: RebuildState::default(),
             activity: ActivityState::default(),
+            keymap: Arc::new(Keymap::default()),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -372,6 +377,25 @@ impl WorkspaceCore {
     }
 
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
+    /// F4: read `keybindings.json` from the settings root (with `Features::keybindings`; else,
+    /// or with no root, nothing changes). True when the effective table changed.
+    pub fn load_keymap(&mut self) -> bool {
+        let Some(root) = self
+            .settings_root
+            .as_ref()
+            .filter(|_| self.features.keybindings)
+        else {
+            return false;
+        };
+        let keymap = Keymap::load(root);
+        for w in keymap.warnings() {
+            eprintln!("22nd: {}: {w}", crate::keybindings::FILE);
+        }
+        let changed = *self.keymap != keymap;
+        self.keymap = Arc::new(keymap);
+        changed
+    }
+
     pub fn set_features(&mut self, f: Features) {
         if f.osc_notices && !self.features.osc_notices {
             // Notices raised while they were off are not announced now (`poll_program`, which
