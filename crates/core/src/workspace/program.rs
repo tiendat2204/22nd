@@ -255,14 +255,19 @@ impl WorkspaceCore {
     }
 
     /// The title session `id`'s program reported (OSC 7501 `title`, raw; with
-    /// `Features::program_status` only). It lives as long as the folded view carries it: a
-    /// live root the shell's prompt or the child's exit drops takes its title along, a Done or
-    /// Error root keeps it.
+    /// `Features::program_status` only), while its folded view is live (idle, working,
+    /// blocked: what the prompt or exit drops). A Done or Error view keeps its mark but no
+    /// longer names the tab, so a finished tool's title does not stick and an old Error's
+    /// does not beat the agent's own title.
     pub fn program_title(&self, id: SessionId) -> Option<&str> {
         if !self.features.program_status {
             return None;
         }
-        self.program.views.get(&id)?.title.as_deref()
+        let view = self.program.views.get(&id)?;
+        if matches!(view.state, ProgramState::Done | ProgramState::Error) {
+            return None;
+        }
+        view.title.as_deref()
     }
 
     /// Panes per program phase for the Dock badge and Activity, in the order of the notify
