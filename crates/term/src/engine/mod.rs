@@ -17,6 +17,10 @@ pub(crate) mod alacritty;
 pub(crate) mod conformance;
 #[cfg(all(feature = "ghostty", target_os = "macos"))]
 pub(crate) mod ghostty;
+#[cfg(any(test, all(feature = "ghostty", target_os = "macos")))]
+pub(crate) mod kitty_reply;
+#[cfg(all(test, feature = "ghostty", target_os = "macos"))]
+mod replies_tests;
 pub(crate) mod sync_scan;
 
 /// Which emulator runs a session.
