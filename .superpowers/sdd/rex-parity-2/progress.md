@@ -32,3 +32,4 @@ F6 resumed (running: F2, F1, F6).
 F2 done b2e16fd → review Needs fixes (I1 static 3-field TabStatus in app-gpui sidebar.rs breaks after E2 merge silently; M1 mute mark in sidebar row; M2 tab_bar capsule_mark; M3/M4 tests) → fix round 1 sent (incl. merge gpui-port 15d42a7; order …MarkTabUnread, ToggleSidebarTabs).
 F1 done 97d8815 (DaemonMsg::Resume at 15; resume_agents BoolKey) → review dispatched (security focus).
 F6 done 1de6d89 (DaemonMsg::Ports at 15; proc_pidfdinfo hand-declared struct 792B) → review dispatched. Proto order F6 → F1: F1 must move Resume to 16 in its fix round/merge.
+F2 fix round 1 9c7375e (merge 15d42a7 + I1 unwrap_or_default + M1 mute mark in row + M2 + tests) controller-checked (I1 line, IDS order) → merged (tree == rx-f2). Order now …MuteTab, MarkTabUnread, ToggleSidebarTabs; PALETTE_ONLY 7. Gaps: Settings window row for sidebar_tabs later.
