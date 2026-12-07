@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use twenty2nd_agent::{null_probe_factory, ProbeFactory, StatusProbe};
-use twenty2nd_proto::{AgentStatus, SessionDetail, SessionId, SessionInfo, SpawnSpec};
+use twenty2nd_proto::{
+    AgentStatus, SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
+};
 use twenty2nd_term::{Screen, SearchOpts, Session, ShellState, Size};
 
 use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
@@ -344,6 +346,30 @@ impl Backend for InProcessBackend {
         Some(self.get(id)?.session.shell_state())
     }
 
+    /// Straight from the session's records (no hooks: they need the daemon's socket). Output
+    /// already wakes the UI, and records change only with output.
+    fn report(&self, id: SessionId) -> Option<SessionReport> {
+        let e = self.get(id)?;
+        let report = SessionReport {
+            program: e.session.program(),
+            cwd: e.session.cwd(),
+        };
+        (report != SessionReport::default()).then_some(report)
+    }
+
+    fn take_notices(&self) -> Vec<(SessionId, TermNotice)> {
+        let entries: Vec<(SessionId, Arc<Entry>)> = self
+            .inner()
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        entries
+            .into_iter()
+            .flat_map(|(id, e)| e.session.take_notices().into_iter().map(move |n| (id, n)))
+            .collect()
+    }
+
     fn connection(&self) -> ConnectionState {
         ConnectionState::Connected
     }
@@ -385,6 +411,54 @@ mod tests {
             },
             tag: "/w".into(),
         }
+    }
+
+    fn sh(script: &str) -> SpawnSpec {
+        let mut s = sleeper();
+        s.command.args = vec!["-c".into(), script.into()];
+        s
+    }
+
+    /// A quiet session reports nothing and has no notices.
+    #[test]
+    fn in_process_quiet_session_reports_nothing() {
+        let b = InProcessBackend::new();
+        let id = b.spawn(sleeper(), Size { cols: 80, rows: 24 }).unwrap();
+        assert_eq!(b.report(id), None);
+        assert!(b.take_notices().is_empty());
+        assert_eq!(b.report(999), None);
+        b.kill(id).unwrap();
+    }
+
+    /// Reports and notices come from the session's own records. Needs the Unix session wiring
+    /// (S6): until then sessions keep no records.
+    #[test]
+    #[ignore = "needs S6 (Unix sessions scan OSC 7501 / 9)"]
+    fn in_process_serves_reports() {
+        use twenty2nd_proto::ProgramState;
+        let b = InProcessBackend::new();
+        let id = b
+            .spawn(
+                sh("printf '\\033]7501;state=working:app=x\\033\\\\'; \
+                    printf '\\033]9;hello\\007'; sleep 30"),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let start = Instant::now();
+        let mut notices = Vec::new();
+        while b.report(id).and_then(|r| r.program).is_none() || notices.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no report");
+            notices.extend(b.take_notices());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let p = b.report(id).unwrap().program.unwrap();
+        assert_eq!(p.state, ProgramState::Working);
+        assert_eq!(p.app.as_deref(), Some("x"));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, id);
+        assert_eq!(notices[0].1.body, "hello");
+        assert!(b.take_notices().is_empty(), "taken once");
+        b.kill(id).unwrap();
     }
 
     fn group_exists(pgid: i32) -> bool {
