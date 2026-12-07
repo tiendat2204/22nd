@@ -2,7 +2,7 @@
 
 This file lists the gaps we accepted in the Rex-adopt and Ghostty engine work after the Windows part of
 X1, and the hand checks the owner still has to do. X1 is not finished: see "Started, not finished" and
-"Left for the Mac". It was written on 2026-12-07 on branch `gpui-port` (base 95ced4c),
+"Left for the Mac". It was written on 2026-12-07 for `gpui-port`, on `rx-x1e` at base 95ced4c,
 from `.superpowers/sdd/2026-12-07-rex-adopt/x1-gaps-triage.md` (IDs G01–G29 and the Codex notes
 C1–C4), the X1 brief and the session handoff (`docs/handoff/2026-12-07-session-handoff.md`).
 
@@ -228,15 +228,15 @@ Agent hooks (need a signed-in agent)
 
 Notifications
 - [ ] The permission prompt appears once after install, and notifications show as 22nd with its icon
-      (task-G3-report).
+      (G25, task-G3-report).
 - [ ] Click routing: a banner for a blocked Claude in a background worktree brings 22nd to the front
       with that worktree, tab and pane focused, and types nothing; also with the window minimised or
       behind another app; after `pkill 22nd-daemon`, an older banner only selects its worktree and
       closes CHANGES (G21, task-G3-report, task-FU1-report).
 - [ ] Sounds: none with the default matrix; Blocked plays Ping, Error plays Basso, Done plays Glass;
-      several events at once play one sound (task-G3-report).
+      several events at once play one sound (G25, task-G3-report).
 - [ ] An unbundled run (`crates/app-gpui/scripts/run.sh`) still notifies through osascript
-      (task-G3-report).
+      (G25, task-G3-report).
 - [ ] `osc_notify`: `printf '\e]9;hello\a'` in a plain shell posts nothing by default and posts with
       "all"; OSC 777 gives "Build: done"; `printf '\e]9;   \a'` posts nothing (task-N3-report,
       task-FU1-report).
@@ -260,10 +260,10 @@ Undo close and rebuild
       (task-A1-report).
 
 gpui window and input (macOS)
-- [ ] Glass over a white desktop and over a black desktop.
-- [ ] Traffic lights on macOS 15 and on macOS 26.
-- [ ] Held ⌘T, a physical tab drag, and Telex input.
-- [ ] Hovering the worktree trash shows only "Delete worktree…".
+- [ ] Glass over a white desktop and over a black desktop (G23).
+- [ ] Traffic lights on macOS 15 and on macOS 26 (G23).
+- [ ] Held ⌘T, a physical tab drag, and Telex input (G24).
+- [ ] Hovering the worktree trash shows only "Delete worktree…" (G27).
 - [ ] Tab capsules show a blocked prompt's message; an Error shows a red dot with a ring; OSC 9;4
       shows a still pie; with only the focused pane working the app stays idle (task-G1-report).
 - [ ] Palette (⌘K): settings rows with "current", applying a value at once, the TABS list with WAIT
@@ -276,7 +276,7 @@ gpui window and input (macOS)
 
 Ghostty
 - [ ] Confirm the libghostty minisign key once against ghostty.org (the key is pinned in a comment in
-      `scripts/ghostty/versions.env`).
+      `scripts/ghostty/versions.env`) (G28).
 
 ## For the owner to decide
 
