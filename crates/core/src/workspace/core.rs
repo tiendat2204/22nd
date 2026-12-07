@@ -367,18 +367,58 @@ impl WorkspaceCore {
         self.features = f;
         // The glue follows (N2: the per-state matrix with `program_status`).
         self.notify.set_features(&f);
+        self.start_agent_hooks();
     }
 
     /// Variables every spawned session gets for the features that are on (none with
     /// [`Features::NONE`]); appended to the shell's env at spawn. S3 adds
     /// `TWENTY2ND_SHELL_MARKS`, S9 `TWENTY2ND_AGENT_HOOKS` only: the hook socket and token are
-    /// the shim's (plan ruling 2026-12-07, hook transport), never set here.
+    /// the daemon's (issued per session at spawn when this variable or `TWENTY2ND_CODEX_HOOK`
+    /// is in the spawn env, S7) and inherited untouched by the shim and the agent (plan ruling
+    /// 2026-12-07, hook transport); never set here.
     pub fn feature_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
         if self.features.shell_marks {
             env.push(("TWENTY2ND_SHELL_MARKS".to_owned(), "1".to_owned()));
         }
+        if let Some(file) = self.agent_hooks_file() {
+            env.push(("TWENTY2ND_AGENT_HOOKS".to_owned(), file));
+        }
         env
+    }
+
+    /// `<root>/agent-hooks/claude-settings.json` of the accounts home (where the shims are)
+    /// when `Features::agent_hooks` is on; `None` without accounts or with a root that is not
+    /// UTF-8 (the shim compares the path byte for byte). The shim checks the file is there.
+    #[cfg(unix)]
+    fn agent_hooks_file(&self) -> Option<String> {
+        if !self.features.agent_hooks {
+            return None;
+        }
+        let home = self.accounts.source().home()?;
+        let file = twenty2nd_accounts::hooks::claude_settings_path(home.layout());
+        file.to_str().map(str::to_owned)
+    }
+
+    /// Windows: no shims yet (W3), so no hook file.
+    #[cfg(windows)]
+    fn agent_hooks_file(&self) -> Option<String> {
+        None
+    }
+
+    /// With `Features::agent_hooks` and accounts: write the hook files for the daemon binary
+    /// beside this app (`22nd-daemon hook …`) on the accounts job thread. Once per run; does
+    /// nothing when the daemon binary is not there (tests, a broken bundle).
+    pub(crate) fn start_agent_hooks(&mut self) {
+        #[cfg(unix)]
+        if self.features.agent_hooks {
+            if let Some(exe) = crate::daemon::wiring::daemon_exe()
+                .ok()
+                .filter(|p| p.is_file())
+            {
+                self.accounts.install_agent_hooks(exe);
+            }
+        }
     }
 
     /// Terminals open in this view (live or starting): what quitting closes when they run
@@ -611,6 +651,9 @@ impl WorkspaceCore {
             if !next.contains_key(id) {
                 self.pane_tracker.forget(*id);
             }
+        }
+        if self.features.program_status {
+            self.apply_program_statuses(&mut next, focused, now);
         }
         for (id, s) in &next {
             if *s == PaneStatus::Running {

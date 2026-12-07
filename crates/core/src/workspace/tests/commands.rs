@@ -620,6 +620,57 @@ fn feature_env_sets_shell_marks_only_when_on() {
     );
 }
 
+/// S9: `TWENTY2ND_AGENT_HOOKS` names `<root>/agent-hooks/claude-settings.json` of the accounts
+/// home, only with `agent_hooks` on and accounts present; the core never sets the hook socket or
+/// token (the daemon issues those per session).
+#[cfg(unix)]
+#[test]
+fn feature_env_names_hook_file_only_when_on() {
+    use crate::fake_backend::lock;
+    use crate::features::Features;
+    let hooks_of = |env: &[(String, String)]| {
+        assert!(
+            env.iter()
+                .all(|(k, _)| k != "TWENTY2ND_HOOK_SOCKET" && k != "TWENTY2ND_HOOK_TOKEN"),
+            "the core never sets the socket or token"
+        );
+        env.iter()
+            .find(|(k, _)| k == "TWENTY2ND_AGENT_HOOKS")
+            .map(|(_, v)| v.clone())
+    };
+    let (_dir, home) = super::rig::temp_accounts();
+    let expected = twenty2nd_accounts::hooks::claude_settings_path(home.layout());
+    let mut r = Rig::with_accounts(super::rig::memory_ws(), home);
+    assert_eq!(hooks_of(&r.core.feature_env()), None, "off by default");
+    r.core.set_features(Features {
+        agent_hooks: false,
+        ..Features::GPUI
+    });
+    assert_eq!(hooks_of(&r.core.feature_env()), None);
+    r.core.set_features(Features {
+        agent_hooks: true,
+        ..Features::NONE
+    });
+    assert_eq!(
+        hooks_of(&r.core.feature_env()).as_deref(),
+        expected.to_str()
+    );
+    r.command(Command::NewTab);
+    {
+        let specs = lock(&r.backend.specs);
+        let spec = specs.last().expect("a spawn");
+        assert_eq!(
+            hooks_of(&spec.command.env).as_deref(),
+            expected.to_str(),
+            "a new shell gets the hook file"
+        );
+    }
+    // Without accounts there are no shims to read it.
+    let mut r = Rig::new();
+    r.core.set_features(Features::GPUI);
+    assert_eq!(hooks_of(&r.core.feature_env()), None);
+}
+
 #[test]
 fn feature_env_is_empty_without_features() {
     use crate::fake_backend::lock;
