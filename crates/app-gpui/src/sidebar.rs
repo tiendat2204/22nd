@@ -253,6 +253,7 @@ pub fn sidebar(
         state: state.clone(),
         theme: theme.clone(),
         on_action,
+        fill: None,
     }
 }
 
@@ -263,6 +264,16 @@ pub struct Sidebar {
     state: SidebarState,
     theme: Theme,
     on_action: OnAction,
+    /// Its background, when not [`SideColors::bg`] (G10: Glass's translucent chrome).
+    fill: Option<Rgba>,
+}
+
+impl Sidebar {
+    /// Fill the sidebar with `fill` (Glass: the theme's `bg` at `glass_alpha`).
+    pub fn fill(mut self, fill: Rgba) -> Sidebar {
+        self.fill = Some(fill);
+        self
+    }
 }
 
 /// One line of text in `style`, as wide as its text.
@@ -355,6 +366,7 @@ impl RenderOnce for Sidebar {
             state,
             theme,
             on_action,
+            fill,
         } = self;
         if model.reveal_selected {
             let selected = list_layout(0.0, &model)
@@ -405,7 +417,7 @@ impl RenderOnce for Sidebar {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(hsla(c.bg))
+            .bg(hsla(fill.unwrap_or(c.bg)))
             .child(head(&ctx, &model))
             .child(cols(&ctx))
             .child(

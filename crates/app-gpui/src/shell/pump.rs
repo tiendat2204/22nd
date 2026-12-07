@@ -126,6 +126,8 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         let settings_now = (core.updates.state(), core.daemon_row());
         (tick, Seen::of(&core, active), settings_now)
     };
+    // The Dock icon follows a changed pick or scheme even while nothing is drawn.
+    shell.sync_icon();
     // Views of sessions whose state the core dropped (this tick, or a dialog's outcome).
     let removed = shell.drop_views();
     let changed = shell.pump.seen.as_ref() != Some(&seen);

@@ -1,32 +1,15 @@
 //! The app icon: the owner's pick (Auto, Night, Paper, Blue-violet, Terminal) applied at run
-//! time. The PNG sets come from `scripts/icon/make-icon.sh`; the bundle's Finder / Explorer icon
-//! (`22nd.icns`, `22nd.ico`) stays the default. macOS sets the Dock icon through
+//! time. The PNG sets (`core::prefs::app_icon::png`) come from `scripts/icon/make-icon.sh`; the
+//! bundle's Finder / Explorer icon (`22nd.icns`, `22nd.ico`) stays the default. macOS sets the Dock icon through
 //! `NSApplication`; Windows sets the window and taskbar icon through a viewport command.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-pub use twenty2nd_core::prefs::app_icon::{effective, startup_variant, AppIcon, IconSink, Variant};
-
-/// The variant's PNG at 256 or 512 px (anything else is the 256 one).
-pub fn png(v: Variant, px: u32) -> &'static [u8] {
-    macro_rules! pick {
-        ($name:literal) => {
-            if px == 512 {
-                include_bytes!(concat!("../assets/icon/variants/", $name, "-512.png")).as_slice()
-            } else {
-                include_bytes!(concat!("../assets/icon/variants/", $name, "-256.png")).as_slice()
-            }
-        };
-    }
-    match v {
-        Variant::Night => pick!("night"),
-        Variant::Paper => pick!("paper"),
-        Variant::BlueViolet => pick!("blue-violet"),
-        Variant::Terminal => pick!("terminal"),
-    }
-}
+pub use twenty2nd_core::prefs::app_icon::{
+    effective, png, startup_variant, AppIcon, IconSink, Variant,
+};
 
 /// The window icon: 512 px on macOS, 256 px on Windows. Decoded on demand, not kept.
 pub fn icon_data(v: Variant) -> egui::IconData {
