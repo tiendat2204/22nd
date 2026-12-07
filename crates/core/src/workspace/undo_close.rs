@@ -188,7 +188,10 @@ fn leaf_panes(n: &Node) -> Vec<PaneId> {
 /// Where `pane` sits in `tab`, to put it back after it closes.
 pub fn place_of(tab: &Tab, pane: PaneId) -> Place {
     fn go(n: &Node, pane: PaneId) -> Option<Place> {
-        let Node::Split { dir, ratio, a, b } = n else {
+        let Node::Split {
+            dir, ratio, a, b, ..
+        } = n
+        else {
             return None;
         };
         let leaf = |n: &Node| matches!(n, Node::Leaf { pane: p, .. } if *p == pane);
@@ -246,6 +249,7 @@ fn wrap_sibling(
     *n = Node::Split {
         dir,
         ratio,
+        user_sized: false,
         a: Box::new(a),
         b: Box::new(b),
     };
@@ -794,6 +798,15 @@ impl WorkspaceCore {
                 first.expect("back is not empty")
             }
         };
+        // A pane back beside its siblings opens in that tab: Autobalance Splits (G8) evens it,
+        // as for a split. A whole tab comes back with its own ratios.
+        if matches!(closed, Closed::Pane { .. }) && self.autobalance_on() {
+            if let Some((gid, ti)) = wt.locate_pane(pane) {
+                if let Some(tab) = wt.group_mut(gid).and_then(|g| g.tabs.get_mut(ti)) {
+                    tab.autobalance();
+                }
+            }
+        }
         self.layout.worktrees.insert(worktree.clone(), wt);
         // Sessions that did not come back leave the restored tab.
         for id in lost {
@@ -938,6 +951,7 @@ mod tests {
         Node::Split {
             dir,
             ratio: 0.5,
+            user_sized: false,
             a: Box::new(a),
             b: Box::new(b),
         }

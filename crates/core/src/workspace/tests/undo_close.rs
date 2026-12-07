@@ -158,6 +158,38 @@ fn exited_session_is_killed_not_parked() {
     assert!(r.parks().is_empty());
 }
 
+/// G8: a pane Undo Close puts back beside its siblings is a pane opening: with Autobalance
+/// Splits on, the tab is evened again (without it, the pane takes its old share of the
+/// sibling's space: half, quarter, quarter).
+#[test]
+fn undo_close_autobalances_the_restored_pane() {
+    for auto in [false, true] {
+        let mut r = Rig::new();
+        r.core.set_features(Features {
+            undo_close: true,
+            autobalance_splits: true,
+            ..Features::NONE
+        });
+        lock_settings(&r.core.settings).autobalance_splits = auto;
+        r.command(Command::SplitRight);
+        r.command(Command::SplitRight);
+        r.close_and_wait(|r| r.core.close_pane());
+        assert_eq!(r.tab_sessions().len(), 2);
+        r.undo();
+        assert_eq!(r.tab_sessions().len(), 3);
+        let w: Vec<f32> = r
+            .tab()
+            .rects(r.core.focused_body())
+            .iter()
+            .map(|(_, r)| r.width())
+            .collect();
+        let even = w
+            .iter()
+            .all(|x| (x - w[0]).abs() <= crate::workspace::panes::DIVIDER);
+        assert_eq!(even, auto, "auto={auto}: {w:?}");
+    }
+}
+
 #[test]
 fn undo_restores_pane_beside_neighbour() {
     let mut r = rig();

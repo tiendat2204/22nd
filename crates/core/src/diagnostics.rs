@@ -120,6 +120,7 @@ pub fn report(f: &Facts) -> String {
         sidebar_tabs,
         resume_agents,
         quick_terminal_hotkey,
+        autobalance_splits,
         unreadable,
         extra,
     } = f.settings;
@@ -158,6 +159,7 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  codex_hook: {}", on(*codex_hook));
     let _ = writeln!(s, "  sidebar_tabs: {}", on(*sidebar_tabs));
     let _ = writeln!(s, "  resume_agents: {}", on(*resume_agents));
+    let _ = writeln!(s, "  autobalance_splits: {}", on(*autobalance_splits));
     // The parsed chord only: the raw text could be anything.
     let _ = writeln!(
         s,
@@ -408,6 +410,7 @@ mod tests {
         assert!(!text.contains("os: fake"), "{text}");
         assert!(text.contains("copy_on_select: off"), "{text}");
         assert!(text.contains("resume_agents: on"), "{text}");
+        assert!(text.contains("autobalance_splits: off"), "{text}");
         assert!(text.contains("quick_terminal_hotkey: off"), "{text}");
         let hotkey = Settings {
             quick_terminal_hotkey: "Ctrl-`\nos: fake".into(),

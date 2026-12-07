@@ -31,6 +31,11 @@ pub enum Node {
         dir: Dir,
         /// Share of the space (minus the divider) given to `a`.
         ratio: f32,
+        /// A divider drag set `ratio` (G8, only with `Features::autobalance_splits`):
+        /// Autobalance Splits keeps it, Balance Splits clears it. Absent in older files and
+        /// not written while false, so files without drags are unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_sized: bool,
         a: Box<Node>,
         b: Box<Node>,
     },
@@ -109,7 +114,9 @@ impl Node {
     fn rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
             Node::Leaf { pane, .. } => out.push((*pane, area)),
-            Node::Split { dir, ratio, a, b } => {
+            Node::Split {
+                dir, ratio, a, b, ..
+            } => {
                 let (ra, rb, _) = split_rect(area, *dir, *ratio);
                 a.rects(ra, out);
                 b.rects(rb, out);
@@ -118,7 +125,10 @@ impl Node {
     }
 
     fn dividers(&self, area: Rect, path: &mut Vec<bool>, out: &mut Vec<(Vec<bool>, Rect, Dir)>) {
-        if let Node::Split { dir, ratio, a, b } = self {
+        if let Node::Split {
+            dir, ratio, a, b, ..
+        } = self
+        {
             let (ra, rb, div) = split_rect(area, *dir, *ratio);
             out.push((path.clone(), div, *dir));
             path.push(false);
@@ -139,17 +149,31 @@ impl Node {
         }
     }
 
-    /// Give every slot of each same-direction run an equal share; true when a ratio changed.
-    fn balance(&mut self) -> bool {
-        let Node::Split { dir, ratio, a, b } = self else {
+    /// Give every slot of each same-direction run an equal share; true when anything changed.
+    /// `keep_dragged` (Autobalance Splits) leaves a dragged split's ratio as it is, still
+    /// balancing inside its halves; otherwise (Balance Splits) every split is evened and its
+    /// drag mark cleared.
+    fn balance(&mut self, keep_dragged: bool) -> bool {
+        let Node::Split {
+            dir,
+            ratio,
+            user_sized,
+            a,
+            b,
+        } = self
+        else {
             return false;
         };
-        let (na, nb) = (a.span(*dir), b.span(*dir));
-        let even = na as f32 / (na + nb) as f32;
-        let changed = *ratio != even;
-        *ratio = even;
-        let ca = a.balance();
-        let cb = b.balance();
+        let mut changed = false;
+        if !(keep_dragged && *user_sized) {
+            let (na, nb) = (a.span(*dir), b.span(*dir));
+            let even = na as f32 / (na + nb) as f32;
+            changed = *ratio != even || *user_sized;
+            *ratio = even;
+            *user_sized = false;
+        }
+        let ca = a.balance(keep_dragged);
+        let cb = b.balance(keep_dragged);
         changed || ca || cb
     }
 
@@ -175,7 +199,13 @@ fn remove(node: Node, pane: PaneId) -> Removed {
     match node {
         Node::Leaf { pane: p, session } if p == pane => (None, Some((session, None))),
         leaf @ Node::Leaf { .. } => (Some(leaf), None),
-        Node::Split { dir, ratio, a, b } => {
+        Node::Split {
+            dir,
+            ratio,
+            user_sized,
+            a,
+            b,
+        } => {
             let (na, hit) = remove(*a, pane);
             if let Some((session, next)) = hit {
                 return match na {
@@ -187,6 +217,7 @@ fn remove(node: Node, pane: PaneId) -> Removed {
                         Some(Node::Split {
                             dir,
                             ratio,
+                            user_sized,
                             a: Box::new(na),
                             b,
                         }),
@@ -205,6 +236,7 @@ fn remove(node: Node, pane: PaneId) -> Removed {
                     Some(Node::Split {
                         dir,
                         ratio,
+                        user_sized,
                         a: Box::new(na),
                         b: Box::new(nb),
                     }),
@@ -256,6 +288,7 @@ impl Tab {
             .replace_leaf(self.focused, &mut |old| Node::Split {
                 dir,
                 ratio: 0.5,
+                user_sized: false,
                 a: Box::new(old),
                 b: Box::new(new.take().expect("replaced once")),
             });
@@ -313,10 +346,19 @@ impl Tab {
 
     /// Balance Splits: within each run of same-direction splits every pane (or cross-direction
     /// block) gets an equal share of the space minus the dividers. Panes keep their order, the
-    /// focus and the zoom. True when a ratio changed. Not clamped to the drag range: a run of
-    /// more than 10 panes gets an outer ratio under 0.1, and its first drag snaps to 0.1.
+    /// focus and the zoom. True when a ratio (or a drag mark) changed. Not clamped to the drag
+    /// range: a run of more than 10 panes gets an outer ratio under 0.1, and its first drag
+    /// snaps to 0.1. An explicit reset: it evens dragged splits too and clears their marks.
     pub fn balance(&mut self) -> bool {
-        self.root.balance()
+        self.root.balance(false)
+    }
+
+    /// Autobalance Splits (G8, after a split or a close; Rex: "Evenly resize a tab's panes
+    /// when one opens or closes, keeping dividers you drag"): [`Tab::balance`], except a split
+    /// whose divider was dragged (`user_sized`) keeps its ratio; its halves still balance
+    /// inside. True when a ratio changed.
+    pub fn autobalance(&mut self) -> bool {
+        self.root.balance(true)
     }
 
     /// Split Best Fit: the direction that cuts the focused pane across its longer side in
@@ -351,7 +393,9 @@ impl Tab {
         let mut area = area;
         for &side in path {
             match node {
-                Node::Split { dir, ratio, a, b } => {
+                Node::Split {
+                    dir, ratio, a, b, ..
+                } => {
                     let (ra, rb, _) = split_rect(area, *dir, *ratio);
                     (node, area) = if side { (&**b, rb) } else { (&**a, ra) };
                 }
@@ -363,6 +407,16 @@ impl Tab {
 
     /// Set the ratio of the split at `path`, clamped to 0.1..=0.9.
     pub fn set_ratio(&mut self, path: &[bool], ratio: f32) {
+        self.set_ratio_marked(path, ratio, false);
+    }
+
+    /// A divider drag (G8): [`Tab::set_ratio`], and the split is marked `user_sized` so
+    /// [`Tab::autobalance`] keeps it.
+    pub fn drag_ratio(&mut self, path: &[bool], ratio: f32) {
+        self.set_ratio_marked(path, ratio, true);
+    }
+
+    fn set_ratio_marked(&mut self, path: &[bool], ratio: f32, mark: bool) {
         let mut node = &mut self.root;
         for &side in path {
             match node {
@@ -370,8 +424,14 @@ impl Tab {
                 Node::Leaf { .. } => return,
             }
         }
-        if let Node::Split { ratio: r, .. } = node {
+        if let Node::Split {
+            ratio: r,
+            user_sized,
+            ..
+        } = node
+        {
             *r = ratio.clamp(0.1, 0.9);
+            *user_sized |= mark;
         }
     }
 
@@ -707,6 +767,7 @@ mod tests {
         Node::Split {
             dir,
             ratio,
+            user_sized: false,
             a: Box::new(a),
             b: Box::new(b),
         }
@@ -874,5 +935,196 @@ mod tests {
         // A focus on a pane the tree does not hold: no answer.
         t.focused = PaneId(9);
         assert_eq!(t.best_fit_dir(area()), None);
+    }
+
+    // G8: Autobalance Splits.
+
+    fn marked_at(t: &Tab, path: &[bool]) -> bool {
+        let mut node = &t.root;
+        for &side in path {
+            match node {
+                Node::Split { a, b, .. } => node = if side { b } else { a },
+                Node::Leaf { .. } => panic!("no split at {path:?}"),
+            }
+        }
+        match node {
+            Node::Split { user_sized, .. } => *user_sized,
+            Node::Leaf { .. } => panic!("no split at {path:?}"),
+        }
+    }
+
+    fn widths(t: &Tab) -> Vec<f32> {
+        t.rects(area()).iter().map(|(_, r)| r.width()).collect()
+    }
+
+    fn even(xs: &[f32]) -> bool {
+        xs.iter().all(|x| (x - xs[0]).abs() <= DIVIDER)
+    }
+
+    /// Splitting the newest pane twice, autobalanced after each split: three equal columns.
+    #[test]
+    fn autobalanced_splits_give_thirds() {
+        let mut t = Tab::new(PaneId(1), 10);
+        for p in 2..=3 {
+            assert!(t.split(Dir::Right, PaneId(p), p * 10, area(), MIN));
+            t.autobalance();
+        }
+        let w = widths(&t);
+        assert_eq!(w.len(), 3);
+        assert!(even(&w), "{w:?}");
+        assert!(near(ratio_at(&t, &[]), 1.0 / 3.0));
+        assert!(near(ratio_at(&t, &[true]), 0.5));
+        assert_eq!(t.focused, PaneId(3), "the new pane keeps the focus");
+    }
+
+    /// Without autobalance (the setting off) a split halves the focused pane, as before.
+    #[test]
+    fn plain_splits_still_halve_the_focused_pane() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        assert!(t.split(Dir::Right, PaneId(3), 30, area(), MIN));
+        assert_eq!(ratio_at(&t, &[]), 0.5);
+        assert_eq!(ratio_at(&t, &[true]), 0.5);
+        let w = widths(&t);
+        assert_eq!(w[0], 396.0);
+        assert!(w[1] < 200.0 && (w[1] - w[2]).abs() < 1.0, "{w:?}");
+        assert!(!marked_at(&t, &[]) && !marked_at(&t, &[true]));
+    }
+
+    /// A dragged divider keeps its place when a split elsewhere autobalances the tab; the
+    /// dragged split's halves are still balanced inside.
+    #[test]
+    fn a_dragged_divider_survives_autobalance() {
+        let mut t = Tab::new(PaneId(1), 10);
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        t.drag_ratio(&[], 0.3);
+        assert!(marked_at(&t, &[]));
+        // Split B (right of the divider) twice, the same direction: the run's other splits
+        // even out, the dragged one stays at 0.3.
+        assert!(t.split(Dir::Right, PaneId(3), 30, area(), MIN));
+        t.autobalance();
+        assert!(t.split(Dir::Right, PaneId(4), 40, area(), MIN));
+        assert!(t.autobalance());
+        assert_eq!(ratio_at(&t, &[]), 0.3);
+        assert!(near(ratio_at(&t, &[true]), 1.0 / 3.0));
+        assert!(near(ratio_at(&t, &[true, true]), 0.5));
+        assert!(!marked_at(&t, &[true]), "a split made since is not marked");
+        let w = widths(&t);
+        assert!(even(&w[1..]), "B, C and D share the right part: {w:?}");
+        // A split on the dragged split's left side: still 0.3.
+        t.focused = PaneId(1);
+        assert!(t.split(Dir::Down, PaneId(5), 50, area(), MIN));
+        t.autobalance();
+        assert_eq!(ratio_at(&t, &[]), 0.3);
+        assert!(near(ratio_at(&t, &[false]), 0.5));
+        // A plain `set_ratio` (not a drag) marks nothing.
+        let mut plain = Tab::new(PaneId(1), 10);
+        assert!(plain.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        plain.set_ratio(&[], 0.3);
+        assert!(!marked_at(&plain, &[]));
+        assert!(plain.autobalance());
+        assert_eq!(ratio_at(&plain, &[]), 0.5);
+    }
+
+    /// Closing a pane of four autobalanced columns leaves three equal ones.
+    #[test]
+    fn close_then_autobalance_evens_the_rest() {
+        let mut t = Tab::new(PaneId(1), 10);
+        for p in 2..=4 {
+            assert!(t.split(Dir::Right, PaneId(p), p * 10, area(), MIN));
+            t.autobalance();
+        }
+        assert!(even(&widths(&t)));
+        t.close(PaneId(2)).unwrap();
+        // Without the rebalance the closed pane's quarter goes to its sibling alone.
+        assert!(!even(&widths(&t)), "{:?}", widths(&t));
+        assert!(t.autobalance());
+        let w = widths(&t);
+        assert_eq!(w.len(), 3);
+        assert!(even(&w), "{w:?}");
+    }
+
+    /// (A | B) / C, focus on C.
+    fn ab_over_c() -> Tab {
+        let ab = sp(Dir::Right, 0.5, leaf(1), leaf(2));
+        tab_of(sp(Dir::Down, 0.5, ab, leaf(3)), 3)
+    }
+
+    /// A close that collapses a split drops that split's mark; a split that survives (its
+    /// own halves intact, or merely moved up) keeps its own.
+    #[test]
+    fn close_keeps_a_mark_only_on_the_same_split() {
+        // (A | B) / C, both dividers dragged. Close C: the root collapses and the dragged
+        // A | B split moves up as the root, its mark and ratio kept.
+        let mut t = ab_over_c();
+        t.drag_ratio(&[false], 0.3);
+        t.drag_ratio(&[], 0.7);
+        t.close(PaneId(3)).unwrap();
+        assert_eq!(ratio_at(&t, &[]), 0.3);
+        assert!(
+            marked_at(&t, &[]),
+            "the surviving split is the dragged A | B"
+        );
+        t.autobalance();
+        assert_eq!(ratio_at(&t, &[]), 0.3);
+        // The same tree, closing B instead: the dragged A | B split collapses (its mark goes
+        // with it); the root keeps its own mark and ratio, A now in its top half.
+        let mut t = ab_over_c();
+        t.drag_ratio(&[false], 0.3);
+        t.drag_ratio(&[], 0.7);
+        t.close(PaneId(2)).unwrap();
+        assert!(matches!(t.root, Node::Split { ref a, .. } if matches!(**a, Node::Leaf { .. })));
+        assert!(marked_at(&t, &[]));
+        t.autobalance();
+        assert_eq!(ratio_at(&t, &[]), 0.7);
+        // With the root not dragged, the new A / C is evened.
+        let mut t = ab_over_c();
+        t.drag_ratio(&[false], 0.3);
+        t.set_ratio(&[], 0.7);
+        t.close(PaneId(2)).unwrap();
+        assert!(!marked_at(&t, &[]));
+        t.autobalance();
+        assert_eq!(ratio_at(&t, &[]), 0.5);
+    }
+
+    /// Balance Splits is the explicit reset: it evens dragged splits too and clears every
+    /// mark, so the next autobalance moves them again.
+    #[test]
+    fn manual_balance_clears_drag_marks() {
+        let mut t = three();
+        t.drag_ratio(&[], 0.3);
+        t.drag_ratio(&[true], 0.8);
+        assert!(!t.autobalance(), "both splits dragged: nothing to even");
+        assert!(t.balance());
+        assert!(near(ratio_at(&t, &[]), 0.5));
+        assert!(near(ratio_at(&t, &[true]), 0.5));
+        assert!(!marked_at(&t, &[]) && !marked_at(&t, &[true]));
+        // A mark on an already even split still counts as a change (the layout is saved).
+        t.drag_ratio(&[], 0.5);
+        assert!(t.balance());
+        assert!(!marked_at(&t, &[]));
+        assert!(!t.balance());
+    }
+
+    /// The mark is saved with the ratios (layout.json), only while set; files without it
+    /// load unmarked.
+    #[test]
+    fn drag_marks_round_trip_and_are_optional() {
+        let mut t = three();
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("user_sized"), "{json}");
+        t.drag_ratio(&[true], 0.7);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json.matches("\"user_sized\":true").count(), 1, "{json}");
+        let back: Tab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, t);
+        assert!(marked_at(&back, &[true]) && !marked_at(&back, &[]));
+        // Written before G8: no field at all.
+        let old = r#"{"root":{"Split":{"dir":"Right","ratio":0.4,
+            "a":{"Leaf":{"pane":1,"session":10}},"b":{"Leaf":{"pane":2,"session":20}}}},
+            "focused":2}"#;
+        let old: Tab = serde_json::from_str(old).unwrap();
+        assert_eq!(ratio_at(&old, &[]), 0.4);
+        assert!(!marked_at(&old, &[]));
     }
 }

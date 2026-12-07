@@ -535,6 +535,19 @@ fn resume_agents_toggle_writes_settings() {
     assert!(settings(&mut h).resume_agents);
 }
 
+/// G8: Autobalance splits (Rex's Interface > Splits & Focus), off until turned on.
+#[test]
+fn autobalance_splits_toggle_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Interface));
+    assert!(!settings(&mut h).autobalance_splits);
+    h.click_on("autobalance-splits-toggle");
+    assert!(settings(&mut h).autobalance_splits);
+    h.click_on("autobalance-splits-toggle");
+    assert!(!settings(&mut h).autobalance_splits);
+}
+
 /// Hooks that record update checks.
 fn record_checks(h: &mut Harness) -> Rc<RefCell<Vec<UpdateChannel>>> {
     let log: Rc<RefCell<Vec<UpdateChannel>>> = Rc::default();
