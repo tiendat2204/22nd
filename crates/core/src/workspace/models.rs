@@ -315,6 +315,7 @@ impl WorkspaceCore {
                         continue;
                     };
                     let state = self.pane_badge(session);
+                    let label = self.tab_label(tab);
                     // The full palette shows what a blocked agent asks, in place of the place.
                     let detail = self.blocked_msg(session).unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
@@ -323,11 +324,16 @@ impl WorkspaceCore {
                             pane,
                         },
                         icon: tabs::tab_icon(&info),
-                        // A renamed tab is found by its label (G6).
-                        label: self.tab_label(tab).unwrap_or(info.name),
+                        // A renamed tab shows its label (G6) and is found by its name too.
+                        label: label.clone().unwrap_or_else(|| info.name.clone()),
                         detail,
                         hint: String::new(),
                         state,
+                        alias: if label.is_some() {
+                            info.name
+                        } else {
+                            String::new()
+                        },
                     });
                 }
             }
@@ -339,6 +345,7 @@ impl WorkspaceCore {
                 detail: repo,
                 hint: String::new(),
                 state,
+                alias: String::new(),
             });
         }
         launcher::Input {

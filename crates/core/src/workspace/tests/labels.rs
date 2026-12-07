@@ -249,3 +249,98 @@ fn labels_survive_undo_close() {
     assert_eq!(r.tab().focused_session(), Some(s));
     assert_eq!(r.header(), "server");
 }
+
+/// Fix round 1 (M1): a renamed tab's palette row shows the label but is still found by its
+/// session name, so `claude` jumps to the Claude tab named "auth".
+#[test]
+fn a_renamed_tab_is_still_found_by_its_name() {
+    let mut r = rig();
+    let id = r.tab().focused_session().unwrap();
+    r.agent(id, twenty2nd_proto::AgentState::Running);
+    r.rename(Command::RenameTab, "auth");
+    let pane = r.tab().leaves()[0].0;
+    r.run(Command::OpenLauncher);
+    for q in ["claude", "auth"] {
+        r.core.launcher_set_query(q);
+        let rows = r.core.launcher_rows();
+        let sel = r.core.launcher.as_ref().unwrap().selected();
+        let row = &rows[sel];
+        assert!(
+            matches!(row.entry.target, crate::launcher::Target::Tab { pane: p, .. } if p == pane),
+            "{q}: {rows:?}"
+        );
+        assert_eq!(row.entry.label, "auth", "the label is what shows");
+    }
+    // An unlabeled tab has no alias.
+    let input = r.core.launcher_input();
+    r.rename(Command::RenameTab, "");
+    let input2 = r.core.launcher_input();
+    assert_eq!(input.tabs[0].alias, "claude");
+    assert_eq!(input2.tabs[0].alias, "");
+    assert_eq!(input2.tabs[0].label, "claude");
+}
+
+/// Fix round 1 (M2): Rename Tab names the tab, not its focused pane: that pane closing while
+/// the prompt is open does not lose the rename.
+#[test]
+fn rename_tab_survives_its_focused_pane_closing() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    let [a, _] = r.tab_sessions()[..] else {
+        panic!("two panes")
+    };
+    r.run(Command::RenameTab);
+    r.core.launcher_set_query("auth");
+    // The focused pane closes; the tab lives on with the other.
+    r.core.close_pane();
+    r.until(|c| c.closing.is_empty());
+    r.settle();
+    assert_eq!(r.tab_sessions(), vec![a]);
+    r.core.launcher_accept();
+    assert_eq!(r.tab().label.as_deref(), Some("auth"));
+}
+
+/// Fix round 1 (M3): a pane closed while its prompt is open is not renamed, and no other pane
+/// is; no prompt opens while the daemon's epoch is unknown.
+#[test]
+fn a_closed_target_is_left_alone_and_an_unknown_epoch_refuses() {
+    let mut r = rig();
+    r.command(Command::SplitRight);
+    r.run(Command::RenamePane);
+    r.core.launcher_set_query("server");
+    r.core.close_pane();
+    r.until(|c| c.closing.is_empty());
+    r.settle();
+    r.core.launcher_accept();
+    assert!(r.core.launcher.is_none());
+    let tab = r.tab();
+    assert!(tab
+        .leaves()
+        .iter()
+        .all(|(p, _)| tab.pane_label(*p).is_none()));
+    assert_eq!(tab.label, None);
+    assert!(!r.header().contains("server"));
+    // Rename Tab on a tab that closed entirely: nothing anywhere.
+    r.command(Command::NewTab);
+    r.run(Command::RenameTab);
+    r.core.launcher_set_query("gone");
+    r.core.close_tab(None);
+    r.until(|c| c.closing.is_empty());
+    r.settle();
+    r.core.launcher_accept();
+    let labels: Vec<_> = r
+        .core
+        .layout
+        .worktrees
+        .values()
+        .flat_map(|w| w.tabs())
+        .filter_map(|t| t.label.clone())
+        .collect();
+    assert!(labels.is_empty(), "{labels:?}");
+    // The epoch is unknown: neither prompt opens.
+    r.core.epoch_pending = true;
+    for c in [Command::RenameTab, Command::RenamePane] {
+        assert!(!r.run(c).open_launcher, "{c:?}");
+        assert!(r.core.launcher.is_none(), "{c:?}");
+    }
+}

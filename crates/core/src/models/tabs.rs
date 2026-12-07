@@ -79,9 +79,32 @@ pub fn clean_label(text: &str) -> Option<String> {
         })
         .collect();
     let clean = twenty2nd_term::program::sanitize(&spaced)?;
-    let cut: String = clean.trim().chars().take(MAX_LABEL).collect();
+    let mut chars = clean.trim().chars();
+    let mut cut: Vec<char> = chars.by_ref().take(MAX_LABEL).collect();
+    // A cut inside a cluster (before a combining mark, a joiner, a variation selector or a
+    // skin tone) drops that cluster's start too; a joiner is never left at the end (it would
+    // be removed on the next load, so the label would not survive a save unchanged).
+    if chars.next().is_some_and(extends_cluster) {
+        while cut.last().is_some_and(|&c| extends_cluster(c)) {
+            cut.pop();
+        }
+        cut.pop();
+    }
+    while cut.last() == Some(&'\u{200D}') {
+        cut.pop();
+    }
+    let cut: String = cut.into_iter().collect();
     let cut = cut.trim_end();
     (!cut.is_empty()).then(|| cut.to_owned())
+}
+
+/// A char that belongs to the cluster before it: a combining mark, ZWJ, a variation selector
+/// or an emoji skin tone.
+fn extends_cluster(c: char) -> bool {
+    unicode_normalization::char::is_combining_mark(c)
+        || c == '\u{200D}'
+        || ('\u{FE00}'..='\u{FE0F}').contains(&c)
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
 }
 
 /// Title to show for a session (tab capsule and pane header): the user's label (`label`, see
@@ -867,6 +890,23 @@ mod tests {
         // Idempotent.
         let once = clean_label(" x\u{202E}y\nz ").unwrap();
         assert_eq!(clean_label(&once).as_deref(), Some(once.as_str()));
+        // Fix round 1 (M4): the cut never ends in a joiner or splits a base from its mark.
+        let a = |n: usize| "a".repeat(n);
+        for (text, want) in [
+            // 62 a + 👩 ZWJ | 💻: the dangling ZWJ goes.
+            (format!("{}👩\u{200D}💻", a(62)), format!("{}👩", a(62))),
+            // 63 a + e | U+0301: the e goes with its accent.
+            (format!("{}e\u{301}x", a(63)), a(63)),
+            // 63 a + 👍 | skin tone: the thumb goes too.
+            (format!("{}👍\u{1F3FD}", a(63)), a(63)),
+            // A whole cluster inside the cap is kept.
+            (format!("{}e\u{301}", a(62)), format!("{}e\u{301}", a(62))),
+        ] {
+            let got = clean_label(&text).unwrap();
+            assert_eq!(got, want, "{text:?}");
+            assert!(!got.ends_with('\u{200D}'));
+            assert_eq!(clean_label(&got).as_deref(), Some(got.as_str()), "{text:?}");
+        }
     }
 
     #[test]

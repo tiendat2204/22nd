@@ -57,7 +57,7 @@ impl WorkspaceCore {
                 placeholder: self.pane_title(session),
                 confirm: Confirm::RenameTab {
                     worktree,
-                    pane: focused,
+                    panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
                 },
             }
         })
@@ -67,18 +67,18 @@ impl WorkspaceCore {
     /// blank clears it). A tab or pane closed meanwhile is left alone.
     pub(crate) fn rename(&mut self, confirm: Confirm, text: &str) -> Effects {
         let label = clean_label(text);
-        let (worktree, pane, of_pane): (PathBuf, PaneId, bool) = match confirm {
-            Confirm::RenameTab { worktree, pane } => (worktree, pane, false),
-            Confirm::RenamePane { worktree, pane } => (worktree, pane, true),
+        let (worktree, panes, pane): (PathBuf, Vec<PaneId>, Option<PaneId>) = match confirm {
+            Confirm::RenameTab { worktree, panes } => (worktree, panes, None),
+            Confirm::RenamePane { worktree, pane } => (worktree, vec![pane], Some(pane)),
         };
         let tab = self.layout.worktrees.get_mut(&worktree).and_then(|wt| {
-            let (gid, i) = wt.locate_pane(pane)?;
+            let (gid, i) = panes.iter().find_map(|p| wt.locate_pane(*p))?;
             wt.group_mut(gid)?.tabs.get_mut(i)
         });
         let Some(tab) = tab else {
             return Effects::default();
         };
-        let changed = if of_pane {
+        let changed = if let Some(pane) = pane {
             tab.pane_label(pane) != label.as_deref() && tab.set_pane_label(pane, label)
         } else if tab.label != label {
             tab.label = label;

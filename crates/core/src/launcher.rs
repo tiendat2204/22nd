@@ -61,12 +61,16 @@ pub enum Pick {
     Account(Tool, Selection),
 }
 
-/// What Enter does with a prompt's text (G6). The tab and the pane are named by a pane id
-/// (unique across worktrees); one that is gone by then is left alone.
+/// What Enter does with a prompt's text (G6). Tabs and panes are named by pane ids (unique
+/// across worktrees, never reused); one that is gone by then is left alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Confirm {
-    /// Label the tab holding `pane`.
-    RenameTab { worktree: PathBuf, pane: PaneId },
+    /// Label the tab holding any of `panes` (every pane it had when the prompt opened, so a
+    /// pane closing meanwhile does not lose the tab).
+    RenameTab {
+        worktree: PathBuf,
+        panes: Vec<PaneId>,
+    },
     /// Label pane `pane`.
     RenamePane { worktree: PathBuf, pane: PaneId },
 }
@@ -125,6 +129,9 @@ pub struct Entry {
     pub hint: String,
     /// A tab with an agent: its state badge.
     pub state: Option<AgentState>,
+    /// Searched as the label is, never shown (empty: none): a renamed tab's session name
+    /// (G6), so `claude` still finds the Claude tab named "auth".
+    pub alias: String,
 }
 
 /// What the launcher searches, rebuilt by the view while it is open.
@@ -262,6 +269,7 @@ pub fn command_entries_with(list: &[(Command, &str)], keymap: Option<&Keymap>) -
                 None => hint(Platform::CURRENT, c).to_owned(),
             },
             state: None,
+            alias: String::new(),
         })
         .collect()
 }
@@ -275,6 +283,7 @@ pub fn quick_entries(input: &Input) -> Vec<Entry> {
         detail: "new shell".to_owned(),
         hint: String::new(),
         state: None,
+        alias: String::new(),
     }];
     for state in input.tools.iter().filter(|s| s.installed) {
         let (label, hint) = match state.tool {
@@ -288,6 +297,7 @@ pub fn quick_entries(input: &Input) -> Vec<Entry> {
             detail: selected_label(state),
             hint: hint.to_owned(),
             state: None,
+            alias: String::new(),
         });
     }
     out
@@ -387,7 +397,10 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
             .into_iter()
             .filter_map(|e| {
                 let theme = matches!(e.target, Target::Setting(SettingAction::Theme { .. }));
-                let score = score_entry(query, &e.label, &e.detail)?
+                let by_alias = (!e.alias.is_empty())
+                    .then(|| score_entry(query, &e.alias, &e.detail))
+                    .flatten();
+                let score = score_entry(query, &e.label, &e.detail).max(by_alias)?
                     - penalty
                     - if theme { THEME_PENALTY } else { 0 };
                 Some(Row {
@@ -744,6 +757,7 @@ mod tests {
             detail: detail.to_owned(),
             hint: String::new(),
             state: None,
+            alias: String::new(),
         }
     }
 
@@ -1065,6 +1079,7 @@ mod tests {
     fn tab(pane: u64, label: &str, state: Option<AgentState>) -> Entry {
         Entry {
             state,
+            alias: String::new(),
             ..entry(
                 Target::Tab {
                     worktree: "/r/app".into(),
@@ -1271,7 +1286,7 @@ mod tests {
             placeholder: "zsh".into(),
             confirm: Confirm::RenameTab {
                 worktree: "/r/app".into(),
-                pane: PaneId(1),
+                panes: vec![PaneId(1)],
             },
         }
     }
