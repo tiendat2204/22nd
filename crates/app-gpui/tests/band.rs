@@ -274,3 +274,135 @@ fn add_repo_band_accepts_tilde_path() {
         c.dialog.is_none() && c.layout.selected.as_deref() == Some(want.as_path())
     });
 }
+
+/// Fix round 1: Tab walks the band's focus ring (name → base → Cancel → action), Shift-Tab
+/// back; the base typed after a Tab is the dialog's base.
+#[test]
+fn tab_walks_the_new_worktree_fields() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::NewWorktree);
+    h.type_text("feat/z");
+    h.keys("tab");
+    h.type_text("main");
+    let (name, base) = h.core(|c| match &c.dialog {
+        Some(Dialog::NewWorktree { name, base, .. }) => (name.clone(), base.clone()),
+        _ => panic!("the band"),
+    });
+    assert_eq!((name.as_str(), base.as_str()), ("feat/z", "main"));
+    let shell = h.shell();
+    let focused = |h: &mut Harness, which: &str| {
+        let which = which.to_owned();
+        let shell = shell.clone();
+        h.with_window(move |w, cx| {
+            let b = shell.read(cx).band();
+            let handle = match which.as_str() {
+                "name" => b.name.as_ref().unwrap().read(cx).focus_handle(),
+                "base" => b.base.as_ref().unwrap().read(cx).focus_handle(),
+                "cancel" => b.cancel.clone(),
+                _ => b.action.clone(),
+            };
+            handle.is_focused(w)
+        })
+    };
+    assert!(focused(&mut h, "base"));
+    h.keys("tab");
+    assert!(focused(&mut h, "cancel"));
+    h.keys("tab");
+    assert!(focused(&mut h, "action"));
+    h.keys("tab");
+    assert!(focused(&mut h, "name"), "the ring wraps");
+    h.keys("shift-tab");
+    assert!(focused(&mut h, "action"), "Shift-Tab goes back");
+    h.keys("shift-tab shift-tab");
+    assert!(focused(&mut h, "base"));
+    h.keys("enter");
+    h.wait_core("the worktree is created", |c| {
+        c.dialog.is_none()
+            && c.layout.selected.as_ref().is_some_and(|s| {
+                c.snapshot
+                    .find(s)
+                    .and_then(|(_, w)| w.worktree.branch.clone())
+                    .as_deref()
+                    == Some("feat/z")
+            })
+    });
+}
+
+#[test]
+fn esc_closing_a_band_gives_the_terminal_back() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let shell = h.shell();
+    let before = h.read_entity(&shell, |s| s.keyboard_session());
+    assert!(before.is_some());
+    h.command(Command::AddRepo);
+    assert_eq!(h.read_entity(&shell, |s| s.keyboard_session()), None);
+    h.keys("escape");
+    assert!(h.core(|c| c.dialog.is_none()));
+    assert_eq!(h.read_entity(&shell, |s| s.keyboard_session()), before);
+}
+
+#[test]
+fn tab_to_delete_then_enter_deletes() {
+    let mut h = Harness::new();
+    h.open_rig();
+    open_delete(&mut h);
+    h.keys("tab");
+    let shell = h.shell();
+    let on_action = h.with_window(|w, cx| shell.read(cx).band().action.is_focused(w));
+    assert!(on_action, "Tab moved to Delete");
+    h.keys("enter");
+    h.wait_core("the worktree is deleted", |c| {
+        c.dialog.is_none() && c.snapshot.find(Path::new("/r/app-x")).is_none()
+    });
+}
+
+#[test]
+fn esc_is_ignored_while_a_delete_stops_terminals() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.core_mut(|c| c.select(Path::new("/r/app-x")));
+    h.wait_core("a shell in app-x", |c| {
+        c.pending_spawns.is_empty() && c.focused_session_now().is_some()
+    });
+    h.settle();
+    let id = h.core(|c| c.focused_session_now()).unwrap();
+    lock(&h.backend().kill_delay).insert(id, std::time::Duration::from_millis(800));
+    h.core_mut(|c| c.open_delete(Path::new("/r/app"), Path::new("/r/app-x")));
+    h.wait_core(
+        "the preview",
+        |c| matches!(&c.dialog, Some(d @ Dialog::Delete { preview: Some(_), .. }) if !d.busy()),
+    );
+    h.keys("tab enter");
+    h.wait_core("the terminals stop", |c| {
+        c.dialog.as_ref().is_some_and(Dialog::busy)
+    });
+    h.keys("escape");
+    assert!(
+        h.core(|c| c.dialog.as_ref().is_some_and(Dialog::busy)),
+        "Esc does not cancel a running delete"
+    );
+    h.wait_core("the worktree is deleted", |c| {
+        c.dialog.is_none() && c.snapshot.find(Path::new("/r/app-x")).is_none()
+    });
+}
+
+#[test]
+fn a_band_over_changes_gives_the_keyboard_back_to_changes() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.command(Command::ToggleChanges);
+    h.command(Command::AddRepo);
+    assert!(h.core(|c| c.dialog.is_some() && c.changes.is_some()));
+    h.keys("escape");
+    assert!(h.core(|c| c.dialog.is_none() && c.changes.is_some()));
+    let shell = h.shell();
+    let on_changes = h.with_window(|w, cx| {
+        let v = shell.read(cx).changes_view().cloned().unwrap();
+        v.read(cx).focus().is_focused(w)
+    });
+    assert!(on_changes, "CHANGES has the keyboard again");
+    h.keys("escape");
+    assert!(h.core(|c| c.changes.is_none()), "its Esc closes it");
+}

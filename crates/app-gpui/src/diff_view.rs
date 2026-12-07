@@ -12,8 +12,10 @@
 //! Keys (`Changes` context): ↑ / ↓ pick a file, `j` / `k` scroll the diff `SCROLL_ROWS` rows,
 //! `r` reloads, Esc (and ← BACK) closes ([`DiffEvent::Close`]).
 //!
-//! Colour carries meaning only (decision 11): added and deleted lines (their mark and tint) and
-//! the truncation warning. Status plates, Δ counts and the summary are neutral.
+//! Colour carries meaning only (decision 11, controller ruling in G8's fix round): added and
+//! deleted lines (their mark and tint), `+N` in `running` and `−N` in `error` (zero counts and
+//! `bin` faint), the A / D plate letters (`running` / `error`; M, R fg, ? dim) on the neutral
+//! plate fill, and the truncation warning.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -30,7 +32,7 @@ use gpui::{
 use twenty2nd_core::jobs::Jobs;
 use twenty2nd_core::models::diff::{split_path, DiffDoc, DiffSource, DiffState, Doc, Files, Row};
 use twenty2nd_design::fonts::{chrome_size, ui_text_size};
-use twenty2nd_design::theme::{t, Theme};
+use twenty2nd_design::theme::{lift_contrast, t, Theme};
 use twenty2nd_design::tokens::{
     FONT_BODY_SIZE, FONT_SIDE_SIZE, FONT_STATUS_SIZE, FONT_TERM_LINE, FONT_TERM_SIZE,
     FONT_TITLE_SIZE, LAYOUT_PANE_PAD_X, LAYOUT_SIDE_ROW_HEIGHT, LAYOUT_TITLE_HEIGHT,
@@ -280,17 +282,21 @@ impl DiffView {
         }
         let n = self.state.list().len();
         let summary = match self.state.files() {
-            Files::Ready(_) => format!(
-                "{n} {}  +{ins} −{del}",
-                if n == 1 { "file" } else { "files" }
-            ),
-            _ => String::new(),
+            Files::Ready(_) => vec![
+                (
+                    format!("{n} {}", if n == 1 { "file" } else { "files" }),
+                    theme.dim,
+                ),
+                (format!("+{ins}"), count_color(true, ins, theme)),
+                (format!("−{del}"), count_color(false, del, theme)),
+            ],
+            _ => Vec::new(),
         };
         let label = self.state.label().to_owned();
         self.shown.head = vec!["← BACK".into(), "CHANGES".into(), label.clone()];
-        if !summary.is_empty() {
-            self.shown.head.push(summary.clone());
-        }
+        self.shown
+            .head
+            .extend(summary.iter().map(|(text, _)| text.clone()));
         let status = px(chrome_size(FONT_STATUS_SIZE, ui_text_size()));
         let hover = hsla(theme.fg);
         div()
@@ -344,9 +350,14 @@ impl DiffView {
                 d.child(
                     div()
                         .flex_none()
+                        .flex()
+                        .gap(px(8.))
                         .text_size(status)
-                        .text_color(hsla(theme.dim))
-                        .child(SharedString::from(summary)),
+                        .children(summary.into_iter().map(|(text, color)| {
+                            div()
+                                .text_color(hsla(color))
+                                .child(SharedString::from(text))
+                        })),
                 )
             })
             .into_any_element()
@@ -368,11 +379,9 @@ impl DiffView {
 
     fn file_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(o) = self.state.take_list_scroll_request() {
-            self.list
-                .0
-                .borrow()
-                .base_handle
-                .set_offset(point(px(0.), px(-o)));
+            // Only the vertical offset moves: a horizontal scroll stays.
+            let base = self.list.0.borrow().base_handle.clone();
+            base.set_offset(point(base.offset().x, px(-o)));
         }
         let at = -f32::from(self.list.0.borrow().base_handle.offset().y);
         self.state.report_list_scroll(at.max(0.0));
@@ -464,7 +473,7 @@ impl DiffView {
         let base = self.diff.0.borrow().base_handle.clone();
         if paints {
             if let Some(o) = self.state.take_scroll_request() {
-                base.set_offset(point(px(0.), px(-o)));
+                base.set_offset(point(base.offset().x, px(-o)));
             }
         }
         self.state
@@ -618,7 +627,7 @@ pub fn status_letter(status: &FileStatus) -> &'static str {
     }
 }
 
-/// `+N −N` (or `bin`), neutral (decision 11: Δ counts are `dim`).
+/// `+N −N` (or `bin`).
 pub fn counts_text(file: &ChangedFile) -> Vec<String> {
     if file.binary {
         vec!["bin".into()]
@@ -652,7 +661,44 @@ pub fn fit_path(path: &str, room: usize) -> (String, String) {
     (dir, name.to_owned())
 }
 
-fn plate(status: &FileStatus, theme: &Theme) -> Div {
+/// A count's colour: `+N` running, `−N` error, a zero faint.
+pub fn count_color(added: bool, n: u32, theme: &Theme) -> Rgba {
+    match (n, added) {
+        (0, _) => theme.faint,
+        (_, true) => theme.running,
+        (_, false) => theme.error,
+    }
+}
+
+/// A status letter's colour (the plate fill stays neutral): added running, deleted error.
+pub fn letter_color(status: &FileStatus, theme: &Theme) -> Rgba {
+    match status {
+        FileStatus::Added => theme.running,
+        FileStatus::Deleted => theme.error,
+        FileStatus::Untracked => theme.dim,
+        FileStatus::Modified | FileStatus::Renamed { .. } => theme.fg,
+    }
+}
+
+/// The fills a row can show under its plate: the selection, or `bg` and its hover.
+pub fn row_fills(selected: bool, theme: &Theme) -> Vec<Rgba> {
+    if selected {
+        vec![theme.selection]
+    } else {
+        vec![theme.bg, theme.surface]
+    }
+}
+
+/// A status letter on its plate over each of `unders` (the row's fills): lifted to 4.5:1
+/// where the meaning colour alone falls short (red on the selection or the hover, in Dark).
+pub fn plate_letter(status: &FileStatus, unders: &[Rgba], theme: &Theme) -> Rgba {
+    let plate = Palette::of(theme).plate;
+    unders.iter().fold(letter_color(status, theme), |c, u| {
+        lift_contrast(c, over(plate, *u), 4.5)
+    })
+}
+
+fn plate(status: &FileStatus, under: &[Rgba], theme: &Theme) -> Div {
     let fill = Palette::of(theme).plate;
     div()
         .flex_none()
@@ -664,12 +710,17 @@ fn plate(status: &FileStatus, theme: &Theme) -> Div {
         .justify_center()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_size(px(11.))
-        .text_color(hsla(theme.fg))
+        .text_color(hsla(plate_letter(status, under, theme)))
         .child(status_letter(status))
 }
 
 /// The path (dim directory, fg name) and the counts of `file`, laid out in a row.
-fn path_and_counts(file: &ChangedFile, lead: Option<String>, theme: &Theme) -> (Div, Vec<String>) {
+fn path_and_counts(
+    file: &ChangedFile,
+    lead: Option<String>,
+    under: &[Rgba],
+    theme: &Theme,
+) -> (Div, Vec<String>) {
     let side = chrome_size(FONT_SIDE_SIZE, ui_text_size());
     // Long paths keep their name: the directory gives way (as egui's fit by cells).
     let (dir, name) = fit_path(&file.path, 60);
@@ -712,18 +763,18 @@ fn path_and_counts(file: &ChangedFile, lead: Option<String>, theme: &Theme) -> (
         );
     let counts = counts_text(file);
     texts.extend(counts.iter().cloned());
-    let palette = Palette::of(theme);
     let mut c = div()
         .flex_none()
         .flex()
         .gap(px(8.))
         .text_size(px(chrome_size(FONT_STATUS_SIZE, ui_text_size())));
     for (i, s) in counts.into_iter().enumerate() {
-        let zero = s == "+0" || s == "−0" || (file.binary && i == 0);
-        let color = if zero {
-            palette.delta_zero
+        let color = if file.binary {
+            theme.faint
+        } else if i == 0 {
+            count_color(true, file.insertions, theme)
         } else {
-            palette.delta
+            count_color(false, file.deletions, theme)
         };
         c = c.child(div().text_color(hsla(color)).child(SharedString::from(s)));
     }
@@ -733,24 +784,33 @@ fn path_and_counts(file: &ChangedFile, lead: Option<String>, theme: &Theme) -> (
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(plate(&file.status, theme))
+        .child(plate(&file.status, under, theme))
         .child(path)
         .child(c);
     (row, texts)
 }
 
 fn file_row(file: &ChangedFile, selected: bool, theme: &Theme) -> (Div, Vec<String>) {
-    let (inner, texts) = path_and_counts(file, None, theme);
+    let under = row_fills(selected, theme);
+    let (inner, texts) = path_and_counts(file, None, &under, theme);
     let hover = hsla(theme.surface);
+    // The selection bar is its own 2 pt child: the bottom hairline stays `rule2`.
     let row = div()
         .h(px(FILE_ROW_H))
         .w_full()
+        .relative()
         .border_b_1()
         .border_color(hsla(theme.rule2))
         .when(selected, |d| {
-            d.bg(hsla(theme.selection))
-                .border_l_2()
-                .border_color(hsla(theme.fg))
+            d.bg(hsla(theme.selection)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(2.))
+                    .h_full()
+                    .bg(hsla(theme.fg)),
+            )
         })
         .when(!selected, move |d| d.hover(move |s| s.bg(hover)))
         .child(inner);
@@ -762,7 +822,7 @@ fn file_strip(file: &ChangedFile, theme: &Theme) -> (Div, Vec<String>) {
         FileStatus::Renamed { from } => Some(format!("{from} →")),
         _ => None,
     };
-    path_and_counts(file, lead, theme)
+    path_and_counts(file, lead, &[theme.bg], theme)
 }
 
 /// `top` (premultiplied) over the opaque `base`.
@@ -886,6 +946,8 @@ fn diff_row(doc: &DiffDoc, i: usize, theme: &Theme) -> (AnyElement, Vec<String>)
 pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     let palette = Palette::of(theme);
     let plate = over(palette.plate, theme.bg);
+    let plate_sel = over(palette.plate, theme.selection);
+    let plate_hover = over(palette.plate, theme.surface);
     let (add, _, _) = line_colors(LineKind::Add, theme);
     let (del, _, _) = line_colors(LineKind::Del, theme);
     let (add, del) = (add.unwrap_or(theme.bg), del.unwrap_or(theme.bg));
@@ -907,9 +969,57 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("changes file dir selected", theme.dim, theme.selection),
         ("changes file name selected", theme.fg, theme.selection),
         ("changes file dir hovered", theme.dim, theme.surface),
-        ("changes count", palette.delta, theme.bg),
-        ("changes count zero", palette.delta_zero, theme.bg),
-        ("changes count selected", palette.delta, theme.selection),
+        ("changes summary added", theme.running, theme.bg),
+        ("changes summary deleted", theme.error, theme.bg),
+        ("changes count zero", theme.faint, theme.bg),
+        ("changes count zero selected", theme.faint, theme.selection),
+        ("changes count zero hovered", theme.faint, theme.surface),
+        ("changes count added", theme.running, theme.bg),
+        ("changes count deleted", theme.error, theme.bg),
+        (
+            "changes count added selected",
+            theme.running,
+            theme.selection,
+        ),
+        (
+            "changes count deleted selected",
+            theme.error,
+            theme.selection,
+        ),
+        ("changes count added hovered", theme.running, theme.surface),
+        ("changes count deleted hovered", theme.error, theme.surface),
+        (
+            "changes letter added",
+            plate_letter(&FileStatus::Added, &row_fills(false, theme), theme),
+            plate,
+        ),
+        (
+            "changes letter deleted",
+            plate_letter(&FileStatus::Deleted, &row_fills(false, theme), theme),
+            plate,
+        ),
+        ("changes letter untracked", theme.dim, plate),
+        (
+            "changes letter added selected",
+            plate_letter(&FileStatus::Added, &[theme.selection], theme),
+            plate_sel,
+        ),
+        (
+            "changes letter deleted selected",
+            plate_letter(&FileStatus::Deleted, &[theme.selection], theme),
+            plate_sel,
+        ),
+        ("changes letter untracked selected", theme.dim, plate_sel),
+        (
+            "changes letter added hovered",
+            plate_letter(&FileStatus::Added, &row_fills(false, theme), theme),
+            plate_hover,
+        ),
+        (
+            "changes letter deleted hovered",
+            plate_letter(&FileStatus::Deleted, &row_fills(false, theme), theme),
+            plate_hover,
+        ),
         ("changes renamed from", theme.faint, theme.bg),
         ("changes hunk", theme.faint, theme.hatch_base),
         ("changes context line", theme.dim, theme.bg),

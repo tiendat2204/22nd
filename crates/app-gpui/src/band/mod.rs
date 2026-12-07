@@ -44,7 +44,7 @@ use crate::kit::icon;
 use crate::kit::text_field::{FieldEvent, TextField};
 use crate::shell::Shell;
 
-actions!(band, [Cancel, Confirm, FocusNext]);
+actions!(band, [Cancel, Confirm, FocusNext, FocusPrev]);
 
 /// The band's key context.
 pub const CONTEXT: &str = "Band";
@@ -63,7 +63,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("enter", Confirm, c),
         KeyBinding::new("tab", FocusNext, c),
-        KeyBinding::new("shift-tab", FocusNext, c),
+        KeyBinding::new("shift-tab", FocusPrev, c),
     ]);
 }
 
@@ -111,8 +111,58 @@ pub enum BandIntent {
     Escape,
     /// Enter (outside a field).
     Enter,
-    /// Tab: between Cancel and the action.
+    /// Tab (in a field too): the next stop of the band's focus ring ([`ring`]).
     FocusNext,
+    /// Shift-Tab: the previous stop.
+    FocusPrev,
+}
+
+/// A place the keyboard can be on the band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Field(Field),
+    Cancel,
+    Action,
+}
+
+/// The band's focus ring, in Tab order: its fields, then Cancel and the action.
+pub fn ring(d: &Dialog) -> Vec<Stop> {
+    let mut out = match d {
+        Dialog::AddRepo { .. } => vec![Stop::Field(Field::Path)],
+        Dialog::NewWorktree {
+            existing: false, ..
+        } => {
+            vec![Stop::Field(Field::Name), Stop::Field(Field::Base)]
+        }
+        Dialog::NewWorktree { existing: true, .. } => vec![Stop::Field(Field::Filter)],
+        Dialog::Delete { .. } | Dialog::Close { .. } => Vec::new(),
+    };
+    out.extend([Stop::Cancel, Stop::Action]);
+    out
+}
+
+/// The stop after (`back`: before) `current` on `ring`; from outside the ring, its first
+/// (`back`: last) stop.
+pub fn walk(ring: &[Stop], current: Option<Stop>, back: bool) -> Stop {
+    let n = ring.len();
+    match current.and_then(|c| ring.iter().position(|s| *s == c)) {
+        Some(i) if back => ring[(i + n - 1) % n],
+        Some(i) => ring[(i + 1) % n],
+        None if back => ring[n - 1],
+        None => ring[0],
+    }
+}
+
+/// Which dialog the band's fields belong to: its kind and its target (the repo, the
+/// worktree, the panes asked about), so a replacement of the same kind starts fresh.
+pub fn identity(d: &Dialog) -> (Kind, String) {
+    let target = match d {
+        Dialog::AddRepo { .. } => String::new(),
+        Dialog::NewWorktree { repo, .. } => repo.display().to_string(),
+        Dialog::Delete { worktree, .. } => worktree.display().to_string(),
+        Dialog::Close { panes, tab, .. } => format!("{panes:?} {tab}"),
+    };
+    (Kind::of(d), target)
 }
 
 pub type OnBand = Rc<dyn Fn(BandIntent, &mut Window, &mut App)>;
@@ -271,7 +321,7 @@ pub fn escape_outcome(d: &Dialog) -> Option<DialogOutcome> {
 
 /// The band's text fields and focus targets, kept while one dialog stays open.
 pub struct BandFields {
-    kind: Option<Kind>,
+    kind: Option<(Kind, String)>,
     pub path: Option<Entity<TextField>>,
     pub name: Option<Entity<TextField>>,
     pub base: Option<Entity<TextField>>,
@@ -300,7 +350,23 @@ impl BandFields {
 
     /// The dialog the fields are for.
     pub fn kind(&self) -> Option<Kind> {
-        self.kind
+        self.kind.as_ref().map(|(k, _)| *k)
+    }
+
+    /// The focus handle of `stop` (a field the dialog does not have: none).
+    pub fn handle(&self, stop: Stop, cx: &App) -> Option<FocusHandle> {
+        match stop {
+            Stop::Field(f) => self.field(f).map(|e| e.read(cx).focus_handle()),
+            Stop::Cancel => Some(self.cancel.clone()),
+            Stop::Action => Some(self.action.clone()),
+        }
+    }
+
+    /// The stop of `ring` holding the keyboard.
+    pub fn focused(&self, ring: &[Stop], window: &Window, cx: &App) -> Option<Stop> {
+        ring.iter()
+            .copied()
+            .find(|s| self.handle(*s, cx).is_some_and(|h| h.is_focused(window)))
     }
 
     pub fn field(&self, f: Field) -> Option<&Entity<TextField>> {
@@ -313,19 +379,20 @@ impl BandFields {
     }
 }
 
-/// Make the fields for the dialog showing (`kind`), once per dialog, and give it the keyboard:
+/// Make the fields for the dialog showing (`ident`: [`identity`]), once per dialog, and give it the keyboard:
 /// the first field, Cancel on a destructive delete, the band itself on a close. `None`: the
 /// fields go (the keyboard goes back to the panes through the shell's focus sync).
 pub fn sync(
     fields: &mut BandFields,
-    kind: Option<Kind>,
+    ident: Option<(Kind, String)>,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    if fields.kind == kind {
+    if fields.kind == ident {
         return;
     }
-    fields.kind = kind;
+    let kind = ident.as_ref().map(|(k, _)| *k);
+    fields.kind = ident;
     fields.subs.clear();
     fields.path = None;
     fields.name = None;
@@ -482,6 +549,7 @@ pub fn band(
     let esc = on.clone();
     let enter = on.clone();
     let tab = on.clone();
+    let back = on.clone();
     let panel = div()
         .id("band")
         .debug_selector(|| "band".to_owned())
@@ -490,6 +558,7 @@ pub fn band(
         .on_action(move |_: &Cancel, window, cx| esc(BandIntent::Escape, window, cx))
         .on_action(move |_: &Confirm, window, cx| enter(BandIntent::Enter, window, cx))
         .on_action(move |_: &FocusNext, window, cx| tab(BandIntent::FocusNext, window, cx))
+        .on_action(move |_: &FocusPrev, window, cx| back(BandIntent::FocusPrev, window, cx))
         .absolute()
         .left(px(area.min.x))
         .w(px(area.width().max(0.0)))
@@ -718,6 +787,40 @@ mod tests {
             (COLOR_DESTRUCTIVE, th.error)
         );
         assert_eq!(tone_colors(Tone::Primary, th), (th.fg, th.fg));
+    }
+
+    #[test]
+    fn the_ring_walks_both_ways_and_wraps() {
+        let r = [
+            Stop::Field(Field::Name),
+            Stop::Field(Field::Base),
+            Stop::Cancel,
+            Stop::Action,
+        ];
+        assert_eq!(
+            walk(&r, Some(Stop::Field(Field::Name)), false),
+            Stop::Field(Field::Base)
+        );
+        assert_eq!(
+            walk(&r, Some(Stop::Action), false),
+            Stop::Field(Field::Name)
+        );
+        assert_eq!(walk(&r, Some(Stop::Field(Field::Name)), true), Stop::Action);
+        assert_eq!(walk(&r, None, false), Stop::Field(Field::Name));
+        assert_eq!(walk(&r, None, true), Stop::Action);
+    }
+
+    #[test]
+    fn a_close_band_for_other_panes_is_another_dialog() {
+        use twenty2nd_core::workspace::panes::PaneId;
+        let close = |p: u64| Dialog::Close {
+            panes: vec![PaneId(p)],
+            tab: true,
+            epoch: Some(1),
+            agents: 1,
+        };
+        assert_eq!(identity(&close(1)), identity(&close(1)));
+        assert_ne!(identity(&close(1)), identity(&close(2)));
     }
 
     #[test]

@@ -1272,16 +1272,17 @@ impl Shell {
     fn sync_band(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (kind, others) = self.core.with(|core| {
             (
-                core.dialog().map(crate::band::Kind::of),
+                core.dialog().map(crate::band::identity),
                 core.accounts_band_here() || core.launcher.is_some(),
             )
         });
         if kind.is_some() && self.popover.read(cx).is_open() {
             self.popover.update(cx, |p, _| p.close());
         }
+        let open = kind.is_some();
         crate::band::sync(&mut self.band, kind, window, cx);
         if let Some((view, _)) = &self.changes {
-            let free = kind.is_none()
+            let free = !open
                 && !others
                 && !self.popover.read(cx).is_open()
                 && !self.sidebar.menu_open()
@@ -1325,6 +1326,7 @@ impl Shell {
         let mut pick = None;
         let mut focus = None;
         let mut focus_field = None;
+        let mut walk = None;
         self.core.with_mut(|core| {
             let outcome = match intent {
                 BandIntent::Outcome(o) => Some(o),
@@ -1347,11 +1349,11 @@ impl Shell {
                     None
                 }
                 BandIntent::FocusNext => {
-                    focus = Some(if on_cancel {
-                        self.band.action.clone()
-                    } else {
-                        self.band.cancel.clone()
-                    });
+                    walk = Some(false);
+                    None
+                }
+                BandIntent::FocusPrev => {
+                    walk = Some(true);
                     None
                 }
             };
@@ -1362,10 +1364,27 @@ impl Shell {
         if let Some(f) = focus_field.and_then(|f| self.band.field(f)) {
             focus = Some(f.read(cx).focus_handle());
         }
+        if let Some(back) = walk {
+            self.band_walk(back, window, cx);
+        }
         if let (Some(b), Some(name)) = (pick, self.band.name.clone()) {
             name.update(cx, |f, cx| f.set_text(&b, cx));
         }
         if let Some(h) = focus {
+            window.focus(&h, cx);
+        }
+        cx.notify();
+    }
+
+    /// Tab / Shift-Tab: the keyboard moves to the next (`back`: previous) stop of the band's
+    /// focus ring (its fields, Cancel, the action).
+    fn band_walk(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ring) = self.core.with(|c| c.dialog().map(crate::band::ring)) else {
+            return;
+        };
+        let current = self.band.focused(&ring, window, cx);
+        let next = crate::band::walk(&ring, current, back);
+        if let Some(h) = self.band.handle(next, cx) {
             window.focus(&h, cx);
         }
         cx.notify();
@@ -1376,10 +1395,14 @@ impl Shell {
         &mut self,
         f: crate::band::Field,
         ev: &crate::kit::text_field::FieldEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::kit::text_field::FieldEvent;
+        use crate::kit::text_field::{FieldEvent, NavKey};
+        if *ev == FieldEvent::Nav(NavKey::Tab) {
+            self.band_walk(false, window, cx);
+            return;
+        }
         self.core.with_mut(|core| {
             let outcome = match ev {
                 FieldEvent::Changed(text) => {
