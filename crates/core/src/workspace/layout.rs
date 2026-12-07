@@ -304,6 +304,39 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), fixture);
     }
 
+    /// G6: the v2 fixture (no labels) loads unlabeled and saves back unchanged (line endings
+    /// normalized, so this runs on a CRLF checkout too); labels set on a tab and a pane are
+    /// written and read back.
+    #[test]
+    fn labels_are_optional_in_the_layout() {
+        let fixture =
+            String::from_utf8(include_bytes!("../../tests/fixtures/layout-v2.json").to_vec())
+                .unwrap()
+                .replace("\r\n", "\n");
+        assert!(!fixture.contains("label"));
+        let dir = crate::test_env::tempdir();
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, &fixture).unwrap();
+        let mut l = load(&path);
+        for tab in l.worktrees.values().flat_map(|w| w.tabs()) {
+            assert_eq!(tab.label, None);
+            assert!(tab
+                .leaves()
+                .iter()
+                .all(|(p, _)| tab.pane_label(*p).is_none()));
+        }
+        save(&path, &l).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture);
+        let wt = l.worktrees.get_mut(Path::new("/b")).unwrap();
+        let tab = wt.tabs_mut().next().unwrap();
+        tab.label = Some("auth".into());
+        assert!(tab.set_pane_label(PaneId(4), Some("server".into())));
+        save(&path, &l).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"label\": \"auth\"") && text.contains("\"label\": \"server\""));
+        assert_eq!(load(&path), l);
+    }
+
     /// G8: a divider's drag mark is saved in `layout.json` and read back; a file written
     /// before it (the v2 fixture, parsed: its bytes are checked elsewhere) loads unmarked and
     /// saves without the key.

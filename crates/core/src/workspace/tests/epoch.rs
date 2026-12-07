@@ -695,6 +695,40 @@ fn rebuild_uses_saved_cwd_or_worktree() {
         .all(|s| s.tag == t.app_x.to_str().unwrap() || s.tag == t.app.to_str().unwrap()));
 }
 
+/// G6: a rebuild keeps the saved tree, so the tab's and the panes' labels stay on them.
+#[test]
+fn rebuild_keeps_labels() {
+    let t = RealTree::new();
+    let mut r = built(
+        &t,
+        Features {
+            rebuild_layout: true,
+            ..super::labels::FULL
+        },
+    );
+    r.rename(Command::RenameTab, "auth");
+    r.rename(Command::RenamePane, "server");
+    let tab = r.tab();
+    let pane = tab.focused;
+    let before = sessions_by_pane(&r);
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.settle();
+    let after = sessions_by_pane(&r);
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert!(after.values().all(|&s| s >= 100), "{after:?}");
+    let wt = &r.core.layout.worktrees[&t.app_x];
+    let (gid, i) = wt.locate_pane(pane).unwrap();
+    let tab = &wt.group(gid).unwrap().tabs[i];
+    assert_eq!(tab.label.as_deref(), Some("auth"));
+    assert_eq!(tab.pane_label(pane), Some("server"));
+    assert_eq!(r.core.tab_info(tab).title, "auth");
+    assert_eq!(r.core.pane_title(after[&pane]), "server");
+}
+
 #[test]
 fn rebuild_caps_and_reports() {
     let t = RealTree::new();

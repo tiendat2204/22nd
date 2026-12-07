@@ -347,6 +347,7 @@ pub fn theme_entries(s: &Settings, themes: &[ThemeDef]) -> Vec<Entry> {
             detail: if d.id == on { "current" } else { "" }.to_owned(),
             hint: String::new(),
             state: None,
+            alias: String::new(),
         }));
     }
     out
@@ -361,6 +362,7 @@ pub fn setting_entries_for(s: &Settings, glass: bool) -> Vec<Entry> {
         detail: detail.to_owned(),
         hint: String::new(),
         state: None,
+        alias: String::new(),
     };
     let toggles = BoolKey::ALL
         .into_iter()

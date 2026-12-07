@@ -43,6 +43,9 @@ pub struct Features {
     /// The terminal types macOS's text-editing keys (G1, Rex's Send Key defaults): ⌘← ^A,
     /// ⌘→ ^E, ⌘⌫ ^U, ⌥← ESC b, ⌥→ ESC f, unless a command holds the chord.
     pub text_edit_keys: bool,
+    /// G5: keyboard scrollback (⌘PgUp / ⌘PgDn / ⌘Home / ⌘End), Reset Font Size (⌘0), Toggle
+    /// Full Screen (⌃⌘F) and Select All in Pane.
+    pub standard_chords: bool,
     /// Autobalance Splits (G8): with `Settings::autobalance_splits` on, a split or a pane
     /// close evens the tab's panes; a divider drag marks its split so that is kept.
     pub autobalance_splits: bool,
@@ -67,6 +70,7 @@ impl Features {
         quick_terminal: false,
         copy_mode: false,
         text_edit_keys: false,
+        standard_chords: false,
         autobalance_splits: false,
     };
 
@@ -88,6 +92,7 @@ impl Features {
         quick_terminal: true,
         copy_mode: true,
         text_edit_keys: true,
+        standard_chords: true,
         autobalance_splits: true,
     };
 
@@ -108,6 +113,15 @@ impl Features {
             Command::ToggleSidebarTabs => self.sidebar_tabs,
             Command::ToggleQuickTerminal => self.quick_terminal,
             Command::CopyMode => self.copy_mode,
+            Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom
+            | Command::ResetFontSize
+            | Command::ToggleFullScreen
+            | Command::SelectAllInPane => self.standard_chords,
+            // Palette-only (G6): the prompt is the full palette's.
+            Command::RenameTab | Command::RenamePane => self.full_palette,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -135,7 +149,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..17)
+        let singles: Vec<Features> = (0..18)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -155,6 +169,7 @@ mod tests {
                     &mut f.quick_terminal,
                     &mut f.copy_mode,
                     &mut f.text_edit_keys,
+                    &mut f.standard_chords,
                     &mut f.autobalance_splits,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;

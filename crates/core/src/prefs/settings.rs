@@ -485,6 +485,14 @@ impl Settings {
         written
     }
 
+    /// The font size back to its default (G5 Reset Font Size); true when it changed.
+    pub fn reset_font_size(&mut self) -> bool {
+        let default = Settings::default().font_size;
+        let changed = self.font_size != default;
+        self.font_size = default;
+        changed
+    }
+
     /// Change the terminal font size by `by` points within `FONT_MIN..=FONT_MAX`; false when
     /// that leaves it unchanged.
     pub fn step_font_size(&mut self, by: f32) -> bool {
@@ -844,6 +852,16 @@ mod tests {
         let missing = dir.path().join("nope");
         assert!(s.save(&missing).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn reset_font_size_goes_back_to_the_default() {
+        let mut s = Settings::default();
+        assert!(!s.reset_font_size(), "already at the default");
+        s.font_size = 19.0;
+        assert!(s.reset_font_size());
+        assert_eq!(s.font_size, Settings::default().font_size);
+        assert_eq!(s.font_size, 14.0);
     }
 
     #[test]

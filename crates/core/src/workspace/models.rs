@@ -199,9 +199,38 @@ impl WorkspaceCore {
     }
 
     /// The label of `id`'s pane header and of its tab (when focused): [`tabs::display_title`]
-    /// with its program's reported title, if any ([`program_title`](Self::program_title)).
+    /// with the pane's user label ([`pane_label`](Self::pane_label)) and its program's reported
+    /// title ([`program_title`](Self::program_title)), if any.
     pub fn pane_title(&self, id: SessionId) -> String {
-        tabs::display_title(self.infos.get(&id), self.program_title(id), &self.shell)
+        tabs::display_title(
+            self.pane_label(id),
+            self.infos.get(&id),
+            self.program_title(id),
+            &self.shell,
+        )
+    }
+
+    /// The user label (Rename Pane, G6) of the pane showing `id`. `None` unless
+    /// `Features::full_palette` (which runs the rename commands): the egui app keeps labels
+    /// in `layout.json` but never shows them.
+    pub fn pane_label(&self, id: SessionId) -> Option<&str> {
+        if !self.features.full_palette {
+            return None;
+        }
+        self.layout
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs())
+            .find_map(|t| t.session_label(id))
+    }
+
+    /// Tab `t`'s user label (Rename Tab, G6), cleaned; `None` without
+    /// `Features::full_palette`, as [`pane_label`](Self::pane_label).
+    pub fn tab_label(&self, t: &Tab) -> Option<String> {
+        if !self.features.full_palette {
+            return None;
+        }
+        t.label.as_deref().and_then(tabs::clean_label)
     }
 
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
@@ -211,7 +240,11 @@ impl WorkspaceCore {
         let focused = t.focused_session();
         let name = focused.map_or_else(String::new, |s| self.name_of(s));
         let focused_info = focused.and_then(|s| self.infos.get(&s));
-        let title = focused.map_or_else(String::new, |s| self.pane_title(s));
+        // G6: the tab's own label first, then its focused pane's title (the pane's label, the
+        // program's title, the OSC title, the name).
+        let title = self
+            .tab_label(t)
+            .unwrap_or_else(|| focused.map_or_else(String::new, |s| self.pane_title(s)));
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
@@ -282,6 +315,7 @@ impl WorkspaceCore {
                         continue;
                     };
                     let state = self.pane_badge(session);
+                    let label = self.tab_label(tab);
                     // The full palette shows what a blocked agent asks, in place of the place.
                     let detail = self.blocked_msg(session).unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
@@ -290,10 +324,16 @@ impl WorkspaceCore {
                             pane,
                         },
                         icon: tabs::tab_icon(&info),
-                        label: info.name,
+                        // A renamed tab shows its label (G6) and is found by its name too.
+                        label: label.clone().unwrap_or_else(|| info.name.clone()),
                         detail,
                         hint: String::new(),
                         state,
+                        alias: if label.is_some() {
+                            info.name
+                        } else {
+                            String::new()
+                        },
                     });
                 }
             }
@@ -305,6 +345,7 @@ impl WorkspaceCore {
                 detail: repo,
                 hint: String::new(),
                 state,
+                alias: String::new(),
             });
         }
         launcher::Input {
