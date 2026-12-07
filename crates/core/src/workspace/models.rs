@@ -21,7 +21,7 @@ use crate::accounts::session_accounts::Launched;
 use crate::commands::{hint, Command, Platform};
 use crate::jobs::REFRESH_INTERVAL;
 use crate::launcher;
-use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
+use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, TabRow, WorktreeRow};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
 use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
@@ -157,7 +157,41 @@ impl WorkspaceCore {
                 || self.accounts.needs_attention()
                 || self.updates.update_available(),
             quota,
+            tabs: self.sidebar_tabs(),
         }
+    }
+
+    /// The selected worktree's tabs as sidebar rows (F2), group by group: each with the
+    /// capsule's title and status mark; the focused group's active tab is the selected one.
+    /// Empty unless `Features::sidebar_tabs` and the `sidebar_tabs` setting are both on.
+    pub fn sidebar_tabs(&self) -> Vec<TabRow> {
+        if !(self.features.sidebar_tabs && self.prefs.sidebar_tabs) {
+            return Vec::new();
+        }
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        else {
+            return Vec::new();
+        };
+        let active = wt
+            .active_tab()
+            .and_then(|t| t.leaves().first().map(|l| l.0));
+        wt.tabs()
+            .filter_map(|tab| {
+                let pane = tab.leaves().first()?.0;
+                let info = self.tab_info(tab);
+                Some(TabRow {
+                    pane,
+                    icon: tabs::tab_icon(&info),
+                    mark: tabs::capsule_mark(info.status, self.prefs.status_on_tabs),
+                    selected: active == Some(pane),
+                    label: info.title,
+                })
+            })
+            .collect()
     }
 
     pub fn name_of(&self, id: SessionId) -> String {
@@ -480,6 +514,16 @@ impl WorkspaceCore {
         }
     }
 
+    /// The TCP ports `session`'s processes listen on, sorted (the header's ports chip). Empty
+    /// without `Features::ports_chip`, while the shell starts, or when the backend reports
+    /// none (the in-process backend never does).
+    pub fn pane_ports(&self, session: SessionId) -> Vec<u16> {
+        if !self.features.ports_chip || is_provisional(session) {
+            return Vec::new();
+        }
+        self.scoped.ports(session)
+    }
+
     /// Notifications and keep-awake from now on (inert until set).
     pub fn set_notify(&mut self, glue: NotifyGlue) {
         self.notify = glue;
@@ -517,6 +561,8 @@ impl WorkspaceCore {
                 .collect();
             self.notify.set_facts(key, facts);
         }
+        // Muted tabs (E2): their sessions are silenced from this tick on.
+        self.sync_muted();
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
         // Program phases are read first: a report that changed drops the phase the debounce
@@ -783,6 +829,35 @@ pub fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(S
         PaneStatus::Error => Some(("error".to_owned(), t().error)),
         PaneStatus::Idle | PaneStatus::None => None,
     }
+}
+
+/// The ports chip: its height, its text's inset, and the space between it and the title.
+pub const HEADER_CHIP_H: f32 = 18.0;
+pub const HEADER_CHIP_PAD_X: f32 = 6.0;
+pub const HEADER_CHIP_GAP: f32 = 8.0;
+
+/// The ports chip's text: the first (lowest) port, and how many more (`:5173`, `:3000 +1`);
+/// `None` without ports.
+pub fn ports_chip_text(ports: &[u16]) -> Option<String> {
+    let (first, rest) = ports.split_first()?;
+    Some(if rest.is_empty() {
+        format!(":{first}")
+    } else {
+        format!(":{first} +{}", rest.len())
+    })
+}
+
+/// What a click on the ports chip opens.
+pub fn port_url(port: u16) -> String {
+    format!("http://localhost:{port}")
+}
+
+/// Whether a chip `chip_w` wide fits in `room` (from the title's start to the status text,
+/// mark or buttons) beside a title `title_w` wide: the title keeps its own width, or
+/// [`HEADER_TITLE_MIN`] when longer, as in [`header_fit`]. The chip goes before the title is
+/// cut further, and before any button.
+pub fn ports_chip_fits(room: f32, chip_w: f32, title_w: f32) -> bool {
+    room - chip_w - HEADER_CHIP_GAP >= title_w.min(HEADER_TITLE_MIN)
 }
 
 /// The widest running text the header's fit reserves room for while the age ticks (monospace,

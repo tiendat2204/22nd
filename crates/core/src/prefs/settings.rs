@@ -55,7 +55,7 @@ fn default_true() -> bool {
     true
 }
 
-/// A setting that is on by default is not written while on (see `resume_agents`).
+/// An on-by-default switch is not written while on.
 fn is_true(v: &bool) -> bool {
     *v
 }
@@ -242,6 +242,10 @@ pub struct Settings {
     /// copies it, as ⌘C does. Off by default and not written while off, like `codex_hook`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copy_on_select: bool,
+    /// Tabs in the sidebar (gpui only, with `Features::sidebar_tabs`; Rex B2): the selected
+    /// worktree lists its tabs under its row. On by default and not written while on.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sidebar_tabs: bool,
     /// Program resume (F1, gpui only; Rex's default, on): after a daemon restart or a reboot,
     /// a rebuilt pane that ran Claude Code or Codex resumes that conversation. On by default
     /// and not written while on, so files saved before it existed round-trip unchanged.
@@ -288,6 +292,7 @@ impl Default for Settings {
             undo_close_secs: UNDO_CLOSE_DEFAULT,
             codex_hook: false,
             copy_on_select: false,
+            sidebar_tabs: true,
             resume_agents: true,
             unreadable: false,
             extra: Map::new(),
@@ -430,6 +435,7 @@ impl Settings {
                 }),
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
             copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
+            sidebar_tabs: take_as(&mut m, "sidebar_tabs").unwrap_or(d.sidebar_tabs),
             resume_agents: take_as(&mut m, "resume_agents").unwrap_or(d.resume_agents),
             unreadable: false,
             extra: Map::new(),
@@ -493,6 +499,7 @@ impl Settings {
             app_icon: self.app_icon,
             interface_style: self.interface_style,
             copy_on_select: self.copy_on_select,
+            sidebar_tabs: self.sidebar_tabs,
         }
     }
 }
@@ -526,6 +533,8 @@ pub struct Prefs {
     pub interface_style: InterfaceStyle,
     /// The terminal copies a finished mouse selection (gpui only).
     pub copy_on_select: bool,
+    /// The selected worktree lists its tabs in the sidebar (gpui, `Features::sidebar_tabs`).
+    pub sidebar_tabs: bool,
 }
 
 impl Prefs {
@@ -1020,6 +1029,40 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("copy_on_select"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_tabs_defaults_on_and_is_not_written_on() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(Settings::default().sidebar_tabs);
+        assert!(Settings::default().prefs(None).sidebar_tabs);
+        assert!(
+            load(r#"{"version":1}"#).sidebar_tabs,
+            "older files load it on"
+        );
+        assert!(!load(r#"{"sidebar_tabs":false}"#).sidebar_tabs);
+        let s = load(r#"{"sidebar_tabs":"no","later_key":1}"#);
+        assert!(s.sidebar_tabs, "a wrong type keeps the default");
+        assert_eq!(s.extra["later_key"], 1, "unknown keys are kept");
+        // Off is written and read back; on is not written at all.
+        let dir = tempdir();
+        let off = Settings {
+            sidebar_tabs: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"sidebar_tabs\": false"), "{text}");
+        let back = Settings::load(dir.path());
+        assert!(!back.sidebar_tabs);
+        assert!(!back.prefs(None).sidebar_tabs);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("sidebar_tabs"), "{text}");
     }
 
     #[test]

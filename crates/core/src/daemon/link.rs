@@ -328,6 +328,15 @@ impl Backend for ScopedLink {
         self.on_epoch(&client).then(|| client.report(id)).flatten()
     }
 
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        let client = self.link.inner.client();
+        if self.on_epoch(&client) {
+            client.ports(id)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
         let client = self.link.inner.client();
         self.on_epoch(&client).then(|| client.resume(id)).flatten()
@@ -444,6 +453,10 @@ impl Backend for DaemonLink {
 
     fn report(&self, id: SessionId) -> Option<SessionReport> {
         self.inner.client().report(id)
+    }
+
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        self.inner.client().ports(id)
     }
 
     fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {

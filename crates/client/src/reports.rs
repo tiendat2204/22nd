@@ -1,4 +1,5 @@
-//! Program reports and terminal notices received from the daemon, until the app reads them.
+//! Program reports, terminal notices and listening ports received from the daemon, until the
+//! app reads them.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -13,6 +14,8 @@ pub const MAX_NOTICES: usize = 32;
 pub struct ReportCache {
     reports: HashMap<SessionId, SessionReport>,
     notices: VecDeque<(SessionId, TermNotice)>,
+    /// The latest `DaemonMsg::Ports` per session (only non-empty sets are kept).
+    ports: HashMap<SessionId, Vec<u16>>,
     /// The last `DaemonMsg::Resume` per session (F1); absent until one arrived.
     resume: HashMap<SessionId, Option<ResumeRef>>,
 }
@@ -25,6 +28,20 @@ impl ReportCache {
 
     pub fn get(&self, id: SessionId) -> Option<SessionReport> {
         self.reports.get(&id).cloned()
+    }
+
+    /// Replace the session's listening ports.
+    pub fn set_ports(&mut self, id: SessionId, ports: Vec<u16>) {
+        if ports.is_empty() {
+            self.ports.remove(&id);
+        } else {
+            self.ports.insert(id, ports);
+        }
+    }
+
+    /// The session's listening ports as last reported (empty when none or unknown).
+    pub fn ports(&self, id: SessionId) -> Vec<u16> {
+        self.ports.get(&id).cloned().unwrap_or_default()
     }
 
     /// Keep the session's agent conversation as the daemon last said it.
@@ -53,6 +70,7 @@ impl ReportCache {
     /// Forget the session's report and its queued notices (removed, killed or parked).
     pub fn forget(&mut self, id: SessionId) {
         self.reports.remove(&id);
+        self.ports.remove(&id);
         self.resume.remove(&id);
         self.notices.retain(|(s, _)| *s != id);
     }
@@ -60,6 +78,7 @@ impl ReportCache {
     /// Keep only the reports and queued notices of sessions for which `keep` is true.
     pub fn retain(&mut self, mut keep: impl FnMut(SessionId) -> bool) {
         self.reports.retain(|id, _| keep(*id));
+        self.ports.retain(|id, _| keep(*id));
         self.resume.retain(|id, _| keep(*id));
         self.notices.retain(|(id, _)| keep(*id));
     }
@@ -67,6 +86,7 @@ impl ReportCache {
     /// Forget everything (another daemon epoch: ids name other sessions).
     pub fn clear(&mut self) {
         self.reports.clear();
+        self.ports.clear();
         self.resume.clear();
         self.notices.clear();
     }
@@ -133,6 +153,27 @@ mod tests {
         c.clear();
         assert_eq!(c.get(2), None);
         assert_eq!(c.get(3), None);
+    }
+
+    #[test]
+    fn ports_follow_the_latest_set_and_are_forgotten_with_the_session() {
+        let mut c = ReportCache::default();
+        assert!(c.ports(1).is_empty());
+        c.set_ports(1, vec![5173]);
+        c.set_ports(1, vec![3000, 5173]);
+        c.set_ports(2, vec![8080]);
+        c.set_ports(3, vec![9000]);
+        assert_eq!(c.ports(1), vec![3000, 5173]);
+        c.set_ports(2, Vec::new());
+        assert!(c.ports(2).is_empty());
+        c.forget(1);
+        assert!(c.ports(1).is_empty());
+        c.set_ports(1, vec![1]);
+        c.retain(|id| id == 3);
+        assert!(c.ports(1).is_empty());
+        assert_eq!(c.ports(3), vec![9000]);
+        c.clear();
+        assert!(c.ports(3).is_empty());
     }
 
     /// F1: unknown until the daemon says; its word (a conversation or none) is kept until the

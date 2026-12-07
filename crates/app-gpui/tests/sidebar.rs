@@ -16,10 +16,12 @@ use support::Harness;
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
-    list_layout, side_regions_with, worktree_cells, ListRow, RepoRow, SidebarAction, SidebarModel,
-    StatusCounts, WorktreeRow, CALM_HEAD_H, COUNTS_H,
+    list_layout, side_regions_with, tab_cells, tab_fill, worktree_cells, ListRow, RepoRow,
+    SidebarAction, SidebarModel, StatusCounts, TabRow, WorktreeRow, CALM_HEAD_H, COUNTS_H,
 };
+use twenty2nd_core::workspace::panes::PaneId;
 use twenty2nd_design::fonts::{set_ui_text_size, UiTextSize};
+use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::t;
 use twenty2nd_gpui::kit::measure::GpuiMeasure;
@@ -365,6 +367,7 @@ fn layout_follows_side_regions_and_list_layout() {
             ListRow::OtherHead => "other-head".into(),
             ListRow::Other(j) => format!("wt:{}", m.other[j].label),
             ListRow::AddRepo => "add-repo-row".into(),
+            ListRow::Tab(k) => format!("side-tab:{k}"),
         };
         let b = rect_of(h.bounds_of(sel(name.clone())));
         assert!(
@@ -614,4 +617,119 @@ fn head_meta_keeps_the_roots_last_component() {
     assert!(w(&m) <= room + 0.01, "{m}");
     assert!(m.ends_with("fills-the-line-alone"), "{m}");
     assert_eq!(head_meta(&counts, None, room, w), counts);
+}
+
+/// F2: `small()` with `feat` selected and two tabs under it: `claude` (Waiting, the active
+/// tab) and `zsh`.
+fn with_tabs() -> SidebarModel {
+    let mut m = small();
+    m.repos[0].worktrees[1].selected = true;
+    m.tabs = vec![
+        TabRow {
+            pane: PaneId(7),
+            label: "claude".into(),
+            icon: Icon::Bot,
+            mark: Some(MarkKind::Waiting),
+            selected: true,
+        },
+        TabRow {
+            pane: PaneId(9),
+            label: "zsh".into(),
+            icon: Icon::SquareTerminal,
+            mark: None,
+            selected: false,
+        },
+    ];
+    m
+}
+
+#[test]
+fn tab_rows_sit_under_the_selected_worktree() {
+    let mut h = Harness::new();
+    let m = with_tabs();
+    let (host, _) = mount(&mut h, m.clone());
+    let side = rect_of(h.bounds_of("sidebar"));
+    let g = side_regions_with(
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(side.width(), H)),
+        CALM_HEAD_H,
+    );
+    let rows = list_layout(g.list.min.y, &m);
+    let names: Vec<ListRow> = rows.iter().map(|(r, _)| *r).collect();
+    assert_eq!(
+        names[..5],
+        [
+            ListRow::Repo(0),
+            ListRow::Worktree(0, 0),
+            ListRow::Worktree(0, 1),
+            ListRow::Tab(0),
+            ListRow::Tab(1),
+        ]
+    );
+    for (k, (_, (top, bottom))) in rows[3..5].iter().enumerate() {
+        let row = rect_of(h.bounds_of(sel(format!("side-tab:{k}"))));
+        assert!(
+            (row.min.y - top).abs() < 0.51 && (row.max.y - bottom).abs() < 0.51,
+            "tab {k}: {row:?} vs {top}..{bottom}"
+        );
+        // The cells are core's `tab_cells`; the fill is `tab_fill`.
+        let (_, _, mark) = tab_cells(row);
+        assert_near(
+            rect_of(h.bounds_of(sel(format!("side-tab-fill:{k}")))),
+            tab_fill(row),
+            "tab fill",
+        );
+        if k == 0 {
+            assert_near(
+                rect_of(h.bounds_of("side-tab-mark:0")),
+                mark,
+                "the capsule's mark",
+            );
+        }
+    }
+    // Only the tab with a status has a mark.
+    assert!(!h.has_element("side-tab-mark:1"));
+    // The setting off (no tabs in the model): today's rows.
+    h.update_in(&host, |v, cx| {
+        v.model.tabs.clear();
+        cx.notify();
+    });
+    assert!(!h.has_element("side-tab:0"));
+}
+
+#[test]
+fn tab_row_click_focuses_the_tab() {
+    let mut h = Harness::new();
+    let (_, log) = mount(&mut h, with_tabs());
+    h.click_on("side-tab:1");
+    assert_eq!(
+        take(&log),
+        vec![SidebarAction::SelectTab {
+            worktree: "/r/feat".into(),
+            pane: PaneId(9),
+        }]
+    );
+    // The label is the hit area too.
+    h.click_on("side-tab-label:0");
+    assert_eq!(
+        take(&log),
+        vec![SidebarAction::SelectTab {
+            worktree: "/r/feat".into(),
+            pane: PaneId(7),
+        }]
+    );
+}
+
+#[test]
+fn long_tab_titles_stop_before_the_mark() {
+    let long = "a program title far too long for the sidebar's tab row to show";
+    let mut m = with_tabs();
+    m.tabs[0].label = long.into();
+    let mut h = Harness::with_real_text();
+    let (_, _) = mount(&mut h, m);
+    let row = rect_of(h.bounds_of("side-tab:0"));
+    let label = rect_of(h.bounds_of("side-tab-label:0"));
+    let (_, cell, mark) = tab_cells(row);
+    assert!(label.width() > 40.0, "the label is drawn: {label:?}");
+    assert!(label.max.x <= cell.max.x + 0.51, "{label:?} past {cell:?}");
+    assert!(label.max.x <= mark.min.x, "{label:?} runs into the mark");
 }

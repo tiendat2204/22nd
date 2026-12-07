@@ -20,7 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context};
 use twenty2nd_proto::build_id::build_id;
 use twenty2nd_proto::diff::clamp_size;
-use twenty2nd_proto::frame::{read_frame, write_frame, MAX_FRAME};
+use twenty2nd_proto::frame::{
+    decode_payload, read_frame, read_payload, write_frame, FrameError, MAX_FRAME,
+};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
     apply, ClientMsg, DaemonMsg, SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec,
@@ -266,6 +268,9 @@ struct Mirror {
 }
 
 struct Shared {
+    /// Frames from the daemon this build could not decode and skipped (a variant appended
+    /// after it was built), over every connection.
+    skipped_frames: AtomicU64,
     paths: Paths,
     /// Set by `connect_or_launch`: a reconnect that finds no daemon launches one.
     daemon_exe: Option<PathBuf>,
@@ -529,12 +534,43 @@ impl Shared {
                     self.wake();
                 }
             }
+            DaemonMsg::Ports { session, ports } => {
+                if lock(&self.infos).contains_key(&session) {
+                    lock(&self.reports).set_ports(session, ports);
+                    self.wake();
+                }
+            }
             DaemonMsg::Removed { session } => {
                 lock(&self.reports).forget(session);
                 lock(&self.searches).remove(&session);
                 lock(&self.infos).remove(&session);
                 lock(&self.mirrors).remove(&session);
                 self.wake();
+            }
+        }
+    }
+
+    /// The next message from the daemon. A frame read whole that does not decode (a variant
+    /// appended to the protocol after this build) is skipped, counted and logged by its
+    /// variant index and length only (never its bytes): the stream stays framed, so the
+    /// connection goes on. A broken stream (I/O error, bad length, closed) is an error.
+    fn next_msg(&self, reader: &mut UnixStream) -> Result<DaemonMsg, FrameError> {
+        loop {
+            let payload = read_payload(reader, MAX_FRAME)?;
+            match decode_payload::<DaemonMsg>(&payload) {
+                Ok(msg) => return Ok(msg),
+                Err(_) => {
+                    let n = self.skipped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                    // The first and then every power of two: a stale build does not flood
+                    // the log.
+                    if n.is_power_of_two() {
+                        eprintln!(
+                            "22nd: skipped a daemon message this build cannot read (variant {}, {} bytes; {n} so far)",
+                            payload.first().copied().unwrap_or_default(),
+                            payload.len()
+                        );
+                    }
+                }
             }
         }
     }
@@ -556,7 +592,7 @@ impl Shared {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         self.send(&ClientMsg::List { req })?;
         let sessions = loop {
-            match read_frame::<DaemonMsg>(&mut reader, MAX_FRAME)? {
+            match self.next_msg(&mut reader)? {
                 DaemonMsg::Sessions { req: r, sessions } if r == req => break sessions,
                 other => self.dispatch(other),
             }
@@ -631,7 +667,7 @@ impl Shared {
 
 fn read_loop(shared: Arc<Shared>, mut reader: UnixStream) {
     loop {
-        match read_frame::<DaemonMsg>(&mut reader, MAX_FRAME) {
+        match shared.next_msg(&mut reader) {
             Ok(msg) => shared.dispatch(msg),
             Err(_) => {
                 if shared.closed.load(Ordering::SeqCst) {
@@ -679,6 +715,7 @@ impl DaemonClient {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
+            skipped_frames: AtomicU64::new(0),
             #[cfg(test)]
             detail_sent: AtomicU32::new(0),
             #[cfg(test)]
@@ -1290,6 +1327,10 @@ impl Backend for DaemonClient {
         lock(&self.shared.reports).get(id)
     }
 
+    fn ports(&self, id: SessionId) -> Vec<u16> {
+        lock(&self.shared.reports).ports(id)
+    }
+
     fn resume(&self, id: SessionId) -> Option<Option<twenty2nd_proto::ResumeRef>> {
         lock(&self.shared.reports).resume(id)
     }
@@ -1359,6 +1400,7 @@ mod tests {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
+            skipped_frames: AtomicU64::new(0),
             detail_sent: AtomicU32::new(0),
             after_kill_write: Mutex::new(None),
         })
@@ -1731,6 +1773,101 @@ mod tests {
         drop(client); // closes: the reader stops instead of reconnecting
         drop(daemon);
         reader.join().unwrap();
+    }
+
+    /// F6 fix 1: a frame this build cannot decode (a variant appended later) between two known
+    /// ones is skipped and counted; both known ones arrive and the connection stays up. A
+    /// broken stream (bad length) still ends it.
+    #[test]
+    fn unknown_variant_is_skipped_and_the_connection_stays() {
+        use std::io::Write as _;
+        let (conn, mut daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn.try_clone().unwrap(), 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let reader = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || read_loop(shared, conn)
+        });
+        write_frame(
+            &mut daemon,
+            &DaemonMsg::Ports {
+                session: 7,
+                ports: vec![5173],
+            },
+        )
+        .unwrap();
+        // Variant 200 with a body: no build knows it.
+        let unknown: &[u8] = &[0xc8, 0x01, 1, 2, 3];
+        daemon
+            .write_all(&(unknown.len() as u32).to_le_bytes())
+            .unwrap();
+        daemon.write_all(unknown).unwrap();
+        let notice = TermNotice {
+            title: None,
+            body: "after".into(),
+        };
+        write_frame(
+            &mut daemon,
+            &DaemonMsg::Notice {
+                session: 7,
+                notice: notice.clone(),
+            },
+        )
+        .unwrap();
+        let client = DaemonClient {
+            shared: Arc::clone(&shared),
+        };
+        let start = Instant::now();
+        let mut notices = Vec::new();
+        while notices.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            notices = client.take_notices();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(notices, vec![(7, notice)]);
+        assert_eq!(client.ports(7), vec![5173]);
+        assert_eq!(shared.skipped_frames.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock(&shared.state), ConnectionState::Connected);
+        assert!(!reader.is_finished(), "still reading");
+        // A length over the limit is a broken stream, not a skip: the reader gives up on it
+        // (and, closed, does not reconnect).
+        shared.closed.store(true, Ordering::SeqCst);
+        daemon.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        reader.join().unwrap();
+        assert_eq!(shared.skipped_frames.load(Ordering::SeqCst), 1);
+        drop(client);
+    }
+
+    /// F6: `Ports` frames land in the cache for known sessions only, read through
+    /// `Backend::ports`; an empty set clears it and a removed session's ports are forgotten.
+    #[test]
+    fn daemon_client_keeps_ports_of_known_sessions() {
+        let (conn, _daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
+        let client = DaemonClient {
+            shared: Arc::clone(&shared),
+        };
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: vec![3000, 5173],
+        });
+        shared.dispatch(DaemonMsg::Ports {
+            session: 9,
+            ports: vec![8080],
+        });
+        assert_eq!(client.ports(7), vec![3000, 5173]);
+        assert!(client.ports(9).is_empty(), "unknown session dropped");
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: Vec::new(),
+        });
+        assert!(client.ports(7).is_empty());
+        shared.dispatch(DaemonMsg::Ports {
+            session: 7,
+            ports: vec![80],
+        });
+        shared.dispatch(DaemonMsg::Removed { session: 7 });
+        assert!(client.ports(7).is_empty());
     }
 
     /// A1: `park` succeeds only on the daemon's `Parked` (then forgets the session), fails on

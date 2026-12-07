@@ -580,6 +580,8 @@ impl WorkspaceCore {
         self.agent_accounts = Default::default();
         // Nor what notifications knew of them (the agent each last ran: G43).
         self.notify.forget_sessions();
+        // Nor may a muted tab (E2): a rebuilt layout comes back unmuted.
+        self.program.muted.clear();
         self.sessions_gen += 1;
         // Closed items of the old lineage cannot be reopened (R5).
         if self.features.undo_close {

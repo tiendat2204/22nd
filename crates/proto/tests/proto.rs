@@ -200,6 +200,14 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         },
         DaemonMsg::Parked { req: 5, session: 9 },
         DaemonMsg::Unparked { req: 6, session: 9 },
+        DaemonMsg::Ports {
+            session: 9,
+            ports: vec![80, 5173, u16::MAX],
+        },
+        DaemonMsg::Ports {
+            session: 9,
+            ports: Vec::new(),
+        },
         DaemonMsg::Resume {
             session: 9,
             resume: Some(ResumeRef {
@@ -253,6 +261,36 @@ where
         let back: T = read_frame(&mut buf.as_slice(), MAX_FRAME).expect("read");
         assert_eq!(back, msg);
     }
+}
+
+/// F6 fix 1: a frame whose payload does not decode (a variant appended after this build) is a
+/// `Decode` error read whole: the next frame still reads. `read_payload` hands back the bytes.
+#[test]
+fn undecodable_frame_leaves_the_stream_framed() {
+    let unknown: &[u8] = &[200, 1, 7, 7, 7];
+    let mut buf = encode_frame(&DaemonMsg::Removed { session: 3 }).unwrap();
+    buf.extend((unknown.len() as u32).to_le_bytes());
+    buf.extend(unknown);
+    buf.extend(encode_frame(&DaemonMsg::Removed { session: 4 }).unwrap());
+    buf.extend(encode_frame(&DaemonMsg::Removed { session: 5 }).unwrap());
+    let mut r = buf.as_slice();
+    let first: DaemonMsg = read_frame(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(first, DaemonMsg::Removed { session: 3 });
+    assert!(matches!(
+        read_frame::<DaemonMsg>(&mut r, MAX_FRAME),
+        Err(FrameError::Decode(_))
+    ));
+    let next: DaemonMsg = read_frame(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(next, DaemonMsg::Removed { session: 4 });
+    let raw = twenty2nd_proto::frame::read_payload(&mut r, MAX_FRAME).unwrap();
+    assert_eq!(
+        decode_payload::<DaemonMsg>(&raw).unwrap(),
+        DaemonMsg::Removed { session: 5 }
+    );
+    assert!(matches!(
+        twenty2nd_proto::frame::read_payload(&mut r, MAX_FRAME),
+        Err(FrameError::Closed)
+    ));
 }
 
 #[test]
@@ -358,7 +396,7 @@ fn build_id_changes_with_mtime() {
 #[test]
 fn wire_layout_is_pinned() {
     assert_eq!(PROTOCOL_VERSION, 7);
-    // Appended in 7: ClientMsg variants 14–16, DaemonMsg variants 11–14.
+    // Appended in 7: ClientMsg variants 14–17, DaemonMsg variants 11–15.
     assert_eq!(
         payload(&ClientMsg::Park {
             req: 2,
@@ -434,8 +472,23 @@ fn wire_layout_is_pinned() {
         }),
         vec![14, 2, 0xac, 0x02]
     );
-    // Appended in 7 (F1): DaemonMsg variant 15, an optional agent and a postcard string.
-    let mut want = vec![15, 0xac, 0x02, 1, 1, 36];
+    // Appended in 7 by F6 (ports chip): DaemonMsg variant 15, ports as postcard varints.
+    assert_eq!(
+        payload(&DaemonMsg::Ports {
+            session: 300,
+            ports: vec![80, 5173]
+        }),
+        vec![15, 0xac, 0x02, 2, 80, 0xb5, 0x28]
+    );
+    assert_eq!(
+        payload(&DaemonMsg::Ports {
+            session: 300,
+            ports: Vec::new()
+        }),
+        vec![15, 0xac, 0x02, 0]
+    );
+    // Appended in 7 (F1): DaemonMsg variant 16, an optional agent and a postcard string.
+    let mut want = vec![16, 0xac, 0x02, 1, 1, 36];
     want.extend_from_slice(RESUME_ID.as_bytes());
     assert_eq!(
         payload(&DaemonMsg::Resume {
@@ -452,7 +505,7 @@ fn wire_layout_is_pinned() {
             session: 300,
             resume: None
         }),
-        vec![15, 0xac, 0x02, 0]
+        vec![16, 0xac, 0x02, 0]
     );
     // Every state and kind keeps its index.
     for (i, state) in [
@@ -756,6 +809,20 @@ fn new_variants_are_appended() {
     assert_eq!(
         index(payload(&DaemonMsg::Unparked { req: 1, session: 1 })),
         14
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Ports {
+            session: 1,
+            ports: Vec::new()
+        })),
+        15
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::Resume {
+            session: 1,
+            resume: None
+        })),
+        16
     );
 }
 

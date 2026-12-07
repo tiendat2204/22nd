@@ -30,6 +30,11 @@ pub struct Features {
     pub activity: bool,
     /// `keybindings.json` rebinds the shortcuts; the palette's Reload Keybindings reads it.
     pub keybindings: bool,
+    /// The selected worktree lists its tabs in the sidebar (F2; `Settings::sidebar_tabs`).
+    pub sidebar_tabs: bool,
+    /// The pane header shows the session's listening TCP ports as a chip that opens
+    /// `http://localhost:<port>` (the daemon reports them; in process there are none).
+    pub ports_chip: bool,
 }
 
 impl Features {
@@ -46,6 +51,8 @@ impl Features {
         focus_history: false,
         activity: false,
         keybindings: false,
+        sidebar_tabs: false,
+        ports_chip: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -61,6 +68,8 @@ impl Features {
         focus_history: true,
         activity: true,
         keybindings: true,
+        sidebar_tabs: true,
+        ports_chip: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -76,6 +85,8 @@ impl Features {
             Command::BalanceSplits | Command::SplitBestFit => self.full_palette,
             Command::ReloadKeybindings => self.keybindings,
             Command::CopyDebugInfo => self.full_palette,
+            Command::MuteTab | Command::MarkTabUnread => self.program_status,
+            Command::ToggleSidebarTabs => self.sidebar_tabs,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -103,7 +114,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..11)
+        let singles: Vec<Features> = (0..13)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -118,6 +129,8 @@ mod tests {
                     &mut f.focus_history,
                     &mut f.activity,
                     &mut f.keybindings,
+                    &mut f.sidebar_tabs,
+                    &mut f.ports_chip,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

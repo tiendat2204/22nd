@@ -1309,7 +1309,7 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity, (blocked, side_still)) =
+        let (layout, side_model, status_model, activity, (blocked, side_still, tab_status)) =
             self.core.with_mut(|core| {
                 core.refresh_prefs();
                 set_ui_text_size(core.prefs.ui_text_size);
@@ -1329,13 +1329,21 @@ impl Shell {
                 // G1: the sidebar rows' tooltips (blocked messages per worktree).
                 let blocked = crate::tab_status::blocked_messages(core);
                 let still = crate::tab_status::side_still(core);
+                // F2: the tab rows' pie, still marks and blocked messages.
+                let tab_status = crate::tab_status::side_tabs(core, &model.tabs);
                 // G7: the Activity rows (aged on the run clock) and the highlighted one.
                 let activity = core.activity_mode().then(|| {
                     let rows = core.activity_list(core.clock(now));
                     let highlight = core.activity_highlight_in(&rows);
                     (rows, highlight, core.focused_session_now())
                 });
-                (layout, model, status, activity, (blocked, still))
+                (
+                    layout,
+                    model,
+                    status,
+                    activity,
+                    (blocked, still, tab_status),
+                )
             });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
@@ -1454,6 +1462,7 @@ impl Shell {
                     .fill(fill)
                     .blocked(blocked)
                     .still(side_still)
+                    .tab_status(tab_status)
                     .into_any_element()
             };
             children.push(place(side).child(body).into_any_element());

@@ -278,6 +278,9 @@ pub struct RowsOptions {
     pub status_first: bool,
     /// F4: the effective shortcuts the COMMANDS hints show (`None`: the fixed table).
     pub keymap: Option<Arc<Keymap>>,
+    /// Commands shown under another label than their list's (the state of a toggle:
+    /// "Unmute tab" while the focused tab is muted).
+    pub relabel: Vec<(Command, &'static str)>,
 }
 
 impl Default for RowsOptions {
@@ -288,6 +291,7 @@ impl Default for RowsOptions {
             settings: Vec::new(),
             status_first: false,
             keymap: None,
+            relabel: Vec::new(),
         }
     }
 }
@@ -370,11 +374,17 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
     section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
     section(Section::Tabs, input.tabs.clone(), 0);
     section(Section::Worktrees, input.worktrees.clone(), 0);
-    section(
-        Section::Commands,
-        command_entries_with(o.commands, o.keymap.as_deref()),
-        0,
-    );
+    let mut commands = command_entries_with(o.commands, o.keymap.as_deref());
+    for e in &mut commands {
+        if let Some(&(_, label)) = o
+            .relabel
+            .iter()
+            .find(|(c, _)| e.target == Target::Command(*c))
+        {
+            e.label = label.to_owned();
+        }
+    }
+    section(Section::Commands, commands, 0);
     section(Section::Settings, o.settings.clone(), 0);
     out
 }
@@ -1038,6 +1048,7 @@ mod tests {
             settings: crate::prefs::actions::setting_entries(&Default::default()),
             status_first: true,
             keymap: None,
+            relabel: Vec::new(),
         }
     }
 
@@ -1074,6 +1085,23 @@ mod tests {
             hint(p, sidebar)
         );
         assert_eq!(hint_of(&with, "Reload keybindings"), "");
+    }
+
+    /// E2: a toggle's palette row can say its state (found under the new label).
+    #[test]
+    fn relabel_replaces_a_commands_label() {
+        let mute = |r: &[Row]| -> Vec<String> {
+            r.iter()
+                .filter(|r| r.entry.target == Target::Command(Command::MuteTab))
+                .map(|r| r.entry.label.clone())
+                .collect()
+        };
+        assert_eq!(mute(&rows_with("mute", &input(), &palette())), ["Mute tab"]);
+        let o = RowsOptions {
+            relabel: vec![(Command::MuteTab, crate::commands::UNMUTE_TAB)],
+            ..palette()
+        };
+        assert_eq!(mute(&rows_with("unmute", &input(), &o)), ["Unmute tab"]);
     }
 
     #[test]
