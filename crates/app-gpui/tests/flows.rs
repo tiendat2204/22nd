@@ -925,6 +925,8 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::ToggleSidebarTabs
                         | Command::ToggleQuickTerminal
                         | Command::SelectAllInPane
+                        | Command::RenameTab
+                        | Command::RenamePane
                 ),
                 "{c:?} lost its Mac chord"
             );

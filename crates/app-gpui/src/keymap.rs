@@ -101,6 +101,9 @@ actions!(
         ResetFontSize,
         ToggleFullScreen,
         SelectAllInPane,
+        // Palette-only (G6): Rename Tab, Rename Pane (the palette's prompt).
+        RenameTab,
+        RenamePane,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -200,6 +203,8 @@ command_table! {
     ResetFontSize => Command::ResetFontSize,
     ToggleFullScreen => Command::ToggleFullScreen,
     SelectAllInPane => Command::SelectAllInPane,
+    RenameTab => Command::RenameTab,
+    RenamePane => Command::RenamePane,
 }
 
 /// The view key `a` stands for, if any.

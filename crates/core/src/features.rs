@@ -115,6 +115,8 @@ impl Features {
             | Command::ResetFontSize
             | Command::ToggleFullScreen
             | Command::SelectAllInPane => self.standard_chords,
+            // Palette-only (G6): the prompt is the full palette's.
+            Command::RenameTab | Command::RenamePane => self.full_palette,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }

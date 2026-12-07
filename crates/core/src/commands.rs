@@ -91,6 +91,11 @@ pub enum Command {
     /// Select the focused terminal's visible screen (G5, Rex's Select All in Pane). Palette
     /// only, as in Rex: ⌘A stays the text fields'.
     SelectAllInPane,
+    /// Name the focused tab (G6, Rex's Rename Tab): the palette asks for the text, prefilled
+    /// with the current label; empty clears it. Palette only: no chord.
+    RenameTab,
+    /// Name the focused pane (G6, Rex's Rename Pane), as [`Command::RenameTab`]. Palette only.
+    RenamePane,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -156,6 +161,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::ResetFontSize,
     Command::ToggleFullScreen,
     Command::SelectAllInPane,
+    Command::RenameTab,
+    Command::RenamePane,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -205,6 +212,8 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::ResetFontSize, "Reset font size"),
     (Command::ToggleFullScreen, "Toggle full screen"),
     (Command::SelectAllInPane, "Select all in pane"),
+    (Command::RenameTab, "Rename tab"),
+    (Command::RenamePane, "Rename pane"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -260,7 +269,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::SelectAllInPane => "",
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -310,7 +321,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::ScrollToBottom
             | Command::ResetFontSize
             | Command::ToggleFullScreen
-            | Command::SelectAllInPane => "",
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => "",
         },
     }
 }
@@ -571,7 +584,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
-            | Command::SelectAllInPane => return None,
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -622,7 +637,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::ScrollToBottom
             | Command::ResetFontSize
             | Command::ToggleFullScreen
-            | Command::SelectAllInPane => return None,
+            | Command::SelectAllInPane
+            | Command::RenameTab
+            | Command::RenamePane => return None,
         },
     })
 }
@@ -1449,7 +1466,7 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 9] = [
+    const PALETTE_ONLY: [Command; 11] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
@@ -1459,6 +1476,8 @@ mod gpui_only_tests {
         Command::ToggleSidebarTabs,
         Command::ToggleQuickTerminal,
         Command::SelectAllInPane,
+        Command::RenameTab,
+        Command::RenamePane,
     ];
 
     #[test]

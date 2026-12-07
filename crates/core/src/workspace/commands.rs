@@ -288,6 +288,8 @@ impl WorkspaceCore {
             }
             Command::ToggleFullScreen => fx.toggle_fullscreen = true,
             Command::SelectAllInPane => fx.repaint = self.select_all_in_pane(),
+            Command::RenameTab => fx.open_launcher = self.open_rename(false),
+            Command::RenamePane => fx.open_launcher = self.open_rename(true),
             Command::NewWorktree => {
                 let repo = self
                     .layout
@@ -503,11 +505,13 @@ impl WorkspaceCore {
         }
     }
 
-    /// The open launcher's rows for its query (none while closed).
+    /// The open launcher's rows for its query (none while closed or open as a prompt).
     pub fn launcher_rows(&self) -> Vec<launcher::Row> {
         match &self.launcher {
-            Some(l) => launcher::rows_with(l.query(), &self.launcher_input(), &self.rows_options()),
-            None => Vec::new(),
+            Some(l) if l.prompt().is_none() => {
+                launcher::rows_with(l.query(), &self.launcher_input(), &self.rows_options())
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -518,8 +522,10 @@ impl WorkspaceCore {
         let options = self.rows_options();
         if let Some(l) = &mut self.launcher {
             l.set_query(q);
-            let rows = launcher::rows_with(l.query(), &input, &options);
-            l.rank(&rows);
+            if l.prompt().is_none() {
+                let rows = launcher::rows_with(l.query(), &input, &options);
+                l.rank(&rows);
+            }
         }
     }
 
@@ -531,7 +537,11 @@ impl WorkspaceCore {
         let Some(l) = &mut self.launcher else {
             return Effects::default();
         };
-        let rows = launcher::rows_with(l.query(), &input, &options);
+        let rows = if l.prompt().is_some() {
+            Vec::new()
+        } else {
+            launcher::rows_with(l.query(), &input, &options)
+        };
         l.rank(&rows);
         let out = l.key(key, caret_at_end, &rows, &input);
         self.launcher_outcome(out)
@@ -540,6 +550,11 @@ impl WorkspaceCore {
     /// Enter in the open launcher: the submenu's account, else the selected row (ranked for
     /// the query first, as [`Launcher::accept`] requires).
     pub fn launcher_accept(&mut self) -> Effects {
+        // A prompt (G6) answers with its text.
+        if let Some((confirm, text)) = self.launcher.as_ref().and_then(|l| l.answer()) {
+            self.launcher = None;
+            return self.rename(confirm, &text);
+        }
         let input = self.launcher_input();
         let options = self.rows_options();
         let Some(l) = &mut self.launcher else {

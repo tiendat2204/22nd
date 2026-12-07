@@ -85,6 +85,8 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::ResetFontSize, "reset_font_size"),
     (Command::ToggleFullScreen, "toggle_full_screen"),
     (Command::SelectAllInPane, "select_all_in_pane"),
+    (Command::RenameTab, "rename_tab"),
+    (Command::RenamePane, "rename_pane"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -593,6 +595,8 @@ mod tests {
             "reset_font_size",
             "toggle_full_screen",
             "select_all_in_pane",
+            "rename_tab",
+            "rename_pane",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

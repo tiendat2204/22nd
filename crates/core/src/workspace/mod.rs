@@ -16,6 +16,7 @@ pub mod panes;
 pub mod program;
 pub mod quick;
 pub mod rebuild;
+pub mod rename;
 pub mod resume;
 pub mod sessions;
 pub mod snapshot;

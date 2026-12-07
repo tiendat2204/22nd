@@ -22,6 +22,11 @@
 //! value as their detail (a choice's "current", a toggle's "on" / "off"); a TABS row of a
 //! blocked agent is two lines high, its badge beside the label and what it asks under it in
 //! `dim`; ⌃J / ⌃N move down and ⌃K / ⌃P up (`keymap::launcher_bindings`), as ↓ / ↑ do.
+//!
+//! Prompt mode (G6, Rename Tab / Rename Pane, Rex's `rex.ui.input`): while the core's launcher
+//! holds a `Prompt`, the same popup is a caption (the prompt's title), the same field
+//! (prefilled with the current label, all selected; the automatic title as its placeholder)
+//! and a footer, with no list. Enter (`launcher_accept`) answers with the text, Esc cancels.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -64,6 +69,8 @@ const LIST_MAX_H: f32 = 312.0;
 /// A click this close to an agent row's right edge is on its `›`.
 const CHEVRON_ZONE: f32 = 36.0;
 pub const PLACEHOLDER: &str = "Search tabs, worktrees, commands";
+/// A prompt's footer (G6): an empty answer clears the label.
+pub const PROMPT_FOOTER: &str = "↵ rename (empty clears)   esc cancel";
 
 /// The key context of the popup.
 pub const CONTEXT: &str = "Launcher";
@@ -184,9 +191,23 @@ impl LauncherView {
         (self.popup, self.sub)
     }
 
-    /// The core opened (or moved) the launcher: an empty query, the field has the keyboard.
+    /// The core opened (or moved) the launcher: an empty query (a prompt: its value, all
+    /// selected), the field has the keyboard.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.field.update(cx, |f, cx| f.set_text("", cx));
+        let prompt = self
+            .core
+            .with(|c| c.launcher.as_ref().and_then(|l| l.prompt().cloned()));
+        self.field.update(cx, |f, cx| match &prompt {
+            Some(p) => {
+                f.set_placeholder(&p.placeholder, cx);
+                f.set_text(&p.value, cx);
+                f.select_all_text(cx);
+            }
+            None => {
+                f.set_placeholder(PLACEHOLDER, cx);
+                f.set_text("", cx);
+            }
+        });
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         let handle = self.field.read(cx).focus_handle();
         window.focus(&handle, cx);
@@ -309,6 +330,66 @@ impl LauncherView {
         }
     }
 
+    /// The launcher as a prompt (G6): the title, the field, the keys; no list. Its rectangle
+    /// is kept for outside clicks, as the list's is.
+    fn prompt_popup(
+        &mut self,
+        title: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = t();
+        let rule = hsla(theme.rule);
+        let h = HEAD_H + FIELD_H + (PAD - 2.0) + 1.0 + ROW_H + 2.0;
+        self.popup = Rect::from_min_size(pos2(x, y), vec2(width, h));
+        self.sub = Rect::NOTHING;
+        let popup = div()
+            .id("launcher")
+            .debug_selector(|| "launcher".to_owned())
+            .key_context(CONTEXT)
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.card))
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(rule)
+            .occlude()
+            .font_family(MONO)
+            .on_mouse_down_out(cx.listener(Self::pressed_outside))
+            .child(caption(title, width))
+            .child(
+                div()
+                    .debug_selector(|| "launcher-field".to_owned())
+                    .mx(px(PAD))
+                    .h(px(FIELD_H))
+                    .flex()
+                    .items_center()
+                    .child(self.field.clone()),
+            )
+            .child(div().h(px(PAD - 2.0)))
+            .child(div().h(px(1.)).bg(rule))
+            .child(
+                div()
+                    .debug_selector(|| "launcher-footer".to_owned())
+                    .h(px(ROW_H))
+                    .px(px(PAD))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
+                    .text_color(hsla(theme.faint))
+                    .child(PROMPT_FOOTER),
+            );
+        div().absolute().top_0().left_0().size_full().child(popup)
+    }
+
     fn click_sub(&mut self, i: usize, cx: &mut Context<Self>) {
         let fx = self.core.with_mut(|c| {
             let input = c.launcher_input();
@@ -321,12 +402,13 @@ impl LauncherView {
     }
 }
 
-/// A caption (section title, submenu title): `cap` letters, tracked, `dim`.
-fn caption(text: &'static str, width: f32) -> gpui::Div {
+/// A caption (section title, submenu title, a prompt's title): `cap` letters, tracked, `dim`.
+fn caption(text: &str, width: f32) -> gpui::Div {
     let theme = t();
     let tracking = FONT_CAP_TRACKING;
+    let selector = format!("launcher-head-{text}");
     div()
-        .debug_selector(move || format!("launcher-head-{text}"))
+        .debug_selector(move || selector.clone())
         .flex_none()
         .w(px(width))
         .h(px(HEAD_H))
@@ -413,9 +495,11 @@ impl Render for LauncherView {
                 rows,
                 input,
                 shown,
+                l.prompt().map(|p| p.title.clone()),
             ))
         });
-        let Some(((anchor, selected, sub_row, sub_selected, reveal), rows, input, shown)) = state
+        let Some(((anchor, selected, sub_row, sub_selected, reveal), rows, input, shown, prompt)) =
+            state
         else {
             self.popup = Rect::NOTHING;
             self.sub = Rect::NOTHING;
@@ -434,6 +518,11 @@ impl Render for LauncherView {
             .min(screen.max.x - width - 8.0)
             .max(screen.min.x + 8.0);
         let y = anchor.max.y + 2.0;
+        if let Some(title) = prompt {
+            return self
+                .prompt_popup(&title, x, y, width, cx)
+                .into_any_element();
+        }
         let list_h = LIST_MAX_H.min((screen.max.y - y - 110.0).max(ROW_H * 3.0));
 
         // The list: captions and rows, with each row's offset in it.

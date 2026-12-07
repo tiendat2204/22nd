@@ -26,6 +26,15 @@ pub enum Node {
     Leaf {
         pane: PaneId,
         session: SessionId,
+        /// The user's name for the pane (Rename Pane, G6): its header's title, and its tab's
+        /// while focused. Kept with the leaf, so it moves with the pane, survives a rebuild
+        /// (a new session in the same leaf) and Undo Close. Never written while `None`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_label"
+        )]
+        label: Option<String>,
     },
     Split {
         dir: Dir,
@@ -45,6 +54,24 @@ pub struct Tab {
     /// to another pane and the zoomed session exiting.
     #[serde(skip)]
     pub zoomed: Option<PaneId>,
+    /// The user's name for the tab (Rename Tab, G6): its capsule's title before any pane's.
+    /// Never written while `None`, so older files and unlabeled layouts are unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_label"
+    )]
+    pub label: Option<String>,
+}
+
+/// A saved label, cleaned again (`clean_label`: the file may be hand-edited); a value that is
+/// not a string loads as no label instead of failing the whole layout.
+fn lenient_label<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_str().and_then(crate::models::tabs::clean_label))
 }
 
 /// What `Tab::close` removed.
@@ -82,9 +109,40 @@ pub fn split_rect(rect: Rect, dir: Dir, ratio: f32) -> (Rect, Rect, Rect) {
 }
 
 impl Node {
+    /// An unlabeled leaf.
+    pub fn leaf(pane: PaneId, session: SessionId) -> Node {
+        Node::Leaf {
+            pane,
+            session,
+            label: None,
+        }
+    }
+
+    /// The label of leaf `pane` (`None` for a split or another pane): a mutable slot.
+    fn label_slot(&mut self, pane: PaneId) -> Option<&mut Option<String>> {
+        match self {
+            Node::Leaf { pane: p, label, .. } if *p == pane => Some(label),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.label_slot(pane).or_else(|| b.label_slot(pane)),
+        }
+    }
+
+    /// The label of the first leaf matching `hit`.
+    fn label_where(&self, hit: &dyn Fn(PaneId, SessionId) -> bool) -> Option<&str> {
+        match self {
+            Node::Leaf {
+                pane,
+                session,
+                label,
+            } if hit(*pane, *session) => label.as_deref(),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.label_where(hit).or_else(|| b.label_where(hit)),
+        }
+    }
+
     fn leaves(&self, out: &mut Vec<(PaneId, SessionId)>) {
         match self {
-            Node::Leaf { pane, session } => out.push((*pane, *session)),
+            Node::Leaf { pane, session, .. } => out.push((*pane, *session)),
             Node::Split { a, b, .. } => {
                 a.leaves(out);
                 b.leaves(out);
@@ -157,7 +215,7 @@ impl Node {
     fn replace_leaf(&mut self, pane: PaneId, with: &mut dyn FnMut(Node) -> Node) -> bool {
         match self {
             Node::Leaf { pane: p, .. } if *p == pane => {
-                let old = std::mem::replace(self, Node::Leaf { pane, session: 0 });
+                let old = std::mem::replace(self, Node::leaf(pane, 0));
                 *self = with(old);
                 true
             }
@@ -173,7 +231,9 @@ type Removed = (Option<Node>, Option<(SessionId, Option<PaneId>)>);
 
 fn remove(node: Node, pane: PaneId) -> Removed {
     match node {
-        Node::Leaf { pane: p, session } if p == pane => (None, Some((session, None))),
+        Node::Leaf {
+            pane: p, session, ..
+        } if p == pane => (None, Some((session, None))),
         leaf @ Node::Leaf { .. } => (Some(leaf), None),
         Node::Split { dir, ratio, a, b } => {
             let (na, hit) = remove(*a, pane);
@@ -219,9 +279,10 @@ fn remove(node: Node, pane: PaneId) -> Removed {
 impl Tab {
     pub fn new(pane: PaneId, session: SessionId) -> Tab {
         Tab {
-            root: Node::Leaf { pane, session },
+            root: Node::leaf(pane, session),
             focused: pane,
             zoomed: None,
+            label: None,
         }
     }
 
@@ -249,7 +310,7 @@ impl Tab {
         if !fits {
             return false;
         }
-        let new = Node::Leaf { pane, session };
+        let new = Node::leaf(pane, session);
         let mut new = Some(new);
         let done = self
             .root
@@ -267,13 +328,16 @@ impl Tab {
 
     /// Remove `pane`; its sibling takes the parent's place (and the focus, if `pane` had it).
     pub fn close(&mut self, pane: PaneId) -> Option<Closed> {
-        if let Node::Leaf { pane: p, session } = self.root {
+        if let Node::Leaf {
+            pane: p, session, ..
+        } = self.root
+        {
             return (p == pane).then_some(Closed {
                 session,
                 tab_now_empty: true,
             });
         }
-        let root = std::mem::replace(&mut self.root, Node::Leaf { pane, session: 0 });
+        let root = std::mem::replace(&mut self.root, Node::leaf(pane, 0));
         let (rest, hit) = remove(root, pane);
         self.root = rest.expect("a split root keeps at least one side");
         let (session, next) = hit?;
@@ -423,7 +487,9 @@ impl Tab {
     pub fn set_session(&mut self, pane: PaneId, to: SessionId) -> bool {
         fn walk(node: &mut Node, pane: PaneId, to: SessionId) -> bool {
             match node {
-                Node::Leaf { pane: p, session } if *p == pane => {
+                Node::Leaf {
+                    pane: p, session, ..
+                } if *p == pane => {
                     *session = to;
                     true
                 }
@@ -432,6 +498,27 @@ impl Tab {
             }
         }
         walk(&mut self.root, pane, to)
+    }
+
+    /// Pane `pane`'s user label (Rename Pane), if it has one.
+    pub fn pane_label(&self, pane: PaneId) -> Option<&str> {
+        self.root.label_where(&|p, _| p == pane)
+    }
+
+    /// The user label of the pane showing `session`, if it has one.
+    pub fn session_label(&self, session: SessionId) -> Option<&str> {
+        self.root.label_where(&|_, s| s == session)
+    }
+
+    /// Set (or, `None`, clear) pane `pane`'s label. False when the tab has no such pane.
+    pub fn set_pane_label(&mut self, pane: PaneId, label: Option<String>) -> bool {
+        match self.root.label_slot(pane) {
+            Some(slot) => {
+                *slot = label;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Session of the focused pane.
@@ -696,11 +783,61 @@ mod tests {
         assert_eq!(back, t);
     }
 
+    /// G6: a tab's and a pane's label are saved only when set, read back cleaned, and a file
+    /// without them (or with a malformed one) loads as unlabeled.
+    #[test]
+    fn labels_round_trip_and_stay_optional() {
+        let mut t = three();
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("label"), "{json}");
+        assert!(t.set_pane_label(PaneId(2), Some("logs".into())));
+        assert!(!t.set_pane_label(PaneId(9), Some("x".into())));
+        t.label = Some("auth".into());
+        assert_eq!(t.pane_label(PaneId(2)), Some("logs"));
+        assert_eq!(t.pane_label(PaneId(1)), None);
+        assert_eq!(t.session_label(20), Some("logs"));
+        assert_eq!(t.session_label(10), None);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json.matches("label").count(), 2, "{json}");
+        let back: Tab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, t);
+        // Old files: no label keys.
+        let old = r#"{"root":{"Leaf":{"pane":1,"session":10}},"focused":1}"#;
+        let back: Tab = serde_json::from_str(old).unwrap();
+        assert_eq!(back, Tab::new(PaneId(1), 10));
+        // A hand-edited label is cleaned; one of the wrong type is dropped, not fatal.
+        let edited = r#"{"root":{"Leaf":{"pane":1,"session":10,"label":" a\u001bb "}},
+            "focused":1,"label":7}"#;
+        let back: Tab = serde_json::from_str(edited).unwrap();
+        assert_eq!(back.pane_label(PaneId(1)), Some("a b"));
+        assert_eq!(back.label, None);
+        // Clearing.
+        assert!(t.set_pane_label(PaneId(2), None));
+        assert_eq!(t.pane_label(PaneId(2)), None);
+    }
+
+    /// A split keeps the old pane's label on the old pane; the new one starts unlabeled.
+    #[test]
+    fn split_and_close_keep_labels_on_their_panes() {
+        let mut t = Tab::new(PaneId(1), 10);
+        t.set_pane_label(PaneId(1), Some("a".into()));
+        assert!(t.split(Dir::Right, PaneId(2), 20, area(), MIN));
+        assert_eq!(t.pane_label(PaneId(1)), Some("a"));
+        assert_eq!(t.pane_label(PaneId(2)), None);
+        t.set_pane_label(PaneId(2), Some("b".into()));
+        assert!(t.split(Dir::Down, PaneId(3), 30, area(), MIN));
+        t.close(PaneId(1));
+        assert_eq!(t.pane_label(PaneId(2)), Some("b"));
+        assert!(t.set_session(PaneId(2), 99));
+        assert_eq!(
+            t.session_label(99),
+            Some("b"),
+            "a new session keeps the pane's label"
+        );
+    }
+
     fn leaf(p: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: p * 10,
-        }
+        Node::leaf(PaneId(p), p * 10)
     }
 
     fn sp(dir: Dir, ratio: f32, a: Node, b: Node) -> Node {
@@ -717,6 +854,7 @@ mod tests {
             root,
             focused: PaneId(focused),
             zoomed: None,
+            label: None,
         }
     }
 
