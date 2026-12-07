@@ -22,6 +22,12 @@ pub const NESTS: &[(&str, f32, f32, f32)] = &[
         RADIUS_SM,
     ),
     (
+        "launcher account submenu → its rows",
+        RADIUS_MD,
+        crate::launcher::SUB_PAD,
+        RADIUS_SM,
+    ),
+    (
         "dropdown menu → its options",
         RADIUS_MD,
         crate::kit::dropdown::MENU_PAD,
