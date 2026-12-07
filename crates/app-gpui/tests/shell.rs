@@ -264,6 +264,7 @@ fn pump_ticks_and_notifies_without_render() {
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         })
     });
     h.open_rig();

@@ -19,6 +19,10 @@ pub mod palette;
 pub mod popover;
 // G11: the shot / idle scripts' probes.
 pub mod probe;
+// F5: the Quick Terminal window and its global hotkey.
+pub mod quick;
+#[cfg(target_os = "macos")]
+pub mod quick_mac;
 pub mod running;
 pub mod settings_store;
 pub mod settings_window;

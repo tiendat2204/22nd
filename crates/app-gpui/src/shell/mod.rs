@@ -31,6 +31,7 @@ pub mod groups;
 pub mod header;
 pub mod pane;
 pub mod pump;
+pub mod quick;
 pub mod tab_bar;
 
 use std::cell::Cell;
@@ -110,6 +111,8 @@ pub struct ShellServices {
     pub updates: Arc<dyn ReleaseSource>,
     /// Notifications and keep-awake for this data root.
     pub notify: Rc<dyn Fn(&Path) -> NotifyGlue>,
+    /// F5: the Quick Terminal's global hotkey.
+    pub hotkeys: Rc<dyn crate::quick::Hotkeys>,
 }
 
 impl Global for ShellServices {}
@@ -122,6 +125,7 @@ impl ShellServices {
             updates: Arc::new(update_check::CurlSource::default()),
             // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
             notify: Rc::new(crate::notify_mac::start_glue),
+            hotkeys: crate::quick::production_hotkeys(),
         }
     }
 
@@ -131,6 +135,7 @@ impl ShellServices {
             accounts: false,
             updates: Arc::new(update_check::NoSource),
             notify: Rc::new(|_| NotifyGlue::inert()),
+            hotkeys: Rc::new(crate::quick::FakeHotkeys::default()),
         }
     }
 }
@@ -327,6 +332,8 @@ pub struct Shell {
     /// The rows' scroll, and the highlight it last scrolled to.
     activity_scroll: gpui::ScrollHandle,
     activity_scrolled: Option<usize>,
+    /// F5: the Quick Terminal's window and hotkey.
+    pub(crate) quick: quick::Quick,
     _subs: Vec<Subscription>,
 }
 
@@ -451,6 +458,8 @@ impl Shell {
                     // A pump turn sets its timer for the save.
                     core.waker.wake();
                 });
+                // F5: a changed hotkey is registered again.
+                shell.sync_quick_hotkey();
                 cx.notify();
             }),
             // Account actions from the ⚙ popover run on the panel (an unsubscribed owner
@@ -503,6 +512,21 @@ impl Shell {
                 cx.defer(move |_| typed.set(None));
             }));
         }
+        // F5: the Quick Terminal's hotkey presses toggle it (registered below, from the
+        // setting).
+        let (presses, mut pressed) = futures::channel::mpsc::unbounded();
+        if let Err(e) = services.hotkeys.listen(presses) {
+            eprintln!("22nd-gpui: Quick Terminal hotkey: {e}");
+        }
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while pressed.next().await.is_some() {
+                if this.update(cx, |shell, cx| shell.toggle_quick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let desktop = Desktop::current(cx);
         // The first turn starts the workspace (the snapshot, the start gate).
         cx.spawn_in(window, async move |this, cx| {
@@ -517,7 +541,7 @@ impl Shell {
         pump.sounds = crate::sound::Player::for_app(cx);
         // Rex adopt (G2, X1g): the Dock badge's sink, before the first turn shows a count.
         pump.badge.attach(Box::new(Rc::clone(&desktop.badge)));
-        Shell {
+        let mut shell = Shell {
             core,
             views: HashMap::new(),
             pump,
@@ -550,8 +574,11 @@ impl Shell {
             list_wants_keys: false,
             activity_scroll: gpui::ScrollHandle::new(),
             activity_scrolled: None,
+            quick: quick::Quick::new(Rc::clone(&services.hotkeys)),
             _subs: subs,
-        }
+        };
+        shell.sync_quick_hotkey();
+        shell
     }
 
     /// The core held for reading (tests).
@@ -634,6 +661,7 @@ impl Shell {
         for view in self.views.values() {
             view.update(cx, |_, cx| cx.notify());
         }
+        self.quick.wake(cx);
     }
 
     /// Drop the views of `removed` sessions (the core dropped their states); true when any

@@ -25,6 +25,7 @@ use crate::settings_nav::Page;
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::groups::{GroupId, Side};
 use crate::workspace::panes::{Dir, Tab};
+use crate::workspace::quick::QuickToggle;
 use crate::workspace::snapshot::tag_of;
 use crate::workspace::spawn::login_in_new_tab;
 
@@ -71,6 +72,8 @@ pub struct Effects {
     pub keybindings: bool,
     /// Put this text on the clipboard and say so (Copy Debug Info).
     pub copy_text: Option<String>,
+    /// F5: show or hide the Quick Terminal's window.
+    pub quick: Option<QuickToggle>,
 }
 
 impl Effects {
@@ -92,6 +95,9 @@ impl Effects {
         self.keybindings |= other.keybindings;
         if other.copy_text.is_some() {
             self.copy_text = other.copy_text;
+        }
+        if other.quick.is_some() {
+            self.quick = other.quick;
         }
     }
 }
@@ -147,7 +153,8 @@ impl WorkspaceCore {
                 | Command::CopyDebugInfo
                 | Command::MuteTab
                 | Command::MarkTabUnread
-                | Command::ToggleSidebarTabs => {}
+                | Command::ToggleSidebarTabs
+                | Command::ToggleQuickTerminal => {}
                 _ => self.close_changes(),
             }
         }
@@ -242,6 +249,7 @@ impl WorkspaceCore {
             Command::MuteTab => self.toggle_mute_tab(),
             Command::MarkTabUnread => self.mark_tab_unread(),
             Command::ToggleSidebarTabs => fx.merge(self.toggle_sidebar_tabs()),
+            Command::ToggleQuickTerminal => fx.quick = self.toggle_quick(),
             Command::NewWorktree => {
                 let repo = self
                     .layout

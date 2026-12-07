@@ -222,6 +222,11 @@ impl WorkspaceCore {
             self.sessions_gen += 1;
             self.infos_at = None;
             let stale = epoch != self.epoch || self.epoch_pending;
+            // F5: the Quick Terminal's shell has no pane.
+            if self.quick.placeholder == Some(placeholder) {
+                self.quick_spawned(placeholder, result.map(|s| s.id), !cancelled && !stale);
+                continue;
+            }
             match result {
                 Ok(Spawned {
                     id,

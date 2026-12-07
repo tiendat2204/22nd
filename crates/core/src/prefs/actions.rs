@@ -539,6 +539,8 @@ mod tests {
             "codex_hook",
             // Tabs in the sidebar: the palette's "Show or hide tabs in sidebar" command (F2).
             "sidebar_tabs",
+            // A chord, not a choice: `settings.json` only (F5).
+            "quick_terminal_hotkey",
         ];
         // Every field named and off its default (a new field fails to compile here), so a
         // `skip_serializing_if` default cannot hide a key.
@@ -579,6 +581,7 @@ mod tests {
             copy_on_select: !d.copy_on_select,
             sidebar_tabs: !d.sidebar_tabs,
             resume_agents: !d.resume_agents,
+            quick_terminal_hotkey: "ctrl-`".to_owned(),
             unreadable: true,
             extra: serde_json::Map::new(),
         };

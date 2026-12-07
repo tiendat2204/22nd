@@ -113,6 +113,7 @@ impl WorkspaceCore {
                     self.terminals.remove(&id);
                     self.infos.remove(&id);
                     self.fresh_spawns.remove(&id);
+                    self.quick_killed(id);
                 }
             }
         }

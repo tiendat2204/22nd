@@ -174,6 +174,9 @@ pub fn turn(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     crate::app_icon::sync_badge(&mut shell.pump.badge, &shell.core);
     // Views of sessions whose state the core dropped (this tick, or a dialog's outcome).
     let removed = shell.drop_views(&removed);
+    // F5: the Quick Terminal's window follows its session.
+    let core = shell.core.clone();
+    shell.quick.after_turn(&core, cx);
     let changed = shell.pump.seen.as_ref() != Some(&seen);
     shell.pump.seen = Some(seen);
     if shell.pump.settings_seen.as_ref() != Some(&settings_now) {
