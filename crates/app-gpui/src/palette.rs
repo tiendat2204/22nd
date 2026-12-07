@@ -229,6 +229,9 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("themes import unsaved", theme.waiting, theme.card),
         ("themes import error", theme.error, theme.card),
     ]);
+    // G8: the dialog band (on `card`, its plates on their fills) and CHANGES (on `bg`).
+    pairs.extend(crate::band::contrast_pairs(theme));
+    pairs.extend(crate::diff_view::contrast_pairs(theme));
     // G10: the sidebar's and title row's text over the Glass backdrop (the tint at
     // `glass_alpha` over each measured material).
     pairs.extend(crate::glass::contrast_pairs(theme));

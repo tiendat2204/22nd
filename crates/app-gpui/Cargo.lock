@@ -5422,6 +5422,7 @@ dependencies = [
  "twenty2nd-client",
  "twenty2nd-core",
  "twenty2nd-design",
+ "twenty2nd-git",
  "twenty2nd-gpui",
  "twenty2nd-notify",
  "twenty2nd-os",
