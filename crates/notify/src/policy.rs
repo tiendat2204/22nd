@@ -143,6 +143,9 @@ struct Track {
     worktree: String,
     label: String,
     kind: Option<AgentKind>,
+    /// The agent the session was last known to run; kept when `kind` goes back to `None`
+    /// (the agent exited, or is not recognised right now). Only the notice switch reads it.
+    last_agent: Option<AgentKind>,
     state: AgentState,
     run_since: Option<Instant>,
     /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
@@ -265,6 +268,7 @@ impl Policy {
             worktree: worktree.clone(),
             label: String::new(),
             kind,
+            last_agent: None,
             state: AgentState::NoAgent,
             run_since: None,
             pending_wait: None,
@@ -283,6 +287,7 @@ impl Policy {
         }
         t.label = label;
         t.kind = kind;
+        t.last_agent = kind.or(t.last_agent);
     }
 
     pub fn observe(&mut self, now: Instant, ev: Event, ctx: Context) -> Vec<Notification> {
@@ -393,9 +398,14 @@ impl Policy {
             OscNotify::Agents => kind.is_some(),
             OscNotify::All => true,
         };
+        // The switch of the pane's agent now and of the one it last ran (G43): a pane not
+        // recognised right now stays under its agent's switch. Either one off drops it.
+        let last = self.tracks.get(&session).and_then(|t| t.last_agent);
+        let off = |k: Option<AgentKind>| k.is_some_and(|k| !self.config.kind_enabled(k));
         if !allowed
             || !self.config.notifications_enabled
-            || kind.is_some_and(|k| !self.config.kind_enabled(k))
+            || off(kind)
+            || off(last)
             || ctx.suppresses(session)
         {
             return vec![];
@@ -1124,6 +1134,39 @@ mod tests {
             p.observe(t0, notice(2, Some(AgentKind::Codex)), BG).len(),
             1
         );
+    }
+
+    /// G43: the per-agent switch also applies to the agent the session was last known as, so
+    /// a Claude pane not recognised right now (`kind: None`, `osc_notify` All) stays quiet with
+    /// `notify_claude` off. Safe side (owner, D1 review M2): either kind switched off drops it,
+    /// so a shell after an agent exits stays under that agent's switch.
+    #[test]
+    fn notice_obeys_the_switch_of_the_last_known_agent() {
+        let (mut p, t0) = pol();
+        p.config.osc_notify = OscNotify::All;
+        p.config.notify_claude = false;
+        p.observe(t0, st(1, Running), BG);
+        let unknown = Event::State {
+            session: 1,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: None,
+            state: NoAgent,
+        };
+        p.observe(t0 + ms(1000), unknown, BG);
+        assert!(p.observe(t0 + ms(2000), notice(1, None), BG).is_empty());
+        // Now said to be Codex (on), last known as Claude (off): dropped.
+        assert!(p
+            .observe(t0 + ms(2000), notice(1, Some(AgentKind::Codex)), BG)
+            .is_empty());
+        // A shell that never ran an agent still posts.
+        assert_eq!(p.observe(t0, notice(2, None), BG).len(), 1);
+        p.config.notify_claude = true;
+        assert_eq!(p.observe(t0 + ms(3000), notice(1, None), BG).len(), 1);
+        // Closed and reused: forgotten.
+        p.config.notify_claude = false;
+        p.forget(1);
+        assert_eq!(p.observe(t0 + ms(30_000), notice(1, None), BG).len(), 1);
     }
 
     #[test]
