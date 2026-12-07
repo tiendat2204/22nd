@@ -2,7 +2,7 @@
 //! egui app never does, so with [`Features::NONE`] every shared path behaves exactly as
 //! before the plan.
 
-use crate::commands::Command;
+use crate::commands::{Command, GPUI_ONLY};
 
 /// One switch per Rex-adopt behaviour. `Default` is [`Features::NONE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,13 +59,15 @@ impl Features {
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
-    /// with their switch on.
+    /// with their switch on. A gpui-only command without a switch here never acts (so adding
+    /// one to `GPUI_ONLY` cannot reach the egui app by mistake).
     pub fn enables(self, c: Command) -> bool {
         match c {
             Command::UndoClose => self.undo_close,
             Command::ToggleActivity => self.activity,
             Command::PrevPrompt | Command::NextPrompt => self.prompt_jumps,
             Command::NavigateBack | Command::NavigateForward => self.focus_history,
+            c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
     }
@@ -74,7 +76,7 @@ impl Features {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{GPUI_ONLY, LISTED};
+    use crate::commands::LISTED;
 
     #[test]
     fn default_features_are_none() {
@@ -85,6 +87,35 @@ mod tests {
         }
         for &(c, _) in LISTED {
             assert!(Features::NONE.enables(c), "{c:?}");
+        }
+    }
+
+    /// Each gpui-only command has its own switch: turning that one flag on enables it, and
+    /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
+    #[test]
+    fn gpui_only_commands_each_have_a_flag() {
+        let singles: Vec<Features> = (0..10)
+            .map(|i| {
+                let mut f = Features::NONE;
+                let flags = [
+                    &mut f.program_status,
+                    &mut f.agent_hooks,
+                    &mut f.shell_marks,
+                    &mut f.osc_notices,
+                    &mut f.undo_close,
+                    &mut f.rebuild_layout,
+                    &mut f.full_palette,
+                    &mut f.prompt_jumps,
+                    &mut f.focus_history,
+                    &mut f.activity,
+                ];
+                *flags.into_iter().nth(i).unwrap() = true;
+                f
+            })
+            .collect();
+        for &c in GPUI_ONLY {
+            let on = singles.iter().filter(|f| f.enables(c)).count();
+            assert_eq!(on, 1, "{c:?} is enabled by exactly one flag");
         }
     }
 }
