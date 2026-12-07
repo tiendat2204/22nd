@@ -10,3 +10,4 @@ F3 round 4 e170e40 (copy an exited pane) → rx-f3b merged 487e8d0; controller g
 G4 fix round 1 (dd21df5 merge + 14ffcdb: follow before drag_to, unit kept on drop, copy-mode double-click test, 4+ clicks) → merged.
 G7 review Needs fixes (I1 "Dark theme:" rows outscore "Colour scheme" for dark/light) → fix round 1 sent (relabel "Theme: <name> (dark)").
 G5 dispatched (rx-g5). G6 dispatched (rx-g6).
+G7 fix round 1 (63adb06 merge + dff11df: relabel + THEME_PENALTY, no-op pick) → merged (tree == rx-g7). G2 dispatched.
