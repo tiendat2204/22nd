@@ -254,6 +254,22 @@ impl WorkspaceCore {
         })
     }
 
+    /// The title session `id`'s program reported (OSC 7501 `title`, raw; with
+    /// `Features::program_status` only), while its folded view is live (idle, working,
+    /// blocked: what the prompt or exit drops). A Done or Error view keeps its mark but no
+    /// longer names the tab, so a finished tool's title does not stick and an old Error's
+    /// does not beat the agent's own title.
+    pub fn program_title(&self, id: SessionId) -> Option<&str> {
+        if !self.features.program_status {
+            return None;
+        }
+        let view = self.program.views.get(&id)?;
+        if matches!(view.state, ProgramState::Done | ProgramState::Error) {
+            return None;
+        }
+        view.title.as_deref()
+    }
+
     /// Panes per program phase for the Dock badge and Activity, in the order of the notify
     /// matrix rows: `[blocked, error, done-unseen, working]`. Not `status_counts`: that one is
     /// the status line's `StatusCounts`, unchanged for egui.
