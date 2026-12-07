@@ -612,3 +612,68 @@ fn bar_menu_takes_the_keyboard_and_esc_closes_it() {
     assert_eq!(focused, session);
     assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
 }
+
+/// A `…` menu whose overflow button goes away (the window widened) closes, and the pane gets
+/// the keyboard back instead of every pane staying locked out.
+#[test]
+fn bar_menu_closes_when_the_bar_widens() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::SplitGroupRight);
+    wait_sessions(&mut h, 3);
+    h.resize(820.0, 600.0);
+    let narrow = h
+        .layout()
+        .groups
+        .iter()
+        .filter_map(|g| g.bar.clone())
+        .find(|b| b.mode == Some(ToolsMode::Overflow))
+        .expect("a narrow bar");
+    h.click_rect(narrow.more.unwrap());
+    let shell = h.shell();
+    assert_eq!(h.read_entity(&shell, |s| s.ui().menu), Some(narrow.group));
+    h.resize(2400.0, 900.0);
+    let still_narrow = h
+        .layout()
+        .groups
+        .iter()
+        .filter_map(|g| g.bar.clone())
+        .any(|b| b.group == narrow.group && b.more.is_some());
+    assert!(!still_narrow, "the bar has room for its buttons now");
+    assert_eq!(
+        h.read_entity(&shell, |s| s.ui().menu),
+        None,
+        "the menu closed with its button"
+    );
+    let focused = h.core(|c| c.focused_session_now()).unwrap();
+    let before = h.backend().calls().len();
+    h.type_text("k");
+    assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
+}
+
+/// The sidebar's right-click menu closes when the sidebar is hidden (its own Esc and outside
+/// click went with it), and the pane gets the keyboard back.
+#[test]
+fn sidebar_menu_closes_when_the_sidebar_hides() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.activate_window();
+    assert!(h.has_element("wt:main"), "the rig's worktree row");
+    let b = h.bounds_of("wt:main");
+    let (x, y) = (
+        f32::from(b.origin.x + b.size.width / 2.0),
+        f32::from(b.origin.y + b.size.height / 2.0),
+    );
+    h.right_click(x, y);
+    let shell = h.shell();
+    assert!(h.read_entity(&shell, |s| s.sidebar_menu_open()));
+    h.command(Command::ToggleSidebar);
+    assert!(
+        !h.read_entity(&shell, |s| s.sidebar_menu_open()),
+        "hiding the sidebar closed its menu"
+    );
+    let focused = h.core(|c| c.focused_session_now()).unwrap();
+    let before = h.backend().calls().len();
+    h.type_text("k");
+    assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
+}

@@ -36,6 +36,7 @@ use twenty2nd_proto::{
 };
 use twenty2nd_term::{Screen, SearchOpts, Size};
 
+pub use crate::backend::NoSuchSession;
 use crate::backend::{Backend, ConnectionState, SearchPoll, SearchResult, Wakeup};
 use crate::reports::ReportCache;
 
@@ -508,13 +509,19 @@ impl Shared {
                 lock(&self.infos).insert(info.id, info);
                 self.wake();
             }
+            // Only for sessions this client knows: a frame that was in flight when the session
+            // was killed or parked must not bring its report back.
             DaemonMsg::Report { session, report } => {
-                lock(&self.reports).update(session, report);
-                self.wake();
+                if lock(&self.infos).contains_key(&session) {
+                    lock(&self.reports).update(session, report);
+                    self.wake();
+                }
             }
             DaemonMsg::Notice { session, notice } => {
-                lock(&self.reports).push_notice(session, notice);
-                self.wake();
+                if lock(&self.infos).contains_key(&session) {
+                    lock(&self.reports).push_notice(session, notice);
+                    self.wake();
+                }
             }
             DaemonMsg::Removed { session } => {
                 lock(&self.reports).forget(session);
@@ -550,6 +557,9 @@ impl Shared {
         };
         reader.set_read_timeout(None)?;
         self.replace_infos(&sessions);
+        // Same epoch: keep the reports of sessions that still exist (the daemon sends fresh
+        // ones on attach); drop the rest.
+        lock(&self.reports).retain(|id| sessions.iter().any(|s| s.id == id));
         let attached: Vec<SessionId> = {
             let mut mirrors = lock(&self.mirrors);
             mirrors.retain(|id, _| sessions.iter().any(|s| s.id == *id));
@@ -629,20 +639,6 @@ fn read_loop(shared: Arc<Shared>, mut reader: UnixStream) {
         }
     }
 }
-
-/// `kill` failed because the daemon itself reported the session absent (it was already
-/// killed or exited and removed): nothing of it is left running. Any other kill error means
-/// the session may still run. `Display` is the daemon's "no such session: N".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoSuchSession(pub SessionId);
-
-impl std::fmt::Display for NoSuchSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&twenty2nd_proto::no_such_session(self.0))
-    }
-}
-
-impl std::error::Error for NoSuchSession {}
 
 /// Session backend served by `22nd-daemon`.
 pub struct DaemonClient {
@@ -1653,6 +1649,7 @@ mod tests {
         use twenty2nd_proto::{ProgramState, ProgramView};
         let (conn, mut daemon) = UnixStream::pair().unwrap();
         let shared = shared(conn.try_clone().unwrap(), 1);
+        lock(&shared.infos).insert(7, info(7, "w"));
         let reader = std::thread::spawn({
             let shared = Arc::clone(&shared);
             move || read_loop(shared, conn)
@@ -1680,6 +1677,24 @@ mod tests {
             },
         )
         .unwrap();
+        // Late frames for a session this client does not know (killed or parked meanwhile)
+        // are dropped.
+        write_frame(
+            &mut daemon,
+            &DaemonMsg::Report {
+                session: 9,
+                report: report.clone(),
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut daemon,
+            &DaemonMsg::Notice {
+                session: 9,
+                notice: notice.clone(),
+            },
+        )
+        .unwrap();
         write_frame(
             &mut daemon,
             &DaemonMsg::Notice {
@@ -1699,6 +1714,7 @@ mod tests {
         }
         assert_eq!(notices, vec![(7, notice)]);
         assert_eq!(client.report(7), Some(report));
+        assert_eq!(client.report(9), None);
         assert!(client.take_notices().is_empty(), "taken once");
         shared.dispatch(DaemonMsg::Removed { session: 7 });
         assert_eq!(client.report(7), None);
@@ -1779,5 +1795,58 @@ mod tests {
         };
         assert!(other.park(7, ttl).is_err());
         assert!(!other.jump_prompt(7, -1));
+    }
+
+    /// A1 fix: a reconnect into the same epoch keeps the reports of sessions that still exist
+    /// and drops the others.
+    #[test]
+    fn same_epoch_resync_keeps_only_live_reports() {
+        let (old, _old_daemon) = UnixStream::pair().unwrap();
+        let shared = shared(old, 1);
+        for id in [7, 8] {
+            lock(&shared.infos).insert(id, info(id, "w"));
+            lock(&shared.reports).update(id, SessionReport::default());
+            lock(&shared.reports).push_notice(
+                id,
+                TermNotice {
+                    title: None,
+                    body: "x".into(),
+                },
+            );
+        }
+        let (conn, daemon) = UnixStream::pair().unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut daemon = daemon;
+            let Ok(ClientMsg::List { req }) = read_frame::<ClientMsg>(&mut daemon, MAX_FRAME)
+            else {
+                panic!("expected List");
+            };
+            write_frame(
+                &mut daemon,
+                &DaemonMsg::Sessions {
+                    req,
+                    sessions: vec![info(7, "w")],
+                },
+            )
+            .unwrap();
+            daemon
+        });
+        let welcome = Welcome {
+            build: String::new(),
+            pid: 2,
+            epoch: 1,
+        };
+        let _reader = shared.resync(conn, welcome).expect("resync");
+        let _daemon = fake.join().unwrap();
+        let reports = lock(&shared.reports);
+        assert!(reports.get(7).is_some());
+        assert_eq!(reports.get(8), None);
+        drop(reports);
+        let left: Vec<SessionId> = lock(&shared.reports)
+            .drain()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(left, vec![7]);
     }
 }

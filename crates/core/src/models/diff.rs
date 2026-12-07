@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use twenty2nd_git::diff::{changed_files, file_diff, ChangedFile, FileDiff, LineKind};
+use twenty2nd_design::theme::Theme;
+use twenty2nd_design::Rgba;
+use twenty2nd_git::diff::{changed_files, file_diff, ChangedFile, FileDiff, FileStatus, LineKind};
 
 use crate::jobs::{JobHandle, JobPoll, Jobs};
 
@@ -191,6 +193,46 @@ impl Doc {
 pub enum Outcome {
     Stay,
     Close,
+}
+
+/// The status plate's letter.
+pub fn status_letter(status: &FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed { .. } => "R",
+        FileStatus::Untracked => "?",
+    }
+}
+
+/// A status plate's fill.
+pub fn status_fill(status: &FileStatus, theme: &Theme) -> Rgba {
+    match status {
+        FileStatus::Added => theme.running,
+        FileStatus::Modified => theme.waiting,
+        FileStatus::Deleted => theme.error,
+        FileStatus::Renamed { .. } => theme.fg,
+        FileStatus::Untracked => theme.dim,
+    }
+}
+
+/// The letter's colour on its plate: the theme's ink on the fill.
+pub fn plate_ink(status: &FileStatus, theme: &Theme) -> Rgba {
+    theme.ink_on(status_fill(status, theme))
+}
+
+/// A file row's counts, left to right, each with its colour: `+N` running then `−N` error
+/// (zero too), or a faint `bin`.
+pub fn counts(file: &ChangedFile, theme: &Theme) -> Vec<(String, Rgba)> {
+    if file.binary {
+        vec![("bin".to_owned(), theme.faint)]
+    } else {
+        vec![
+            (format!("+{}", file.insertions), theme.running),
+            (format!("−{}", file.deletions), theme.error),
+        ]
+    }
 }
 
 /// `src/a/` and `b.rs` of `src/a/b.rs`.
@@ -482,7 +524,42 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    use twenty2nd_git::diff::{FileStatus, Hunk, Line};
+    use twenty2nd_git::diff::{Hunk, Line};
+
+    #[test]
+    fn plates_and_counts_keep_the_egui_colours_in_both_themes() {
+        use twenty2nd_design::theme::{dark, light};
+        for theme in [dark(), light()] {
+            let old = [
+                (FileStatus::Added, "A", theme.running),
+                (FileStatus::Modified, "M", theme.waiting),
+                (FileStatus::Deleted, "D", theme.error),
+                (FileStatus::Renamed { from: "a".into() }, "R", theme.fg),
+                (FileStatus::Untracked, "?", theme.dim),
+            ];
+            for (status, letter, fill) in old {
+                assert_eq!(status_letter(&status), letter);
+                assert_eq!(status_fill(&status, theme), fill, "{status:?}");
+                assert_eq!(plate_ink(&status, theme), theme.ink_on(fill), "{status:?}");
+            }
+            let f = ChangedFile {
+                path: "a".into(),
+                status: FileStatus::Modified,
+                insertions: 2,
+                deletions: 0,
+                binary: false,
+            };
+            assert_eq!(
+                counts(&f, theme),
+                [
+                    ("+2".to_owned(), theme.running),
+                    ("−0".to_owned(), theme.error)
+                ]
+            );
+            let bin = ChangedFile { binary: true, ..f };
+            assert_eq!(counts(&bin, theme), [("bin".to_owned(), theme.faint)]);
+        }
+    }
 
     #[test]
     fn rows_are_numbered_per_side() {

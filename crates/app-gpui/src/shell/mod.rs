@@ -550,6 +550,11 @@ impl Shell {
         &self.ui
     }
 
+    /// The sidebar's right-click menu is open.
+    pub fn sidebar_menu_open(&self) -> bool {
+        self.sidebar.menu_open()
+    }
+
     pub fn popover(&self) -> &Entity<QuotaPopover> {
         &self.popover
     }
@@ -862,6 +867,24 @@ impl Shell {
     /// menu has it), taking the window's focus when the pane focus moved or nothing in the
     /// shell holds it.
     fn sync_focus(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) {
+        // A menu whose owner is no longer drawn has lost its Esc and outside-click handlers:
+        // close it, or it would keep the keyboard from every pane. The `…` menu goes when its
+        // group or the group's overflow button does (the bar widened); the sidebar's
+        // right-click menu goes when the sidebar is hidden.
+        if let Some(g) = self.ui.menu {
+            let shown = layout
+                .groups
+                .iter()
+                .find(|x| x.id == g)
+                .and_then(|x| x.bar.as_ref())
+                .is_some_and(|bar| bar.more.is_some());
+            if !shown {
+                self.set_menu(None, window, cx);
+            }
+        }
+        if layout.sidebar_hidden && self.sidebar.menu_open() {
+            self.sidebar.close_menu(window, cx);
+        }
         let keyboard = self.core.with(|core| {
             core.dialog.is_none() && !core.accounts_band_here() && core.launcher.is_none()
         }) && {

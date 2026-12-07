@@ -44,6 +44,12 @@ impl ReportCache {
         self.notices.retain(|(s, _)| *s != id);
     }
 
+    /// Keep only the reports and queued notices of sessions for which `keep` is true.
+    pub fn retain(&mut self, mut keep: impl FnMut(SessionId) -> bool) {
+        self.reports.retain(|id, _| keep(*id));
+        self.notices.retain(|(id, _)| keep(*id));
+    }
+
     /// Forget everything (another daemon epoch: ids name other sessions).
     pub fn clear(&mut self) {
         self.reports.clear();
@@ -101,7 +107,16 @@ mod tests {
         c.forget(1);
         assert_eq!(c.get(1), None);
         assert_eq!(c.drain(), vec![(2, notice(1))]);
+        c.update(1, SessionReport::default());
+        c.update(3, SessionReport::default());
+        c.push_notice(1, notice(2));
+        c.push_notice(3, notice(3));
+        c.retain(|id| id == 3);
+        assert_eq!(c.get(1), None);
+        assert!(c.get(3).is_some());
+        assert_eq!(c.drain(), vec![(3, notice(3))]);
         c.clear();
         assert_eq!(c.get(2), None);
+        assert_eq!(c.get(3), None);
     }
 }

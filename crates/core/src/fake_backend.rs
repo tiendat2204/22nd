@@ -61,6 +61,8 @@ pub struct FakeBackend {
     pub notices: Mutex<Vec<(SessionId, TermNotice)>>,
     /// When set, `park` and `unpark` fail (after recording the call).
     pub fail_park: Mutex<bool>,
+    /// Parked sessions: hidden from `sessions`, until unparked.
+    pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
 }
@@ -182,7 +184,12 @@ impl Backend for FakeBackend {
 
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
         self.stall();
-        Ok(lock(&self.infos).values().cloned().collect())
+        let parked = lock(&self.parked).clone();
+        Ok(lock(&self.infos)
+            .values()
+            .filter(|i| !parked.contains(&i.id))
+            .cloned()
+            .collect())
     }
 
     fn attach(&self, id: SessionId) -> anyhow::Result<()> {
@@ -256,13 +263,15 @@ impl Backend for FakeBackend {
         if *lock(&self.fail_park) {
             anyhow::bail!("park {id}: refused");
         }
+        lock(&self.parked).insert(id);
         Ok(())
     }
 
     fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
         self.record(Call::Unpark(id));
-        if *lock(&self.fail_park) {
-            anyhow::bail!(twenty2nd_proto::no_such_session(id));
+        // Unknown, expired (`fail_park`) or never parked: typed, as from the daemon.
+        if *lock(&self.fail_park) || !lock(&self.parked).remove(&id) {
+            return Err(twenty2nd_client::NoSuchSession(id).into());
         }
         Ok(())
     }
@@ -390,5 +399,51 @@ impl Backend for ScopedFake {
 
     fn set_wakeup(&self, f: Wakeup) {
         self.inner.set_wakeup(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> SpawnSpec {
+        SpawnSpec {
+            command: twenty2nd_term::CommandSpec::login_shell(),
+            tag: "/w".into(),
+        }
+    }
+
+    /// Parked sessions leave `sessions()` until unparked; a failed unpark is the typed
+    /// `NoSuchSession`, as from the daemon.
+    #[test]
+    fn fake_park_hides_and_unpark_errors_are_typed() {
+        let fake = FakeBackend::default();
+        let size = Size { cols: 80, rows: 24 };
+        let a = fake.spawn(spec(), size).unwrap();
+        let b = fake.spawn(spec(), size).unwrap();
+        fake.park(a, std::time::Duration::from_secs(30)).unwrap();
+        let ids: Vec<SessionId> = fake.sessions().unwrap().iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![b]);
+        let err = fake.unpark(b).expect_err("never parked");
+        assert_eq!(
+            err.downcast_ref::<twenty2nd_client::NoSuchSession>(),
+            Some(&twenty2nd_client::NoSuchSession(b))
+        );
+        fake.unpark(a).unwrap();
+        assert_eq!(fake.sessions().unwrap().len(), 2);
+        *lock(&fake.fail_park) = true;
+        fake.park(a, std::time::Duration::from_secs(30))
+            .unwrap_err();
+        assert!(fake
+            .unpark(a)
+            .unwrap_err()
+            .is::<twenty2nd_client::NoSuchSession>());
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Park(..) | Call::Unpark(_)))
+                .count(),
+            5
+        );
     }
 }

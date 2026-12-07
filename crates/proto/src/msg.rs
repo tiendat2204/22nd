@@ -213,7 +213,10 @@ pub enum ClientMsg {
         ttl_secs: u32,
     },
     /// Bring a parked session back. Answered by `DaemonMsg::Unparked` or
-    /// `Error { req: Some(req) }` (`no_such_session` once it expired).
+    /// `Error { req: Some(req) }` (`no_such_session` once it expired). Ordering contract: on
+    /// success the daemon first sends the session's `Info` (and its `Report`) on this same
+    /// connection, then `Unparked`, so a client that waits for `Unparked` already knows the
+    /// session and can attach to it at once.
     Unpark {
         req: u32,
         session: SessionId,
@@ -302,7 +305,8 @@ pub enum DaemonMsg {
         req: u32,
         session: SessionId,
     },
-    /// Answer to `Unpark`.
+    /// Answer to `Unpark`. Always preceded, on the same connection, by the session's `Info`
+    /// (and `Report`): see `ClientMsg::Unpark`.
     Unparked {
         req: u32,
         session: SessionId,

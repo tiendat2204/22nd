@@ -38,6 +38,20 @@ pub enum SearchPoll {
     Lost,
 }
 
+/// `kill` (or `unpark`) failed because the backend itself reported the session absent (it
+/// was already killed, exited and removed, or its park expired): nothing of it is left
+/// running. Any other kill error means the session may still run. `Display` is the daemon's "no such session: N".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSuchSession(pub SessionId);
+
+impl std::fmt::Display for NoSuchSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&twenty2nd_proto::no_such_session(self.0))
+    }
+}
+
+impl std::error::Error for NoSuchSession {}
+
 /// Owner of terminal sessions: in-process (`InProcessBackend`) or the daemon (`DaemonClient`).
 pub trait Backend: Send + Sync {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId>;

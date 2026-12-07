@@ -111,17 +111,20 @@ impl OscScanner {
 
     /// Shell marks only (the Windows port's view of [`feed_events`](Self::feed_events)).
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<ShellMark>) {
-        let mut events = Vec::new();
-        self.feed_events(bytes, &mut events);
-        out.extend(events.into_iter().filter_map(|(_, e)| match e {
-            ScanEvent::Shell(m) => Some(m),
-            _ => None,
-        }));
+        self.scan(bytes, |_, e| {
+            if let ScanEvent::Shell(m) = e {
+                out.push(m);
+            }
+        });
     }
 
     /// Every event in `bytes`, each with the offset just past its terminator in `bytes`, so a
     /// caller can feed the terminal up to that point before applying it.
     pub fn feed_events(&mut self, bytes: &[u8], out: &mut Vec<(usize, ScanEvent)>) {
+        self.scan(bytes, |end, e| out.push((end, e)));
+    }
+
+    fn scan(&mut self, bytes: &[u8], mut emit: impl FnMut(usize, ScanEvent)) {
         for (i, &b) in bytes.iter().enumerate() {
             let end = i + 1;
             self.st = match (self.st, b) {
@@ -132,7 +135,7 @@ impl OscScanner {
                 }
                 (St::Ground | St::Esc, _) => St::Ground,
 
-                (St::Osc, BEL) => self.finish(end, out),
+                (St::Osc, BEL) => self.finish(end, &mut emit),
                 (St::Osc, ESC) => St::OscEsc,
                 // CAN / SUB abort the sequence.
                 (St::Osc, 0x18 | 0x1a) => St::Ground,
@@ -145,7 +148,7 @@ impl OscScanner {
                         St::Osc
                     }
                 }
-                (St::OscEsc, b'\\') => self.finish(end, out),
+                (St::OscEsc, b'\\') => self.finish(end, &mut emit),
                 (St::OscEsc, b']') => {
                     self.buf.clear();
                     St::Osc
@@ -171,9 +174,9 @@ impl OscScanner {
         }
     }
 
-    fn finish(&mut self, end: usize, out: &mut Vec<(usize, ScanEvent)>) -> St {
+    fn finish(&mut self, end: usize, emit: &mut impl FnMut(usize, ScanEvent)) -> St {
         if let Some(e) = parse_payload(&self.buf) {
-            out.push((end, e));
+            emit(end, e);
         }
         self.buf.clear();
         St::Ground

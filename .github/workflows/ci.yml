@@ -19,4 +19,24 @@ jobs:
       - name: Windows cross-check (clippy)
         run: cargo clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
       - run: cargo test
+      - run: bash scripts/check-standalone.sh
       - run: scripts/tests/bundle-test.sh
+  gpui:
+    runs-on: macos-latest
+    env:
+      GPUI_TARGET_DIR: ${{ github.workspace }}/target-gpui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
+        with:
+          components: clippy, rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: target-gpui
+          key: gpui-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('crates/app-gpui/Cargo.lock') }}
+          restore-keys: |
+            gpui-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+      - run: crates/app-gpui/scripts/cargo.sh fmt --check
+      - run: crates/app-gpui/scripts/cargo.sh clippy --all-targets -- -D warnings
+      - run: crates/app-gpui/scripts/cargo.sh test
