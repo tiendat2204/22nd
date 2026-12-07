@@ -893,7 +893,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs S1's parse_report (the A1 stub refuses everything)"]
     fn osc7501_dispatches_to_parser() {
         for body in ["state=working:progress=40", "state=clear", "?"] {
             let want = crate::program::parse_report(body).expect(body);
