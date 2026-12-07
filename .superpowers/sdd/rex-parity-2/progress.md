@@ -36,3 +36,6 @@ F2 fix round 1 9c7375e (merge 15d42a7 + I1 unwrap_or_default + M1 mute mark in r
 F7 dispatched (rx-f7 off 48cf4d2).
 F1 review Needs fixes (I1 resume typed before prompt/cwd confirmed → tmux in .zshrc gets it; I2 alias can add skip-permissions flag → `command claude`; I3 reopen erases account) → fix round 1 sent; merge with F6 later (Resume → 16).
 F6 review Needs fixes (I1 old protocol-7 clients reconnect-loop on unknown variant 15 → client read_loop skips undecodable whole frames; struct layout verified vs proc_info.h) → fix round 1 sent. Gaps: servers outside session (setsid/tmux/brew/docker/sudo), non-loopback bind, pre-F6 apps must quit.
+F6 fix round 1 fb907a7 (proto read_payload + client skips undecodable frames; listen_port pure + fixtures; 2000 cap) controller-read → merged 0576e5f (conflicts features.rs flags + tests/models.rs union; flag count test 13; controller gate: fmt, clippy, core 836/8 G30, proto/agent/client ok, gpui + daemon/client mac cross-clippy clean).
+F1 fix round 1 6df4c7c (OSC 7 prompt gate, 10 s drop; `command claude`; account kept; takeover no wipe) → merging gpui-port (Resume → 16) → then re-review (security).
+F7 done 17084bd → review dispatched. F3 dispatched (rx-f3 off 0576e5f).
