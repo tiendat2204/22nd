@@ -91,20 +91,71 @@ pub(crate) fn lines(range: std::ops::Range<usize>) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Run `body` with `TWENTY2ND_SCROLLBACK_LINES=lines`. The scrollback size is read once per
+/// process, so `body` runs in a child test process: the test at `path` (`module_path!()` plus
+/// its name) run again, alone, with the variable set. The parent passes when the child does.
+pub(crate) fn with_scrollback(path: &str, lines: usize, body: impl FnOnce()) {
+    const CHILD: &str = "TWENTY2ND_TEST_SCROLLBACK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(crate::scrollback_lines(), lines, "the child's scrollback");
+        return body();
+    }
+    let name = path.split_once("::").map_or(path, |(_, p)| p);
+    let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            name,
+            "--exact",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("TWENTY2ND_SCROLLBACK_LINES", lines.to_string())
+        .output()
+        .expect("run the child test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Row `line` of `e` as text: trailing blanks trimmed.
+pub(crate) fn row_text(e: &dyn super::TermEngine, line: i32) -> String {
+    let mut out = Vec::new();
+    e.row(line, &mut out);
+    let t: String = out.iter().map(|r| r.c).collect();
+    t.trim_end().to_owned()
+}
+
 /// `engine_conformance!(name, make)` runs every test. An engine still being built can mark
 /// groups with attributes (`#[ignore = "…"]`): `snapshot: [..]` for the tests that read
-/// [`snapshot`](super::TermEngine::snapshot) only, `history: [..]` for those that also need
-/// history, viewport scrolling, `rows_scrolled`, `wraps` or `row`.
+/// [`snapshot`](super::TermEngine::snapshot), `history: [..]` for those that need history,
+/// viewport scrolling, `rows_scrolled`, `wraps` or `row` (a test that needs both carries both).
 macro_rules! engine_conformance {
     ($name:ident, $make:expr) => {
         $crate::engine::conformance::engine_conformance!($name, $make, snapshot: [], history: []);
     };
     ($name:ident, $make:expr, snapshot: [$(#[$snap:meta])*], history: [$(#[$hist:meta])*]) => {
+        $crate::engine::conformance::engine_conformance!(
+            $name, $make,
+            snapshot: [$(#[$snap])*], history: [$(#[$hist])*], zero_scrollback: []
+        );
+    };
+    (
+        $name:ident, $make:expr,
+        snapshot: [$(#[$snap:meta])*],
+        history: [$(#[$hist:meta])*],
+        zero_scrollback: [$(#[$zero:meta])*]
+    ) => {
         mod $name {
             #![allow(clippy::bool_assert_comparison)]
             use std::time::Instant;
 
-            use $crate::engine::conformance::{lines, probe, test_sink, text};
+            use $crate::engine::conformance::{
+                lines, probe, row_text, test_sink, text, with_scrollback,
+            };
             #[allow(unused_imports)]
             use $crate::engine::*;
             use $crate::screen::{palette, Rgb, Size};
@@ -227,6 +278,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             $(#[$hist])*
             fn scroll_display_and_offset() {
                 let mut e = make(20, 10);
@@ -247,6 +299,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             $(#[$hist])*
             fn scroll_to_centres_off_screen_line() {
                 let mut e = make(20, 10);
@@ -316,6 +369,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             $(#[$hist])*
             fn resize_reflows_and_keeps_cursor_on_text() {
                 let mut e = make(10, 5);
@@ -354,6 +408,7 @@ macro_rules! engine_conformance {
             }
 
             #[test]
+            $(#[$snap])*
             $(#[$hist])*
             fn rows_scrolled_counts_rows_released_by_end_sync() {
                 let mut e = make(20, 10);
@@ -392,6 +447,189 @@ macro_rules! engine_conformance {
                 assert_eq!((rows(&*e), e.cursor_line()), before);
             }
 
+            /// Review Focus 3: with a small scrollback (which Ghostty trims by whole pages)
+            /// the count keeps rising by the true row count, and the rows still in history
+            /// are where it says.
+            #[test]
+            $(#[$hist])*
+            fn rows_scrolled_counts_past_full_history() {
+                with_scrollback(
+                    concat!(module_path!(), "::rows_scrolled_counts_past_full_history"),
+                    64,
+                    || {
+                        // A third of the lines styled (Ghostty pages then hold fewer rows),
+                        // some with a wide character.
+                        let stream: Vec<u8> = (0..10_000)
+                            .map(|i| match i % 3 {
+                                0 => format!("\x1b[38;5;{}mline {i}\x1b[0m\r\n", i % 256),
+                                1 if i % 7 == 1 => format!("line {i} 中\r\n"),
+                                _ => format!("line {i}\r\n"),
+                            })
+                            .collect::<String>()
+                            .into_bytes();
+                        let check = |e: &dyn TermEngine, how: &str| {
+                            // 10,001 rows used on a 10-row screen.
+                            assert_eq!(e.rows_scrolled(), 9_991, "{how}");
+                            let history = e.history_size();
+                            assert!((1..9_991).contains(&history), "{how}: history {history}");
+                            // Live row 0 holds line 9991, so row L holds line 9991 + L.
+                            let oldest = -(history as i32);
+                            for l in [oldest, oldest + 1, -1, 0, 8] {
+                                let want = format!("line {}", 9_991 + l);
+                                assert!(
+                                    row_text(e, l).starts_with(&want),
+                                    "{how}: row {l} {:?}",
+                                    row_text(e, l)
+                                );
+                            }
+                            assert_eq!(e.scroll_epoch(), 0, "{how}: the count was exact");
+                        };
+                        let mut e = make(20, 10);
+                        e.write(&stream);
+                        check(&*e, "one write");
+                        let mut e = make(20, 10);
+                        for b in stream.chunks(4093) {
+                            e.write(b);
+                        }
+                        check(&*e, "4093-byte writes");
+                        let mut e = make(20, 10);
+                        for b in stream.chunks(7) {
+                            e.write(b);
+                        }
+                        check(&*e, "7-byte writes");
+                    },
+                );
+            }
+
+            /// Review Focus 3: with no scrollback at all, rows scrolled off the top are
+            /// still counted.
+            #[test]
+            $(#[$hist])*
+            $(#[$zero])*
+            fn rows_scrolled_with_zero_scrollback() {
+                with_scrollback(
+                    concat!(module_path!(), "::rows_scrolled_with_zero_scrollback"),
+                    0,
+                    || {
+                        let mut e = make(20, 10);
+                        e.write(&lines(0..100));
+                        assert_eq!(e.history_size(), 0);
+                        assert_eq!(e.rows_scrolled(), 91);
+                        assert_eq!(row_text(&*e, 0), "line 91");
+                        assert_eq!(row_text(&*e, -1), "", "no history");
+                        e.scroll_display(5);
+                        assert_eq!(e.display_offset(), 0);
+                        e.write(&lines(100..103));
+                        assert_eq!(e.rows_scrolled(), 94);
+                        let mut e = make(20, 10);
+                        for b in lines(0..100).chunks(7) {
+                            e.write(b);
+                        }
+                        assert_eq!(e.rows_scrolled(), 91);
+                        assert_eq!(row_text(&*e, 8), "line 99");
+                    },
+                );
+            }
+
+            /// The count stays exact on very narrow screens (long wraps, and on Ghostty pages of
+            /// many rows), one-row screens and wide ones (pages of few rows), past a full
+            /// default scrollback.
+            #[test]
+            $(#[$hist])*
+            fn rows_scrolled_exact_on_narrow_and_wide_screens() {
+                for (cols, rows) in [(2u16, 3u16), (10, 1), (80, 24), (300, 50)] {
+                    let n = 12_000;
+                    // The cursor's empty last row, plus each line's rows.
+                    let mut used = 1u64;
+                    let mut stream = Vec::new();
+                    for i in 0..n {
+                        let l = format!("line {i}");
+                        used += l.len().div_ceil(cols as usize) as u64;
+                        stream.extend_from_slice(l.as_bytes());
+                        stream.extend_from_slice(b"\r\n");
+                    }
+                    let mut e = make(cols, rows);
+                    for b in stream.chunks(65_536) {
+                        e.write(b);
+                    }
+                    let how = format!("{cols}x{rows}");
+                    assert_eq!(e.rows_scrolled(), used - u64::from(rows), "{how}");
+                    assert_eq!(e.scroll_epoch(), 0, "{how}: the count was exact");
+                    assert!(e.history_size() > 0, "{how}");
+                    // The last line starts right above the cursor's row.
+                    let last = format!("line {}", n - 1);
+                    let start = e.cursor_line() - last.len().div_ceil(cols as usize) as i32;
+                    let head: String = last.chars().take(cols as usize).collect();
+                    assert_eq!(row_text(&*e, start), head, "{how}");
+                }
+            }
+
+            /// Viewport scrolling: positive moves up into history, clamped both ways;
+            /// `scroll_to` centres a line that is out of view and leaves one in view alone.
+            #[test]
+            $(#[$hist])*
+            fn scroll_display_and_scroll_to_move_the_offset() {
+                let mut e = make(20, 10);
+                e.write(&lines(0..30));
+                assert_eq!((e.history_size(), e.display_offset()), (21, 0));
+                e.scroll_display(5);
+                assert_eq!(e.display_offset(), 5);
+                e.scroll_display(-2);
+                assert_eq!(e.display_offset(), 3);
+                e.scroll_display(-100);
+                assert_eq!(e.display_offset(), 0);
+                e.scroll_display(1000);
+                assert_eq!(e.display_offset(), 21);
+                e.scroll_display(-1000);
+                assert_eq!(e.display_offset(), 0);
+                e.scroll_to(-15);
+                assert_eq!(e.display_offset(), 20);
+                e.scroll_to(-12);
+                assert_eq!(e.display_offset(), 20, "in view: nothing moves");
+                e.scroll_to(-21);
+                assert_eq!(e.display_offset(), 21, "clamped to the top of history");
+                e.scroll_to(3);
+                assert_eq!(e.display_offset(), 2);
+                e.scroll_to(9);
+                assert_eq!(e.display_offset(), 0, "clamped to the live screen");
+                // The alternate screen has no history to scroll.
+                e.write(b"\x1b[?1049h");
+                assert_eq!((e.history_size(), e.display_offset()), (0, 0));
+                e.scroll_display(3);
+                assert_eq!(e.display_offset(), 0);
+                e.write(b"\x1b[?1049l");
+                assert_eq!(e.history_size(), 21);
+            }
+
+            /// A reverse index at the top moves rows down, not into history, and erasing the
+            /// scrollback (`CSI 3 J`) drops rows without un-counting them.
+            #[test]
+            $(#[$hist])*
+            fn rows_scrolled_ignores_reverse_index_and_csi_3j() {
+                let mut e = make(20, 10);
+                e.write(&lines(0..30));
+                assert_eq!(e.rows_scrolled(), 21);
+                e.write(b"\x1b[H\x1bM\x1bM\x1bM");
+                assert_eq!(e.rows_scrolled(), 21, "reverse index");
+                assert_eq!(e.history_size(), 21);
+                assert_eq!(row_text(&*e, 3), "line 21", "pushed down three rows");
+                e.write(b"\x1b[3J");
+                assert_eq!(e.history_size(), 0);
+                assert_eq!(e.rows_scrolled(), 21, "erased, not un-counted");
+                e.write(b"\x1b[10;1H");
+                e.write(&lines(30..35));
+                assert_eq!(e.rows_scrolled(), 26, "counting goes on from there");
+                assert_eq!(e.history_size(), 5);
+                assert_eq!(row_text(&*e, -1), "line 22");
+                assert_eq!(row_text(&*e, 4), "line 30");
+                // Split across writes.
+                e.write(b"\x1b");
+                e.write(b"M\x1b[");
+                e.write(b"3");
+                e.write(b"J");
+                assert_eq!(e.rows_scrolled(), 26);
+            }
+
             #[test]
             $(#[$snap])*
             fn sync_hold_sets_deadline_and_end_sync_releases() {
@@ -417,15 +655,21 @@ macro_rules! engine_conformance {
 }
 pub(crate) use engine_conformance;
 
-engine_conformance!(alacritty, |s| Box::new(
-    crate::engine::alacritty::AlacrittyEngine::new(s, test_sink())
-));
+// Through the path, as an instantiation in another module would name it.
+crate::engine::conformance::engine_conformance!(
+    alacritty,
+    |s| Box::new(crate::engine::alacritty::AlacrittyEngine::new(s, test_sink())),
+    snapshot: [],
+    history: [],
+    // With no history alacritty scrolls by rotating its ring of screen rows, which its pointer
+    // count cannot tell from a reverse index: the count stays 0 (a known limit of this backend).
+    zero_scrollback: [#[ignore = "alacritty does not count rows scrolled with no scrollback"]]
+);
 
-// History (viewport, rows scrolled, rows for search) comes with GE6.
 #[cfg(all(feature = "ghostty", target_os = "macos"))]
 engine_conformance!(
     ghostty,
     |s| Box::new(crate::engine::ghostty::GhosttyEngine::new(s, test_sink()).expect("ghostty")),
     snapshot: [],
-    history: [#[ignore = "GE6"]]
+    history: []
 );

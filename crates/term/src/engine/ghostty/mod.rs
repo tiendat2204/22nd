@@ -61,9 +61,11 @@ pub(crate) struct GhosttyEngine {
     fx: *mut Effects,
     /// Spots `CSI 3 J` (clear the scrollback), which no callback reports.
     clears: ClearScan,
+    /// The rows-scrolled count and its tracked pins (`history.rs`).
+    count: history::Count,
     /// The render state `snapshot` reads through, and the screen kept during a hold.
     render: render::Render,
-    /// Spots `CSI ? 2026 h` (a hold starts), so the screen before it can be kept.
+    /// Spots `CSI ? 2026 h` (a hold starts), so the screen and count before it can be kept.
     syncs: SyncStart,
     /// The alternate screen was active after the last write piece.
     on_alt: bool,
@@ -73,8 +75,9 @@ pub(crate) struct GhosttyEngine {
 // on the calling thread, and only requires that calls on one handle never overlap. The engine
 // is not `Sync` and every use goes through `&self`/`&mut self` behind the session's `Mutex`,
 // so they cannot. `Effects` holds an `EventProxy` (`Send`) and `Cell`s (`Send`), reached only
-// from the thread currently using the engine. The render state (`render`) is plain memory the
-// library allocated, likewise used only by the thread holding the engine.
+// from the thread currently using the engine. The render state (`render`) and the count's
+// tracked grid refs are memory the library allocated, likewise used only by the thread holding
+// the engine.
 unsafe impl Send for GhosttyEngine {}
 
 impl GhosttyEngine {
@@ -119,10 +122,11 @@ impl GhosttyEngine {
             reset: Cell::new(false),
         }));
         // From here on Drop frees both, also when an option below fails.
-        let engine = GhosttyEngine {
+        let mut engine = GhosttyEngine {
             t,
             fx,
             clears: ClearScan::default(),
+            count: history::Count::default(),
             render: render::Render::default(),
             syncs: SyncStart::default(),
             on_alt: false,
@@ -154,8 +158,10 @@ impl GhosttyEngine {
 
         // Values go by pointer; the library copies them.
         let lines: usize = crate::scrollback_lines();
-        // Its 10,000-byte default would otherwise win over the line limit.
-        let bytes: usize = usize::MAX;
+        // Its 10,000-byte default would otherwise win over the line limit. With no lines
+        // asked for, 0 bytes: the line limit alone still keeps up to a page of history, while
+        // 0 bytes "disables scrollback" (terminal.h), as alacritty does.
+        let bytes: usize = if lines == 0 { 0 } else { usize::MAX };
         self.set(
             ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
             ptr_of(&lines),
@@ -202,33 +208,24 @@ impl GhosttyEngine {
         Ok(())
     }
 
-    /// Keep the screen as it is now for snapshots during the next hold (`render.rs`). Runs
-    /// while no hold is active: at creation, after a resize, and right before each hold.
-    ///
-    /// GE6 hook: record the rows-scrolled count here too, and have `rows_scrolled` return it
-    /// while `render::holding(self)` is true, so `screen_counted()` pairs the kept screen with
-    /// the count it was taken at.
-    fn remember_released(&self) {
+    /// Keep the screen as it is now for snapshots during the next hold (`render.rs`), and the
+    /// rows-scrolled count with it, which `rows_scrolled` returns while `render::holding` is
+    /// true: `screen_counted()` pairs the kept screen with the count it was taken at. Runs
+    /// while no hold is active: at creation, after a resize, and right before each hold
+    /// (`history::write_counted`).
+    fn remember_released(&mut self) {
         render::remember(self);
+        history::hold_count(self);
     }
 
-    /// Parse one piece of output. `write` cuts the pieces so that a hold can only start at a
-    /// piece's last byte.
-    fn vt_write(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        // SAFETY: live handle, valid slice; callbacks only queue (module docs).
-        unsafe { ffi::ghostty_terminal_vt_write(self.t, bytes.as_ptr(), bytes.len()) }
-        if self.clears.feed(bytes) {
-            // The history the count's rows lived in is gone.
-            self.lose_count();
-        }
+    /// After each piece of output (`history::vt_write`): a RIS may have reset the kitty option
+    /// or dropped the alternate screen, and a screen made after `configure` may carry the
+    /// library's default limit, so turn kitty graphics off again then.
+    fn after_piece(&mut self) {
         let alt = self.alt_screen();
         if self.effects().reset.take() || (alt && !self.on_alt) {
-            // A RIS may have reset the option or dropped the alternate screen, and a screen
-            // made after `configure` may carry the library's default limit. Failure is
-            // impossible here (the option was accepted at creation); kitty stays off either way.
+            // Failure is impossible here (the option was accepted at creation); kitty stays
+            // off either way.
             let _ = self.images_off();
         }
         self.on_alt = alt;
@@ -295,20 +292,12 @@ impl TermEngine for GhosttyEngine {
         EngineKind::Ghostty
     }
 
-    /// Split at each `CSI ? 2026 h`: everything before its final byte is output from before
-    /// the hold, so the screen is kept there (when no hold is active yet) and the rest follows.
-    /// The parser sits inside that CSI while the screen is read, which changes nothing on it.
+    /// Parses in counted pieces (`history.rs`), which also moves the scroll epoch on each
+    /// scrollback clear, and keeps the screen and count right before each hold starts (cut
+    /// before the final byte of each `CSI ? 2026 h`; the parser sits inside that CSI while the
+    /// screen is read, which changes nothing on it).
     fn write(&mut self, bytes: &[u8]) {
-        let mut rest = bytes;
-        while let Some(i) = self.syncs.find(rest) {
-            self.vt_write(&rest[..i]);
-            if self.effects().hold.get().is_none() {
-                self.remember_released();
-            }
-            self.vt_write(&rest[i..=i]);
-            rest = &rest[i + 1..];
-        }
-        self.vt_write(rest);
+        history::write_counted(self, bytes);
     }
 
     /// libghostty-vt parses held output right away (the hold is only a hint to a renderer),
@@ -335,12 +324,16 @@ impl TermEngine for GhosttyEngine {
     fn resize(&mut self, size: Size) {
         let moved = size != self.size();
         let alt = self.alt_screen();
+        let line = self.cursor_line();
         // SAFETY: live handle. A zero size (never passed: sizes are normalized) is refused
         // with an error code and changes nothing.
         unsafe { ffi::ghostty_terminal_resize(self.t, size.cols, size.rows, CELL_PX, CELL_PX) };
         if moved && alt {
             // The hidden primary screen reflowed out of sight: its rows cannot be counted.
             self.lose_count();
+        } else if moved {
+            // Rows pushed into history or pulled back out of it are counted.
+            history::count_resize(self, line);
         }
         // A resize ends a hold; the kept screen must have the new size if one starts next.
         if self.effects().hold.get().is_none() {
@@ -399,9 +392,8 @@ impl TermEngine for GhosttyEngine {
     }
 
     /// Bumped by a full reset (RIS) and a scrollback clear (`CSI 3 J`), which drop history,
-    /// and by a resize on the alternate screen (the hidden primary screen reflows out of
-    /// sight). GE6's count adds its own losses (a pinned row trimmed away) through
-    /// [`GhosttyEngine::lose_count`].
+    /// by a resize on the alternate screen (the hidden primary screen reflows out of sight),
+    /// and when both of the count's pins were trimmed away within one piece (`history.rs`).
     fn scroll_epoch(&self) -> u64 {
         self.effects().epoch.get()
     }
@@ -450,19 +442,17 @@ enum Scan {
 }
 
 impl ClearScan {
-    /// Feed `bytes`; true if they finish at least one `CSI 3 J`.
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        let mut hit = false;
-        let mut rest = bytes;
-        while !rest.is_empty() {
+    /// Advance over `bytes` up to the end of the first `CSI 3 J` they finish: the offset just
+    /// past its final byte (`None`: none finished, all of `bytes` consumed).
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
             if self.state == Scan::Ground {
-                match rest.iter().position(|&b| b == 0x1b) {
-                    Some(i) => rest = &rest[i..],
-                    None => break,
-                }
+                i += bytes[i..].iter().position(|&b| b == 0x1b)?;
             }
-            let b = rest[0];
-            rest = &rest[1..];
+            let b = bytes[i];
+            i += 1;
+            let mut hit = false;
             self.state = match (self.state, b) {
                 (_, 0x1b) => Scan::Esc,
                 (_, 0x18 | 0x1a) => Scan::Ground,
@@ -482,14 +472,17 @@ impl ClearScan {
                     other: true,
                 },
                 (Scan::Csi { params, len, other }, 0x40..=0x7e) => {
-                    hit |= b == b'J' && !other && len == 1 && params == u32::from(b'3');
+                    hit = b == b'J' && !other && len == 1 && params == u32::from(b'3');
                     Scan::Ground
                 }
                 (state @ Scan::Csi { .. }, _) => state,
                 _ => Scan::Ground,
             };
+            if hit {
+                return Some(i);
+            }
         }
-        hit
+        None
     }
 }
 
