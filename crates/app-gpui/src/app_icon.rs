@@ -15,6 +15,13 @@ use twenty2nd_core::prefs::app_icon::{png, IconSink, Variant};
 pub fn set_dock_icon(v: Variant) {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::MainThreadMarker;
+    // AppKit only on the main thread (as egui's `PlatformSink`).
+    let on_main = MainThreadMarker::new().is_some();
+    debug_assert!(on_main, "the Dock icon is set on the main thread");
+    if !on_main {
+        return;
+    }
     let bytes = png(v, 512);
     let (Some(data_class), Some(image_class), Some(app_class)) = (
         AnyClass::get(c"NSData"),

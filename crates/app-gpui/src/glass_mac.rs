@@ -20,11 +20,19 @@ use std::collections::HashMap;
 use gpui::Window;
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject};
+use objc2::MainThreadMarker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 thread_local! {
     /// Each window's effect view (retained: our +1 from alloc / init), by gpui window id.
     static EFFECTS: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+}
+
+/// AppKit is for the main thread only: false (and a debug failure) anywhere else.
+fn on_main() -> bool {
+    let on_main = MainThreadMarker::new().is_some();
+    debug_assert!(on_main, "AppKit calls run on the main thread");
+    on_main
 }
 
 fn key(window: &Window) -> u64 {
@@ -56,6 +64,9 @@ fn content_view(window: &Window) -> Option<*mut AnyObject> {
 /// Put the effect under `window`'s content in the `dark` or light look, or update the look
 /// when it is already there. False when the window has no AppKit view to put it under.
 pub fn add_effect_view(window: &Window, dark: bool) -> bool {
+    if !on_main() {
+        return false;
+    }
     let existing = effect_view(window);
     if !existing.is_null() {
         // SAFETY: our retained view, on the main thread.
@@ -99,6 +110,9 @@ pub fn add_effect_view(window: &Window, dark: bool) -> bool {
 
 /// The effect's look follows the app's scheme.
 pub fn set_effect_appearance(window: &Window, dark: bool) {
+    if !on_main() {
+        return;
+    }
     let view = effect_view(window);
     if !view.is_null() {
         // SAFETY: our retained view, on the main thread.
@@ -108,11 +122,22 @@ pub fn set_effect_appearance(window: &Window, dark: bool) {
 
 /// Take the effect off `window` (nothing when there is none).
 pub fn remove_effect_view(window: &Window) {
-    let Some(view) = EFFECTS.with(|e| e.borrow_mut().remove(&key(window))) else {
+    release(key(window));
+}
+
+/// Take the effect off the window with gpui id `id`, which may already be closed: the entry
+/// kept in `EFFECTS` is our +1, and nothing else lets it go once the window is gone.
+pub fn release(id: u64) {
+    // Nothing kept: nothing to do, and no AppKit (so no main thread needed).
+    if EFFECTS.with(|e| !e.borrow().contains_key(&id)) || !on_main() {
+        return;
+    }
+    let Some(view) = EFFECTS.with(|e| e.borrow_mut().remove(&id)) else {
         return;
     };
     let view = view as *mut AnyObject;
-    // SAFETY: our retained view, removed from its superview, then our +1 released.
+    // SAFETY: our retained view, removed from its superview (a no-op when the window's content
+    // view is gone), then our +1 released.
     unsafe {
         let () = msg_send![view, removeFromSuperview];
         let () = msg_send![view, release];

@@ -97,6 +97,15 @@ fn add_effect_view(_: &Window, _: bool) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn remove_effect_view(_: &Window) {}
 
+/// A window closed: let go of the effect view kept for it (macOS; nothing elsewhere). The
+/// view is not reachable from a fake [`Desktop`], so this is covered by reading, not a test.
+pub fn window_closed(id: gpui::WindowId) {
+    #[cfg(target_os = "macos")]
+    crate::glass_mac::release(id.as_u64());
+    #[cfg(not(target_os = "macos"))]
+    let _ = id;
+}
+
 /// Applies without touching the platform (tests without their own fake).
 struct InertVibrancy;
 

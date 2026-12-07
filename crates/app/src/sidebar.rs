@@ -311,7 +311,7 @@ fn footer(
             let r = Rect::from_min_size(pos2(x, cy - ACCT_LOGO / 2.0), vec2(ACCT_LOGO, ACCT_LOGO));
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             painter.image(tex.id(), r, uv, Color32::WHITE);
-            let text = fit(painter, name, font.clone(), w - ACCT_LOGO - ACCT_LOGO_GAP);
+            let text = draw::fit_width(painter, name, font.clone(), w - ACCT_LOGO - ACCT_LOGO_GAP);
             if !text.is_empty() {
                 painter.text(
                     pos2(r.max.x + ACCT_LOGO_GAP, cy),
@@ -404,7 +404,7 @@ fn list_rows(
                 painter.text(
                     pos2(x, r.center().y),
                     Align2::LEFT_CENTER,
-                    fit(painter, err, fonts::cap(), r.max.x - PAD - x),
+                    draw::fit_width(painter, err, fonts::cap(), r.max.x - PAD - x),
                     fonts::cap(),
                     t().waiting,
                 );
@@ -509,7 +509,7 @@ fn repo_row(
         right = r.min.x - 8.0;
     }
     let font = fonts::strong(fonts::side().size);
-    let name = fit(painter, &repo.name, font.clone(), right - name_x);
+    let name = draw::fit_width(painter, &repo.name, font.clone(), right - name_x);
     let galley = painter.layout_no_wrap(name, font, t().fg);
     painter.galley(
         pos2(name_x, row.center().y - galley.size().y / 2.0),
@@ -530,25 +530,6 @@ fn repo_row(
                 ui.close();
             }
         });
-}
-
-/// `text` cut with a trailing `…` until it fits `max_w` in `font`.
-pub fn fit(painter: &Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
-    if draw::width(painter, text, font.clone()) <= max_w {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    for n in (0..chars.len()).rev() {
-        let s: String = chars[..n]
-            .iter()
-            .copied()
-            .chain(std::iter::once('…'))
-            .collect();
-        if draw::width(painter, &s, font.clone()) <= max_w {
-            return s;
-        }
-    }
-    String::new()
 }
 
 fn worktree_row(
@@ -580,7 +561,7 @@ fn worktree_row(
     let text_color = if wt.selected { t().fg } else { t().dim };
     let font = fonts::side();
     let label_x = icon_rect.max.x + GAP;
-    let label = fit(
+    let label = draw::fit_width(
         painter,
         &wt.label,
         font.clone(),

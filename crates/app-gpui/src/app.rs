@@ -13,6 +13,7 @@ use twenty2nd_core::daemon::wiring::Args;
 use twenty2nd_core::instance::{self, Acquired, Frontend, InstanceLock};
 use twenty2nd_proto::paths::Paths;
 
+use crate::glass::Desktop;
 use crate::keymap::Quit;
 use crate::menu::About;
 use crate::settings_store::SettingsStore;
@@ -150,6 +151,7 @@ fn install(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
     cx.on_action(|_: &About, cx| cx.defer(about));
     cx.on_window_closed(|cx, id| {
+        crate::glass::window_closed(id);
         let main = cx.try_global::<MainWindow>().map(|m| m.0.window_id());
         if main == Some(id) {
             quit_app(cx);
@@ -212,7 +214,11 @@ pub fn start(boot: Boot, cx: &mut App) {
     ThemeStore::new(&paths.root).load_all();
     let settings = Settings::load(&paths.root);
     let scheme = scheme_override().unwrap_or(settings.scheme);
-    cx.set_global(StartupIcon(startup_variant(settings.app_icon, scheme)));
+    let icon = startup_variant(settings.app_icon, scheme);
+    cx.set_global(StartupIcon(icon));
+    // The Dock follows the chosen icon from launch, also while the daemon gate below blocks
+    // (as egui sets it at window creation).
+    Desktop::current(cx).icon.borrow_mut().set(&(), icon);
     SettingsStore::install(Arc::new(Mutex::new(settings)), paths.root.clone(), cx);
     // ⌘, / the menu open it; it saves `settings.json` after a change.
     crate::settings_window::install(&paths.root, cx);
@@ -301,9 +307,7 @@ fn refuse(paths: &Paths, holder: Option<&str>, cx: &mut App) {
 /// One `unix-seconds message` line in `<root>/22nd.log`, best effort.
 fn log_line(root: &std::path::Path, message: &str) {
     use std::io::Write as _;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = twenty2nd_core::models::clock::now_unix();
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
