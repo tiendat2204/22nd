@@ -112,6 +112,26 @@ impl SidebarState {
     pub fn menu_open(&self) -> bool {
         self.menu.borrow().is_some()
     }
+
+    /// Close the right-click menu without a choice (the sidebar is no longer drawn, so its
+    /// own Esc and outside-click handlers are gone); the keyboard goes back where it was if
+    /// the menu still had it.
+    pub fn close_menu(&self, window: &mut Window, cx: &mut App) {
+        let Some(closed) = self.menu.borrow_mut().take() else {
+            return;
+        };
+        let held = self
+            .focus
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window));
+        if held {
+            match closed.restore {
+                Some(r) => window.focus(&r, cx),
+                None => window.blur(cx),
+            }
+        }
+    }
 }
 
 /// The sidebar's colours in `theme` (everything it draws, so the contrast pairs and the tests
