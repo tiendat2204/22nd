@@ -7,6 +7,11 @@
 # (crates/app-gpui, its own workspace, built through crates/app-gpui/scripts/cargo.sh into
 # ${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}). Same bundle id, daemon, icon, licences
 # and signing either way. --bin-dir DIR takes both binaries from DIR instead of building.
+# The daemon is built with `--features ghostty`: new sessions run on libghostty-vt (Ghostty, MIT,
+# linked statically; TWENTY2ND_ENGINE=alacritty is the fallback), so every bundle needs the
+# libghostty-vt prefix (GHOSTTY_VT_PREFIX, default ~/.cache/22nd-ghostty/vt-<version>) made by
+# scripts/ghostty/build-libghostty-vt.sh, and carries its licence texts. TWENTY2ND_ENGINE does
+# not change what is built here: the bundle always ships the ghostty daemon.
 # The last stdout line is the bundle path; with --install, "installed <path>" precedes it.
 set -euo pipefail
 command -v cargo >/dev/null 2>&1 || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; }
@@ -42,16 +47,24 @@ case "$FRONTEND" in
   *) die "unknown frontend: $FRONTEND (expected egui or gpui)" ;;
 esac
 
+# libghostty-vt: the archive the daemon links and the licence texts the bundle ships. Checked
+# before any build, so a missing prefix fails at once and names the script that makes it.
+# The prefix comes back absolute (a relative GHOSTTY_VT_PREFIX is taken from this directory).
+# shellcheck source=ghostty/daemon-build.sh
+. "$ROOT/scripts/ghostty/daemon-build.sh"
+VT_PREFIX="$(ghostty_prefix bundle.sh)" || exit 1
+
 if [ -n "$BIN_DIR" ]; then
   APP_SRC="$BIN_DIR/$APP_BIN"
   DAEMON_SRC="$BIN_DIR/22nd-daemon"
 else
   MAIN_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+  # The daemon alone gets the feature (one build each, so the app never links libghostty-vt).
+  build_daemon bundle.sh ghostty >&2 || exit 1
   if [ "$FRONTEND" = egui ]; then
-    (cd "$ROOT" && cargo build --release -p twenty2nd -p twenty2nd-daemon) >&2
+    (cd "$ROOT" && cargo build --release -p twenty2nd) >&2
     APP_SRC="$MAIN_TARGET/release/22nd"
   else
-    (cd "$ROOT" && cargo build --release -p twenty2nd-daemon --bin 22nd-daemon) >&2
     "$ROOT/crates/app-gpui/scripts/cargo.sh" build --release --bin 22nd-gpui >&2
     APP_SRC="${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}/release/22nd-gpui"
   fi
@@ -90,6 +103,20 @@ if [ -f "$DOTO_OFL" ]; then
 else
   echo "bundle.sh: warning: $DOTO_OFL not found, Doto licence not bundled" >&2
 fi
+# libghostty-vt: Ghostty's MIT notice as LICENSE-libghostty-vt.txt, then one LICENSE-<dep>*.txt
+# per bundled dependency. The sys crate's committed copies first, then the prefix's, which come
+# from the very tarballs the linked archive was built from and so win where both have a file.
+copy_vt_licences() { # dir
+  local f name
+  for f in "$1"/LICENSE-*; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f")"
+    [ "$name" != LICENSE-ghostty.txt ] || name=LICENSE-libghostty-vt.txt
+    cp "$f" "$C/Resources/licenses/$name"
+  done
+}
+copy_vt_licences "$ROOT/crates/ghostty-vt-sys/licenses"
+copy_vt_licences "$VT_PREFIX/share/licenses"
 
 P="$C/Info.plist"
 plutil -create xml1 "$P"

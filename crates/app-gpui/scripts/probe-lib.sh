@@ -10,15 +10,22 @@
 # app forward and waits (up to 2 s) until it really is frontmost, and sends nothing if it never
 # is; but another app can still take the front in the instant between that check and the key.
 # Do not type or click elsewhere while a script runs, and keep other apps from raising windows.
+#
+# The daemon is built as the bundle ships it, with `--features ghostty` (needs the libghostty-vt
+# prefix: scripts/ghostty/build-libghostty-vt.sh). TWENTY2ND_ENGINE=alacritty builds it without
+# the feature and runs new sessions on alacritty. `spawn_engines` names what the shells ran on.
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 main_target="${MAIN_TARGET_DIR:-${CARGO_TARGET_DIR:-$repo/target}}"
 gpui_target="${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}"
 
+# shellcheck source=../../../scripts/ghostty/daemon-build.sh
+. "$repo/scripts/ghostty/daemon-build.sh"
+
 build_release() {
-    (cd "$repo" && CARGO_TARGET_DIR="$main_target" CARGO_INCREMENTAL=0 \
-        cargo build --release -q -p twenty2nd-daemon --bin 22nd-daemon)
+    CARGO_TARGET_DIR="$main_target" CARGO_INCREMENTAL=0 \
+        build_daemon probe-lib.sh "$(daemon_engine)" -q || exit 1
     CARGO_INCREMENTAL=0 "$here/scripts/cargo.sh" build --release -q --bin 22nd-gpui
 }
 
@@ -127,6 +134,11 @@ launch_app() {
 }
 
 spawns() { grep -c 'spawn id=' "$TWENTY2ND_HOME/daemon.log" 2>/dev/null || true; }
+# The engine tag(s) of the spawned shells (`spawn id=… engine=<tag>` lines), `|`-separated.
+spawn_engines() {
+    sed -n 's/^.*spawn id=.* engine=//p' "$TWENTY2ND_HOME/daemon.log" 2>/dev/null | sort -u \
+        | paste -s -d '|' - || true
+}
 has_spawns() { [ "$(spawns)" -ge "$1" ]; }
 
 window_id() { # main | settings

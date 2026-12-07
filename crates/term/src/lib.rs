@@ -75,9 +75,22 @@ pub fn engine_for_new_sessions() -> EngineKind {
     })
 }
 
-/// New sessions' engine when `TWENTY2ND_ENGINE` does not pick one.
+/// New sessions' engine when `TWENTY2ND_ENGINE` does not pick one: Ghostty in a macOS build
+/// with the `ghostty` feature (the bundle's daemon), alacritty everywhere else (Windows, Linux
+/// and default builds). `TWENTY2ND_ENGINE=alacritty` is the fallback where Ghostty is the
+/// default.
 fn platform_engine() -> EngineKind {
-    EngineKind::Alacritty
+    default_engine(EngineKind::available)
+}
+
+/// The default engine when `available` says which engines this build can run: Ghostty when it
+/// is one of them, else alacritty.
+fn default_engine(available: impl Fn(EngineKind) -> bool) -> EngineKind {
+    if available(EngineKind::Ghostty) {
+        EngineKind::Ghostty
+    } else {
+        EngineKind::Alacritty
+    }
 }
 
 /// The name `TWENTY2ND_ENGINE` uses for `kind`.
@@ -126,8 +139,6 @@ mod tests {
             parse_engine(Some("ghostty"), no_ghostty, Alacritty),
             Alacritty
         );
-        // The platform default until GE11 flips it.
-        assert_eq!(platform_engine(), Alacritty);
         // This build: Ghostty only with the feature, on macOS.
         assert_eq!(
             parse_engine(Some("ghostty"), EngineKind::available, Alacritty),
@@ -137,6 +148,43 @@ mod tests {
                 Alacritty
             }
         );
+    }
+
+    /// GE11: a build without the `ghostty` feature (every Windows and Linux build, and a
+    /// default macOS build) keeps alacritty for new sessions, whatever `TWENTY2ND_ENGINE` says.
+    /// Ghostty is the default only where it is available.
+    #[cfg(not(all(feature = "ghostty", target_os = "macos")))]
+    #[test]
+    fn default_engine_is_alacritty_without_feature() {
+        use EngineKind::{Alacritty, Ghostty};
+        assert!(!Ghostty.available());
+        assert_eq!(platform_engine(), Alacritty);
+        assert_eq!(engine_for_new_sessions(), Alacritty);
+        // The rule behind it: Ghostty when the build has it, else alacritty.
+        assert_eq!(default_engine(|_| true), Ghostty);
+        assert_eq!(default_engine(|k| k != Ghostty), Alacritty);
+    }
+
+    /// GE11: a macOS build with the `ghostty` feature runs new sessions on Ghostty;
+    /// `TWENTY2ND_ENGINE=alacritty` still picks the fallback.
+    #[cfg(all(feature = "ghostty", target_os = "macos"))]
+    #[test]
+    fn default_engine_is_ghostty_when_built_with_it() {
+        use EngineKind::{Alacritty, Ghostty};
+        assert!(Ghostty.available());
+        assert_eq!(platform_engine(), Ghostty);
+        assert_eq!(
+            parse_engine(None, EngineKind::available, platform_engine()),
+            Ghostty
+        );
+        assert_eq!(
+            parse_engine(Some("alacritty"), EngineKind::available, platform_engine()),
+            Alacritty
+        );
+        // Ghostty Gate line 2 runs without `TWENTY2ND_ENGINE`: new sessions get the default.
+        if std::env::var_os("TWENTY2ND_ENGINE").is_none() {
+            assert_eq!(engine_for_new_sessions(), Ghostty);
+        }
     }
 
     /// A spawned session runs the engine `engine_for_new_sessions` picks (Windows: always

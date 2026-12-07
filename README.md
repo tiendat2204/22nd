@@ -109,6 +109,8 @@ scripts/bundle.sh                    # writes target/bundle/22nd.app
 scripts/bundle.sh --install          # also copies it to /Applications (replaces only a 22nd bundle)
 ```
 
+Bundling needs the libghostty-vt prefix, because the bundled daemon links libghostty-vt (Ghostty, MIT) statically. Run `scripts/ghostty/build-libghostty-vt.sh` once per Mac first. It downloads the pinned Zig and libghostty-vt tarballs, checks them, and builds into `~/.cache/22nd-ghostty/vt-<version>` (about 18 MB; it needs 2 GiB free while it builds). `GHOSTTY_VT_PREFIX` points elsewhere. Without the prefix, `bundle.sh` stops and names that script.
+
 Because the bundle is not notarised, a downloaded copy needs right-click, Open the first time. Options for `bundle.sh`: `--frontend egui|gpui`, `--out DIR`, `--install-dir DIR`, `--no-sign`, `--bin-dir DIR`, `--icon FILE`.
 
 ### The gpui frontend (macOS daily build)
@@ -136,6 +138,13 @@ Options:
 - If the daemon cannot be reached, the app never falls back on its own: it shows an error band with Retry and "Run without daemon (terminals close when the app quits)".
 - `TWENTY2ND_HOME=/tmp/some-dir` uses another data root instead of `~/Library/Application Support/22nd/`. Keep it short: the socket path must fit in 104 bytes.
 - Scrollback: 5000 lines per terminal by default. `TWENTY2ND_SCROLLBACK_LINES=N` (0 to 100000) in the environment the daemon starts with overrides it.
+- Terminal engine (macOS): the bundled daemon runs new terminals on libghostty-vt. `TWENTY2ND_ENGINE=alacritty` in the environment the daemon starts with falls back to alacritty. Running terminals keep the engine they started with. For the app opened from Finder or the Dock:
+  1. Run `launchctl setenv TWENTY2ND_ENGINE alacritty`.
+  2. Quit 22nd.
+  3. Stop the running daemon with `pkill -x 22nd-daemon`. Its terminals end, and the layout comes back with fresh shells.
+  4. Reopen 22nd.
+
+  `launchctl unsetenv TWENTY2ND_ENGINE`, followed by the same restart, switches back. The setting does not survive a reboot. Windows always uses alacritty.
 - `TWENTY2ND_SCHEME=light|dark|auto` picks 22nd Light, 22nd Dark, or the system appearance (`auto`, the default). A temporary override until the Settings window chooses the scheme.
 
 ## Status

@@ -8,6 +8,15 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL $1: $2" >&2; exit 1; }
 pass() { echo "PASS $1"; }
 
+# bundle.sh builds the daemon with libghostty-vt and ships its licence texts, so it needs the
+# prefix that scripts/ghostty/build-libghostty-vt.sh makes (GE11).
+VT_VERSION="$(sed -n 's/^GHOSTTY_VT_VERSION=//p' "$ROOT/scripts/ghostty/versions.env")"
+export GHOSTTY_VT_PREFIX="${GHOSTTY_VT_PREFIX:-$HOME/.cache/22nd-ghostty/vt-$VT_VERSION}"
+VT="$GHOSTTY_VT_PREFIX"
+[ -f "$VT/lib/libghostty-vt.a" ] && [ -f "$VT/share/licenses/LICENSE-ghostty.txt" ] \
+  || fail setup "no libghostty-vt prefix at $VT: run scripts/ghostty/build-libghostty-vt.sh"
+REAL_CARGO="$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")"
+
 BIN="$TMP/bin"; mkdir -p "$BIN"
 cp /bin/echo "$BIN/22nd"; cp /bin/echo "$BIN/22nd-daemon"
 sips -z 16 16 -s format png /System/Library/CoreServices/DefaultDesktop.heic --out "$TMP/icon.png" >/dev/null 2>&1 \
@@ -63,6 +72,102 @@ if [ -f "$ROOT/crates/design/assets/fonts/OFL-Doto.txt" ]; then
   [ -s "$L/OFL-Doto.txt" ] || fail licences_copied "OFL-Doto.txt"
 fi
 pass licences_copied
+
+# --- GE11: libghostty-vt notices ---
+# Ghostty's MIT notice under its own name, then one file per bundled dependency: every one the
+# prefix or the sys crate has, the prefix's (from the tarballs the archive was built from) as is.
+[ -s "$L/LICENSE-libghostty-vt.txt" ] || fail ghostty_licences_bundled "LICENSE-libghostty-vt.txt missing"
+cmp -s "$L/LICENSE-libghostty-vt.txt" "$VT/share/licenses/LICENSE-ghostty.txt" \
+  || fail ghostty_licences_bundled "LICENSE-libghostty-vt.txt is not the prefix's LICENSE-ghostty.txt"
+grep -q "Ghostty contributors" "$L/LICENSE-libghostty-vt.txt" || fail ghostty_licences_bundled "no Ghostty notice"
+[ ! -e "$L/LICENSE-ghostty.txt" ] || fail ghostty_licences_bundled "LICENSE-ghostty.txt kept under its prefix name"
+cmp -s "$L/LICENSE" "$ROOT/LICENSE" || fail ghostty_licences_bundled "22nd's own LICENSE was replaced"
+deps=0
+for f in "$VT"/share/licenses/LICENSE-* "$ROOT"/crates/ghostty-vt-sys/licenses/LICENSE-*; do
+  [ -f "$f" ] || continue
+  n="$(basename "$f")"
+  case "$n" in LICENSE-ghostty.txt) continue ;; esac
+  [ -s "$L/$n" ] || fail ghostty_licences_bundled "$n missing"
+  deps=$((deps + 1))
+done
+[ "$deps" -gt 0 ] || fail ghostty_licences_bundled "no dependency licences found"
+for f in "$VT"/share/licenses/LICENSE-*; do
+  [ -f "$f" ] || continue
+  n="$(basename "$f")"
+  case "$n" in LICENSE-ghostty.txt) continue ;; esac
+  cmp -s "$f" "$L/$n" || fail ghostty_licences_bundled "$n differs from the prefix's"
+done
+pass ghostty_licences_bundled
+
+if GHOSTTY_VT_PREFIX="$TMP/no-prefix" "$BUNDLE" --frontend egui --bin-dir "$BIN" --icon "$ICON" \
+  --out "$TMP/o7" --no-sign >/dev/null 2>"$TMP/err"; then
+  fail missing_ghostty_prefix_fails "exit 0"
+fi
+grep -qF "libghostty-vt not found at $TMP/no-prefix: run scripts/ghostty/build-libghostty-vt.sh" "$TMP/err" \
+  || fail missing_ghostty_prefix_fails "message: $(cat "$TMP/err")"
+[ ! -e "$TMP/o7" ] || fail missing_ghostty_prefix_fails "wrote output"
+pass missing_ghostty_prefix_fails
+
+# Without --bin-dir, bundle.sh builds the daemon (only) with `--features ghostty` against the
+# prefix. A stub cargo records each build and drops fake binaries; `cargo pkgid` runs for real.
+# bundle.sh runs from the prefix's parent with a RELATIVE GHOSTTY_VT_PREFIX: the daemon build
+# must get it made absolute (cargo runs build.rs elsewhere), which only bundle.sh can do, so the
+# check fails if bundle.sh stops handing the prefix to the daemon build. TWENTY2ND_ENGINE=alacritty
+# is set too: it must not change what a bundle ships.
+STUB="$TMP/stub-bin"; mkdir -p "$STUB"
+cat >"$STUB/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = build ]; then
+  echo "$* GHOSTTY_VT_PREFIX=${GHOSTTY_VT_PREFIX:-}" >>"$STUB_LOG"
+  mkdir -p "$CARGO_TARGET_DIR/release"
+  for b in 22nd 22nd-gpui 22nd-daemon; do cp /bin/echo "$CARGO_TARGET_DIR/release/$b"; done
+  exit 0
+fi
+exec "$REAL_CARGO" "$@"
+EOF
+chmod +x "$STUB/cargo"
+export STUB_LOG="$TMP/cargo.log" REAL_CARGO
+VT_ABS="$(cd "$VT" && pwd)"
+want_daemon="build --release -p twenty2nd-daemon --bin 22nd-daemon --features ghostty GHOSTTY_VT_PREFIX=$VT_ABS"
+for fe in gpui egui; do
+  : >"$STUB_LOG"
+  BAPP="$(cd "$(dirname "$VT_ABS")" && PATH="$STUB:$PATH" CARGO_TARGET_DIR="$TMP/tgt-$fe" \
+    GPUI_TARGET_DIR="$TMP/gtgt-$fe" GHOSTTY_VT_PREFIX="$(basename "$VT_ABS")" TWENTY2ND_ENGINE=alacritty \
+    "$BUNDLE" --frontend "$fe" --icon "$ICON" --out "$TMP/built-$fe" --no-sign 2>"$TMP/err" | tail -n1)" \
+    || fail daemon_built_with_ghostty_feature "$fe: $(cat "$TMP/err")"
+  [ "$BAPP" = "$TMP/built-$fe/22nd.app" ] || fail daemon_built_with_ghostty_feature "$fe: last line was '$BAPP'"
+  grep -qxF "$want_daemon" "$STUB_LOG" || fail daemon_built_with_ghostty_feature "$fe: builds were: $(cat "$STUB_LOG")"
+  [ "$(grep -c '^build ' "$STUB_LOG")" = 2 ] || fail daemon_built_with_ghostty_feature "$fe: builds were: $(cat "$STUB_LOG")"
+  [ "$(grep -c -e '--features' "$STUB_LOG")" = 1 ] \
+    || fail daemon_built_with_ghostty_feature "$fe: the app got features too: $(cat "$STUB_LOG")"
+  [ "$(grep -cF "GHOSTTY_VT_PREFIX=$VT_ABS" "$STUB_LOG")" = 1 ] \
+    || fail daemon_built_with_ghostty_feature "$fe: the prefix reached another build: $(cat "$STUB_LOG")"
+  cmp -s "$BAPP/Contents/Resources/licenses/LICENSE-libghostty-vt.txt" "$VT/share/licenses/LICENSE-ghostty.txt" \
+    || fail daemon_built_with_ghostty_feature "$fe: notice not from the relative prefix"
+  [ -s "$BAPP/Contents/Resources/licenses/LICENSE-libghostty-vt.txt" ] \
+    || fail daemon_built_with_ghostty_feature "$fe: notice missing"
+done
+pass daemon_built_with_ghostty_feature
+
+# A real (debug) daemon built with the feature: libghostty-vt is linked in statically, so the
+# bundle needs no libghostty dylib.
+(cd "$ROOT" && "$REAL_CARGO" build -p twenty2nd-daemon --bin 22nd-daemon --features ghostty) >"$TMP/build.log" 2>&1 \
+  || fail daemon_links_libghostty_statically "build failed: $(tail -n 20 "$TMP/build.log")"
+RBIN="$TMP/rbin"; mkdir -p "$RBIN"
+cp /bin/echo "$RBIN/22nd-gpui"
+cp "${CARGO_TARGET_DIR:-$ROOT/target}/debug/22nd-daemon" "$RBIN/22nd-daemon"
+RAPP="$("$BUNDLE" --bin-dir "$RBIN" --icon "$ICON" --out "$TMP/real" | tail -n1)"
+RD="$RAPP/Contents/MacOS/22nd-daemon"
+codesign --verify --strict "$RAPP" 2>/dev/null || fail daemon_links_libghostty_statically "codesign"
+# Into files, not pipes: `grep -q` closing a pipe early fails the pipeline under pipefail.
+nm "$RD" >"$TMP/nm.txt" 2>/dev/null || true
+grep -q 'ghostty_terminal_new' "$TMP/nm.txt" || fail daemon_links_libghostty_statically "no libghostty-vt code in the daemon"
+otool -L "$RD" >"$TMP/otool.txt"
+if grep -qi 'libghostty' "$TMP/otool.txt"; then
+  fail daemon_links_libghostty_statically "links a libghostty dylib: $(cat "$TMP/otool.txt")"
+fi
+pass daemon_links_libghostty_statically
 
 run --out "$OUT" --no-sign >/dev/null
 [ -d "$APP" ] || fail rerun_replaces_and_leaves_no_temp "bundle gone"
@@ -154,6 +259,7 @@ for f in 22nd-gpui 22nd-daemon; do
 done
 [ ! -e "$GAPP/Contents/MacOS/22nd" ] || fail gpui_bundle_runs_gpui_binary "egui binary bundled too"
 [ -f "$GAPP/Contents/Resources/22nd.icns" ] && [ -s "$GAPP/Contents/Resources/licenses/LICENSE" ] \
+  && [ -s "$GAPP/Contents/Resources/licenses/LICENSE-libghostty-vt.txt" ] \
   || fail gpui_bundle_runs_gpui_binary "icon or licences missing"
 codesign --verify --strict "$GAPP" 2>/dev/null || fail gpui_bundle_runs_gpui_binary "codesign bundle"
 codesign --verify --strict "$GAPP/Contents/MacOS/22nd-daemon" 2>/dev/null || fail gpui_bundle_runs_gpui_binary "codesign daemon"

@@ -28,5 +28,10 @@ twenty2nd-client = { path = "../client" }
 twenty2nd-accounts = { path = "../accounts" }
 tempfile = "3.27"
 
+[features]
+# Run new sessions on libghostty-vt (macOS only; needs the prefix from scripts/ghostty). Never
+# default: scripts/bundle.sh builds the bundled daemon with it.
+ghostty = ["twenty2nd-term/ghostty"]
+
 [lints]
 workspace = true

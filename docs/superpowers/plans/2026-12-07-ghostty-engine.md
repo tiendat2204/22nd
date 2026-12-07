@@ -67,7 +67,9 @@
 - **Ghostty Gate** (macOS, every task from GE3 on; `P=${GHOSTTY_VT_PREFIX:-$HOME/.cache/22nd-ghostty/vt-1.0.2}`):
   1. `GHOSTTY_VT_PREFIX=$P cargo clippy -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --all-targets -- -D warnings`
   2. `GHOSTTY_VT_PREFIX=$P cargo test -p twenty2nd-ghostty-vt-sys -p twenty2nd-term -p twenty2nd-daemon --features twenty2nd-term/ghostty --no-fail-fast`
-  3. From GE9 on: the same test line with `TWENTY2ND_ENGINE=ghostty` in front.
+  3. From GE11 on: the same test line with `TWENTY2ND_ENGINE=alacritty` in front. After the flip, line 2
+     already runs the Ghostty default, so line 3 covers the alacritty fallback in a build with the feature. For
+     GE9 and GE10 it was `TWENTY2ND_ENGINE=ghostty`, while alacritty was still the default.
 
 ## Review Focus
 

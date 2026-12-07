@@ -9,6 +9,9 @@
 #   --real-home    the real data root (the egui 22nd must not be running: one frontend at a
 #                  time); the daemon keeps running after the app quits, as in the bundle
 # Env: GPUI_TARGET_DIR (app-gpui target, as scripts/cargo.sh), MAIN_TARGET_DIR (main workspace).
+# The daemon is built as the bundle ships it, with `--features ghostty` (needs the libghostty-vt
+# prefix: scripts/ghostty/build-libghostty-vt.sh). TWENTY2ND_ENGINE=alacritty builds it without
+# the feature and runs new sessions on alacritty.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -26,7 +29,9 @@ done
 main_target="${MAIN_TARGET_DIR:-$repo/target}"
 gpui_target="${GPUI_TARGET_DIR:-$HOME/.cache/22nd-gpui-target}"
 
-(cd "$repo" && CARGO_TARGET_DIR="$main_target" cargo build --release -p twenty2nd-daemon --bin 22nd-daemon)
+# shellcheck source=../../../scripts/ghostty/daemon-build.sh
+. "$repo/scripts/ghostty/daemon-build.sh"
+CARGO_TARGET_DIR="$main_target" build_daemon run.sh "$(daemon_engine)" || exit 1
 "$here/scripts/cargo.sh" build --release --bin 22nd-gpui
 
 # Canonical (`pwd -P`): the daemon sees its own path resolved (/private/var/…), and cleanup
