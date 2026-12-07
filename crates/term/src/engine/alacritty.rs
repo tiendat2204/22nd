@@ -1,6 +1,6 @@
 //! [`TermEngine`] on alacritty_terminal: a `Term`, its parser and the rows-scrolled count.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -18,7 +18,7 @@ pub(crate) struct AlacrittyEngine {
     term: Term<EventProxy>,
     parser: Processor<StdSyncHandler>,
     /// Rows ever scrolled into the primary screen's history (see `search::advance_counted`).
-    scrolled: AtomicU64,
+    scrolled: search::ScrollCount,
     /// Bytes parsed per counted piece: no more than the scrollback, so one piece cannot
     /// scroll more rows than history holds.
     piece: usize,
@@ -37,7 +37,7 @@ impl AlacrittyEngine {
         AlacrittyEngine {
             term,
             parser: Processor::new(),
-            scrolled: AtomicU64::new(history_rows),
+            scrolled: search::ScrollCount::new(history_rows),
             piece: crate::scrollback_lines().clamp(64, 4096),
         }
     }
@@ -85,7 +85,7 @@ impl TermEngine for AlacrittyEngine {
     }
 
     fn resize(&mut self, size: Size) {
-        self.term.resize(Dims::from(size));
+        search::resize_counted(&mut self.term, &self.scrolled, Dims::from(size));
     }
 
     fn size(&self) -> Size {
