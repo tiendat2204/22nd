@@ -17,6 +17,7 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::terminal::paste::PasteRefusal;
 use twenty2nd_gpui::keymap::Quit;
 use twenty2nd_gpui::terminal::view::{TerminalEvent, TerminalView};
 use twenty2nd_proto::SessionId;
@@ -224,6 +225,21 @@ fn paste_uses_bracketed_mode() {
     h.set_clipboard("x");
     h.keys("cmd-v");
     assert_eq!(written(&h, id), b"\x1b[200~x\x1b[201~");
+}
+
+/// G2: a Finder copy types its escaped paths (E4's escaping), not the pasteboard string.
+#[test]
+fn a_finder_copy_pastes_its_escaped_paths_not_the_names() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.set_clipboard_files(&["/Users/me/a b.png", r"/tmp/x\';open -a Calculator;#"]);
+    h.keys("cmd-v");
+    let typed = br"/Users/me/a\ b.png /tmp/x\\\'\;open\ -a\ Calculator\;\# ";
+    assert_eq!(
+        written(&h, id),
+        [&b"\x1b[200~"[..], typed, b"\x1b[201~"].concat()
+    );
 }
 
 #[test]
@@ -768,6 +784,38 @@ fn a_drop_beside_the_pane_or_of_refused_names_types_nothing() {
                 skipped: 1
             }
         ]
+    );
+}
+
+/// G2: a pasted name the drop rules refuse is not typed; the owner hears the count.
+#[test]
+fn a_pasted_refused_name_types_the_rest_and_tells_the_owner() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+
+    h.set_clipboard_files(&["/tmp/ok.png", "/tmp/bad\n"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
+    );
+
+    // Only refused names: nothing typed, still told.
+    events.borrow_mut().clear();
+    h.set_clipboard_files(&["/tmp/a\x1b[201~;id"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
     );
 }
 
