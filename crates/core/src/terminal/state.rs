@@ -84,6 +84,8 @@ pub struct TerminalState {
     pub blink_since: Option<f64>,
     /// The Cmd+F find bar, while open.
     pub find: Option<FindBar>,
+    /// Finishing a mouse selection copies it (`Settings::copy_on_select`; gpui only).
+    pub copy_on_select: bool,
 }
 
 impl TerminalState {
@@ -105,6 +107,7 @@ impl TerminalState {
             contrast: ContrastCache::default(),
             blink_since: None,
             find: None,
+            copy_on_select: false,
         }
     }
 

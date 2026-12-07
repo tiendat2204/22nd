@@ -239,7 +239,7 @@ impl LauncherView {
         open
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         let open = self.core.with(|c| c.launcher.is_some());
         if open {
             self.key(LauncherKey::Escape, true, cx);

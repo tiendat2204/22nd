@@ -32,10 +32,11 @@ pub enum BoolKey {
     ShowQuotaInStatusBar,
     TintWithTheme,
     AutoUpdateCheck,
+    CopyOnSelect,
 }
 
 impl BoolKey {
-    pub const ALL: [BoolKey; 7] = [
+    pub const ALL: [BoolKey; 8] = [
         BoolKey::StatusOnTabs,
         BoolKey::ReopenOnLaunch,
         BoolKey::ImproveContrast,
@@ -43,6 +44,7 @@ impl BoolKey {
         BoolKey::ShowQuotaInStatusBar,
         BoolKey::TintWithTheme,
         BoolKey::AutoUpdateCheck,
+        BoolKey::CopyOnSelect,
     ];
 
     /// The setting's row label in the Settings window.
@@ -55,6 +57,7 @@ impl BoolKey {
             BoolKey::ShowQuotaInStatusBar => SHOW_QUOTA_IN_STATUS_BAR,
             BoolKey::TintWithTheme => nav::TINT_WITH_THEME,
             BoolKey::AutoUpdateCheck => nav::CHECK_FOR_UPDATES,
+            BoolKey::CopyOnSelect => nav::COPY_ON_SELECTION,
         }
     }
 
@@ -78,6 +81,7 @@ impl BoolKey {
             BoolKey::ShowQuotaInStatusBar => &mut s.show_quota_in_status_bar,
             BoolKey::TintWithTheme => &mut s.tint_with_theme,
             BoolKey::AutoUpdateCheck => &mut s.auto_update_check,
+            BoolKey::CopyOnSelect => &mut s.copy_on_select,
         }
     }
 
@@ -90,6 +94,7 @@ impl BoolKey {
             BoolKey::ShowQuotaInStatusBar => s.show_quota_in_status_bar,
             BoolKey::TintWithTheme => s.tint_with_theme,
             BoolKey::AutoUpdateCheck => s.auto_update_check,
+            BoolKey::CopyOnSelect => s.copy_on_select,
         }
     }
 }
@@ -387,6 +392,7 @@ mod tests {
                 BoolKey::ShowQuotaInStatusBar => "show_quota_in_status_bar",
                 BoolKey::TintWithTheme => "tint_with_theme",
                 BoolKey::AutoUpdateCheck => "auto_update_check",
+                BoolKey::CopyOnSelect => "copy_on_select",
             },
             SettingAction::Set(v) => match v {
                 EnumValue::Scheme(_) => "scheme",
@@ -424,6 +430,7 @@ mod tests {
             ("show_quota_in_status_bar", 1),
             ("tint_with_theme", 1),
             ("auto_update_check", 1),
+            ("copy_on_select", 1),
             ("scheme", 3),
             ("ui_text_size", 3),
             ("tab_bar_position", 4),
@@ -469,6 +476,7 @@ mod tests {
         assert!(find("Toggle show quota in status bar").is_some());
         assert!(find("Toggle check for updates automatically").is_some());
         assert!(find("Toggle cursor blink").is_some());
+        assert!(find("Toggle copy on selection").is_some());
         let hover = find("Pane header: On hover").expect("value row");
         assert_eq!(
             action(&hover),
@@ -480,7 +488,7 @@ mod tests {
         assert!(find("Undo close: Off").is_some());
         assert!(find("Undo close: 5 min").is_some());
         // Exactly one current value per choice setting.
-        for &(key, _) in table.iter().skip(7) {
+        for &(key, _) in table.iter().skip(BoolKey::ALL.len()) {
             let current = entries
                 .iter()
                 .filter(|e| key_of(action(e)) == key && e.detail == "current")
@@ -540,6 +548,7 @@ mod tests {
             interface_style: InterfaceStyle::Glass,
             undo_close_secs: 10,
             codex_hook: !d.codex_hook,
+            copy_on_select: !d.copy_on_select,
             unreadable: true,
             extra: serde_json::Map::new(),
         };

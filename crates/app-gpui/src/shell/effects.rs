@@ -9,6 +9,7 @@
 //! - `settings_touched` → the settings' observers hear of it (a palette setting pick; the
 //!   core already refreshed its prefs and scheduled the save);
 //! - `focus_window` → the main window comes forward;
+//! - `keybindings` → the core's keymap is bound in place of the old one (F4);
 //! - `copy_text` → the clipboard, and an Info notice (Copy Debug Info);
 //! - `repaint` → draw again.
 
@@ -63,6 +64,11 @@ pub fn apply(shell: &mut Shell, fx: Effects, window: &mut Window, cx: &mut Conte
     }
     if fx.focus_window {
         window.activate_window();
+    }
+    if fx.keybindings {
+        // SharedCore: the keymap is read inside `with`, bound outside it.
+        let keymap = shell.core.with(|c| std::sync::Arc::clone(&c.keymap));
+        crate::keymap::apply(keymap, cx);
     }
     if let Some(text) = fx.copy_text {
         cx.write_to_clipboard(ClipboardItem::new_string(text));

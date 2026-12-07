@@ -7,6 +7,7 @@
 //! Drawing is each frontend's business; [`Launcher::key`] only reports [`Outcome`]s.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use twenty2nd_accounts::{Selection, Tool};
 use twenty2nd_design::icons::Icon;
@@ -15,6 +16,7 @@ use twenty2nd_design::status::AgentState;
 use crate::accounts::view::{picker_rows, selected_label, ToolState};
 use crate::commands::{hint, Command, Platform, LISTED};
 use crate::geom::Rect;
+use crate::keybindings::Keymap;
 use crate::prefs::actions::SettingAction;
 use crate::workspace::panes::PaneId;
 
@@ -216,13 +218,22 @@ pub fn command_entries() -> Vec<Entry> {
 
 /// The commands of `list` (labels as given) as launcher entries.
 pub fn command_entries_of(list: &[(Command, &str)]) -> Vec<Entry> {
+    command_entries_with(list, None)
+}
+
+/// [`command_entries_of`] with each hint from `keymap` (F4: the effective chord), or from the
+/// fixed table without one.
+pub fn command_entries_with(list: &[(Command, &str)], keymap: Option<&Keymap>) -> Vec<Entry> {
     list.iter()
         .map(|&(c, label)| Entry {
             target: Target::Command(c),
             icon: command_icon(c),
             label: label.to_owned(),
             detail: String::new(),
-            hint: hint(Platform::CURRENT, c).to_owned(),
+            hint: match keymap {
+                Some(k) => k.hint(Platform::CURRENT, c),
+                None => hint(Platform::CURRENT, c).to_owned(),
+            },
             state: None,
         })
         .collect()
@@ -265,6 +276,8 @@ pub struct RowsOptions {
     /// Tabs that need the owner come first: an empty query lists them under QUICK OPEN, and a
     /// query breaks score ties by status (Wait, Error, Done, the rest).
     pub status_first: bool,
+    /// F4: the effective shortcuts the COMMANDS hints show (`None`: the fixed table).
+    pub keymap: Option<Arc<Keymap>>,
 }
 
 impl Default for RowsOptions {
@@ -274,6 +287,7 @@ impl Default for RowsOptions {
             commands: LISTED,
             settings: Vec::new(),
             status_first: false,
+            keymap: None,
         }
     }
 }
@@ -356,7 +370,11 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
     section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
     section(Section::Tabs, input.tabs.clone(), 0);
     section(Section::Worktrees, input.worktrees.clone(), 0);
-    section(Section::Commands, command_entries_of(o.commands), 0);
+    section(
+        Section::Commands,
+        command_entries_with(o.commands, o.keymap.as_deref()),
+        0,
+    );
     section(Section::Settings, o.settings.clone(), 0);
     out
 }
@@ -1019,7 +1037,43 @@ mod tests {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&Default::default()),
             status_first: true,
+            keymap: None,
         }
+    }
+
+    /// F4: the palette shows each command's effective chord; without a keymap, the table's.
+    #[test]
+    fn palette_hints_follow_the_keymap() {
+        let km = Keymap::from_json(
+            r#"[{ "command": "split_right", "keys": "cmd-shift-y" },
+                { "command": "toggle_sidebar", "keys": null }]"#,
+        );
+        let hint_of = |o: &RowsOptions, label: &str| {
+            rows_with(label, &Input::default(), o)
+                .into_iter()
+                .find(|r| r.entry.label == label)
+                .map(|r| r.entry.hint)
+                .unwrap()
+        };
+        let with = RowsOptions {
+            keymap: Some(Arc::new(km)),
+            ..palette()
+        };
+        let p = Platform::CURRENT;
+        let (right, sidebar) = (Command::SplitRight, Command::ToggleSidebar);
+        // The keymap is the macOS table: a changed chord reads as macOS shows it.
+        assert_eq!(hint_of(&with, "Split pane right"), "⇧⌘Y");
+        assert_eq!(hint_of(&with, "Show or hide sidebar"), "");
+        assert_eq!(
+            hint_of(&with, "Split pane down"),
+            hint(p, Command::SplitDown)
+        );
+        assert_eq!(hint_of(&palette(), "Split pane right"), hint(p, right));
+        assert_eq!(
+            hint_of(&palette(), "Show or hide sidebar"),
+            hint(p, sidebar)
+        );
+        assert_eq!(hint_of(&with, "Reload keybindings"), "");
     }
 
     #[test]

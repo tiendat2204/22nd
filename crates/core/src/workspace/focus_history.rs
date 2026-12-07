@@ -188,7 +188,7 @@ impl WorkspaceCore {
         let Some(spot) = target else {
             return;
         };
-        // TODO(N2): swap this select + focus_pane block for `focus_session` when N2 lands.
+        // Not `focus_session`: pane id, keeps CHANGES open, handles placeholders and a gone pane.
         self.select(&spot.worktree);
         if let Some(wt) = self.layout.worktrees.get_mut(&spot.worktree) {
             if let Some((group, tab)) = wt.locate_pane(spot.pane) {

@@ -13,6 +13,7 @@ pub mod glass;
 pub mod input;
 pub mod instance;
 pub mod jobs;
+pub mod keybindings;
 pub mod launcher;
 pub mod models;
 pub mod notify;

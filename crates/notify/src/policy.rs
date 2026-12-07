@@ -143,10 +143,17 @@ struct Track {
     worktree: String,
     label: String,
     kind: Option<AgentKind>,
+    /// The agent the session was last known to run; kept when `kind` goes back to `None`
+    /// (the agent exited, or is not recognised right now). Only the notice switch reads it.
+    last_agent: Option<AgentKind>,
     state: AgentState,
     run_since: Option<Instant>,
     /// Entered WAIT at this time and has not yet notified; kept until it leaves WAIT.
     pending_wait: Option<Instant>,
+    /// The last phase the debounce held back, with its message and the agent it was about;
+    /// fires when the debounce ends, unless a later phase or a reported change replaces it
+    /// first (G10).
+    pending_phase: Option<(Reason, Option<String>, AgentKind)>,
     last_notified: [Option<Instant>; 5],
 }
 
@@ -183,6 +190,11 @@ impl Policy {
     /// Apply the per-state matrix (`config.matrix`); off keeps the rules that predate it.
     pub fn set_matrix(&mut self, on: bool) {
         self.matrix = on;
+        if !on {
+            for t in self.tracks.values_mut() {
+                t.pending_phase = None;
+            }
+        }
     }
 
     /// Withhold (`true`) or allow the detector-derived announcements of `session` (Waiting,
@@ -204,6 +216,13 @@ impl Policy {
     pub fn cancel_wait(&mut self, session: SessionId) {
         if let Some(t) = self.tracks.get_mut(&session) {
             t.pending_wait = None;
+        }
+    }
+
+    /// Drop the session's held phase (its reported phase changed since).
+    pub fn cancel_phase(&mut self, session: SessionId) {
+        if let Some(t) = self.tracks.get_mut(&session) {
+            t.pending_phase = None;
         }
     }
 
@@ -250,9 +269,11 @@ impl Policy {
             worktree: worktree.clone(),
             label: String::new(),
             kind,
+            last_agent: None,
             state: AgentState::NoAgent,
             run_since: None,
             pending_wait: None,
+            pending_phase: None,
             last_notified: [None; 5],
         });
         if t.worktree != worktree {
@@ -267,6 +288,7 @@ impl Policy {
         }
         t.label = label;
         t.kind = kind;
+        t.last_agent = kind.or(t.last_agent);
     }
 
     pub fn observe(&mut self, now: Instant, ev: Event, ctx: Context) -> Vec<Notification> {
@@ -344,6 +366,11 @@ impl Policy {
                     Phase::Error => Reason::Error,
                     Phase::Done => Reason::Done,
                 };
+                // Held by the debounce only (not by focus): kept to fire when it ends.
+                let held = matches!(self.verdict(now, session, reason, ctx), Verdict::Defer)
+                    && !ctx.suppresses(session);
+                let t = self.tracks.get_mut(&session).expect("just touched");
+                t.pending_phase = t.kind.filter(|_| held).map(|k| (reason, msg.clone(), k));
                 self.fire(now, session, reason, ctx, msg)
             }
             Event::Notice {
@@ -372,9 +399,14 @@ impl Policy {
             OscNotify::Agents => kind.is_some(),
             OscNotify::All => true,
         };
+        // The switch of the pane's agent now and of the one it last ran (G43): a pane not
+        // recognised right now stays under its agent's switch. Either one off drops it.
+        let last = self.tracks.get(&session).and_then(|t| t.last_agent);
+        let off = |k: Option<AgentKind>| k.is_some_and(|k| !self.config.kind_enabled(k));
         if !allowed
             || !self.config.notifications_enabled
-            || kind.is_some_and(|k| !self.config.kind_enabled(k))
+            || off(kind)
+            || off(last)
             || ctx.suppresses(session)
         {
             return vec![];
@@ -520,13 +552,46 @@ impl Policy {
                 Verdict::Defer => {}
             }
         }
+        let mut held: Vec<(SessionId, Reason, AgentKind)> = self
+            .tracks
+            .iter()
+            .filter_map(|(id, t)| {
+                let (reason, _, kind) = t.pending_phase.as_ref()?;
+                Some((*id, *reason, *kind))
+            })
+            .collect();
+        held.sort_unstable_by_key(|(id, ..)| *id);
+        for (id, reason, kind) in held {
+            // Judge and announce under the agent it was held with (its switch, its name),
+            // whatever the detector says now (it may not know the agent the report named, or
+            // see another one); the track's kind is put back after.
+            let t = self.tracks.get_mut(&id).expect("listed");
+            let now_kind = t.kind.replace(kind);
+            match self.verdict(now, id, reason, ctx) {
+                Verdict::Fire { .. } => {
+                    let t = self.tracks.get_mut(&id).expect("listed");
+                    let msg = t.pending_phase.take().and_then(|(_, m, _)| m);
+                    out.extend(self.fire(now, id, reason, ctx, msg));
+                }
+                Verdict::Drop => self.tracks.get_mut(&id).expect("listed").pending_phase = None,
+                // Watched when it came due: a Blocked or Error waits for focus to leave (it
+                // still lasts, or a change would have cancelled it); the user saw the rest.
+                Verdict::Defer => {
+                    if ctx.suppresses(id) && !matches!(reason, Reason::Blocked | Reason::Error) {
+                        self.tracks.get_mut(&id).expect("listed").pending_phase = None;
+                    }
+                }
+            }
+            self.tracks.get_mut(&id).expect("listed").kind = now_kind;
+        }
         out
     }
 
     /// When the app should next call [`Self::poll`], if a time-based wake-up is needed.
-    /// Waits held back only by focus have no deadline: poll again on focus change.
+    /// Waits and phases held back only by focus have no deadline: poll again on focus change.
     pub fn next_deadline(&self, ctx: Context) -> Option<Instant> {
-        self.tracks
+        let waits = self
+            .tracks
             .iter()
             .filter(|(id, _)| !ctx.suppresses(**id) && !self.muted.contains(*id))
             .filter_map(|(_, t)| {
@@ -534,8 +599,16 @@ impl Policy {
                 let hold = since + MIN_HOLD;
                 let deb = t.last_notified[Reason::Waiting.group()].map(|l| l + DEBOUNCE);
                 Some(deb.map_or(hold, |d| d.max(hold)))
-            })
-            .min()
+            });
+        let phases = self
+            .tracks
+            .iter()
+            .filter(|(id, _)| !ctx.suppresses(**id))
+            .filter_map(|(_, t)| {
+                let (reason, ..) = t.pending_phase.as_ref()?;
+                Some(t.last_notified[reason.group()]? + DEBOUNCE)
+            });
+        waits.chain(phases).min()
     }
 
     pub fn unread_count(&self, worktree: &str) -> usize {
@@ -549,6 +622,14 @@ impl Policy {
     /// The user focused this worktree: clear its unread set.
     pub fn focus_worktree(&mut self, worktree: &str) {
         self.unread.remove(worktree);
+    }
+
+    /// Every session is gone (a new daemon epoch, whose ids name other sessions): as
+    /// [`Self::forget`] for each, the last known agents included.
+    pub fn forget_all(&mut self) {
+        self.tracks.clear();
+        self.muted.clear();
+        self.unread.clear();
     }
 
     /// The session closed: drop its state and unread mark under every worktree key.
@@ -1073,6 +1154,39 @@ mod tests {
         );
     }
 
+    /// G43: the per-agent switch also applies to the agent the session was last known as, so
+    /// a Claude pane not recognised right now (`kind: None`, `osc_notify` All) stays quiet with
+    /// `notify_claude` off. Safe side (owner, D1 review M2): either kind switched off drops it,
+    /// so a shell after an agent exits stays under that agent's switch.
+    #[test]
+    fn notice_obeys_the_switch_of_the_last_known_agent() {
+        let (mut p, t0) = pol();
+        p.config.osc_notify = OscNotify::All;
+        p.config.notify_claude = false;
+        p.observe(t0, st(1, Running), BG);
+        let unknown = Event::State {
+            session: 1,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: None,
+            state: NoAgent,
+        };
+        p.observe(t0 + ms(1000), unknown, BG);
+        assert!(p.observe(t0 + ms(2000), notice(1, None), BG).is_empty());
+        // Now said to be Codex (on), last known as Claude (off): dropped.
+        assert!(p
+            .observe(t0 + ms(2000), notice(1, Some(AgentKind::Codex)), BG)
+            .is_empty());
+        // A shell that never ran an agent still posts.
+        assert_eq!(p.observe(t0, notice(2, None), BG).len(), 1);
+        p.config.notify_claude = true;
+        assert_eq!(p.observe(t0 + ms(3000), notice(1, None), BG).len(), 1);
+        // Closed and reused: forgotten.
+        p.config.notify_claude = false;
+        p.forget(1);
+        assert_eq!(p.observe(t0 + ms(30_000), notice(1, None), BG).len(), 1);
+    }
+
     #[test]
     fn focused_notice_does_not_consume_budget() {
         let (mut p, t0) = pol();
@@ -1179,6 +1293,136 @@ mod tests {
         p.set_muted(1, false);
         assert!(p.poll(t0 + ms(9000), BG).is_empty());
         assert_eq!(p.next_deadline(BG), None);
+    }
+
+    /// G10: a phase the debounce holds back is kept and fires when the debounce ends, as WAIT
+    /// does.
+    #[test]
+    fn debounced_phase_fires_when_the_debounce_ends() {
+        let (mut p, t0) = on();
+        let first = p.observe(t0, ph(1, Phase::Blocked, Some("first")), BG);
+        assert_eq!(first.len(), 1);
+        p.observe(t0 + ms(1000), ph(1, Phase::Working, None), BG);
+        assert!(p
+            .observe(t0 + ms(3000), ph(1, Phase::Blocked, Some("second")), BG)
+            .is_empty());
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(10_000)));
+        assert!(p.poll(t0 + ms(9999), BG).is_empty());
+        let n = p.poll(t0 + ms(10_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(
+            (n[0].reason, n[0].body.as_str()),
+            (Reason::Blocked, "second")
+        );
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(30_000), BG).is_empty());
+        // The matrix turned off drops what is held.
+        p.observe(t0 + ms(31_000), ph(1, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(32_000), ph(1, Phase::Blocked, None), BG)
+            .is_empty());
+        p.set_matrix(false);
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(60_000), BG).is_empty());
+    }
+
+    /// G10: only the last held phase of a session is kept; a phase that does not notify, or
+    /// `cancel_phase` (any reported change), drops it.
+    #[test]
+    fn only_the_last_debounced_phase_is_kept() {
+        let (mut p, t0) = on();
+        assert_eq!(p.observe(t0, ph(1, Phase::Blocked, None), BG).len(), 1);
+        let err = p.observe(t0 + ms(1000), ph(1, Phase::Error, Some("boom")), BG);
+        assert_eq!(err.len(), 1);
+        assert!(p
+            .observe(t0 + ms(2000), ph(1, Phase::Blocked, Some("again")), BG)
+            .is_empty());
+        assert!(p
+            .observe(t0 + ms(3000), ph(1, Phase::Error, Some("worse")), BG)
+            .is_empty());
+        assert_eq!(p.next_deadline(BG), Some(t0 + ms(11_000)));
+        // The Blocked was replaced by the Error.
+        assert!(p.poll(t0 + ms(10_000), BG).is_empty());
+        let n = p.poll(t0 + ms(11_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].reason, n[0].body.as_str()), (Reason::Error, "worse"));
+        // A silent phase (Working is off by default) drops the held one.
+        assert_eq!(p.observe(t0, ph(2, Phase::Done, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Done, None), BG)
+            .is_empty());
+        p.observe(t0 + ms(2000), ph(2, Phase::Working, None), BG);
+        // So does cancel_phase.
+        assert_eq!(p.observe(t0, ph(3, Phase::Done, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(3, Phase::Done, None), BG)
+            .is_empty());
+        p.cancel_phase(3);
+        assert_eq!(p.next_deadline(BG), None);
+        assert!(p.poll(t0 + ms(20_000), BG).is_empty());
+    }
+
+    /// G10: a held Blocked or Error that is watched when the debounce ends fires once focus
+    /// leaves (while it lasts); a held Done the user watched is dropped. A phase held back by
+    /// focus alone is not kept here (the core owes Blocked / Error itself).
+    #[test]
+    fn debounced_phase_watched_at_expiry() {
+        let (mut p, t0) = on();
+        let watching = |id| Context {
+            focused_session: Some(id),
+            window_focused: true,
+        };
+        p.observe(t0, ph(1, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(1, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        assert!(p.poll(t0 + ms(10_000), watching(1)).is_empty());
+        assert_eq!(p.next_deadline(watching(1)), None);
+        let n = p.poll(t0 + ms(12_000), BG);
+        assert_eq!((n[0].reason, n[0].body.as_str()), (Reason::Blocked, "b"));
+        p.observe(t0, ph(2, Phase::Done, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Done, None), BG)
+            .is_empty());
+        assert!(p.poll(t0 + ms(10_000), watching(2)).is_empty());
+        assert!(p.poll(t0 + ms(12_000), BG).is_empty());
+        p.observe(t0, ph(3, Phase::Blocked, None), BG);
+        assert!(p
+            .observe(t0 + ms(1000), ph(3, Phase::Blocked, None), watching(3))
+            .is_empty());
+        assert!(p.poll(t0 + ms(20_000), BG).is_empty());
+    }
+
+    /// G10 fix round 2: a held phase is judged and announced under the agent it was held
+    /// with, whatever the detector says when it comes due.
+    #[test]
+    fn held_phase_is_judged_under_the_kind_it_was_held_with() {
+        let (mut p, t0) = on();
+        let codex = |session| Event::State {
+            session,
+            worktree: "/w".into(),
+            label: "feat".into(),
+            kind: Some(AgentKind::Codex),
+            state: Running,
+        };
+        // Claude switched off after the hold: nothing, though the detector says Codex now.
+        assert_eq!(p.observe(t0, ph(1, Phase::Blocked, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(1, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        p.config.notify_claude = false;
+        p.observe(t0 + ms(2000), codex(1), BG);
+        assert!(p.poll(t0 + ms(10_000), BG).is_empty());
+        // Switched on: it is announced as Claude's.
+        p.config.notify_claude = true;
+        assert_eq!(p.observe(t0, ph(2, Phase::Blocked, None), BG).len(), 1);
+        assert!(p
+            .observe(t0 + ms(1000), ph(2, Phase::Blocked, Some("b")), BG)
+            .is_empty());
+        p.observe(t0 + ms(2000), codex(2), BG);
+        let n = p.poll(t0 + ms(10_000), BG);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].title, "Claude needs input");
     }
 
     #[test]

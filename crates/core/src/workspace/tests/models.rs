@@ -591,3 +591,33 @@ fn reported_block_notifies_through_notify_tick() {
     let n = notifier.sent.lock().unwrap()[0].clone();
     assert_eq!((n.session, n.body.as_str()), (id, "Allow Bash?"));
 }
+
+/// G10 fix round 2: `notify_tick` settles report changes before the glue polls, so a phase
+/// the debounce held is not released on the tick whose report already went Idle.
+#[test]
+fn held_phase_is_not_released_on_the_tick_the_report_goes_idle() {
+    use std::time::{Duration, Instant};
+    use twenty2nd_proto::ProgramState as P;
+    let mut r = Rig::new();
+    let id = r.core.focused_pane_session().unwrap();
+    r.agent(id, ProtoState::Running);
+    let fake = crate::notify::fakes::rig();
+    let notifier = std::sync::Arc::clone(&fake.notifier);
+    r.core.set_notify(fake.glue);
+    r.core.set_features(program_status());
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let step = |r: &mut Rig, s: u64, p: P| {
+        r.backend.set_report(id, program_report(p, Some("why")));
+        r.core.notify_tick(at(s), false)
+    };
+    step(&mut r, 0, P::Working);
+    step(&mut r, 1, P::Blocked);
+    assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
+    step(&mut r, 2, P::Working);
+    assert_eq!(step(&mut r, 3, P::Blocked), Some(at(11)));
+    // Due at 11 s, but the report is Idle by then: nothing.
+    step(&mut r, 11, P::Idle);
+    step(&mut r, 12, P::Idle);
+    assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
+}
