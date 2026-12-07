@@ -37,6 +37,7 @@ use twenty2nd_proto::SessionId;
 use super::header::{plan_header, HeaderPlan};
 use super::tab_bar::{plan_bar, plan_strip, BarOpts, BarPlan, StripPlan};
 use super::UiState;
+use crate::title_tools::{self, TitleTools};
 
 /// One divider's drag: which split it moves and the area that split divides.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +117,9 @@ pub struct Layout {
     pub column: Rect,
     pub groups: Vec<GroupPlan>,
     pub dividers: Vec<DividerPlan>,
+    /// The eye / ⌘ / + at the title cell's right edge (G8); while `Some`, no bar or strip
+    /// draws an eye or ⌘.
+    pub title_tools: Option<TitleTools>,
 }
 
 /// What the layout needs besides the core.
@@ -145,13 +149,25 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     core.frame_mut().panes_area = frame.main;
     let title_row = core.bars_in_title_row();
     let changes_dot = core.changes_dot();
+    let focus = core
+        .layout
+        .selected
+        .as_ref()
+        .and_then(|s| core.layout.worktrees.get(s))
+        .filter(|_| !core.epoch_pending)
+        .map_or(GroupId(1), |w| w.focused);
+    let title_tools = title_tools::plan(&frame, input.platform, hidden, changes_dot, focus);
+    // The title cell's tools replace the bars' (and the strip's) eye and ⌘.
+    let title_buttons = title_tools
+        .is_none()
+        .then_some(TitleButtons { changes_dot });
     let (strip, bar_row) = if title_row {
         (None, frame.tabbar)
     } else {
         let strip = plan_strip(
             frame.tabbar,
             prefs.tab_bar_behaviour,
-            TitleButtons { changes_dot },
+            title_buttons,
             input.platform,
         );
         let top = Rect::from_min_max(frame.main.min, pos2(frame.main.max.x, frame.main.min.y));
@@ -202,7 +218,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
             let opts = BarOpts {
                 group: id,
                 close_plate: n > 1,
-                title_buttons: corner.then_some(TitleButtons { changes_dot }),
+                title_buttons: title_buttons.filter(|_| corner),
                 platform: input.platform,
                 drag_window: top_row,
                 focus: match (n, focused) {
@@ -282,6 +298,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         column,
         groups,
         dividers,
+        title_tools,
     }
 }
 

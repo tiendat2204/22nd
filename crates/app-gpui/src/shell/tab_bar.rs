@@ -384,12 +384,12 @@ pub struct StripPlan {
     pub drag: Vec<Rect>,
 }
 
-/// Left / Right / Below: a bar-high strip with the eye and ⌘ at its right end and a drag area
-/// elsewhere; Hidden: a plain drag strip.
+/// Left / Right / Below: a bar-high strip with the eye and ⌘ (`buttons`; none while the title
+/// cell has them, G8) at its right end and a drag area elsewhere; Hidden: a plain drag strip.
 pub fn plan_strip(
     rect: Rect,
     behaviour: Visibility,
-    buttons: TitleButtons,
+    buttons: Option<TitleButtons>,
     platform: Platform,
 ) -> StripPlan {
     if behaviour == Visibility::Hidden {
@@ -400,7 +400,7 @@ pub fn plan_strip(
             drag: rect.is_positive().then_some(rect).into_iter().collect(),
         };
     }
-    let tools = bar_tools(false, Some(buttons), platform);
+    let tools = bar_tools(false, buttons, platform);
     let w = tools_w(tools.len());
     let tools_rect = (!tools.is_empty() && w <= rect.width())
         .then(|| Rect::from_min_max(pos2(rect.max.x - w, rect.min.y), rect.max));
