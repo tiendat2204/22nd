@@ -265,7 +265,114 @@ ghostty` or the Ghostty setting).
 - Leaving the screen's edge with `j`/`k` centres the cursor's line (core's `scroll_to` rule)
   instead of scrolling one row.
 - The yank of a large selection over the daemon takes a frame per screen of rows it never saw.
-  Rows trimmed out of the scrollback meanwhile read as empty lines.
-- A scrollback clear (`CSI 3J`) during copy mode is not detected. The cursor may then sit on a
-  line that no longer exists until the next key snaps it into view.
+  (Fix round 1: rows trimmed meanwhile now cancel the yank with a warning instead of reading
+  as empty lines.)
+- A scrollback clear (`CSI 3J`) during copy mode is caught only by fix round 1's trimmed-top
+  rule: the cursor may sit on a cleared line for up to one wait (1 s) before it moves to the
+  new top.
 - Hints: the menu bar (F7) has no Copy Mode item. The pane header's mark has no tooltip.
+
+## Fix round 1 (review: `task-F3-review.md`, "Needs fixes")
+
+Commit `eda3c02` on `rx-f3`.
+
+### C1: a big yank never puts blank lines on the clipboard
+
+- **The wait starts with the first frame after the yank key.** `key()` has no clock, so
+  `yank` leaves the deadline unset (`Collect { first, deadline: None }`) and the next
+  `observe` sets it from that frame's `now`. The stale `self.now` field is gone. An idle
+  pause before `y` cannot use up the wait.
+- **Progress is reading the first unread line**, not "any new row". The wait restarts when
+  the first line under the selection that is still unread changes. New rows elsewhere in the
+  span (a trimming view moving down under output) do not stretch it.
+- **No partial yank.** `CopyOut::missing` counts the lines under the selection still unread.
+  When the wait runs out, or the first unread line is above the history's top, copy mode exits
+  with `yank: None` and that count. The view emits `TerminalEvent::CopyIncomplete { missing }`;
+  the shell shows a Warning, `copy_mode::incomplete_notice`: "Copy cancelled: N lines were not
+  available" ("1 line was"). The clipboard is untouched.
+- Rows already read stay readable after the history drops them: a selection whose every row
+  was read yanks at once, trimmed or not (that is the real text).
+
+### I1: lines trimmed at the history cap
+
+- **Detecting the top.** A line copy mode asked the view to show that stays above the view's
+  top, with no frame moving the view up, for one wait (`COLLECT_TIMEOUT`, 1 s) means the view
+  is at the history's top. `seen_top` becomes the view's top, and `cap` records the view's
+  offset there (the history's size).
+- **Following the top.** From then on every frame sets `seen_top = max(seen_top, count - cap)`
+  (`cap` grows if the view is ever seen scrolled further back, so a wrong guess corrects
+  itself). The cursor (`shown_line`) clamps to it, so it moves with the top as output drops
+  lines and stays drawn; motions start from it.
+- **The anchor and the yank.** The selection's drawing clips at the view, as before. A yank
+  whose first unread line is above `seen_top` cancels at once (C1's path, counted missing);
+  lines held from earlier reads still count as read.
+- **Waking up.** While an asked line is above the view, `observe` asks for a frame every 0.1 s,
+  so the check runs without output. The wheel (`user_scrolled`) clears the ask, so a line left
+  above the view on purpose is never taken for the top.
+- **Keys are swallowed for at most one wait without progress**, output or not.
+
+### Minors
+
+1. **⇧⌘X from the find field.** `find_frame`'s "closed elsewhere" branch now gives the keyboard
+   back to the pane when the field had it (blur if the pane is not the focused one), as the
+   bar's own close does.
+2. **`w`/`b`/`e` into unseen rows: left for later.** Doing it right means replaying the motion
+   after the scroll lands, and handling the history's top on `b`. A half version (press twice)
+   is not worth the extra state. `w`/`b`/`e` still stop at the rows copy mode holds (always
+   the view, plus the cursor's neighbours).
+
+### Tests (red → green)
+
+Core (`crates/core/src/terminal/copy_mode.rs`, 56 now). The fake `Term` has a history `cap`:
+output past it drops the oldest line and `base` counts on. The rig adds `answer()` (the daemon
+answers, one frame), `later(dt)` (a frame `dt` on, unanswered) and a sticky `missing`.
+
+- Red before the fix (6):
+  - `the_yank_gives_up_on_rows_it_cannot_reach_and_copies_nothing` (was "…reach", which
+    asserted blank lines): not done 0.1 s before the wait ends; then `yanked == None`,
+    `missing == 8`.
+  - `an_idle_pause_before_y_does_not_use_up_the_wait`: 5 s idle, `y` with the scroll held, a
+    stale frame. It must not exit; after the answer, the full text.
+  - `the_cursor_follows_the_top_of_trimmed_history`: `g`, 3 lines trimmed. A repaint is asked;
+    after one wait the cursor is on the top line left and drawn. 2 more trimmed: it follows at
+    once. `j`, then `k k` stop at the top.
+  - `a_yank_over_lines_trimmed_before_they_were_read_copies_nothing`: `g V`, 6 trimmed, `G y`,
+    then output every 0.05 s. It ends within two waits, with no yank and `missing >= 2`.
+  - `once_the_top_is_known_trimmed_a_yank_over_it_stops_at_once`: the same with the top already
+    found. It cancels on the key.
+  - `the_notice_counts_the_lines`.
+- Green guards (passed before too):
+  - `a_slow_daemon_still_gives_the_whole_text`: each answer takes 0.9 s with a stale frame
+    between, about 6 s in all. The full text.
+  - `a_selection_from_trimmed_lines_yanks_what_it_still_holds`.
+
+gpui (`crates/app-gpui/tests/copy_mode.rs`, Mac only, 14 now):
+
+- `a_yank_it_cannot_finish_copies_nothing_and_warns`: workspace; the fake never scrolls; after
+  1.2 s the clipboard is still "kept", copy mode is off, `core.message` is the notice for 16
+  lines, and `info_message` is `None`.
+- `shift_cmd_x_from_the_find_field_gives_the_keys_to_copy_mode`: ⌘F, type, ⇧⌘X, `k` moves the
+  copy cursor, no PTY write.
+
+### Gate (Windows; `CARGO_BUILD_JOBS=4`, own target dir `22nd-targets/f3`)
+
+- **fmt:** root and `crates/app-gpui` clean.
+- **Workspace clippy:** `cargo clippy --workspace --all-targets -- -D warnings`: `Finished`, no
+  warnings.
+- **Core tests:** `cargo test -p twenty2nd-core --no-fail-fast`: 892 passed, 8 failed. The 8 are
+  the known G30 Windows failures (bundle_paths, wiring, instance, accounts panel login path,
+  settings/layout fixtures, layout cwd, rebuild plan).
+- **gpui cross-clippy:** `crates/app-gpui`,
+  `cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings`: `Finished`, clean.
+
+### Mac
+
+Run `cargo test --test copy_mode` (14) in `crates/app-gpui` as well as the earlier list. Add to
+the hand check:
+
+- Start the app (and its daemon, quit first) with `TWENTY2ND_SCROLLBACK_LINES=200`, then run
+  `while true; do date; sleep 0.05; done`. Press ⇧⌘X, `g`. Within about a second the block sits
+  on the top line and moves down with it.
+- `V`, `G`, `y` while output flows: within about two seconds copy mode ends with the Warning
+  "Copy cancelled: N lines were not available", and ⌘V pastes the old clipboard.
+- ⌘F, type, ⇧⌘X, `k`: the block moves.
