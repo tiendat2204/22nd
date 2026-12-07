@@ -539,3 +539,47 @@ succeeded with a shorter text, silently. The mutation run reproduces it: the yan
   warns). Retyping works, since the top is found by then.
 - Keys past the bound (other than a yank) are dropped silently. This is harmless for held
   motion keys.
+
+## Fix round 4 (Codex)
+
+`rx-f3b`, on top of `0fbe421`. Commit `e170e40`.
+
+### Bug
+
+`CopyMode::observe` returned `interrupted()` on any frame with `ended` set. That included a
+session that had already ended before copy mode was entered. So ⇧⌘X on an exited pane, to copy
+its final log, closed at once. The test `the_session_ending_leaves` pinned this ("Also when it
+had ended before the first frame").
+
+### Fix
+
+- **Ended before entry.** `CopyMode::ended` records the session's state at the first frame. A
+  session that had already ended stays copyable: its last screen is readable, and motions,
+  selection and yank work.
+- **Ended during copy mode.** Only a live→ended change while copy mode is on leaves. When a
+  yank was waiting, it leaves with `Cancelled::Interrupted` (the "Copy cancelled" warning).
+- **Scrolls on an ended session** may go unanswered. A yank waiting on one is cancelled by the
+  usual 1 s wait (`NotShown`) or the round-3 queue rule. It is never partial.
+- **Test literals.** Three test literals from earlier rounds (`want.join("…")`) held a raw
+  newline inside the quotes instead of `\n`. That is the same value, but now written as `\n`.
+
+### Tests
+
+- Core `copy_mode.rs`, 71 tests:
+  - `the_session_ending_leaves` now covers only the live→ended case, with no warning when no
+    yank was waiting.
+  - New `an_ended_session_can_be_copied`. It enters on an ended pane (`Rig::with_ended`), then
+    `k k V j y` yanks "log one\nlog two". A yank over rows above the screen whose scroll goes
+    unanswered is cancelled after the wait, with no yank.
+  - New `a_session_ending_while_a_yank_waits_warns`: live→ended mid-collect gives
+    `Interrupted` and no yank.
+- gpui `tests/copy_mode.rs` (Mac only): new `an_ended_pane_can_be_copied`. With the fake
+  session's `exit` set before ⇧⌘X, copy mode stays on, and `k shift-v j y` puts both lines on
+  the clipboard. `the_session_ending_leaves`, which enters live and then ends, is unchanged.
+
+### Gate (Windows; `CARGO_BUILD_JOBS=4`)
+
+- **fmt:** root and `crates/app-gpui` clean.
+- **Workspace clippy** `-D warnings`: clean.
+- **Core tests** `--no-fail-fast`: 946 passed, 8 failed (the known G30 Windows failures).
+- **gpui cross-clippy** `aarch64-apple-darwin --all-targets -D warnings`: clean.

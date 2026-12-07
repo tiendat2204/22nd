@@ -35,18 +35,25 @@
 //! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
 //! pane takes the keys as on a click; the owner hears `Dropped`. Only gpui's `ExternalPaths`
 //! drops land here: a tab drag is a `DraggedTab`, which the shell's root takes.
+//!
+//! ⌘V (G2) goes through core's `paste_plan`: files copied in Finder type their escaped paths
+//! as a drop does (gpui gives them before the pasteboard string, which is only their names);
+//! an image alone (a screenshot copied with ⌃⇧⌘4) is saved under `$TMPDIR/22nd-paste` and its
+//! path typed; anything else pastes its text. A refused name or image: the owner hears
+//! `PasteRefused` and warns.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use std::ops::Range;
 
 use gpui::{
-    point, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, Subscription, Task,
-    UTF16Selection, Window,
+    point, px, size, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollDelta,
+    ScrollEvent, Styled as _, Subscription, Task, UTF16Selection, Window,
 };
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
@@ -58,6 +65,9 @@ use twenty2nd_core::terminal::copy_mode::{
 };
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
+use twenty2nd_core::terminal::paste::{
+    paste_dir, paste_plan, resolve_paste, ClipEntry, PastePlan, PasteRefusal,
+};
 use twenty2nd_core::terminal::selection::{Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
@@ -78,6 +88,18 @@ use crate::find_bar::{self, BarLook, FindField, FindInputs};
 use crate::keymap::{Copy, CopySelection, Find, FindNext, FindPrev, Paste, Quit, TERMINAL};
 use crate::kit::text_field::{FieldEvent, NavKey, TextField};
 use crate::waker::waker_for;
+
+/// gpui's clipboard entry as core's (G2's `paste_plan`).
+fn clip_entry(entry: ClipboardEntry) -> ClipEntry {
+    match entry {
+        ClipboardEntry::String(s) => ClipEntry::Text(s.into_text()),
+        ClipboardEntry::ExternalPaths(p) => ClipEntry::Paths(p.paths().to_vec()),
+        ClipboardEntry::Image(image) => ClipEntry::Image {
+            ext: image.format.extension(),
+            bytes: image.bytes,
+        },
+    }
+}
 
 /// Shown while the session has no screen yet (connecting, or it just vanished).
 pub const PLACEHOLDER: &str = "connecting…";
@@ -122,6 +144,9 @@ pub enum TerminalEvent {
     /// A copy-mode yank was cancelled (F3): the clipboard is untouched; the owner warns
     /// (`copy_mode::cancel_notice`).
     CopyCancelled(Cancelled),
+    /// ⌘V typed less than the clipboard held (G2): refused file names, or an image too large
+    /// or not saved. The owner warns (`PasteRefusal::notice`).
+    PasteRefused(PasteRefusal),
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -216,6 +241,8 @@ pub struct TerminalView {
     find_timer: Option<Task<()>>,
     /// F3: wakes copy mode while a yank waits for rows to scroll into view.
     copy_timer: Option<Task<()>>,
+    /// G2: where a pasted image is saved (`paste_dir()`; tests set a temp dir).
+    paste_dir: PathBuf,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -283,7 +310,22 @@ impl TerminalView {
             find_in: FindInputs::default(),
             find_timer: None,
             copy_timer: None,
+            paste_dir: paste_dir(),
         }
+    }
+
+    /// Save pasted images in `dir` instead of `$TMPDIR/22nd-paste` (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_paste_dir(&mut self, dir: PathBuf) {
+        self.paste_dir = dir;
+    }
+
+    /// The session can take a paste: it has a screen, the pane has been laid out, and the
+    /// process has not ended.
+    fn takes_input(&self) -> bool {
+        self.backend.screen(self.id).is_some()
+            && self.cell().is_some()
+            && !self.backend.info(self.id).is_some_and(|i| i.exit.is_some())
     }
 
     /// The input method's model (the open composition, if any).
@@ -892,11 +934,26 @@ impl TerminalView {
             // Nothing reaches the session in copy mode.
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        let entries = item.into_entries().map(clip_entry).collect();
+        let Some(plan) = paste_plan(entries) else {
+            return;
+        };
+        // An image is saved only for a session that will receive its path (review M3).
+        if matches!(plan, PastePlan::Image { .. }) && !self.takes_input() {
+            return;
+        }
+        let out = resolve_paste(plan, &self.paste_dir, std::time::SystemTime::now());
+        if let Some(refused) = out.refused {
+            cx.emit(TerminalEvent::PasteRefused(refused));
+        }
+        if out.text.is_empty() {
+            return;
+        }
         let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
-        batch.push(InputEvent::Paste(text));
+        batch.push(InputEvent::Paste(out.text));
         self.feed(&batch, cx);
     }
 

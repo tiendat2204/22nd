@@ -769,6 +769,56 @@ mod palette {
         assert_eq!(settings(&mut h).status_on_tabs, !before);
     }
 
+    /// G7 ("Change Theme…"): a theme row chooses the theme for its list, as a card on the
+    /// Themes page does, and the window re-themes at once.
+    #[test]
+    fn enter_on_theme_row_applies_and_repaints() {
+        let mut h = rig();
+        h.set_settings(|s| s.scheme = Scheme::Dark);
+        assert_eq!(t().name, dark().name);
+        h.keys("cmd-k");
+        h.type_text("dark theme");
+        let current: Vec<String> = rows(&mut h)
+            .iter()
+            .filter(|r| r.section == Section::Settings && r.entry.detail == "current")
+            .map(|r| r.entry.label.clone())
+            .collect();
+        assert_eq!(current, ["Theme: 22nd Dark (dark)"]);
+        h.keys("escape");
+        h.keys("cmd-k");
+        h.type_text("dark theme moss");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned()
+            })
+        );
+        h.keys("enter");
+        assert!(!open(&mut h), "a pick closes it");
+        assert_eq!(settings(&mut h).dark_theme, "moss");
+        assert_eq!(t().name, "Moss", "re-themed at once");
+        h.keys("cmd-k");
+        h.type_text("light theme paper");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Theme {
+                dark: false,
+                id: "paper".to_owned()
+            })
+        );
+        h.keys("enter");
+        let s = settings(&mut h);
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        // Dark is still the scheme in use; Light shows Paper.
+        assert_eq!(t().name, "Moss");
+        h.set_settings(|s| s.scheme = Scheme::Light);
+        assert_eq!(t().name, "Paper");
+    }
+
     #[test]
     fn needs_you_tabs_listed_first_on_open() {
         let mut h = rig();

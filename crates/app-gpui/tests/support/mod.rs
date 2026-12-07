@@ -255,6 +255,29 @@ impl Harness {
             .write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
     }
 
+    /// An image alone on the clipboard, as a screenshot copied with ⌃⇧⌘4 (G2).
+    pub fn set_clipboard_png(&mut self, bytes: &[u8]) {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.to_vec());
+        self.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    }
+
+    /// A Finder copy of `paths`, as gpui's macOS pasteboard reads it (G2): the paths, then
+    /// the pasteboard string (their names, one per line).
+    pub fn set_clipboard_files(&mut self, paths: &[&str]) {
+        let names: Vec<&str> = paths
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap_or(p))
+            .collect();
+        let entries = vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                paths.iter().map(std::path::PathBuf::from).collect(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(names.join("\n"))),
+        ];
+        self.cx.write_to_clipboard(gpui::ClipboardItem { entries });
+    }
+
     /// Move the keyboard focus to `handle` in the window.
     pub fn focus(&mut self, handle: &gpui::FocusHandle) {
         let handle = handle.clone();

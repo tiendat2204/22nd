@@ -117,3 +117,43 @@ temp dirs.
 - No theme swatch on the row: rows use the generic Settings icon.
 - Two imported themes whose display names collide with each other or with a built-in give two rows with the same
   label. The ids differ, so picking works, but the rows look identical.
+
+## Fix round 1 (review `task-G7-review.md`)
+
+Commits: `63adb06` merges gpui-port (with G4) into rx-g7 with no conflicts. `dff11df` is the fix round.
+
+- **I1: `dark` and `light` go to the colour scheme again.**
+  - Theme rows now read "Theme: <name> (dark)" and "Theme: <name> (light)", with "current" marked as before.
+  - The relabel alone makes a built-in theme tie with "Colour scheme: Dark/Light" at 22/29, and ties keep the fixed
+    rows first. An imported dark theme named "Light G7 Owl" still won `light` (30 against 29): I checked this with
+    the penalty set to 0, and the new test failed.
+  - So theme rows also take `launcher::THEME_PENALTY = 2` in the SETTINGS section (`crates/core/src/launcher.rs`).
+    Only `Target::Setting(SettingAction::Theme)` rows get it, so no other row's ranking changes.
+  - New test `single_words_keep_their_winners`, run with that imported theme present:
+    - `light` + Enter → Colour scheme: Light;
+    - `dark` + Enter → Colour scheme: Dark;
+    - `moss` → the Moss row;
+    - `theme` → only theme rows, and a theme row is selected.
+  - `theme_rows_leave_other_settings_first` still passes, including "dark theme moss" and "light theme paper": each
+    query word is scored on its own, so word order does not matter.
+  - The gpui test `enter_on_theme_row_applies_and_repaints` keeps its queries ("dark theme", "dark theme moss",
+    "light theme paper"). Its expected current label is now "Theme: 22nd Dark (dark)".
+- **M3: a no-op theme pick does nothing.**
+  - In `apply_setting`, a `Theme` action compares (`dark_theme`, `light_theme`) before and after `apply`. If they
+    are equal (the theme already in use, or a refused id), it returns `Effects::default()`: no
+    `settings_changed`, no repaint and no `settings_touched`. A close through Esc returns the same `Effects`, so
+    the launcher still closes.
+  - New test: `picking_the_current_theme_is_a_no_op`.
+- **M4.** The literal newline in the string literal is now `\n`.
+- **Not done (logged for later).**
+  - Minor 1: Cf characters (bidi and zero-width) in imported names. This is `clean_name`'s job and is shared with
+    the Themes page.
+  - Minor 2: a "Change Theme…" picker for the 6-row cap is the owner's call.
+- **Gate:**
+  - fmt (root and app-gpui): ok.
+  - Workspace clippy `-D warnings`: ok.
+  - `cargo test -p twenty2nd-core --no-fail-fast`: 977 passed, 8 failed. These are the same 8 known G30 Windows
+    failures.
+  - gpui cross-clippy (aarch64-apple-darwin): ok.
+- **Mac hand check.** Same as above, with the new labels. Also check that ⌘K `light` Enter switches the scheme to
+  Light.

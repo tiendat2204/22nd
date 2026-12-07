@@ -330,13 +330,19 @@ impl DroppedPaths {
 
 /// The status-line warning for `skipped` refused dropped paths, if any.
 pub fn dropped_skip_notice(skipped: usize) -> Option<String> {
+    skip_notice("dropped", skipped)
+}
+
+/// The warning for `skipped` paths [`dropped_paths_text`] refused, `how` they came
+/// ("dropped", "pasted").
+pub(crate) fn skip_notice(how: &str, skipped: usize) -> Option<String> {
     match skipped {
         0 => None,
-        1 => Some(
-            "Skipped 1 dropped file: its name has a control character or is not UTF-8.".to_owned(),
-        ),
+        1 => Some(format!(
+            "Skipped 1 {how} file: its name has a control character or is not UTF-8."
+        )),
         n => Some(format!(
-            "Skipped {n} dropped files: their names have control characters or are not UTF-8."
+            "Skipped {n} {how} files: their names have control characters or are not UTF-8."
         )),
     }
 }
