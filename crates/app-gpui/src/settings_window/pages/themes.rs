@@ -15,12 +15,12 @@ use gpui::{
     Styled as _, Window,
 };
 use twenty2nd_core::prefs::settings::Settings;
-use twenty2nd_core::prefs::theme_store::{choose, ThemeStore};
-use twenty2nd_core::settings_nav::{
-    THEMES_DARK as DARK, THEMES_IMPORT as IMPORT, THEMES_LIGHT as LIGHT,
+use twenty2nd_core::prefs::theme_store::{
+    choose, chosen, import_status, list, list_name, ImportStatus, ThemeStore,
 };
+use twenty2nd_core::settings_nav::THEMES_IMPORT as IMPORT;
 use twenty2nd_design::theme::{dark, Theme};
-use twenty2nd_design::themes::{builtins, find, imported, ThemeDef};
+use twenty2nd_design::themes::ThemeDef;
 use twenty2nd_design::Rgba;
 
 use super::super::rows::{self, button_row, card, section, section_marked, ButtonKind};
@@ -54,15 +54,6 @@ const CARD_GAP: f32 = 12.0;
 const NAME_GAP: f32 = 6.0;
 const NAME_SIZE: f32 = 12.0;
 
-/// How the last import went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusKind {
-    Done,
-    /// Imported, but the copy could not be written.
-    Unsaved,
-    Failed,
-}
-
 /// What the last frame drew (the tests' view of the page).
 #[derive(Debug, Clone)]
 pub struct ThemesDrawn {
@@ -73,7 +64,7 @@ pub struct ThemesDrawn {
     pub in_use_dark: bool,
     pub mark_color: Rgba,
     /// The last import's result under the import row: text, kind, colour.
-    pub status: Option<(String, StatusKind, Rgba)>,
+    pub status: Option<(String, ImportStatus, Rgba)>,
     /// The theme the page was drawn in.
     pub theme: &'static Theme,
 }
@@ -96,71 +87,23 @@ impl Default for ThemesDrawn {
 pub struct ThemesPage {
     /// The file prompt is open (a second "Import…" waits for it).
     pub picking: bool,
-    status: Option<(String, StatusKind)>,
+    status: Option<(String, ImportStatus)>,
     pub drawn: ThemesDrawn,
 }
 
 impl ThemesPage {
     /// Import `path` into the data root's theme store and keep how it went.
     pub fn import(&mut self, data_root: &Path, path: &Path) {
-        self.status = Some(import(&ThemeStore::new(data_root), path));
-    }
-}
-
-/// "Dark mode" or "Light mode".
-pub fn list_name(dark: bool) -> &'static str {
-    if dark {
-        DARK
-    } else {
-        LIGHT
-    }
-}
-
-/// Import `path` into `store` and say how it went (egui's texts).
-pub fn import(store: &ThemeStore, path: &Path) -> (String, StatusKind) {
-    match store.import(path) {
-        Ok(got) if got.stored => (
-            format!("Imported “{}” into {}.", got.name, list_name(got.dark)),
-            StatusKind::Done,
-        ),
-        Ok(got) => (
-            format!(
-                "Imported “{}” into {} for this session only: it couldn't be saved.",
-                got.name,
-                list_name(got.dark)
-            ),
-            StatusKind::Unsaved,
-        ),
-        Err(e) => (e.to_string(), StatusKind::Failed),
-    }
-}
-
-/// The themes of one list: built-ins first, then imported themes by name.
-pub fn list(dark: bool) -> Vec<ThemeDef> {
-    builtins()
-        .iter()
-        .copied()
-        .chain(imported())
-        .filter(|d| d.theme.dark == dark)
-        .collect()
-}
-
-/// The chosen id of one list, as the theme pair reads it: an unknown id or one from the other
-/// list stands for that list's default.
-pub fn chosen(stored: &str, dark: bool) -> &str {
-    match find(stored) {
-        Some(theme) if theme.dark == dark => stored,
-        _ if dark => "22nd-dark",
-        _ => "22nd-light",
+        self.status = Some(import_status(&ThemeStore::new(data_root), path));
     }
 }
 
 /// The status line's colour: `dim`, `waiting` (not saved) or `error`.
-pub fn status_color(kind: StatusKind, theme: &Theme) -> Rgba {
+pub fn status_color(kind: ImportStatus, theme: &Theme) -> Rgba {
     match kind {
-        StatusKind::Done => theme.dim,
-        StatusKind::Unsaved => theme.waiting,
-        StatusKind::Failed => theme.error,
+        ImportStatus::Done => theme.dim,
+        ImportStatus::Unsaved => theme.waiting,
+        ImportStatus::Failed => theme.error,
     }
 }
 
@@ -366,14 +309,7 @@ fn status_line(text: &str, color: Rgba) -> AnyElement {
 mod tests {
     use super::*;
     use twenty2nd_design::theme::{contrast, light};
-
-    #[test]
-    fn chosen_falls_back_like_pair() {
-        assert_eq!(chosen("moss", true), "moss");
-        assert_eq!(chosen("moss", false), "22nd-light");
-        assert_eq!(chosen("imported-gone", true), "22nd-dark");
-        assert_eq!(chosen("paper", false), "paper");
-    }
+    use twenty2nd_design::themes::builtins;
 
     /// The page's own text colours read at 4.5:1 on the card and the page, in every built-in.
     #[test]
@@ -391,6 +327,6 @@ mod tests {
                 assert!(r >= 4.5, "{} {name}: {r:.2}", th.name);
             }
         }
-        assert_eq!(status_color(StatusKind::Failed, light()), light().error);
+        assert_eq!(status_color(ImportStatus::Failed, light()), light().error);
     }
 }

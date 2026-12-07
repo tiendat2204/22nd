@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use gpui::Entity;
 use support::{sel, Harness};
 use twenty2nd_core::prefs::settings::{Scheme, Settings};
-use twenty2nd_core::prefs::theme_store::ThemeStore;
+use twenty2nd_core::prefs::theme_store::{ImportStatus, ThemeStore};
 use twenty2nd_core::settings_nav::{THEMES_IMPORT, THEMES_LABELS};
 use twenty2nd_design::theme_import::ImportError;
 use twenty2nd_design::themes::find;
 use twenty2nd_gpui::settings_store::SettingsStore;
-use twenty2nd_gpui::settings_window::pages::themes::{StatusKind, ThemesDrawn};
+use twenty2nd_gpui::settings_window::pages::themes::ThemesDrawn;
 use twenty2nd_gpui::settings_window::{self as sw, Page, SettingsView};
 
 const DARK_NAMES: [&str; 5] = [
@@ -167,7 +167,7 @@ fn import_error_is_shown_in_error_colour() {
     let d = drawn(&mut h, &v);
     let (text, kind, color) = d.status.clone().expect("a status");
     assert_eq!(text, ImportError::NotATheme.to_string());
-    assert_eq!(kind, StatusKind::Failed);
+    assert_eq!(kind, ImportStatus::Failed);
     assert_eq!(color, d.theme.error);
     assert!(h.has_element("themes-import-status"));
     assert!(!h.paths().root.join("themes").exists());
@@ -184,7 +184,7 @@ fn dropped_file_is_imported() {
     let d = drawn(&mut h, &v);
     let (text, kind, color) = d.status.clone().expect("a status");
     assert_eq!(text, "Imported “Page Dropped” into Dark mode.");
-    assert_eq!((kind, color), (StatusKind::Done, d.theme.dim));
+    assert_eq!((kind, color), (ImportStatus::Done, d.theme.dim));
     assert!(find("imported-page-dropped").is_some());
     assert!(h.paths().root.join("themes/page-dropped.theme").is_file());
     // The new card is listed in the Dark row; nothing was chosen.
@@ -207,7 +207,7 @@ fn unsaved_import_is_flagged() {
         text,
         "Imported “Page Unsaved” into Light mode for this session only: it couldn't be saved."
     );
-    assert_eq!((kind, color), (StatusKind::Unsaved, d.theme.waiting));
+    assert_eq!((kind, color), (ImportStatus::Unsaved, d.theme.waiting));
 }
 
 /// "Import…" asks for one file (no folders) and imports the pick; a cancelled prompt changes

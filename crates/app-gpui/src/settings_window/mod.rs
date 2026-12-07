@@ -379,6 +379,12 @@ impl SettingsView {
     }
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        // An accounts band keeps the keys: the search sits under its scrim.
+        if self.page() == Page::Accounts
+            && hooks::with_accounts(cx, |p| p.has_dialog()).unwrap_or(false)
+        {
+            return;
+        }
         let f = self.search.read(cx).focus_handle();
         window.focus(&f, cx);
     }

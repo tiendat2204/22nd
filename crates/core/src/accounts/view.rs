@@ -158,7 +158,7 @@ pub fn account_badge(
 /// Display text of a picker row; `system` is the owner's own login.
 pub fn row_name(row: &PickerRow) -> String {
     if row.select == Selection::System {
-        "System (your login)".to_owned()
+        crate::accounts::screen::SYSTEM_LOGIN.to_owned()
     } else {
         row.text.clone()
     }
@@ -497,6 +497,9 @@ mod tests {
         );
         v.start_remove(acct("w", "W", Tool::Claude));
         let d = v.remove_dialog().unwrap();
+        assert!(d.take_fresh() && !d.take_fresh());
+        v.start_log_out(acct("w", "W", Tool::Claude));
+        let d = v.logout_dialog().unwrap();
         assert!(d.take_fresh() && !d.take_fresh());
     }
 

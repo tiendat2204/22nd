@@ -32,8 +32,9 @@ use twenty2nd_accounts::{Account, AccountStatus, Selection, Tool};
 use twenty2nd_core::accounts::panel::AccountsPanel;
 use twenty2nd_core::accounts::quota::{self, QuotaCell};
 use twenty2nd_core::accounts::screen::{
-    refresh_note, warning_options, QuotaOptions, ScreenEvent, ScreenModel, UsageModel,
-    KEYCHAIN_NOTE, MCP_NOTE,
+    log_out_message, refresh_note, tool_title, warning_options, QuotaOptions, ScreenEvent,
+    ScreenModel, UsageModel, ADD_PROMPT, KEYCHAIN_NOTE, MCP_NOTE, NO_TOOLS_NOTE, QUOTA_UNAVAILABLE,
+    SYSTEM_LOGIN, USAGE_QUOTA_NOTE, WARNING_LEVEL_NOTE,
 };
 use twenty2nd_core::accounts::view::{
     diverged_text, remove_message, running_agents_note, status_text, unknown_agents_note,
@@ -76,14 +77,6 @@ const RESET_W: f32 = 112.0;
 const BAND_LABEL_W: f32 = 200.0;
 const BAND_RULE: f32 = 2.0;
 const BAND_PAD_X: f32 = 20.0;
-
-/// The account blocks' search label: the section title.
-fn display_name(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Claude => "Claude",
-        Tool::Codex => "Codex",
-    }
-}
 
 /// A block button's debug selector: `acct-{tool}-{key}-{what}`.
 pub fn selector(tool: Tool, key: &str, what: &str) -> String {
@@ -206,11 +199,7 @@ fn band_of(panel: &mut AccountsPanel) -> Option<BandDrawn> {
         return Some(BandDrawn {
             kind: BandKind::Add,
             caption: format!("{} account", d.tool.name()),
-            lines: vec![(
-                "A label for the new account".to_owned(),
-                th.dim,
-                Icon::UserRound,
-            )],
+            lines: vec![(ADD_PROMPT.to_owned(), th.dim, Icon::UserRound)],
             error: d.error.clone(),
             fresh,
         });
@@ -238,13 +227,9 @@ fn band_of(panel: &mut AccountsPanel) -> Option<BandDrawn> {
             })
             .chain(notes)
             .collect(),
-        _ => std::iter::once((
-            format!("Signs {} out of {}.", account.label, account.tool.name()),
-            th.fg,
-            Icon::LogOut,
-        ))
-        .chain(notes)
-        .collect(),
+        _ => std::iter::once((log_out_message(&account), th.fg, Icon::LogOut))
+            .chain(notes)
+            .collect(),
     };
     Some(BandDrawn {
         kind,
@@ -286,7 +271,7 @@ fn block_plan(state: &ToolState, account: Option<&Account>, model: &ScreenModel)
         quota::cell(entry)
     } else {
         QuotaCell::Dash {
-            reason: "usage quota is not available".to_owned(),
+            reason: QUOTA_UNAVAILABLE.to_owned(),
         }
     };
     let bar = |label: String, pct: Option<u8>, resets_at| {
@@ -333,7 +318,7 @@ fn block_plan(state: &ToolState, account: Option<&Account>, model: &ScreenModel)
     BlockDrawn {
         key: account.map_or_else(|| "system".to_owned(), |a| a.id.to_string()),
         account: account.cloned(),
-        name: account.map_or_else(|| "System (your login)".to_owned(), |a| a.label.clone()),
+        name: account.map_or_else(|| SYSTEM_LOGIN.to_owned(), |a| a.label.clone()),
         detail,
         detail_color,
         in_use,
@@ -368,7 +353,7 @@ pub fn plan(model: &ScreenModel, band: Option<BandDrawn>) -> AccountsDrawn {
             let claude = state.tool == Tool::Claude;
             d.sections.push(SectionDrawn {
                 tool: state.tool,
-                title: display_name(state.tool),
+                title: tool_title(state.tool),
                 sub: (claude && quota_on).then(refresh_note),
                 mcp_note: claude.then_some(MCP_NOTE),
                 blocks: std::iter::once(None)
@@ -581,7 +566,7 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             c.push(info_row(
                 rows,
                 "No tools found",
-                Some("No Claude or Codex found on this machine."),
+                Some(NO_TOOLS_NOTE),
                 "",
                 None,
             ));
@@ -629,7 +614,7 @@ fn options_card(
         c.push(rows::dropdown_row(
             rows,
             "Quota warning level",
-            Some("Yellow dot on ⚙"),
+            Some(WARNING_LEVEL_NOTE),
             || level_dd.expect("made when the row shows"),
         ));
         if let Some(usage) = model.usage {
@@ -637,7 +622,7 @@ fn options_card(
             c.push(toggle_row(
                 rows,
                 "Usage quota",
-                Some("Shows how much of each account's 5h / weekly limit is used."),
+                Some(USAGE_QUOTA_NOTE),
                 usage.enabled,
                 move |on, window, cx| {
                     apply(ScreenEvent::SetEnabled(on), &s1, cx);
@@ -1241,7 +1226,7 @@ mod tests {
         assert_eq!(d.sections[0].sub, None);
         assert_eq!(
             d.sections[0].blocks[0].reason.as_deref(),
-            Some("usage quota is not available")
+            Some(QUOTA_UNAVAILABLE)
         );
         assert_eq!(
             d.options,

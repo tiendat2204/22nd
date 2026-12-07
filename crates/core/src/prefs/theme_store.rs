@@ -13,10 +13,13 @@ use twenty2nd_design::theme::{dark, light};
 use twenty2nd_design::theme_import::{
     parse, stored_name, to_ghostty, ImportError, ImportedColors, MAX_BYTES,
 };
-use twenty2nd_design::themes::{derive, find, is_dark_bg, register_imported, ThemeSeed};
+use twenty2nd_design::themes::{
+    builtins, derive, find, imported, is_dark_bg, register_imported, ThemeDef, ThemeSeed,
+};
 use twenty2nd_design::Rgba;
 
 use crate::prefs::settings::Settings;
+use crate::settings_nav::{THEMES_DARK, THEMES_LIGHT};
 
 /// Longest theme name kept, in characters.
 const NAME_MAX: usize = 40;
@@ -301,8 +304,103 @@ pub fn choose(settings: &mut Settings, id: &str) {
     }
 }
 
+/// How an import through the Themes page went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStatus {
+    Done,
+    /// Imported, but the copy could not be written.
+    Unsaved,
+    Failed,
+}
+
+/// The Themes page's name of a list: "Dark mode" or "Light mode".
+pub fn list_name(dark: bool) -> &'static str {
+    if dark {
+        THEMES_DARK
+    } else {
+        THEMES_LIGHT
+    }
+}
+
+/// Import `path` into `store` and say how it went, as the Themes page shows it under its
+/// import row.
+pub fn import_status(store: &ThemeStore, path: &Path) -> (String, ImportStatus) {
+    match store.import(path) {
+        Ok(got) if got.stored => (
+            format!("Imported “{}” into {}.", got.name, list_name(got.dark)),
+            ImportStatus::Done,
+        ),
+        Ok(got) => (
+            format!(
+                "Imported “{}” into {} for this session only: it couldn't be saved.",
+                got.name,
+                list_name(got.dark)
+            ),
+            ImportStatus::Unsaved,
+        ),
+        Err(e) => (e.to_string(), ImportStatus::Failed),
+    }
+}
+
+/// The themes of one list: built-ins first, then imported themes by name.
+pub fn list(dark: bool) -> Vec<ThemeDef> {
+    builtins()
+        .iter()
+        .copied()
+        .chain(imported())
+        .filter(|d| d.theme.dark == dark)
+        .collect()
+}
+
+/// The chosen id of one list, as the theme pair reads it: an unknown id or one from the other
+/// list stands for that list's default.
+pub fn chosen(stored: &str, dark: bool) -> &str {
+    match find(stored) {
+        Some(theme) if theme.dark == dark => stored,
+        _ if dark => "22nd-dark",
+        _ => "22nd-light",
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chosen_falls_back_like_pair() {
+        assert_eq!(chosen("moss", true), "moss");
+        assert_eq!(chosen("moss", false), "22nd-light");
+        assert_eq!(chosen("imported-gone", true), "22nd-dark");
+        assert_eq!(chosen("paper", false), "paper");
+    }
+
+    #[test]
+    fn page_helpers_name_and_order_the_lists() {
+        assert_eq!(
+            (list_name(true), list_name(false)),
+            ("Dark mode", "Light mode")
+        );
+        let dark: Vec<_> = list(true).iter().map(|d| d.id).collect();
+        assert_eq!(dark[0], "22nd-dark");
+        assert!(list(true).iter().all(|d| d.theme.dark));
+        assert!(list(false).iter().all(|d| !d.theme.dark));
+        let dir = tempdir();
+        let bad = dir.path().join("Store Not A Theme.theme");
+        std::fs::write(&bad, "font-size = 13\n").unwrap();
+        let store = ThemeStore::new(&dir.path().join("root"));
+        assert_eq!(
+            import_status(&store, &bad),
+            (ImportError::NotATheme.to_string(), ImportStatus::Failed)
+        );
+        let good = dir.path().join("Store Helper Dark");
+        std::fs::write(&good, "background = #101418\n").unwrap();
+        assert_eq!(
+            import_status(&store, &good),
+            (
+                "Imported “Store Helper Dark” into Dark mode.".to_owned(),
+                ImportStatus::Done
+            )
+        );
+    }
+
     use super::*;
     use crate::test_env::tempdir;
     use twenty2nd_design::theme::{contrast, dark, light};

@@ -2,7 +2,7 @@
 //! (built-ins, then imported themes), the list in use marked, and the Ghostty / iTerm import
 //! through the system file dialog or a file dropped on the page.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -12,17 +12,15 @@ use eframe::egui::{
 };
 use twenty2nd_ui::fonts;
 use twenty2nd_ui::theme::{egui_of, resolve_with, t, Theme};
-use twenty2nd_ui::themes::{builtins, find, imported, ThemeDef, ThemePair};
+use twenty2nd_ui::themes::{ThemeDef, ThemePair};
 
 use super::rows::{self, button_row, card, section, section_marked, ButtonKind};
 use super::PageCx;
 use crate::draw::mono;
 use crate::settings::Scheme;
-use crate::theme_store::{choose, ThemeStore};
+use crate::theme_store::{choose, chosen, import_status, list, list_name, ImportStatus};
 
-use twenty2nd_core::settings_nav::{
-    THEMES_DARK as DARK, THEMES_IMPORT as IMPORT, THEMES_LIGHT as LIGHT,
-};
+use twenty2nd_core::settings_nav::THEMES_IMPORT as IMPORT;
 
 /// Every row label this page draws (the search index).
 #[cfg(test)]
@@ -50,20 +48,11 @@ const NAME_GAP: f32 = 6.0;
 const NAME_SIZE: f32 = 12.0;
 const NAME_H: f32 = 16.0;
 
-/// What the last import did, shown under the import row.
-#[derive(Debug, Clone, PartialEq)]
-enum Status {
-    Done(String),
-    /// Imported, but the copy could not be written.
-    Unsaved(String),
-    Failed(String),
-}
-
 /// The page's state between passes: the open file dialog and the last import's result.
 #[derive(Debug, Default)]
 struct PageState {
     picking: Option<Receiver<Option<PathBuf>>>,
-    status: Option<Status>,
+    status: Option<(String, ImportStatus)>,
 }
 
 /// The state, kept in `ctx`'s temporary data (the page is a free function).
@@ -74,55 +63,9 @@ fn state(ctx: &egui::Context) -> Arc<Mutex<PageState>> {
     })
 }
 
-/// "Dark mode" or "Light mode".
-fn list_name(dark: bool) -> &'static str {
-    if dark {
-        DARK
-    } else {
-        LIGHT
-    }
-}
-
-/// Import `path` into `store` and say how it went.
-fn import(store: &ThemeStore, path: &Path) -> Status {
-    match store.import(path) {
-        Ok(got) if got.stored => Status::Done(format!(
-            "Imported “{}” into {}.",
-            got.name,
-            list_name(got.dark)
-        )),
-        Ok(got) => Status::Unsaved(format!(
-            "Imported “{}” into {} for this session only: it couldn't be saved.",
-            got.name,
-            list_name(got.dark)
-        )),
-        Err(e) => Status::Failed(e.to_string()),
-    }
-}
-
 /// True when `scheme` resolves to a dark theme in `ctx` (Auto follows the OS).
 fn in_use_is_dark(ctx: &egui::Context, scheme: Scheme) -> bool {
     resolve_with(ctx, scheme, ThemePair::default()).dark
-}
-
-/// The themes of one list: built-ins first, then imported themes by name.
-fn list(dark: bool) -> Vec<ThemeDef> {
-    builtins()
-        .iter()
-        .copied()
-        .chain(imported())
-        .filter(|d| d.theme.dark == dark)
-        .collect()
-}
-
-/// The chosen id of one list, as `pair` reads it: an unknown id or one from the other list
-/// stands for that list's default.
-fn chosen(stored: &str, dark: bool) -> &str {
-    match find(stored) {
-        Some(theme) if theme.dark == dark => stored,
-        _ if dark => "22nd-dark",
-        _ => "22nd-light",
-    }
 }
 
 pub fn show(ui: &mut Ui, cx: &mut PageCx) {
@@ -134,7 +77,7 @@ pub fn show(ui: &mut Ui, cx: &mut PageCx) {
     if let Some(rx) = &state.picking {
         match rx.try_recv() {
             Ok(Some(path)) => {
-                state.status = Some(import(cx.themes, &path));
+                state.status = Some(import_status(cx.themes, &path));
                 state.picking = None;
             }
             Ok(None) | Err(TryRecvError::Disconnected) => state.picking = None,
@@ -150,7 +93,7 @@ pub fn show(ui: &mut Ui, cx: &mut PageCx) {
             .collect()
     });
     for path in dropped {
-        state.status = Some(import(cx.themes, &path));
+        state.status = Some(import_status(cx.themes, &path));
     }
 
     let scheme = crate::theme::scheme_override().unwrap_or(cx.settings.scheme);
@@ -298,11 +241,11 @@ fn paint_card(ui: &Ui, preview: Rect, theme: &Theme, on: bool) {
 }
 
 /// The last import's result under the import row: `dim`, `waiting` (not saved) or `error`.
-fn status_line(ui: &mut Ui, status: &Status) {
+fn status_line(ui: &mut Ui, status: &(String, ImportStatus)) {
     let (text, color) = match status {
-        Status::Done(s) => (s, t().dim),
-        Status::Unsaved(s) => (s, t().waiting),
-        Status::Failed(s) => (s, t().error),
+        (s, ImportStatus::Done) => (s, t().dim),
+        (s, ImportStatus::Unsaved) => (s, t().waiting),
+        (s, ImportStatus::Failed) => (s, t().error),
     };
     let w = ui.available_width();
     let galley = ui
@@ -320,7 +263,9 @@ mod tests {
     use super::super::interface::tests::Fx;
     use super::*;
     use crate::theme_store::ThemeStore;
+    use std::path::Path;
     use twenty2nd_ui::theme_import::ImportError;
+    use twenty2nd_ui::themes::{builtins, find};
 
     fn fx() -> Fx {
         Fx::new(show)
@@ -569,14 +514,6 @@ mod tests {
             "Imported “Page Unsaved” into Light mode for this session only: it couldn't be saved.",
         );
         assert_eq!(color, t().waiting);
-    }
-
-    #[test]
-    fn chosen_falls_back_like_pair() {
-        assert_eq!(chosen("moss", true), "moss");
-        assert_eq!(chosen("moss", false), "22nd-light");
-        assert_eq!(chosen("imported-gone", true), "22nd-dark");
-        assert_eq!(chosen("paper", false), "paper");
     }
 
     /// The page's own text colours read at 4.5:1 on the card and the page (R6).

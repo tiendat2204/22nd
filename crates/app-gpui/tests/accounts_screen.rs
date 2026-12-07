@@ -297,6 +297,10 @@ fn esc_closes_the_band_before_the_screen() {
     let (mut h, _dir, _home, _calls, v) = screen();
     h.click_on(sel(selector(Tool::Claude, "work", "remove")));
     assert!(h.core(|c| c.accounts.has_dialog()));
+    // ⌘F does not reach the search under the band's scrim.
+    h.keys("cmd-f");
+    h.type_text("x");
+    assert_eq!(h.read_entity(&v, |v| v.query()), "");
     h.keys("escape");
     assert!(!h.core(|c| c.accounts.has_dialog()));
     assert_eq!(band(&drawn(&mut h, &v)), None);
