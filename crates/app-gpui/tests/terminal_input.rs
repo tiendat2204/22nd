@@ -17,11 +17,12 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::terminal::input::dropped_paths_text;
 use twenty2nd_core::terminal::paste::PasteRefusal;
 use twenty2nd_gpui::keymap::Quit;
 use twenty2nd_gpui::terminal::view::{TerminalEvent, TerminalView};
 use twenty2nd_proto::SessionId;
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Exit, Screen, Size};
 
 fn session(h: &Harness) -> SessionId {
     let id = h.add_session();
@@ -240,6 +241,43 @@ fn a_finder_copy_pastes_its_escaped_paths_not_the_names() {
         written(&h, id),
         [&b"\x1b[200~"[..], typed, b"\x1b[201~"].concat()
     );
+}
+
+/// G2: an image alone is saved in the paste dir and its escaped path typed; never for a
+/// session that has ended (review M3).
+#[test]
+fn a_pasted_image_types_its_temp_path_unless_the_session_ended() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("22nd-paste");
+    let d = dir.clone();
+    h.update_in(&view, move |v, _| v.set_paste_dir(d));
+
+    h.set_clipboard_png(b"\x89PNG shot");
+    h.keys("cmd-v");
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(
+        name.starts_with("paste-") && name.ends_with(".png"),
+        "{name}"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"\x89PNG shot");
+    assert_eq!(
+        written(&h, id),
+        dropped_paths_text(&files).text.into_bytes()
+    );
+
+    // The process ended: nothing typed, nothing saved.
+    lock(&h.backend().infos).get_mut(&id).unwrap().exit = Some(Exit { code: Some(0) });
+    let before = written(&h, id);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 #[test]

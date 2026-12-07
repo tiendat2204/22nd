@@ -42,6 +42,7 @@
 //! path typed; anything else pastes its text. A refused name or image: the owner hears
 //! `PasteRefused` and warns.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ use twenty2nd_core::terminal::copy_mode::{
 use twenty2nd_core::terminal::find::{spans, FindBar};
 use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
 use twenty2nd_core::terminal::paste::{
-    paste_dir, paste_plan, resolve_paste, ClipEntry, PasteRefusal,
+    paste_dir, paste_plan, resolve_paste, ClipEntry, PastePlan, PasteRefusal,
 };
 use twenty2nd_core::terminal::selection::{Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
@@ -240,6 +241,8 @@ pub struct TerminalView {
     find_timer: Option<Task<()>>,
     /// F3: wakes copy mode while a yank waits for rows to scroll into view.
     copy_timer: Option<Task<()>>,
+    /// G2: where a pasted image is saved (`paste_dir()`; tests set a temp dir).
+    paste_dir: PathBuf,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -307,7 +310,22 @@ impl TerminalView {
             find_in: FindInputs::default(),
             find_timer: None,
             copy_timer: None,
+            paste_dir: paste_dir(),
         }
+    }
+
+    /// Save pasted images in `dir` instead of `$TMPDIR/22nd-paste` (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_paste_dir(&mut self, dir: PathBuf) {
+        self.paste_dir = dir;
+    }
+
+    /// The session can take a paste: it has a screen, the pane has been laid out, and the
+    /// process has not ended.
+    fn takes_input(&self) -> bool {
+        self.backend.screen(self.id).is_some()
+            && self.cell().is_some()
+            && !self.backend.info(self.id).is_some_and(|i| i.exit.is_some())
     }
 
     /// The input method's model (the open composition, if any).
@@ -923,7 +941,11 @@ impl TerminalView {
         let Some(plan) = paste_plan(entries) else {
             return;
         };
-        let out = resolve_paste(plan, &paste_dir(), std::time::SystemTime::now());
+        // An image is saved only for a session that will receive its path (review M3).
+        if matches!(plan, PastePlan::Image { .. }) && !self.takes_input() {
+            return;
+        }
+        let out = resolve_paste(plan, &self.paste_dir, std::time::SystemTime::now());
         if let Some(refused) = out.refused {
             cx.emit(TerminalEvent::PasteRefused(refused));
         }

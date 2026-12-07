@@ -89,7 +89,8 @@ pub enum ImageWriteError {
 /// Write the pasted image `bytes` to `dir` (created 0700 if missing) as
 /// `paste-<ms since the epoch at now>.<ext>`, 0600, never over an existing file (a second
 /// paste in the same millisecond gets `paste-<ms>-1.<ext>`). An `ext` that is not 1–8 ASCII
-/// letters or digits becomes `img`.
+/// letters or digits becomes `img`. On Unix the dir must pass [`check_dir`]: it is never
+/// tightened or reused when someone else could have made it.
 pub fn write_paste_image(
     dir: &Path,
     bytes: &[u8],
@@ -153,36 +154,86 @@ fn safe_ext(ext: &str) -> &str {
     }
 }
 
-/// Make `dir` (its parent must exist) a real directory, 0700 on Unix. An existing symlink or
-/// file there is refused; an existing dir is tightened to 0700 (which fails unless we own it).
+/// Make `dir` (its parent must exist) a real directory, 0700 on Unix, then [`check_dir`] it.
+/// A dir we just made is set to 0700 whatever the umask; an existing one is used as it is.
 fn prepare_dir(dir: &Path) -> io::Result<()> {
+    check_parent(dir)?;
     #[cfg_attr(not(unix), allow(unused_mut, reason = "the mode is Unix-only"))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dir)?.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "the paste dir is not a directory",
-                ));
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
+    }
+    check_dir(dir)
+}
+
+fn refused(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("paste dir: {why}"))
+}
+
+/// Unix: nobody else can rename `dir` away and put their own in its place, as its parent is
+/// not world-writable, or is sticky (`/tmp`). macOS's `$TMPDIR` is the user's own 0700 dir.
+fn check_parent(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mode = fs::metadata(parent)?.mode();
+        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(refused("its parent is world-writable and not sticky"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// `dir` is a real directory (not a symlink); on Unix also ours (the effective uid) and 0700.
+/// The writer and the sweep both refuse anything else, so a dir someone else made or opened
+/// up is never written to or cleaned.
+fn check_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(refused("not a directory"));
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::MetadataExt as _;
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid takes nothing, cannot fail, and `uid_t` is u32 on macOS and Linux.
+        let me = unsafe { geteuid() };
+        if meta.uid() != me {
+            return Err(refused("owned by another user"));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            return Err(refused("not mode 0700"));
+        }
     }
     Ok(())
 }
 
 /// Remove the pasted images (`paste-*` regular files) in `dir` last modified at least
-/// [`PASTE_KEEP`] before `now`. Returns how many went; errors are skipped.
+/// [`PASTE_KEEP`] before `now`. Returns how many went; errors are skipped. A `dir` that fails
+/// the writer's checks (a symlink, not ours, not 0700, a parent anyone can rename it in) is
+/// left alone.
 pub fn sweep_paste_dir(dir: &Path, now: SystemTime) -> usize {
+    if check_parent(dir).and_then(|()| check_dir(dir)).is_err() {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -217,6 +268,7 @@ pub enum PasteRefusal {
     /// Paths refused by [`dropped_paths_text`].
     Skipped(usize),
     ImageTooLarge,
+    /// The temp file could not be written, or its path could not be typed.
     ImageNotSaved,
 }
 
@@ -226,11 +278,11 @@ impl PasteRefusal {
         match self {
             PasteRefusal::Skipped(n) => skip_notice("pasted", n).unwrap_or_default(),
             PasteRefusal::ImageTooLarge => format!(
-                "Image not pasted: it is larger than {} MB.",
+                "Could not paste the image: it is larger than {} MB.",
                 PASTE_IMAGE_MAX / (1024 * 1024)
             ),
             PasteRefusal::ImageNotSaved => {
-                "Image not pasted: it could not be saved to a temp file.".to_owned()
+                "Could not paste the image: its temp file could not be written.".to_owned()
             }
         }
     }
@@ -266,12 +318,20 @@ fn resolve_capped(plan: PastePlan, dir: &Path, now: SystemTime, max: usize) -> P
         PastePlan::Paths(paths) => typed(&paths),
         PastePlan::Image { bytes, ext } => match write_image_capped(dir, &bytes, ext, now, max) {
             Ok(path) => {
-                let out = typed(std::slice::from_ref(&path));
-                if out.text.is_empty() {
-                    // Not typed (the temp path itself is refused): leave nothing behind.
+                let text = dropped_paths_text(std::slice::from_ref(&path)).text;
+                if text.is_empty() {
+                    // The temp path itself is refused (a control character in `$TMPDIR`):
+                    // leave nothing behind, and speak of the image, not of a file.
                     let _ = fs::remove_file(&path);
+                    return PasteOut {
+                        text,
+                        refused: Some(PasteRefusal::ImageNotSaved),
+                    };
                 }
-                out
+                PasteOut {
+                    text,
+                    refused: None,
+                }
             }
             Err(e) => PasteOut {
                 text: String::new(),
@@ -472,10 +532,34 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&path), 0o600);
 
-        // A dir left wider open (by an older build or by hand) is tightened.
+        // A dir left wider open (by hand, or by someone else) is refused, never tightened.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        write_paste_image(&dir, b"y", "png", SystemTime::now()).unwrap();
-        assert_eq!(mode(&dir), 0o700);
+        let err = write_paste_image(&dir, b"y", "jpg", SystemTime::now()).unwrap_err();
+        assert!(matches!(err, ImageWriteError::Io(_)), "{err:?}");
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "nothing new written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_parent_needs_the_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("shared");
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("22nd-paste");
+        // Anyone could swap the dir out of a world-writable parent: refused.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap_err();
+        assert!(matches!(err, ImageWriteError::Io(_)), "{err:?}");
+        assert!(!dir.exists());
+        // Sticky, as /tmp: only the owner can rename or remove the dir.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap();
     }
 
     #[cfg(unix)]
@@ -530,9 +614,50 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn paste_dir_is_in_the_temp_dir() {
-        assert_eq!(paste_dir(), std::env::temp_dir().join("22nd-paste"));
+    fn the_sweep_never_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let victim = outside.join("paste-victim.png");
+        fs::write(&victim, b"x").unwrap();
+        age(&victim, PASTE_KEEP * 2);
+
+        // A `paste-*` symlink in the dir to an old file elsewhere: both stay.
+        let dir = tmp.path().join("22nd-paste");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.join("paste-link.png");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 0);
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert!(victim.exists());
+
+        // The dir itself a symlink: not swept.
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        assert_eq!(sweep_paste_dir(&linked, SystemTime::now()), 0);
+        assert!(victim.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_skips_a_dir_that_is_too_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("22nd-paste");
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("paste-1.png");
+        fs::write(&old, b"x").unwrap();
+        age(&old, PASTE_KEEP * 2);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 0);
+        assert!(old.exists());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 1);
     }
 
     // ---- resolve_paste
@@ -650,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn a_temp_path_the_drop_rules_refuse_is_removed_and_reported() {
+    fn a_temp_path_the_drop_rules_refuse_is_removed_and_reported_as_the_image() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("bad\tdir");
         if fs::create_dir(&dir).is_err() {
@@ -665,7 +790,8 @@ mod tests {
             SystemTime::now(),
         );
         assert_eq!(out.text, "");
-        assert_eq!(out.refused, Some(PasteRefusal::Skipped(1)));
+        // About a screenshot, not "Skipped 1 pasted file" (review M6).
+        assert_eq!(out.refused, Some(PasteRefusal::ImageNotSaved));
         assert_eq!(
             fs::read_dir(&dir).unwrap().count(),
             0,
@@ -685,11 +811,11 @@ mod tests {
         );
         assert_eq!(
             PasteRefusal::ImageTooLarge.notice(),
-            "Image not pasted: it is larger than 50 MB."
+            "Could not paste the image: it is larger than 50 MB."
         );
         assert_eq!(
             PasteRefusal::ImageNotSaved.notice(),
-            "Image not pasted: it could not be saved to a temp file."
+            "Could not paste the image: its temp file could not be written."
         );
     }
 }
