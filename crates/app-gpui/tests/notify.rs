@@ -154,6 +154,9 @@ fn click_with_a_foreign_tag_changes_nothing() {
 #[test]
 fn bundled_notifier_posts_through_the_pump() {
     let mut h = Harness::new();
+    let bridge = Arc::new(notify_mac::Bridge::default());
+    let mine = Arc::clone(&bridge);
+    h.app(move |cx| cx.set_global(notify_mac::AppBridge(mine)));
     let (_a, b) = two_panes_then_away(&mut h);
     h.test_cx()
         .update(|cx| cx.set_app_identity("app.22nd.test", "22nd"));
@@ -166,7 +169,7 @@ fn bundled_notifier_posts_through_the_pump() {
         banner: true,
     };
     // The delivery worker's call (any thread).
-    std::thread::spawn(move || UnNotifier::new().notify(&n).unwrap())
+    std::thread::spawn(move || UnNotifier::on(bridge).notify(&n).unwrap())
         .join()
         .unwrap();
     h.settle();
@@ -319,10 +322,12 @@ fn epoch_change_drops_what_waits_for_delivery() {
     let mut h = Harness::new();
     let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let entered = Arc::new(AtomicBool::new(false));
+    // This test's own bridge (parallel tests never share epochs or queues).
+    let bridge = Arc::new(notify_mac::Bridge::default());
     let gated = Gated {
         open: Arc::clone(&open),
         entered: Arc::clone(&entered),
-        inner: UnNotifier::new(),
+        inner: UnNotifier::on(Arc::clone(&bridge)),
     };
     let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
         NotifyConfig::default(),
@@ -337,6 +342,7 @@ fn epoch_change_drops_what_waits_for_delivery() {
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
         });
         cx.set_app_identity("app.22nd.test", "22nd");
+        cx.set_global(notify_mac::AppBridge(bridge));
     });
     let (a, b) = two_panes_then_away(&mut h);
     let fact = |id: SessionId| NoticeFact {
