@@ -186,6 +186,25 @@ pub struct RemoveDialog {
     pub fresh: bool,
 }
 
+impl AddDialog {
+    /// The label as the frontend's field holds it (checked by `submit_add`).
+    pub fn set_label(&mut self, label: &str) {
+        label.clone_into(&mut self.label);
+    }
+
+    /// True on the band's first frame only (its field takes the focus then).
+    pub fn take_fresh(&mut self) -> bool {
+        std::mem::take(&mut self.fresh)
+    }
+}
+
+impl RemoveDialog {
+    /// True on the band's first frame only (Cancel takes the focus then).
+    pub fn take_fresh(&mut self) -> bool {
+        std::mem::take(&mut self.fresh)
+    }
+}
+
 #[derive(Default)]
 pub struct AccountsView {
     open: Option<Tool>,
@@ -460,6 +479,25 @@ mod tests {
             Some(AccountAction::Add(Tool::Codex, "Work".into()))
         );
         assert!(!v.has_dialog());
+    }
+
+    /// A frontend whose field owns the text hands the label over, and focuses the band's
+    /// first control once.
+    #[test]
+    fn add_band_takes_its_label_and_is_fresh_once() {
+        let mut v = AccountsView::new();
+        v.start_add(Tool::Claude);
+        let d = v.add_dialog().unwrap();
+        assert!(d.take_fresh());
+        assert!(!d.take_fresh(), "once");
+        d.set_label(" Home ");
+        assert_eq!(
+            v.submit_add(),
+            Some(AccountAction::Add(Tool::Claude, "Home".into()))
+        );
+        v.start_remove(acct("w", "W", Tool::Claude));
+        let d = v.remove_dialog().unwrap();
+        assert!(d.take_fresh() && !d.take_fresh());
     }
 
     #[test]

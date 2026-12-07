@@ -899,7 +899,25 @@ fn install_hooks(core: &SharedCore, cx: &mut App) {
         notify: Rc::new(move |edit, _| c5.with_mut(|c| c.notify.update_config(edit))),
         // Settings changed page or closed: a pump turn runs `settings_shown` at once.
         shown_changed: Rc::new(move |_| c6.with(|c| c.waker.wake())),
+        accounts: accounts_hook(core),
     });
+}
+
+/// G9b: the Settings Accounts page runs its steps on the core's panel, borrowed for the step
+/// only; an action wakes the pump, whose turn polls the panel (a login opens its tab there and
+/// brings this window forward).
+fn accounts_hook(core: &SharedCore) -> crate::settings_window::hooks::AccountsFn {
+    let core = core.clone();
+    // `f` only touches the panel (the page copies out what it draws): nothing gpui runs inside.
+    Rc::new(move |f, wake, _| {
+        let waker = core.with_mut(|c| {
+            f(&mut c.accounts);
+            c.waker.clone()
+        });
+        if wake {
+            waker.wake();
+        }
+    })
 }
 
 impl Focusable for Shell {

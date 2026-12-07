@@ -9,6 +9,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window,
 };
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::theme::Theme;
@@ -206,7 +207,12 @@ impl SettingsView {
         col.child(list).into_any_element()
     }
 
-    pub(super) fn right_side(&mut self, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn right_side(
+        &mut self,
+        th: &'static Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (can_back, can_fwd, page, query) = {
             let nav = self.nav.borrow();
             (
@@ -287,9 +293,15 @@ impl SettingsView {
                 dropdowns: &mut self.dropdowns,
                 platform: platform(),
                 data_root: &data_root,
+                accounts: &mut self.accounts_page,
+                themes: &mut self.themes_page,
+                window,
+                theme: th,
             };
             pages::show(page, &mut p, cx);
         }
+        // G9b: the Accounts page's band, docked at the bottom of the page over a scrim.
+        let band = self.accounts_page.take_overlay();
         // Its hits were labels it does not draw in this state: say so rather than leave the
         // page blank.
         let no_drawn = !rows.query.is_empty() && rows.hits == 0;
@@ -318,6 +330,7 @@ impl SettingsView {
                 )
             });
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -325,6 +338,7 @@ impl SettingsView {
             .flex_col()
             .child(header)
             .child(body)
+            .children(band)
             .into_any_element()
     }
 }

@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    actions, div, point, px, size, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    Focusable, Global, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Render, ScrollHandle, Styled as _, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    actions, div, point, px, size, App, AppContext as _, Bounds, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions,
 };
 use twenty2nd_core::commands::Platform;
 use twenty2nd_design::theme::{resolve_with, set_current, Theme};
@@ -239,6 +239,9 @@ pub struct SettingsView {
     drawn: Drawn,
     /// The page the last frame showed (a change tells the shell: `hooks::shown_changed`).
     shown: Option<Page>,
+    /// G9b: the Accounts and Themes pages' state between frames.
+    pub(crate) accounts_page: pages::accounts::AccountsPage,
+    pub(crate) themes_page: pages::themes::ThemesPage,
     _subs: Vec<Subscription>,
 }
 
@@ -282,6 +285,8 @@ impl SettingsView {
             system_dark: appearance_is_dark(window.appearance()),
             drawn: Drawn::default(),
             shown: None,
+            accounts_page: pages::accounts::AccountsPage::new(cx),
+            themes_page: pages::themes::ThemesPage::default(),
             _subs: subs,
         }
     }
@@ -361,6 +366,11 @@ impl SettingsView {
     /// Esc: clear the search, else close the window. An open dropdown list takes its own Esc
     /// first (its `Dropdown` context is deeper).
     pub fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        // An accounts band is the innermost thing (G9b).
+        if self.page() == Page::Accounts && pages::accounts::cancel_band(cx) {
+            cx.notify();
+            return;
+        }
         if self.nav.borrow().query().is_empty() {
             window.remove_window();
         } else {
@@ -385,6 +395,60 @@ impl SettingsView {
         });
     }
 
+    /// What the Accounts page drew last (G9b).
+    pub fn accounts_drawn(&self) -> &pages::accounts::AccountsDrawn {
+        &self.accounts_page.drawn
+    }
+
+    /// What the Themes page drew last (G9b).
+    pub fn themes_drawn(&self) -> &pages::themes::ThemesDrawn {
+        &self.themes_page.drawn
+    }
+
+    /// Import the theme file at `path` (the file prompt's pick, or a file dropped on the
+    /// window); the Themes page says how it went.
+    pub fn import_theme(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.themes_page.import(&self.data_root, path);
+        cx.notify();
+    }
+
+    /// Ask for one theme file ("Import…"); the pick is imported.
+    pub fn pick_theme_file(&mut self, cx: &mut Context<Self>) {
+        if self.themes_page.picking {
+            return;
+        }
+        self.themes_page.picking = true;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(Result::ok).flatten();
+            this.update(cx, |v, cx| {
+                v.themes_page.picking = false;
+                if let Some(path) = picked.as_ref().and_then(|p| p.first()) {
+                    v.import_theme(path, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Files dropped on the window: the Themes page imports them.
+    fn dropped(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        if self.page() != Page::Themes {
+            return;
+        }
+        for path in paths.paths() {
+            self.import_theme(path, cx);
+        }
+    }
+
     fn theme(&self, cx: &App) -> &'static Theme {
         let prefs = self.store.read(cx).prefs();
         resolve_with(prefs.scheme, prefs.themes, self.system_dark)
@@ -398,7 +462,7 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.nav.borrow().page();
         if self.shown != Some(page) {
             self.shown = Some(page);
@@ -408,7 +472,12 @@ impl Render for SettingsView {
         set_current(theme);
         let daemon = hooks::daemon_row(cx);
         let left = self.left_column(theme, daemon, cx);
-        let right = self.right_side(theme, cx);
+        let right = self.right_side(theme, window, cx);
+        // A closed accounts band hands the keyboard back to the search (G9b).
+        if self.accounts_page.focus_left_behind(window, cx) {
+            let f = self.search.read(cx).focus_handle();
+            window.focus(&f, cx);
+        }
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -418,6 +487,7 @@ impl Render for SettingsView {
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::quit))
+            .on_drop(cx.listener(Self::dropped))
             .size_full()
             .flex()
             .bg(hsla(theme.bg))
