@@ -638,3 +638,20 @@ fn daemon_row_text() {
     state.set(DaemonState::Reconnecting);
     assert_eq!(read(&mut h).text(), "Reconnecting…");
 }
+
+/// UX1: the version left the title bar; General shows it.
+#[test]
+fn general_page_shows_the_version() {
+    let mut h = Harness::new();
+    h.open();
+    let _v = open_on(&mut h, Some(Page::General));
+    h.settle();
+    assert!(h.has_element("general-version"));
+    assert_eq!(
+        twenty2nd_gpui::settings_window::pages::general::version_text(),
+        format!(
+            "22nd v{} (gpui)",
+            twenty2nd_core::prefs::update_check::RUNNING
+        )
+    );
+}

@@ -32,6 +32,11 @@ parallel; P46's measurement is its result.
   theme's ink, per-file +N `running` / −N `error`, header summary `dim`.
 - **P38:** no Tab between the Accounts bands' buttons (egui has it); "footer" is read as the
   Options card's last row.
+- **UX1 title cell:** gpui's title cell drops the Doto `22nd` and the version (Rex); the
+  version moved to the foot of Settings → General. The traffic lights are placed centred on
+  the title row (`PLACED_LIGHTS_ORIGIN`, was y 16) with a wider room (`PLACED_LIGHTS_ROOM`
+  76, egui keeps 62). egui still draws the wordmark and version. The eye / ⌘ / `+` stay in
+  the title-row tab bar (P23), not moved to the sidebar column's edge as in Rex.
 - **UX1 radii:** every rounded corner in gpui comes from `radius.*` (`tests/radii.rs`,
   `kit::radius` nests); see KNOWN-GAPS "Corner radii" for where gpui now differs from egui.
 - **P20, P23, P28:** a few parts of these rows have no gpui test (the tab capsule's status mark
@@ -42,7 +47,7 @@ parallel; P46's measurement is its result.
 
 | # | Behaviour | Task | Check | Tests (pass) | Result |
 |---|---|---|---|---|---|
-| P1 | Main window 1280×800, min 800×500, title "22nd", transparent title bar, traffic lights in the title row, empty title space drags, double-click zooms | G1 | T + H | `main_window_options`, `drag_region_excludes_buttons_in_every_position`, `hidden_sidebar_keeps_traffic_lights_room` | T pass; H owner (H-P1) |
+| P1 | Main window 1280×800, min 800×500, title "22nd", transparent title bar, traffic lights in the title row, empty title space drags, double-click zooms | G1 | T + H | `main_window_options`, `drag_region_excludes_buttons_in_every_position`, `hidden_sidebar_keeps_traffic_lights_room`, `title_cell_has_only_the_lights_and_the_toggle`, `general_page_shows_the_version` (UX1) | T pass; H owner (H-P1) |
 | P2 | Daemon unreachable: error band with Retry and "Run without daemon (terminals close when the app quits)", never a silent fallback; `--in-process` | G1 | T | `gate_retry_hands_over_wiring`, `gate_in_process_is_explicit` | pass |
 | P3 | Quit: ⌘Q asks only when terminals are in-process; ⌘Q closes even with a dialog open | G1, G8 | T | `quit_in_process_asks_and_daemon_never_asks`, `cmd_q_closes_even_with_dialog_open`, `cmd_keys_are_not_typed_and_cmd_q_quits`, `cmd_q_in_settings_asks_the_main_window_to_close` | pass |
 | P4 | One frontend at a time (instance lock) | G1 | T | `lock_refuses_second_holder` (core), `legacy_running_matches_exact_name` (core), `only_the_default_root_is_default` (core), `busy_message_names_the_other_app` (core), `legacy_egui_process_blocks_start`, `a_held_lock_blocks_start_and_names_the_holder`, `a_legacy_process_does_not_block_another_data_root` | pass |
@@ -111,6 +116,10 @@ build reuses the shared gpui target instead of a cold rebuild into `~/.cache`.
    with the daemon it quits at once.
 3. The sidebar toggle after the traffic lights (and ⌘B) hides the sidebar; the title cell keeps
    the traffic lights' room.
+4. (UX1, as Rex) The title cell shows only the traffic lights and the sidebar toggle: no
+   `22nd` wordmark, no version. The toggle sits on the lights' vertical centre with a clear
+   gap after the green light (macOS 26 spacing), sidebar shown and hidden. Settings → General
+   ends with `22nd v… (gpui)`.
 
 ### H-P8 — terminal render (G2)
 1. `ls -la --color` (or `ls -G`): colours match egui. Shrink and grow the window: text reflows,

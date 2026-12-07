@@ -9,7 +9,10 @@ use support::Harness;
 use twenty2nd_core::commands::Command;
 use twenty2nd_core::fake_backend::{lock, Call};
 use twenty2nd_core::geom::{pos2, Rect};
-use twenty2nd_core::models::frame::{HIDDEN_STRIP_H, HIDDEN_TITLE_WIDTH, TRAFFIC_LIGHTS_WIDTH};
+use twenty2nd_core::models::frame::{
+    hidden_title_width, placed_lights_rect, HIDDEN_STRIP_H, PLACED_LIGHTS_ORIGIN, PLACED_LIGHTS_ROOM,
+    TRAFFIC_LIGHT_SIZE,
+};
 use twenty2nd_core::models::tabs::{BarFocus, ToolsMode, MIN_TAB_W};
 use twenty2nd_core::prefs::settings::{TabBarPosition, TabIcons, Visibility};
 use twenty2nd_core::workspace::frame_cache::min_group_w;
@@ -294,21 +297,54 @@ fn hidden_sidebar_keeps_traffic_lights_room() {
     h.open_rig();
     h.command(Command::ToggleSidebar);
     let l = h.layout();
-    assert_eq!(l.frame.title_cell.width(), HIDDEN_TITLE_WIDTH);
+    assert_eq!(
+        l.frame.title_cell.width(),
+        hidden_title_width(PLACED_LIGHTS_ROOM)
+    );
     let frame = h.frame();
     for (name, r, _) in &frame.buttons {
         if r.min.y < l.frame.title_cell.max.y {
             assert!(
-                r.min.x >= TRAFFIC_LIGHTS_WIDTH,
+                r.min.x >= PLACED_LIGHTS_ROOM,
                 "{name} sits under the traffic lights"
             );
         }
     }
     let bar = l.groups[0].bar.as_ref().unwrap();
     assert!(
-        bar.rect.min.x >= HIDDEN_TITLE_WIDTH,
+        bar.rect.min.x >= hidden_title_width(PLACED_LIGHTS_ROOM),
         "the bar starts after the title cell"
     );
+}
+
+/// UX1, as Rex: the title cell holds the traffic lights' room and the sidebar toggle only (no
+/// `22nd` wordmark, no version), the toggle centred on the lights' row.
+#[test]
+fn title_cell_has_only_the_lights_and_the_toggle() {
+    let mut h = Harness::new();
+    h.open_rig();
+    for hidden in [false, true] {
+        if hidden {
+            h.command(Command::ToggleSidebar);
+        }
+        let l = h.layout();
+        let frame = h.frame();
+        assert!(frame.title.is_empty(), "{hidden}: {:?}", frame.title);
+        let cell = l.frame.title_cell;
+        let in_cell: Vec<&str> = frame
+            .buttons
+            .iter()
+            .filter(|(_, r, _)| cell.contains_rect(*r))
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        assert_eq!(in_cell, ["sidebar-toggle"], "{hidden}");
+        let toggle = frame.button("sidebar-toggle").unwrap().1;
+        let lights_y = PLACED_LIGHTS_ORIGIN.1 + TRAFFIC_LIGHT_SIZE / 2.0;
+        assert_eq!(toggle.center().y, lights_y, "{hidden}");
+        assert!(toggle.min.x >= PLACED_LIGHTS_ROOM, "{hidden}: {toggle:?}");
+        // UX1 bug A: the toggle never covers the traffic lights.
+        assert!(!toggle.intersects(placed_lights_rect()), "{hidden}: {toggle:?}");
+    }
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {

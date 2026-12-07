@@ -98,6 +98,16 @@ would be the same kind of vendored `gpui_macos` patch calling
   and find bar 10 (egui square); quota bars and Settings back / forward are pills.
 - The window's own corners are AppKit's (not drawn by the app), so no token sets them.
 
+### Title cell (UX1)
+
+- No Doto `22nd` and no version in the title cell (as Rex); egui keeps both. The version is a
+  quiet line at the foot of Settings → General (`general-version`), hidden while searching.
+- The traffic lights are placed at (14, 11), centred on the 36 pt title row with the sidebar
+  toggle; the room before the toggle is 76 pt (egui: AppKit's own placement and 62 pt).
+- Rex puts its eye / ⌘ / `+` at the right edge of the sidebar column; gpui keeps them in the
+  title-row tab bar (P23). Moving them is a layout change across tab bars and core, left for
+  a follow-up.
+
 ### Terminal (G2, G3)
 
 - **Unfocused cursor is hollow** (`faint` outline, P9); egui draws a flat `surface` plate.

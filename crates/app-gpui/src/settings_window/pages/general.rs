@@ -1,5 +1,6 @@
 //! The General page: the update card, the App icon tiles, and Startup (reopen, keep awake,
-//! the data folder) — egui's `settings_window/general.rs`.
+//! the data folder) — egui's `settings_window/general.rs` — and, under them, the version (UX1:
+//! it left the title bar).
 
 use std::rc::Rc;
 
@@ -10,7 +11,9 @@ use gpui::{
 };
 use twenty2nd_core::notify::StatusAction;
 use twenty2nd_core::prefs::app_icon::{AppIcon, Variant};
-use twenty2nd_core::prefs::update_check::{now_unix, UpdateChannel, UpdateState, DOWNLOAD_URL};
+use twenty2nd_core::prefs::update_check::{
+    now_unix, UpdateChannel, UpdateState, DOWNLOAD_URL, RUNNING,
+};
 use twenty2nd_core::settings_nav::{data_folder_text, reveal, update_card_text};
 use twenty2nd_design::theme::t;
 
@@ -38,6 +41,11 @@ pub const TILES: [(AppIcon, &str, Option<&str>); 5] = [
     (AppIcon::BlueViolet, "Blue-violet", None),
     (AppIcon::Terminal, "Terminal", None),
 ];
+
+/// The line under the page: this build's version.
+pub fn version_text() -> String {
+    format!("22nd v{RUNNING} (gpui)")
+}
 
 fn home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(Into::into)
@@ -236,4 +244,18 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
         let reveal: OnClick = Rc::new(move |_, _| reveal(&root));
         c.push(info_row(rows, "Data folder", None, &shown, Some(reveal)));
     });
+    // Not a row (no label to search): a quiet line under the cards, gone while searching.
+    if !p.rows.query.is_empty() {
+        return;
+    }
+    p.rows.push(
+        div()
+            .debug_selector(|| "general-version".into())
+            .pt(px(14.))
+            .px(px(2.))
+            .text_size(px(11.))
+            .text_color(hsla(t().faint))
+            .child(SharedString::from(version_text()))
+            .into_any_element(),
+    );
 }
