@@ -624,7 +624,9 @@ mod palette {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use support::sel;
     use twenty2nd_core::prefs::actions::{BoolKey, EnumValue, SettingAction};
-    use twenty2nd_core::prefs::settings::{CursorStyle, Visibility};
+    use twenty2nd_core::prefs::settings::{CursorStyle, Scheme, Visibility};
+    use twenty2nd_design::theme::{dark, light, t};
+    use twenty2nd_gpui::launcher::shown;
     use twenty2nd_gpui::settings_store::SettingsStore;
     use twenty2nd_term::program::{ProgramState, ProgramView, SessionReport};
 
@@ -710,6 +712,12 @@ mod palette {
             })
             .expect("the toggle row");
         assert!(h.has_element(sel(format!("launcher-detail-{at}"))));
+        let on = settings(&mut h).status_on_tabs;
+        let detail = h.core(|c| shown(c, &c.launcher_rows())[at].detail.clone());
+        assert_eq!(detail, if on { "on" } else { "off" });
+        h.set_settings(|s| s.status_on_tabs = !on);
+        let detail = h.core(|c| shown(c, &c.launcher_rows())[at].detail.clone());
+        assert_eq!(detail, if on { "off" } else { "on" }, "follows the setting");
     }
 
     #[test]
@@ -740,6 +748,17 @@ mod palette {
         assert_eq!(settings(&mut h).cursor_style, CursorStyle::Underline);
         assert!(heard.load(Ordering::SeqCst) > 0, "the store was notified");
         drop(sub);
+        // The theme follows a scheme picked here (the root re-themes on the store's notify).
+        h.set_settings(|s| s.scheme = Scheme::Dark);
+        assert_eq!(t().name, dark().name);
+        h.keys("cmd-k");
+        h.type_text("colour scheme light");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Set(EnumValue::Scheme(Scheme::Light)))
+        );
+        h.keys("enter");
+        assert_eq!(t().name, light().name, "re-themed at once");
         // A toggle flips.
         let before = settings(&mut h).status_on_tabs;
         h.keys("cmd-k");
@@ -758,20 +777,20 @@ mod palette {
         h.settle();
         block(&mut h, id, "Allow rm -rf?");
         h.keys("cmd-t");
-        let rows = rows(&mut h);
-        let first_tab = rows
+        let listed = rows(&mut h);
+        let first_tab = listed
             .iter()
             .position(|r| r.section != Section::QuickOpen)
             .expect("a row past QUICK OPEN");
-        let row = &rows[first_tab];
-        assert_eq!(row.section, Section::Tabs, "{rows:?}");
+        let row = &listed[first_tab];
+        assert_eq!(row.section, Section::Tabs, "{listed:?}");
         assert_eq!(
             row.entry.state,
             Some(twenty2nd_design::status::AgentState::Wait)
         );
         assert_eq!(row.entry.detail, "Allow rm -rf?");
         assert_eq!(
-            rows.iter().filter(|r| r.section == Section::Tabs).count(),
+            listed.iter().filter(|r| r.section == Section::Tabs).count(),
             1,
             "only the tab that needs you"
         );
@@ -779,7 +798,23 @@ mod palette {
         assert!(h.has_element(sel(format!("launcher-badge-{first_tab}"))));
         assert!(h.has_element(sel(format!("launcher-msg-{first_tab}"))));
         let tall = h.bounds_of(sel(format!("launcher-row-{first_tab}")));
-        let short = h.bounds_of("launcher-row-0");
+        // A plain TABS row (the focused shell, found by its name) is one line.
+        let plain = h.core(|c| {
+            c.launcher_input()
+                .tabs
+                .into_iter()
+                .find(|e| e.state.is_none())
+                .expect("the plain tab")
+        });
+        h.keys("escape");
+        h.keys("cmd-t");
+        h.type_text(&plain.label);
+        let at = rows(&mut h)
+            .iter()
+            .position(|r| r.section == Section::Tabs && r.entry.target == plain.target)
+            .expect("the plain tab's row");
+        assert!(!h.has_element(sel(format!("launcher-msg-{at}"))));
+        let short = h.bounds_of(sel(format!("launcher-row-{at}")));
         assert!(
             tall.size.height > short.size.height,
             "{tall:?} vs {short:?}"
@@ -805,5 +840,17 @@ mod palette {
         assert_eq!(selected(&mut h), 0, "⌃P up");
         assert_eq!(query(&mut h), "split", "the keys type nothing");
         assert_eq!(writes(&h).len(), before, "nothing reached a terminal");
+    }
+
+    #[test]
+    fn field_keeps_focus_after_ctrl_j_k() {
+        let mut h = rig();
+        h.keys("cmd-k");
+        assert!(field_focused(&mut h));
+        h.keys("ctrl-j ctrl-n ctrl-k ctrl-p");
+        assert!(open(&mut h), "the keys never close it");
+        assert!(field_focused(&mut h), "the field still has the keys");
+        h.type_text("spl");
+        assert_eq!(query(&mut h), "spl", "typing still reaches the field");
     }
 }

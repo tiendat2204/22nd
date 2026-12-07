@@ -208,8 +208,9 @@ impl WorkspaceCore {
     }
 
     /// The message of a blocked program in `session` (full palette only), from its
-    /// [`Attention`](crate::workspace::program::Attention) while it is `Waiting`.
-    fn blocked_msg(&self, session: SessionId) -> Option<String> {
+    /// [`Attention`](crate::workspace::program::Attention) while it is `Waiting`. The palette
+    /// draws a tab row with this as a second line.
+    pub fn blocked_msg(&self, session: SessionId) -> Option<String> {
         if !self.features.full_palette {
             return None;
         }

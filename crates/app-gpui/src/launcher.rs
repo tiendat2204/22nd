@@ -35,7 +35,6 @@ use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::launcher::{pick_of, LauncherKey, Outcome, Row, Section, Target, WIDTH};
 use twenty2nd_core::prefs::actions::SettingAction;
 use twenty2nd_core::workspace::commands::lock_settings;
-use twenty2nd_core::workspace::pane_status::PaneStatus;
 use twenty2nd_core::workspace::{Effects, WorkspaceCore};
 use twenty2nd_design::fonts::{cap_text, chrome_size, ui_text_size};
 use twenty2nd_design::icons::Icon;
@@ -92,9 +91,10 @@ impl EventEmitter<LauncherEvent> for LauncherView {}
 /// How row `i` is drawn beyond its entry: the detail it shows (a toggle's state is not in the
 /// entry, which is searched) and whether the detail is a blocked agent's message, drawn as a
 /// second line.
-struct Shown {
-    detail: String,
-    msg_line: bool,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub detail: String,
+    pub msg_line: bool,
 }
 
 impl Shown {
@@ -107,21 +107,24 @@ impl Shown {
     }
 }
 
-/// What each row shows (read in the render's one core step).
-fn shown(c: &WorkspaceCore, rows: &[Row]) -> Vec<Shown> {
-    let toggles = rows
-        .iter()
-        .any(|r| matches!(r.entry.target, Target::Setting(SettingAction::Toggle(_))))
-        .then(|| lock_settings(&c.settings).clone());
+/// What each row shows (read in the render's one core step; tests read it too).
+pub fn shown(c: &WorkspaceCore, rows: &[Row]) -> Vec<Shown> {
     rows.iter()
-        .map(|row| match (&row.entry.target, &toggles) {
-            (Target::Setting(SettingAction::Toggle(k)), Some(s)) => Shown {
-                detail: if k.get(s) { "on" } else { "off" }.to_owned(),
+        .map(|row| match &row.entry.target {
+            Target::Setting(SettingAction::Toggle(k)) => Shown {
+                detail: if k.get(&lock_settings(&c.settings)) {
+                    "on"
+                } else {
+                    "off"
+                }
+                .to_owned(),
                 msg_line: false,
             },
-            (Target::Tab { worktree, pane }, _) => Shown {
+            // The row's detail is core's `blocked_msg` exactly when it has one.
+            Target::Tab { worktree, pane } => Shown {
                 detail: row.entry.detail.clone(),
-                msg_line: blocked_msg(c, worktree, *pane).is_some_and(|m| m == row.entry.detail),
+                msg_line: tab_session(c, worktree, *pane)
+                    .is_some_and(|s| c.blocked_msg(s).is_some()),
             },
             _ => Shown {
                 detail: row.entry.detail.clone(),
@@ -131,23 +134,20 @@ fn shown(c: &WorkspaceCore, rows: &[Row]) -> Vec<Shown> {
         .collect()
 }
 
-/// What the program in `pane` (of `worktree`) asks while it is blocked.
-fn blocked_msg(
+/// The session of the tab whose first leaf is `pane` (the tab row's target, as
+/// `launcher_input` makes it).
+fn tab_session(
     c: &WorkspaceCore,
     worktree: &std::path::Path,
     pane: twenty2nd_core::workspace::panes::PaneId,
-) -> Option<String> {
-    let session = c
-        .layout
+) -> Option<twenty2nd_proto::SessionId> {
+    c.layout
         .worktrees
         .get(worktree)?
         .tabs()
-        .flat_map(|t| t.leaves())
-        .find(|&(p, _)| p == pane)?
-        .1;
-    c.attention(session)
-        .filter(|a| a.status == PaneStatus::Waiting)
-        .and_then(|a| a.msg)
+        .filter_map(|t| t.leaves().first().copied())
+        .find(|&(p, _)| p == pane)
+        .map(|(_, s)| s)
 }
 
 /// One element of the list: a section caption or row `i`.
@@ -496,9 +496,9 @@ impl Render for LauncherView {
             );
         }
         let footer = if sub_row.is_some() {
-            "↑↓ move   ↵ run with account   ← back   esc close"
+            "↑↓ ⌃J⌃K move   ↵ run with account   ← back   esc close"
         } else {
-            "↑↓ move   ↵ open   → account   esc close"
+            "↑↓ ⌃J⌃K move   ↵ open   → account   esc close"
         };
         let rule = hsla(theme.rule);
         let popup = div()
@@ -701,6 +701,7 @@ impl LauncherView {
                     .child(
                         div()
                             .debug_selector(move || msg.clone())
+                            .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -751,20 +752,12 @@ impl LauncherView {
 }
 
 /// Rex adopt (G6): the palette rows' text/background pairs for `palette::contrast_pairs`: a
-/// setting's value (`faint`, like a detail) and a blocked tab's message (`dim`), on the row's
-/// three backgrounds. The badges are the tab badges' own pairs; the launcher's other text is
-/// listed there under G7.
+/// blocked tab's message (`dim`) on the row's three backgrounds. A setting's value is a
+/// detail (`faint`, "launcher detail …" there); the badges are the tab badges' own pairs.
 pub fn contrast_pairs(
     theme: &twenty2nd_design::theme::Theme,
 ) -> Vec<(&'static str, twenty2nd_design::Rgba, twenty2nd_design::Rgba)> {
     vec![
-        ("palette setting value", theme.faint, theme.card),
-        (
-            "palette setting value selected",
-            theme.faint,
-            theme.selection,
-        ),
-        ("palette setting value hovered", theme.faint, theme.surface),
         ("palette blocked msg", theme.dim, theme.card),
         ("palette blocked msg selected", theme.dim, theme.selection),
         ("palette blocked msg hovered", theme.dim, theme.surface),
@@ -780,12 +773,12 @@ mod tests {
     fn palette_pairs_meet_4_5() {
         for theme in [dark(), light()] {
             let pairs = contrast_pairs(theme);
-            for name in ["palette blocked msg", "palette setting value"] {
-                assert!(
-                    pairs.iter().any(|(n, _, _)| n.starts_with(name)),
-                    "{name} is listed"
-                );
-            }
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(n, _, _)| n.starts_with("palette blocked msg")),
+                "the blocked msg is listed"
+            );
             for (name, text, bg) in pairs {
                 let ratio = contrast(text, bg);
                 assert!(ratio >= 4.5, "{} {name}: {ratio:.2}", theme.name);
