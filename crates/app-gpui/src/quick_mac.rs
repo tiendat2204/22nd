@@ -194,9 +194,8 @@ pub struct NativeWindow(Retained<AnyObject>);
 
 /// The window's `NSWindow`, when it has an AppKit view (not on the test platform).
 pub fn native(window: &Window) -> Option<NativeWindow> {
-    if !on_main() {
-        return None;
-    }
+    // The test platform runs off the main thread and has no AppKit view: none, no failure.
+    MainThreadMarker::new()?;
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(h) = handle.as_raw() else {
         return None;

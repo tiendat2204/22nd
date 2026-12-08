@@ -1078,6 +1078,9 @@ impl Harness {
     pub fn drop_files(&mut self, x: f32, y: f32, paths: Vec<std::path::PathBuf>) {
         let position = Self::at(x, y);
         let vcx = self.vcx();
+        // A real drag reaches the window with the pointer: gpui's hover test ignores hitboxes
+        // while the last input was the keyboard, and a FileDrop event does not reset that.
+        vcx.simulate_mouse_move(position, None, gpui::Modifiers::none());
         vcx.simulate_event(gpui::FileDropEvent::Entered {
             position,
             paths: gpui::ExternalPaths(paths.into()),

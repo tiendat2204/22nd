@@ -1063,10 +1063,10 @@ fn text_edit_keys_reach_the_focused_pty() {
         "only the focused pane types"
     );
     assert_eq!(h.frame().panes.len(), 3, "no command ran");
-    // Rebound: ⌘← splits instead; ⌘→ still types.
+    // Rebound: ⌘← splits instead (down: a 4th column is too narrow); ⌘→ still types.
     std::fs::write(
         h.paths().root.join("keybindings.json"),
-        r#"[{ "command": "split_right", "keys": "cmd-left" }]"#,
+        r#"[{ "command": "split_down", "keys": "cmd-left" }]"#,
     )
     .unwrap();
     h.command(Command::ReloadKeybindings);
@@ -1075,7 +1075,7 @@ fn text_edit_keys_reach_the_focused_pty() {
     h.keys("cmd-left");
     wait_sessions(&mut h, 4);
     h.settle();
-    assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_right only");
+    assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_down only");
     let now = focused_session(&mut h);
     h.keys("cmd-right");
     wait_written(&mut h, mark, now, b"\x05");

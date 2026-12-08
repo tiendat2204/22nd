@@ -259,6 +259,17 @@ fn ports_chip_shows_first_port_and_count() {
     h.open_rig();
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
+    // Settled: both sessions' infos are in and a wake draws nothing new, so the wake below
+    // has only the ports to see (F6: without them in the pump's `Seen`, no redraw).
+    h.wait_core("both infos", |c| c.infos.len() == 2);
+    for _ in 0..20 {
+        let drawn = h.render_count();
+        h.core(|c| c.waker.wake());
+        h.settle();
+        if h.render_count() == drawn {
+            break;
+        }
+    }
     let frame = h.frame();
     let away = frame.panes.iter().find(|p| !p.focused).unwrap().clone();
     let here = frame.panes.iter().find(|p| p.focused).unwrap().clone();
@@ -268,6 +279,8 @@ fn ports_chip_shows_first_port_and_count() {
     );
     h.backend().set_ports(away.session, vec![3000, 5173]);
     h.backend().set_ports(here.session, vec![8080]);
+    // The daemon's `Ports` message wakes the pump; nothing else asks for a frame.
+    h.core(|c| c.waker.wake());
     h.settle();
     let frame = h.frame();
     let header = |pane| {
