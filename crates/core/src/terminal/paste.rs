@@ -181,7 +181,8 @@ fn refused(why: &str) -> io::Error {
 }
 
 /// Unix: nobody else can rename `dir` away and put their own in its place, as its parent is
-/// not world-writable, or is sticky (`/tmp`). macOS's `$TMPDIR` is the user's own 0700 dir.
+/// neither group- nor world-writable, or is sticky (`/tmp`). macOS's `$TMPDIR` is the user's
+/// own 0700 dir.
 fn check_parent(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -191,8 +192,11 @@ fn check_parent(dir: &Path) -> io::Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mode = fs::metadata(parent)?.mode();
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-            return Err(refused("its parent is world-writable and not sticky"));
+        // Group-writable counts too: a group member could swap the dir as well.
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(refused(
+                "its parent is group- or world-writable and not sticky",
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -477,14 +481,17 @@ mod tests {
     #[test]
     fn an_odd_extension_becomes_img() {
         let tmp = tempfile::tempdir().unwrap();
+        // The writer makes its own 0700 dir: `tempdir()` itself is 0755 on Unix (umask 022),
+        // which the writer rightly refuses.
+        let dir = tmp.path().join("22nd-paste");
         let now = SystemTime::now();
         for ext in ["", "../x", "p ng", "toolongext", "png/"] {
-            let path = write_paste_image(tmp.path(), b"x", ext, now).unwrap();
+            let path = write_paste_image(&dir, b"x", ext, now).unwrap();
             assert!(name(&path).ends_with(".img"), "{ext:?} -> {path:?}");
-            assert_eq!(path.parent(), Some(tmp.path()));
+            assert_eq!(path.parent(), Some(dir.as_path()));
         }
         for ext in ["png", "jpg", "webp", "tiff", "gif"] {
-            let path = write_paste_image(tmp.path(), b"x", ext, now).unwrap();
+            let path = write_paste_image(&dir, b"x", ext, now).unwrap();
             assert!(name(&path).ends_with(&format!(".{ext}")));
         }
     }
@@ -564,6 +571,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_group_writable_parent_needs_the_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("shared");
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("22nd-paste");
+        // A group member could swap the dir out of a 0770 parent: refused, by the writer...
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+        let err = write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap_err();
+        assert!(matches!(err, ImageWriteError::Io(_)), "{err:?}");
+        assert!(!dir.exists());
+        // ...and by the sweep, even for a 0700 dir of ours with an old paste in it.
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let old = dir.join("paste-1.png");
+        fs::write(&old, b"x").unwrap();
+        age(&old, PASTE_KEEP * 2);
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 0);
+        assert!(old.exists());
+        // Sticky: only the owner can rename or remove the dir.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1770)).unwrap();
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 1);
+        write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_symlinked_dir_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let elsewhere = tmp.path().join("elsewhere");
@@ -585,7 +619,15 @@ mod tests {
     #[test]
     fn the_sweep_removes_pasted_images_older_than_24_hours_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+        // A dir the writer would accept: `tempdir()` itself is 0755 on Unix (umask 022), and
+        // the sweep rightly leaves a dir that open alone.
+        let dir = &tmp.path().join("22nd-paste");
+        fs::create_dir(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let old = dir.join("paste-1.png");
         let fresh = dir.join("paste-2.png");
         let other = dir.join("notes.txt");
