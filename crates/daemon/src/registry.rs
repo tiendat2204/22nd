@@ -1217,6 +1217,30 @@ impl Registry {
         Ok(info)
     }
 
+    /// Parked sessions tagged `tag` (`ClientMsg::ListParked`), ascending: those waiting for
+    /// their deadline and those whose kill is under way (expiry, eviction, another client's
+    /// kill), so a caller that kills each one learns when every one is gone (a second kill
+    /// waits for the first). Exact tag match: `/r/x-2` is not `/r/x`.
+    pub fn parked_with_tag(&self, tag: &str) -> Vec<SessionId> {
+        let inner = lock(&self.inner);
+        let mut ids: Vec<SessionId> = inner
+            .parked
+            .ids()
+            .into_iter()
+            .filter(|&id| inner.parked.get(id).is_some_and(|e| e.tag == tag))
+            .chain(
+                inner
+                    .terminating
+                    .iter()
+                    .filter(|(_, t)| t.parked.is_some() && t.info.tag == tag)
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Kill every parked session whose deadline is at or before `now` (from `tick`).
     pub fn expire_parked(&self, now: Instant) {
         let kills = {
@@ -1303,6 +1327,40 @@ mod tests {
     use std::sync::mpsc;
     use twenty2nd_agent::null_probe_factory;
     use twenty2nd_term::CommandSpec;
+
+    /// A parked session whose kill is still running is listed by tag (so the deleting
+    /// client's own kill joins it and waits), and only until that kill is confirmed.
+    #[test]
+    fn parked_being_killed_is_still_listed_by_tag() {
+        let reg = Registry::new(1, null_probe_factory());
+        let mut spec = sh("sleep 1000");
+        spec.tag = "/r/x".into();
+        let id = reg.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+        reg.park(id, Duration::from_secs(30)).unwrap();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate_rx);
+        *lock(&reg.terminate_hook) = Some(Arc::new(move || {
+            let _ = lock(&gate).recv_timeout(Duration::from_secs(10));
+            None
+        }));
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        reg.kill_then(id, move |ok| first.send(ok).unwrap())
+            .unwrap();
+        assert_eq!(
+            reg.parked_with_tag("/r/x"),
+            vec![id],
+            "listed while terminating"
+        );
+        assert!(reg.list().is_empty(), "still hidden from `list`");
+        // The deleting client's kill joins the running one.
+        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        gate_tx.send(()).unwrap();
+        for _ in 0..2 {
+            assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+        assert!(reg.parked_with_tag("/r/x").is_empty());
+    }
 
     fn sh(script: &str) -> SpawnSpec {
         SpawnSpec {

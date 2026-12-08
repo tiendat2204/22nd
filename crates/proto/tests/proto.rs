@@ -136,6 +136,10 @@ fn client_msgs() -> Vec<ClientMsg> {
             token: HookToken::from_bytes([0xa5; 16]),
             report: HookReportBody::new("state=working:app=claude").unwrap(),
         },
+        ClientMsg::ListParked {
+            req: 7,
+            tag: "/w".into(),
+        },
     ]
 }
 
@@ -218,6 +222,14 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         DaemonMsg::Resume {
             session: 9,
             resume: None,
+        },
+        DaemonMsg::ParkedList {
+            req: 7,
+            sessions: vec![1, 9],
+        },
+        DaemonMsg::ParkedList {
+            req: 8,
+            sessions: Vec::new(),
         },
     ]
 }
@@ -506,6 +518,22 @@ fn wire_layout_is_pinned() {
             resume: None
         }),
         vec![16, 0xac, 0x02, 0]
+    );
+    // Appended in 7 (parked sessions of a deleted worktree): ClientMsg variant 18 (req, then
+    // the tag as a postcard string) and DaemonMsg variant 17 (req, then the ids as varints).
+    assert_eq!(
+        payload(&ClientMsg::ListParked {
+            req: 7,
+            tag: "/w".into(),
+        }),
+        vec![18, 7, 2, b'/', b'w']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::ParkedList {
+            req: 7,
+            sessions: vec![1, 300],
+        }),
+        vec![17, 7, 2, 1, 0xac, 0x02]
     );
     // Every state and kind keeps its index.
     for (i, state) in [
@@ -823,6 +851,20 @@ fn new_variants_are_appended() {
             resume: None
         })),
         16
+    );
+    assert_eq!(
+        index(payload(&ClientMsg::ListParked {
+            req: 1,
+            tag: String::new()
+        })),
+        18
+    );
+    assert_eq!(
+        index(payload(&DaemonMsg::ParkedList {
+            req: 1,
+            sessions: Vec::new()
+        })),
+        17
     );
 }
 

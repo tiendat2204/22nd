@@ -189,23 +189,37 @@ pub fn prepare_delete(
     Ok(ids)
 }
 
-/// Kill `layout_ids` and every live session tagged with `wt`. Blocking (asks the backend):
-/// the UI runs it on a job thread, with the backend scoped to the epoch the ids belong to, so
-/// listing and kills are refused once another daemon lineage answers. If the list cannot be
-/// read or any kill fails (a session that is already gone does not count), the error is
-/// returned and the delete must not go ahead.
+/// Kill `layout_ids`, every live session tagged with `wt`, then every session tagged with `wt`
+/// that is parked for Undo Close (also by an app run that has quit since: `List` leaves those
+/// out, so they would keep running in the deleted directory until their TTL). Blocking (asks
+/// the backend): the UI runs it on a job thread, with the backend scoped to the epoch the ids
+/// belong to, so listing and kills are refused once another daemon lineage answers. If the
+/// list cannot be read or any kill fails (a session that is already gone does not count), the
+/// error is returned and the delete must not go ahead. Returns every session stopped.
+///
+/// The parked ones are asked for only after the others are stopped: a daemon built before
+/// `ListParked` drops the connection on it, which must not fail those kills. When the backend
+/// cannot say (that daemon, or one that answers an error), the delete goes on as before
+/// without them.
 pub fn stop_worktree_sessions(
     backend: &dyn Backend,
     layout_ids: Vec<SessionId>,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
-    let ids = with_tagged_sessions(backend, layout_ids, wt)?;
-    let mut failed = Vec::new();
-    for &id in &ids {
-        if let Err(e) = backend.kill(id) {
-            if !already_gone(&e, id) {
-                failed.push(format!("session {id}: {e:#}"));
+    let mut ids = with_tagged_sessions(backend, layout_ids, wt)?;
+    let mut failed = kill_each(backend, &ids);
+    if failed.is_empty() {
+        match backend.parked_sessions(&wt.to_string_lossy()) {
+            Ok(parked) => {
+                let parked: Vec<SessionId> =
+                    parked.into_iter().filter(|id| !ids.contains(id)).collect();
+                failed = kill_each(backend, &parked);
+                ids.extend(parked);
             }
+            Err(e) => eprintln!(
+                "22nd: could not list parked sessions of {}; deleting without them: {e:#}",
+                wt.display()
+            ),
         }
     }
     if !failed.is_empty() {
@@ -215,6 +229,16 @@ pub fn stop_worktree_sessions(
         ));
     }
     Ok(ids)
+}
+
+/// Kill each of `ids`; the failures (a session already gone is not one), described.
+fn kill_each(backend: &dyn Backend, ids: &[SessionId]) -> Vec<String> {
+    ids.iter()
+        .filter_map(|&id| match backend.kill(id) {
+            Err(e) if !already_gone(&e, id) => Some(format!("session {id}: {e:#}")),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A kill error that means session `id` is gone (nothing of it runs): the daemon's own typed
@@ -695,6 +719,141 @@ mod tests {
         assert!(!layout.worktrees.contains_key(Path::new("/r/app-x")));
         assert!(layout.worktrees.contains_key(Path::new("/r/app")));
         assert_eq!(layout.selected, None);
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+    }
+
+    /// `/r/app` (main) and `/r/app-x`, deletes recorded into `log`.
+    fn two_worktrees(log: &CallLog) -> RecordingWorkspace {
+        let wt = |path: &str, branch: &str, is_main| Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "0".into(),
+            is_main,
+            locked: false,
+            prunable: false,
+        };
+        RecordingWorkspace {
+            inner: MemoryWorkspace::new(vec![(
+                Repo {
+                    name: "app".into(),
+                    root: "/r/app".into(),
+                    kind: RepoKind::Git,
+                },
+                vec![wt("/r/app", "main", true), wt("/r/app-x", "x", false)],
+            )]),
+            log: Arc::clone(log),
+        }
+    }
+
+    fn expect_x() -> DeleteExpect {
+        DeleteExpect {
+            branch: Some("x".into()),
+            head: "0".into(),
+        }
+    }
+
+    /// Sessions parked for Undo Close (by an app run that has quit since: in no layout, not
+    /// listed) are asked of the backend by tag and stopped, all before git deletes; another
+    /// worktree's parked session is left alone.
+    #[test]
+    fn delete_stops_parked_sessions_before_removal() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = two_worktrees(&log);
+        let size = Size { cols: 80, rows: 24 };
+        let live = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let parked = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let elsewhere = backend.spawn(spec("/r/app"), size).unwrap();
+        backend
+            .park(parked, std::time::Duration::from_secs(600))
+            .unwrap();
+        backend
+            .park(elsewhere, std::time::Duration::from_secs(600))
+            .unwrap();
+        let mut layout = LayoutFile::default();
+        let tab = Tab::new(layout.alloc_pane(), live);
+        layout
+            .worktrees
+            .insert("/r/app-x".into(), WorktreeTabs::single(vec![tab], 0));
+
+        delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+            &expect_x(),
+        )
+        .unwrap();
+
+        let calls = lock(&log).clone();
+        let at = |c: &Call| calls.iter().position(|x| x == c);
+        let delete_at = at(&Call::Other("delete_worktree /r/app-x".into())).expect("deleted");
+        for id in [live, parked] {
+            let kill_at = at(&Call::Kill(id)).unwrap_or_else(|| panic!("{id} not killed"));
+            assert!(kill_at < delete_at, "kill {id} after delete");
+        }
+        assert!(at(&Call::Kill(elsewhere)).is_none());
+        assert_eq!(*lock(&backend.parked_asked), vec!["/r/app-x".to_owned()]);
+    }
+
+    /// A parked session that cannot be stopped keeps the worktree: git never runs.
+    #[test]
+    fn delete_aborts_when_a_parked_kill_fails() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = two_worktrees(&log);
+        let parked = backend
+            .spawn(spec("/r/app-x"), Size { cols: 80, rows: 24 })
+            .unwrap();
+        backend
+            .park(parked, std::time::Duration::from_secs(600))
+            .unwrap();
+        *lock(&backend.fail_kill) = true;
+        let mut layout = LayoutFile::default();
+        let err = delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+            &expect_x(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("nothing was deleted"), "{err}");
+        let calls = lock(&log).clone();
+        assert!(calls.contains(&Call::Kill(parked)));
+        assert!(!calls.iter().any(|c| matches!(c, Call::Other(_))));
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    /// An older daemon cannot list parked sessions (it drops the connection on `ListParked`,
+    /// or answers an error): the delete goes on as before, with the sessions it knows.
+    #[test]
+    fn delete_goes_on_when_parked_cannot_be_listed() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = two_worktrees(&log);
+        let size = Size { cols: 80, rows: 24 };
+        let live = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let parked = backend.spawn(spec("/r/app-x"), size).unwrap();
+        backend
+            .park(parked, std::time::Duration::from_secs(600))
+            .unwrap();
+        *lock(&backend.fail_list_parked) = true;
+        let mut layout = LayoutFile::default();
+        let ids = prepare_delete(&backend, &mut layout, Path::new("/r/app-x")).unwrap();
+        assert_eq!(ids, vec![live]);
+        delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+            &expect_x(),
+        )
+        .unwrap();
+        assert!(!lock(&log).contains(&Call::Kill(parked)));
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
     }
 

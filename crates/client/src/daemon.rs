@@ -293,6 +293,9 @@ struct Shared {
     detail_cache: Mutex<HashMap<SessionId, CachedDetail>>,
     /// Latest program report per session and notices not yet taken.
     reports: Mutex<ReportCache>,
+    /// Pid of a daemon that dropped the connection on `ListParked` (built before it): not
+    /// asked again, so every worktree delete does not cost it a reconnect.
+    no_list_parked: Mutex<Option<u32>>,
     /// Test hook: number of `Detail` requests written.
     #[cfg(test)]
     detail_sent: AtomicU32,
@@ -317,6 +320,17 @@ impl Shared {
 
     fn send(&self, msg: &ClientMsg) -> anyhow::Result<()> {
         let mut writer = lock(&self.writer);
+        write_locked(&mut writer, msg)
+    }
+
+    /// [`send`](Self::send), refused unless the connected daemon is of `epoch` (checked under
+    /// the writer lock, as in [`send_session`](Self::send_session)).
+    fn send_in_epoch(&self, epoch: Option<u64>, msg: &ClientMsg) -> anyhow::Result<()> {
+        let mut writer = lock(&self.writer);
+        let current = lock(&self.welcome).epoch;
+        if let Some(epoch) = epoch.filter(|&e| e != current) {
+            bail!("the daemon changed (epoch {epoch:#x} is gone, now {current:#x})");
+        }
         write_locked(&mut writer, msg)
     }
 
@@ -454,7 +468,8 @@ impl Shared {
             DaemonMsg::Spawned { req, .. }
             | DaemonMsg::Sessions { req, .. }
             | DaemonMsg::Detail { req, .. }
-            | DaemonMsg::Unparked { req, .. } => {
+            | DaemonMsg::Unparked { req, .. }
+            | DaemonMsg::ParkedList { req, .. } => {
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
                 }
@@ -715,6 +730,7 @@ impl DaemonClient {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
+            no_list_parked: Mutex::new(None),
             skipped_frames: AtomicU64::new(0),
             #[cfg(test)]
             detail_sent: AtomicU32::new(0),
@@ -1185,6 +1201,38 @@ impl EpochScoped<'_> {
             .is_ok()
     }
 
+    /// The sessions tagged `tag` that the daemon keeps parked for Undo Close, by any client
+    /// (also an app run that has quit since): `List` leaves them out. `Err` when the daemon
+    /// refused (`Error`), did not answer within 5 s, or dropped the connection, which is what a
+    /// daemon built before `ListParked` does when it cannot decode it; that daemon is then not
+    /// asked again (by pid), so it costs one reconnect, not one per call. Blocks: never call it
+    /// on the UI thread.
+    pub fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        let pid = lock(&self.shared.welcome).pid;
+        if *lock(&self.shared.no_list_parked) == Some(pid) {
+            bail!("the daemon (pid {pid}) cannot list parked sessions");
+        }
+        let (req, rx) = self.shared.new_request();
+        let msg = ClientMsg::ListParked {
+            req,
+            tag: tag.to_owned(),
+        };
+        if let Err(e) = self.shared.send_in_epoch(self.epoch, &msg) {
+            lock(&self.shared.pending).remove(&req);
+            return Err(e);
+        }
+        match self.shared.reply(req, &rx, REQUEST_TIMEOUT, None) {
+            Ok(DaemonMsg::ParkedList { sessions, .. }) => Ok(sessions),
+            Ok(_) => bail!("daemon sent an unexpected reply to ListParked"),
+            Err(e) => {
+                if e.is::<ConnectionError>() {
+                    *lock(&self.shared.no_list_parked) = Some(pid);
+                }
+                Err(e.context("list parked sessions"))
+            }
+        }
+    }
+
     /// Kill the session's process tree and forget the session. `Ok` only once the daemon
     /// acknowledged the kill, which it does when the whole process tree is gone; `Err` when it
     /// refused it (e.g. the session is being handed over to a new daemon), could not confirm
@@ -1347,6 +1395,10 @@ impl Backend for DaemonClient {
         self.unscoped().unpark(id)
     }
 
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        self.unscoped().parked_sessions(tag)
+    }
+
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
         self.unscoped().jump_prompt(id, dir)
     }
@@ -1400,6 +1452,7 @@ mod tests {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
+            no_list_parked: Mutex::new(None),
             skipped_frames: AtomicU64::new(0),
             detail_sent: AtomicU32::new(0),
             after_kill_write: Mutex::new(None),
@@ -1463,6 +1516,77 @@ mod tests {
             lock(&shared.infos).get(&7).map(|i| i.tag.clone()),
             Some("new".to_owned()),
             "the old epoch's kill removed the new epoch's session"
+        );
+    }
+
+    /// `ListParked`: the daemon's answer is the list; an `Error` (a daemon that refuses it) is
+    /// an `Err` at once and the next call asks again; a dropped connection (a daemon built
+    /// before `ListParked` cannot decode it and closes) is an `Err` at once, and that daemon
+    /// is not asked again. Another epoch's ids are never asked for.
+    #[test]
+    fn list_parked_answers_or_falls_back_without_waiting() {
+        let (conn, mut daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        let next_ask = |daemon: &mut UnixStream| match read_frame::<ClientMsg>(daemon, MAX_FRAME)
+            .expect("ListParked")
+        {
+            ClientMsg::ListParked { req, tag } => {
+                assert_eq!(tag, "/r/x");
+                req
+            }
+            other => panic!("expected ListParked, got {other:?}"),
+        };
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| scoped.parked_sessions("/r/x"));
+            let req = next_ask(&mut daemon);
+            shared.dispatch(DaemonMsg::ParkedList {
+                req,
+                sessions: vec![3, 4],
+            });
+            assert_eq!(asked.join().unwrap().unwrap(), vec![3, 4]);
+
+            let start = Instant::now();
+            let asked = s.spawn(|| scoped.parked_sessions("/r/x"));
+            let req = next_ask(&mut daemon);
+            shared.dispatch(DaemonMsg::Error {
+                req: Some(req),
+                message: "not supported".into(),
+            });
+            let err = asked.join().unwrap().unwrap_err();
+            assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+            assert!(start.elapsed() < Duration::from_secs(2), "no timeout wait");
+
+            // Asked again after an `Error`; this time the connection drops (as `reconnect`
+            // fails what is in flight).
+            let asked = s.spawn(|| scoped.parked_sessions("/r/x"));
+            next_ask(&mut daemon);
+            lock(&shared.pending).clear();
+            assert!(asked.join().unwrap().is_err());
+        });
+        // That daemon is not asked again: nothing is written.
+        assert!(scoped.parked_sessions("/r/x").is_err());
+        daemon.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            io::Read::read(&mut daemon, &mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "asked a daemon that cannot answer"
+        );
+        // Another daemon (pid) is asked; another epoch is refused before sending.
+        lock(&shared.welcome).pid = 2;
+        let other = EpochScoped {
+            shared: &shared,
+            epoch: Some(9),
+        };
+        assert!(other.parked_sessions("/r/x").is_err());
+        assert_eq!(
+            io::Read::read(&mut daemon, &mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "asked a daemon of another epoch"
         );
     }
 

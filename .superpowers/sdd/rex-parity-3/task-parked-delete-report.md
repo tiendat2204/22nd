@@ -1,0 +1,95 @@
+# Task report: worktree delete stops sessions parked by an earlier app run
+
+Worktree `/Users/admin/WebstormProjects/22nd-mac-parked`, branch `mac-parked`, base `gpui-port` 73878de (f010537). Not pushed.
+
+## The gap
+
+The delete flow (`dialogs_flow.rs::delete_verified`) gathered the sessions to stop from the layout, the daemon's `List`, and this run's undo stack (`undo.forget_worktree`). `List` hides parked sessions. So a session parked by an app run that has since quit (TTL up to 600 s) was missed, and it kept running in the deleted directory until its TTL ran out.
+
+## What changed
+
+- **proto** (`msg.rs`), append-only. `PROTOCOL_VERSION` stays 7 and `HANDOFF_VERSION` stays 4.
+  - `ClientMsg::ListParked { req, tag }` is variant 18. Its `Debug` shows the tag.
+  - `DaemonMsg::ParkedList { req, sessions }` is variant 17.
+  - The doc comment for version 7 is updated.
+- **daemon**
+  - `Registry::parked_with_tag(tag)` returns the ids in ascending order. It matches the exact tag only, so `/r/x-2` is not `/r/x`. Sessions carry their tag through `SpawnSpec.tag` → `Entry.tag` → `SessionInfo.tag`.
+    - It includes sessions that are still waiting in `parked`.
+    - It also includes parked sessions in `terminating` whose kill is under way (expiry, eviction, or another client's kill). A `KillReq` from the deleting client joins that kill and waits for its result.
+  - `conn.rs` answers `ListParked` inline.
+- **client**
+  - `Backend::parked_sessions(tag)` defaults to `Err` (unsupported).
+  - `DaemonClient` / `EpochScoped::parked_sessions`:
+    - The epoch is checked under the writer lock (new `Shared::send_in_epoch`).
+    - It uses the 5 s request timeout. `ParkedList` is routed to the pending request.
+    - **Old daemon:** see the Finding below. On a lost connection it records the daemon's pid in `no_list_parked` and does not ask that daemon again, so the pid costs one reconnect rather than one per delete.
+  - `InProcessBackend::parked_sessions` lists its in-memory parked sessions by tag.
+- **core**
+  - `dialogs::stop_worktree_sessions` first kills the sessions from the layout and from `List`, as before. Only then does it call `backend.parked_sessions(tag)` and kill the parked ones it did not already have.
+    - It returns every id it stopped. Any failed kill means `Err`, and git does not run.
+    - If `parked_sessions` returns `Err`, it logs one line and goes on as before.
+    - It runs on the existing `kill_jobs` thread and is unchanged for callers. egui uses the same path, so it also stops parked sessions left by a gpui run.
+  - `ScopedLink` and `DaemonLink` forward the call. `ScopedLink` refuses the result if the client or epoch changed meanwhile.
+  - `FakeBackend` gains `parked_sessions`, `fail_list_parked` and `parked_asked`, and `kill` now also unparks. `ScopedFake` forwards with its epoch check.
+
+## Finding: an older daemon closes the connection; it does not answer with an error
+
+A protocol-7 daemon built before this change cannot decode `ListParked`. Its `read_frame` returns a `Decode` error, so `serve` breaks and **closes the connection**. It does not answer `Error`. The client skips unknown variants only in the daemon→client direction (F6).
+
+How the client handles it:
+- The pending request fails at once (`reconnect` clears the pending requests), which gives `Err`. The reader reconnects into the same epoch and keeps its mirrors.
+- `parked_sessions` is asked only after the other kills have been confirmed. A dropped connection therefore cannot fail those kills, and the delete goes ahead with today's behaviour.
+- A daemon that does answer `Error` also gives an immediate `Err` and the same fallback.
+
+The case is rare: `connect_upgrading` takes over any daemon of another build. It only happens when that upgrade fails and the old daemon is kept.
+
+I did not make the daemon skip undecodable client frames. That would be the general fix for the next appended `ClientMsg`, but it is out of scope here.
+
+## Handoff
+
+- `HandoffMsg` is unchanged. Takeover still kills parked sessions first (`freeze_all` → `kill_all_parked`). `takeover_kills_parked_first` passes, and so does the full `handoff` suite (28).
+
+## Tests
+
+All of these were added in this task. The core ones were verified red with the lookup disabled: 4 failed.
+
+- proto:
+  - `wire_layout_is_pinned` gained golden bytes for `ListParked` (`[18, 7, 2, '/', 'w']`) and `ParkedList` (`[17, 7, 2, 1, 0xac, 0x02]`).
+  - `new_variants_are_appended` checks the indices 18 and 17.
+  - The round-trip lists include both new variants.
+- daemon unit:
+  - `park::tests::parked_with_tag_lists_only_that_tag` checks tag filtering, the prefix case, that `List` still hides parked sessions, and that a killed session leaves the answer.
+  - `registry::tests::parked_being_killed_is_still_listed_by_tag` holds the kill with a gated terminate hook. It checks that the session is listed while terminating, that a second kill joins and both waiters get `true`, and that the session is gone afterwards.
+- daemon e2e (real binary):
+  - `tests/daemon.rs` `parked_sessions_listed_by_tag_for_another_client`: a raw client parks two sessions with different tags and disconnects. A second client's `List` is empty. `ListParked` returns only the session with that tag. After the `KillReq`, the pid is dead.
+  - `tests/client.rs` `parked_session_of_a_quit_app_is_listed_by_tag_and_killed`: the same flow through two `DaemonClient`s. The first parks and is dropped (the app quits), and the second lists and kills.
+- client unit:
+  - `daemon::tests::list_parked_answers_or_falls_back_without_waiting` covers these cases:
+    - a normal answer returns the list;
+    - an `Error` gives `Err` in under 2 s, and the next call asks again;
+    - a lost connection gives `Err`, and that pid is not asked again (nothing is written);
+    - another epoch is refused before anything is sent.
+  - `in_process::tests::in_process_lists_parked_by_tag`.
+- core:
+  - `dialogs::tests::delete_stops_parked_sessions_before_removal` checks that every kill, the parked one included, is logged before `delete_worktree`, and that another worktree's parked session is not killed.
+  - `delete_aborts_when_a_parked_kill_fails` checks that git never runs.
+  - `delete_goes_on_when_parked_cannot_be_listed` covers an old daemon.
+  - `tests/undo_close.rs` `worktree_delete_stops_sessions_an_earlier_run_parked` runs through `WorkspaceCore` with gpui features (`ON`) and with `Features::NONE` (egui):
+    - a failing kill of the parked session keeps the worktree, with the error "nothing was deleted";
+    - after that, a delete stops it, and the worktree is gone;
+    - only the `/r/app-x` tag is asked for, and nothing is parked.
+  - `worktree_delete_goes_on_when_parked_cannot_be_listed`.
+
+## Gates (shared target)
+
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean. The first run failed with "can't find crate" because of churn in the shared target; the rerun was clean.
+- The same clippy run with `--target x86_64-pc-windows-msvc`: clean.
+- `cargo test -p twenty2nd-proto -p twenty2nd-daemon -p twenty2nd-client -p twenty2nd-core`: all ok, 0 failed. Core lib: 1127. Daemon e2e: 41. Handoff: 28. Client lib: 34.
+- `TWENTY2ND_SCHEME=light cargo test -p twenty2nd`: 423 passed.
+- `scripts/check-standalone.sh`: ok.
+
+## Owner hand checks
+
+- In gpui, close a pane running `sleep 1000` in worktree X. Quit 22nd, relaunch it within 10 minutes, and delete X. `pgrep -f 'sleep 1000'` should find nothing, and the delete should finish.
+- Do the same, but delete X from egui after closing the pane in gpui.

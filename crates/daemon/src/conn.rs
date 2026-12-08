@@ -358,6 +358,10 @@ fn handle(
             )));
             None
         }
+        ClientMsg::ListParked { req, tag } => Some(DaemonMsg::ParkedList {
+            req,
+            sessions: registry.parked_with_tag(&tag),
+        }),
         // No answer, not even for an unknown session: the new screen follows if it moved.
         ClientMsg::JumpPrompt { session, dir } => {
             crate::report::jump_prompt(registry, session, dir);

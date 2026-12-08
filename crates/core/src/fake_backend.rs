@@ -69,6 +69,10 @@ pub struct FakeBackend {
     pub refuse_park: Mutex<std::collections::BTreeSet<SessionId>>,
     /// Parked sessions: hidden from `sessions`, until unparked.
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// When set, `parked_sessions` fails, as from a daemon built before `ListParked`.
+    pub fail_list_parked: Mutex<bool>,
+    /// Every `parked_sessions` tag asked, in order.
+    pub parked_asked: Mutex<Vec<String>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
     /// A spawn whose cwd is one of these fails (a directory that cannot be entered).
@@ -252,6 +256,8 @@ impl Backend for FakeBackend {
         }
         lock(&self.infos).remove(&id);
         lock(&self.screens).remove(&id);
+        // As the daemon: a parked session can be killed too.
+        lock(&self.parked).remove(&id);
         Ok(())
     }
 
@@ -300,6 +306,20 @@ impl Backend for FakeBackend {
             return Err(twenty2nd_client::NoSuchSession(id).into());
         }
         Ok(())
+    }
+
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        self.stall();
+        lock(&self.parked_asked).push(tag.to_owned());
+        if *lock(&self.fail_list_parked) {
+            anyhow::bail!("daemon connection lost");
+        }
+        let infos = lock(&self.infos);
+        Ok(lock(&self.parked)
+            .iter()
+            .copied()
+            .filter(|id| infos.get(id).is_some_and(|i| i.tag == tag))
+            .collect())
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
@@ -425,6 +445,13 @@ impl Backend for ScopedFake {
     fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
         self.check()?;
         self.inner.unpark(id)
+    }
+
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        self.check()?;
+        let out = self.inner.parked_sessions(tag)?;
+        self.check()?;
+        Ok(out)
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {

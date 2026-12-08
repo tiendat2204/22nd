@@ -441,6 +441,152 @@ fn worktree_delete_never_parks() {
     assert_eq!(r.core.undo.len(), 0);
 }
 
+/// Open the delete dialog for `/r/app-x` and press Delete, ticking as a frontend that draws
+/// it would until the dialog is done (closed, or showing an error).
+fn delete_app_x(r: &mut Rig) {
+    let frames_until = |r: &mut Rig, done: &dyn Fn(&Rig) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done(r) && Instant::now() < deadline {
+            r.tick();
+            if let Some(out) = r.core.poll_dialog() {
+                r.core.apply_dialog_outcome(out);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    r.core
+        .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+    frames_until(r, &|r| {
+        matches!(
+            &r.core.dialog,
+            Some(Dialog::Delete {
+                preview: Some(Ok(_)),
+                verifying: None,
+                loading: None,
+                stopping: None,
+                busy: None,
+                ..
+            })
+        )
+    });
+    r.core.confirm_delete();
+    frames_until(r, &|r| {
+        matches!(
+            &r.core.dialog,
+            None | Some(Dialog::Delete {
+                error: Some(_),
+                stopping: None,
+                busy: None,
+                ..
+            })
+        )
+    });
+}
+
+/// A session of `/r/app-x` that an earlier app run parked and then quit: the daemon still
+/// has it (hidden from `List`), and this run's undo stack knows nothing of it.
+fn parked_by_an_earlier_run(r: &Rig) -> SessionId {
+    let spec = SpawnSpec {
+        command: twenty2nd_term::CommandSpec::login_shell(),
+        tag: "/r/app-x".into(),
+    };
+    let id = r.backend.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+    r.backend.park(id, Duration::from_secs(600)).unwrap();
+    id
+}
+
+fn app_x_exists(r: &Rig) -> bool {
+    r.core
+        .ws
+        .worktrees(Path::new("/r/app"))
+        .unwrap()
+        .iter()
+        .any(|w| w.path == Path::new("/r/app-x"))
+}
+
+/// The delete asks the backend for the worktree's parked sessions (an earlier run's too) and
+/// stops them; git runs only once they are confirmed stopped: a parked session that cannot
+/// be stopped keeps the worktree. egui (Undo Close off) does the same, for a gpui run's.
+#[test]
+fn worktree_delete_stops_sessions_an_earlier_run_parked() {
+    for features in [ON, Features::NONE] {
+        let mut r = Rig::new();
+        r.core.set_features(features);
+        r.select("/r/app-x");
+        let live = r.all_sessions();
+        let parked = parked_by_an_earlier_run(&r);
+        // Another worktree's parked session is left alone.
+        let other = {
+            let spec = SpawnSpec {
+                command: twenty2nd_term::CommandSpec::login_shell(),
+                tag: "/r/app".into(),
+            };
+            let id = r.backend.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
+            r.backend.park(id, Duration::from_secs(600)).unwrap();
+            id
+        };
+        assert!(r.core.undo.is_empty(), "this run parked nothing");
+
+        // The parked kill fails: nothing is deleted.
+        *lock(&r.backend.fail_kill) = true;
+        delete_app_x(&mut r);
+        assert!(
+            matches!(&r.core.dialog, Some(Dialog::Delete { error: Some(e), .. })
+                if e.contains("nothing was deleted")),
+            "{features:?}"
+        );
+        assert!(app_x_exists(&r), "git ran before every session stopped");
+        r.core.dialog = None;
+
+        *lock(&r.backend.fail_kill) = false;
+        lock(&r.backend.log).clear();
+        delete_app_x(&mut r);
+        assert!(r.core.dialog.is_none(), "the delete finished");
+        assert!(!app_x_exists(&r));
+        let kills = r.kills();
+        assert!(
+            kills.contains(&parked),
+            "the earlier run's parked session runs on"
+        );
+        for id in &live {
+            assert!(kills.contains(id));
+        }
+        assert!(
+            !kills.contains(&other),
+            "another worktree's parked session was killed"
+        );
+        assert!(lock(&r.backend.parked_asked)
+            .iter()
+            .all(|t| t == "/r/app-x"));
+        assert_eq!(
+            r.parks(),
+            Vec::<SessionId>::new(),
+            "nothing parked by the delete"
+        );
+    }
+}
+
+/// A daemon that cannot list parked sessions (built before `ListParked`: it drops the
+/// connection, or answers an error) does not hold the delete up: it goes on as before,
+/// stopping the sessions it knows.
+#[test]
+fn worktree_delete_goes_on_when_parked_cannot_be_listed() {
+    let mut r = rig();
+    r.select("/r/app-x");
+    let live = r.all_sessions();
+    assert!(!live.is_empty());
+    let parked = parked_by_an_earlier_run(&r);
+    *lock(&r.backend.fail_list_parked) = true;
+    delete_app_x(&mut r);
+    assert!(r.core.dialog.is_none(), "the delete finished");
+    assert!(!app_x_exists(&r));
+    for id in live {
+        assert!(r.kills().contains(&id));
+    }
+    assert!(!r.kills().contains(&parked), "unknown, as today");
+    assert_eq!(*lock(&r.backend.parked_asked), vec!["/r/app-x".to_owned()]);
+}
+
 #[test]
 fn park_failure_falls_back_to_kill() {
     let mut r = rig();

@@ -808,6 +808,68 @@ fn kill_of_parked_session_is_answered() {
     );
 }
 
+/// `ListParked` on the wire: one client parks and goes away (an app that quit); a second
+/// asks by tag, gets only that tag's parked ids (`List` shows none), kills them, and the
+/// process is gone.
+#[test]
+fn parked_sessions_listed_by_tag_for_another_client() {
+    let d = Daemon::start();
+    let file = d.home.path().join("p.pid");
+    let (x, other) = {
+        let mut a = d.client();
+        let x = a.spawn(
+            spec(
+                "/bin/sh",
+                &[
+                    "-c",
+                    &format!("echo $$ > \"{}\"; exec sleep 1000", file.display()),
+                ],
+                "/r/app-x",
+            ),
+            SIZE,
+        );
+        let other = a.spawn(spec("/bin/sleep", &["1000"], "/r/app-y"), SIZE);
+        a.park(x, 600).expect("park x");
+        a.park(other, 600).expect("park other");
+        (x, other)
+    };
+    let pid = read_pid_file(&file);
+    let mut b = d.client();
+    assert!(b.list().is_empty(), "parked sessions are not listed");
+    let ask = |c: &mut Client, tag: &str| {
+        let req = c.req();
+        c.send(ClientMsg::ListParked {
+            req,
+            tag: tag.into(),
+        });
+        c.wait_for("ParkedList", |m| match m {
+            DaemonMsg::ParkedList { req: r, sessions } if *r == req => Some(sessions.clone()),
+            DaemonMsg::Error {
+                req: Some(r),
+                message,
+            } if *r == req => panic!("{message}"),
+            _ => None,
+        })
+    };
+    assert_eq!(ask(&mut b, "/r/app-x"), vec![x]);
+    assert_eq!(ask(&mut b, "/r/app-y"), vec![other]);
+    assert!(ask(&mut b, "/r/app").is_empty());
+    let req = b.req();
+    b.send(ClientMsg::KillReq { req, session: x });
+    b.wait_for("Killed", |m| match m {
+        DaemonMsg::Killed { req: r, .. } if *r == req => Some(()),
+        DaemonMsg::Error {
+            req: Some(r),
+            message,
+        } if *r == req => panic!("{message}"),
+        _ => None,
+    });
+    assert!(!pid_alive(pid), "the parked process outlived its kill");
+    assert!(ask(&mut b, "/r/app-x").is_empty());
+    assert_eq!(ask(&mut b, "/r/app-y"), vec![other]);
+    b.send(ClientMsg::Kill { session: other });
+}
+
 #[test]
 fn exited_session_park_is_refused_on_the_wire() {
     let d = Daemon::start();
