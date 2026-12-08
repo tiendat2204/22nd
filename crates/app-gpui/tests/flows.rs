@@ -570,20 +570,23 @@ fn dock_badge_follows_a_matrix_change_at_once() {
             );
         });
     };
-    // No time passes: only the hook's wake runs a pump turn. Under load another pump turn may
-    // repeat the current count, so compare the changes, not every push.
+    // The hook's wake crosses a thread to reach the pump, so let it land: `settle` advances the
+    // clock 30 ms in all, far short of the 10 s refresh the badge must not wait for. Under load
+    // another pump turn may repeat the current count, so compare the changes, not every push.
     let changes = |b: &[u32]| {
         let mut v = b.to_vec();
         v.dedup();
         v
     };
     set_dock(&mut h, false);
+    h.settle();
     assert_eq!(
         changes(&badges.borrow().0),
         [1, 0],
         "the badge went at once"
     );
     set_dock(&mut h, true);
+    h.settle();
     assert_eq!(
         changes(&badges.borrow().0),
         [1, 0, 1],
