@@ -52,6 +52,33 @@ impl std::fmt::Display for NoSuchSession {
 
 impl std::error::Error for NoSuchSession {}
 
+/// Why [`Backend::tagged_sessions`] has no answer.
+#[derive(Debug)]
+pub enum TaggedError {
+    /// Confirmed not to have the query (a daemon built before it): fall back to `sessions`.
+    Unsupported,
+    /// Anything else (no answer in time, connection lost, refused, another epoch): the
+    /// answer is unknown, so a session may still run.
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for TaggedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaggedError::Unsupported => f.write_str("listing sessions by tag is not supported"),
+            TaggedError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for TaggedError {}
+
+impl From<anyhow::Error> for TaggedError {
+    fn from(e: anyhow::Error) -> Self {
+        TaggedError::Other(e)
+    }
+}
+
 /// Owner of terminal sessions: in-process (`InProcessBackend`) or the daemon (`DaemonClient`).
 pub trait Backend: Send + Sync {
     fn spawn(&self, spec: SpawnSpec, size: Size) -> anyhow::Result<SessionId>;
@@ -139,14 +166,14 @@ pub trait Backend: Send + Sync {
     fn unpark(&self, _id: SessionId) -> anyhow::Result<()> {
         Err(anyhow!("parking sessions is not supported by this backend"))
     }
-    /// The sessions tagged `tag` kept parked for Undo Close, also by an earlier app run
-    /// ([`sessions`](Self::sessions) leaves them out): deleting a worktree stops these too.
-    /// Blocks for the answer: never call it on the UI thread. `Err` when unsupported or not
-    /// answered (an older daemon); the caller then goes on without them.
-    fn parked_sessions(&self, _tag: &str) -> anyhow::Result<Vec<SessionId>> {
-        Err(anyhow!(
-            "listing parked sessions is not supported by this backend"
-        ))
+    /// Every session tagged `tag`, in one answer: live, parked for Undo Close (also by an
+    /// earlier app run: [`sessions`](Self::sessions) leaves those out) and being killed.
+    /// Deleting a worktree stops these, then asks again to confirm none is left. Blocks for
+    /// the answer: never call it on the UI thread. [`TaggedError::Unsupported`] only when the
+    /// backend is known not to have the query (an older daemon); the caller may then fall
+    /// back to `sessions`. Any other failure is [`TaggedError::Other`]: the answer is unknown.
+    fn tagged_sessions(&self, _tag: &str) -> Result<Vec<SessionId>, TaggedError> {
+        Err(TaggedError::Unsupported)
     }
     /// Scroll to the previous (`dir < 0`) or next shell prompt. `true` when asked (daemon) or
     /// moved (in process); `false` when unsupported.

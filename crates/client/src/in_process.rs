@@ -410,16 +410,26 @@ impl Backend for InProcessBackend {
         }
     }
 
-    /// As the daemon's `ListParked`: parked sessions with exactly this tag, ascending. Parked
-    /// sessions die with the app, so these are always this run's.
-    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
-        Ok(self
-            .inner()
-            .parked
+    /// As the daemon's `ListTagged`: every session with exactly this tag, live or parked,
+    /// ascending, under one lock (one being killed stays in `sessions` until confirmed gone).
+    /// Parked sessions die with the app, so these are always this run's.
+    fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, crate::TaggedError> {
+        let inner = self.inner();
+        let mut ids: Vec<SessionId> = inner
+            .sessions
             .iter()
-            .filter(|(_, (e, ..))| e.tag == tag)
+            .filter(|(_, e)| e.tag == tag)
             .map(|(id, _)| *id)
-            .collect())
+            .chain(
+                inner
+                    .parked
+                    .iter()
+                    .filter(|(_, (e, ..))| e.tag == tag)
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
@@ -776,10 +786,10 @@ mod tests {
         assert!(b.unpark(id).unwrap_err().is::<NoSuchSession>());
     }
 
-    /// As the daemon's `ListParked`: only parked sessions, only with that exact tag; a kill
-    /// takes one out.
+    /// As the daemon's `ListTagged`: live and parked sessions, only with that exact tag; a
+    /// kill takes one out.
     #[test]
-    fn in_process_lists_parked_by_tag() {
+    fn in_process_lists_live_and_parked_by_tag() {
         let b = InProcessBackend::new();
         let size = Size { cols: 80, rows: 24 };
         let tagged = |tag: &str| SpawnSpec {
@@ -793,11 +803,11 @@ mod tests {
         for id in [x2, x1, y] {
             b.park(id, Duration::from_secs(30)).unwrap();
         }
-        assert_eq!(b.parked_sessions("/r/x").unwrap(), vec![x1, x2]);
-        assert_eq!(b.parked_sessions("/r/y").unwrap(), vec![y]);
-        assert!(b.parked_sessions("/r/x-2").unwrap().is_empty());
+        assert_eq!(b.tagged_sessions("/r/x").unwrap(), vec![x1, x2, live]);
+        assert_eq!(b.tagged_sessions("/r/y").unwrap(), vec![y]);
+        assert!(b.tagged_sessions("/r/x-2").unwrap().is_empty());
         b.kill(x1).unwrap();
-        assert_eq!(b.parked_sessions("/r/x").unwrap(), vec![x2]);
+        assert_eq!(b.tagged_sessions("/r/x").unwrap(), vec![x2, live]);
         for id in [x2, live, y] {
             b.kill(id).unwrap();
         }

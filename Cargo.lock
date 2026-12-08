@@ -3753,6 +3753,7 @@ dependencies = [
  "twenty2nd-accounts",
  "twenty2nd-agent",
  "twenty2nd-client",
+ "twenty2nd-core",
  "twenty2nd-proto",
  "twenty2nd-term",
 ]

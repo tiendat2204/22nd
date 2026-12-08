@@ -144,3 +144,25 @@ I merged `gpui-port` first; it was a fast-forward.
    - There is no dedicated test: it would need a real handshake to fail mid-resync. The existing reconnect tests in the client e2e suite pass.
 
 Gates: fmt ok; clippy (native and Windows) clean; proto, daemon, client and core tests all ok (proto 19, core 1128, daemon e2e 42, handoff 28, client 35); light 423; check-standalone ok.
+
+## Follow-up 3 (Codex)
+
+Worktree `/Users/admin/WebstormProjects/22nd-mac-delete2`, branch `mac-delete2`, base `gpui-port` efe65cd. Not pushed.
+
+1. **Only a confirmed old daemon falls back.** Before this, any `Err` from the parked lookup (a timeout, or a dropped connection on a current daemon) was logged and the delete went on, so git could remove a worktree while a terminal parked for Undo Close still ran in it.
+   - `Backend::tagged_sessions` returns `Result<Vec<SessionId>, TaggedError>`. `TaggedError::Unsupported` means the query is confirmed missing. `TaggedError::Other(anyhow::Error)` covers everything else. The trait default is `Unsupported`.
+   - `DaemonClient` gives `Unsupported` only in two cases: the same daemon (pid and epoch) dropped the request twice, which records `no_list_tagged`; or the daemon answered `UNKNOWN_REQUEST`. A timeout, any other `Error`, a single drop with no reconnect, a drop across a takeover, or another epoch are all `Other`. `ScopedLink` turns an epoch change into `Other`.
+   - `stop_worktree_sessions`: `Unsupported` falls back to the live `List` only, as before. `Other` aborts with "Could not check the terminals kept for Undo Close; nothing was deleted. Try again. (…)".
+2. **One answer instead of three snapshots.** `ListParked` / `ParkedList` (never released) are now `ListTagged { req, tag }` / `TaggedList { req, ids }`. The variant indices are the same (ClientMsg 18, DaemonMsg 17) and so are the golden bytes. Protocol stays 7. The req-first test is updated.
+   - `Registry::tagged(tag)` reads everything under one registry lock: live sessions, parked ones, every `terminating` one (from live or from parked), and any `frozen_list` entry with the tag. It replaces `parked_with_tag`.
+   - `InProcessBackend::tagged_sessions` reads live and parked sessions under one lock.
+   - The flow kills layout ids and the live `List` first, as before, so an old daemon that drops the connection cannot fail those kills. It then kills the rest of the `TaggedList` and asks once more. If any session with the tag remains, it aborts ("A terminal was opened in this worktree while it was being deleted; nothing was deleted."). `Ok`, and so git, comes only after the daemon has confirmed that none is left.
+   - The old second `List` pass is gone.
+3. **Tests**, written first. The core ones were red against the old flow (4 failed).
+   - daemon unit: `registry::tests::tagged_lists_live_parked_and_exiting_in_one_answer` holds kills with the gated hook. In one answer it checks live, parked, exiting-from-live and exiting-from-parked; another tag is never included; a joined kill waits. `park::tests::tagged_lists_live_and_parked_of_that_tag_only` covers the prefix case.
+   - client: `list_tagged_answers_or_falls_back_without_waiting` checks that `UNKNOWN_REQUEST` gives `Unsupported`, another `Error` gives `Other`, and another epoch gives `Other`. `list_tagged_is_switched_off_only_for_a_daemon_that_drops_it_twice` checks that a takeover drop gives `Other` and that the same daemon dropping twice gives `Unsupported`, then `Unsupported` again with nothing sent. `in_process_lists_live_and_parked_by_tag`.
+   - core: `delete_aborts_when_the_tagged_list_times_out` (git never runs), `delete_aborts_when_a_session_appears_after_the_kills` (`FakeBackend::appear_after_tagged`), `delete_goes_on_when_the_tagged_list_is_unsupported`, and `undo_close::worktree_delete_stops_when_the_sessions_cannot_be_checked` (the dialog error, then a retry succeeds). The fake gains `tagged_unsupported`, `tagged_timeout`, `tagged_asked` and `appear_after_tagged`. `unpark_on_list_parked` is removed.
+   - end-to-end (real daemon): `tests/client.rs` `worktree_delete_stops_live_parked_and_exiting_sessions_of_a_quit_app` runs `twenty2nd_core::workspace::dialogs::stop_worktree_sessions` against a real daemon. It covers a session parked by a quit app, a live one, and a HUP-ignoring one that another client is killing. All three are in one answer and all three pids are dead. Another tag's parked session survives. The test replaces `parked_session_of_a_quit_app_is_listed_by_tag_and_killed`. For this, the daemon crate gains a `twenty2nd-core` dev-dependency. `tests/daemon.rs` has only the rename.
+   - bl-port's files (`daemon/tests/detail.rs`, term, egui) are untouched.
+
+Gates: fmt ok. Clippy native and Windows (`--all-targets -D warnings`) clean. proto, daemon, client and core tests all ok (core lib 1139, daemon e2e 42, client e2e 14, handoff 28, client lib 35, proto 19). Light 423. check-standalone ok.

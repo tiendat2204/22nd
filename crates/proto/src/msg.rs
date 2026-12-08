@@ -10,7 +10,7 @@
 //!   layout: an old daemon answers a newer client with one of them.
 //! - Any other change to `ClientMsg`/`DaemonMsg` (new variant in the middle, reordered or
 //!   retyped field) bumps `PROTOCOL_VERSION`; append new variants at the end.
-//! - A `ClientMsg` appended after `ListParked` (index [`CLIENT_MSG_VARIANTS`] and up) starts
+//! - A `ClientMsg` appended after `ListTagged` (index [`CLIENT_MSG_VARIANTS`] and up) starts
 //!   with `req: u32`, also when it is otherwise never answered: a daemon built before it
 //!   skips the frame and answers `Error { req: Some(req), message: UNKNOWN_REQUEST }`
 //!   ([`unknown_request_id`]), so the client hears at once instead of waiting. Bump
@@ -64,8 +64,8 @@ pub use crate::hook::{HookReportBody, HookToken};
 ///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
 ///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
 ///    `Hello`, from an agent hook), `DaemonMsg::Ports` (listening ports, the ports chip),
-///    `DaemonMsg::Resume` (the session's agent conversation, F1), and `ClientMsg::ListParked`
-///    (answered by `DaemonMsg::ParkedList`: a deleted worktree's parked sessions). Nothing
+///    `DaemonMsg::Resume` (the session's agent conversation, F1), and `ClientMsg::ListTagged`
+///    (answered by `DaemonMsg::TaggedList`: every session of a worktree being deleted). Nothing
 ///    reachable from `HandoffMsg` changed.
 pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
@@ -275,13 +275,13 @@ pub enum ClientMsg {
         token: HookToken,
         report: HookReportBody,
     },
-    /// Which sessions tagged `tag` are parked (Undo Close), by any client, including an app run
-    /// that has since quit: `List` leaves them out, so deleting a worktree asks for these to
-    /// stop them too. Sessions whose park is already being killed are included (a kill of one
-    /// waits for that kill). Answered by `DaemonMsg::ParkedList`. Appended in 7: a daemon built
-    /// before it cannot decode it and closes the connection, so a client treats a lost
-    /// connection or any `Error` as "unknown" and goes on without it.
-    ListParked {
+    /// Every session tagged `tag`, read under one registry lock: live, parked for Undo Close
+    /// (by any client, also an app run that has quit since: `List` leaves those out) and being
+    /// killed (a kill of one waits for that kill). Deleting a worktree stops these, then asks
+    /// again to confirm none is left. Answered by `DaemonMsg::TaggedList`. Appended in 7: a
+    /// daemon built before it cannot decode it and closes the connection; only a daemon
+    /// confirmed that old (same pid and epoch drop it twice) lets a client fall back to `List`.
+    ListTagged {
         req: u32,
         tag: String,
     },
@@ -385,10 +385,11 @@ pub enum DaemonMsg {
         session: SessionId,
         resume: Option<crate::ResumeRef>,
     },
-    /// Answer to `ListParked`: the parked sessions with that tag, ascending. Appended in 7.
-    ParkedList {
+    /// Answer to `ListTagged`: every session with that tag (live, parked, being killed),
+    /// ascending. Appended in 7.
+    TaggedList {
         req: u32,
-        sessions: Vec<SessionId>,
+        ids: Vec<SessionId>,
     },
 }
 
@@ -552,8 +553,8 @@ impl fmt::Debug for ClientMsg {
                 .field("token", token)
                 .field("report", report)
                 .finish(),
-            ClientMsg::ListParked { req, tag } => f
-                .debug_struct("ListParked")
+            ClientMsg::ListTagged { req, tag } => f
+                .debug_struct("ListTagged")
                 .field("req", req)
                 .field("tag", tag)
                 .finish(),

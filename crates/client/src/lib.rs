@@ -10,7 +10,9 @@ pub mod in_process;
 pub mod reports;
 pub mod workspace;
 
-pub use backend::{Backend, ConnectionState, NoSuchSession, SearchPoll, SearchResult, Wakeup};
+pub use backend::{
+    Backend, ConnectionState, NoSuchSession, SearchPoll, SearchResult, TaggedError, Wakeup,
+};
 pub use in_process::InProcessBackend;
 pub use reports::ReportCache;
 pub use workspace::{

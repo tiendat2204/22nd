@@ -24,6 +24,8 @@ twenty2nd-client = { path = "../client" }
 
 [dev-dependencies]
 twenty2nd-client = { path = "../client" }
+# The worktree delete step, end to end against the real daemon.
+twenty2nd-core = { path = "../core" }
 # S9 end-to-end test: the real shim and hook settings file.
 twenty2nd-accounts = { path = "../accounts" }
 tempfile = "3.27"

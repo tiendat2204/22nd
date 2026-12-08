@@ -1217,23 +1217,38 @@ impl Registry {
         Ok(info)
     }
 
-    /// Parked sessions tagged `tag` (`ClientMsg::ListParked`), ascending: those waiting for
-    /// their deadline and those whose kill is under way (expiry, eviction, another client's
-    /// kill), so a caller that kills each one learns when every one is gone (a second kill
-    /// waits for the first). Exact tag match: `/r/x-2` is not `/r/x`.
-    pub fn parked_with_tag(&self, tag: &str) -> Vec<SessionId> {
+    /// Every session tagged `tag` (`ClientMsg::ListTagged`), ascending, read under one lock so
+    /// none can move between kinds unseen: live ones, those parked for Undo Close (`list`
+    /// leaves them out), those whose kill is under way (from live or parked: a kill of one
+    /// waits for that kill), and those frozen for a takeover. Exact tag match: `/r/x-2` is not
+    /// `/r/x`. A worktree delete stops these, then asks again to confirm none is left.
+    pub fn tagged(&self, tag: &str) -> Vec<SessionId> {
         let inner = lock(&self.inner);
         let mut ids: Vec<SessionId> = inner
-            .parked
-            .ids()
-            .into_iter()
-            .filter(|&id| inner.parked.get(id).is_some_and(|e| e.tag == tag))
+            .sessions
+            .iter()
+            .filter(|(_, e)| e.tag == tag)
+            .map(|(id, _)| *id)
+            .chain(
+                inner
+                    .parked
+                    .ids()
+                    .into_iter()
+                    .filter(|&id| inner.parked.get(id).is_some_and(|e| e.tag == tag)),
+            )
             .chain(
                 inner
                     .terminating
                     .iter()
-                    .filter(|(_, t)| t.parked.is_some() && t.info.tag == tag)
+                    .filter(|(_, t)| t.info.tag == tag)
                     .map(|(id, _)| *id),
+            )
+            .chain(
+                inner
+                    .frozen_list
+                    .iter()
+                    .filter(|s| s.tag == tag)
+                    .map(|s| s.id),
             )
             .collect();
         ids.sort_unstable();
@@ -1328,15 +1343,23 @@ mod tests {
     use twenty2nd_agent::null_probe_factory;
     use twenty2nd_term::CommandSpec;
 
-    /// A parked session whose kill is still running is listed by tag (so the deleting
-    /// client's own kill joins it and waits), and only until that kill is confirmed.
+    /// One answer holds every session of the tag: live, parked, and being killed (from live
+    /// or from parked), so a deleting client's own kill joins a running one and waits. Another
+    /// tag's sessions, in each of those states, are never in it.
     #[test]
-    fn parked_being_killed_is_still_listed_by_tag() {
+    fn tagged_lists_live_parked_and_exiting_in_one_answer() {
         let reg = Registry::new(1, null_probe_factory());
-        let mut spec = sh("sleep 1000");
-        spec.tag = "/r/x".into();
-        let id = reg.spawn(spec, Size { cols: 80, rows: 24 }).unwrap();
-        reg.park(id, Duration::from_secs(30)).unwrap();
+        let spawn = |tag: &str| {
+            let mut spec = sh("sleep 1000");
+            spec.tag = tag.into();
+            reg.spawn(spec, Size { cols: 80, rows: 24 }).unwrap()
+        };
+        let [live, parked, exiting, exiting_parked] = ["/r/x"; 4].map(spawn);
+        let [o_live, o_parked, o_exiting] = ["/r/y"; 3].map(spawn);
+        for id in [parked, exiting_parked, o_parked] {
+            reg.park(id, Duration::from_secs(30)).unwrap();
+        }
+        // Every kill is held until the gate opens.
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         let gate = Mutex::new(gate_rx);
         *lock(&reg.terminate_hook) = Some(Arc::new(move || {
@@ -1344,22 +1367,31 @@ mod tests {
             None
         }));
         let (tx, rx) = mpsc::channel();
-        let first = tx.clone();
-        reg.kill_then(id, move |ok| first.send(ok).unwrap())
-            .unwrap();
+        for id in [exiting, exiting_parked, o_exiting] {
+            let tx = tx.clone();
+            reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
+        }
         assert_eq!(
-            reg.parked_with_tag("/r/x"),
-            vec![id],
-            "listed while terminating"
+            reg.tagged("/r/x"),
+            vec![live, parked, exiting, exiting_parked],
+            "live, parked and exiting, in one answer"
         );
-        assert!(reg.list().is_empty(), "still hidden from `list`");
+        assert_eq!(reg.tagged("/r/y"), vec![o_live, o_parked, o_exiting]);
         // The deleting client's kill joins the running one.
-        reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
-        gate_tx.send(()).unwrap();
-        for _ in 0..2 {
+        let joined = tx.clone();
+        reg.kill_then(exiting_parked, move |ok| joined.send(ok).unwrap())
+            .unwrap();
+        for _ in 0..3 {
+            gate_tx.send(()).unwrap();
+        }
+        for _ in 0..4 {
             assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
         }
-        assert!(reg.parked_with_tag("/r/x").is_empty());
+        assert_eq!(reg.tagged("/r/x"), vec![live, parked]);
+        *lock(&reg.terminate_hook) = None;
+        for id in [live, parked, o_live, o_parked] {
+            reg.kill(id).unwrap();
+        }
     }
 
     fn sh(script: &str) -> SpawnSpec {
