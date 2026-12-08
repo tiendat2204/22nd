@@ -181,7 +181,8 @@ fn refused(why: &str) -> io::Error {
 }
 
 /// Unix: nobody else can rename `dir` away and put their own in its place, as its parent is
-/// not world-writable, or is sticky (`/tmp`). macOS's `$TMPDIR` is the user's own 0700 dir.
+/// neither group- nor world-writable, or is sticky (`/tmp`). macOS's `$TMPDIR` is the user's
+/// own 0700 dir.
 fn check_parent(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -191,8 +192,11 @@ fn check_parent(dir: &Path) -> io::Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mode = fs::metadata(parent)?.mode();
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-            return Err(refused("its parent is world-writable and not sticky"));
+        // Group-writable counts too: a group member could swap the dir as well.
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(refused(
+                "its parent is group- or world-writable and not sticky",
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -562,6 +566,33 @@ mod tests {
         assert!(!dir.exists());
         // Sticky, as /tmp: only the owner can rename or remove the dir.
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_parent_needs_the_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("shared");
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("22nd-paste");
+        // A group member could swap the dir out of a 0770 parent: refused, by the writer...
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+        let err = write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap_err();
+        assert!(matches!(err, ImageWriteError::Io(_)), "{err:?}");
+        assert!(!dir.exists());
+        // ...and by the sweep, even for a 0700 dir of ours with an old paste in it.
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let old = dir.join("paste-1.png");
+        fs::write(&old, b"x").unwrap();
+        age(&old, PASTE_KEEP * 2);
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 0);
+        assert!(old.exists());
+        // Sticky: only the owner can rename or remove the dir.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1770)).unwrap();
+        assert_eq!(sweep_paste_dir(&dir, SystemTime::now()), 1);
         write_paste_image(&dir, b"x", "png", SystemTime::now()).unwrap();
     }
 
