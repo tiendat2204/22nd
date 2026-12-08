@@ -256,17 +256,24 @@ fn exited_zoomed_session_clears_zoom() {
 }
 
 #[test]
-fn one_pane_tab_has_no_maximize() {
-    let mut h = Harness::with_bars();
+fn one_pane_tab_disables_zoom() {
+    // Rex (G13): a one-pane tab shows Zoom, greyed; a split enables it.
+    let zoom = |h: &mut Harness, p: u64| {
+        let f = h.frame();
+        let pane = f.panes.iter().find(|x| x.pane.0 == p).unwrap();
+        let hdr = pane.header.clone().unwrap();
+        assert!(f.button(&format!("hdr-{p}-zoom")).is_some());
+        hdr.button(twenty2nd_gpui::shell::header::PaneButton::Zoom)
+            .unwrap()
+            .enabled
+    };
+    let mut h = Harness::new();
     h.open_rig();
     let p = h.frame().panes[0].pane;
-    let names: Vec<String> = h.frame().buttons.iter().map(|b| b.0.clone()).collect();
-    assert!(names.contains(&format!("hdr-{}-close", p.0)));
-    assert!(!names.contains(&format!("hdr-{}-zoom", p.0)), "{names:?}");
+    assert!(!zoom(&mut h, p.0));
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
-    let names: Vec<String> = h.frame().buttons.iter().map(|b| b.0.clone()).collect();
-    assert!(names.contains(&format!("hdr-{}-zoom", p.0)));
+    assert!(zoom(&mut h, p.0));
 }
 
 #[test]
