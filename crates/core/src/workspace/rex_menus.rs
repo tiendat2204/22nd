@@ -229,40 +229,24 @@ impl WorkspaceCore {
         self.moved_into(&cur_wt, &ids);
     }
 
-    /// "Move to Worktree ›": the tab goes to the end of `dest`'s list. The selected tab takes
-    /// the selection along; any other tab leaves the selection where it is.
+    /// "Move to Worktree ›": the tab goes to the end of `dest`'s list, whose active tab stays
+    /// (the one move, `sidebar_move::move_tab_across`). The selected tab takes the selection
+    /// along; any other tab leaves the selection where it is.
     fn move_tab_to(&mut self, wt: &Path, pane: PaneId, dest: &Path) {
-        if wt == dest || self.refuse_while_pending() {
+        if wt == dest || self.refuse_while_pending() || self.tab_at(wt, pane).is_none() {
             return;
         }
         let was_current = self
             .current_tab()
             .is_some_and(|(cw, cp)| cw == wt && self.tab_at(&cw, cp) == self.tab_at(wt, pane));
-        let Some(tab) = self
-            .layout
-            .worktrees
-            .get_mut(wt)
-            .and_then(|w| w.remove_tab(pane))
-        else {
-            return;
-        };
-        let ids: Vec<SessionId> = tab.leaves().into_iter().map(|(_, s)| s).collect();
-        let target = self.layout.worktrees.entry(dest.to_owned()).or_default();
-        let focused = target.focused;
-        let active = target
-            .active_tab()
-            .and_then(|t| t.leaves().first().map(|l| l.0));
-        target.push_tab(tab);
-        restore_active(target, focused, active);
-        self.moved_into(dest, &ids);
-        if was_current {
+        if self.move_tab_across(pane, dest, None) && was_current {
             self.focus_tab(dest, pane);
         }
     }
 
     /// Sessions `ids` now live in worktree `wt`: they take their tab's mute, and they are
     /// attached exactly while `wt` is the selected worktree.
-    fn moved_into(&mut self, wt: &Path, ids: &[SessionId]) {
+    pub(crate) fn moved_into(&mut self, wt: &Path, ids: &[SessionId]) {
         self.mute_takes_tab(ids);
         let shown = self.layout.selected.as_deref() == Some(wt);
         for &id in ids {
@@ -302,7 +286,7 @@ impl WorkspaceCore {
 
 /// After a move: `focused` stays the focused group and the tab holding `active` (if any)
 /// its active tab, as before the move.
-fn restore_active(
+pub(crate) fn restore_active(
     w: &mut WorktreeTabs,
     focused: crate::workspace::groups::GroupId,
     active: Option<PaneId>,

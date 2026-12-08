@@ -16,4 +16,5 @@ mod rex_menus;
 mod rex_tabs;
 mod rig;
 mod sessions;
+mod sidebar_move;
 mod undo_close;

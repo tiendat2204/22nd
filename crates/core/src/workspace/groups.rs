@@ -635,6 +635,35 @@ impl WorktreeTabs {
         true
     }
 
+    /// Where row `at` of the sidebar's flat list (every group's tabs in reading order, as
+    /// [`Self::tabs`] lists them) is: its group and slot. Past the end: the end of the last
+    /// group.
+    pub fn flat_slot(&self, at: usize) -> (GroupId, usize) {
+        let groups = self.groups();
+        let mut at = at;
+        for g in &groups {
+            if at < g.tabs.len() {
+                return (g.id, at);
+            }
+            at -= g.tabs.len();
+        }
+        let last = groups.last().expect("a worktree has a group");
+        (last.id, last.tabs.len())
+    }
+
+    /// Put `tab` at slot `at` of group `to` (past the end appends) as its active tab, the
+    /// group focused. False when there is no such group.
+    pub fn insert_tab(&mut self, to: GroupId, at: usize, tab: Tab) -> bool {
+        let Some(g) = self.group_mut(to) else {
+            return false;
+        };
+        let at = at.min(g.tabs.len());
+        g.tabs.insert(at, tab);
+        g.active = at;
+        self.focused = to;
+        true
+    }
+
     /// Close group `id`: its tabs move, in order, to the end of the group next to it (which
     /// gets the focus, with the closed group's active tab active). No session stops. Refused
     /// for the last group.

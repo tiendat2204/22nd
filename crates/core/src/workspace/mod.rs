@@ -22,6 +22,7 @@ pub mod resume;
 pub mod rex_menus;
 pub mod rex_tabs;
 pub mod sessions;
+pub mod sidebar_move;
 pub mod snapshot;
 pub mod spawn;
 pub mod tabs_ops;

@@ -61,6 +61,7 @@ use crate::kit::status_mark::pie_points;
 use crate::kit::text_field::{FieldEvent, TextField};
 use crate::kit::{icon, icon_button};
 use crate::shell::tab_bar::{mute_mark, MUTE_W};
+use crate::sidebar_dnd::{RowDrop, SideDnd};
 use crate::tab_status::TabStatus;
 
 /// The sidebar's width unless the host says otherwise (the frame's `LAYOUT_SIDEBAR_WIDTH`).
@@ -108,6 +109,8 @@ pub struct SidebarState {
     /// The header or row under the pointer.
     hovered: Rc<RefCell<Option<Hovered>>>,
     filter: Rc<RefCell<Filter>>,
+    /// G7: the dragged row and its target (`sidebar_dnd`).
+    dnd: Rc<RefCell<RowDrop>>,
 }
 
 impl Default for SidebarState {
@@ -118,6 +121,7 @@ impl Default for SidebarState {
             menu: MenuSlot::default(),
             hovered: Rc::default(),
             filter: Rc::default(),
+            dnd: Rc::default(),
         }
     }
 }
@@ -525,6 +529,18 @@ impl RenderOnce for Sidebar {
             }
         }
         let width = state.width;
+        // G7: row drag (`sidebar_dnd`): each row can be dragged and shows the drop's mark.
+        let dnd = SideDnd::frame(
+            &state.dnd,
+            &state.scroll,
+            &shown,
+            &list,
+            &on_action,
+            width,
+            &theme,
+            window,
+            cx,
+        );
         // The open menu (drawn before the rows borrow the window for measuring).
         let pick: OnAction = Rc::clone(&on_action);
         let menu = state.menu.render(MENU, pick, window, cx);
@@ -560,6 +576,7 @@ impl RenderOnce for Sidebar {
                 })
                 .collect(),
         };
+        let rows = dnd.rows(&layout, &shown, rows, replace.is_none() && !list.is_empty());
         let foot = footer(&ctx, &list, &state);
         div()
             .debug_selector(|| "sidebar".into())
@@ -583,6 +600,7 @@ impl RenderOnce for Sidebar {
                         .flex_col()
                         .overflow_y_scroll()
                         .track_scroll(&state.scroll)
+                        .map(|l| dnd.list(l))
                         .children(rows),
                 ),
             })

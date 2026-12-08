@@ -739,6 +739,11 @@ impl WorkspaceCore {
                 }
             }
             SidebarAction::CloseWorktreeTabs(path) => self.request_close_worktree_tabs(&path),
+            SidebarAction::MoveTab { pane, worktree, at } => {
+                if self.drop_tab_row(pane, &worktree, at) {
+                    self.close_changes();
+                }
+            }
             SidebarAction::SelectWorktree(path) => self.select_worktree(&path),
             SidebarAction::NewTabIn(path) => self.new_tab_in(&path),
             SidebarAction::RenameWorktree(path) => {
