@@ -580,3 +580,27 @@ fn a_pane_click_with_a_stale_group_acts_on_its_own_pane() {
     r.tick();
     assert_eq!(r.tab().leaves().len(), 1);
 }
+
+/// Codex: the menu was opened on a pane of the unfocused group, then ⇧⌘S flattened the groups
+/// (the other group's tab stays active). Close Pane brings the menu's tab front and closes
+/// its pane, leaving the focused tab alone.
+#[test]
+fn a_pane_menu_across_a_flatten_closes_its_own_pane() {
+    let mut r = Rig::two_groups();
+    r.core.set_features(rex());
+    r.tick();
+    let ids = r.group_ids();
+    let g1 = &r.wt().groups()[1];
+    let theirs = g1.tabs[g1.active].focused;
+    r.run(Command::FocusPrevGroup);
+    assert_eq!(r.wt().focused, ids[0]);
+    let mine = r.tab().focused;
+    set_position(&mut r, TabBarPosition::Left);
+    r.tick();
+    assert_eq!(r.wt().group_count(), 1);
+    r.core.pane_clicked(ids[1], theirs, Some(Command::ClosePane));
+    r.until(|c| c.closing.is_empty() && !c.undo.busy());
+    r.tick();
+    assert!(r.wt().locate_pane(theirs).is_none(), "the menu's pane closed");
+    assert!(r.wt().locate_pane(mine).is_some(), "the focused tab's pane stays");
+}

@@ -110,16 +110,19 @@ impl WorkspaceCore {
         // The click was planned against an older layout (a menu stays open across a tick):
         // act on the pane where it is now, and on nothing when it is gone, never on the
         // focused pane of whatever group took the old id's place.
-        let now = self
-            .layout
-            .selected
-            .as_ref()
-            .and_then(|sel| self.layout.worktrees.get(sel))
-            .and_then(|w| w.locate_pane(pane))
-            .map(|(g, _)| g);
-        let Some(group) = now else {
+        // Its tab may no longer be the active one there (the groups merged): bring it front.
+        let Some(sel) = self.layout.selected.clone() else {
             return Effects::default();
         };
+        let Some(wt) = self.layout.worktrees.get_mut(&sel) else {
+            return Effects::default();
+        };
+        let Some((group, tab)) = wt.locate_pane(pane) else {
+            return Effects::default();
+        };
+        if let Some(g) = wt.group_mut(group) {
+            g.active = tab;
+        }
         self.focus_pane(group, pane);
         self.mark_changed();
         match command {
