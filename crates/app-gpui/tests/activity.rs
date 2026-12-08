@@ -535,3 +535,16 @@ fn running_row_with_progress_draws_the_pie() {
         "a Running row without progress spins"
     );
 }
+
+/// G11: the title row's eye shows the blue dot while some activity is unseen (here `/r/app`
+/// blocked while `/r/app-x` is watched) and loses it once that pane is seen.
+#[test]
+fn title_eye_dot_until_the_activity_is_seen() {
+    let (mut h, _a, _b) = two_worktrees();
+    let dot = |h: &mut Harness| h.layout().title_tools.unwrap().tools[0].dot;
+    assert!(dot(&mut h), "a blocked pane nobody looked at");
+    select(&mut h, "/r/app");
+    assert!(!dot(&mut h), "seen once focused");
+    select(&mut h, "/r/app-x");
+    assert!(!dot(&mut h), "stays seen");
+}

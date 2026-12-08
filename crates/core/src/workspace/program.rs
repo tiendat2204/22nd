@@ -65,6 +65,9 @@ pub struct ProgramTrack {
     pub muted: HashSet<SessionId>,
     /// Dones marked unread while watched: not seen until an update finds them unwatched.
     unread_hold: HashSet<SessionId>,
+    /// The Activity eye's dot (G11): the blocked / error / done status each session was last
+    /// seen in (focused, or listed by the Activity mode). Dropped once the status changes.
+    attention_seen: HashMap<SessionId, PaneStatus>,
 }
 
 /// What a pane asks of the user, for the Activity list and notifications.
@@ -316,6 +319,35 @@ impl WorkspaceCore {
             }
         }
         c
+    }
+
+    /// G11: the title row's Activity eye gets its dot: a pane of an unmuted tab is blocked,
+    /// in error or done, and that status has not been seen. A status is seen while its pane
+    /// has the focus (CHANGES not covering it) or while the Activity list shows (Rex's eye has
+    /// no dot over its own list); a new status is unseen again. Only with `Features::activity`.
+    pub fn activity_dot(&mut self) -> bool {
+        if !self.features.activity {
+            return false;
+        }
+        let wants = |s: PaneStatus| {
+            matches!(
+                s,
+                PaneStatus::Waiting | PaneStatus::Error | PaneStatus::Done
+            )
+        };
+        let listed = self.activity_mode() && !self.sidebar_hidden();
+        let focused = self.focused_session_now();
+        let statuses = &self.pane_statuses;
+        let seen = &mut self.program.attention_seen;
+        seen.retain(|id, s| statuses.get(id) == Some(s));
+        for (id, &s) in statuses {
+            if wants(s) && (listed || focused == Some(*id)) {
+                seen.insert(*id, s);
+            }
+        }
+        statuses
+            .iter()
+            .any(|(id, s)| wants(*s) && !self.program.muted.contains(id) && seen.get(id) != Some(s))
     }
 
     /// The selected worktree's focused tab (what the palette's tab commands act on).

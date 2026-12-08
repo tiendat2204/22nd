@@ -344,9 +344,9 @@ fn title_cell_has_only_the_lights_and_the_toggle() {
         } else {
             &[
                 "sidebar-toggle",
-                "title-tool-changes",
-                "title-tool-launcher",
-                "title-tool-new",
+                "title-tool-activity",
+                "title-tool-new-tab",
+                "title-tool-palette",
             ]
         };
         let mut in_cell = in_cell;
@@ -692,12 +692,13 @@ fn sidebar_menu_closes_when_the_sidebar_hides() {
     assert!(h.backend().calls()[before..].contains(&Call::Write(focused, b"k".to_vec())));
 }
 
-// Rex adopt (G8): the eye / ⌘ / + at the right edge of the sidebar's title cell.
+// Rex (G11): the eye (Activity) / ⌘ (palette) / + (New Tab) at the right edge of the
+// sidebar's title cell.
 
 const TITLE_TOOLS: [&str; 3] = [
-    "title-tool-changes",
-    "title-tool-launcher",
-    "title-tool-new",
+    "title-tool-activity",
+    "title-tool-palette",
+    "title-tool-new-tab",
 ];
 
 fn set_sidebar(h: &mut Harness, hidden: bool) {
@@ -740,8 +741,9 @@ fn title_tools_at_sidebar_right_edge() {
         .iter()
         .map(|n| frame.button(n).unwrap().2.clone().unwrap())
         .collect();
-    assert!(tips[0].starts_with("Changes"), "{tips:?}");
-    assert!(tips[1].starts_with("Open launcher"), "{tips:?}");
+    assert_eq!(tips[0], "Activity ⌘.");
+    assert!(tips[1].starts_with("Command Palette"), "{tips:?}");
+    assert_eq!(tips[2], "New Tab");
 }
 
 #[test]
@@ -840,6 +842,8 @@ fn drag_region_excludes_title_tools() {
     assert!(frame.drag.iter().any(|d| d.contains(right)), "{right:?}");
 }
 
+/// G11: the `+` runs New Tab: a shell tab at the end of the focused group of the selected
+/// worktree (no launcher).
 #[test]
 fn plus_opens_new_tab_in_focused_group() {
     let mut h = Harness::new();
@@ -848,18 +852,63 @@ fn plus_opens_new_tab_in_focused_group() {
     let second = group_ids(&mut h)[1];
     assert_eq!(focused_group(&mut h), second);
     assert_ne!(second, GroupId(1));
+    let before = h.core(|c| c.infos.len());
     let plus = h.button(TITLE_TOOLS[2]);
     h.click_rect(plus);
-    assert!(h.core(|c| c.launcher.is_some()), "the launcher opened");
+    wait_sessions(&mut h, before + 1);
+    assert!(h.core(|c| c.launcher.is_none()), "no launcher");
+    let (focused, last) = h.core(|c| {
+        let wt = &c.layout.worktrees[c.layout.selected.as_ref().unwrap()];
+        let g = wt.group(second).unwrap();
+        (wt.focused, (g.active, g.tabs.len()))
+    });
+    assert_eq!(focused, second);
     assert_eq!(
-        h.core(|c| c.launcher_group),
-        Some(second),
-        "in the focused group"
+        last.0 + 1,
+        last.1,
+        "the new tab is the group's last, selected"
     );
-    // The ⌘ opens the launcher too (window-wide).
-    h.keys("escape");
-    assert!(h.core(|c| c.launcher.is_none()));
-    let launcher = h.button(TITLE_TOOLS[1]);
-    h.click_rect(launcher);
-    assert!(h.core(|c| c.launcher.is_some()), "⌘ opens the launcher");
+}
+
+/// G11: ⌘ opens the command palette (the launcher), and a second click leaves it open.
+#[test]
+fn command_button_opens_the_palette() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let cmd = h.button(TITLE_TOOLS[1]);
+    h.click_rect(cmd);
+    assert!(h.core(|c| c.launcher.is_some()), "⌘ opens the palette");
+}
+
+/// G11: the eye toggles Activity mode, as ⌘. does, and sits on its plate while on.
+#[test]
+fn eye_toggles_activity() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let eye = h.button(TITLE_TOOLS[0]);
+    h.click_rect(eye);
+    assert!(h.core(|c| c.activity_mode()), "on");
+    assert!(h.layout().title_tools.unwrap().tools[0].on);
+    assert!(h
+        .frame()
+        .fills
+        .iter()
+        .any(|f| f.0 == "title-tool-activity-on"));
+    let eye = h.button(TITLE_TOOLS[0]);
+    h.click_rect(eye);
+    assert!(!h.core(|c| c.activity_mode()), "off");
+    assert!(!h.layout().title_tools.unwrap().tools[0].on);
+}
+
+/// G16: ⌘/ toggles the sidebar as ⌘B does.
+#[test]
+fn cmd_slash_toggles_the_sidebar() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.keys("cmd-/");
+    assert!(h.core(|c| c.sidebar_hidden()));
+    h.keys("cmd-/");
+    assert!(!h.core(|c| c.sidebar_hidden()));
+    h.keys("cmd-b");
+    assert!(h.core(|c| c.sidebar_hidden()), "⌘B still toggles it");
 }
