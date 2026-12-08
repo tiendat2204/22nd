@@ -50,6 +50,8 @@ struct Seen {
     launcher: bool,
     changes_gen: u64,
     terminals: Vec<SessionId>,
+    /// F6: each drawn session's listening ports (the header's chip).
+    ports: Vec<(SessionId, Vec<u16>)>,
     /// G8: what the dialog band shows (a preview or a job landing redraws it).
     band: Option<crate::band::Body>,
 }
@@ -76,7 +78,12 @@ impl Seen {
             .collect();
         let mut terminals: Vec<_> = core.terminal_ids().collect();
         terminals.sort_unstable();
+        let ports = terminals
+            .iter()
+            .map(|&id| (id, core.pane_ports(id)))
+            .collect();
         Seen {
+            ports,
             layout: core.layout.clone(),
             infos: core.infos.values().cloned().collect(),
             statuses,
