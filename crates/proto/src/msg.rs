@@ -10,6 +10,11 @@
 //!   layout: an old daemon answers a newer client with one of them.
 //! - Any other change to `ClientMsg`/`DaemonMsg` (new variant in the middle, reordered or
 //!   retyped field) bumps `PROTOCOL_VERSION`; append new variants at the end.
+//! - A `ClientMsg` appended after `ListParked` (index [`CLIENT_MSG_VARIANTS`] and up) starts
+//!   with `req: u32`, also when it is otherwise never answered: a daemon built before it
+//!   skips the frame and answers `Error { req: Some(req), message: UNKNOWN_REQUEST }`
+//!   ([`unknown_request_id`]), so the client hears at once instead of waiting. Bump
+//!   `CLIENT_MSG_VARIANTS` with each appended variant.
 //! - Any change to a type reachable from `HandoffMsg` (`SessionInfo`, `Size`, `Exit`,
 //!   `AgentStatus`, `AgentKind`, `AgentState`, …) or to the frozen state bytes bumps
 //!   `HANDOFF_VERSION`.
@@ -83,6 +88,22 @@ pub fn no_such_session(id: SessionId) -> String {
 /// The `DaemonMsg::Error` message for a spawn refused while a takeover drains the daemon.
 /// Clients compare against it to retry the spawn once the takeover is over.
 pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
+
+/// `ClientMsg` variants this build knows (the last index + 1). See the module docs.
+pub const CLIENT_MSG_VARIANTS: u32 = 19;
+
+/// The `DaemonMsg::Error` message for a client frame the daemon could not decode (a request
+/// appended after it was built). The connection stays open.
+pub const UNKNOWN_REQUEST: &str = "this daemon does not know that request (it is older)";
+
+/// The request id of a client frame this build could not decode, when it can be told: a
+/// variant appended after this build (index `CLIENT_MSG_VARIANTS` or more) starts with
+/// `req: u32` (see the module docs). `None` for a known variant whose fields did not decode,
+/// or for bytes that do not even start with two varints.
+pub fn unknown_request_id(payload: &[u8]) -> Option<u32> {
+    let ((index, req), _) = postcard::take_from_bytes::<(u32, u32)>(payload).ok()?;
+    (index >= CLIENT_MSG_VARIANTS).then_some(req)
+}
 
 /// Most sessions one daemon keeps parked for Undo Close (`ClientMsg::Park`); parking one more
 /// kills the oldest parked one. The core's undo stack uses the same cap.

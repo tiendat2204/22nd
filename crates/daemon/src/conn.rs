@@ -14,7 +14,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use twenty2nd_proto::frame::{encode_frame, read_frame, write_frame, FrameError, MAX_FRAME};
+use twenty2nd_proto::frame::{
+    decode_payload, encode_frame, read_frame, read_payload, write_frame, FrameError, MAX_FRAME,
+};
 use twenty2nd_proto::{
     diff, ClientMsg, DaemonMsg, HookReportBody, HookToken, SessionId, PROTOCOL_VERSION,
 };
@@ -22,6 +24,7 @@ use twenty2nd_term::Screen;
 
 use crate::hook;
 use crate::registry::{Coalescer, Registry, RegistryEvent, SearchOutcome};
+use crate::server::log;
 
 /// A peer must send `Hello` this soon after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -216,15 +219,53 @@ pub fn serve_stamped(
         return;
     }
 
+    let mut skipped: u64 = 0;
     while !shared.closed.load(Ordering::SeqCst) {
-        let Ok(msg) = read_frame::<ClientMsg>(&mut reader, MAX_FRAME) else {
+        // A broken stream (I/O, bad length, closed) ends the connection; a frame read whole
+        // that does not decode does not.
+        let Ok(payload) = read_payload(&mut reader, MAX_FRAME) else {
             break;
+        };
+        let msg = match decode_payload::<ClientMsg>(&payload) {
+            Ok(msg) => msg,
+            Err(_) => {
+                if !skip_unknown(&payload, &mut skipped, &shared) {
+                    break;
+                }
+                continue;
+            }
         };
         if !handle(msg, &shared, &registry, &tx) {
             break;
         }
     }
     shared.close();
+}
+
+/// A client frame this build could not decode (a request appended after it was built, or a
+/// known one with broken fields): skipped, as clients skip daemon messages they cannot read,
+/// so the stream stays framed and the connection goes on. Logged by variant index and length
+/// only (never its bytes), the first time and then every power of two. An appended variant
+/// carries its `req` first (`twenty2nd_proto::unknown_request_id`): it is answered
+/// `Error { req: Some(req), UNKNOWN_REQUEST }` so the client need not wait for a timeout.
+/// `false` once the connection is unusable.
+fn skip_unknown(payload: &[u8], skipped: &mut u64, shared: &Shared) -> bool {
+    *skipped += 1;
+    if skipped.is_power_of_two() {
+        log(format_args!(
+            "skipped a client message this build cannot read (variant {}, {} bytes; {} so far)",
+            payload.first().copied().unwrap_or_default(),
+            payload.len(),
+            skipped
+        ));
+    }
+    match twenty2nd_proto::unknown_request_id(payload) {
+        Some(req) => shared.send(&DaemonMsg::Error {
+            req: Some(req),
+            message: twenty2nd_proto::UNKNOWN_REQUEST.into(),
+        }),
+        None => true,
+    }
 }
 
 /// Apply one request. `false` once the connection is unusable.
