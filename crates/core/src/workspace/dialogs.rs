@@ -197,6 +197,9 @@ pub fn prepare_delete(
 /// list cannot be read or any kill fails (a session that is already gone does not count), the
 /// error is returned and the delete must not go ahead. Returns every session stopped.
 ///
+/// After the parked ones, the live list is read once more: a session another client unparked
+/// in between was in neither answer.
+///
 /// The parked ones are asked for only after the others are stopped: a daemon built before
 /// `ListParked` drops the connection on it, which must not fail those kills. When the backend
 /// cannot say (that daemon, or one that answers an error), the delete goes on as before
@@ -215,6 +218,13 @@ pub fn stop_worktree_sessions(
                     parked.into_iter().filter(|id| !ids.contains(id)).collect();
                 failed = kill_each(backend, &parked);
                 ids.extend(parked);
+                // One another client unparked between `List` and `ListParked` was in neither
+                // answer: list once more and stop the newcomers too.
+                if failed.is_empty() {
+                    let known = ids.len();
+                    ids = with_tagged_sessions(backend, ids, wt)?;
+                    failed = kill_each(backend, &ids[known..]);
+                }
             }
             Err(e) => eprintln!(
                 "22nd: could not list parked sessions of {}; deleting without them: {e:#}",
@@ -795,6 +805,40 @@ mod tests {
         }
         assert!(at(&Call::Kill(elsewhere)).is_none());
         assert_eq!(*lock(&backend.parked_asked), vec!["/r/app-x".to_owned()]);
+    }
+
+    /// Another client unparks a session of the worktree between `List` (it was parked, so not
+    /// listed) and `ListParked` (it is live again, so not parked): the second `List` after
+    /// `ListParked` finds it, and it is stopped before git deletes.
+    #[test]
+    fn delete_stops_a_session_unparked_between_the_lists() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = two_worktrees(&log);
+        let size = Size { cols: 80, rows: 24 };
+        let live = backend.spawn(spec("/r/app-x"), size).unwrap();
+        let moving = backend.spawn(spec("/r/app-x"), size).unwrap();
+        backend
+            .park(moving, std::time::Duration::from_secs(600))
+            .unwrap();
+        lock(&backend.unpark_on_list_parked).push(moving);
+        let mut layout = LayoutFile::default();
+        delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+            &expect_x(),
+        )
+        .unwrap();
+        let calls = lock(&log).clone();
+        let at = |c: &Call| calls.iter().position(|x| x == c);
+        let delete_at = at(&Call::Other("delete_worktree /r/app-x".into())).expect("deleted");
+        for id in [live, moving] {
+            let kill_at = at(&Call::Kill(id)).unwrap_or_else(|| panic!("{id} not killed"));
+            assert!(kill_at < delete_at, "kill {id} after delete");
+        }
     }
 
     /// A parked session that cannot be stopped keeps the worktree: git never runs.

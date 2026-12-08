@@ -93,3 +93,38 @@ All of these were added in this task. The core ones were verified red with the l
 
 - In gpui, close a pane running `sleep 1000` in worktree X. Quit 22nd, relaunch it within 10 minutes, and delete X. `pgrep -f 'sleep 1000'` should find nothing, and the delete should finish.
 - Do the same, but delete X from egui after closing the pane in gpui.
+
+## Follow-up (review items 1–3)
+
+I merged `gpui-port` first; it was a fast-forward.
+
+1. **Gap between `List` and `ListParked`.**
+   - After the parked sessions are killed, `stop_worktree_sessions` reads `sessions()` once more and kills any newcomers that carry the tag.
+   - It does this only when `ListParked` answered. If it did not answer, we are on the old fallback path, and the connection may just have dropped.
+   - If that second list fails, the delete stops, as the first list already does.
+   - Test: `dialogs::tests::delete_stops_a_session_unparked_between_the_lists`. It uses `FakeBackend::unpark_on_list_parked`, which unparks the session at the moment `ListParked` is asked. It was verified red with the second list disabled.
+2. **Switching off `ListParked` only for a daemon that really rejects it.**
+   - When the connection drops on `ListParked`, `EpochScoped::parked_sessions` now waits up to 3 s for the reconnect (`LIST_PARKED_RECONNECT`) and asks once more.
+   - The pid is recorded in `no_list_parked` only when the same pid and epoch drop that retry too.
+   - So a brief drop on a current daemon gets its answer on the retry. A drop across a takeover (new pid) never switches the lookup off.
+   - An old daemon now costs two reconnects in total, and is not asked after that.
+   - Tests:
+     - `daemon::tests::list_parked_is_switched_off_only_for_a_daemon_that_drops_it_twice` covers four cases: a brief drop, which gets its answer and stays on; a takeover where the new daemon drops the retry, which stays on; the same daemon dropping twice, which switches off and writes nothing afterwards; and a later daemon with a new pid, which is asked again.
+     - `list_parked_answers_or_falls_back_without_waiting` covers an `Error` reply (no timeout wait, asked again next time) and the epoch refusal.
+3. **The daemon skips client frames it cannot decode.**
+   - `conn::serve_stamped` now reads with `read_payload` + `decode_payload`. On a `Decode` error, the new `skip_unknown` logs the variant index and length only, the first time and then at every power of two. The connection stays open.
+   - It answers `Error { req: Some(req), message: UNKNOWN_REQUEST }` when the req can be recovered.
+   - Rule in proto, documented in the module doc: every `ClientMsg` appended after `ListParked` (index `CLIENT_MSG_VARIANTS` = 19 and up) starts with `req: u32`.
+   - `twenty2nd_proto::unknown_request_id(payload)` returns that req only for an unknown index. A known variant with broken fields gets no reply, because its bytes do not reliably hold a req.
+   - The handshake (first frame) is still strict.
+   - Tests:
+     - proto: `unknown_request_id_only_for_appended_variants`. Also, `new_variants_are_appended` pins `CLIENT_MSG_VARIANTS` = 19.
+     - daemon e2e: `undecodable_client_frame_is_skipped_and_answered`. A raw frame with variant 200 and req 4242 gets `Error{4242, UNKNOWN_REQUEST}`. A truncated `List` gets no answer. `List` and `Spawn` still work on the same connection afterwards.
+   - The wire is unchanged: protocol 7, handoff 4.
+
+### Gates (follow-up)
+- fmt: ok.
+- Clippy native and Windows, both `--all-targets -D warnings`: clean.
+- `cargo test -p twenty2nd-proto -p twenty2nd-daemon -p twenty2nd-client -p twenty2nd-core`: all ok, 0 failed. Core lib 1128, daemon e2e 42, handoff 28, client lib 35.
+- `TWENTY2ND_SCHEME=light cargo test -p twenty2nd`: 423 passed.
+- `check-standalone`: ok.

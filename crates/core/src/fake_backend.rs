@@ -73,6 +73,9 @@ pub struct FakeBackend {
     pub fail_list_parked: Mutex<bool>,
     /// Every `parked_sessions` tag asked, in order.
     pub parked_asked: Mutex<Vec<String>>,
+    /// Unparked (as by another client) the moment `parked_sessions` is asked, before it
+    /// answers.
+    pub unpark_on_list_parked: Mutex<Vec<SessionId>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
     /// A spawn whose cwd is one of these fails (a directory that cannot be entered).
@@ -311,6 +314,9 @@ impl Backend for FakeBackend {
     fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
         self.stall();
         lock(&self.parked_asked).push(tag.to_owned());
+        for id in std::mem::take(&mut *lock(&self.unpark_on_list_parked)) {
+            lock(&self.parked).remove(&id);
+        }
         if *lock(&self.fail_list_parked) {
             anyhow::bail!("daemon connection lost");
         }

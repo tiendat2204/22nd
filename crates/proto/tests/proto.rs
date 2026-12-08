@@ -859,6 +859,8 @@ fn new_variants_are_appended() {
         })),
         18
     );
+    // The last known variant: `CLIENT_MSG_VARIANTS` follows it.
+    assert_eq!(twenty2nd_proto::CLIENT_MSG_VARIANTS, 19);
     assert_eq!(
         index(payload(&DaemonMsg::ParkedList {
             req: 1,
@@ -957,4 +959,29 @@ fn debug_redacts_hook_token() {
         assert!(s.contains("26 bytes"), "length missing: {s}");
         assert!(s.contains("HookReport"), "{s}");
     }
+}
+
+/// A client frame this build cannot decode: a variant appended later (index 19 and up) gives
+/// its leading `req`; a known variant with broken fields, or garbage, gives none.
+#[test]
+fn unknown_request_id_only_for_appended_variants() {
+    use twenty2nd_proto::unknown_request_id;
+    // Variant 19, req 42, then fields this build does not know.
+    assert_eq!(unknown_request_id(&[19, 42, 1, 2, 3]), Some(42));
+    // Variant 200 (varint 0xc8 0x01), req 300 (0xac 0x02).
+    assert_eq!(unknown_request_id(&[0xc8, 0x01, 0xac, 0x02]), Some(300));
+    // A known variant (List, 3) whose fields did not decode: no req to trust.
+    assert_eq!(unknown_request_id(&[3, 0xff]), None);
+    assert_eq!(unknown_request_id(&[18, 7]), None);
+    assert_eq!(unknown_request_id(&[]), None);
+    assert_eq!(
+        unknown_request_id(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        None
+    );
+    // Every variant this build has is known.
+    let last = payload(&ClientMsg::ListParked {
+        req: 9,
+        tag: "/w".into(),
+    });
+    assert_eq!(unknown_request_id(&last), None);
 }

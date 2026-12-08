@@ -870,6 +870,39 @@ fn parked_sessions_listed_by_tag_for_another_client() {
     b.send(ClientMsg::Kill { session: other });
 }
 
+/// A client frame the daemon cannot decode (a request appended after it was built) is skipped,
+/// not fatal: an appended variant (index 19 and up, `req` first) is answered
+/// `Error { req, UNKNOWN_REQUEST }`; a known variant with broken fields gets no answer. The
+/// connection stays open either way.
+#[test]
+fn undecodable_client_frame_is_skipped_and_answered() {
+    use std::io::Write;
+    let d = Daemon::start();
+    let mut c = d.client();
+    let raw = |c: &mut Client, payload: &[u8]| {
+        let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(payload);
+        c.stream.write_all(&frame).unwrap();
+    };
+    // Variant 200 (a future request), req 4242 (varint 0x92 0x21), then unknown fields.
+    raw(&mut c, &[0xc8, 0x01, 0x92, 0x21, 9, 9, 9]);
+    let message = c.wait_for("Error for the unknown request", |m| match m {
+        DaemonMsg::Error {
+            req: Some(4242),
+            message,
+        } => Some(message.clone()),
+        _ => None,
+    });
+    assert_eq!(message, twenty2nd_proto::UNKNOWN_REQUEST);
+    // `List` (variant 3) whose req is cut off: skipped without an answer.
+    raw(&mut c, &[3]);
+    // Still connected: a request after both is answered.
+    assert!(c.list().is_empty());
+    let id = c.spawn(sh("sleep 1000"), SIZE);
+    assert_eq!(c.list().len(), 1);
+    c.send(ClientMsg::Kill { session: id });
+}
+
 #[test]
 fn exited_session_park_is_refused_on_the_wire() {
     let d = Daemon::start();
