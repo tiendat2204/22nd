@@ -577,9 +577,17 @@ fn dock_badge_follows_a_matrix_change_at_once() {
         v
     };
     set_dock(&mut h, false);
-    assert_eq!(changes(&badges.borrow().0), [1, 0], "the badge went at once");
+    assert_eq!(
+        changes(&badges.borrow().0),
+        [1, 0],
+        "the badge went at once"
+    );
     set_dock(&mut h, true);
-    assert_eq!(changes(&badges.borrow().0), [1, 0, 1], "and came back at once");
+    assert_eq!(
+        changes(&badges.borrow().0),
+        [1, 0, 1],
+        "and came back at once"
+    );
 }
 
 /// The active tab's panes, in reading order.
