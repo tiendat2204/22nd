@@ -235,8 +235,18 @@ fn cmd_comma_opens_the_screen_and_esc_returns() {
 #[test]
 fn manage_in_the_popover_opens_the_screen() {
     let (mut h, _dir, _home, _calls) = rig();
-    h.click_on("side-gear");
     let shell = h.shell();
+    // Owner answer 4: no ⚙ in the sidebar any more; the popover still answers its action.
+    assert!(!h.has_element("side-gear"));
+    h.update_entity(&shell, |s, window, cx| {
+        s.act(
+            twenty2nd_gpui::shell::Intent::Sidebar(
+                twenty2nd_core::models::sidebar::SidebarAction::OpenSettingsPopover,
+            ),
+            window,
+            cx,
+        )
+    });
     let popover = h.read_entity(&shell, |s| s.popover().clone());
     assert!(
         h.read_entity(&popover, |p| p.is_open()),

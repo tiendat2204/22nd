@@ -209,14 +209,35 @@ fn notice_outranks_everything() {
     });
 }
 
+/// Owner answer 4: accounts and quota live in Settings only. The drawn status line has no
+/// usage group and no account badge, whatever the model holds ("Show quota in status bar"
+/// on); `plan` itself still lays out one usage part per provider for a model that has them.
 #[test]
-fn status_line_has_one_usage_part_per_provider() {
+fn status_line_shows_no_quota_or_account() {
     let mut h = Harness::with_real_text();
     let mut m = model();
     m.quota = vec![usage(Tool::Claude, 42), usage(Tool::Codex, 85)];
+    assert!(m.show_quota && m.focus.account.is_some());
     mount_line(&mut h, m.clone());
-    assert!(h.has_element("status-quota-claude"));
-    assert!(h.has_element("status-quota-codex"));
+    assert!(!h.has_element("status-quota-claude"));
+    assert!(!h.has_element("status-quota-codex"));
+    assert!(!h.has_element("status-account"));
+    assert!(h.has_element("status-clock") && h.has_element("status-counts"));
+    let stripped = twenty2nd_gpui::status_line::without_accounts(&m);
+    let kept = h.with_window(|window, _| {
+        let p = plan(
+            &stripped,
+            &GpuiMeasure(window),
+            t(),
+            1800.0,
+            SystemTime::now(),
+        );
+        p.kept().map(|(s, _)| s.priority).collect::<Vec<_>>()
+    });
+    assert!(
+        !kept.contains(&prio::QUOTA) && !kept.contains(&prio::ACCOUNT),
+        "{kept:?}"
+    );
     let parts = h.with_window(|window, _| {
         let p = plan(&m, &GpuiMeasure(window), t(), 1280.0, SystemTime::now());
         p.kept()

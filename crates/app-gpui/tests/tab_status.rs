@@ -1,4 +1,4 @@
-//! G1: program status on the tab capsules, the pane headers and the sidebar row tooltips
+//! G1: program status on the tab capsules, the pane headers and the sidebar's tab rows
 //! (Harness, fake backend reports): the blocked message as a Waiting tab's title, the Error
 //! mark, the progress pie, and no spinner frames for the pane being watched.
 
@@ -154,14 +154,15 @@ fn message_cleared_when_state_changes() {
     assert!(!c[0].blocked);
     assert_eq!(c[0].full, title);
     assert_eq!(c[0].text, t().dim, "an inactive tab's own colour");
-    // And the sidebar row's tooltip forgets it.
-    let tips = h.core(twenty2nd_gpui::tab_status::blocked_messages);
-    assert!(tips.values().all(|v| v.is_empty()), "{tips:?}");
+    // And the sidebar's row forgets it.
+    let rows = h.core(|c| twenty2nd_gpui::tab_status::side_rows(c, &c.side_list()));
+    assert!(rows.iter().flatten().all(|r| r.msg.is_none()), "{rows:?}");
 }
 
+/// The sidebar's rows carry each blocked tab's message (the row's title and tooltip).
 #[test]
-fn sidebar_tooltip_lists_blocked_messages() {
-    let mut h = Harness::with_bars();
+fn sidebar_rows_carry_blocked_messages() {
+    let mut h = Harness::new();
     let s = two_tabs(&mut h);
     report(
         &mut h,
@@ -177,16 +178,39 @@ fn sidebar_tooltip_lists_blocked_messages() {
         Some("Run tests?"),
         None,
     );
-    let tips = h.core(twenty2nd_gpui::tab_status::blocked_messages);
+    let (list, rows) = h.core(|c| {
+        let list = c.side_list();
+        let rows = twenty2nd_gpui::tab_status::side_rows(c, &list);
+        (list, rows)
+    });
     let selected = h.core(|c| c.layout.selected.clone().unwrap());
+    let i = list
+        .sections
+        .iter()
+        .position(|s| s.path == selected)
+        .unwrap();
+    let msgs: Vec<String> = rows[i].iter().filter_map(|r| r.msg.clone()).collect();
     assert_eq!(
-        tips.get(&selected).cloned().unwrap_or_default(),
+        msgs,
         vec!["Allow edit?".to_owned(), "Run tests?".to_owned()]
     );
     assert_eq!(
-        twenty2nd_gpui::tab_status::tooltip_text(&tips[&selected]),
+        twenty2nd_gpui::tab_status::tooltip_text(&msgs),
         "Allow edit?\nRun tests?"
     );
+    // The unselected blocked row shows its message in place of the title.
+    let j = list.sections[i]
+        .rows
+        .iter()
+        .position(|t| !t.selected)
+        .unwrap();
+    assert!(h.has_element(Box::leak(
+        format!("side-tab-label:{i}:{j}").into_boxed_str()
+    )));
+    assert!(!h.has_element(Box::leak(format!("side-tab-cwd:{i}:{j}").into_boxed_str())));
+    assert!(h.has_element(Box::leak(
+        format!("side-tab-dot-blue:{i}:{j}").into_boxed_str()
+    )));
 }
 
 #[test]
@@ -359,9 +383,9 @@ fn muted_tab_capsule_is_marked_and_keeps_its_status() {
     assert!(!cells(&mut h)[1].muted);
 }
 
-/// F2: the sidebar's tab rows read the capsules' extras (`side_tabs`, through the shell's
+/// F2/G3: the sidebar's tab rows read the capsules' extras (`side_rows`, through the shell's
 /// `.tab_status`): the same blocked message, pie, still frame and mute per tab, and the shell
-/// draws them (the mute mark on the muted tab's row only).
+/// draws them (the mute mark on the muted tab's row only, the pie in the progress tab's tile).
 #[test]
 fn sidebar_tab_rows_share_the_capsules_status() {
     let mut h = Harness::with_bars();
@@ -377,8 +401,18 @@ fn sidebar_tab_rows_share_the_capsules_status() {
     );
     report(&mut h, s[1], ProgramState::Working, None, Some(40));
     let c = cells(&mut h);
-    let side =
-        h.core(|core| twenty2nd_gpui::tab_status::side_tabs(core, &core.sidebar_model().tabs));
+    let (i, side) = h.core(|core| {
+        let list = core.side_list();
+        let i = list
+            .sections
+            .iter()
+            .position(|s| Some(&s.path) == core.layout.selected.as_ref())
+            .unwrap();
+        (
+            i,
+            twenty2nd_gpui::tab_status::side_rows(core, &list).swap_remove(i),
+        )
+    });
     assert_eq!(side.len(), 2);
     for (i, (row, cell)) in side.iter().zip(&c).enumerate() {
         assert_eq!(row.msg.is_some(), cell.blocked, "tab {i}");
@@ -392,7 +426,14 @@ fn sidebar_tab_rows_share_the_capsules_status() {
     assert_eq!(side[0].msg.as_deref(), Some("Allow edit?"));
     assert_eq!(side[1].progress, Some(40));
     assert!(side[1].still && side[1].muted, "the watched, muted tab");
-    assert!(h.has_element("side-tab:0") && h.has_element("side-tab:1"));
-    assert!(h.has_element("side-tab-muted:1"));
-    assert!(!h.has_element("side-tab-muted:0"));
+    let at = |what: &str, j: usize| -> &'static str {
+        Box::leak(format!("{what}:{i}:{j}").into_boxed_str())
+    };
+    assert!(h.has_element(at("side-tab", 0)) && h.has_element(at("side-tab", 1)));
+    assert!(h.has_element(at("side-tab-muted", 1)));
+    assert!(!h.has_element(at("side-tab-muted", 0)));
+    assert!(
+        h.has_element(at("side-tab-pie", 1)),
+        "the progress tab's pie"
+    );
 }

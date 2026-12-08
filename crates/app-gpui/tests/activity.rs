@@ -105,7 +105,10 @@ fn cmd_period_toggles_activity() {
         !h.has_element("side-list"),
         "the worktree list is swapped out"
     );
-    assert!(h.has_element("side-head"), "the head stays");
+    assert!(
+        !h.has_element("side-head:main"),
+        "the worktree headers are swapped out too"
+    );
     assert!(h.has_element("side-foot"), "the footer stays");
     h.keys("cmd-.");
     assert!(!mode(&mut h), "⌘. again leaves");
@@ -394,7 +397,7 @@ fn activity_pairs_meet_4_5() {
     }
 }
 
-/// In Activity mode the watched pane's Running row (and the Running count) stand still: no
+/// In Activity mode the watched pane's Running row stands still: no
 /// spinner frames while it is the only Running pane. Another Running pane's row spins.
 #[test]
 fn watched_running_row_requests_no_spinner_frames() {
@@ -468,7 +471,7 @@ impl gpui::Render for ListHost {
             .phase(std::time::Instant::now());
         let theme = twenty2nd_design::theme::t();
         twenty2nd_gpui::activity_view::render(
-            &twenty2nd_core::models::sidebar::SidebarModel::default(),
+            &twenty2nd_core::models::sidebar::SideList::default(),
             &twenty2nd_gpui::sidebar::SidebarState::default(),
             theme,
             std::rc::Rc::new(|_, _, _| {}),
@@ -480,7 +483,6 @@ impl gpui::Render for ListHost {
                 on: std::rc::Rc::new(|_, _, _| {}),
                 phase,
                 watched: None,
-                still: Default::default(),
                 scroll: gpui::ScrollHandle::new(),
             },
         )
