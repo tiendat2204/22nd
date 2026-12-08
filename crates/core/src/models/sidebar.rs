@@ -204,6 +204,14 @@ pub enum SidebarAction {
     Help,
     /// Rex tabs: close every tab of a worktree (Rex's session "Close"); the worktree stays.
     CloseWorktreeTabs(PathBuf),
+    /// G7: the row of the tab holding `pane` was dropped at row `at` of `worktree`'s list
+    /// (counted before the move; past the end appends): a reorder within its own worktree, a
+    /// move to another one's. The moved tab becomes selected.
+    MoveTab {
+        pane: PaneId,
+        worktree: PathBuf,
+        at: usize,
+    },
 }
 
 /// Two-digit, zero-padded count (`03`, `12`, `128`).

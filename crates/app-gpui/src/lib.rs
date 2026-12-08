@@ -31,6 +31,8 @@ pub mod settings_window;
 pub mod shared_core;
 pub mod shell;
 pub mod sidebar;
+// Rex UI G7: sidebar row drag and drop.
+pub mod sidebar_dnd;
 pub mod stage;
 pub mod status_line;
 pub mod terminal;

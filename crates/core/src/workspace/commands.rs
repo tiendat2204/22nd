@@ -739,6 +739,11 @@ impl WorkspaceCore {
                 }
             }
             SidebarAction::CloseWorktreeTabs(path) => self.request_close_worktree_tabs(&path),
+            SidebarAction::MoveTab { pane, worktree, at } => {
+                if self.move_tab_to(pane, &worktree, at) {
+                    self.close_changes();
+                }
+            }
         }
         fx.toggle_changes |= self.changes_gen != gen;
         fx
