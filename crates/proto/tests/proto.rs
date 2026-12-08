@@ -136,6 +136,10 @@ fn client_msgs() -> Vec<ClientMsg> {
             token: HookToken::from_bytes([0xa5; 16]),
             report: HookReportBody::new("state=working:app=claude").unwrap(),
         },
+        ClientMsg::ListParked {
+            req: 7,
+            tag: "/w".into(),
+        },
         ClientMsg::ListTagged {
             req: 7,
             tag: "/w".into(),
@@ -222,6 +226,10 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
         DaemonMsg::Resume {
             session: 9,
             resume: None,
+        },
+        DaemonMsg::ParkedList {
+            req: 7,
+            ids: vec![1, 9],
         },
         DaemonMsg::TaggedList {
             req: 7,
@@ -519,21 +527,38 @@ fn wire_layout_is_pinned() {
         }),
         vec![16, 0xac, 0x02, 0]
     );
-    // Appended in 7 (every session of a worktree being deleted): ClientMsg variant 18 (req, then
-    // the tag as a postcard string) and DaemonMsg variant 17 (req, then the ids as varints).
+    // Appended in 7, legacy (parked sessions only, dev builds of one day): ClientMsg variant
+    // 18 (req, then the tag as a postcard string) and DaemonMsg variant 17 (req, then the ids
+    // as varints). These bytes are what those builds sent and answered.
     assert_eq!(
-        payload(&ClientMsg::ListTagged {
+        payload(&ClientMsg::ListParked {
             req: 7,
             tag: "/w".into(),
         }),
         vec![18, 7, 2, b'/', b'w']
     );
     assert_eq!(
-        payload(&DaemonMsg::TaggedList {
+        payload(&DaemonMsg::ParkedList {
             req: 7,
             ids: vec![1, 300],
         }),
         vec![17, 7, 2, 1, 0xac, 0x02]
+    );
+    // Appended in 7 (every session of a worktree being deleted), with new codes so no build
+    // takes a parked-only answer for the full list: ClientMsg variant 19, DaemonMsg 18.
+    assert_eq!(
+        payload(&ClientMsg::ListTagged {
+            req: 7,
+            tag: "/w".into(),
+        }),
+        vec![19, 7, 2, b'/', b'w']
+    );
+    assert_eq!(
+        payload(&DaemonMsg::TaggedList {
+            req: 7,
+            ids: vec![1, 300],
+        }),
+        vec![18, 7, 2, 1, 0xac, 0x02]
     );
     // Every state and kind keeps its index.
     for (i, state) in [
@@ -853,20 +878,34 @@ fn new_variants_are_appended() {
         16
     );
     assert_eq!(
-        index(payload(&ClientMsg::ListTagged {
+        index(payload(&ClientMsg::ListParked {
             req: 1,
             tag: String::new()
         })),
         18
     );
+    assert_eq!(
+        index(payload(&ClientMsg::ListTagged {
+            req: 1,
+            tag: String::new()
+        })),
+        19
+    );
     // The last known variant: `CLIENT_MSG_VARIANTS` follows it.
-    assert_eq!(twenty2nd_proto::CLIENT_MSG_VARIANTS, 19);
+    assert_eq!(twenty2nd_proto::CLIENT_MSG_VARIANTS, 20);
+    assert_eq!(
+        index(payload(&DaemonMsg::ParkedList {
+            req: 1,
+            ids: Vec::new()
+        })),
+        17
+    );
     assert_eq!(
         index(payload(&DaemonMsg::TaggedList {
             req: 1,
             ids: Vec::new()
         })),
-        17
+        18
     );
 }
 
@@ -989,7 +1028,8 @@ fn appended_client_msgs_carry_req_first() {
             ClientMsg::Unpark { req, .. } => (15, Some(*req)),
             ClientMsg::JumpPrompt { .. } => (16, None),
             ClientMsg::HookReport { .. } => (17, None),
-            ClientMsg::ListTagged { req, .. } => (18, Some(*req)),
+            ClientMsg::ListParked { req, .. } => (18, Some(*req)),
+            ClientMsg::ListTagged { req, .. } => (19, Some(*req)),
         }
     };
     let mut msgs = client_msgs();
@@ -1030,18 +1070,19 @@ fn appended_client_msgs_carry_req_first() {
     );
 }
 
-/// A client frame this build cannot decode: a variant appended later (index 19 and up) gives
+/// A client frame this build cannot decode: a variant appended later (index 20 and up) gives
 /// its leading `req`; a known variant with broken fields, or garbage, gives none.
 #[test]
 fn unknown_request_id_only_for_appended_variants() {
     use twenty2nd_proto::unknown_request_id;
-    // Variant 19, req 42, then fields this build does not know.
-    assert_eq!(unknown_request_id(&[19, 42, 1, 2, 3]), Some(42));
+    // Variant 20, req 42, then fields this build does not know.
+    assert_eq!(unknown_request_id(&[20, 42, 1, 2, 3]), Some(42));
     // Variant 200 (varint 0xc8 0x01), req 300 (0xac 0x02).
     assert_eq!(unknown_request_id(&[0xc8, 0x01, 0xac, 0x02]), Some(300));
     // A known variant (List, 3) whose fields did not decode: no req to trust.
     assert_eq!(unknown_request_id(&[3, 0xff]), None);
     assert_eq!(unknown_request_id(&[18, 7]), None);
+    assert_eq!(unknown_request_id(&[19, 7]), None);
     assert_eq!(unknown_request_id(&[]), None);
     assert_eq!(
         unknown_request_id(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),

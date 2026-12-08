@@ -399,6 +399,11 @@ fn handle(
             )));
             None
         }
+        // Legacy (dev builds of one day): parked sessions only, as those builds answered.
+        ClientMsg::ListParked { req, tag } => Some(DaemonMsg::ParkedList {
+            req,
+            ids: registry.parked_with_tag(&tag),
+        }),
         ClientMsg::ListTagged { req, tag } => Some(DaemonMsg::TaggedList {
             req,
             ids: registry.tagged(&tag),

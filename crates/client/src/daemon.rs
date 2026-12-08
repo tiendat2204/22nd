@@ -231,7 +231,8 @@ fn write_locked(writer: &mut Option<UnixStream>, msg: &ClientMsg) -> anyhow::Res
 }
 
 /// How long `tagged_sessions` waits for the reconnect after its request was dropped, before
-/// it asks once more.
+/// it asks once more (a brief drop of a current daemon). A second drop is an error, never a
+/// sign that the daemon lacks `ListTagged`.
 const LIST_TAGGED_RECONNECT: Duration = Duration::from_secs(3);
 
 /// What one `ListTagged` request came to.
@@ -304,9 +305,6 @@ struct Shared {
     detail_cache: Mutex<HashMap<SessionId, CachedDetail>>,
     /// Latest program report per session and notices not yet taken.
     reports: Mutex<ReportCache>,
-    /// Pid and epoch of a daemon that dropped the connection on `ListTagged` twice (built
-    /// before it): not asked again, so every worktree delete does not cost it a reconnect.
-    no_list_tagged: Mutex<Option<(u32, u64)>>,
     /// Test hook: number of `Detail` requests written.
     #[cfg(test)]
     detail_sent: AtomicU32,
@@ -398,12 +396,6 @@ impl Shared {
             }
         }
         Ok(())
-    }
-
-    /// (pid, epoch) of the daemon the client is connected to (or was, while reconnecting).
-    fn daemon_at(&self) -> (u32, u64) {
-        let w = lock(&self.welcome);
-        (w.pid, w.epoch)
     }
 
     /// Wait (`within` at most) until a connection is up again; `false` if it is not.
@@ -500,6 +492,7 @@ impl Shared {
             | DaemonMsg::Sessions { req, .. }
             | DaemonMsg::Detail { req, .. }
             | DaemonMsg::Unparked { req, .. }
+            | DaemonMsg::ParkedList { req, .. }
             | DaemonMsg::TaggedList { req, .. } => {
                 if let Some(tx) = lock(&self.pending).remove(&req) {
                     let _ = tx.send(msg);
@@ -769,7 +762,6 @@ impl DaemonClient {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
-            no_list_tagged: Mutex::new(None),
             skipped_frames: AtomicU64::new(0),
             #[cfg(test)]
             detail_sent: AtomicU32::new(0),
@@ -1244,19 +1236,14 @@ impl EpochScoped<'_> {
     /// parked for Undo Close by any client (also an app run that has quit since: `List`
     /// leaves those out) and being killed. Blocks: never call it on the UI thread.
     ///
-    /// [`TaggedError::Unsupported`] only for a daemon confirmed not to know `ListTagged`:
-    /// one that answers `UNKNOWN_REQUEST`, or one built before it (and before it skipped
-    /// unknown requests), which closes the connection on it. A drop can also just happen, so
-    /// it is told apart by asking once more once reconnected (at most
-    /// [`LIST_TAGGED_RECONNECT`]) in the same epoch: only when the same daemon (pid and epoch)
-    /// drops that second request too is it unsupported, and not asked again. Anything else
-    /// (another `Error`, no answer within 5 s, a drop not confirmed that way, another epoch)
-    /// is [`TaggedError::Other`].
+    /// `Ok` only for a real `TaggedList` answer. A dropped request is asked once more after the
+    /// reconnect (at most [`LIST_TAGGED_RECONNECT`]), in case the drop was brief. Every other
+    /// outcome is an error, and no answer is remembered: [`TaggedError::Unsupported`] when the
+    /// daemon answered `UNKNOWN_REQUEST` (it is older); [`TaggedError::Other`] for a drop
+    /// (also twice by the same daemon: an old daemon that closes on it and a current one that
+    /// just dropped cannot be told apart), no answer within 5 s, any other `Error`, a legacy
+    /// `ParkedList` (parked sessions only, never the full list), or another epoch.
     pub fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, TaggedError> {
-        let at = self.shared.daemon_at();
-        if *lock(&self.shared.no_list_tagged) == Some(at) {
-            return Err(TaggedError::Unsupported);
-        }
         let first = match self.ask_tagged(tag) {
             Asked::Lost(e) => e,
             Asked::Answered(r) => return r,
@@ -1265,15 +1252,10 @@ impl EpochScoped<'_> {
         if !self.shared.wait_connected(LIST_TAGGED_RECONNECT) {
             return Err(TaggedError::Other(first.context("list sessions by tag")));
         }
-        let again = self.shared.daemon_at();
         match self.ask_tagged(tag) {
             Asked::Answered(r) => r,
-            Asked::Lost(_) if again == at && self.shared.daemon_at() == at => {
-                *lock(&self.shared.no_list_tagged) = Some(at);
-                Err(TaggedError::Unsupported)
-            }
             Asked::Lost(e) => Err(TaggedError::Other(
-                e.context("list sessions by tag (asked twice)"),
+                e.context("list sessions by tag (dropped twice)"),
             )),
         }
     }
@@ -1292,6 +1274,10 @@ impl EpochScoped<'_> {
         }
         match self.shared.reply(req, &rx, REQUEST_TIMEOUT, None) {
             Ok(DaemonMsg::TaggedList { ids, .. }) => Asked::Answered(Ok(ids)),
+            // Parked sessions only (legacy `ListParked`): never the full list.
+            Ok(DaemonMsg::ParkedList { .. }) => Asked::Answered(Err(TaggedError::Other(anyhow!(
+                "daemon answered ListTagged with a parked-only list"
+            )))),
             Ok(_) => Asked::Answered(Err(TaggedError::Other(anyhow!(
                 "daemon sent an unexpected reply to ListTagged"
             )))),
@@ -1522,7 +1508,6 @@ mod tests {
             searches: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
             reports: Mutex::new(ReportCache::default()),
-            no_list_tagged: Mutex::new(None),
             skipped_frames: AtomicU64::new(0),
             detail_sent: AtomicU32::new(0),
             after_kill_write: Mutex::new(None),
@@ -1625,10 +1610,10 @@ mod tests {
 
     /// `ListTagged`: the daemon's answer is the list. `UNKNOWN_REQUEST` (a daemon that does
     /// not know it) is `Unsupported` at once, without a timeout wait, and the next call asks
-    /// again; any other `Error` is `Other` (the answer is unknown, not a fallback). Another
-    /// epoch is `Other` and is never asked.
+    /// again; any other `Error` is `Other`. Both leave the answer unknown. Another epoch is
+    /// `Other` and is never asked.
     #[test]
-    fn list_tagged_answers_or_falls_back_without_waiting() {
+    fn list_tagged_answers_or_fails_without_waiting() {
         let (conn, mut daemon) = UnixStream::pair().unwrap();
         let shared = shared(conn, 1);
         let scoped = EpochScoped {
@@ -1680,13 +1665,12 @@ mod tests {
         );
     }
 
-    /// A dropped `ListTagged` is asked once more after the reconnect. A brief drop of a current
-    /// daemon then gets its answer and changes nothing; only when the same daemon (pid and
-    /// epoch) drops the retry too (it is older than `ListTagged`) is it `Unsupported`, and not
-    /// asked again. A drop across a takeover (another pid) is `Other` and never switches the
-    /// lookup off.
+    /// A dropped `ListTagged` is asked once more after the reconnect: a brief drop of a current
+    /// daemon then gets its answer. Two drops, even by the same daemon (pid and epoch), are an
+    /// error and never `Unsupported`: a current daemon can drop twice too. Nothing is
+    /// remembered, so the next call asks again.
     #[test]
-    fn list_tagged_is_switched_off_only_for_a_daemon_that_drops_it_twice() {
+    fn list_tagged_dropped_twice_is_an_error_not_unsupported() {
         let (conn, mut daemon) = UnixStream::pair().unwrap();
         let shared = shared(conn, 1);
         let scoped = EpochScoped {
@@ -1701,58 +1685,19 @@ mod tests {
             let req = read_list_tagged(&mut daemon);
             shared.dispatch(DaemonMsg::TaggedList { req, ids: vec![5] });
             assert_eq!(asked.join().unwrap().unwrap(), vec![5]);
-            assert_eq!(*lock(&shared.no_list_tagged), None);
 
-            // A drop across a takeover, then the new daemon drops the retry too: not
-            // the same daemon twice, so it stays on.
-            let asked = s.spawn(|| scoped.tagged_sessions("/r/x"));
-            read_list_tagged(&mut daemon);
-            daemon = drop_and_reconnect(&shared, 2);
-            read_list_tagged(&mut daemon);
-            daemon = drop_and_reconnect(&shared, 2);
-            assert!(matches!(asked.join().unwrap(), Err(TaggedError::Other(_))));
-            assert_eq!(*lock(&shared.no_list_tagged), None);
+            // The same daemon drops it twice: still unknown, so an error.
+            for _ in 0..2 {
+                let asked = s.spawn(|| scoped.tagged_sessions("/r/x"));
+                read_list_tagged(&mut daemon);
+                daemon = drop_and_reconnect(&shared, 1);
+                read_list_tagged(&mut daemon);
+                daemon = drop_and_reconnect(&shared, 1);
+                let err = asked.join().unwrap().unwrap_err();
+                assert!(matches!(err, TaggedError::Other(_)), "{err}");
+            }
 
-            // The same daemon drops it twice: an older daemon.
-            let asked = s.spawn(|| scoped.tagged_sessions("/r/x"));
-            read_list_tagged(&mut daemon);
-            daemon = drop_and_reconnect(&shared, 2);
-            read_list_tagged(&mut daemon);
-            daemon = drop_and_reconnect(&shared, 2);
-            assert!(matches!(
-                asked.join().unwrap(),
-                Err(TaggedError::Unsupported)
-            ));
-            assert_eq!(*lock(&shared.no_list_tagged), Some((2, 1)));
-        });
-        // Not asked again: no third reconnect for every delete.
-        let start = Instant::now();
-        assert!(matches!(
-            scoped.tagged_sessions("/r/x"),
-            Err(TaggedError::Unsupported)
-        ));
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(
-            nothing_written(&mut daemon),
-            "asked a daemon that cannot answer"
-        );
-        // The same pid in another epoch (a pid reused by an unrelated daemon) is asked.
-        daemon = drop_and_reconnect(&shared, 2);
-        lock(&shared.welcome).epoch = 5;
-        let other = EpochScoped {
-            shared: &shared,
-            epoch: Some(5),
-        };
-        std::thread::scope(|s| {
-            let asked = s.spawn(|| other.tagged_sessions("/r/x"));
-            let req = read_list_tagged(&mut daemon);
-            shared.dispatch(DaemonMsg::TaggedList { req, ids: vec![8] });
-            assert_eq!(asked.join().unwrap().unwrap(), vec![8]);
-        });
-        lock(&shared.welcome).epoch = 1;
-        // Another daemon (after an upgrade) is asked again.
-        std::thread::scope(|s| {
-            daemon = drop_and_reconnect(&shared, 3);
+            // Asked again afterwards, and a real answer is taken.
             let asked = s.spawn(|| scoped.tagged_sessions("/r/x"));
             let req = read_list_tagged(&mut daemon);
             shared.dispatch(DaemonMsg::TaggedList {
@@ -1760,6 +1705,34 @@ mod tests {
                 ids: Vec::new(),
             });
             assert!(asked.join().unwrap().unwrap().is_empty());
+        });
+    }
+
+    /// A legacy `ParkedList` (index 17: parked sessions only, from dev builds of one day) is
+    /// never taken as the full list, whatever its ids; it ends the wait at once.
+    #[test]
+    fn a_legacy_parked_list_answer_is_never_the_full_list() {
+        let (conn, mut daemon) = UnixStream::pair().unwrap();
+        let shared = shared(conn, 1);
+        let scoped = EpochScoped {
+            shared: &shared,
+            epoch: Some(1),
+        };
+        std::thread::scope(|s| {
+            let start = Instant::now();
+            let asked = s.spawn(|| scoped.tagged_sessions("/r/x"));
+            let req = read_list_tagged(&mut daemon);
+            assert!(req < 0x80, "a one-byte varint");
+            let req = req as u8;
+            // The bytes such a daemon answers: variant 17, req, then the ids [5].
+            let legacy: DaemonMsg = decode_payload(&[17, req, 1, 5]).expect("decodes");
+            shared.dispatch(legacy);
+            let got = asked.join().unwrap();
+            assert!(
+                matches!(got, Err(TaggedError::Other(_))),
+                "taken as the full list: {got:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(2), "no timeout wait");
         });
     }
 
