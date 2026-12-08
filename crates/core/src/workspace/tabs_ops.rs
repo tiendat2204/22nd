@@ -103,10 +103,23 @@ impl WorkspaceCore {
     /// (focused first), a click elsewhere in an unfocused pane focuses it.
     pub fn pane_clicked(
         &mut self,
-        group: GroupId,
+        _planned_group: GroupId,
         pane: PaneId,
         command: Option<Command>,
     ) -> Effects {
+        // The click was planned against an older layout (a menu stays open across a tick):
+        // act on the pane where it is now, and on nothing when it is gone, never on the
+        // focused pane of whatever group took the old id's place.
+        let now = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|sel| self.layout.worktrees.get(sel))
+            .and_then(|w| w.locate_pane(pane))
+            .map(|(g, _)| g);
+        let Some(group) = now else {
+            return Effects::default();
+        };
         self.focus_pane(group, pane);
         self.mark_changed();
         match command {

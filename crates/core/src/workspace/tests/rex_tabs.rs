@@ -531,3 +531,52 @@ fn closing_after_back_and_forward_keeps_the_forward_history() {
     assert_eq!(selected(&r), Path::new(APP_Y), "Forward still reaches C");
     assert_eq!(focused(&r), c);
 }
+
+/// Codex: a tab moved to another worktree keeps its place in the recently used list, so the
+/// close fallback lands on it at its new home, not on an older tab.
+#[test]
+fn a_moved_tab_stays_the_close_fallback() {
+    let mut r = three_worktrees(rex());
+    r.select(APP_X);
+    r.tick();
+    let x = focused(&r);
+    r.select(APP_Y);
+    r.tick();
+    // While app-y shows, app-x's tab moves into app.
+    r.core.sidebar_action(SidebarAction::Tab {
+        worktree: APP_X.into(),
+        pane: x,
+        op: crate::models::sidebar::TabOp::MoveTo(APP.into()),
+    });
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_Y));
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP));
+    assert_eq!(focused(&r), x, "the moved tab, viewed right before app-y's");
+}
+
+/// Codex: a pane header menu outlives the group it was planned in (⇧⌘S flattens the groups
+/// while it is open); its command then runs on its own pane, found where it is now, never on
+/// the focused one.
+#[test]
+fn a_pane_click_with_a_stale_group_acts_on_its_own_pane() {
+    let mut r = rig_with(rex());
+    let first = focused(&r);
+    r.command(Command::SplitRight);
+    r.tick();
+    let second = focused(&r);
+    assert_ne!(first, second);
+    r.command(Command::FocusPrevPane);
+    r.tick();
+    assert_eq!(focused(&r), first);
+    let stale = crate::workspace::groups::GroupId(u64::MAX);
+    r.core.pane_clicked(stale, second, Some(Command::ClosePane));
+    r.until(|c| c.closing.is_empty() && !c.undo.busy());
+    r.tick();
+    let left: Vec<PaneId> = r.tab().leaves().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(left, [first], "the menu's pane closed, not the focused one");
+    // A pane that is gone: nothing happens.
+    r.core.pane_clicked(stale, second, Some(Command::ClosePane));
+    r.tick();
+    assert_eq!(r.tab().leaves().len(), 1);
+}

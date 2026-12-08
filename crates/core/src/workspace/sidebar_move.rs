@@ -100,6 +100,8 @@ impl WorkspaceCore {
             self.layout.worktrees.remove(&src);
         }
         let ids: Vec<SessionId> = tab.leaves().into_iter().map(|(_, s)| s).collect();
+        let panes: Vec<PaneId> = tab.leaves().into_iter().map(|(p, _)| p).collect();
+        self.focus_track.tabs.rehome(&panes, dest);
         let wt = self.layout.worktrees.entry(dest.to_owned()).or_default();
         match at {
             Some(at) => {

@@ -13,7 +13,7 @@
 //!
 //! The entry points on `WorkspaceCore` act only with their flag on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::panes::PaneId;
@@ -162,6 +162,16 @@ impl TabMru {
     /// Most recent first.
     pub fn iter(&self) -> impl Iterator<Item = &TabVisit> {
         self.visits.iter()
+    }
+
+    /// The tab holding `panes` moved to worktree `dest` (Move to Worktree, a row drag): its
+    /// entries follow it, so the close fallback can still land there.
+    pub fn rehome(&mut self, panes: &[PaneId], dest: &Path) {
+        for v in &mut self.visits {
+            if v.panes.iter().any(|p| panes.contains(p)) {
+                v.worktree = dest.to_owned();
+            }
+        }
     }
 
     /// Focus is on `v` now: it moves to the front. Older entries lose the panes it holds (a
