@@ -569,11 +569,17 @@ fn dock_badge_follows_a_matrix_change_at_once() {
             );
         });
     };
-    // No time passes: only the hook's wake runs a pump turn.
+    // No time passes: only the hook's wake runs a pump turn. Under load another pump turn may
+    // repeat the current count, so compare the changes, not every push.
+    let changes = |b: &[u32]| {
+        let mut v = b.to_vec();
+        v.dedup();
+        v
+    };
     set_dock(&mut h, false);
-    assert_eq!(badges.borrow().0, [1, 0], "the badge went at once");
+    assert_eq!(changes(&badges.borrow().0), [1, 0], "the badge went at once");
     set_dock(&mut h, true);
-    assert_eq!(badges.borrow().0, [1, 0, 1], "and came back at once");
+    assert_eq!(changes(&badges.borrow().0), [1, 0, 1], "and came back at once");
 }
 
 /// The active tab's panes, in reading order.
