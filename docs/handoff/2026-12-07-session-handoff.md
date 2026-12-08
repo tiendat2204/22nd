@@ -58,12 +58,14 @@ The main-lane fixes above are merged into `gpui-port`, and so are the four gpui-
 
 ### Hand checks: findings
 
-- **F1: the first ⌘← after Reload Keybindings is swallowed.** Seen twice with the reload run from a rebound chord
-  (⇧⌘U): the first press of the newly bound chord neither split nor reached the shell; the second worked. Being fixed.
+- **F1 (not a bug): "the first ⌘← after Reload Keybindings is swallowed".** The first press did split; the
+  screenshot was a stale frame (see the next item), and the second press was refused as "pane too small to split".
+  Regression test `a_chord_bound_by_a_chord_run_reload_works_at_once` (flows.rs) pins it.
 - **Stale frames.** With the alacritty engine in an inactive window, every frame was one input late (G5 F2). A
   non-key window kept the old theme until its next input (G7). A fully covered window stopped repainting while still
-  taking input. The state was right each time (`layout.json`, the clipboard, later frames). This looks like occlusion
-  or background capture, not the app; being verified in the foreground.
+  taking input. The state was right each time (`layout.json`, the clipboard, later frames). Verified in code: intended
+  gpui idle behaviour. A covered or non-key window stops its display link and draws a pending dirty frame only at the
+  start of the next input (gpui `window.rs`, gpui_macos display link; `shell/pump.rs` docs). Not a bug.
 - vim: ⌘← sends ^A (normal mode increments a number, insert mode re-inserts the last insert) and ⌥→ sends ESC f
   (leaves insert mode and arms an `f` motion) (G136).
 - G4's wide character at the wrap: Ghostty selects across the wrap, alacritty stops at the row end (G106, expected).
@@ -96,9 +98,8 @@ The main-lane fixes above are merged into `gpui-port`, and so are the four gpui-
 ### Still to check in the foreground
 
 1. **G6, Rename Tab / Rename Pane:** all 7 checks.
-2. **F1:** the first ⌘← after a reload, through the palette's Reload Keybindings row (being fixed).
-3. **Occlusion-related staleness:** the one-input-late frames on alacritty, the non-key repaint after a theme pick,
-   and the covered window (being verified).
+2. Optional: the F1 sequence once more in the foreground, through the palette's Reload Keybindings row (the
+   code and a test say it works; the hand check saw a stale frame).
 
 ## Night of 2026-12-08: Rex parity batch G (read first on the Mac)
 
