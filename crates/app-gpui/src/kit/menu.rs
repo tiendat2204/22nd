@@ -19,7 +19,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     actions, anchored, canvas, deferred, div, point, px, size, AnyElement, App, Bounds, ElementId,
     EntityId, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window,
 };
 use twenty2nd_core::models::measure::TextStyle;
 use twenty2nd_design::icons::Icon;
@@ -158,6 +159,9 @@ pub struct MenuSlot<A> {
     /// a press inside the submenu is not outside the menu).
     rows: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The submenu's scroll: a long one (Move to Worktree ›) is capped to the window and
+    /// scrolls, keeping the keyboard's row in view.
+    sub_scroll: ScrollHandle,
 }
 
 impl<A> Clone for MenuSlot<A> {
@@ -167,6 +171,7 @@ impl<A> Clone for MenuSlot<A> {
             focus: Rc::clone(&self.focus),
             rows: Rc::clone(&self.rows),
             sub_bounds: Rc::clone(&self.sub_bounds),
+            sub_scroll: self.sub_scroll.clone(),
         }
     }
 }
@@ -178,6 +183,7 @@ impl<A> Default for MenuSlot<A> {
             focus: Rc::default(),
             rows: Rc::default(),
             sub_bounds: Rc::default(),
+            sub_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -471,7 +477,8 @@ impl<A: Clone + 'static> MenuSlot<A> {
         let sub_el = sub.and_then(|(k, sub_hi)| {
             let anchor = self.rows.borrow().get(k).copied().flatten()?;
             let entries = sub_of(&entries, k).to_vec();
-            Some(self.render_sub(prefix, &entries, sub_hi, anchor, &on_pick, view))
+            let max_h = window.viewport_size().height - px(16.);
+            Some(self.render_sub(prefix, &entries, sub_hi, (anchor, max_h), &on_pick, view))
         });
         if sub_el.is_none() {
             self.sub_bounds.set(None);
@@ -485,11 +492,17 @@ impl<A: Clone + 'static> MenuSlot<A> {
         prefix: &'static str,
         entries: &[Entry<A>],
         hi: Option<usize>,
-        anchor: Bounds<Pixels>,
+        // The row it hangs off, and the tallest it may be (the window's height, less margins).
+        (anchor, max_h): (Bounds<Pixels>, Pixels),
         on_pick: &OnPick<A>,
         view: EntityId,
     ) -> AnyElement {
         let theme = t();
+        // The keyboard's (or pointer's) row stays in view in a scrolled submenu: one child
+        // per entry, separators included, so `j` is the child index.
+        if let Some(j) = hi {
+            self.sub_scroll.scroll_to_item(j);
+        }
         let rows = entries.iter().enumerate().map(|(j, e)| {
             let Entry::Item(item) = e else {
                 return separator(theme).into_any_element();
@@ -534,7 +547,16 @@ impl<A: Clone + 'static> MenuSlot<A> {
             .border_1()
             .border_color(hsla(theme.rule))
             .shadow_lg()
-            .children(rows)
+            .child(
+                div()
+                    .id(format!("{prefix}-submenu-rows"))
+                    .max_h(max_h - px(2. * (PAD + BORDER)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sub_scroll)
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
             .child(
                 canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
                     .absolute()

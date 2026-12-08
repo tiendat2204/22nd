@@ -671,3 +671,26 @@ fn pane_header_menu_runs_on_its_pane() {
     assert_eq!(h.frame().panes.len(), 1, "zoomed");
     assert_eq!(h.frame().panes[0].pane, pane);
 }
+
+/// Codex: Move to Worktree › with more worktrees than the window holds is capped to the window
+/// and scrolls, so its last destinations can still be reached.
+#[test]
+fn a_long_move_to_worktree_submenu_fits_the_window() {
+    let mut h = Harness::new();
+    let mut l = list();
+    for i in 0..40 {
+        l.sections.push(section(&format!("wt{i}"), vec![]));
+    }
+    let (_host, _log) = mount(&mut h, l);
+    h.resize(900.0, 600.0);
+    right_click_on(&mut h, "side-tab:0:1");
+    h.click_on("side-menu:Move to Worktree");
+    assert!(h.has_element("side-menu-submenu"));
+    let sub = h.bounds_of("side-menu-submenu");
+    assert!(
+        f32::from(sub.size.height) <= 600.0 - 16.0 + 0.5,
+        "capped to the window: {:?}",
+        sub.size.height
+    );
+    assert!(f32::from(sub.bottom()) <= 600.0, "inside the window");
+}

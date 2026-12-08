@@ -708,3 +708,34 @@ fn open_link_band_never_replaces_another_dialog() {
     assert!(matches!(r.core.dialog, Some(Dialog::AddRepo { .. })));
     assert_eq!(r.core.take_link_to_open(), None);
 }
+
+/// Codex: with a plain folder selected, New Worktree falls back to the first git repo instead
+/// of doing nothing.
+#[test]
+fn new_worktree_from_a_plain_folder_uses_the_first_git_repo() {
+    let ws = Arc::new(MemoryWorkspace::new(vec![
+        (
+            Repo {
+                name: "notes".into(),
+                root: "/r/notes".into(),
+                kind: RepoKind::Folder,
+            },
+            vec![worktree("/r/notes", "", true)],
+        ),
+        (
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![worktree("/r/app", "main", true)],
+        ),
+    ]));
+    let mut r = Rig::on(Arc::clone(&ws));
+    r.select("/r/notes");
+    r.run(Command::NewWorktree);
+    let Some(Dialog::NewWorktree { repo, .. }) = &r.core.dialog else {
+        panic!("new worktree dialog")
+    };
+    assert_eq!(repo, Path::new("/r/app"));
+}

@@ -310,6 +310,8 @@ impl WorkspaceCore {
                     .as_ref()
                     .and_then(|s| self.snapshot.find(s))
                     .map(|(r, _)| r.repo.clone())
+                    // A plain folder selected: fall back to the first git repo, as with none.
+                    .filter(|r| r.kind == RepoKind::Git)
                     .or_else(|| {
                         self.snapshot
                             .repos
