@@ -169,7 +169,7 @@ fn render_hold_sets_a_150ms_deadline_and_end_sync_clears_mode_2026() {
 }
 
 #[test]
-fn scroll_epoch_moves_on_full_reset_and_alt_screen_resize() {
+fn scroll_epoch_moves_on_full_reset_not_on_alt_screen_resize() {
     let mut e = make(20, 5);
     assert_eq!(e.scroll_epoch(), 0);
     e.write(b"text\r\n\x1b[?2004h");
@@ -200,6 +200,54 @@ fn scroll_epoch_moves_on_full_reset_and_alt_screen_resize() {
     e.resize(Size { cols: 30, rows: 6 });
     e.write(b"\x1b[?1049l");
     assert_eq!(e.scroll_epoch(), 1);
+}
+
+/// A full reset on the alternate screen after a resize there: it drops history and moves the
+/// epoch once; leaving (the reset leaves the alternate screen) adds no history change on top,
+/// so the count is not lowered by the history the entry saw.
+#[test]
+fn full_reset_on_alt_after_a_resize_moves_the_epoch_once() {
+    for tail in [&b""[..], b"after\r\n"] {
+        let mut e = make(20, 6);
+        e.write(&crate::engine::conformance::lines(0..30));
+        let rows = e.rows_scrolled();
+        e.write(b"\x1b[?1049hvim");
+        e.resize(Size { cols: 20, rows: 3 });
+        let mut ris = b"\x1bc".to_vec();
+        ris.extend_from_slice(tail);
+        e.write(&ris);
+        assert!(!e.alt_screen(), "RIS leaves the alternate screen");
+        assert_eq!(e.scroll_epoch(), 1, "{tail:?}");
+        assert!(
+            e.rows_scrolled() >= rows,
+            "{tail:?}: {} < {rows}",
+            e.rows_scrolled()
+        );
+        // Nothing of the stay is left for a later leave to count.
+        e.write(b"\x1b[?1049l");
+        assert_eq!(e.scroll_epoch(), 1, "{tail:?}");
+    }
+}
+
+/// `CSI 3 J` on the alternate screen moves the epoch (as anywhere); a resize after it and
+/// leaving then move it no further, and absolute rows taken after the leave hold.
+#[test]
+fn scrollback_clear_on_alt_then_resize() {
+    let mut e = make(20, 6);
+    e.write(&crate::engine::conformance::lines(0..30));
+    e.write(b"\x1b[?1049hvim\x1b[3J");
+    assert_eq!(e.scroll_epoch(), 1);
+    e.resize(Size { cols: 20, rows: 3 });
+    e.write(b"\x1b[?1049l");
+    let epoch = e.scroll_epoch();
+    assert!(epoch >= 1);
+    let at = e.rows_scrolled() as i64 + i64::from(e.cursor_line());
+    e.write(&crate::engine::conformance::lines(30..50));
+    assert_eq!(e.scroll_epoch(), epoch);
+    assert_eq!(
+        e.rows_scrolled() as i64 + i64::from(e.cursor_line()),
+        at + 20
+    );
 }
 
 /// A resize on the alternate screen past the line limit: libghostty-vt 1.0.2 trims nothing

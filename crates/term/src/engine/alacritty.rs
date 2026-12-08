@@ -16,6 +16,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as VteRgb, StdSyncHandler};
 
+use super::sync_scan::AltSwitch;
 use super::{EngineKind, Raw, TermEngine};
 use crate::screen::{palette, Cell, Rgb, Screen, Size};
 use crate::session::{lock, EventProxy};
@@ -293,6 +294,8 @@ pub(crate) struct ScrollCount {
     /// rows, so its size change does not tell how many were pushed.
     cap: u64,
     alt: Mutex<AltStay>,
+    /// Finds alternate-screen switches across writes ([`advance_counted`]).
+    switches: Mutex<AltSwitch>,
     /// Bumped when rows moved by an amount that cannot be known: absolute rows taken before
     /// it no longer name the same rows (see `search::Viewport::lost`).
     lost: AtomicU64,
@@ -319,6 +322,7 @@ impl ScrollCount {
             rows: AtomicU64::new(rows),
             cap,
             alt: Mutex::new(AltStay::default()),
+            switches: Mutex::new(AltSwitch::default()),
             lost: AtomicU64::new(0),
         }
     }
@@ -388,10 +392,11 @@ impl std::ops::Deref for ScrollCount {
 /// A row is followed by its cells' address: alacritty rotates its ring of rows (and recycles
 /// the oldest row in place once full) rather than moving cells, so the row that was on top of
 /// the screen is found `k` rows up in history after `k` rows scrolled. Not counted: rows
-/// pushed while the alternate screen is active (pieces are cut at each screen switch, see
-/// [`AltSwitchSplit`]), and a burst over the history's size within one piece (e.g. a
-/// synchronized update holding many screens) counts as the history's size. Resizes are counted
-/// by [`resize_counted`].
+/// pushed while the alternate screen is active (the final byte of each screen switch is a
+/// piece of its own, found across writes by [`AltSwitch`], so rows pushed on the primary
+/// screen right before or after it are counted). A burst over the history's size within one
+/// piece (e.g. a synchronized update holding many screens) counts as the history's size.
+/// Resizes are counted by [`resize_counted`].
 pub(crate) fn advance_counted<T: EventListener>(
     parser: &mut Processor<StdSyncHandler>,
     term: &mut Term<T>,
@@ -399,57 +404,18 @@ pub(crate) fn advance_counted<T: EventListener>(
     scrolled: &ScrollCount,
     piece: usize,
 ) {
-    for segment in AltSwitchSplit(bytes) {
-        for part in segment.chunks(piece.max(1)) {
+    let mut rest = bytes;
+    loop {
+        let hit = lock(&scrolled.switches).find(rest);
+        let before = hit.map_or(rest, |i| &rest[..i]);
+        for part in before.chunks(piece.max(1)) {
             count_scrolled(term, scrolled, |t| parser.advance(t, part));
         }
+        let Some(i) = hit else { break };
+        // The switch's final byte on its own: the screen changes there and only there.
+        count_scrolled(term, scrolled, |t| parser.advance(t, &rest[i..=i]));
+        rest = &rest[i + 1..];
     }
-}
-
-/// Splits bytes before and after each alternate-screen switch (`CSI ? 47 / 1047 / 1049 h|l`),
-/// so rows scrolled on the primary screen in the same read as a switch are counted (a piece
-/// that switches screens counts nothing). A switch cut across reads is not seen: its piece
-/// then counts nothing, as before. The Ghostty engine cuts its pieces the same way.
-pub(crate) struct AltSwitchSplit<'a>(pub(crate) &'a [u8]);
-
-impl<'a> Iterator for AltSwitchSplit<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        let bytes = self.0;
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut at = 0;
-        while let Some(i) = bytes[at..].iter().position(|&b| b == 0x1b) {
-            let start = at + i;
-            if let Some(len) = alt_switch_len(&bytes[start..]) {
-                // Bytes before the switch first, then the switch on its own.
-                let cut = if start > 0 { start } else { len };
-                self.0 = &bytes[cut..];
-                return Some(&bytes[..cut]);
-            }
-            at = start + 1;
-        }
-        self.0 = &[];
-        Some(bytes)
-    }
-}
-
-/// The length of the alternate-screen switch `bytes` starts with, if it starts with one.
-fn alt_switch_len(bytes: &[u8]) -> Option<usize> {
-    let params = bytes.strip_prefix(b"\x1b[?")?;
-    let end = params
-        .iter()
-        .take(32)
-        .position(|b| !(b.is_ascii_digit() || *b == b';'))?;
-    if !matches!(params[end], b'h' | b'l') {
-        return None;
-    }
-    params[..end]
-        .split(|&b| b == b';')
-        .any(|p| matches!(p, b"47" | b"1047" | b"1049"))
-        .then_some(3 + end + 1)
 }
 
 /// Resize `term`, keeping the rows-scrolled count `scrolled` true to absolute rows: a shorter
@@ -744,25 +710,6 @@ mod tests {
             assert!(v.scrolled >= v.history);
         }
         assert_eq!(viewport(&t, &scrolled), Some(view));
-    }
-
-    #[test]
-    fn alt_switch_split_cuts_around_screen_switches_only() {
-        let parts: Vec<&[u8]> =
-            AltSwitchSplit(b"ab\x1b[?1049hcd\x1b[?25lef\x1b[?1;47l\x1b[?1047h").collect();
-        let want: [&[u8]; 5] = [
-            b"ab",
-            b"\x1b[?1049h",
-            b"cd\x1b[?25lef",
-            b"\x1b[?1;47l",
-            b"\x1b[?1047h",
-        ];
-        assert_eq!(parts, want);
-        assert_eq!(AltSwitchSplit(b"").count(), 0);
-        assert_eq!(
-            AltSwitchSplit(b"\x1b[?1049").collect::<Vec<_>>(),
-            [b"\x1b[?1049"]
-        );
     }
 
     /// A resize on the alternate screen resizes the hidden primary screen too: its history

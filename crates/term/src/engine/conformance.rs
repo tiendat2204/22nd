@@ -534,6 +534,109 @@ macro_rules! engine_conformance {
                 }
             }
 
+            /// The same with the switches cut across writes, and with a nested entry: the
+            /// entry is seen wherever the write ends, and only the outer leave counts.
+            #[test]
+            $(#[$hist])*
+            fn alt_screen_entry_cut_across_writes_or_nested_is_counted_on_leaving() {
+                fn abs_of(e: &dyn TermEngine, want: &str) -> Option<i64> {
+                    let rows = i32::from(e.size().rows);
+                    (-(e.history_size() as i32)..rows)
+                        .find(|&l| row_text(e, l) == want)
+                        .map(|l| e.rows_scrolled() as i64 + i64::from(l))
+                }
+                let entries: [&[&[u8]]; 4] = [
+                    &[b"\x1b[?104", b"9hvim"],
+                    &[b"\x1b[", b"?1049", b"h", b"vim"],
+                    &[b"\x1b[?1049hvim\x1b[?1049h"],
+                    &[b"\x1b[?1049hvim", b"\x1b[?10", b"49hx"],
+                ];
+                for (n, entry) in entries.iter().enumerate() {
+                    for (cols, rows) in [(20, 3), (20, 40)] {
+                        let mut e = make(20, 6);
+                        e.write(&lines(0..30));
+                        let line = abs_of(&*e, "line 10").expect("line 10");
+                        let epoch = e.scroll_epoch();
+                        for w in entry.iter() {
+                            e.write(w);
+                        }
+                        assert!(e.alt_screen());
+                        e.resize(Size { cols, rows });
+                        e.write(b"\x1b[?1049l");
+                        assert!(!e.alt_screen());
+                        let how = format!("entry {n}, {cols}x{rows}");
+                        assert_eq!(abs_of(&*e, "line 10"), Some(line), "{how}");
+                        assert_eq!(e.scroll_epoch(), epoch, "{how}");
+                    }
+                }
+            }
+
+            /// Output right after leaving the alternate screen, in the same write as the end
+            /// of a leave cut across writes, is counted as on the primary screen, resized
+            /// there or not.
+            #[test]
+            $(#[$hist])*
+            fn output_after_a_leave_cut_across_writes_is_counted() {
+                for resize in [false, true] {
+                    let mut reference = make(20, 6);
+                    let mut e = make(20, 6);
+                    for e in [&mut reference, &mut e] {
+                        e.write(&lines(0..30));
+                        e.write(b"\x1b[?1049hvim");
+                        if resize {
+                            e.resize(Size { cols: 20, rows: 4 });
+                            e.resize(Size { cols: 20, rows: 6 });
+                        }
+                    }
+                    let mut tail = b"9l".to_vec();
+                    tail.extend_from_slice(&lines(30..40));
+                    reference.write(b"\x1b[?1049l");
+                    reference.write(&tail[2..]);
+                    e.write(b"\x1b[?104");
+                    e.write(&tail);
+                    let how = format!("resize {resize}");
+                    assert_eq!(e.rows_scrolled(), reference.rows_scrolled(), "{how}");
+                    assert_eq!(e.history_size(), reference.history_size(), "{how}");
+                    assert_eq!(e.scroll_epoch(), reference.scroll_epoch(), "{how}");
+                    assert_eq!(row_text(&*e, -1), "line 34", "{how}");
+                }
+            }
+
+            /// A width change on the alternate screen rewraps the hidden primary screen's
+            /// long lines: the history's change is counted, so its oldest row keeps its
+            /// absolute row (rows below it shift by the rewrap, the documented drift), and
+            /// the epoch does not move.
+            #[test]
+            $(#[$hist])*
+            fn resize_on_the_alt_screen_rewraps_long_lines() {
+                for (cols, rows) in [(12, 6), (7, 4), (40, 6)] {
+                    let mut e = make(24, 6);
+                    let long: Vec<u8> = (0..30)
+                        .map(|i| format!("line {i:02} {}\r\n", "x".repeat(i % 3 * 5 + 4)))
+                        .collect::<String>()
+                        .into_bytes();
+                    e.write(&long);
+                    let history = e.history_size();
+                    let oldest = e.rows_scrolled() as i64 - history as i64;
+                    let epoch = e.scroll_epoch();
+                    e.write(b"\x1b[?1049hvim");
+                    e.resize(Size { cols, rows });
+                    e.write(b"\x1b[?1049l");
+                    let how = format!("{cols}x{rows}");
+                    if cols < 24 {
+                        assert!(e.history_size() > history + 6, "{how}: no rewrap");
+                    }
+                    let first = -(e.history_size() as i32);
+                    assert!(row_text(&*e, first).starts_with("line 00"), "{how}");
+                    assert_eq!(
+                        e.rows_scrolled() as i64 - e.history_size() as i64,
+                        oldest,
+                        "{how}"
+                    );
+                    assert_eq!(e.scroll_epoch(), epoch, "{how}");
+                }
+            }
+
             /// Review Focus 3: with no scrollback at all, rows scrolled off the top are
             /// still counted.
             #[test]
