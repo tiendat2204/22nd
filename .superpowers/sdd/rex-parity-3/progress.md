@@ -25,3 +25,10 @@ G8 re-review Needs fixes (R1 Undo Close moved dragged divider; R2 clamp panic) �
 Codex R2: #1 hover link cache from a newer screen than painted → REJECTED (one-frame window, programs get no pointer events, web links are what the program could print anyway; file/mailto still Ask with exact URL) → gap. #2 file link fragment hid .command warning → CONFIRMED, fixed rx-g3b 2c77f02, merged.
 Controller gate after G8: fmt, clippy, core 1066/8 G30, egui 373/2 known, gpui + daemon/client/agent cross-clippy clean.
 Docs2 8b37508 (G3/G8 filled, G118-G129) → merged. Batch G complete; push/main merge wait for owner OK.
+
+## Mac run 2026-12-08 (controller on the Mac)
+- daemon `stalled_client_memory_is_bounded`: test bound outdated (F1 adds a Report per exiting session) → bound per kind per session (df7af11, 6182962).
+- core paste: fixtures were 0755 (tempdir) → 0700 subdir (cea094c); plus refuse group-writable non-sticky parent (8c2b0b0, from Codex review).
+- Ghostty: 3 test assumptions pinned to Mac-captured bytes; real gap fixed: alt-screen resize kept prompt marks (f010537, review Ready). Lows L1–L4, N1 (test name), N2 (SGR 21 differs per engine, GE5 report wrong) → KNOWN-GAPS.
+- Codex #1 (not fixed, owner call): deleting a worktree after an app restart misses sessions parked by the previous app run (daemon has no parked-list API); they run in the deleted dir until the undo TTL (≤600 s).
+- Workspace: no other failures; G30 8 tests pass on Mac. measure-rss skipped (drives GUI via System Events).

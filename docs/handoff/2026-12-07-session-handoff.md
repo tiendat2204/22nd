@@ -53,8 +53,8 @@ the background, each on its own debug instance with its own `TWENTY2ND_HOME`, dr
 | gpui G5 `keymap::tests::every_binding_parses_back_to_core` | Test: ⌃Tab / ⌃⇧Tab have no ⌘, so `mac_command` gives None | Skip the default alternatives (f1089b1) |
 | gpui G8 `settings_window search_filters_rows_and_jumps_to_first_hit` | Test: "Autobalance splits" puts a "split" hit on Interface, which comes before Shortcuts | Expect Interface (f1089b1) |
 
-The main-lane fixes above are merged into `gpui-port`. The four gpui-lane commits (f10a189, c7299e1, 93e36ef,
-f1089b1) are on branch `mac-gpui` and were not yet merged into `gpui-port` when this was written.
+The main-lane fixes above are merged into `gpui-port`, and so are the four gpui-lane commits (f10a189, c7299e1,
+93e36ef, f1089b1; merge bcc7680).
 
 ### Hand checks: findings
 
