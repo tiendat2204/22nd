@@ -663,7 +663,7 @@ Paste (task G2)
   fix (8c2b0b0), `progress.md` "Mac run 2026-12-08".
 
 Ghostty alt-screen count (f010537)
-- **G131: review lows of the alt-screen resize count (L1–L4).** `count_piece`, `resized_in_alt`
+- **G131 (fixed 7dc424b, merge 0c94192): review lows of the alt-screen resize count (L1–L4).** A stateful `AltSwitch` scanner (`engine/sync_scan.rs`) now catches a switch split across writes on both engines; RIS on alt after a resize moves the epoch once; leave-piece output is counted; tests cover nested `?1049h`, a real rewrap, RIS and `CSI 3 J` on alt. Left (low, from the re-review): no CSI parameter cap in the scanner (harmless extra piece), a terminal restored mid-switch starts its scanner fresh. Original text: `count_piece`, `resized_in_alt`
   (`crates/term/src/engine/ghostty/history.rs`).
   - An alternate-screen switch split across writes is seen only when a write ends at the switch's final `h`. In
     other cuts the entry is not seen, and the marks go on leaving after a resize, as before the fix.
@@ -672,7 +672,7 @@ Ghostty alt-screen count (f010537)
   - No test for a rewrap (reflow) across the leave, for a nested `?1049h` while already on the alternate screen, or
     for `CSI 3 J` sent on the alternate screen.
   Fix: tests first, then handle any cut the tests show. Source: f010537 review, `progress.md`.
-- **G132: a test name is out of date (N1).** `scroll_epoch_moves_on_full_reset_and_alt_screen_resize`
+- **G132 (fixed 7dc424b): a test name is out of date (N1).** Renamed `scroll_epoch_moves_on_full_reset_not_on_alt_screen_resize`. Original text: `scroll_epoch_moves_on_full_reset_and_alt_screen_resize`
   (`crates/term/src/engine/ghostty/tests.rs`). Since f010537 a resize on the alternate screen is counted and the epoch
   stays; only RIS moves it in that test. Fix: rename it, for example `scroll_epoch_moves_on_full_reset_only`. Source:
   f010537 review.
